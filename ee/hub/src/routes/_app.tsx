@@ -36,6 +36,9 @@ function AppLayout(): ReactNode {
           ThadHub
         </Link>
         <span className="flex-1" />
+        <Link to="/settings/keys" className="text-muted hover:text-ink">
+          Keys
+        </Link>
         <Link to="/settings/sessions" className="text-muted hover:text-ink">
           Sessions
         </Link>

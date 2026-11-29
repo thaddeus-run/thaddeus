@@ -64,6 +64,8 @@ export async function startDev(options: DevOptions = {}): Promise<Dev> {
     HUB_AUTH_SECRET: randomHex(32),
     HUB_ORIGIN: base,
     HUB_ALLOWED_EMAILS: TEST_EMAILS.join(','),
+    // Every test request comes from one address.
+    HUB_LINK_START_LIMIT: '10000',
     ...options.env,
   };
   let child = await launch(stage, port, log, env);

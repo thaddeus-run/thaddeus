@@ -1,0 +1,312 @@
+import { proveRevoke } from '@thaddeus.run/authority';
+import { PublicIdentity, ready } from '@thaddeus.run/identity';
+import { and, eq, gt, isNotNull, isNull, sql } from 'drizzle-orm';
+
+import { tenantOf, unwrap } from '../trusted/client';
+import { db, hubEnv } from './context';
+import { linkedKeys, linkRequests, members, user } from './db/schema';
+import { HubError } from './errors';
+import { syncPolicy, syncUserOrgs } from './orgs';
+import { webKeyOf } from './web-key';
+
+// Linking a machine key to a user, the way GitHub's CLI signs in: the machine
+// asks for a device code and a short user code, the signed-in user approves
+// the user code in the browser after reading the machine's name and key, and
+// the machine then proves it holds the key by signing the device code. A code
+// lasts ten minutes and works once.
+//
+// packages/cli/src/hub-client.ts builds the same challenge; change both
+// together.
+export const LINK_DOMAIN = 'thaddeus.hub.link.v1';
+const LIFETIME_MS = 10 * 60 * 1000;
+// Consonants only, so a user code spells no word.
+const ALPHABET = 'BCDFGHJKLMNPQRSTVWXZ';
+// Link starts per address per minute.
+const START_LIMIT = 10;
+
+const encoder = new TextEncoder();
+const starts = new Map<string, number[]>();
+
+/** The bytes a machine signs to finish linking. */
+export function linkChallenge(
+  deviceCode: string,
+  serviceOrigin: string
+): Uint8Array {
+  return encoder.encode(`${LINK_DOMAIN}\0${serviceOrigin}\0${deviceCode}`);
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(text));
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function userCode(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(8));
+  const letters = [...bytes]
+    .map((b) => ALPHABET[b % ALPHABET.length] ?? 'B')
+    .join('');
+  return `${letters.slice(0, 4)}-${letters.slice(4)}`;
+}
+
+/**
+ * Whether one more link start from `ip` goes over `limit` a minute. The
+ * deployed Worker adds Cloudflare's rate limit binding (THA-47); this counter
+ * covers one isolate under alchemy dev.
+ */
+export function rateLimited(
+  seen: Map<string, number[]>,
+  ip: string,
+  limit: number,
+  now: number
+): boolean {
+  const recent = (seen.get(ip) ?? []).filter((t) => now - t < 60_000);
+  recent.push(now);
+  seen.set(ip, recent);
+  return recent.length > limit;
+}
+
+function origin(): string {
+  return new URL(hubEnv().HUB_ORIGIN ?? 'http://localhost:1337').origin;
+}
+
+async function assertDid(did: unknown): Promise<string> {
+  await ready();
+  try {
+    if (typeof did !== 'string') throw new TypeError('not a string');
+    PublicIdentity.fromDid(did);
+    return did;
+  } catch {
+    throw new HubError(400, 'malformed', 'did must be an ed25519 did:key');
+  }
+}
+
+/** POST /api/hub/link/start, from the machine. */
+export async function startLink(
+  body: { did?: unknown; machine?: unknown },
+  ip: string
+) {
+  const limit = Number(hubEnv().HUB_LINK_START_LIMIT ?? START_LIMIT);
+  if (rateLimited(starts, ip, limit, Date.now())) {
+    throw new HubError(
+      429,
+      'slow_down',
+      'too many link requests; wait a minute'
+    );
+  }
+  const did = await assertDid(body.did);
+  const machine =
+    typeof body.machine === 'string' ? body.machine.trim().slice(0, 100) : '';
+  if (machine === '') throw new HubError(400, 'malformed', 'name the machine');
+  // A key linked to someone else is refused at completion, once the
+  // approving user is known; the same user may link it again.
+  const deviceCode = [...crypto.getRandomValues(new Uint8Array(20))]
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  const code = userCode();
+  await db()
+    .insert(linkRequests)
+    .values({
+      deviceCodeHash: await sha256Hex(deviceCode),
+      userCode: code,
+      did,
+      machine,
+      expiresAt: new Date(Date.now() + LIFETIME_MS),
+    });
+  return {
+    deviceCode,
+    userCode: code,
+    verifyUrl: `${origin()}/link?code=${code}`,
+    expiresIn: LIFETIME_MS / 1000,
+    interval: 2,
+  };
+}
+
+/** What the approve page shows for a user code, or null when it is not live. */
+export async function pendingLink(code: string) {
+  const [row] = await db()
+    .select()
+    .from(linkRequests)
+    .where(
+      and(
+        eq(linkRequests.userCode, code.trim().toUpperCase()),
+        isNull(linkRequests.usedAt),
+        isNull(linkRequests.approvedBy),
+        gt(linkRequests.expiresAt, new Date())
+      )
+    );
+  if (row === undefined) return null;
+  return { userCode: row.userCode, machine: row.machine, did: row.did };
+}
+
+/** POST /api/hub/link/approve, from the signed-in browser. */
+export async function approveLink(userId: string, code: string) {
+  const approved = await db()
+    .update(linkRequests)
+    .set({ approvedBy: userId })
+    .where(
+      and(
+        eq(linkRequests.userCode, code.trim().toUpperCase()),
+        isNull(linkRequests.usedAt),
+        isNull(linkRequests.approvedBy),
+        gt(linkRequests.expiresAt, new Date())
+      )
+    )
+    .returning();
+  if (approved.length === 0) {
+    throw new HubError(
+      400,
+      'expired_token',
+      'that code is not valid any more; start again on the machine'
+    );
+  }
+  return { machine: approved[0]?.machine ?? '' };
+}
+
+/** POST /api/hub/link/complete, from the machine, signed by its key. */
+export async function completeLink(body: {
+  deviceCode?: unknown;
+  did?: unknown;
+  signature?: unknown;
+}) {
+  if (
+    typeof body.deviceCode !== 'string' ||
+    typeof body.signature !== 'string'
+  ) {
+    throw new HubError(
+      400,
+      'malformed',
+      'the body needs deviceCode, did and signature'
+    );
+  }
+  const did = await assertDid(body.did);
+  const hash = await sha256Hex(body.deviceCode);
+  const [row] = await db()
+    .select()
+    .from(linkRequests)
+    .where(eq(linkRequests.deviceCodeHash, hash));
+  if (row === undefined || row.did !== did) {
+    throw new HubError(
+      400,
+      'invalid_grant',
+      'no link request with that code for this key'
+    );
+  }
+  if (row.usedAt !== null)
+    throw new HubError(400, 'invalid_grant', 'that code was used already');
+  if (row.expiresAt.getTime() <= Date.now()) {
+    throw new HubError(400, 'expired_token', 'that code expired; start again');
+  }
+  const signature = Uint8Array.from(Buffer.from(body.signature, 'base64url'));
+  if (
+    !PublicIdentity.fromDid(did).verify(
+      linkChallenge(body.deviceCode, origin()),
+      signature
+    )
+  ) {
+    throw new HubError(
+      403,
+      'bad_signature',
+      'the signature is not by this key'
+    );
+  }
+  if (row.approvedBy === null) {
+    throw new HubError(
+      400,
+      'authorization_pending',
+      'waiting for approval in the browser'
+    );
+  }
+  // Checking and spending the code is one statement, so it works once.
+  const spent = await db()
+    .update(linkRequests)
+    .set({ usedAt: new Date() })
+    .where(
+      and(
+        eq(linkRequests.deviceCodeHash, hash),
+        isNull(linkRequests.usedAt),
+        isNotNull(linkRequests.approvedBy),
+        gt(linkRequests.expiresAt, sql`now()`)
+      )
+    )
+    .returning();
+  const userId = spent[0]?.approvedBy;
+  if (userId == null)
+    throw new HubError(400, 'invalid_grant', 'that code was used already');
+  const [existing] = await db()
+    .select()
+    .from(linkedKeys)
+    .where(eq(linkedKeys.did, did));
+  if (existing !== undefined && existing.userId !== userId) {
+    throw new HubError(
+      409,
+      'already_linked',
+      'this key is linked to another ThadHub user'
+    );
+  }
+  await db()
+    .insert(linkedKeys)
+    .values({ did, userId, machine: row.machine })
+    .onConflictDoNothing();
+  await syncUserOrgs(userId);
+  const [owner] = await db()
+    .select({ email: user.email })
+    .from(user)
+    .where(eq(user.id, userId));
+  return { email: owner?.email ?? '', did };
+}
+
+/** The machine keys a user linked. */
+export async function listLinkedKeys(userId: string) {
+  return db()
+    .select({
+      did: linkedKeys.did,
+      machine: linkedKeys.machine,
+      createdAt: linkedKeys.createdAt,
+    })
+    .from(linkedKeys)
+    .where(eq(linkedKeys.userId, userId))
+    .orderBy(linkedKeys.createdAt);
+}
+
+/**
+ * Unlinks one of a user's machine keys: revokes every credential it holds in
+ * each of the user's organizations, then drops it from their policies. A
+ * revocation by DID needs an admin's signature, so in an organization where
+ * the user is not an admin another admin's web key signs it.
+ */
+export async function removeLinkedKey(
+  userId: string,
+  did: string
+): Promise<void> {
+  const [row] = await db()
+    .select()
+    .from(linkedKeys)
+    .where(and(eq(linkedKeys.did, did), eq(linkedKeys.userId, userId)));
+  if (row === undefined) throw new HubError(404, 'not_found', 'not found');
+  await db().delete(linkedKeys).where(eq(linkedKeys.did, did));
+  const mine = await db()
+    .select({ org: members.org, admin: members.admin })
+    .from(members)
+    .where(eq(members.userId, userId));
+  for (const { org, admin } of mine) {
+    const [anyAdmin] = admin
+      ? [{ userId }]
+      : await db()
+          .select({ userId: members.userId })
+          .from(members)
+          .where(and(eq(members.org, org), eq(members.admin, true)));
+    if (anyAdmin === undefined) continue;
+    const actor = await webKeyOf(anyAdmin.userId);
+    const tenant = tenantOf(hubEnv(), org);
+    const request = {
+      service: await tenant.did(),
+      tenant: org,
+      actor: actor.did,
+      target: { did },
+    };
+    unwrap(await tenant.revoke(request, proveRevoke(actor, request)));
+    await syncPolicy(org, anyAdmin.userId);
+  }
+}

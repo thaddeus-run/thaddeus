@@ -2,6 +2,7 @@ import { notFound } from '@tanstack/react-router';
 import { createServerFn } from '@tanstack/react-start';
 
 import { HubError } from './errors';
+import { listLinkedKeys, pendingLink } from './link';
 import { listMembers, myOrganizations } from './orgs';
 import { listWebSessions, webSession } from './session';
 
@@ -43,3 +44,20 @@ export const getMembers = createServerFn({ method: 'GET' })
       throw error;
     }
   });
+
+/** The live link request behind a user code, for the approve page. */
+export const getPendingLink = createServerFn({ method: 'GET' })
+  .inputValidator((code: string) => code)
+  .handler(async ({ data: code }) => {
+    const found = await webSession();
+    if (found === null) return null;
+    return pendingLink(code);
+  });
+
+/** The signed-in user's linked machine keys. */
+export const getLinkedKeys = createServerFn({ method: 'GET' }).handler(
+  async () => {
+    const found = await webSession();
+    return found === null ? [] : listLinkedKeys(found.user.id);
+  }
+);

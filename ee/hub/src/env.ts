@@ -19,4 +19,6 @@ export interface HubEnv extends KeyEnv {
   HUB_GITHUB_CLIENT_SECRET?: string;
   HUB_RESEND_API_KEY?: string;
   HUB_EMAIL_FROM?: string;
+  // Link starts allowed per address per minute; 10 unless set.
+  HUB_LINK_START_LIMIT?: string;
 }

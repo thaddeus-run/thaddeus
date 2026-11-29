@@ -76,6 +76,7 @@ export default Alchemy.Stack(
         ...plain('HUB_ALLOWED_EMAILS'),
         ...plain('HUB_GITHUB_CLIENT_ID'),
         ...plain('HUB_EMAIL_FROM'),
+        ...plain('HUB_LINK_START_LIMIT'),
       },
       dev: {
         port: Number(env.HUB_DEV_PORT ?? '1337'),
