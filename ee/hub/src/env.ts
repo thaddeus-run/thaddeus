@@ -9,4 +9,14 @@ export interface HubEnv extends KeyEnv {
   DB: Hyperdrive;
   // '1' only on stages whose name starts with `test`.
   HUB_TEST_HOOKS: string;
+  // The site's own origin, such as http://localhost:1337 under alchemy dev.
+  HUB_ORIGIN?: string;
+  // Comma-separated emails that may sign in.
+  HUB_ALLOWED_EMAILS?: string;
+  // Better Auth's secret for signing cookies and tokens.
+  HUB_AUTH_SECRET?: string;
+  HUB_GITHUB_CLIENT_ID?: string;
+  HUB_GITHUB_CLIENT_SECRET?: string;
+  HUB_RESEND_API_KEY?: string;
+  HUB_EMAIL_FROM?: string;
 }

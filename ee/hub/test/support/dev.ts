@@ -29,6 +29,9 @@ export interface DevOptions {
 }
 
 const hubDir = join(import.meta.dir, '../..');
+
+// Who may sign in on a test stage unless a test says otherwise.
+export const TEST_EMAILS = ['alice@hub.test', 'bob@hub.test', 'carol@hub.test'];
 const alchemyDir = join(hubDir, '.alchemy');
 
 // Starts `bun alchemy dev` on a fresh stage and waits until /api/health
@@ -52,6 +55,9 @@ export async function startDev(options: DevOptions = {}): Promise<Dev> {
     HUB_DB_NAME: pg.database,
     HUB_DB_USER: pg.user,
     HUB_DB_PASSWORD: pg.password,
+    HUB_AUTH_SECRET: randomHex(32),
+    HUB_ORIGIN: base,
+    HUB_ALLOWED_EMAILS: TEST_EMAILS.join(','),
     ...options.env,
   };
   let child = await launch(stage, port, log, env);

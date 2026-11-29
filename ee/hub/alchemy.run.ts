@@ -33,6 +33,11 @@ function secret(name: string): Record<string, Redacted.Redacted<string>> {
     : { [name]: Redacted.make(value) };
 }
 
+function plain(name: string): Record<string, string> {
+  const value = env[name];
+  return value === undefined || value === '' ? {} : { [name]: value };
+}
+
 export default Alchemy.Stack(
   'ThadHub',
   {
@@ -64,6 +69,13 @@ export default Alchemy.Stack(
         // The Worker refuses to start without them (src/trusted/keys.ts).
         ...secret('HUB_SERVICE_SEED'),
         ...secret('HUB_ROOT_KEY'),
+        ...secret('HUB_AUTH_SECRET'),
+        ...secret('HUB_GITHUB_CLIENT_SECRET'),
+        ...secret('HUB_RESEND_API_KEY'),
+        ...plain('HUB_ORIGIN'),
+        ...plain('HUB_ALLOWED_EMAILS'),
+        ...plain('HUB_GITHUB_CLIENT_ID'),
+        ...plain('HUB_EMAIL_FROM'),
       },
       dev: {
         port: Number(env.HUB_DEV_PORT ?? '1337'),

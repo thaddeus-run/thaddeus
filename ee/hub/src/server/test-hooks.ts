@@ -4,6 +4,7 @@ import type { HubEnv } from '../env';
 import type { BackendProbe } from '../trusted/tenant-object';
 import { db } from './context';
 import { members, organizations, user } from './db/schema';
+import { MAILBOX } from './email';
 
 // Routes under /__test/ that tests use to reach inside the Worker, such as
 // writing straight to a tenant object. They answer only when HUB_TEST_HOOKS
@@ -19,6 +20,31 @@ export async function testHook(
     return null;
   }
   const [area, tenant, op] = url.pathname.split('/').slice(2);
+  if (area === 'email') {
+    const to = (url.searchParams.get('to') ?? '').toLowerCase();
+    const found = JSON.parse(
+      await env.TENANT.getByName(MAILBOX).testBackend({
+        op: 'get',
+        key: `mail/${to}`,
+      })
+    ) as { value?: string } | null;
+    return found === null
+      ? new Response('no email', { status: 404 })
+      : new Response(atob(found.value ?? ''), {
+          headers: { 'content-type': 'application/json' },
+        });
+  }
+  // The fake GitHub's authorize page: signs in as the email in fake_email
+  // by handing it back as the code.
+  if (area === 'oauth' && tenant === 'authorize') {
+    const redirect = new URL(url.searchParams.get('redirect_uri') ?? '/');
+    redirect.searchParams.set(
+      'code',
+      btoa(url.searchParams.get('fake_email') ?? '')
+    );
+    redirect.searchParams.set('state', url.searchParams.get('state') ?? '');
+    return Response.redirect(redirect.toString(), 302);
+  }
   if (area === 'db' && tenant === 'roundtrip' && request.method === 'POST') {
     return Response.json(await dbRoundtrip());
   }
