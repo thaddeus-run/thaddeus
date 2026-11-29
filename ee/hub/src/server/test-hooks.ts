@@ -1,4 +1,5 @@
 import type { HubEnv } from '../env';
+import type { BackendProbe } from '../trusted/tenant-object';
 
 // Routes under /__test/ that tests use to reach inside the Worker, such as
 // writing straight to a tenant object. They answer only when HUB_TEST_HOOKS
@@ -13,20 +14,49 @@ export async function testHook(
   if (!url.pathname.startsWith('/__test/') || env.HUB_TEST_HOOKS !== '1') {
     return null;
   }
-  const parts = url.pathname.split('/').slice(2);
-  if (parts[0] === 'tenant' && parts[1] !== undefined) {
-    const tenant = env.TENANT.getByName(parts[1]);
+  const [area, tenant, op] = url.pathname.split('/').slice(2);
+  if (tenant === undefined) return unknown();
+  const object = env.TENANT.getByName(tenant);
+
+  // A string value under one key, for the restart checks.
+  if (area === 'tenant') {
     const key = url.searchParams.get('k') ?? '';
-    if (parts[2] === 'put' && request.method === 'POST') {
-      await tenant.testPut(key, url.searchParams.get('v') ?? '');
+    if (op === 'put' && request.method === 'POST') {
+      const value = url.searchParams.get('v') ?? '';
+      await object.testBackend({ op: 'put', key, value: btoa(value) });
       return new Response('ok');
     }
-    if (parts[2] === 'get') {
-      const value = await tenant.testGet(key);
-      return value === null
+    if (op === 'get') {
+      const found = JSON.parse(
+        await object.testBackend({ op: 'get', key })
+      ) as { value?: string } | null;
+      return found === null
         ? new Response('missing', { status: 404 })
-        : new Response(value);
+        : new Response(atob(found.value ?? ''));
     }
   }
+
+  // Any backend operation, as JSON in and out.
+  if (area === 'backend' && request.method === 'POST') {
+    const probe = await request.json<BackendProbe>();
+    try {
+      return Response.json({
+        ok: true,
+        result: JSON.parse(await object.testBackend(probe)) as unknown,
+      });
+    } catch (error) {
+      return Response.json({
+        ok: false,
+        error:
+          error instanceof Error
+            ? `${error.name}: ${error.message}`
+            : String(error),
+      });
+    }
+  }
+  return unknown();
+}
+
+function unknown(): Response {
   return new Response('unknown test hook', { status: 404 });
 }
