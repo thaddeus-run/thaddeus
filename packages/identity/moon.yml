@@ -3,3 +3,10 @@ $schema: 'https://moonrepo.dev/schemas/project.json'
 language: 'typescript'
 layer: 'library'
 tags: ['tsdown', 'publishable']
+
+tasks:
+  # The build also writes dist/libsodium-sumo.wasm through the script that
+  # tsdown.config.ts runs after bundling.
+  build:
+    inputs:
+      - 'scripts/**/*'

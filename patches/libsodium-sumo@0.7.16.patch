@@ -1,0 +1,57 @@
+diff --git a/dist/modules-sumo/libsodium-sumo.js b/dist/modules-sumo/libsodium-sumo.js
+index d26408749d3fe9bd65269ffdba3c4482d4d0d7c6..164f12d98bcf4bf1d3f1cfe64980054d8555443f 100644
+--- a/dist/modules-sumo/libsodium-sumo.js
++++ b/dist/modules-sumo/libsodium-sumo.js
+@@ -1,8 +1,21 @@
+ (function(root) {
++// Patched: workerd with nodejs_compat reports a Node version, so the code below
++// takes its Node branch, but an ES module Worker has no __dirname or
++// __filename, and without __filename it reads self.location, which workerd
++// lacks too. Capture both here and shadow them inside the loader.
++var libsodium_dirname = typeof __dirname !== 'undefined' ? __dirname : '.';
++var libsodium_filename = typeof __filename !== 'undefined' ? __filename : './libsodium-sumo.js';
+ 
+ function expose_libsodium(exports) {
+     "use strict";
+     var Module = exports;
++    // Patched: a CommonJS caller cannot pass Module options, so read them from
++    // globalThis.libsodium_mod (the name the browser branch below already uses).
++    // A Cloudflare Worker passes instantiateWasm here with a precompiled module.
++    if (typeof globalThis === 'object' && globalThis.libsodium_mod && globalThis.libsodium_mod !== Module) {
++      var preset = globalThis.libsodium_mod;
++      Object.keys(preset).forEach(function(k) { Module[k] = preset[k]; });
++    }
+     var Module;
+     if (typeof Module === 'undefined') {
+       Module = {};
+@@ -24,7 +37,11 @@ function expose_libsodium(exports) {
+           crypto_.getRandomValues(buf);
+           return buf[0] >>> 0;
+         };
+-        randomValuesStandard();
++        // Patched: check that getRandomValues exists instead of calling it,
++        // because workerd refuses random values outside a request.
++        if (typeof crypto_.getRandomValues !== 'function') {
++          throw new Error('crypto.getRandomValues is unavailable');
++        }
+         Module.getRandomValue = randomValuesStandard;
+       } catch (e) {
+         try {
+@@ -43,6 +60,8 @@ function expose_libsodium(exports) {
+     var _Module = Module;
+     Module.ready = new Promise(function(resolve, reject) {
+       var Module = _Module;
++      var __dirname = libsodium_dirname;
++      var __filename = libsodium_filename;
+       Module.onAbort = reject;
+       Module.print = function(what) {
+         typeof(console) !== 'undefined' && console.log(what);
+@@ -74,6 +93,8 @@ function expose_libsodium(exports) {
+             Object.keys(Module).forEach(function(k) {
+               _Module[k] = Module[k];
+             });
++            // Patched: record that the JavaScript build is in use.
++            _Module.usingBackupModule = true;
+             resolve();
+           };
+ 

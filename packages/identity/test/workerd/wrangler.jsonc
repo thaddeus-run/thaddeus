@@ -1,0 +1,8 @@
+{
+  "name": "identity-workerd-fixture",
+  "main": "worker.ts",
+  "compatibility_date": "2026-11-01",
+  // The hub runs with nodejs_compat, which makes libsodium take its Node
+  // branch, so the fixture does too.
+  "compatibility_flags": ["nodejs_compat"],
+}
