@@ -1,0 +1,485 @@
+import { Client } from '@thaddeus.run/client';
+import { type Identity, ready } from '@thaddeus.run/identity';
+import { MemoryBackend } from '@thaddeus.run/persist';
+import { createServer } from '@thaddeus.run/server';
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
+import { hostname, tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { identityPath, loadIdentity } from '../src/identity';
+import { type CliEnv, run } from '../src/run';
+import { EMAIL, FakeHub } from './fixtures/fake-hub';
+
+// `thaddeus hub` against a fake hub (fixtures/fake-hub.ts): the real
+// Authority, KeyCustody and Migrator behind the routes ThadHub serves. The
+// source is a keyless server in this process. Both are reached through the
+// CLI's injected fetch.
+
+await ready();
+
+const KEYLESS = 'http://keyless.test';
+const HUB = 'http://localhost:4455';
+const NOT_LOGGED_IN = 'not logged in to a hub, run thaddeus hub login';
+const encoder = new TextEncoder();
+
+const tmp = mkdtempSync(join(tmpdir(), 'thaddeus-hub-'));
+afterAll(() => rmSync(tmp, { recursive: true, force: true }));
+
+const keyless = createServer({ backend: new MemoryBackend() });
+const keylessFetch = keyless.fetch.bind(keyless);
+
+// The CLI's single fetch, sent to the keyless server or the hub by host.
+function route(hub: FakeHub): (request: Request) => Promise<Response> {
+  return (request) => {
+    const { host } = new URL(request.url);
+    if (host === 'keyless.test') return keylessFetch(request);
+    if (host === 'localhost:4455') return hub.fetch(request);
+    return Promise.reject(new TypeError(`no route to ${host}`));
+  };
+}
+
+interface Captured {
+  out: string[];
+  err: string[];
+  sleeps: number[];
+  stdinReads: number;
+  asked: string[];
+}
+
+async function cli(
+  home: string,
+  hub: FakeHub,
+  argv: string[],
+  options: { stdin?: string; ask?: string } = {}
+): Promise<Captured & { code: number }> {
+  const captured: Captured = {
+    out: [],
+    err: [],
+    sleeps: [],
+    stdinReads: 0,
+    asked: [],
+  };
+  const { ask } = options;
+  const env: CliEnv = {
+    cwd: home,
+    home,
+    fetchImpl: route(hub),
+    out: (line) => captured.out.push(line),
+    err: (line) => captured.err.push(line),
+    sleep: (ms) => {
+      captured.sleeps.push(ms);
+      return Promise.resolve();
+    },
+    stdin: () => {
+      captured.stdinReads += 1;
+      return Promise.resolve(options.stdin ?? '');
+    },
+    // The binary's one-line terminal question, when a test stands in for it.
+    ...(ask === undefined
+      ? {}
+      : {
+          ask: (question: string) => {
+            captured.asked.push(question);
+            return Promise.resolve(ask);
+          },
+        }),
+  };
+  const code = await run(['hub', ...argv], env);
+  return { ...captured, code };
+}
+
+async function newHome(prefix: string): Promise<string> {
+  const home = mkdtempSync(join(tmp, `${prefix}-`));
+  expect(
+    await run(['identity', 'init'], { cwd: home, home, out: () => {} })
+  ).toBe(0);
+  return home;
+}
+
+const hubFile = (home: string): string =>
+  join(home, '.config', 'thaddeus', 'hub.json');
+
+// Publishes `versions` onto main of a new repository the owner signs, one
+// landed version each, as the CLI's push and land would.
+async function source(
+  owner: Identity,
+  name: string,
+  versions: Record<string, string>[]
+): Promise<void> {
+  const client = new Client(KEYLESS, owner, keylessFetch);
+  await client.createRepo(name);
+  const { repo } = await client.clone(name, new MemoryBackend());
+  for (const [i, files] of versions.entries()) {
+    const view = `work/${i}`;
+    repo.log.fork(view, 'main');
+    for (const [path, content] of Object.entries(files)) {
+      await repo.log.write(view, path, encoder.encode(content), owner);
+    }
+    const heads = [...repo.log.heads(view)];
+    await client.push(name, repo, heads);
+    expect((await client.land(name, repo, heads, 'main')).landed).toBe(true);
+    await client.pull(name, repo, new MemoryBackend(), 'main');
+  }
+}
+
+const file = (n: number): string => `src/file-${String(n).padStart(3, '0')}.ts`;
+
+let ownerHome: string;
+let owner: Identity;
+
+beforeAll(async () => {
+  ownerHome = await newHome('owner');
+  owner = loadIdentity(ownerHome);
+  // 150 files over two versions: 120, then 10 changed and 20 added.
+  const first: Record<string, string> = {};
+  for (let i = 0; i < 120; i += 1) first[file(i)] = `export const v${i} = 1;\n`;
+  const second: Record<string, string> = {};
+  for (let i = 0; i < 10; i += 1) second[file(i)] = `export const v${i} = 2;\n`;
+  for (let i = 120; i < 140; i += 1)
+    second[file(i)] = `export const v${i} = 1;\n`;
+  await source(owner, 'me/big', [first, second]);
+  await source(owner, 'me/small', [{ 'readme.md': '# small\n' }]);
+}, 120_000);
+
+async function login(home: string, hub: FakeHub): Promise<void> {
+  const result = await cli(home, hub, ['login', HUB]);
+  expect(result.err).toEqual([]);
+  expect(result.code).toBe(0);
+}
+
+const uploads = (lines: string[]): string[] =>
+  lines.filter((l) => l.startsWith('uploaded '));
+
+describe('thaddeus hub login', () => {
+  test('prints the code and URL, polls every interval, and writes hub.json', async () => {
+    const home = await newHome('login');
+    const did = loadIdentity(home).did;
+    const hub = await FakeHub.open();
+
+    const result = await cli(home, hub, ['login', HUB]);
+
+    expect(result.err).toEqual([]);
+    expect(result.code).toBe(0);
+    const text = result.out.join('\n');
+    expect(text).toContain(
+      `Open ${HUB}/link?code=${hub.userCode} and enter ${hub.userCode}`
+    );
+    expect(text).toContain(did);
+    // One pending answer, then approval: two waits of `interval` seconds.
+    expect(result.sleeps).toEqual([2000, 2000]);
+    expect(hub.polls).toBe(2);
+    expect(hub.machines).toEqual([hostname()]);
+    expect(result.out.at(-1)).toBe(`linked ${did} to ${EMAIL} on ${HUB}`);
+    // The hub named its service DID, so status and rollback work without a
+    // migrate from this machine first.
+    expect(JSON.parse(readFileSync(hubFile(home), 'utf8'))).toEqual({
+      url: HUB,
+      email: EMAIL,
+      did,
+      service: hub.authority.did,
+    });
+    expect(statSync(hubFile(home)).mode & 0o777).toBe(0o600);
+  });
+
+  test('refuses a hub URL that is not https unless it is local', async () => {
+    const home = await newHome('insecure');
+    const hub = await FakeHub.open();
+
+    const result = await cli(home, hub, ['login', 'http://hub.example.com']);
+
+    expect(result.code).toBe(2);
+    expect(result.err).toEqual([
+      'refusing http://hub.example.com: a hub URL must use https, except on localhost or 127.0.0.1',
+    ]);
+    expect(hub.requests).toBe(0);
+    expect(existsSync(hubFile(home))).toBe(false);
+  });
+
+  test('stops when the code expires', async () => {
+    const home = await newHome('expired');
+    const hub = await FakeHub.open();
+    hub.pendingPolls = Number.POSITIVE_INFINITY;
+    hub.expiresIn = 6;
+
+    const result = await cli(home, hub, ['login', HUB]);
+
+    expect(result.code).toBe(1);
+    expect(result.err).toEqual([
+      'the code expired; run thaddeus hub login again',
+    ]);
+    expect(result.sleeps).toEqual([2000, 2000, 2000]);
+    expect(existsSync(hubFile(home))).toBe(false);
+  });
+
+  test('needs an identity first', async () => {
+    const home = mkdtempSync(join(tmp, 'no-identity-'));
+    const hub = await FakeHub.open();
+
+    const result = await cli(home, hub, ['login', HUB]);
+
+    expect(result.code).toBe(1);
+    expect([...result.out, ...result.err].join('\n')).toContain(
+      'thaddeus identity init'
+    );
+    expect(hub.requests).toBe(0);
+  });
+});
+
+describe('thaddeus hub migrate', () => {
+  test('without a login, migrate, status and rollback stop', async () => {
+    const home = await newHome('anonymous');
+    const hub = await FakeHub.open();
+
+    for (const argv of [
+      ['migrate', KEYLESS, 'me/big', '--to', 'acme/web'],
+      ['status', 'acme/web'],
+      ['rollback', 'acme/web', '--yes'],
+    ]) {
+      const result = await cli(home, hub, argv);
+      expect(result.code).toBe(1);
+      expect(result.err).toEqual([NOT_LOGGED_IN]);
+    }
+    expect(hub.requests).toBe(0);
+  });
+
+  test('uploads in batches of 100 and cuts over', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+
+    const result = await cli(ownerHome, hub, [
+      'migrate',
+      KEYLESS,
+      'me/big',
+      '--to',
+      'acme/web',
+    ]);
+
+    expect(result.err).toEqual([]);
+    expect(result.code).toBe(0);
+    expect(uploads(result.out)).toEqual([
+      'uploaded 100 of 150 files',
+      'uploaded 150 of 150 files',
+    ]);
+    const head = await hub.authority.head('acme', 'web', 'main');
+    expect(head?.version).toBe(2);
+    expect(result.out.at(-1)).toBe('migrated 150 files, cut over at version 2');
+    expect(hub.puts).toBe(150);
+    expect((await hub.status('acme', 'web'))?.state).toBe('cutover');
+    expect(hub.prepared).toEqual([
+      {
+        org: 'acme',
+        repo: 'web',
+        source: { server: KEYLESS, repo: 'me/big' },
+      },
+    ]);
+    // The hub holds the newest content of a changed and an added file.
+    expect(await hub.read(owner, 'acme', 'web', file(3))).toBe(
+      'export const v3 = 2;\n'
+    );
+    expect(await hub.read(owner, 'acme', 'web', file(130))).toBe(
+      'export const v130 = 1;\n'
+    );
+    expect(JSON.parse(readFileSync(hubFile(ownerHome), 'utf8')).service).toBe(
+      hub.authority.did
+    );
+  });
+
+  test('a rerun after the hub dies uploads only the files it lacks', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    hub.dieAfterPuts = 3;
+    const argv = ['migrate', KEYLESS, 'me/big', '--to', 'acme/web'];
+
+    const first = await cli(ownerHome, hub, argv);
+
+    expect(first.code).toBe(1);
+    expect(hub.puts).toBe(3);
+    expect(uploads(first.out)).toEqual([]);
+    expect([...first.out, ...first.err].join('\n')).toContain(
+      'the hub went away'
+    );
+    expect((await hub.status('acme', 'web'))?.state).toBe('importing');
+
+    await hub.restart();
+    hub.dieAfterPuts = undefined;
+    hub.puts = 0;
+    const second = await cli(ownerHome, hub, argv);
+
+    expect(second.err).toEqual([]);
+    expect(second.code).toBe(0);
+    expect(hub.puts).toBe(147);
+    expect(second.out).toContain(
+      'resuming: 3 of 150 files are already on the hub'
+    );
+    expect(uploads(second.out)).toEqual([
+      'uploaded 100 of 147 files',
+      'uploaded 147 of 147 files',
+    ]);
+    expect(second.out.at(-1)).toBe('migrated 150 files, cut over at version 2');
+    expect((await hub.status('acme', 'web'))?.state).toBe('cutover');
+  });
+
+  test('a refusal from the hub prints its message and code', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    // A second hub that never linked this key, behind the same URL.
+    const stranger = await FakeHub.open();
+
+    const result = await cli(ownerHome, stranger, [
+      'migrate',
+      KEYLESS,
+      'me/small',
+      '--to',
+      'acme/small',
+    ]);
+
+    expect(result.code).toBe(1);
+    expect(result.err).toEqual([
+      'refused: this key is not linked to a user (not_linked)',
+    ]);
+  });
+});
+
+describe('thaddeus hub status and rollback', () => {
+  test('rollback asks first unless --yes is passed', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    const migrated = await cli(ownerHome, hub, [
+      'migrate',
+      KEYLESS,
+      'me/small',
+      '--to',
+      'acme/small',
+    ]);
+    expect(migrated.code).toBe(0);
+    expect(migrated.out.at(-1)).toBe('migrated 1 files, cut over at version 1');
+
+    const before = await cli(ownerHome, hub, ['status', 'acme/small']);
+    expect(before.code).toBe(0);
+    expect(before.out.join('\n')).toMatch(
+      /^acme\/small: cut over at \d{4}-\d\d-\d\dT/
+    );
+
+    const declined = await cli(ownerHome, hub, ['rollback', 'acme/small'], {
+      stdin: 'n\n',
+    });
+    expect(declined.code).toBe(1);
+    expect(declined.stdinReads).toBe(1);
+    expect(declined.out.join('\n')).toContain('acme/small');
+    expect(declined.err).toEqual(['rollback cancelled']);
+    expect((await hub.status('acme', 'small'))?.state).toBe('cutover');
+
+    const confirmed = await cli(ownerHome, hub, [
+      'rollback',
+      'acme/small',
+      '--yes',
+    ]);
+    expect(confirmed.err).toEqual([]);
+    expect(confirmed.code).toBe(0);
+    expect(confirmed.stdinReads).toBe(0);
+    expect(confirmed.out.join('\n')).toContain('withdrew acme/small');
+    expect(confirmed.out.join('\n')).toContain('only copy');
+    expect((await hub.status('acme', 'small'))?.state).toBe('rolled_back');
+
+    const after = await cli(ownerHome, hub, ['status', 'acme/small']);
+    expect(after.out.join('\n')).toMatch(/^acme\/small: rolled back at /);
+  });
+
+  test('rollback takes a typed line when the binary can ask one', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    const migrated = await cli(ownerHome, hub, [
+      'migrate',
+      KEYLESS,
+      'me/small',
+      '--to',
+      'acme/small',
+    ]);
+    expect(migrated.code).toBe(0);
+
+    const result = await cli(ownerHome, hub, ['rollback', 'acme/small'], {
+      ask: 'yes',
+    });
+
+    expect(result.err).toEqual([]);
+    expect(result.code).toBe(0);
+    expect(result.stdinReads).toBe(0);
+    expect(result.asked).toHaveLength(1);
+    expect(result.asked[0]).toContain('Withdraw acme/small');
+    expect((await hub.status('acme', 'small'))?.state).toBe('rolled_back');
+  });
+
+  test('status says when a repository has no migration', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    const migrated = await cli(ownerHome, hub, [
+      'migrate',
+      KEYLESS,
+      'me/small',
+      '--to',
+      'acme/small',
+    ]);
+    expect(migrated.code).toBe(0);
+    // A repository the key may read, with nothing moved into it.
+    await hub.grant('acme', 'other', owner.did);
+
+    const result = await cli(ownerHome, hub, ['status', 'acme/other']);
+
+    expect(result.err).toEqual([]);
+    expect(result.code).toBe(0);
+    expect(result.out).toEqual(['acme/other: no migration']);
+  });
+
+  test('after logging out and in again, rollback still works', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    const migrated = await cli(ownerHome, hub, [
+      'migrate',
+      KEYLESS,
+      'me/small',
+      '--to',
+      'acme/small',
+    ]);
+    expect(migrated.code).toBe(0);
+    expect((await cli(ownerHome, hub, ['logout'])).code).toBe(0);
+    await login(ownerHome, hub);
+
+    // The service DID comes with the link, not only from a migrate.
+    const result = await cli(ownerHome, hub, [
+      'rollback',
+      'acme/small',
+      '--yes',
+    ]);
+
+    expect(result.err).toEqual([]);
+    expect(result.code).toBe(0);
+    expect((await hub.status('acme', 'small'))?.state).toBe('rolled_back');
+  });
+});
+
+describe('thaddeus hub logout', () => {
+  test('deletes hub.json and leaves identity.json untouched', async () => {
+    const home = await newHome('logout');
+    const hub = await FakeHub.open();
+    await login(home, hub);
+    const identityBefore = readFileSync(identityPath(home), 'utf8');
+
+    const result = await cli(home, hub, ['logout']);
+
+    expect(result.code).toBe(0);
+    expect(existsSync(hubFile(home))).toBe(false);
+    expect(readFileSync(identityPath(home), 'utf8')).toBe(identityBefore);
+    expect(result.out.join('\n')).toContain(HUB);
+
+    const again = await cli(home, hub, ['logout']);
+    expect(again.code).toBe(0);
+    expect(again.out.join('\n')).toContain('not logged in');
+  });
+});

@@ -3,6 +3,7 @@ import { ready } from '@thaddeus.run/identity';
 import { homedir } from 'node:os';
 
 import { run } from './run';
+import { askOnTerminal } from './triage';
 
 try {
   await ready();
@@ -15,6 +16,7 @@ try {
     cwd: process.cwd(),
     home: homedir(),
     stdin: () => Bun.stdin.text(),
+    ask: askOnTerminal,
   });
 } catch (e) {
   console.error(`error: ${e instanceof Error ? e.message : String(e)}`);

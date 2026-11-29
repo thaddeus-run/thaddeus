@@ -45,6 +45,9 @@ Access & trust
   schedule-reveal <path> --at <ISO>             make committed content public later
   reveal <path>                                 trigger a due public reveal now
 
+Hub
+  hub login|logout|migrate|status|rollback  move a repository into a hub
+
 Support
   triage [--agent claude|codex]   hand a broken setup to your own coding agent
   update [--channel release|nightly] [--check]  install the newest thaddeus build
@@ -101,6 +104,33 @@ export const HELP: Record<string, string> = {
   With no argument, print the current default. --hosted sets the official server
   (https://ams1.thaddeus.run); --clear removes the default. The server is always
   your explicit choice — nothing is pre-filled.`,
+
+  hub: `thaddeus hub login [url]
+thaddeus hub logout
+thaddeus hub migrate <server-url> <source-repo> --to <org>/<repo>
+thaddeus hub status <org>/<repo>
+thaddeus hub rollback <org>/<repo> [--yes]
+
+  Move a repository you own from a keyless server into an organization on a
+  hub, such as ThadHub, and withdraw it again.
+
+  login links this machine's key to your hub account. It prints a code to
+  enter in the browser and waits until you approve it. The URL defaults to
+  https://hub.thaddeus.run and must use https, except on localhost or
+  127.0.0.1. The link is saved in ~/.config/thaddeus/hub.json. logout deletes
+  that file and keeps your identity; the hub keeps the key linked until you
+  remove it there.
+
+  migrate reads and verifies <source-repo> on <server-url>, signs your consent
+  for the hub, uploads every file and cuts the repository over. Files are
+  decrypted on this machine and sent to the hub, which stores them under its
+  own keys. If it stops partway, run it again: it uploads only what the hub
+  does not have yet.
+
+  status prints where a migration stands. rollback asks first (--yes skips
+  the question), then withdraws the repository from the hub. The migration
+  never changed the keyless source, so it is the only copy again. Both need a
+  migrate to this hub from this machine first.`,
 
   update: `thaddeus update [--channel release|nightly] [--check]
 

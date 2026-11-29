@@ -80,6 +80,7 @@ import {
 } from './config';
 import { type FileDiff, fileDiff, isBinary } from './diff';
 import { HELP, USAGE } from './help';
+import { runHub } from './hub';
 import { IdentityMissingError, initIdentity, loadIdentity } from './identity';
 import { runQuery } from './query';
 import { InitConflictError, initRepository } from './repo-init';
@@ -121,6 +122,9 @@ export interface CliEnv {
   signal?: AbortSignal;
   sleep?: WatchSleep;
   stdin?: () => Promise<string>;
+  // Asks one question on the terminal and returns the line typed, for
+  // confirmations. bin.ts injects it; without it a prompt reads stdin.
+  ask?: (question: string) => Promise<string>;
   // The running executable `thaddeus update` replaces; tests point it at a
   // throwaway file. Defaults to process.execPath.
   execPath?: string;
@@ -907,6 +911,17 @@ export async function run(
         out(`default server set to ${url}`);
         return 0;
       }
+      case 'hub':
+        return await runHub(rest, {
+          home: env.home,
+          fetchImpl: env.fetchImpl,
+          out,
+          err,
+          sleep: env.sleep,
+          signal: env.signal,
+          ask: env.ask,
+          stdin: env.stdin ?? readProcessStdin,
+        });
       case 'update': {
         const { values, positionals } = parseArgs({
           args: [...rest],

@@ -40,6 +40,7 @@ server reputation attester is a separate host-security role described below.
 | `reputation export <did> [--output path]`                                | Export a public reputation archive                     |
 | `reputation import <path\|->` / `import --from URL`                      | Import or directly copy your archive                   |
 | `serve [--port 4000] [--data DIR] [--attestation-aws-kms-key-arn ARN]`   | Run a durable server                                   |
+| `hub login\|logout\|migrate\|status\|rollback`                           | Move a repository into a hub                           |
 
 Set a default server with `thaddeus use <url>`, or select one for a command with
 `--server URL`. The explicit positional forms `create <server> <repo>` and
@@ -71,6 +72,28 @@ history, broken link, or a bundle that omits or injects operations.
 Unsigned legacy views fail closed. Their owner can migrate a clean, not-ahead
 working copy with `thaddeus pull --bootstrap-head`; it signs the copy's saved
 base, never the server's raw view pointer or unpublished local heads.
+
+## Move a repository into a hub
+
+```sh
+thaddeus hub login                       # link this machine's key
+thaddeus hub migrate http://localhost:4000 me/notes --to acme/notes
+thaddeus hub status acme/notes
+thaddeus hub rollback acme/notes         # asks first; --yes skips it
+thaddeus hub logout                      # forget the link, keep the identity
+```
+
+`hub login [url]` links your identity's key to an account on a hub (default
+`https://hub.thaddeus.run`; plain http only on `localhost` or `127.0.0.1`). It
+prints a code to approve in the browser and saves the link in
+`~/.config/thaddeus/hub.json`.
+
+`hub migrate` moves a repository you own from a keyless server into an
+organization on the hub. Files are decrypted on your machine and sent to the
+hub, which stores them under its own keys. It prints one line per 100 files; if
+it stops partway, run it again and it sends only the files the hub lacks.
+`hub rollback` withdraws the repository again. The keyless source is never
+changed, so it stays the only copy.
 
 ## Server request limits
 

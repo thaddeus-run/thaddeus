@@ -124,6 +124,9 @@ export interface LinkStart {
 export interface Linked {
   readonly email: string;
   readonly did: string;
+  // The DID of the hub's trusted service, which every credential request
+  // names.
+  readonly service?: string;
 }
 
 const ALL_SCOPES: Scope[] = ['edit', 'execute', 'integrate', 'read', 'review'];
