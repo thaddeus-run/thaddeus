@@ -9,6 +9,7 @@ import handler from '@tanstack/react-start/server-entry';
 
 import type { HubEnv } from './env';
 import { inRequest } from './server/context';
+import { assertSameOrigin, needsSameOrigin } from './server/origin';
 import { testHook } from './server/test-hooks';
 
 export { TenantObject } from './trusted/tenant-object';
@@ -19,6 +20,15 @@ export default {
     env: HubEnv,
     ctx: ExecutionContext
   ): Promise<Response> {
+    const url = new URL(request.url);
+    if (needsSameOrigin(url.pathname)) {
+      try {
+        assertSameOrigin(request, env.HUB_ORIGIN ?? url.origin);
+      } catch (refusal) {
+        if (refusal instanceof Response) return refusal;
+        throw refusal;
+      }
+    }
     return inRequest(env, ctx, request, async () => {
       const hooked = await testHook(request, env);
       if (hooked !== null) return hooked;
