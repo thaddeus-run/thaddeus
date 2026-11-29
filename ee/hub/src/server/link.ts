@@ -3,6 +3,7 @@ import { PublicIdentity, ready } from '@thaddeus.run/identity';
 import { and, eq, gt, isNotNull, isNull, sql } from 'drizzle-orm';
 
 import { tenantOf, unwrap } from '../trusted/client';
+import { serviceSigner } from '../trusted/keys';
 import { db, hubEnv } from './context';
 import { linkedKeys, linkRequests, members, user } from './db/schema';
 import { HubError } from './errors';
@@ -254,7 +255,9 @@ export async function completeLink(body: {
     .select({ email: user.email })
     .from(user)
     .where(eq(user.id, userId));
-  return { email: owner?.email ?? '', did };
+  // The machine names this DID in every credential request it makes.
+  const service = serviceSigner(hubEnv()).did;
+  return { email: owner?.email ?? '', did, service };
 }
 
 /** The machine keys a user linked. */

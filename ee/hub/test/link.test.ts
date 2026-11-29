@@ -6,6 +6,7 @@ import { HubClient, HubRefusal } from '../../../packages/cli/src/hub-client';
 import { type CookieJar, signInByMagicLink } from './support/browser';
 import { type Dev, startDev } from './support/dev';
 import { createOrg, policyOf } from './support/hub';
+import { call } from './support/trusted';
 
 let dev: Dev;
 let alice: CookieJar;
@@ -91,6 +92,7 @@ describe('linking a machine key', () => {
     expect(await hub.completeLink(started.deviceCode)).toEqual({
       email: 'alice@hub.test',
       did: key.did,
+      service: await call<string>(dev, org, 'did'),
     });
     // The key acts for Alice in every organization she belongs to.
     for (const handle of [org, orgB]) {
