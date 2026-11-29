@@ -1,0 +1,160 @@
+import { type ChildProcess, spawn } from 'node:child_process';
+import { createWriteStream, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { join } from 'node:path';
+
+// A running `alchemy dev` for the hub on its own stage and port.
+export interface Dev {
+  readonly base: string;
+  readonly stage: string;
+  readonly log: string;
+  // Stops the dev runtime and starts it again on the same stage and port, so
+  // the Durable Object, R2 and state files on disk are reused.
+  restart(): Promise<void>;
+  // Stops it and deletes the stage's local state.
+  stop(): Promise<void>;
+}
+
+export interface DevOptions {
+  // Whether the stage serves the /__test/ hooks. Defaults to true.
+  readonly hooks?: boolean;
+  // Extra environment for alchemy.run.ts and the Worker.
+  readonly env?: Record<string, string>;
+}
+
+const hubDir = join(import.meta.dir, '../..');
+const alchemyDir = join(hubDir, '.alchemy');
+
+export async function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port =
+        typeof address === 'object' && address !== null ? address.port : 0;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+// Starts `bun alchemy dev` on a fresh stage and waits until /api/health
+// answers. A stage whose name starts with `test` gets the test hooks, which
+// alchemy.run.ts switches on by stage name.
+export async function startDev(options: DevOptions = {}): Promise<Dev> {
+  const hooks = options.hooks ?? true;
+  const stage = `${hooks ? 'test' : 'plain'}-${crypto.randomUUID().slice(0, 8)}`;
+  const port = await freePort();
+  const base = `http://localhost:${port}`;
+  mkdirSync(join(alchemyDir, 'test-logs'), { recursive: true });
+  const log = join(alchemyDir, 'test-logs', `${stage}.log`);
+  let child = await launch(stage, port, log, options.env ?? {});
+  await waitHealthy(base, child, log);
+
+  return {
+    base,
+    stage,
+    log,
+    async restart() {
+      await terminate(child);
+      child = await launch(stage, port, log, options.env ?? {});
+      await waitHealthy(base, child, log);
+    },
+    async stop() {
+      await terminate(child);
+      removeStage(stage);
+    },
+  };
+}
+
+async function launch(
+  stage: string,
+  port: number,
+  log: string,
+  env: Record<string, string>
+): Promise<ChildProcess> {
+  const out = createWriteStream(log, { flags: 'a' });
+  // Its own process group, so stopping it also stops the Vite child and
+  // workerd it starts.
+  const child = spawn('bun', ['alchemy', 'dev', '--stage', stage], {
+    cwd: hubDir,
+    detached: true,
+    env: { ...process.env, ...env, HUB_DEV_PORT: String(port) },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout?.pipe(out);
+  child.stderr?.pipe(out);
+  return child;
+}
+
+async function waitHealthy(
+  base: string,
+  child: ChildProcess,
+  log: string
+): Promise<void> {
+  const deadline = Date.now() + 180_000;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) {
+      throw new Error(`alchemy dev exited with ${child.exitCode}; see ${log}`);
+    }
+    try {
+      const res = await fetch(`${base}/api/health`, {
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (res.ok) return;
+    } catch {
+      // still starting
+    }
+    await Bun.sleep(250);
+  }
+  throw new Error(`alchemy dev did not answer on ${base}; see ${log}`);
+}
+
+async function terminate(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.pid === undefined) return;
+  const exited = new Promise<void>((resolve) =>
+    child.once('exit', () => resolve())
+  );
+  try {
+    process.kill(-child.pid, 'SIGTERM');
+  } catch {
+    return;
+  }
+  const killed = await Promise.race([
+    exited.then(() => true),
+    Bun.sleep(10_000).then(() => false),
+  ]);
+  if (!killed) {
+    try {
+      process.kill(-child.pid, 'SIGKILL');
+    } catch {
+      // already gone
+    }
+    await exited;
+  }
+}
+
+// Deletes what `alchemy dev` wrote for one stage: its state and the local
+// Durable Object and cache directories, which carry the stage in their name.
+function removeStage(stage: string): void {
+  rmSync(join(alchemyDir, 'state', 'ThadHub', stage), {
+    recursive: true,
+    force: true,
+  });
+  for (const dir of [
+    join(alchemyDir, 'local'),
+    join(alchemyDir, 'local', 'cache'),
+  ]) {
+    let names: string[] = [];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (name.includes(`-${stage}-`)) {
+        rmSync(join(dir, name), { recursive: true, force: true });
+      }
+    }
+  }
+}

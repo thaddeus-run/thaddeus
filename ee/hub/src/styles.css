@@ -1,0 +1,56 @@
+@import 'tailwindcss';
+@import '@fontsource/fragment-mono/400.css';
+
+/* Dark mode is a class on <html>, set before paint by the root route. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* The landing's mono Ledger palette: cream paper and near-black ink, one
+ * ink-blue accent and one brick for anything refused. */
+:root {
+  --paper: #f6f3ec;
+  --ink: #17171a;
+  --muted: #6f6b63;
+  --rule: rgb(23 23 26 / 14%);
+  --rule-soft: rgb(23 23 26 / 7%);
+  --surface: #fdfbf6;
+  --accent: #2b3fb5;
+  --refuse: #9a3b2e;
+  --tint: rgb(43 63 181 / 8%);
+  --added: rgb(46 125 50 / 14%);
+  --removed: rgb(154 59 46 / 14%);
+}
+
+.dark {
+  --paper: #141412;
+  --ink: #ece8df;
+  --muted: #8f8a80;
+  --rule: rgb(236 232 223 / 16%);
+  --rule-soft: rgb(236 232 223 / 7%);
+  --surface: #1a1a18;
+  --accent: #9dadff;
+  --refuse: #e08b7b;
+  --tint: rgb(157 173 255 / 12%);
+  --added: rgb(129 199 132 / 16%);
+  --removed: rgb(224 139 123 / 16%);
+}
+
+@theme inline {
+  --color-paper: var(--paper);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-rule: var(--rule);
+  --color-rule-soft: var(--rule-soft);
+  --color-surface: var(--surface);
+  --color-accent: var(--accent);
+  --color-refuse: var(--refuse);
+  --color-tint: var(--tint);
+  --font-mono: 'Fragment Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+html {
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+}

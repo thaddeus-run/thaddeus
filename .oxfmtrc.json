@@ -46,6 +46,7 @@
     ".vercel",
     "apps/*/next-env.d.ts",
     "*.patch",
-    "README"
+    "README",
+    "**/routeTree.gen.ts"
   ]
 }
