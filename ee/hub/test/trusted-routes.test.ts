@@ -288,3 +288,45 @@ test('a name that is no organization is a 404 before any tenant object', async (
     )
   ).toBe('404 not_found');
 });
+
+test('an import in progress keeps its source until it is rolled back', async () => {
+  const hub = new HubClient(dev.base, aliceKey);
+  await hub.prepare(org, 'pend', { server: source.url, repo: 'acme/web' });
+  expect(
+    await refusedWith(
+      hub.prepare(org, 'pend', { server: 'http://other.test', repo: 'x/y' })
+    )
+  ).toBe('409 pending');
+  expect(
+    await refusedWith(
+      hub.prepare(org, 'pend', { server: source.url, repo: 'acme/web' })
+    )
+  ).toBe('ok');
+});
+
+test('a body over the limit is cut off while it streams in', async () => {
+  // Up to 200 MiB with no Content-Length. The hub must stop reading at the
+  // 16 MiB limit and answer, not read everything first.
+  const chunk = new Uint8Array(1024 * 1024);
+  let sent = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (sent >= 200) {
+        controller.close();
+        return;
+      }
+      sent += 1;
+      controller.enqueue(chunk);
+    },
+  });
+  const res = await fetch(
+    `${dev.base}/api/trusted/${org}/web/migrate/put?path=a&content=b`,
+    {
+      method: 'POST',
+      body,
+      keepalive: false,
+    }
+  );
+  expect(res.status).toBe(413);
+  expect(sent).toBeLessThan(100);
+});

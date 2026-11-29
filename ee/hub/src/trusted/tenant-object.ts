@@ -91,6 +91,8 @@ export class TenantObject extends DurableObject<HubEnv> {
   #service: Service | undefined;
   // Added to the clock by the /__test/ clock hook. Always 0 otherwise.
   #clockOffset = 0;
+  // A method the /__test/ fail hook makes throw once, to test recovery.
+  #failNext: string | undefined;
 
   constructor(ctx: DurableObjectState, env: HubEnv) {
     super(ctx, env);
@@ -125,6 +127,7 @@ export class TenantObject extends DurableObject<HubEnv> {
 
   /** Creates this tenant with its first policy, version 0. */
   async createTenant(body: PolicyBody): Promise<Outcome<TenantPolicy>> {
+    this.#maybeFail('createTenant');
     return this.#run(() =>
       this.#svc().authority.createTenant(this.#tenant, body)
     );
@@ -147,6 +150,7 @@ export class TenantObject extends DurableObject<HubEnv> {
     change: PolicyChange,
     proof: Proof
   ): Promise<Outcome<TenantPolicy>> {
+    this.#maybeFail('changePolicy');
     return this.#run(() => {
       this.#mine(change.tenant);
       return this.#svc().authority.changePolicy(change, proof);
@@ -328,6 +332,18 @@ export class TenantObject extends DurableObject<HubEnv> {
   // result as JSON text.
   async testBackend(probe: BackendProbe): Promise<string> {
     return JSON.stringify((await this.#probe(probe)) ?? null);
+  }
+
+  // Test hook: makes the next call to `method` throw, as a failing tenant
+  // would.
+  async testFailNext(method: string): Promise<void> {
+    this.#failNext = method;
+  }
+
+  #maybeFail(method: string): void {
+    if (this.#failNext !== method) return;
+    this.#failNext = undefined;
+    throw new Error(`${method} failed on purpose`);
   }
 
   // Test hook: moves this object's clock, for expiry checks.

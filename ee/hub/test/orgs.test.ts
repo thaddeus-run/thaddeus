@@ -144,4 +144,42 @@ describe('organizations', () => {
       await webDid(dev, await userIdOf(dev, 'carol@hub.test'))
     );
   });
+  test('a tenant that fails while being created leaves the handle free', async () => {
+    const handle = `fail-${crypto.randomUUID().slice(0, 6)}`;
+    await fetch(
+      `${dev.base}/__test/tenant/${handle}/fail?method=createTenant`,
+      { method: 'POST' }
+    );
+    expect((await createOrg(alice, handle)).status).toBe(500);
+    expect((await createOrg(alice, handle)).status).toBe(201);
+  });
+
+  test('a removal that fails partway leaves the member, and a retry finishes it', async () => {
+    const daveId = await userIdOf(dev, 'dave@hub.test');
+    const daveWeb = await webDid(dev, daveId);
+    await fetch(`${dev.base}/__test/tenant/${org}/fail?method=changePolicy`, {
+      method: 'POST',
+    });
+    const failed = await alice.fetch(
+      `/api/orgs/${org}/members/${daveId}/remove`,
+      { method: 'POST' }
+    );
+    expect(failed.status).toBe(500);
+    const listed = JSON.parse(
+      await (await alice.fetch(`/api/orgs/${org}/members`)).text()
+    ) as {
+      members: { userId: string }[];
+    };
+    expect(listed.members.map((m) => m.userId)).toContain(daveId);
+    expect(
+      (
+        await alice.fetch(`/api/orgs/${org}/members/${daveId}/remove`, {
+          method: 'POST',
+        })
+      ).status
+    ).toBe(204);
+    expect(
+      (await policyOf(dev, org)).members.some((m) => m.subject === daveWeb)
+    ).toBe(false);
+  });
 });

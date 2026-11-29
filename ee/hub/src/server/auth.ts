@@ -2,6 +2,7 @@ import { betterAuth } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { genericOAuth, magicLink } from 'better-auth/plugins';
 import { tanstackStartCookies } from 'better-auth/tanstack-start';
+import { eq } from 'drizzle-orm';
 
 import type { HubEnv } from '../env';
 import { db, hubEnv } from './context';
@@ -87,6 +88,21 @@ export function auth() {
           // try to sign in.
           before: async (candidate) =>
             emailAllowed(env, candidate.email) ? { data: candidate } : false,
+        },
+      },
+      session: {
+        create: {
+          // And nobody outside it gets a session, so taking an address off
+          // the list also stops a user who already exists.
+          before: async (candidate) => {
+            const [owner] = await db()
+              .select({ email: user.email })
+              .from(user)
+              .where(eq(user.id, candidate.userId));
+            return owner !== undefined && emailAllowed(env, owner.email)
+              ? { data: candidate }
+              : false;
+          },
         },
       },
     },

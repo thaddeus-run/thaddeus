@@ -107,13 +107,33 @@ export async function boundedBody(
   request: Request,
   limit: number
 ): Promise<Uint8Array> {
-  const declared = Number(request.headers.get('content-length') ?? '0');
-  if (declared > limit) {
-    throw new HubError(413, 'too_large', `the body is over ${limit} bytes`);
+  const tooLarge = () =>
+    new HubError(413, 'too_large', `the body is over ${limit} bytes`);
+  if (Number(request.headers.get('content-length') ?? '0') > limit) {
+    throw tooLarge();
   }
-  const body = new Uint8Array(await request.arrayBuffer());
-  if (body.byteLength > limit) {
-    throw new HubError(413, 'too_large', `the body is over ${limit} bytes`);
+  // Count while reading, so a body without an honest Content-Length is cut
+  // off at the limit instead of being read whole first.
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = request.body?.getReader();
+  if (reader !== undefined) {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        await reader.cancel();
+        throw tooLarge();
+      }
+      chunks.push(value);
+    }
+  }
+  const body = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.byteLength;
   }
   return body;
 }

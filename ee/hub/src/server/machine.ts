@@ -299,6 +299,21 @@ async function prepare(
   if (existing?.cutoverAt != null && existing.withdrawnAt === null) {
     throw new HubError(409, 'exists', `${org}/${repo} is already in ThadHub`);
   }
+  // An import still in progress keeps the source it started from; another
+  // source has to wait until it is rolled back.
+  if (
+    existing !== undefined &&
+    existing.cutoverAt === null &&
+    existing.withdrawnAt === null &&
+    (existing.sourceServer !== body.source.server ||
+      existing.sourceRepo !== body.source.repo)
+  ) {
+    throw new HubError(
+      409,
+      'pending',
+      `${org}/${repo} is being moved in from ${existing.sourceServer} ${existing.sourceRepo}`
+    );
+  }
   const full: Grant = { repo, scopes: ALL_SCOPES, paths: ['**'] };
   const grants = [...member.grants.filter((g) => g.repo !== repo), full];
   await db()

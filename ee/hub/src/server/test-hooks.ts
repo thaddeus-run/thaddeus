@@ -142,6 +142,10 @@ export async function testHook(
     await object.testEvict().catch(() => undefined);
     return new Response('ok');
   }
+  if (area === 'tenant' && op === 'fail' && request.method === 'POST') {
+    await object.testFailNext(url.searchParams.get('method') ?? '');
+    return new Response('ok');
+  }
   if (area === 'tenant' && op === 'clock' && request.method === 'POST') {
     await object.testClock(Number(url.searchParams.get('ms') ?? '0'));
     return new Response('ok');

@@ -115,4 +115,16 @@ describe('sign-in', () => {
       await sql.end();
     }
   });
+  test('an existing user taken off the allowlist cannot sign in', async () => {
+    const sql = postgres(dev.postgres.url, { max: 1 });
+    try {
+      await sql`insert into "user" (id, name, email, email_verified)
+        values (${crypto.randomUUID()}, 'zed', 'zed@hub.test', true)`;
+    } finally {
+      await sql.end();
+    }
+    expect(
+      await sessionOf(await signInByFakeGithub(dev.base, 'zed@hub.test'))
+    ).toBeNull();
+  });
 });

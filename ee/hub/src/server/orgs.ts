@@ -152,9 +152,17 @@ export async function createOrg(
     }
     throw error;
   }
-  const outcome = await tenantOf(hubEnv(), handle).createTenant(
-    derivePolicy([{ admin: true, grants: [], dids: [did] }])
-  );
+  // Any failure here, refused or thrown, removes the rows again, so the
+  // handle is free to try once more.
+  let outcome: Awaited<ReturnType<ReturnType<typeof tenantOf>['createTenant']>>;
+  try {
+    outcome = await tenantOf(hubEnv(), handle).createTenant(
+      derivePolicy([{ admin: true, grants: [], dids: [did] }])
+    );
+  } catch (error) {
+    await db().delete(organizations).where(eq(organizations.handle, handle));
+    throw error;
+  }
   if (!outcome.ok) {
     await db().delete(organizations).where(eq(organizations.handle, handle));
     if (outcome.code === 'tenant_exists') {
@@ -244,9 +252,8 @@ export async function removeMember(
   const target = await membership(org, userId);
   if (target === null) throw notFound();
   if (target.admin) await assertAnotherAdmin(org, userId);
-  await db()
-    .delete(members)
-    .where(and(eq(members.org, org), eq(members.userId, userId)));
+  // Revoke first: if a tenant call fails, the member is still in Postgres and
+  // the admin can simply try again.
   const actor = await webKeyOf(actorId);
   const tenant = tenantOf(hubEnv(), org);
   const service = await tenant.did();
@@ -259,8 +266,19 @@ export async function removeMember(
     };
     unwrap(await tenant.revoke(request, proveRevoke(actor, request)));
   }
+  const [row] = await db()
+    .delete(members)
+    .where(and(eq(members.org, org), eq(members.userId, userId)))
+    .returning();
+  try {
+    await syncPolicy(org, actorId);
+  } catch (error) {
+    // The tenant still lists the member's keys, so keep them a member in
+    // Postgres too, and the removal stays retryable.
+    if (row !== undefined) await db().insert(members).values(row);
+    throw error;
+  }
   await forgetOrgCredentials(org, await sessionIdsOf(userId));
-  await syncPolicy(org, actorId);
 }
 
 // Postgres's error code, which Drizzle keeps on the error or its cause.
