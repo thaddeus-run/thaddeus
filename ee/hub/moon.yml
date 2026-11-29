@@ -16,6 +16,21 @@ tasks:
       persistent: true
       runInCI: 'skip'
 
+  # A local Postgres on 127.0.0.1:54329 for `dev`, with migrations applied.
+  db-up:
+    command: 'bun scripts/db-up.ts'
+    options:
+      cache: false
+      persistent: true
+      runInCI: 'skip'
+
+  # Writes a migration into drizzle/ for schema changes in src/server/db.
+  db-generate:
+    command: 'drizzle-kit generate'
+    options:
+      cache: false
+      runInCI: 'skip'
+
   # The tests start their own `alchemy dev` on a test stage and their own
   # Postgres (test/support/dev.ts), so they need nothing running.
   test:

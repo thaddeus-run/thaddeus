@@ -1,5 +1,9 @@
+import { eq } from 'drizzle-orm';
+
 import type { HubEnv } from '../env';
 import type { BackendProbe } from '../trusted/tenant-object';
+import { db } from './context';
+import { members, organizations, user } from './db/schema';
 
 // Routes under /__test/ that tests use to reach inside the Worker, such as
 // writing straight to a tenant object. They answer only when HUB_TEST_HOOKS
@@ -15,6 +19,9 @@ export async function testHook(
     return null;
   }
   const [area, tenant, op] = url.pathname.split('/').slice(2);
+  if (area === 'db' && tenant === 'roundtrip' && request.method === 'POST') {
+    return Response.json(await dbRoundtrip());
+  }
   if (tenant === undefined) return unknown();
   const object = env.TENANT.getByName(tenant);
 
@@ -90,6 +97,28 @@ const TRUSTED_METHODS = [
   'whoCan',
 ] as const;
 type TrustedMethod = (typeof TRUSTED_METHODS)[number];
+
+// Writes a user, an organization and a membership through the Worker's
+// Hyperdrive binding and reads the membership back.
+async function dbRoundtrip(): Promise<unknown> {
+  const id = crypto.randomUUID();
+  const handle = `org-${id.slice(0, 8)}`;
+  await db()
+    .insert(user)
+    .values({ id, name: 'Probe', email: `${id}@probe.test` });
+  await db()
+    .insert(organizations)
+    .values({ handle, name: 'Probe', createdBy: id });
+  await db()
+    .insert(members)
+    .values({
+      org: handle,
+      userId: id,
+      admin: true,
+      grants: [{ repo: 'app', scopes: ['read'], paths: ['src/**'] }],
+    });
+  return db().select().from(members).where(eq(members.org, handle));
+}
 
 function unknown(): Response {
   return new Response('unknown test hook', { status: 404 });

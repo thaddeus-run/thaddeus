@@ -14,10 +14,11 @@ import type { TenantObject } from './src/trusted/tenant-object';
 // no Cloudflare account is needed. Deploys (THA-47) set HUB_STATE=cloudflare
 // to keep state in a Worker on the account, like the landing does.
 const env = process.env;
+// The product database. The defaults match `moonx hub:db-up`.
 const db = {
   scheme: 'postgres' as const,
   host: env.HUB_DB_HOST ?? 'localhost',
-  port: Number(env.HUB_DB_PORT ?? '5432'),
+  port: Number(env.HUB_DB_PORT ?? '54329'),
   database: env.HUB_DB_NAME ?? 'hub',
   user: env.HUB_DB_USER ?? 'postgres',
   password: Redacted.make(env.HUB_DB_PASSWORD ?? 'postgres'),

@@ -13,8 +13,12 @@
     "@thaddeus.run/migrate": "workspace:*",
     "@thaddeus.run/persist": "workspace:*",
     "@thaddeus.run/store": "workspace:*",
+    "better-auth": "catalog:",
+    "drizzle-orm": "catalog:",
+    "postgres": "catalog:",
     "react": "catalog:",
-    "react-dom": "catalog:"
+    "react-dom": "catalog:",
+    "resend": "catalog:"
   },
   "devDependencies": {
     "@alchemy.run/cloudflare": "catalog:",
@@ -29,7 +33,9 @@
     "@typescript/native-preview": "catalog:",
     "@vitejs/plugin-react": "catalog:hub",
     "alchemy": "catalog:",
+    "drizzle-kit": "catalog:",
     "effect": "catalog:",
+    "embedded-postgres": "catalog:",
     "tailwindcss": "catalog:hub",
     "typescript": "catalog:",
     "vite": "catalog:hub"

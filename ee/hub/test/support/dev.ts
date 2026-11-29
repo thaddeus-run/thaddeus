@@ -1,17 +1,23 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createWriteStream, mkdirSync, readdirSync, rmSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { join } from 'node:path';
+
+import { freePort } from './ports';
+import { startPostgres, type TestPostgres } from './postgres';
+
+export { freePort } from './ports';
 
 // A running `alchemy dev` for the hub on its own stage and port.
 export interface Dev {
   readonly base: string;
   readonly stage: string;
   readonly log: string;
+  // The Postgres behind the Worker's Hyperdrive binding.
+  readonly postgres: TestPostgres;
   // Stops the dev runtime and starts it again on the same stage and port, so
   // the Durable Object, R2 and state files on disk are reused.
   restart(): Promise<void>;
-  // Stops it and deletes the stage's local state.
+  // Stops it and its Postgres, and deletes the stage's local state.
   stop(): Promise<void>;
 }
 
@@ -25,19 +31,6 @@ export interface DevOptions {
 const hubDir = join(import.meta.dir, '../..');
 const alchemyDir = join(hubDir, '.alchemy');
 
-export async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      const port =
-        typeof address === 'object' && address !== null ? address.port : 0;
-      server.close(() => resolve(port));
-    });
-  });
-}
-
 // Starts `bun alchemy dev` on a fresh stage and waits until /api/health
 // answers. A stage whose name starts with `test` gets the test hooks, which
 // alchemy.run.ts switches on by stage name.
@@ -50,9 +43,15 @@ export async function startDev(options: DevOptions = {}): Promise<Dev> {
   const log = join(alchemyDir, 'test-logs', `${stage}.log`);
   // One service seed and root key per stage, reused across restarts so the
   // service keeps its DID and can still unwrap what it wrapped.
+  const pg = await startPostgres();
   const env = {
     HUB_SERVICE_SEED: randomHex(32),
     HUB_ROOT_KEY: randomHex(32),
+    HUB_DB_HOST: '127.0.0.1',
+    HUB_DB_PORT: String(pg.port),
+    HUB_DB_NAME: pg.database,
+    HUB_DB_USER: pg.user,
+    HUB_DB_PASSWORD: pg.password,
     ...options.env,
   };
   let child = await launch(stage, port, log, env);
@@ -62,6 +61,7 @@ export async function startDev(options: DevOptions = {}): Promise<Dev> {
     base,
     stage,
     log,
+    postgres: pg,
     async restart() {
       await terminate(child);
       child = await launch(stage, port, log, env);
@@ -70,6 +70,7 @@ export async function startDev(options: DevOptions = {}): Promise<Dev> {
     async stop() {
       await terminate(child);
       removeStage(stage);
+      await pg.stop();
     },
   };
 }
