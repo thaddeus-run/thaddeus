@@ -1,10 +1,12 @@
-import { eq } from 'drizzle-orm';
+import { count, eq } from 'drizzle-orm';
 
 import type { HubEnv } from '../env';
+import { rootKey } from '../trusted/keys';
 import type { BackendProbe } from '../trusted/tenant-object';
 import { db } from './context';
-import { members, organizations, user } from './db/schema';
+import { members, organizations, user, webKeys } from './db/schema';
 import { MAILBOX } from './email';
+import { forgetWebKeys, webKeyOf } from './web-key';
 
 // Routes under /__test/ that tests use to reach inside the Worker, such as
 // writing straight to a tenant object. They answer only when HUB_TEST_HOOKS
@@ -47,6 +49,9 @@ export async function testHook(
   }
   if (area === 'db' && tenant === 'roundtrip' && request.method === 'POST') {
     return Response.json(await dbRoundtrip());
+  }
+  if (area === 'webkey' && tenant !== undefined && request.method === 'POST') {
+    return Response.json(await webKeyHook(env, tenant, url.searchParams));
   }
   if (tenant === undefined) return unknown();
   const object = env.TENANT.getByName(tenant);
@@ -144,6 +149,101 @@ async function dbRoundtrip(): Promise<unknown> {
       grants: [{ repo: 'app', scopes: ['read'], paths: ['src/**'] }],
     });
   return db().select().from(members).where(eq(members.org, handle));
+}
+
+// Web key checks that have to run inside the Worker, next to the root key.
+async function webKeyHook(
+  env: HubEnv,
+  op: string,
+  params: URLSearchParams
+): Promise<unknown> {
+  const userId = params.get('user') ?? '';
+  if (op === 'users') {
+    const ids = Array.from({ length: Number(params.get('n') ?? '1') }, () =>
+      crypto.randomUUID()
+    );
+    for (const id of ids) {
+      await db()
+        .insert(user)
+        .values({ id, name: 'Probe', email: `${id}@probe.test` });
+    }
+    return ids;
+  }
+  if (op === 'did') {
+    if (params.get('fresh') === '1') forgetWebKeys();
+    return { did: (await webKeyOf(userId)).did };
+  }
+  if (op === 'race') {
+    forgetWebKeys();
+    const keys = await Promise.all(
+      Array.from({ length: Number(params.get('n') ?? '20') }, () =>
+        webKeyOf(userId)
+      )
+    );
+    const [rows] = await db()
+      .select({ n: count() })
+      .from(webKeys)
+      .where(eq(webKeys.userId, userId));
+    return { dids: new Set(keys.map((k) => k.did)).size, rows: rows?.n ?? 0 };
+  }
+  if (op === 'inspect') {
+    const [row] = await db()
+      .select()
+      .from(webKeys)
+      .where(eq(webKeys.userId, userId));
+    if (row === undefined) return null;
+    const seed = await rootKey(env).unwrap(
+      row.wrapped,
+      new TextEncoder().encode(`thaddeus.hub.web-key.v1\0${userId}`)
+    );
+    return {
+      wrappedLength: row.wrapped.byteLength,
+      seedInWrapped: contains(row.wrapped, seed),
+    };
+  }
+  if (op === 'move') {
+    // Copies one user's row over another's, as someone with database access
+    // might, then tries to use it as the second user's key.
+    const to = params.get('to') ?? '';
+    const [row] = await db()
+      .select()
+      .from(webKeys)
+      .where(eq(webKeys.userId, userId));
+    if (row === undefined) return null;
+    // The DID is unique, so the original row moves rather than duplicates,
+    // and it is put back afterwards.
+    await db().delete(webKeys).where(eq(webKeys.userId, to));
+    await db().delete(webKeys).where(eq(webKeys.userId, userId));
+    await db()
+      .insert(webKeys)
+      .values({ ...row, userId: to });
+    forgetWebKeys();
+    let outcome: { unwrapped: boolean; error?: string };
+    try {
+      await webKeyOf(to);
+      outcome = { unwrapped: true };
+    } catch (error) {
+      const code = (error as { code?: unknown }).code;
+      outcome = {
+        unwrapped: false,
+        error: `${String(code)}: ${String(error)}`,
+      };
+    }
+    await db().delete(webKeys).where(eq(webKeys.userId, to));
+    await db().insert(webKeys).values(row);
+    return outcome;
+  }
+  return { error: `unknown web key hook ${op}` };
+}
+
+function contains(haystack: Uint8Array, needle: Uint8Array): boolean {
+  outer: for (let i = 0; i + needle.length <= haystack.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return true;
+  }
+  return false;
 }
 
 function unknown(): Response {
