@@ -6,7 +6,7 @@ let dev: Dev;
 
 beforeAll(async () => {
   dev = await startDev();
-}, 200_000);
+}, 300_000);
 
 afterAll(async () => {
   await dev?.stop();
@@ -25,7 +25,7 @@ test('a tenant object keeps its storage across a dev restart', async () => {
   await dev.restart();
   const res = await fetch(`${dev.base}/__test/tenant/acme/get?k=a`);
   expect(await res.text()).toBe('1');
-}, 200_000);
+}, 300_000);
 
 test('test hooks are absent without HUB_TEST_HOOKS', async () => {
   const plain = await startDev({ hooks: false });
@@ -35,4 +35,4 @@ test('test hooks are absent without HUB_TEST_HOOKS', async () => {
   } finally {
     await plain.stop();
   }
-}, 200_000);
+}, 300_000);

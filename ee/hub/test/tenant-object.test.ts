@@ -77,7 +77,7 @@ beforeAll(async () => {
   stranger = Identity.create();
   dev = await startDev();
   service = await call<string>(dev, acme, 'did');
-}, 200_000);
+}, 300_000);
 
 afterAll(async () => {
   await dev?.stop();
@@ -194,5 +194,5 @@ describe('the tenant object', () => {
     // A fresh credential still works, so the refusal above is the revocation.
     const fresh = value(await issueFor(member)).token;
     expect(codeOf(await use(member, fresh))).toBe('ok');
-  }, 200_000);
+  }, 300_000);
 });

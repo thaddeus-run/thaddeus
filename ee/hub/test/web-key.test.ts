@@ -20,7 +20,7 @@ async function hook<T>(op: string, query: Record<string, string>): Promise<T> {
 beforeAll(async () => {
   dev = await startDev();
   [alice = '', bob = ''] = await hook<string[]>('users', { n: '2' });
-}, 200_000);
+}, 300_000);
 
 afterAll(async () => {
   await dev?.stop();
@@ -90,5 +90,5 @@ describe('web keys', () => {
     expect(
       await hook<{ did: string }>('did', { user: bob, fresh: '1' })
     ).toEqual(before);
-  }, 200_000);
+  }, 300_000);
 });

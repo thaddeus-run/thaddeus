@@ -11,7 +11,7 @@ const tenant = `t${crypto.randomUUID().slice(0, 8)}`;
 
 beforeAll(async () => {
   dev = await startDev();
-}, 200_000);
+}, 300_000);
 
 afterAll(async () => {
   await dev?.stop();
@@ -210,5 +210,5 @@ describe('DurableBackend', () => {
         },
       })
     ).toMatchObject({ status: 'replayed' });
-  }, 200_000);
+  }, 300_000);
 });

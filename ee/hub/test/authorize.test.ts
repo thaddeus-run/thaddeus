@@ -61,7 +61,7 @@ beforeAll(async () => {
   expect((await setMember(alice, org, 'bob@hub.test', readSrc)).status).toBe(
     204
   );
-}, 200_000);
+}, 300_000);
 
 afterAll(async () => {
   await dev?.stop();

@@ -20,6 +20,8 @@
       "@fontsource/fragment-mono": "^5.2.0",
       "@moonrepo/cli": "2.3.3",
       "@noble/hashes": "^1.8.0",
+      "@pierre/diffs": "1.6.4",
+      "@pierre/trees": "1.0.0",
       "@scure/base": "^1.2.4",
       "@tailwindcss/postcss": "4.1.13",
       "@tailwindcss/vite": "4.1.13",

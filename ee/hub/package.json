@@ -6,6 +6,8 @@
   "type": "module",
   "dependencies": {
     "@fontsource/fragment-mono": "catalog:",
+    "@pierre/diffs": "catalog:",
+    "@pierre/trees": "catalog:",
     "@tanstack/react-router": "catalog:",
     "@tanstack/react-start": "catalog:",
     "@thaddeus.run/authority": "workspace:*",

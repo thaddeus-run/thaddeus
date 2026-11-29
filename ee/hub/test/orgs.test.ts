@@ -24,7 +24,7 @@ beforeAll(async () => {
   dev = await startDev();
   alice = await signInByMagicLink(dev.base, 'alice@hub.test');
   aliceWeb = await webDid(dev, (await sessionOf(alice))?.user.id ?? '');
-}, 200_000);
+}, 300_000);
 
 afterAll(async () => {
   await dev?.stop();

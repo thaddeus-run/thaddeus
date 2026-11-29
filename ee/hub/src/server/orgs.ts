@@ -284,6 +284,17 @@ async function assertAnotherAdmin(org: string, userId: string): Promise<void> {
   }
 }
 
+/**
+ * Makes a member's browsers take a fresh credential on their next request,
+ * after their grants changed.
+ */
+export async function refreshCredentials(
+  org: string,
+  userId: string
+): Promise<void> {
+  await forgetOrgCredentials(org, await sessionIdsOf(userId));
+}
+
 /** The ids of a user's live web sessions. */
 async function sessionIdsOf(userId: string): Promise<string[]> {
   const rows = await db()

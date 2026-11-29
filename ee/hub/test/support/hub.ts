@@ -56,3 +56,16 @@ export async function setMember(
 ): Promise<Response> {
   return jar.json(`/api/orgs/${org}/members`, { email, admin, grants });
 }
+
+/** Links a machine key to a user through the test hook. */
+export async function linkKeyByHook(
+  dev: Dev,
+  email: string,
+  did: string
+): Promise<void> {
+  const res = await fetch(`${dev.base}/__test/link-key`, {
+    method: 'POST',
+    body: JSON.stringify({ userId: await userIdOf(dev, email), did }),
+  });
+  if (res.status !== 200) throw new Error(`link-key answered ${res.status}`);
+}

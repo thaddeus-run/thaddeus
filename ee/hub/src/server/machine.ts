@@ -14,7 +14,7 @@ import { type Outcome, type Signed, tenantOf } from '../trusted/client';
 import { db, hubEnv } from './context';
 import { linkedKeys, members, repositories } from './db/schema';
 import { errorResponse, HubError } from './errors';
-import { syncPolicy } from './orgs';
+import { refreshCredentials, syncPolicy } from './orgs';
 import {
   boundedBody,
   PREPARE_DOMAIN,
@@ -312,5 +312,7 @@ async function prepare(
       },
     });
   await syncPolicy(org, linked.userId);
+  // The admin's browsers hold credentials without the new repository.
+  await refreshCredentials(org, linked.userId);
   return record({ service: await tenantOf(hubEnv(), org).did() });
 }

@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from 'node:child_process';
+import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { createWriteStream, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -69,7 +69,14 @@ export async function startDev(options: DevOptions = {}): Promise<Dev> {
     ...options.env,
   };
   let child = await launch(stage, port, log, env);
-  await waitHealthy(base, child, log);
+  try {
+    await waitHealthy(base, child, log);
+  } catch (error) {
+    await terminate(child);
+    removeStage(stage);
+    await pg.stop();
+    throw error;
+  }
 
   return {
     base,
@@ -79,7 +86,12 @@ export async function startDev(options: DevOptions = {}): Promise<Dev> {
     async restart() {
       await terminate(child);
       child = await launch(stage, port, log, env);
-      await waitHealthy(base, child, log);
+      try {
+        await waitHealthy(base, child, log);
+      } catch (error) {
+        await terminate(child);
+        throw error;
+      }
     },
     async stop() {
       await terminate(child);
@@ -102,8 +114,8 @@ async function launch(
   env: Record<string, string>
 ): Promise<ChildProcess> {
   const out = createWriteStream(log, { flags: 'a' });
-  // Its own process group, so stopping it also stops the Vite child and
-  // workerd it starts.
+  // Detached so it does not die with a test's terminal; terminate() stops
+  // it and everything it starts.
   const child = spawn('bun', ['alchemy', 'dev', '--stage', stage], {
     cwd: hubDir,
     detached: true,
@@ -120,14 +132,16 @@ async function waitHealthy(
   child: ChildProcess,
   log: string
 ): Promise<void> {
-  const deadline = Date.now() + 180_000;
+  const deadline = Date.now() + 240_000;
   while (Date.now() < deadline) {
     if (child.exitCode !== null) {
       throw new Error(`alchemy dev exited with ${child.exitCode}; see ${log}`);
     }
     try {
+      // The first request after start loads the whole app through Vite,
+      // which takes tens of seconds; aborting it early would start over.
       const res = await fetch(`${base}/api/health`, {
-        signal: AbortSignal.timeout(5_000),
+        signal: AbortSignal.timeout(150_000),
       });
       if (res.ok) return;
     } catch {
@@ -138,28 +152,59 @@ async function waitHealthy(
   throw new Error(`alchemy dev did not answer on ${base}; see ${log}`);
 }
 
-async function terminate(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.pid === undefined) return;
-  const exited = new Promise<void>((resolve) =>
-    child.once('exit', () => resolve())
-  );
-  try {
-    process.kill(-child.pid, 'SIGTERM');
-  } catch {
-    return;
+// Every process under `pid`, deepest last. Alchemy starts its Vite child and
+// workerd in process groups of their own, so killing the group alone would
+// leave them running; the tree has to be read before anything dies, because
+// orphans are reparented and drop out of it.
+function descendants(pid: number): number[] {
+  const table = spawnSync('ps', ['-eo', 'pid=,ppid='], { encoding: 'utf8' });
+  const children = new Map<number, number[]>();
+  for (const line of table.stdout.split('\n')) {
+    const [child, parent] = line.trim().split(/\s+/).map(Number);
+    if (child === undefined || parent === undefined || Number.isNaN(child))
+      continue;
+    children.set(parent, [...(children.get(parent) ?? []), child]);
   }
-  const killed = await Promise.race([
-    exited.then(() => true),
-    Bun.sleep(10_000).then(() => false),
-  ]);
-  if (!killed) {
+  const out: number[] = [];
+  const walk = (p: number) => {
+    for (const c of children.get(p) ?? []) {
+      out.push(c);
+      walk(c);
+    }
+  };
+  walk(pid);
+  return out;
+}
+
+function signal(pids: readonly number[], name: NodeJS.Signals): void {
+  for (const pid of pids) {
     try {
-      process.kill(-child.pid, 'SIGKILL');
+      process.kill(pid, name);
     } catch {
       // already gone
     }
-    await exited;
   }
+}
+
+// Stops `alchemy dev` and every process it started, waiting until they are
+// gone so the port and the local storage are free again.
+async function terminate(child: ChildProcess): Promise<void> {
+  if (child.pid === undefined) return;
+  const tree = [child.pid, ...descendants(child.pid)];
+  signal(tree, 'SIGTERM');
+  const alive = () =>
+    tree.filter((pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+  const deadline = Date.now() + 10_000;
+  while (alive().length > 0 && Date.now() < deadline) await Bun.sleep(100);
+  signal(alive(), 'SIGKILL');
+  while (alive().length > 0) await Bun.sleep(50);
 }
 
 // Deletes what `alchemy dev` wrote for one stage: its state and the local

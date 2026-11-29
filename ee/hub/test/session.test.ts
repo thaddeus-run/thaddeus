@@ -13,7 +13,7 @@ let dev: Dev;
 
 beforeAll(async () => {
   dev = await startDev();
-}, 200_000);
+}, 300_000);
 
 afterAll(async () => {
   await dev?.stop();
@@ -161,5 +161,5 @@ describe('logout and revocation', () => {
     // The logged-out cookie value, sent again, is still refused.
     if (replayed !== undefined) loggedOut.cookies.set(SESSION_COOKIE, replayed);
     expect(await me(loggedOut)).toBe(401);
-  }, 200_000);
+  }, 300_000);
 });

@@ -22,7 +22,20 @@ export const Route = createRootRoute({
     links: [{ rel: 'stylesheet', href: appCss }],
   }),
   component: RootComponent,
+  // One page for everything a viewer may not see or that does not exist.
+  notFoundComponent: NotFound,
 });
+
+function NotFound(): ReactNode {
+  return (
+    <main className="mx-auto max-w-md px-6 py-16">
+      <h1 className="mb-2 text-lg">Not found</h1>
+      <p className="text-muted">
+        There is nothing here, or nothing you may see.
+      </p>
+    </main>
+  );
+}
 
 function RootComponent(): ReactNode {
   return (

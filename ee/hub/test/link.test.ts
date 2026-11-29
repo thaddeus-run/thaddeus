@@ -67,7 +67,7 @@ beforeAll(async () => {
     (await alice.json('/api/orgs', { handle: org, name: org })).status
   ).toBe(201);
   expect((await createOrg(alice, orgB)).status).toBe(201);
-}, 200_000);
+}, 300_000);
 
 afterAll(async () => {
   await dev?.stop();
@@ -213,7 +213,7 @@ describe('linking a machine key', () => {
     await dev.restart();
     expect(await code(hub.completeLink(used.deviceCode))).toBe('invalid_grant');
     expect(await approve(alice, stale.userCode)).toBe(400);
-  }, 200_000);
+  }, 300_000);
 });
 
 test('link starts are limited to ten a minute per address', async () => {

@@ -54,7 +54,7 @@ beforeAll(async () => {
     { 'src/a.ts': 'export const a = 1;\n', 'README.md': '# web\n' },
     { 'src/a.ts': 'export const a = 2;\n', 'secret/key.txt': 'hunter2\n' },
   ]);
-}, 200_000);
+}, 300_000);
 
 afterAll(async () => {
   await dev?.stop();

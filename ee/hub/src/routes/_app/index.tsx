@@ -50,12 +50,13 @@ function Home(): ReactNode {
               <ul>
                 {o.repositories.map((r) => (
                   <li key={r.name}>
-                    <a
-                      href={`/${o.org}/${r.name}/tree`}
+                    <Link
+                      to="/$org/$repo/tree/$"
+                      params={{ org: o.org, repo: r.name, _splat: '' }}
                       className="text-accent hover:underline"
                     >
                       {o.org}/{r.name}
-                    </a>
+                    </Link>
                   </li>
                 ))}
               </ul>
