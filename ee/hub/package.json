@@ -40,6 +40,7 @@
     "drizzle-kit": "catalog:",
     "effect": "catalog:",
     "embedded-postgres": "catalog:",
+    "playwright": "catalog:",
     "tailwindcss": "catalog:hub",
     "typescript": "catalog:",
     "vite": "catalog:hub"

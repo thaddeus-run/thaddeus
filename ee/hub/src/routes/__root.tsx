@@ -4,7 +4,7 @@ import {
   Outlet,
   Scripts,
 } from '@tanstack/react-router';
-import type { ReactNode } from 'react';
+import { type ReactNode, useEffect } from 'react';
 
 import appCss from '@/styles.css?url';
 
@@ -38,6 +38,11 @@ function NotFound(): ReactNode {
 }
 
 function RootComponent(): ReactNode {
+  // Marks the page once React has taken it over, so browser tests act on a
+  // live page rather than the server's HTML.
+  useEffect(() => {
+    document.documentElement.dataset.hydrated = '1';
+  }, []);
   return (
     <html lang="en" suppressHydrationWarning>
       <head>

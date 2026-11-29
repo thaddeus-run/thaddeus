@@ -12,7 +12,7 @@ import { and, eq } from 'drizzle-orm';
 
 import { type Outcome, type Signed, tenantOf } from '../trusted/client';
 import { db, hubEnv } from './context';
-import { linkedKeys, members, repositories } from './db/schema';
+import { linkedKeys, members, organizations, repositories } from './db/schema';
 import { errorResponse, HubError } from './errors';
 import { refreshCredentials, syncPolicy } from './orgs';
 import {
@@ -79,6 +79,16 @@ function record(value: unknown, status = 200): Response {
   });
 }
 
+// Refuses a name that is not an organization before anything reaches a
+// tenant object, so a request cannot make Cloudflare create one.
+async function requireOrg(org: string): Promise<void> {
+  const [row] = await db()
+    .select({ handle: organizations.handle })
+    .from(organizations)
+    .where(eq(organizations.handle, org));
+  if (row === undefined) throw new HubError(404, 'not_found', 'not found');
+}
+
 /** Runs one machine route and turns a HubError into its response. */
 export async function machineRoute(
   run: () => Promise<Response>
@@ -96,6 +106,7 @@ export async function issueForMachine(
   org: string,
   request: Request
 ): Promise<Response> {
+  await requireOrg(org);
   const body = decodeRecord(await boundedBody(request, 1024 * 1024)) as {
     request?: IssueRequest;
     proof?: Proof;
@@ -124,6 +135,7 @@ export async function migrateStep(
   step: string,
   request: Request
 ): Promise<Response> {
+  await requireOrg(org);
   if (!REPO.test(repo)) throw new HubError(404, 'not_found', 'not found');
   if (step === 'prepare') return prepare(org, repo, request);
   const scope = STEPS[step];

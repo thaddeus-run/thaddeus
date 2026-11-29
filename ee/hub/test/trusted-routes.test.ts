@@ -228,7 +228,12 @@ describe('signed migration routes', () => {
   });
 
   test('a file over 16 MiB is refused with 413', async () => {
-    const hub = new HubClient(dev.base, aliceKey);
+    // The hub answers before reading the whole body and the connection
+    // closes, so this client keeps its own connections out of the pool the
+    // later tests reuse.
+    const hub = new HubClient(dev.base, aliceKey, (request) =>
+      fetch(request, { keepalive: false })
+    );
     const service = await hub.prepare(org, 'web2', {
       server: source.url,
       repo: 'acme/web',
@@ -270,4 +275,16 @@ describe('signed migration routes', () => {
       await sql.end();
     }
   });
+});
+
+test('a name that is no organization is a 404 before any tenant object', async () => {
+  const hub = new HubClient(dev.base, aliceKey);
+  expect(await refusedWith(hub.issue('no-such-org', 'web', 'did:key:zX'))).toBe(
+    '404 not_found'
+  );
+  expect(
+    await refusedWith(
+      hub.migration('no-such-org', 'web', 'thc1.x', 'did:key:zX').status()
+    )
+  ).toBe('404 not_found');
 });

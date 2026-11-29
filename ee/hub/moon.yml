@@ -33,10 +33,13 @@ tasks:
 
   # The tests start their own `alchemy dev` on a test stage and their own
   # Postgres (test/support/dev.ts), so they need nothing running.
+  # The end-to-end matrix compiles the CLI from source, so the CLI's own
+  # dependencies need their dist first.
   test:
     command: 'bun test'
     deps:
       - '^:build'
+      - 'cli:build'
     options:
       cache: false
 
