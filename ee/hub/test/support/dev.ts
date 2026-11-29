@@ -31,7 +31,13 @@ export interface DevOptions {
 const hubDir = join(import.meta.dir, '../..');
 
 // Who may sign in on a test stage unless a test says otherwise.
-export const TEST_EMAILS = ['alice@hub.test', 'bob@hub.test', 'carol@hub.test'];
+export const TEST_EMAILS = [
+  'alice@hub.test',
+  'bob@hub.test',
+  'carol@hub.test',
+  'dave@hub.test',
+  'erin@hub.test',
+];
 const alchemyDir = join(hubDir, '.alchemy');
 
 // Starts `bun alchemy dev` on a fresh stage and waits until /api/health

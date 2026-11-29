@@ -1,0 +1,365 @@
+import {
+  AuthorityError,
+  canonicalGrants,
+  type Grant,
+  proveChangePolicy,
+  proveRevoke,
+  type TenantPolicy,
+} from '@thaddeus.run/authority';
+import { and, eq, inArray } from 'drizzle-orm';
+
+import { tenantOf, TrustedError, unwrap } from '../trusted/client';
+import { emailAllowed } from './auth';
+import { db, hubEnv } from './context';
+import {
+  linkedKeys,
+  members,
+  organizations,
+  repositories,
+  user,
+  webKeys,
+} from './db/schema';
+import { HubError, notFound } from './errors';
+import { derivePolicy, type MemberKeys, samePolicy } from './policy';
+import { webDidOf, webKeyOf } from './web-key';
+
+// An organization handle is the first part of every repository address and
+// the tenant's name, so it is short, lowercase and URL-safe.
+export const HANDLE = /^[a-z0-9][a-z0-9-]{0,38}$/;
+// Handles that would shadow the app's own top-level routes.
+const RESERVED = new Set([
+  'api',
+  'assets',
+  'new',
+  'settings',
+  'sign-in',
+  'link',
+  'keys',
+  'login',
+  'logout',
+  'admin',
+  'help',
+  'static',
+  'src',
+  'node_modules',
+]);
+
+export interface Membership {
+  readonly org: string;
+  readonly name: string;
+  readonly admin: boolean;
+  readonly grants: readonly Grant[];
+}
+
+/** The organizations a user belongs to, with their repositories. */
+export async function myOrganizations(userId: string) {
+  const rows = await db()
+    .select({
+      org: members.org,
+      admin: members.admin,
+      grants: members.grants,
+      name: organizations.name,
+    })
+    .from(members)
+    .innerJoin(organizations, eq(organizations.handle, members.org))
+    .where(eq(members.userId, userId))
+    .orderBy(members.org);
+  const repos =
+    rows.length === 0
+      ? []
+      : await db()
+          .select()
+          .from(repositories)
+          .where(
+            inArray(
+              repositories.org,
+              rows.map((r) => r.org)
+            )
+          )
+          .orderBy(repositories.name);
+  return rows.map((r) => ({
+    ...r,
+    repositories: repos
+      .filter((x) => x.org === r.org && x.withdrawnAt === null)
+      .map((x) => ({ name: x.name, sourceServer: x.sourceServer })),
+  }));
+}
+
+/** The user's membership in an organization, or null. */
+export async function membership(
+  org: string,
+  userId: string
+): Promise<Membership | null> {
+  const [row] = await db()
+    .select({
+      org: members.org,
+      admin: members.admin,
+      grants: members.grants,
+      name: organizations.name,
+    })
+    .from(members)
+    .innerJoin(organizations, eq(organizations.handle, members.org))
+    .where(and(eq(members.org, org), eq(members.userId, userId)));
+  return row ?? null;
+}
+
+// The 404 for anyone outside the organization, 403 for a member who is not
+// an admin.
+async function requireAdmin(org: string, userId: string): Promise<void> {
+  const mine = await membership(org, userId);
+  if (mine === null) throw notFound();
+  if (!mine.admin) {
+    throw new HubError(403, 'not_an_admin', 'only an admin may do this');
+  }
+}
+
+/**
+ * Creates an organization with its creator as the only admin, and the tenant
+ * behind it with a policy naming the creator's web key. If the tenant cannot
+ * be created, the rows are removed again.
+ */
+export async function createOrg(
+  userId: string,
+  handle: string,
+  name: string
+): Promise<void> {
+  if (!HANDLE.test(handle) || RESERVED.has(handle)) {
+    throw new HubError(
+      400,
+      'bad_handle',
+      'a handle is 1 to 39 lowercase letters, digits or dashes, starting with a letter or digit'
+    );
+  }
+  const did = await webDidOf(userId);
+  try {
+    await db().transaction(async (tx) => {
+      await tx.insert(organizations).values({
+        handle,
+        name: name.trim() === '' ? handle : name.trim(),
+        createdBy: userId,
+      });
+      await tx
+        .insert(members)
+        .values({ org: handle, userId, admin: true, grants: [] });
+    });
+  } catch (error) {
+    if (pgCode(error) === '23505') {
+      throw new HubError(409, 'handle_taken', `${handle} is taken`);
+    }
+    throw error;
+  }
+  const outcome = await tenantOf(hubEnv(), handle).createTenant(
+    derivePolicy([{ admin: true, grants: [], dids: [did] }])
+  );
+  if (!outcome.ok) {
+    await db().delete(organizations).where(eq(organizations.handle, handle));
+    if (outcome.code === 'tenant_exists') {
+      throw new HubError(409, 'handle_taken', `${handle} is taken`);
+    }
+    throw new TrustedError(outcome.code, outcome.message);
+  }
+}
+
+export interface MemberInput {
+  readonly email: string;
+  readonly admin: boolean;
+  readonly grants: readonly Grant[];
+}
+
+/**
+ * Adds a member or changes one, by email, then updates the tenant policy. A
+ * person added before their first sign-in gets a user and a web key now, so
+ * the policy can name them; signing in later reaches that same user.
+ */
+export async function setMember(
+  actorId: string,
+  org: string,
+  input: MemberInput
+): Promise<void> {
+  await requireAdmin(org, actorId);
+  let grants: Grant[];
+  try {
+    grants = canonicalGrants(input.grants);
+  } catch (error) {
+    if (error instanceof AuthorityError) {
+      throw new HubError(400, 'bad_grants', error.message);
+    }
+    throw error;
+  }
+  const email = input.email.trim().toLowerCase();
+  if (!emailAllowed(hubEnv(), email)) {
+    throw new HubError(
+      400,
+      'not_allowed',
+      `${email} may not sign in to ThadHub`
+    );
+  }
+  let [target] = await db().select().from(user).where(eq(user.email, email));
+  if (target === undefined) {
+    await db()
+      .insert(user)
+      .values({
+        id: crypto.randomUUID(),
+        name: email.split('@')[0] ?? email,
+        email,
+      })
+      .onConflictDoNothing({ target: user.email });
+    [target] = await db().select().from(user).where(eq(user.email, email));
+  }
+  if (target === undefined)
+    throw new Error(`could not create a user for ${email}`);
+  await webDidOf(target.id);
+  if (!input.admin && target.id === actorId) {
+    await assertAnotherAdmin(org, actorId);
+  }
+  await db()
+    .insert(members)
+    .values({ org, userId: target.id, admin: input.admin, grants })
+    .onConflictDoUpdate({
+      target: [members.org, members.userId],
+      set: { admin: input.admin, grants },
+    });
+  await syncPolicy(org, actorId);
+}
+
+/**
+ * Removes a member: revokes every credential their keys hold in the tenant,
+ * then drops their keys from the policy. An organization always keeps one
+ * admin.
+ */
+export async function removeMember(
+  actorId: string,
+  org: string,
+  userId: string
+): Promise<void> {
+  await requireAdmin(org, actorId);
+  const target = await membership(org, userId);
+  if (target === null) throw notFound();
+  if (target.admin) await assertAnotherAdmin(org, userId);
+  await db()
+    .delete(members)
+    .where(and(eq(members.org, org), eq(members.userId, userId)));
+  const actor = await webKeyOf(actorId);
+  const tenant = tenantOf(hubEnv(), org);
+  const service = await tenant.did();
+  for (const did of await keysOf(userId)) {
+    const request = {
+      service,
+      tenant: org,
+      actor: actor.did,
+      target: { did },
+    };
+    unwrap(await tenant.revoke(request, proveRevoke(actor, request)));
+  }
+  await syncPolicy(org, actorId);
+}
+
+// Postgres's error code, which Drizzle keeps on the error or its cause.
+function pgCode(error: unknown): string | undefined {
+  const own = (error as { code?: unknown }).code;
+  const cause = (error as { cause?: { code?: unknown } }).cause?.code;
+  return typeof own === 'string'
+    ? own
+    : typeof cause === 'string'
+      ? cause
+      : undefined;
+}
+
+async function assertAnotherAdmin(org: string, userId: string): Promise<void> {
+  const admins = await db()
+    .select({ userId: members.userId })
+    .from(members)
+    .where(and(eq(members.org, org), eq(members.admin, true)));
+  if (!admins.some((a) => a.userId !== userId)) {
+    throw new HubError(409, 'last_admin', 'an organization needs an admin');
+  }
+}
+
+/** Every DID that acts for a user: their web key and their machine keys. */
+export async function keysOf(userId: string): Promise<string[]> {
+  const web = await db()
+    .select({ did: webKeys.did })
+    .from(webKeys)
+    .where(eq(webKeys.userId, userId));
+  const linked = await db()
+    .select({ did: linkedKeys.did })
+    .from(linkedKeys)
+    .where(eq(linkedKeys.userId, userId));
+  return [...web, ...linked].map((k) => k.did);
+}
+
+/** The policy an organization's members in Postgres call for. */
+export async function memberPolicy(org: string) {
+  const rows = await db().select().from(members).where(eq(members.org, org));
+  const withKeys: MemberKeys[] = [];
+  for (const row of rows) {
+    withKeys.push({
+      admin: row.admin,
+      grants: row.grants,
+      dids: await keysOf(row.userId),
+    });
+  }
+  return derivePolicy(withKeys);
+}
+
+/**
+ * Brings the tenant's policy in line with Postgres, signed by the acting
+ * admin's web key. Two admins saving at once race on the policy version: the
+ * loser rereads every member, including the winner's change, and tries again,
+ * up to five times.
+ */
+export async function syncPolicy(
+  org: string,
+  actingUserId: string
+): Promise<TenantPolicy> {
+  const tenant = tenantOf(hubEnv(), org);
+  const actor = await webKeyOf(actingUserId);
+  const service = await tenant.did();
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const body = await memberPolicy(org);
+    const current = unwrap(await tenant.policy());
+    if (current === null) throw new Error(`${org} has no tenant`);
+    if (samePolicy(current, body)) return current;
+    const change = {
+      service,
+      tenant: org,
+      admin: actor.did,
+      expectedVersion: current.version,
+      policy: body,
+    };
+    const outcome = await tenant.changePolicy(
+      change,
+      proveChangePolicy(actor, change)
+    );
+    if (outcome.ok) return outcome.value;
+    if (outcome.code !== 'conflict') {
+      throw new TrustedError(outcome.code, outcome.message);
+    }
+  }
+  throw new HubError(409, 'conflict', 'the policy kept changing; try again');
+}
+
+/** An organization's members with their emails, for its admins. */
+export async function listMembers(actorId: string, org: string) {
+  const mine = await membership(org, actorId);
+  // A member who is not an admin sees the same 404 as a stranger.
+  if (mine === null || !mine.admin) throw notFound();
+  const rows = await db()
+    .select({
+      userId: members.userId,
+      admin: members.admin,
+      grants: members.grants,
+      email: user.email,
+      name: user.name,
+    })
+    .from(members)
+    .innerJoin(user, eq(user.id, members.userId))
+    .where(eq(members.org, org))
+    .orderBy(user.email);
+  const repos = await db()
+    .select({ name: repositories.name })
+    .from(repositories)
+    .where(eq(repositories.org, org))
+    .orderBy(repositories.name);
+  return { org, members: rows, repositories: repos.map((r) => r.name) };
+}

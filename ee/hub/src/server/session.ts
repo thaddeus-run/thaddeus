@@ -1,8 +1,10 @@
 import { and, eq } from 'drizzle-orm';
 
+import { TrustedError } from '../trusted/client';
 import { auth, SESSION_COOKIE } from './auth';
 import { currentRequest, db } from './context';
 import { session as sessions } from './db/schema';
+import { errorResponse, HubError, notFound } from './errors';
 
 // A web session ends after an hour without a request.
 export const IDLE_MS = 60 * 60 * 1000;
@@ -119,7 +121,8 @@ export async function listWebSessions(userId: string) {
 
 /**
  * Runs an API handler for a signed-in user, answering 401 when nobody is
- * signed in and passing through any Response the handler throws.
+ * signed in. A HubError becomes its status, and a trusted-service refusal
+ * that means "not yours" becomes the shared 404.
  */
 export async function withWebSession(
   handler: (signedIn: { user: User; session: WebSession }) => Promise<Response>
@@ -128,6 +131,31 @@ export async function withWebSession(
     return await handler(await requireWebSession());
   } catch (error) {
     if (error instanceof Response) return error;
+    if (error instanceof HubError) return errorResponse(error);
+    if (error instanceof TrustedError) {
+      if (NOT_YOURS.has(error.code)) return errorResponse(notFound());
+      return errorResponse(new HubError(500, error.code, error.message));
+    }
     throw error;
+  }
+}
+
+// Refusals that only mean the viewer has no business here.
+const NOT_YOURS = new Set([
+  'not_a_member',
+  'unknown_tenant',
+  'scope_denied',
+  'policy_denied',
+  'revoked',
+  'not_in_evidence',
+  'wrong_state',
+]);
+
+/** Reads a JSON body, answering 400 when it is not JSON. */
+export async function jsonBody<T>(request: Request): Promise<T> {
+  try {
+    return (await request.json()) as T;
+  } catch {
+    throw new HubError(400, 'bad_json', 'the body must be JSON');
   }
 }

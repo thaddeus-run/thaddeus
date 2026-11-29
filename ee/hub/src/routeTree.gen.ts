@@ -12,13 +12,18 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as AppRouteImport } from './routes/_app'
 import { Route as SignInRouteImport } from './routes/sign-in'
 import { Route as AppIndexRouteImport } from './routes/_app/index'
+import { Route as AppNewRouteImport } from './routes/_app/new'
 import { Route as ApiHealthRouteImport } from './routes/api/health'
 import { Route as ApiLogoutRouteImport } from './routes/api/logout'
 import { Route as ApiMeRouteImport } from './routes/api/me'
 import { Route as AppSettingsSessionsRouteImport } from './routes/_app/settings/sessions'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
+import { Route as ApiOrgsIndexRouteImport } from './routes/api/orgs/index'
 import { Route as ApiSessionsIndexRouteImport } from './routes/api/sessions/index'
+import { Route as AppOrgSettingsMembersRouteImport } from './routes/_app/$org/settings/members'
+import { Route as ApiOrgsOrgMembersRouteImport } from './routes/api/orgs/$org/members'
 import { Route as ApiSessionsIdRevokeRouteImport } from './routes/api/sessions/$id.revoke'
+import { Route as ApiOrgsOrgMembersUserIdRemoveRouteImport } from './routes/api/orgs/$org/members.$userId.remove'
 
 const AppRoute = AppRouteImport.update({
   id: '/_app',
@@ -32,6 +37,11 @@ const SignInRoute = SignInRouteImport.update({
 const AppIndexRoute = AppIndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppNewRoute = AppNewRouteImport.update({
+  id: '/new',
+  path: '/new',
   getParentRoute: () => AppRoute,
 } as any)
 const ApiHealthRoute = ApiHealthRouteImport.update({
@@ -59,9 +69,24 @@ const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
   path: '/api/auth/$',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiOrgsIndexRoute = ApiOrgsIndexRouteImport.update({
+  id: '/api/orgs/',
+  path: '/api/orgs/',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiSessionsIndexRoute = ApiSessionsIndexRouteImport.update({
   id: '/api/sessions/',
   path: '/api/sessions/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const AppOrgSettingsMembersRoute = AppOrgSettingsMembersRouteImport.update({
+  id: '/$org/settings/members',
+  path: '/$org/settings/members',
+  getParentRoute: () => AppRoute,
+} as any)
+const ApiOrgsOrgMembersRoute = ApiOrgsOrgMembersRouteImport.update({
+  id: '/api/orgs/$org/members',
+  path: '/api/orgs/$org/members',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiSessionsIdRevokeRoute = ApiSessionsIdRevokeRouteImport.update({
@@ -69,77 +94,113 @@ const ApiSessionsIdRevokeRoute = ApiSessionsIdRevokeRouteImport.update({
   path: '/api/sessions/$id/revoke',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiOrgsOrgMembersUserIdRemoveRoute =
+  ApiOrgsOrgMembersUserIdRemoveRouteImport.update({
+    id: '/$userId/remove',
+    path: '/$userId/remove',
+    getParentRoute: () => ApiOrgsOrgMembersRoute,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
   '/sign-in': typeof SignInRoute
+  '/new': typeof AppNewRoute
   '/api/health': typeof ApiHealthRoute
   '/api/logout': typeof ApiLogoutRoute
   '/api/me': typeof ApiMeRoute
   '/settings/sessions': typeof AppSettingsSessionsRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/orgs/': typeof ApiOrgsIndexRoute
   '/api/sessions/': typeof ApiSessionsIndexRoute
+  '/$org/settings/members': typeof AppOrgSettingsMembersRoute
+  '/api/orgs/$org/members': typeof ApiOrgsOrgMembersRouteWithChildren
   '/api/sessions/$id/revoke': typeof ApiSessionsIdRevokeRoute
+  '/api/orgs/$org/members/$userId/remove': typeof ApiOrgsOrgMembersUserIdRemoveRoute
 }
 export interface FileRoutesByTo {
   '/sign-in': typeof SignInRoute
+  '/new': typeof AppNewRoute
   '/api/health': typeof ApiHealthRoute
   '/api/logout': typeof ApiLogoutRoute
   '/api/me': typeof ApiMeRoute
   '/': typeof AppIndexRoute
   '/settings/sessions': typeof AppSettingsSessionsRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/orgs': typeof ApiOrgsIndexRoute
   '/api/sessions': typeof ApiSessionsIndexRoute
+  '/$org/settings/members': typeof AppOrgSettingsMembersRoute
+  '/api/orgs/$org/members': typeof ApiOrgsOrgMembersRouteWithChildren
   '/api/sessions/$id/revoke': typeof ApiSessionsIdRevokeRoute
+  '/api/orgs/$org/members/$userId/remove': typeof ApiOrgsOrgMembersUserIdRemoveRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/_app': typeof AppRouteWithChildren
   '/sign-in': typeof SignInRoute
+  '/_app/new': typeof AppNewRoute
   '/api/health': typeof ApiHealthRoute
   '/api/logout': typeof ApiLogoutRoute
   '/api/me': typeof ApiMeRoute
   '/_app/': typeof AppIndexRoute
   '/_app/settings/sessions': typeof AppSettingsSessionsRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/orgs/': typeof ApiOrgsIndexRoute
   '/api/sessions/': typeof ApiSessionsIndexRoute
+  '/_app/$org/settings/members': typeof AppOrgSettingsMembersRoute
+  '/api/orgs/$org/members': typeof ApiOrgsOrgMembersRouteWithChildren
   '/api/sessions/$id/revoke': typeof ApiSessionsIdRevokeRoute
+  '/api/orgs/$org/members/$userId/remove': typeof ApiOrgsOrgMembersUserIdRemoveRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | '/'
     | '/sign-in'
+    | '/new'
     | '/api/health'
     | '/api/logout'
     | '/api/me'
     | '/settings/sessions'
     | '/api/auth/$'
+    | '/api/orgs/'
     | '/api/sessions/'
+    | '/$org/settings/members'
+    | '/api/orgs/$org/members'
     | '/api/sessions/$id/revoke'
+    | '/api/orgs/$org/members/$userId/remove'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/sign-in'
+    | '/new'
     | '/api/health'
     | '/api/logout'
     | '/api/me'
     | '/'
     | '/settings/sessions'
     | '/api/auth/$'
+    | '/api/orgs'
     | '/api/sessions'
+    | '/$org/settings/members'
+    | '/api/orgs/$org/members'
     | '/api/sessions/$id/revoke'
+    | '/api/orgs/$org/members/$userId/remove'
   id:
     | '__root__'
     | '/_app'
     | '/sign-in'
+    | '/_app/new'
     | '/api/health'
     | '/api/logout'
     | '/api/me'
     | '/_app/'
     | '/_app/settings/sessions'
     | '/api/auth/$'
+    | '/api/orgs/'
     | '/api/sessions/'
+    | '/_app/$org/settings/members'
+    | '/api/orgs/$org/members'
     | '/api/sessions/$id/revoke'
+    | '/api/orgs/$org/members/$userId/remove'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -149,7 +210,9 @@ export interface RootRouteChildren {
   ApiLogoutRoute: typeof ApiLogoutRoute
   ApiMeRoute: typeof ApiMeRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
+  ApiOrgsIndexRoute: typeof ApiOrgsIndexRoute
   ApiSessionsIndexRoute: typeof ApiSessionsIndexRoute
+  ApiOrgsOrgMembersRoute: typeof ApiOrgsOrgMembersRouteWithChildren
   ApiSessionsIdRevokeRoute: typeof ApiSessionsIdRevokeRoute
 }
 
@@ -174,6 +237,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof AppIndexRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/new': {
+      id: '/_app/new'
+      path: '/new'
+      fullPath: '/new'
+      preLoaderRoute: typeof AppNewRouteImport
       parentRoute: typeof AppRoute
     }
     '/api/health': {
@@ -211,11 +281,32 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiAuthSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/orgs/': {
+      id: '/api/orgs/'
+      path: '/api/orgs'
+      fullPath: '/api/orgs/'
+      preLoaderRoute: typeof ApiOrgsIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/sessions/': {
       id: '/api/sessions/'
       path: '/api/sessions'
       fullPath: '/api/sessions/'
       preLoaderRoute: typeof ApiSessionsIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/_app/$org/settings/members': {
+      id: '/_app/$org/settings/members'
+      path: '/$org/settings/members'
+      fullPath: '/$org/settings/members'
+      preLoaderRoute: typeof AppOrgSettingsMembersRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/api/orgs/$org/members': {
+      id: '/api/orgs/$org/members'
+      path: '/api/orgs/$org/members'
+      fullPath: '/api/orgs/$org/members'
+      preLoaderRoute: typeof ApiOrgsOrgMembersRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/sessions/$id/revoke': {
@@ -225,20 +316,42 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiSessionsIdRevokeRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/orgs/$org/members/$userId/remove': {
+      id: '/api/orgs/$org/members/$userId/remove'
+      path: '/$userId/remove'
+      fullPath: '/api/orgs/$org/members/$userId/remove'
+      preLoaderRoute: typeof ApiOrgsOrgMembersUserIdRemoveRouteImport
+      parentRoute: typeof ApiOrgsOrgMembersRoute
+    }
   }
 }
 
 interface AppRouteChildren {
+  AppNewRoute: typeof AppNewRoute
   AppIndexRoute: typeof AppIndexRoute
   AppSettingsSessionsRoute: typeof AppSettingsSessionsRoute
+  AppOrgSettingsMembersRoute: typeof AppOrgSettingsMembersRoute
 }
 
 const AppRouteChildren: AppRouteChildren = {
+  AppNewRoute: AppNewRoute,
   AppIndexRoute: AppIndexRoute,
   AppSettingsSessionsRoute: AppSettingsSessionsRoute,
+  AppOrgSettingsMembersRoute: AppOrgSettingsMembersRoute,
 }
 
 const AppRouteWithChildren = AppRoute._addFileChildren(AppRouteChildren)
+
+interface ApiOrgsOrgMembersRouteChildren {
+  ApiOrgsOrgMembersUserIdRemoveRoute: typeof ApiOrgsOrgMembersUserIdRemoveRoute
+}
+
+const ApiOrgsOrgMembersRouteChildren: ApiOrgsOrgMembersRouteChildren = {
+  ApiOrgsOrgMembersUserIdRemoveRoute: ApiOrgsOrgMembersUserIdRemoveRoute,
+}
+
+const ApiOrgsOrgMembersRouteWithChildren =
+  ApiOrgsOrgMembersRoute._addFileChildren(ApiOrgsOrgMembersRouteChildren)
 
 const rootRouteChildren: RootRouteChildren = {
   AppRoute: AppRouteWithChildren,
@@ -247,7 +360,9 @@ const rootRouteChildren: RootRouteChildren = {
   ApiLogoutRoute: ApiLogoutRoute,
   ApiMeRoute: ApiMeRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
+  ApiOrgsIndexRoute: ApiOrgsIndexRoute,
   ApiSessionsIndexRoute: ApiSessionsIndexRoute,
+  ApiOrgsOrgMembersRoute: ApiOrgsOrgMembersRouteWithChildren,
   ApiSessionsIdRevokeRoute: ApiSessionsIdRevokeRoute,
 }
 export const routeTree = rootRouteImport
