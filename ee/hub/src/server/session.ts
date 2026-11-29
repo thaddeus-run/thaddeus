@@ -2,6 +2,7 @@ import { and, eq } from 'drizzle-orm';
 
 import { TrustedError } from '../trusted/client';
 import { auth, SESSION_COOKIE } from './auth';
+import { revokeSessionCredentials } from './authorize';
 import { currentRequest, db } from './context';
 import { session as sessions } from './db/schema';
 import { errorResponse, HubError, notFound } from './errors';
@@ -79,10 +80,15 @@ export async function requireWebSession(): Promise<{
 
 /**
  * Ends one web session: deletes its row, so the cookie that names it stops
- * working at once.
+ * working at once, then revokes each session credential it held.
  */
 export async function endWebSession(sessionId: string): Promise<void> {
+  const [row] = await db()
+    .select({ userId: sessions.userId })
+    .from(sessions)
+    .where(eq(sessions.id, sessionId));
   await db().delete(sessions).where(eq(sessions.id, sessionId));
+  if (row !== undefined) await revokeSessionCredentials(row.userId, sessionId);
 }
 
 /** Ends one of a user's web sessions, if it is theirs. */

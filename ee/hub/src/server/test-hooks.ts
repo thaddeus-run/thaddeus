@@ -1,11 +1,14 @@
+import { type Action, proveAction } from '@thaddeus.run/authority';
 import { count, eq } from 'drizzle-orm';
 
 import type { HubEnv } from '../env';
 import { rootKey } from '../trusted/keys';
 import type { BackendProbe } from '../trusted/tenant-object';
+import { authorizeWeb } from './authorize';
 import { db } from './context';
 import { members, organizations, user, webKeys } from './db/schema';
 import { MAILBOX } from './email';
+import { webSession } from './session';
 import { forgetWebKeys, webKeyOf } from './web-key';
 
 // Routes under /__test/ that tests use to reach inside the Worker, such as
@@ -49,6 +52,46 @@ export async function testHook(
   }
   if (area === 'db' && tenant === 'roundtrip' && request.method === 'POST') {
     return Response.json(await dbRoundtrip());
+  }
+  // Signs an action for the browser's session and asks the tenant whether
+  // it may, as a page would before reading.
+  if (
+    area === 'authorize' &&
+    tenant !== undefined &&
+    request.method === 'POST'
+  ) {
+    const signedIn = await webSession();
+    if (signedIn === null)
+      return new Response('sign in first', { status: 401 });
+    const action = await request.json<Omit<Action, 'tenant'>>();
+    try {
+      const signed = await authorizeWeb(signedIn, tenant, action);
+      const outcome = await env.TENANT.getByName(tenant).whoCan(signed);
+      return Response.json({ token: signed.token, outcome });
+    } catch (error) {
+      const status = (error as { status?: unknown }).status;
+      return Response.json({
+        refused: typeof status === 'number' ? status : 500,
+        error: String(error),
+      });
+    }
+  }
+  // Uses a stored credential again with a fresh proof from the user's web
+  // key, as someone who kept the token would.
+  if (area === 'replay' && tenant !== undefined && request.method === 'POST') {
+    const body = await request.json<{
+      userId: string;
+      token: string;
+      action: Omit<Action, 'tenant'>;
+    }>();
+    const key = await webKeyOf(body.userId);
+    const action: Action = { ...body.action, tenant };
+    const outcome = await env.TENANT.getByName(tenant).whoCan({
+      token: body.token,
+      action,
+      proof: proveAction(key, body.token, action),
+    });
+    return Response.json(outcome);
   }
   if (area === 'webkey' && tenant !== undefined && request.method === 'POST') {
     return Response.json(await webKeyHook(env, tenant, url.searchParams));

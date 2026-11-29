@@ -10,12 +10,14 @@ import { and, eq, inArray } from 'drizzle-orm';
 
 import { tenantOf, TrustedError, unwrap } from '../trusted/client';
 import { emailAllowed } from './auth';
+import { forgetOrgCredentials } from './authorize';
 import { db, hubEnv } from './context';
 import {
   linkedKeys,
   members,
   organizations,
   repositories,
+  session as sessions,
   user,
   webKeys,
 } from './db/schema';
@@ -220,6 +222,10 @@ export async function setMember(
       set: { admin: input.admin, grants },
     });
   await syncPolicy(org, actorId);
+  // Their next request gets a credential with the new grants. A narrowed
+  // grant already binds the old one, since every use is checked against the
+  // current policy.
+  await forgetOrgCredentials(org, await sessionIdsOf(target.id));
 }
 
 /**
@@ -251,6 +257,7 @@ export async function removeMember(
     };
     unwrap(await tenant.revoke(request, proveRevoke(actor, request)));
   }
+  await forgetOrgCredentials(org, await sessionIdsOf(userId));
   await syncPolicy(org, actorId);
 }
 
@@ -273,6 +280,15 @@ async function assertAnotherAdmin(org: string, userId: string): Promise<void> {
   if (!admins.some((a) => a.userId !== userId)) {
     throw new HubError(409, 'last_admin', 'an organization needs an admin');
   }
+}
+
+/** The ids of a user's live web sessions. */
+async function sessionIdsOf(userId: string): Promise<string[]> {
+  const rows = await db()
+    .select({ id: sessions.id })
+    .from(sessions)
+    .where(eq(sessions.userId, userId));
+  return rows.map((r) => r.id);
 }
 
 /** Every DID that acts for a user: their web key and their machine keys. */
