@@ -48,7 +48,14 @@ export async function startDev(options: DevOptions = {}): Promise<Dev> {
   const base = `http://localhost:${port}`;
   mkdirSync(join(alchemyDir, 'test-logs'), { recursive: true });
   const log = join(alchemyDir, 'test-logs', `${stage}.log`);
-  let child = await launch(stage, port, log, options.env ?? {});
+  // One service seed and root key per stage, reused across restarts so the
+  // service keeps its DID and can still unwrap what it wrapped.
+  const env = {
+    HUB_SERVICE_SEED: randomHex(32),
+    HUB_ROOT_KEY: randomHex(32),
+    ...options.env,
+  };
+  let child = await launch(stage, port, log, env);
   await waitHealthy(base, child, log);
 
   return {
@@ -57,7 +64,7 @@ export async function startDev(options: DevOptions = {}): Promise<Dev> {
     log,
     async restart() {
       await terminate(child);
-      child = await launch(stage, port, log, options.env ?? {});
+      child = await launch(stage, port, log, env);
       await waitHealthy(base, child, log);
     },
     async stop() {
@@ -65,6 +72,12 @@ export async function startDev(options: DevOptions = {}): Promise<Dev> {
       removeStage(stage);
     },
   };
+}
+
+export function randomHex(bytes: number): string {
+  return Buffer.from(crypto.getRandomValues(new Uint8Array(bytes))).toString(
+    'hex'
+  );
 }
 
 async function launch(

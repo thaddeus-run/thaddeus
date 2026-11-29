@@ -23,6 +23,15 @@ const db = {
   password: Redacted.make(env.HUB_DB_PASSWORD ?? 'postgres'),
 };
 
+// Binds a secret from the environment only when it is set, so a missing one
+// surfaces as the Worker's own startup error that names it.
+function secret(name: string): Record<string, Redacted.Redacted<string>> {
+  const value = env[name];
+  return value === undefined || value === ''
+    ? {}
+    : { [name]: Redacted.make(value) };
+}
+
 export default Alchemy.Stack(
   'ThadHub',
   {
@@ -50,6 +59,10 @@ export default Alchemy.Stack(
         DB: database,
         // Test hook routes exist only on stages whose name starts with test.
         HUB_TEST_HOOKS: stage.startsWith('test') ? '1' : '0',
+        // The service signing seed and the root key, 32 bytes as hex each.
+        // The Worker refuses to start without them (src/trusted/keys.ts).
+        ...secret('HUB_SERVICE_SEED'),
+        ...secret('HUB_ROOT_KEY'),
       },
       dev: {
         port: Number(env.HUB_DEV_PORT ?? '1337'),
