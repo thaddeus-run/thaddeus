@@ -109,9 +109,31 @@ permission level.
 
 **Credential**: A short-lived grant the trusted service signs, bound to one
 holder key, one tenant, and scopes over repositories and paths. Every use is
-signed by the holder and checked against the current policy. A human's
-credential is called a session. _Avoid_: Token or API key, which suggest a
-bearer secret.
+signed by the holder and checked against the current policy. _Avoid_: Token or
+API key, which suggest a bearer secret.
+
+**Session credential**: A credential of kind human, issued for a person's use of
+the trusted service. _Avoid_: Session on its own, which no longer says whether
+the credential or the web session is meant.
+
+**User**: A person's ThadHub profile, reached by signing in. A user can belong
+to several tenants and can link several keys. _Avoid_: Member, which names one
+key in one tenant's policy; account.
+
+**Organization**: The space in ThadHub that owns repositories and decides who
+may do what in them. Its handle is the first part of every repository address,
+and exactly one tenant backs it. _Avoid_: Tenant, which names the isolation unit
+inside the trusted service; workspace, which is where an agent edits.
+
+**Linked key**: A key attached to a user's profile, so that what it does counts
+as that user's. Each machine has its own, and ThadHub keeps one for the user's
+web use. Only the web key's private half is ever held by ThadHub. _Avoid_:
+Identity, which names a single key pair.
+
+**Web session**: ThadHub's record that one browser is signed in as one person,
+from sign-in until logout, expiry or revocation. The browser holds only an
+opaque reference to it. Ending a web session revokes the session credential
+behind it. _Avoid_: Session credential, which the authority issues; login.
 
 **Agent session**: A credential a member issues to an agent key it runs, cut
 from the member's own grants. Revoking the member revokes it. _Avoid_:
