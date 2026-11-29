@@ -40,14 +40,17 @@ export type { Entry, Version } from './history';
 export { ARCHIVE_FORMAT, Migrator, TRUSTED_FORMAT } from './migrator';
 export type {
   Cutover,
+  FileChange,
   FileRef,
   FileUpload,
+  MigratedVersion,
   MigrationPhase,
   MigrationState,
   MigratorOptions,
   Progress,
+  VersionChanges,
 } from './migrator';
 export { buildReport, evidenceDigest, REPORT_FORMAT } from './report';
 export type { Report, ReportVersion } from './report';
-export { Source, transfer } from './source';
-export type { ReadSourceOptions, SourceView } from './source';
+export { boundTarget, Source, transfer, transferTo } from './source';
+export type { MigrationTarget, ReadSourceOptions, SourceView } from './source';

@@ -32,6 +32,26 @@ signatures already on the source.
   records and the files. `verifyArchive` checks it with nothing else at hand,
   and `restoreArchive` writes the original records back into a keyless
   repository store that the owner reads with its own keys.
+- After cutover, `Migrator.tree` and `Migrator.read` serve a view's current
+  head. `versions` lists every version of a view, oldest first, with its
+  revision and the time the service recorded it. Versions use the same numbers
+  as the source's head chain, so version 0 is the empty tree a new repository
+  starts with. `treeAt` and `readAt` read any of those versions, including files
+  a later version deleted. `changes` lists the paths one version changed against
+  the one before, with the content id on each side (`null` where the file is
+  absent). All four need a `read` authorization, refuse a rolled-back repository
+  with `wrong_state` and a version the view does not have with
+  `not_in_evidence`. A path the authorization does not cover is left out, and
+  `changes` counts the changed paths it left out in `hidden`.
+
+`transfer` needs the `Migrator` and the owner's `Authorization` in the same
+process. A client that talks to a hosted service over HTTP has neither, so it
+implements `MigrationTarget` instead: the receiving service's DID, `missing()`
+and `put(file)`. `transferTo(source, owner, target, consent)` runs the same loop
+against any target, and `boundTarget(migrator, authorization)` is the in-process
+target `transfer` uses. Like `transfer`, it checks the consent names the owner
+and `target.service` before it asks the target anything, and a rerun after an
+interruption sends only what `missing()` still reports.
 
 ```ts
 import { Client } from '@thaddeus.run/client';
