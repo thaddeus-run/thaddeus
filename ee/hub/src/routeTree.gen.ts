@@ -23,7 +23,9 @@ import { Route as ApiSessionsIndexRouteImport } from './routes/api/sessions/inde
 import { Route as AppOrgSettingsMembersRouteImport } from './routes/_app/$org/settings/members'
 import { Route as ApiOrgsOrgMembersRouteImport } from './routes/api/orgs/$org/members'
 import { Route as ApiSessionsIdRevokeRouteImport } from './routes/api/sessions/$id.revoke'
+import { Route as ApiTrustedOrgIssueRouteImport } from './routes/api/trusted/$org/issue'
 import { Route as ApiOrgsOrgMembersUserIdRemoveRouteImport } from './routes/api/orgs/$org/members.$userId.remove'
+import { Route as ApiTrustedOrgRepoMigrateStepRouteImport } from './routes/api/trusted/$org/$repo/migrate/$step'
 
 const AppRoute = AppRouteImport.update({
   id: '/_app',
@@ -94,11 +96,22 @@ const ApiSessionsIdRevokeRoute = ApiSessionsIdRevokeRouteImport.update({
   path: '/api/sessions/$id/revoke',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiTrustedOrgIssueRoute = ApiTrustedOrgIssueRouteImport.update({
+  id: '/api/trusted/$org/issue',
+  path: '/api/trusted/$org/issue',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiOrgsOrgMembersUserIdRemoveRoute =
   ApiOrgsOrgMembersUserIdRemoveRouteImport.update({
     id: '/$userId/remove',
     path: '/$userId/remove',
     getParentRoute: () => ApiOrgsOrgMembersRoute,
+  } as any)
+const ApiTrustedOrgRepoMigrateStepRoute =
+  ApiTrustedOrgRepoMigrateStepRouteImport.update({
+    id: '/api/trusted/$org/$repo/migrate/$step',
+    path: '/api/trusted/$org/$repo/migrate/$step',
+    getParentRoute: () => rootRouteImport,
   } as any)
 
 export interface FileRoutesByFullPath {
@@ -115,7 +128,9 @@ export interface FileRoutesByFullPath {
   '/$org/settings/members': typeof AppOrgSettingsMembersRoute
   '/api/orgs/$org/members': typeof ApiOrgsOrgMembersRouteWithChildren
   '/api/sessions/$id/revoke': typeof ApiSessionsIdRevokeRoute
+  '/api/trusted/$org/issue': typeof ApiTrustedOrgIssueRoute
   '/api/orgs/$org/members/$userId/remove': typeof ApiOrgsOrgMembersUserIdRemoveRoute
+  '/api/trusted/$org/$repo/migrate/$step': typeof ApiTrustedOrgRepoMigrateStepRoute
 }
 export interface FileRoutesByTo {
   '/sign-in': typeof SignInRoute
@@ -131,7 +146,9 @@ export interface FileRoutesByTo {
   '/$org/settings/members': typeof AppOrgSettingsMembersRoute
   '/api/orgs/$org/members': typeof ApiOrgsOrgMembersRouteWithChildren
   '/api/sessions/$id/revoke': typeof ApiSessionsIdRevokeRoute
+  '/api/trusted/$org/issue': typeof ApiTrustedOrgIssueRoute
   '/api/orgs/$org/members/$userId/remove': typeof ApiOrgsOrgMembersUserIdRemoveRoute
+  '/api/trusted/$org/$repo/migrate/$step': typeof ApiTrustedOrgRepoMigrateStepRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -149,7 +166,9 @@ export interface FileRoutesById {
   '/_app/$org/settings/members': typeof AppOrgSettingsMembersRoute
   '/api/orgs/$org/members': typeof ApiOrgsOrgMembersRouteWithChildren
   '/api/sessions/$id/revoke': typeof ApiSessionsIdRevokeRoute
+  '/api/trusted/$org/issue': typeof ApiTrustedOrgIssueRoute
   '/api/orgs/$org/members/$userId/remove': typeof ApiOrgsOrgMembersUserIdRemoveRoute
+  '/api/trusted/$org/$repo/migrate/$step': typeof ApiTrustedOrgRepoMigrateStepRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -167,7 +186,9 @@ export interface FileRouteTypes {
     | '/$org/settings/members'
     | '/api/orgs/$org/members'
     | '/api/sessions/$id/revoke'
+    | '/api/trusted/$org/issue'
     | '/api/orgs/$org/members/$userId/remove'
+    | '/api/trusted/$org/$repo/migrate/$step'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/sign-in'
@@ -183,7 +204,9 @@ export interface FileRouteTypes {
     | '/$org/settings/members'
     | '/api/orgs/$org/members'
     | '/api/sessions/$id/revoke'
+    | '/api/trusted/$org/issue'
     | '/api/orgs/$org/members/$userId/remove'
+    | '/api/trusted/$org/$repo/migrate/$step'
   id:
     | '__root__'
     | '/_app'
@@ -200,7 +223,9 @@ export interface FileRouteTypes {
     | '/_app/$org/settings/members'
     | '/api/orgs/$org/members'
     | '/api/sessions/$id/revoke'
+    | '/api/trusted/$org/issue'
     | '/api/orgs/$org/members/$userId/remove'
+    | '/api/trusted/$org/$repo/migrate/$step'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -214,6 +239,8 @@ export interface RootRouteChildren {
   ApiSessionsIndexRoute: typeof ApiSessionsIndexRoute
   ApiOrgsOrgMembersRoute: typeof ApiOrgsOrgMembersRouteWithChildren
   ApiSessionsIdRevokeRoute: typeof ApiSessionsIdRevokeRoute
+  ApiTrustedOrgIssueRoute: typeof ApiTrustedOrgIssueRoute
+  ApiTrustedOrgRepoMigrateStepRoute: typeof ApiTrustedOrgRepoMigrateStepRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -316,12 +343,26 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiSessionsIdRevokeRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/trusted/$org/issue': {
+      id: '/api/trusted/$org/issue'
+      path: '/api/trusted/$org/issue'
+      fullPath: '/api/trusted/$org/issue'
+      preLoaderRoute: typeof ApiTrustedOrgIssueRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/orgs/$org/members/$userId/remove': {
       id: '/api/orgs/$org/members/$userId/remove'
       path: '/$userId/remove'
       fullPath: '/api/orgs/$org/members/$userId/remove'
       preLoaderRoute: typeof ApiOrgsOrgMembersUserIdRemoveRouteImport
       parentRoute: typeof ApiOrgsOrgMembersRoute
+    }
+    '/api/trusted/$org/$repo/migrate/$step': {
+      id: '/api/trusted/$org/$repo/migrate/$step'
+      path: '/api/trusted/$org/$repo/migrate/$step'
+      fullPath: '/api/trusted/$org/$repo/migrate/$step'
+      preLoaderRoute: typeof ApiTrustedOrgRepoMigrateStepRouteImport
+      parentRoute: typeof rootRouteImport
     }
   }
 }
@@ -364,6 +405,8 @@ const rootRouteChildren: RootRouteChildren = {
   ApiSessionsIndexRoute: ApiSessionsIndexRoute,
   ApiOrgsOrgMembersRoute: ApiOrgsOrgMembersRouteWithChildren,
   ApiSessionsIdRevokeRoute: ApiSessionsIdRevokeRoute,
+  ApiTrustedOrgIssueRoute: ApiTrustedOrgIssueRoute,
+  ApiTrustedOrgRepoMigrateStepRoute: ApiTrustedOrgRepoMigrateStepRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

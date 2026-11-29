@@ -1,0 +1,1 @@
+ALTER TABLE "repository" ADD COLUMN "cutover_at" timestamp with time zone;

@@ -151,6 +151,9 @@ export const repositories = pgTable(
     sourceRepo: text('source_repo').notNull(),
     createdBy: text('created_by').notNull(),
     createdAt: time('created_at').notNull().defaultNow(),
+    // Set when the migration cuts over; until then the repository is only
+    // being moved in and is not shown.
+    cutoverAt: time('cutover_at'),
     withdrawnAt: time('withdrawn_at'),
   },
   (t) => [primaryKey({ columns: [t.org, t.name] })]

@@ -1,0 +1,316 @@
+import type {
+  Action,
+  Grant,
+  IssueRequest,
+  Proof,
+  Scope,
+} from '@thaddeus.run/authority';
+import type { HeadRecord } from '@thaddeus.run/log';
+import type { Evidence } from '@thaddeus.run/migrate';
+import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
+import { and, eq } from 'drizzle-orm';
+
+import { type Outcome, type Signed, tenantOf } from '../trusted/client';
+import { db, hubEnv } from './context';
+import { linkedKeys, members, repositories } from './db/schema';
+import { errorResponse, HubError } from './errors';
+import { syncPolicy } from './orgs';
+import {
+  boundedBody,
+  PREPARE_DOMAIN,
+  requestDigest,
+  SIGNATURE_HEADER,
+  signedHeaders,
+  verifyBodySignature,
+} from './signed-request';
+
+// The routes a linked machine calls with its own key: getting a credential,
+// and every step of moving a repository in. No cookie and no Origin rule
+// apply here; every request is signed.
+
+const ALL_SCOPES: Scope[] = ['edit', 'execute', 'integrate', 'read', 'review'];
+// A repository name inside an organization.
+const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+// One file of a migration, as sealed content, is at most this large.
+export const PUT_LIMIT = 16 * 1024 * 1024;
+// Evidence and the other step bodies.
+const BODY_LIMIT = 64 * 1024 * 1024;
+// How far a prepare request's clock may be from ours.
+const PREPARE_SKEW_MS = 5 * 60 * 1000;
+
+const STEPS: Record<string, Scope> = {
+  begin: 'edit',
+  missing: 'edit',
+  put: 'edit',
+  verify: 'read',
+  cutover: 'integrate',
+  rollback: 'integrate',
+  status: 'read',
+};
+
+// How a refusal from the tenant answers a machine.
+function statusFor(code: string): number {
+  if (['not_in_evidence', 'unknown_tenant'].includes(code)) return 404;
+  if (['wrong_state', 'conflict', 'stale_head', 'exists'].includes(code))
+    return 409;
+  if (
+    ['malformed', 'invalid_evidence', 'incomplete', 'unsupported'].includes(
+      code
+    )
+  )
+    return 400;
+  return 403;
+}
+
+function answer<T>(outcome: Outcome<T>, status = 200): Response {
+  if (!outcome.ok) {
+    return errorResponse(
+      new HubError(statusFor(outcome.code), outcome.code, outcome.message)
+    );
+  }
+  return record(outcome.value, status);
+}
+
+// Bodies and answers are store records: JSON that keeps byte arrays intact.
+function record(value: unknown, status = 200): Response {
+  return new Response(new Uint8Array(encodeRecord(value ?? null)), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+/** Runs one machine route and turns a HubError into its response. */
+export async function machineRoute(
+  run: () => Promise<Response>
+): Promise<Response> {
+  try {
+    return await run();
+  } catch (error) {
+    if (error instanceof HubError) return errorResponse(error);
+    throw error;
+  }
+}
+
+/** POST /api/trusted/:org/issue: a credential for a signed issue request. */
+export async function issueForMachine(
+  org: string,
+  request: Request
+): Promise<Response> {
+  const body = decodeRecord(await boundedBody(request, 1024 * 1024)) as {
+    request?: IssueRequest;
+    proof?: Proof;
+  };
+  if (body.request === undefined || body.proof === undefined) {
+    throw new HubError(400, 'malformed', 'the body needs request and proof');
+  }
+  const outcome = await tenantOf(hubEnv(), org).issue(body.request, body.proof);
+  return answer(
+    outcome.ok
+      ? {
+          ok: true,
+          value: {
+            token: outcome.value.token,
+            expiresAt: outcome.value.claims.expiresAt,
+          },
+        }
+      : outcome
+  );
+}
+
+/** POST /api/trusted/:org/:repo/migrate/:step. */
+export async function migrateStep(
+  org: string,
+  repo: string,
+  step: string,
+  request: Request
+): Promise<Response> {
+  if (!REPO.test(repo)) throw new HubError(404, 'not_found', 'not found');
+  if (step === 'prepare') return prepare(org, repo, request);
+  const scope = STEPS[step];
+  if (scope === undefined) throw new HubError(404, 'not_found', 'not found');
+  const body = await boundedBody(
+    request,
+    step === 'put' ? PUT_LIMIT : BODY_LIMIT
+  );
+  const url = new URL(request.url);
+  const { token, proof } = signedHeaders(request);
+  const action: Action = {
+    scope,
+    tenant: org,
+    repo,
+    paths: ['**'],
+    digest: await requestDigest(
+      request.method,
+      url.pathname + url.search,
+      body
+    ),
+  };
+  const signed: Signed = { token, action, proof };
+  const tenant = tenantOf(hubEnv(), org);
+  switch (step) {
+    case 'begin': {
+      const { consent, evidence } = decodeRecord(body) as {
+        consent: string;
+        evidence: Evidence;
+      };
+      return answer(await tenant.migrateBegin(signed, consent, evidence));
+    }
+    case 'missing':
+      return answer(await tenant.migrateMissing(signed));
+    case 'put':
+      return answer(
+        await tenant.migratePut(signed, {
+          path: url.searchParams.get('path') ?? '',
+          contentId: url.searchParams.get('content') ?? '',
+          bytes: body,
+        })
+      );
+    case 'verify':
+      return answer(await tenant.migrateVerify(signed));
+    case 'cutover': {
+      const { latest } = decodeRecord(body) as { latest: HeadRecord[] };
+      const outcome = await tenant.migrateCutover(signed, latest);
+      if (outcome.ok) {
+        await db()
+          .update(repositories)
+          .set({ cutoverAt: new Date(), withdrawnAt: null })
+          .where(and(eq(repositories.org, org), eq(repositories.name, repo)));
+      }
+      return answer(outcome);
+    }
+    case 'rollback': {
+      const outcome = await tenant.migrateRollback(signed);
+      if (outcome.ok) {
+        await db()
+          .update(repositories)
+          .set({ withdrawnAt: new Date() })
+          .where(and(eq(repositories.org, org), eq(repositories.name, repo)));
+      }
+      return answer(outcome);
+    }
+    default:
+      return answer(await tenant.migrateStatus(signed));
+  }
+}
+
+interface PrepareBody {
+  readonly did: string;
+  readonly org: string;
+  readonly repo: string;
+  readonly source: { readonly server: string; readonly repo: string };
+  readonly at: number;
+}
+
+/**
+ * The step before a migration's first credential. The machine's key must be
+ * linked to an admin of the organization. For that admin the repository gets
+ * all five scopes over every path, so the credential the machine asks for
+ * next fits the tenant policy, and the repository is recorded with its
+ * source. Answers with the service DID the consent must name.
+ */
+async function prepare(
+  org: string,
+  repo: string,
+  request: Request
+): Promise<Response> {
+  const bytes = await boundedBody(request, 64 * 1024);
+  let body: PrepareBody;
+  try {
+    body = JSON.parse(new TextDecoder().decode(bytes)) as PrepareBody;
+  } catch {
+    throw new HubError(400, 'malformed', 'the body must be JSON');
+  }
+  if (
+    body.org !== org ||
+    body.repo !== repo ||
+    typeof body.did !== 'string' ||
+    typeof body.source?.server !== 'string' ||
+    typeof body.source.repo !== 'string'
+  ) {
+    throw new HubError(
+      400,
+      'malformed',
+      'the body must name this organization and repository'
+    );
+  }
+  if (
+    typeof body.at !== 'number' ||
+    Math.abs(Date.now() - body.at) > PREPARE_SKEW_MS
+  ) {
+    throw new HubError(
+      403,
+      'stale_proof',
+      'the request is too old or from the future'
+    );
+  }
+  if (
+    !(await verifyBodySignature(
+      PREPARE_DOMAIN,
+      body.did,
+      bytes,
+      request.headers.get(SIGNATURE_HEADER)
+    ))
+  ) {
+    throw new HubError(
+      403,
+      'bad_proof',
+      'the signature does not match the key'
+    );
+  }
+  const [linked] = await db()
+    .select()
+    .from(linkedKeys)
+    .where(eq(linkedKeys.did, body.did));
+  if (linked === undefined) {
+    throw new HubError(
+      403,
+      'not_linked',
+      'this key is not linked to a ThadHub user'
+    );
+  }
+  const [member] = await db()
+    .select()
+    .from(members)
+    .where(and(eq(members.org, org), eq(members.userId, linked.userId)));
+  if (member === undefined) throw new HubError(404, 'not_found', 'not found');
+  if (!member.admin) {
+    throw new HubError(
+      403,
+      'not_an_admin',
+      'only an admin of the organization moves a repository in'
+    );
+  }
+  const [existing] = await db()
+    .select()
+    .from(repositories)
+    .where(and(eq(repositories.org, org), eq(repositories.name, repo)));
+  if (existing?.cutoverAt != null && existing.withdrawnAt === null) {
+    throw new HubError(409, 'exists', `${org}/${repo} is already in ThadHub`);
+  }
+  const full: Grant = { repo, scopes: ALL_SCOPES, paths: ['**'] };
+  const grants = [...member.grants.filter((g) => g.repo !== repo), full];
+  await db()
+    .update(members)
+    .set({ grants })
+    .where(and(eq(members.org, org), eq(members.userId, linked.userId)));
+  await db()
+    .insert(repositories)
+    .values({
+      org,
+      name: repo,
+      sourceServer: body.source.server,
+      sourceRepo: body.source.repo,
+      createdBy: linked.userId,
+    })
+    .onConflictDoUpdate({
+      target: [repositories.org, repositories.name],
+      set: {
+        sourceServer: body.source.server,
+        sourceRepo: body.source.repo,
+        cutoverAt: null,
+        withdrawnAt: null,
+      },
+    });
+  await syncPolicy(org, linked.userId);
+  return record({ service: await tenantOf(hubEnv(), org).did() });
+}

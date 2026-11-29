@@ -1,6 +1,7 @@
 import {
   Authority,
   AuthorityError,
+  type Authorization,
   type Issued,
   type IssueRequest,
   KeyCustody,
@@ -8,9 +9,23 @@ import {
   type PolicyChange,
   type Proof,
   type RevokeRequest,
+  type Scope,
   type TenantPolicy,
 } from '@thaddeus.run/authority';
 import { ready } from '@thaddeus.run/identity';
+import type { HeadRecord } from '@thaddeus.run/log';
+import {
+  type Cutover,
+  type Entry,
+  type Evidence,
+  type FileRef,
+  type MigratedVersion,
+  type MigrationState,
+  Migrator,
+  type Progress,
+  type Report,
+  type VersionChanges,
+} from '@thaddeus.run/migrate';
 import { DurableObject } from 'cloudflare:workers';
 
 import type { HubEnv } from '../env';
@@ -48,7 +63,19 @@ interface Service {
   readonly backend: DurableBackend;
   readonly authority: Authority;
   readonly custody: KeyCustody;
+  readonly migrator: Migrator;
 }
+
+// The scope each migration step needs, over the whole repository.
+const STEP_SCOPE: Record<string, Scope> = {
+  begin: 'edit',
+  missing: 'edit',
+  put: 'edit',
+  verify: 'read',
+  cutover: 'integrate',
+  rollback: 'integrate',
+  status: 'read',
+};
 
 /**
  * One trusted-service tenant: the authority, key custody and storage for one
@@ -86,7 +113,8 @@ export class TenantObject extends DurableObject<HubEnv> {
         backend,
         root: rootKey(env),
       });
-      this.#service = { backend, authority, custody };
+      const migrator = new Migrator({ authority, custody, backend });
+      this.#service = { backend, authority, custody, migrator };
     });
   }
 
@@ -153,6 +181,147 @@ export class TenantObject extends DurableObject<HubEnv> {
       );
       return { allowed: true as const, principal: authorization.principal };
     });
+  }
+
+  // Migration, step by step, each under its own signed authorization. The
+  // routes check that the action names the step's scope over the whole
+  // repository; the authority checks the signature, the credential and the
+  // current policy; the migrator checks the consent and the evidence.
+
+  async migrateBegin(
+    signed: Signed,
+    consent: string,
+    evidence: Evidence
+  ): Promise<Outcome<Progress>> {
+    return this.#step(signed, 'begin', (m, a) => m.begin(a, consent, evidence));
+  }
+
+  async migrateMissing(signed: Signed): Promise<Outcome<FileRef[]>> {
+    return this.#step(signed, 'missing', (m, a) => m.missing(a));
+  }
+
+  async migratePut(
+    signed: Signed,
+    file: { path: string; contentId: string; bytes: Uint8Array }
+  ): Promise<Outcome<'stored' | 'present'>> {
+    return this.#step(signed, 'put', (m, a) => m.put(a, file));
+  }
+
+  async migrateVerify(signed: Signed): Promise<Outcome<Report>> {
+    return this.#step(signed, 'verify', (m, a) => m.verify(a));
+  }
+
+  async migrateCutover(
+    signed: Signed,
+    latest: HeadRecord[]
+  ): Promise<Outcome<Cutover>> {
+    return this.#step(signed, 'cutover', (m, a) => m.cutover(a, latest));
+  }
+
+  async migrateRollback(signed: Signed): Promise<Outcome<MigrationState>> {
+    return this.#step(signed, 'rollback', (m, a) => m.rollback(a));
+  }
+
+  async migrateStatus(signed: Signed): Promise<Outcome<MigrationState | null>> {
+    return this.#step(signed, 'status', (m, a) => m.status(a.tenant, a.repo));
+  }
+
+  // Reads of a cut-over repository, for the file and change pages. The
+  // migrator refuses a repository that is not cut over, so a withdrawn one is
+  // never served.
+
+  async tree(signed: Signed, view: string): Promise<Outcome<Entry[]>> {
+    return this.#read(signed, (m, a) => m.tree(a, view));
+  }
+
+  async read(
+    signed: Signed,
+    view: string,
+    path: string
+  ): Promise<Outcome<Uint8Array>> {
+    return this.#read(signed, (m, a) => m.read(a, view, path));
+  }
+
+  async versions(
+    signed: Signed,
+    view: string
+  ): Promise<Outcome<MigratedVersion[]>> {
+    return this.#read(signed, (m, a) => m.versions(a, view));
+  }
+
+  async treeAt(
+    signed: Signed,
+    view: string,
+    version: number
+  ): Promise<Outcome<Entry[]>> {
+    return this.#read(signed, (m, a) => m.treeAt(a, view, version));
+  }
+
+  async readAt(
+    signed: Signed,
+    view: string,
+    version: number,
+    paths: string[]
+  ): Promise<Outcome<{ path: string; bytes: Uint8Array }[]>> {
+    return this.#read(signed, async (m, a) => {
+      const out: { path: string; bytes: Uint8Array }[] = [];
+      for (const path of paths) {
+        out.push({ path, bytes: await m.readAt(a, view, version, path) });
+      }
+      return out;
+    });
+  }
+
+  async changes(
+    signed: Signed,
+    view: string,
+    version: number
+  ): Promise<Outcome<VersionChanges>> {
+    return this.#read(signed, (m, a) => m.changes(a, view, version));
+  }
+
+  async #step<T>(
+    signed: Signed,
+    step: string,
+    run: (migrator: Migrator, authorization: Authorization) => Promise<T>
+  ): Promise<Outcome<T>> {
+    return this.#run(async () => {
+      const scope = STEP_SCOPE[step];
+      const { action } = signed;
+      if (
+        scope === undefined ||
+        action.scope !== scope ||
+        action.paths.length !== 1 ||
+        action.paths[0] !== '**'
+      ) {
+        throw new AuthorityError(
+          'scope_denied',
+          `${step} needs ${String(scope)} over the whole repository`
+        );
+      }
+      return run(this.#svc().migrator, await this.#authorize(signed));
+    });
+  }
+
+  async #read<T>(
+    signed: Signed,
+    run: (migrator: Migrator, authorization: Authorization) => Promise<T>
+  ): Promise<Outcome<T>> {
+    return this.#run(async () => {
+      if (signed.action.scope !== 'read') {
+        throw new AuthorityError('scope_denied', 'reading needs read');
+      }
+      return run(this.#svc().migrator, await this.#authorize(signed));
+    });
+  }
+
+  async #authorize(signed: Signed): Promise<Authorization> {
+    this.#mine(signed.action.tenant);
+    return this.#svc().authority.authorize(
+      signed.token,
+      signed.action,
+      signed.proof
+    );
   }
 
   // Test hook: runs one backend operation inside the object and returns its

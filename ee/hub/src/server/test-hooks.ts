@@ -6,8 +6,9 @@ import { rootKey } from '../trusted/keys';
 import type { BackendProbe } from '../trusted/tenant-object';
 import { authorizeWeb } from './authorize';
 import { db } from './context';
-import { members, organizations, user, webKeys } from './db/schema';
+import { linkedKeys, members, organizations, user, webKeys } from './db/schema';
 import { MAILBOX } from './email';
+import { syncUserOrgs } from './orgs';
 import { webSession } from './session';
 import { forgetWebKeys, webKeyOf } from './web-key';
 
@@ -92,6 +93,25 @@ export async function testHook(
       proof: proveAction(key, body.token, action),
     });
     return Response.json(outcome);
+  }
+  // Links a machine key to a user without the device flow, for tests of the
+  // routes a linked machine calls.
+  if (area === 'link-key' && request.method === 'POST') {
+    const body = await request.json<{
+      userId: string;
+      did: string;
+      machine?: string;
+    }>();
+    await db()
+      .insert(linkedKeys)
+      .values({
+        did: body.did,
+        userId: body.userId,
+        machine: body.machine ?? 'test',
+      })
+      .onConflictDoNothing();
+    await syncUserOrgs(body.userId);
+    return new Response('ok');
   }
   if (area === 'webkey' && tenant !== undefined && request.method === 'POST') {
     return Response.json(await webKeyHook(env, tenant, url.searchParams));

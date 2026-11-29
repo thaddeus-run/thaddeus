@@ -82,7 +82,9 @@ export async function myOrganizations(userId: string) {
   return rows.map((r) => ({
     ...r,
     repositories: repos
-      .filter((x) => x.org === r.org && x.withdrawnAt === null)
+      .filter(
+        (x) => x.org === r.org && x.cutoverAt !== null && x.withdrawnAt === null
+      )
       .map((x) => ({ name: x.name, sourceServer: x.sourceServer })),
   }));
 }
@@ -353,6 +355,29 @@ export async function syncPolicy(
     }
   }
   throw new HubError(409, 'conflict', 'the policy kept changing; try again');
+}
+
+/**
+ * Brings every organization a user belongs to in line after their keys
+ * changed, signed by the user's own web key where they are an admin and by
+ * another admin's otherwise.
+ */
+export async function syncUserOrgs(userId: string): Promise<void> {
+  const mine = await db()
+    .select({ org: members.org, admin: members.admin })
+    .from(members)
+    .where(eq(members.userId, userId));
+  for (const { org, admin } of mine) {
+    let acting = admin ? userId : undefined;
+    if (acting === undefined) {
+      const [other] = await db()
+        .select({ userId: members.userId })
+        .from(members)
+        .where(and(eq(members.org, org), eq(members.admin, true)));
+      acting = other?.userId;
+    }
+    if (acting !== undefined) await syncPolicy(org, acting);
+  }
 }
 
 /** An organization's members with their emails, for its admins. */
