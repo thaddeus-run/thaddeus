@@ -275,6 +275,28 @@ describe('signed migration routes', () => {
       await sql.end();
     }
   });
+
+  test('a rollback the hub failed to record can be run again', async () => {
+    // As if the tenant rolled back but the hub's own write failed after.
+    const sql = postgres(dev.postgres.url, { max: 1 });
+    try {
+      await sql`update repository set withdrawn_at = null where org = ${org} and name = 'web'`;
+      const hub = new HubClient(dev.base, aliceKey);
+      const service = await hub.prepare(org, 'web2', {
+        server: source.url,
+        repo: 'acme/web',
+      });
+      const token = await hub.issue(org, 'web', service);
+      expect(
+        await refusedWith(hub.migration(org, 'web', token, service).rollback())
+      ).toBe('ok');
+      const [row] = await sql<{ withdrawn_at: Date | null }[]>`
+        select withdrawn_at from repository where org = ${org} and name = 'web'`;
+      expect(row?.withdrawn_at).not.toBeNull();
+    } finally {
+      await sql.end();
+    }
+  });
 });
 
 test('a name that is no organization is a 404 before any tenant object', async () => {
@@ -304,6 +326,38 @@ test('an import in progress keeps its source until it is rolled back', async () 
   ).toBe('ok');
 });
 
+test('of two machines naming different sources at once, one gets the repository', async () => {
+  const other = Identity.create();
+  await link('alice@hub.test', other);
+  const sql = postgres(dev.postgres.url, { max: 1 });
+  try {
+    for (const name of ['race1', 'race2', 'race3']) {
+      const [mine, theirs] = await Promise.all([
+        refusedWith(
+          new HubClient(dev.base, aliceKey).prepare(org, name, {
+            server: source.url,
+            repo: 'acme/web',
+          })
+        ),
+        refusedWith(
+          new HubClient(dev.base, other).prepare(org, name, {
+            server: 'http://other.test',
+            repo: 'x/y',
+          })
+        ),
+      ]);
+      expect([mine, theirs].sort()).toEqual(['409 pending', 'ok']);
+      const [row] = await sql<{ source_server: string }[]>`
+        select source_server from repository where org = ${org} and name = ${name}`;
+      expect(row?.source_server).toBe(
+        mine === 'ok' ? source.url : 'http://other.test'
+      );
+    }
+  } finally {
+    await sql.end();
+  }
+});
+
 test('a body over the limit is cut off while it streams in', async () => {
   // Up to 200 MiB with no Content-Length. The hub must stop reading at the
   // 16 MiB limit and answer, not read everything first.
@@ -327,6 +381,10 @@ test('a body over the limit is cut off while it streams in', async () => {
       keepalive: false,
     }
   );
-  expect(res.status).toBe(413);
+  // The hub answers 413 and closes the upload. Alchemy's dev proxy is still
+  // writing the body then, and sometimes answers 502 itself ("Worker request
+  // failed: write EPIPE"), so either status passes here; what matters is
+  // that reading stopped. test/signed-request.test.ts pins the 413.
+  expect([413, 502]).toContain(res.status);
   expect(sent).toBeLessThan(100);
 });

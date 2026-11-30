@@ -26,8 +26,11 @@ function context(userId: string): Uint8Array {
  */
 export async function webKeyOf(userId: string): Promise<Identity> {
   const now = Date.now();
+  // Expired keys leave memory on the next call from anyone, so the cache
+  // holds only the users seen in the last five minutes.
+  for (const [id, entry] of cache) if (entry.until <= now) cache.delete(id);
   const cached = cache.get(userId);
-  if (cached !== undefined && cached.until > now) return cached.key;
+  if (cached !== undefined) return cached.key;
   await ready();
   const root = rootKey(hubEnv());
   let [row] = await db()
@@ -64,4 +67,13 @@ export async function webDidOf(userId: string): Promise<string> {
 /** Drops unwrapped keys from this isolate's memory. Tests use it. */
 export function forgetWebKeys(): void {
   cache.clear();
+}
+
+/**
+ * How many unwrapped keys this isolate holds, after moving every expiry
+ * `agedMs` earlier as if that much time had passed. Tests use it.
+ */
+export function cachedWebKeys(agedMs = 0): number {
+  for (const entry of cache.values()) entry.until -= agedMs;
+  return cache.size;
 }

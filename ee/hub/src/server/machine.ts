@@ -8,7 +8,7 @@ import type {
 import type { HeadRecord } from '@thaddeus.run/log';
 import type { Evidence } from '@thaddeus.run/migrate';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNotNull, isNull, or } from 'drizzle-orm';
 
 import { type Outcome, type Signed, tenantOf } from '../trusted/client';
 import { db, hubEnv } from './context';
@@ -292,35 +292,12 @@ async function prepare(
       'only an admin of the organization moves a repository in'
     );
   }
-  const [existing] = await db()
-    .select()
-    .from(repositories)
-    .where(and(eq(repositories.org, org), eq(repositories.name, repo)));
-  if (existing?.cutoverAt != null && existing.withdrawnAt === null) {
-    throw new HubError(409, 'exists', `${org}/${repo} is already in ThadHub`);
-  }
-  // An import still in progress keeps the source it started from; another
-  // source has to wait until it is rolled back.
-  if (
-    existing !== undefined &&
-    existing.cutoverAt === null &&
-    existing.withdrawnAt === null &&
-    (existing.sourceServer !== body.source.server ||
-      existing.sourceRepo !== body.source.repo)
-  ) {
-    throw new HubError(
-      409,
-      'pending',
-      `${org}/${repo} is being moved in from ${existing.sourceServer} ${existing.sourceRepo}`
-    );
-  }
-  const full: Grant = { repo, scopes: ALL_SCOPES, paths: ['**'] };
-  const grants = [...member.grants.filter((g) => g.repo !== repo), full];
-  await db()
-    .update(members)
-    .set({ grants })
-    .where(and(eq(members.org, org), eq(members.userId, linked.userId)));
-  await db()
+  // Records the repository and its source in one statement. An existing row
+  // is taken over only when it was withdrawn, or when it is an import still
+  // in progress from this same source. Postgres runs two of these for one
+  // repository one after the other, so of two machines naming different
+  // sources at once, one gets the repository and the other is refused.
+  const reserved = await db()
     .insert(repositories)
     .values({
       org,
@@ -337,7 +314,42 @@ async function prepare(
         cutoverAt: null,
         withdrawnAt: null,
       },
-    });
+      setWhere: or(
+        isNotNull(repositories.withdrawnAt),
+        and(
+          isNull(repositories.cutoverAt),
+          eq(repositories.sourceServer, body.source.server),
+          eq(repositories.sourceRepo, body.source.repo)
+        )
+      ),
+    })
+    .returning({ name: repositories.name });
+  if (reserved.length === 0) {
+    const [existing] = await db()
+      .select()
+      .from(repositories)
+      .where(and(eq(repositories.org, org), eq(repositories.name, repo)));
+    if (existing?.cutoverAt != null) {
+      throw new HubError(409, 'exists', `${org}/${repo} is already in ThadHub`);
+    }
+    // An import still in progress keeps the source it started from; another
+    // source has to wait until it is rolled back.
+    const from =
+      existing === undefined
+        ? ''
+        : ` from ${existing.sourceServer} ${existing.sourceRepo}`;
+    throw new HubError(
+      409,
+      'pending',
+      `${org}/${repo} is being moved in${from}`
+    );
+  }
+  const full: Grant = { repo, scopes: ALL_SCOPES, paths: ['**'] };
+  const grants = [...member.grants.filter((g) => g.repo !== repo), full];
+  await db()
+    .update(members)
+    .set({ grants })
+    .where(and(eq(members.org, org), eq(members.userId, linked.userId)));
   await syncPolicy(org, linked.userId);
   // The admin's browsers hold credentials without the new repository.
   await refreshCredentials(org, linked.userId);

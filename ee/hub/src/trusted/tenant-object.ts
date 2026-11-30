@@ -222,8 +222,15 @@ export class TenantObject extends DurableObject<HubEnv> {
     return this.#step(signed, 'cutover', (m, a) => m.cutover(a, latest));
   }
 
+  // A rollback of a migration that is already rolled back answers with that
+  // state instead of refusing. The hub records a rollback in Postgres after
+  // this call, so if that write failed, running the same rollback again
+  // lets the hub record it.
   async migrateRollback(signed: Signed): Promise<Outcome<MigrationState>> {
-    return this.#step(signed, 'rollback', (m, a) => m.rollback(a));
+    return this.#step(signed, 'rollback', async (m, a) => {
+      const current = await m.status(a.tenant, a.repo);
+      return current?.state === 'rolled_back' ? current : m.rollback(a);
+    });
   }
 
   async migrateStatus(signed: Signed): Promise<Outcome<MigrationState | null>> {

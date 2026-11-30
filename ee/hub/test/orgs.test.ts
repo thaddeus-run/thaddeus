@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import postgres from 'postgres';
 
 import {
   type CookieJar,
@@ -144,6 +145,42 @@ describe('organizations', () => {
       await webDid(dev, await userIdOf(dev, 'carol@hub.test'))
     );
   });
+  test('two admins demoting each other at once leave one admin', async () => {
+    const handle = `duo-${crypto.randomUUID().slice(0, 6)}`;
+    expect((await createOrg(alice, handle)).status).toBe(201);
+    expect(
+      (await setMember(alice, handle, 'carol@hub.test', [], true)).status
+    ).toBe(204);
+    const carol = await signInByMagicLink(dev.base, 'carol@hub.test');
+    const sql = postgres(dev.postgres.url, { max: 1 });
+    try {
+      for (let round = 0; round < 3; round++) {
+        const [byAlice, byCarol] = await Promise.all([
+          setMember(alice, handle, 'carol@hub.test', [], false),
+          setMember(carol, handle, 'alice@hub.test', [], false),
+        ]);
+        const [admins] = await sql<{ n: number }[]>`
+          select count(*)::int as n from member where org = ${handle} and admin`;
+        expect(admins?.n).toBe(1);
+        // One lands, and the other is refused: last_admin, or not_an_admin
+        // when the first finished before the second began.
+        const statuses = [byAlice.status, byCarol.status];
+        expect(statuses.filter((s) => s === 204)).toHaveLength(1);
+        expect([403, 409]).toContain(statuses.find((s) => s !== 204) ?? 0);
+        expect((await policyOf(dev, handle)).admins).toHaveLength(1);
+        const [survivor, other] =
+          byAlice.status === 204
+            ? [alice, 'carol@hub.test']
+            : [carol, 'alice@hub.test'];
+        expect(
+          (await setMember(survivor, handle, other, [], true)).status
+        ).toBe(204);
+      }
+    } finally {
+      await sql.end();
+    }
+  });
+
   test('a tenant that fails while being created leaves the handle free', async () => {
     const handle = `fail-${crypto.randomUUID().slice(0, 6)}`;
     await fetch(

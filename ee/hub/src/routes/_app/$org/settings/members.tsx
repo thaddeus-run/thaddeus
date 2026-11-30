@@ -131,13 +131,15 @@ function MemberRow(props: {
         : [...rest, { repo, scopes, paths: current?.paths ?? ['**'] }]
     );
   }
+  // A blank field stays blank, and saving it is refused: it never turns
+  // into `**`, which would widen the grant to every path.
   function setPaths(repo: string, text: string): void {
     const current = grantFor(repo);
     if (current === undefined) return;
     const paths = text.split(/[\s,]+/).filter((p) => p !== '');
     setGrants([
       ...grants.filter((g) => g.repo !== repo),
-      { ...current, paths: paths.length === 0 ? ['**'] : paths },
+      { ...current, paths },
     ]);
   }
 

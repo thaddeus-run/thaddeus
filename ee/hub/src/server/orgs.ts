@@ -11,7 +11,7 @@ import { and, eq, inArray } from 'drizzle-orm';
 import { tenantOf, TrustedError, unwrap } from '../trusted/client';
 import { emailAllowed } from './auth';
 import { forgetOrgCredentials } from './authorize';
-import { db, hubEnv } from './context';
+import { type Db, db, hubEnv } from './context';
 import {
   linkedKeys,
   members,
@@ -220,17 +220,17 @@ export async function setMember(
   }
   if (target === undefined)
     throw new Error(`could not create a user for ${email}`);
-  await webDidOf(target.id);
-  if (!input.admin && target.id === actorId) {
-    await assertAnotherAdmin(org, actorId);
-  }
-  await db()
-    .insert(members)
-    .values({ org, userId: target.id, admin: input.admin, grants })
-    .onConflictDoUpdate({
-      target: [members.org, members.userId],
-      set: { admin: input.admin, grants },
-    });
+  const targetId = target.id;
+  await webDidOf(targetId);
+  await keepingAnAdmin(org, targetId, !input.admin, async (tx) => {
+    await tx
+      .insert(members)
+      .values({ org, userId: targetId, admin: input.admin, grants })
+      .onConflictDoUpdate({
+        target: [members.org, members.userId],
+        set: { admin: input.admin, grants },
+      });
+  });
   await syncPolicy(org, actorId);
   // Their next request gets a credential with the new grants. A narrowed
   // grant already binds the old one, since every use is checked against the
@@ -251,7 +251,7 @@ export async function removeMember(
   await requireAdmin(org, actorId);
   const target = await membership(org, userId);
   if (target === null) throw notFound();
-  if (target.admin) await assertAnotherAdmin(org, userId);
+  if (target.admin) await assertAnotherAdmin(db(), org, userId);
   // Revoke first: if a tenant call fails, the member is still in Postgres and
   // the admin can simply try again.
   const actor = await webKeyOf(actorId);
@@ -266,10 +266,12 @@ export async function removeMember(
     };
     unwrap(await tenant.revoke(request, proveRevoke(actor, request)));
   }
-  const [row] = await db()
-    .delete(members)
-    .where(and(eq(members.org, org), eq(members.userId, userId)))
-    .returning();
+  const [row] = await keepingAnAdmin(org, userId, target.admin, async (tx) =>
+    tx
+      .delete(members)
+      .where(and(eq(members.org, org), eq(members.userId, userId)))
+      .returning()
+  );
   try {
     await syncPolicy(org, actorId);
   } catch (error) {
@@ -292,14 +294,45 @@ function pgCode(error: unknown): string | undefined {
       : undefined;
 }
 
-async function assertAnotherAdmin(org: string, userId: string): Promise<void> {
-  const admins = await db()
+// A transaction on the hub's database.
+type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
+
+async function assertAnotherAdmin(
+  q: Pick<Db, 'select'>,
+  org: string,
+  userId: string
+): Promise<void> {
+  const admins = await q
     .select({ userId: members.userId })
     .from(members)
     .where(and(eq(members.org, org), eq(members.admin, true)));
   if (!admins.some((a) => a.userId !== userId)) {
     throw new HubError(409, 'last_admin', 'an organization needs an admin');
   }
+}
+
+/**
+ * Runs a change to one member's row that may take admin away from them,
+ * refusing it unless another admin remains. The organization's row is locked
+ * first, so two such changes in one organization run one after the other and
+ * the second sees what the first did: two admins demoting or removing each
+ * other at once leave one of them an admin.
+ */
+async function keepingAnAdmin<T>(
+  org: string,
+  userId: string,
+  losesAdmin: boolean,
+  change: (tx: Tx) => Promise<T>
+): Promise<T> {
+  return db().transaction(async (tx) => {
+    await tx
+      .select({ handle: organizations.handle })
+      .from(organizations)
+      .where(eq(organizations.handle, org))
+      .for('update');
+    if (losesAdmin) await assertAnotherAdmin(tx, org, userId);
+    return change(tx);
+  });
 }
 
 /**

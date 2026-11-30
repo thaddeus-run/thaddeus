@@ -123,4 +123,28 @@ describe('in a browser', () => {
     expect(await bob.getByText('k1').count()).toBe(0);
     await bob.screenshot({ path: join(shots, 'browser-404.png') });
   }, 240_000);
+
+  test('saving a blank path field is refused, and the grant stays as it was', async () => {
+    await open(alice, `/${org}/settings/members`);
+    const row = alice.locator('li', { hasText: 'bob@hub.test' });
+    const paths = row.getByLabel('paths in app');
+    expect(await paths.inputValue()).toBe('src/**');
+    await paths.fill('');
+    await paths.blur();
+    await row.getByRole('button', { name: 'Save' }).click();
+    await alice
+      .getByText('a grant needs at least one path pattern')
+      .waitFor({ timeout: 30_000 });
+    await alice.screenshot({ path: join(shots, 'browser-blank-paths.png') });
+    const res = await alice.request.get(`${dev.base}/api/orgs/${org}/members`);
+    const { members } = (await res.json()) as {
+      members: {
+        email: string;
+        grants: { repo: string; scopes: string[]; paths: string[] }[];
+      }[];
+    };
+    expect(members.find((m) => m.email === 'bob@hub.test')?.grants).toEqual([
+      { repo: 'app', scopes: ['read'], paths: ['src/**'] },
+    ]);
+  }, 120_000);
 });

@@ -278,6 +278,10 @@ export async function listLinkedKeys(userId: string) {
  * each of the user's organizations, then drops it from their policies. A
  * revocation by DID needs an admin's signature, so in an organization where
  * the user is not an admin another admin's web key signs it.
+ *
+ * The key stays linked until every organization has revoked it, and comes
+ * back if a policy update fails, so a removal that fails partway is still
+ * listed and the user can run it again.
  */
 export async function removeLinkedKey(
   userId: string,
@@ -288,11 +292,11 @@ export async function removeLinkedKey(
     .from(linkedKeys)
     .where(and(eq(linkedKeys.did, did), eq(linkedKeys.userId, userId)));
   if (row === undefined) throw new HubError(404, 'not_found', 'not found');
-  await db().delete(linkedKeys).where(eq(linkedKeys.did, did));
   const mine = await db()
     .select({ org: members.org, admin: members.admin })
     .from(members)
     .where(eq(members.userId, userId));
+  const signers: { org: string; adminId: string }[] = [];
   for (const { org, admin } of mine) {
     const [anyAdmin] = admin
       ? [{ userId }]
@@ -300,8 +304,10 @@ export async function removeLinkedKey(
           .select({ userId: members.userId })
           .from(members)
           .where(and(eq(members.org, org), eq(members.admin, true)));
-    if (anyAdmin === undefined) continue;
-    const actor = await webKeyOf(anyAdmin.userId);
+    if (anyAdmin !== undefined) signers.push({ org, adminId: anyAdmin.userId });
+  }
+  for (const { org, adminId } of signers) {
+    const actor = await webKeyOf(adminId);
     const tenant = tenantOf(hubEnv(), org);
     const request = {
       service: await tenant.did(),
@@ -310,6 +316,12 @@ export async function removeLinkedKey(
       target: { did },
     };
     unwrap(await tenant.revoke(request, proveRevoke(actor, request)));
-    await syncPolicy(org, anyAdmin.userId);
+  }
+  await db().delete(linkedKeys).where(eq(linkedKeys.did, did));
+  try {
+    for (const { org, adminId } of signers) await syncPolicy(org, adminId);
+  } catch (error) {
+    await db().insert(linkedKeys).values(row).onConflictDoNothing();
+    throw error;
   }
 }

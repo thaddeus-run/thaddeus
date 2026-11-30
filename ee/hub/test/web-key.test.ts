@@ -84,6 +84,19 @@ describe('web keys', () => {
     ).toStartWith('did:key:z');
   });
 
+  test('an expired key leaves memory on the next call, whoever makes it', async () => {
+    const [dan = '', erin = ''] = await hook<string[]>('users', { n: '2' });
+    await hook('did', { user: dan, fresh: '1' });
+    // Five minutes pass for the cached key, then someone else calls.
+    expect(
+      await hook<{ cached: number }>('cached', { aged: String(5 * 60 * 1000) })
+    ).toEqual({ cached: 1 });
+    await hook('did', { user: erin });
+    expect(await hook<{ cached: number }>('cached', {})).toEqual({
+      cached: 1,
+    });
+  });
+
   test('the key survives a dev restart', async () => {
     const before = await hook<{ did: string }>('did', { user: bob });
     await dev.restart();

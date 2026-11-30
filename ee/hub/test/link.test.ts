@@ -204,6 +204,30 @@ describe('linking a machine key', () => {
     ).toBe('ok');
   });
 
+  test('a key removal that fails partway keeps the key listed, and a retry finishes it', async () => {
+    const key = Identity.create();
+    await linkKey(alice, key, 'flaky laptop');
+    const listed = async () =>
+      (
+        JSON.parse(await (await alice.fetch('/api/keys')).text()) as {
+          did: string;
+        }[]
+      ).map((k) => k.did);
+    const remove = `/api/keys/${encodeURIComponent(key.did)}/remove`;
+    await fetch(`${dev.base}/__test/tenant/${org}/fail?method=changePolicy`, {
+      method: 'POST',
+    });
+    expect((await alice.fetch(remove, { method: 'POST' })).status).toBe(500);
+    expect(await listed()).toContain(key.did);
+    expect((await alice.fetch(remove, { method: 'POST' })).status).toBe(204);
+    expect(await listed()).not.toContain(key.did);
+    for (const handle of [org, orgB]) {
+      expect(JSON.stringify(await policyOf(dev, handle))).not.toContain(
+        key.did
+      );
+    }
+  });
+
   test('used and expired codes stay refused after a dev restart', async () => {
     const key = Identity.create();
     const hub = new HubClient(dev.base, key);

@@ -10,7 +10,7 @@ import { linkedKeys, members, organizations, user, webKeys } from './db/schema';
 import { MAILBOX } from './email';
 import { syncUserOrgs } from './orgs';
 import { webSession } from './session';
-import { forgetWebKeys, webKeyOf } from './web-key';
+import { cachedWebKeys, forgetWebKeys, webKeyOf } from './web-key';
 
 // Routes under /__test/ that tests use to reach inside the Worker, such as
 // writing straight to a tenant object. They answer only when HUB_TEST_HOOKS
@@ -239,6 +239,9 @@ async function webKeyHook(
   if (op === 'did') {
     if (params.get('fresh') === '1') forgetWebKeys();
     return { did: (await webKeyOf(userId)).did };
+  }
+  if (op === 'cached') {
+    return { cached: cachedWebKeys(Number(params.get('aged') ?? '0')) };
   }
   if (op === 'race') {
     forgetWebKeys();
