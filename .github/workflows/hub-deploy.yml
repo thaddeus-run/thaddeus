@@ -41,10 +41,11 @@ jobs:
       name: hub-production
       url: https://hub.thaddeus.run
     steps:
-      - uses: actions/checkout@v4
+      # Both actions are pinned to a commit: this job holds production secrets.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install proto toolchain
-        uses: moonrepo/setup-toolchain@v0
+        uses: moonrepo/setup-toolchain@261c62cb5b0f580c7be7c8cd0f023a2e96756095 # v0.6.4
         with:
           auto-install: true
 
