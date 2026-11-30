@@ -80,6 +80,10 @@ export function auth() {
         path: '/',
       },
       cookies: { session_token: { name: SESSION_COOKIE } },
+      // Cloudflare sets this header to the caller's address. The default,
+      // X-Forwarded-For, can carry addresses the caller chose, and without
+      // an address every caller shares one rate-limit bucket.
+      ipAddress: { ipAddressHeaders: ['cf-connecting-ip'] },
     },
     databaseHooks: {
       user: {

@@ -71,9 +71,15 @@ export function rateLimited(
     if (now - (times.at(-1) ?? 0) >= 60_000) seen.delete(key);
   }
   const recent = (seen.get(ip) ?? []).filter((t) => now - t < 60_000);
+  // A refused start is not recorded, so one address holds at most `limit`
+  // times however hard it calls.
+  if (recent.length >= limit) {
+    seen.set(ip, recent);
+    return true;
+  }
   recent.push(now);
   seen.set(ip, recent);
-  return recent.length > limit;
+  return false;
 }
 
 function origin(): string {

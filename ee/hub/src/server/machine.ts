@@ -355,10 +355,18 @@ async function prepare(
   const isMember = and(eq(members.org, org), eq(members.userId, linked.userId));
   await db().transaction(async (tx) => {
     const [current] = await tx
-      .select({ grants: members.grants })
+      .select({ grants: members.grants, admin: members.admin })
       .from(members)
       .where(isMember)
       .for('update');
+    // An admin demoted since the check above gets no new grants.
+    if (current?.admin !== true) {
+      throw new HubError(
+        403,
+        'not_an_admin',
+        'only an admin of the organization moves a repository in'
+      );
+    }
     const grants = [
       ...(current?.grants ?? []).filter((g) => g.repo !== repo),
       full,

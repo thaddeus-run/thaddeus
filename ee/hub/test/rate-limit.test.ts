@@ -17,3 +17,10 @@ test('an address over ten starts a minute is limited', () => {
   }
   expect(rateLimited(seen, '203.0.113.9', 10, 10)).toBe(true);
 });
+
+test('an address calling past the limit is not recorded further', () => {
+  const seen = new Map<string, number[]>();
+  for (let i = 0; i < 1000; i++) rateLimited(seen, '203.0.113.5', 10, i);
+  expect(seen.get('203.0.113.5')?.length).toBe(10);
+  expect(rateLimited(seen, '203.0.113.5', 10, 1000)).toBe(true);
+});

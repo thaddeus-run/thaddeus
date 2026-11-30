@@ -84,7 +84,7 @@ pass in both runs, 0 fail. The lines in quotes are what run 46320014793 printed.
 | Suite                                                                           | Result                  |
 | ------------------------------------------------------------------------------- | ----------------------- |
 | `moonx hub:test` in CI on 1822c40 (17 files, with the matrix and browser tests) | 132 pass, 0 fail, 652 s |
-| `moonx hub:test` locally, after the last fix (18 files)                         | 137 pass, 0 fail, 724 s |
+| `moonx hub:test` locally, after the last fix (18 files)                         | 138 pass, 0 fail, 571 s |
 | `ee/hub/test/e2e/browser.test.ts` (Chromium)                                    | 6 pass                  |
 | `moonx cli:test`                                                                | 231 pass, 0 fail        |
 | `packages/cli/test/hub.test.ts` after the service DID change                    | 13 pass                 |
@@ -184,9 +184,13 @@ streams it (dae87e6).
 
 ## Review rounds
 
-Codex reviewed the pull request after each push, and six of its reviews had
-findings. 22 were fixed, each with a test that failed before the fix and passes
-after it, and 4 were declined with a reason in their thread. The fixes:
+Codex reviewed the pull request after each push, and seven of its reviews had
+findings. 25 were fixed and 5 were declined with a reason in their thread. Every
+fix but two has a test that failed before the fix and passes after it. Two have
+none: rechecking that an admin is still an admin before `prepare` adds grants,
+since the race needs a demotion between two statements of one request, and
+Better Auth's client-IP header, since its rate limiter is off in development;
+`getIP` with that setting was checked by hand. The fixes:
 
 - removals and organization creation that fail partway stay retryable;
 - one admin, one source per repository and retryable key removal hold when
@@ -202,7 +206,10 @@ after it, and 4 were declined with a reason in their thread. The fixes:
 - of two users completing a link for one key at once, one is refused;
 - a path field holds one pattern per line, so a path with spaces stays whole;
 - a file that failed to load no longer hides the next one;
-- the link-start limiter forgets addresses that have been quiet for a minute.
+- the link-start limiter forgets addresses that have been quiet for a minute,
+  and does not record starts past the limit;
+- `prepare` adds grants only for a member who is still an admin;
+- Better Auth reads the caller's address from `cf-connecting-ip`.
 
 Declined, and kept as follow-ups:
 
@@ -213,7 +220,9 @@ Declined, and kept as follow-ups:
 - cancelling a reservation that `prepare` made but no migration began;
 - limiting wrong link codes across Worker isolates, which needs the shared
   rate-limit binding THA-47 adds (the limit is per isolate today, as the
-  link-start limit is).
+  link-start limit is);
+- undoing a failed member save only when no later save has replaced it (it needs
+  two admins saving one member while the tenant fails one of them).
 
 ## Follow-ups from these runs
 
