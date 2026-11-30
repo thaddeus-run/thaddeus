@@ -179,9 +179,9 @@ streams it (dae87e6).
 
 ## Review rounds
 
-Codex reviewed the pull request six times. Each finding was either fixed with a
-test that failed before the fix and passes after it, or declined with a reason
-in its thread. The fixes:
+Codex reviewed the pull request after each push, and five of its reviews had
+findings. 18 were fixed, each with a test that failed before the fix and passes
+after it, and 3 were declined with a reason in their thread. The fixes:
 
 - removals and organization creation that fail partway stay retryable;
 - one admin, one source per repository and retryable key removal hold when
