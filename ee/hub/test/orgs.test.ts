@@ -219,4 +219,30 @@ describe('organizations', () => {
       (await policyOf(dev, org)).members.some((m) => m.subject === daveWeb)
     ).toBe(false);
   });
+
+  test('a grant change whose policy update fails is undone, and saving again applies it', async () => {
+    const erinWeb = await webDid(dev, await userIdOf(dev, 'erin@hub.test'));
+    const narrowed = [{ repo: 'app', scopes: ['read'], paths: ['src/a.ts'] }];
+    const grantsOfErin = async () =>
+      (
+        JSON.parse(
+          await (await alice.fetch(`/api/orgs/${org}/members`)).text()
+        ) as { members: { email: string; grants: unknown }[] }
+      ).members.find((m) => m.email === 'erin@hub.test')?.grants;
+    await fetch(`${dev.base}/__test/tenant/${org}/fail?method=changePolicy`, {
+      method: 'POST',
+    });
+    expect(
+      (await setMember(alice, org, 'erin@hub.test', narrowed)).status
+    ).toBe(500);
+    expect(await grantsOfErin()).toEqual(readSrc);
+    expect(
+      (await setMember(alice, org, 'erin@hub.test', narrowed)).status
+    ).toBe(204);
+    expect(await grantsOfErin()).toEqual(narrowed);
+    expect(
+      (await policyOf(dev, org)).members.find((m) => m.subject === erinWeb)
+        ?.grants
+    ).toEqual(narrowed);
+  });
 });

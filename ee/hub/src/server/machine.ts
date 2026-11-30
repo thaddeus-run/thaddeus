@@ -343,12 +343,22 @@ async function prepare(
       `${org}/${repo} is being moved in${from}`
     );
   }
+  // The grants are read again under a row lock, so two prepares by one
+  // admin at once each add their repository to what the other wrote.
   const full: Grant = { repo, scopes: ALL_SCOPES, paths: ['**'] };
-  const grants = [...member.grants.filter((g) => g.repo !== repo), full];
-  await db()
-    .update(members)
-    .set({ grants })
-    .where(and(eq(members.org, org), eq(members.userId, linked.userId)));
+  const isMember = and(eq(members.org, org), eq(members.userId, linked.userId));
+  await db().transaction(async (tx) => {
+    const [current] = await tx
+      .select({ grants: members.grants })
+      .from(members)
+      .where(isMember)
+      .for('update');
+    const grants = [
+      ...(current?.grants ?? []).filter((g) => g.repo !== repo),
+      full,
+    ];
+    await tx.update(members).set({ grants }).where(isMember);
+  });
   await syncPolicy(org, linked.userId);
   // The admin's browsers hold credentials without the new repository.
   await refreshCredentials(org, linked.userId);

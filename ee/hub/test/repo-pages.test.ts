@@ -70,6 +70,25 @@ const raw = async (jar: CookieJar, path: string, o = org, r = 'app') => {
   return { status: res.status, body: await res.text(), headers: res.headers };
 };
 
+test('the dashboard names only the repositories a member holds a grant on', async () => {
+  expect((await setMember(alice, org, 'dave@hub.test', [], false)).status).toBe(
+    204
+  );
+  const dave = await signInByMagicLink(dev.base, 'dave@hub.test');
+  const listed = async (jar: CookieJar) =>
+    (
+      JSON.parse(await (await jar.fetch('/api/orgs')).text()) as {
+        org: string;
+        repositories: { name: string }[];
+      }[]
+    )
+      .find((o) => o.org === org)
+      ?.repositories.map((r) => r.name);
+  expect(await listed(alice)).toEqual(['app']);
+  expect(await listed(bob)).toEqual(['app']);
+  expect(await listed(dave)).toEqual([]);
+});
+
 describe('the file page', () => {
   test('an admin sees and reads every file', async () => {
     const listed = JSON.parse((await tree(alice)).body) as {

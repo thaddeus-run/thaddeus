@@ -386,6 +386,31 @@ test('of two machines naming different sources at once, one gets the repository'
   }
 });
 
+test('one admin preparing two repositories at once keeps both grants', async () => {
+  const sql = postgres(dev.postgres.url, { max: 1 });
+  try {
+    for (const round of [1, 2, 3]) {
+      const names = [`pair${round}a`, `pair${round}b`];
+      await Promise.all(
+        names.map((name) =>
+          new HubClient(dev.base, aliceKey).prepare(org, name, {
+            server: source.url,
+            repo: 'acme/web',
+          })
+        )
+      );
+      const [row] = await sql<{ grants: { repo: string }[] }[]>`
+        select m.grants from member m join "user" u on u.id = m.user_id
+        where m.org = ${org} and u.email = 'alice@hub.test'`;
+      expect(row?.grants.map((g) => g.repo)).toEqual(
+        expect.arrayContaining(names)
+      );
+    }
+  } finally {
+    await sql.end();
+  }
+});
+
 test('a body over the limit is cut off while it streams in', async () => {
   // Up to 200 MiB with no Content-Length. The hub must stop reading at the
   // 16 MiB limit and answer, not read everything first.

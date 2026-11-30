@@ -228,6 +228,22 @@ describe('linking a machine key', () => {
     }
   });
 
+  test('codes that expired over a day ago are deleted when a link starts', async () => {
+    const sql = postgres(dev.postgres.url, { max: 1 });
+    try {
+      await sql`insert into link_request (device_code_hash, user_code, did, machine, expires_at)
+        values ('stale-hash', 'BCDF-GHJK', 'did:key:zStale', 'old', now() - interval '25 hours'),
+               ('recent-hash', 'BCDF-GHJL', 'did:key:zRecent', 'old', now() - interval '23 hours')`;
+      await new HubClient(dev.base, Identity.create()).startLink('laptop');
+      const left = await sql<{ device_code_hash: string }[]>`
+        select device_code_hash from link_request
+        where device_code_hash in ('stale-hash', 'recent-hash')`;
+      expect(left.map((r) => r.device_code_hash)).toEqual(['recent-hash']);
+    } finally {
+      await sql.end();
+    }
+  });
+
   test('used and expired codes stay refused after a dev restart', async () => {
     const key = Identity.create();
     const hub = new HubClient(dev.base, key);

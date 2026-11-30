@@ -53,7 +53,11 @@ export interface Membership {
   readonly grants: readonly Grant[];
 }
 
-/** The organizations a user belongs to, with their repositories. */
+/**
+ * The organizations a user belongs to, with the repositories they may see:
+ * every one for an admin, and for anyone else only those they hold a grant
+ * on, so a repository they cannot read is not named to them.
+ */
 export async function myOrganizations(userId: string) {
   const rows = await db()
     .select({
@@ -83,7 +87,11 @@ export async function myOrganizations(userId: string) {
     ...r,
     repositories: repos
       .filter(
-        (x) => x.org === r.org && x.cutoverAt !== null && x.withdrawnAt === null
+        (x) =>
+          x.org === r.org &&
+          x.cutoverAt !== null &&
+          x.withdrawnAt === null &&
+          (r.admin || r.grants.some((g) => g.repo === x.name))
       )
       .map((x) => ({ name: x.name, sourceServer: x.sourceServer })),
   }));
@@ -222,16 +230,36 @@ export async function setMember(
     throw new Error(`could not create a user for ${email}`);
   const targetId = target.id;
   await webDidOf(targetId);
-  await keepingAnAdmin(org, targetId, !input.admin, async (tx) => {
-    await tx
-      .insert(members)
-      .values({ org, userId: targetId, admin: input.admin, grants })
-      .onConflictDoUpdate({
-        target: [members.org, members.userId],
-        set: { admin: input.admin, grants },
-      });
-  });
-  await syncPolicy(org, actorId);
+  const isTarget = and(eq(members.org, org), eq(members.userId, targetId));
+  const before = await keepingAnAdmin(
+    org,
+    targetId,
+    !input.admin,
+    async (tx) => {
+      const [previous] = await tx.select().from(members).where(isTarget);
+      await tx
+        .insert(members)
+        .values({ org, userId: targetId, admin: input.admin, grants })
+        .onConflictDoUpdate({
+          target: [members.org, members.userId],
+          set: { admin: input.admin, grants },
+        });
+      return previous;
+    }
+  );
+  try {
+    await syncPolicy(org, actorId);
+  } catch (error) {
+    // The tenant still enforces the old settings, so the row goes back to
+    // them: the page shows what is in force, and saving again retries.
+    await (before === undefined
+      ? db().delete(members).where(isTarget)
+      : db()
+          .update(members)
+          .set({ admin: before.admin, grants: before.grants })
+          .where(isTarget));
+    throw error;
+  }
   // Their next request gets a credential with the new grants. A narrowed
   // grant already binds the old one, since every use is checked against the
   // current policy.

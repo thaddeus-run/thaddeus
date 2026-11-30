@@ -1,6 +1,6 @@
 import { proveRevoke } from '@thaddeus.run/authority';
 import { PublicIdentity, ready } from '@thaddeus.run/identity';
-import { and, eq, gt, isNotNull, isNull, sql } from 'drizzle-orm';
+import { and, eq, gt, isNotNull, isNull, lt, sql } from 'drizzle-orm';
 
 import { tenantOf, unwrap } from '../trusted/client';
 import { serviceSigner } from '../trusted/keys';
@@ -106,6 +106,12 @@ export async function startLink(
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
   const code = userCode();
+  // Codes that expired over a day ago go, so these unauthenticated inserts
+  // cannot pile up. A day later than expiry, so a code just past its ten
+  // minutes is still there to be refused as expired.
+  await db()
+    .delete(linkRequests)
+    .where(lt(linkRequests.expiresAt, sql`now() - interval '1 day'`));
   await db()
     .insert(linkRequests)
     .values({
