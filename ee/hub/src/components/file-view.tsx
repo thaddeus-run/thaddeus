@@ -14,6 +14,8 @@ export function FileView(props: {
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
+    // A failure belongs to the file that failed; the next one starts clean.
+    setFailed(false);
     setText(props.text);
     if (props.text !== null) return;
     let live = true;

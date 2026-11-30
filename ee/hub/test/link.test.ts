@@ -268,6 +268,33 @@ describe('linking a machine key', () => {
     expect(await approve(alice, started.userCode)).toBe(200);
   });
 
+  test('of two users completing a link for one key at once, one is refused', async () => {
+    const bob = await signInByMagicLink(dev.base, 'bob@hub.test');
+    for (let round = 0; round < 3; round++) {
+      const key = Identity.create();
+      const hub = new HubClient(dev.base, key);
+      const forAlice = await hub.startLink('shared');
+      const forBob = await hub.startLink('shared');
+      expect(await approve(alice, forAlice.userCode)).toBe(200);
+      expect(await approve(bob, forBob.userCode)).toBe(200);
+      const [byAlice, byBob] = await Promise.all([
+        code(hub.completeLink(forAlice.deviceCode)),
+        code(hub.completeLink(forBob.deviceCode)),
+      ]);
+      expect([byAlice, byBob].sort()).toEqual(['already_linked', 'ok']);
+      const keysOf = async (jar: CookieJar) =>
+        (
+          JSON.parse(await (await jar.fetch('/api/keys')).text()) as {
+            did: string;
+          }[]
+        ).map((k) => k.did);
+      const winner = byAlice === 'ok' ? alice : bob;
+      const loser = byAlice === 'ok' ? bob : alice;
+      expect(await keysOf(winner)).toContain(key.did);
+      expect(await keysOf(loser)).not.toContain(key.did);
+    }
+  });
+
   test('used and expired codes stay refused after a dev restart', async () => {
     const key = Identity.create();
     const hub = new HubClient(dev.base, key);

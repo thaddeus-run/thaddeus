@@ -75,7 +75,12 @@ describe('in a browser', () => {
     const key = Identity.create();
     await linkKeyByHook(dev, 'alice@hub.test', key.did);
     await migrateRepo(dev, key, org, 'app', [
-      { 'src/a.ts': 'export const a = 1;\n', 'secret/key.txt': 'k1\n' },
+      {
+        'src/a.ts': 'export const a = 1;\n',
+        'secret/key.txt': 'k1\n',
+        // Over the 256 KiB a page carries, so the browser fetches it raw.
+        'src/big.txt': `${'x'.repeat(300 * 1024)}\n`,
+      },
       {
         'src/a.ts': 'export const a = 2;\n',
         'src/c.ts': 'export const c = 2;\n',
@@ -146,5 +151,46 @@ describe('in a browser', () => {
     expect(members.find((m) => m.email === 'bob@hub.test')?.grants).toEqual([
       { repo: 'app', scopes: ['read'], paths: ['src/**'] },
     ]);
+  }, 120_000);
+  test('a path with spaces stays one pattern, one per line', async () => {
+    await open(alice, `/${org}/settings/members`);
+    const row = alice.locator('li', { hasText: 'bob@hub.test' });
+    const paths = row.getByLabel('paths in app');
+    await paths.fill('docs/release notes.md\nsrc/**');
+    await paths.blur();
+    await row.getByRole('button', { name: 'Save' }).click();
+    const grantsOfBob = async () => {
+      const res = await alice.request.get(
+        `${dev.base}/api/orgs/${org}/members`
+      );
+      const { members } = (await res.json()) as {
+        members: { email: string; grants: { paths: string[] }[] }[];
+      };
+      return members.find((m) => m.email === 'bob@hub.test')?.grants[0]?.paths;
+    };
+    let saved = await grantsOfBob();
+    for (let i = 0; i < 50 && saved?.length === 1; i++) {
+      await Bun.sleep(100);
+      saved = await grantsOfBob();
+    }
+    expect(saved).toEqual(['docs/release notes.md', 'src/**']);
+  }, 120_000);
+
+  test('a file that failed to load does not hide the next one', async () => {
+    const big = '**/api/raw/**/src/big.txt';
+    await alice.route(big, (route) => route.abort());
+    try {
+      await open(alice, `/${org}/app/tree/src/big.txt`);
+      await alice
+        .getByText('The file could not be loaded.')
+        .waitFor({ timeout: 60_000 });
+      await alice.locator('button[data-item-path="src/a.ts"]').click();
+      await alice
+        .getByText('export const a = 2;')
+        .first()
+        .waitFor({ timeout: 30_000 });
+    } finally {
+      await alice.unroute(big);
+    }
   }, 120_000);
 });

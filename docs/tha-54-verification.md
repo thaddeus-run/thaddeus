@@ -84,8 +84,8 @@ pass in both runs, 0 fail. The lines in quotes are what run 46320014793 printed.
 | Suite                                                                           | Result                  |
 | ------------------------------------------------------------------------------- | ----------------------- |
 | `moonx hub:test` in CI on 1822c40 (17 files, with the matrix and browser tests) | 132 pass, 0 fail, 652 s |
-| `moonx hub:test` locally, after the last fix                                    | 132 pass, 0 fail, 551 s |
-| `ee/hub/test/e2e/browser.test.ts` (Chromium)                                    | 4 pass                  |
+| `moonx hub:test` locally, after the last fix (18 files)                         | 137 pass, 0 fail, 724 s |
+| `ee/hub/test/e2e/browser.test.ts` (Chromium)                                    | 6 pass                  |
 | `moonx cli:test`                                                                | 231 pass, 0 fail        |
 | `packages/cli/test/hub.test.ts` after the service DID change                    | 13 pass                 |
 | `moonx migrate:test`                                                            | 33 pass                 |
@@ -97,7 +97,9 @@ pass in both runs, 0 fail. The lines in quotes are what run 46320014793 printed.
 The browser test signs in by typing an email and opening the emailed link. It
 creates an organization in the dashboard and opens a migrated file and a change.
 It also clears a member's path field on the members page and saves, and sees the
-refusal with the grant unchanged. I looked at its screenshots:
+refusal with the grant unchanged. It saves a pattern with a space and reads it
+back whole, and it opens a file whose raw fetch fails and then another file,
+which shows. I looked at its screenshots:
 
 - the tree with `secret/` and `src/` folders;
 - `export const a = 2;` highlighted with line numbers;
@@ -105,6 +107,9 @@ refusal with the grant unchanged. I looked at its screenshots:
 - the not-found page for Bob's forbidden file;
 - the members page showing "a grant needs at least one path pattern" above Bob's
   blank field.
+
+One local run of `link.test.ts` failed once with `ECONNRESET` on a reused
+connection, before the request reached any changed code; two reruns passed.
 
 ## libsodium in workerd
 
@@ -179,9 +184,9 @@ streams it (dae87e6).
 
 ## Review rounds
 
-Codex reviewed the pull request after each push, and five of its reviews had
-findings. 18 were fixed, each with a test that failed before the fix and passes
-after it, and 3 were declined with a reason in their thread. The fixes:
+Codex reviewed the pull request after each push, and six of its reviews had
+findings. 22 were fixed, each with a test that failed before the fix and passes
+after it, and 4 were declined with a reason in their thread. The fixes:
 
 - removals and organization creation that fail partway stay retryable;
 - one admin, one source per repository and retryable key removal hold when
@@ -193,7 +198,11 @@ after it, and 3 were declined with a reason in their thread. The fixes:
   ten a minute per user;
 - JSON bodies are refused past 1 MiB before parsing;
 - a withdrawn repository name takes back only its own source;
-- a migration's evidence is streamed to the tenant object.
+- a migration's evidence is streamed to the tenant object;
+- of two users completing a link for one key at once, one is refused;
+- a path field holds one pattern per line, so a path with spaces stays whole;
+- a file that failed to load no longer hides the next one;
+- the link-start limiter forgets addresses that have been quiet for a minute.
 
 Declined, and kept as follow-ups:
 
@@ -201,7 +210,10 @@ Declined, and kept as follow-ups:
   new migration recover it today);
 - a byte budget for a page of changes (a page fails only when its files total
   over 32 MiB);
-- cancelling a reservation that `prepare` made but no migration began.
+- cancelling a reservation that `prepare` made but no migration began;
+- limiting wrong link codes across Worker isolates, which needs the shared
+  rate-limit binding THA-47 adds (the limit is per isolate today, as the
+  link-start limit is).
 
 ## Follow-ups from these runs
 

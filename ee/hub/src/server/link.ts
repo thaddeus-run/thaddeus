@@ -65,6 +65,11 @@ export function rateLimited(
   limit: number,
   now: number
 ): boolean {
+  // Addresses quiet for a minute leave the map, so it holds only the last
+  // minute's callers however many addresses call.
+  for (const [key, times] of seen) {
+    if (now - (times.at(-1) ?? 0) >= 60_000) seen.delete(key);
+  }
   const recent = (seen.get(ip) ?? []).filter((t) => now - t < 60_000);
   recent.push(now);
   seen.set(ip, recent);
@@ -267,10 +272,26 @@ export async function completeLink(body: {
       'this key is linked to another ThadHub user'
     );
   }
-  await db()
+  // Two completions for one key under different users can both pass the
+  // check above; the insert decides, and the one that lost is refused.
+  const inserted = await db()
     .insert(linkedKeys)
     .values({ did, userId, machine: row.machine })
-    .onConflictDoNothing();
+    .onConflictDoNothing()
+    .returning({ userId: linkedKeys.userId });
+  if (inserted.length === 0) {
+    const [winner] = await db()
+      .select({ userId: linkedKeys.userId })
+      .from(linkedKeys)
+      .where(eq(linkedKeys.did, did));
+    if (winner?.userId !== userId) {
+      throw new HubError(
+        409,
+        'already_linked',
+        'this key is linked to another ThadHub user'
+      );
+    }
+  }
   await syncUserOrgs(userId);
   const [owner] = await db()
     .select({ email: user.email })

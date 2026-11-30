@@ -131,12 +131,16 @@ function MemberRow(props: {
         : [...rest, { repo, scopes, paths: current?.paths ?? ['**'] }]
     );
   }
-  // A blank field stays blank, and saving it is refused: it never turns
-  // into `**`, which would widen the grant to every path.
+  // One pattern per line, so a path with spaces or commas stays whole. A
+  // blank field stays blank, and saving it is refused: it never turns into
+  // `**`, which would widen the grant to every path.
   function setPaths(repo: string, text: string): void {
     const current = grantFor(repo);
     if (current === undefined) return;
-    const paths = text.split(/[\s,]+/).filter((p) => p !== '');
+    const paths = text
+      .split(/\r?\n/)
+      .map((p) => p.trim())
+      .filter((p) => p !== '');
     setGrants([
       ...grants.filter((g) => g.repo !== repo),
       { ...current, paths },
@@ -195,10 +199,11 @@ function MemberRow(props: {
                 {scope}
               </label>
             ))}
-            <input
+            <textarea
               aria-label={`paths in ${repo}`}
               disabled={grant === undefined}
-              defaultValue={(grant?.paths ?? ['**']).join(' ')}
+              rows={Math.max(1, grant?.paths.length ?? 1)}
+              defaultValue={(grant?.paths ?? ['**']).join('\n')}
               onBlur={(e) => setPaths(repo, e.target.value)}
               className="border-rule bg-paper min-w-40 flex-1 border px-2 py-1 disabled:opacity-50"
             />
