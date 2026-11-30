@@ -36,12 +36,24 @@ export function errorResponse(error: HubError): Response {
 /**
  * Logs an error that is about to become a bare 500, with its stack and cause.
  * TanStack's own answer to it names neither, so without this a deployed
- * Worker's logs show only "HTTPError".
+ * Worker's logs show only "HTTPError". A failed query is logged by its SQL
+ * alone: Drizzle's message also lists the bound values, which can be emails
+ * and session tokens.
  */
 export function logUnexpected(where: string, error: unknown): void {
-  const describe = (e: unknown): string =>
-    e instanceof Error
-      ? `${e.name}: ${e.message}${e.stack === undefined ? '' : `\n${e.stack}`}${e.cause === undefined ? '' : `\ncaused by ${describe(e.cause)}`}`
-      : String(e);
+  const describe = (e: unknown): string => {
+    if (!(e instanceof Error)) return String(e);
+    const query = (e as { query?: unknown }).query;
+    const message =
+      typeof query === 'string' ? `failed query: ${query}` : e.message;
+    // The stack's first line repeats the message; keep only the frames.
+    const frames = (e.stack ?? '')
+      .split('\n')
+      .filter((line) => line.trimStart().startsWith('at '))
+      .join('\n');
+    const cause =
+      e.cause === undefined ? '' : `\ncaused by ${describe(e.cause)}`;
+    return `${e.name}: ${message}${frames === '' ? '' : `\n${frames}`}${cause}`;
+  };
   console.error(`unexpected error in ${where}: ${describe(error)}`);
 }

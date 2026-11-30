@@ -73,6 +73,24 @@ export function randomId(): string {
   return bytesToHex(crypto.getRandomValues(new Uint8Array(16)));
 }
 
+// Key stores such as AWS KMS sign at most 4096 bytes with plain Ed25519, and
+// Ed25519's pre-hashed variant does not verify as plain Ed25519. So a service
+// message longer than that is signed as a fixed-size digest of itself, under a
+// domain no raw service message starts with. A message of at most 4096 bytes
+// is signed unchanged, so everything signed before this rule still verifies.
+export const SERVICE_SIGN_MAX = 4096;
+const PREHASH_DOMAIN = utf8('thaddeus.authority.prehash.v1\0');
+
+/** The bytes the service signs for `message`: itself, or its digest. */
+export function serviceSigningBytes(message: Uint8Array): Uint8Array {
+  if (message.length <= SERVICE_SIGN_MAX) return message;
+  const digest = blake3(message);
+  const out = new Uint8Array(PREHASH_DOMAIN.length + digest.length);
+  out.set(PREHASH_DOMAIN);
+  out.set(digest, PREHASH_DOMAIN.length);
+  return out;
+}
+
 /** Verifies an ed25519 signature by a did:key; malformed input is false. */
 export function verifyDid(
   did: string,

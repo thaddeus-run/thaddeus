@@ -6,7 +6,7 @@ import {
   proveRevoke,
   type TenantPolicy,
 } from '@thaddeus.run/authority';
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 
 import { tenantOf, TrustedError, unwrap } from '../trusted/client';
 import { emailAllowed } from './auth';
@@ -172,12 +172,31 @@ export async function createOrg(
     throw error;
   }
   if (!outcome.ok) {
+    // An earlier try may have created this tenant and lost the answer on the
+    // way back. If the tenant holds that try's first policy, naming this
+    // creator as the only admin, the organization is theirs and stays.
+    if (outcome.code === 'tenant_exists' && (await createdBy(handle, did))) {
+      return;
+    }
     await db().delete(organizations).where(eq(organizations.handle, handle));
     if (outcome.code === 'tenant_exists') {
       throw new HubError(409, 'handle_taken', `${handle} is taken`);
     }
     throw new TrustedError(outcome.code, outcome.message);
   }
+}
+
+// Whether a tenant still holds the first policy createOrg gives it, with
+// `did` as its only admin and no change since.
+async function createdBy(handle: string, did: string): Promise<boolean> {
+  const current = await tenantOf(hubEnv(), handle).policy();
+  if (!current.ok || current.value === null) return false;
+  const policy = current.value;
+  return (
+    policy.version === 0 &&
+    policy.admins.length === 1 &&
+    policy.admins[0] === did
+  );
 }
 
 export interface MemberInput {
@@ -233,6 +252,7 @@ export async function setMember(
   const isTarget = and(eq(members.org, org), eq(members.userId, targetId));
   const before = await keepingAnAdmin(
     org,
+    actorId,
     targetId,
     !input.admin,
     async (tx) => {
@@ -251,13 +271,20 @@ export async function setMember(
     await syncPolicy(org, actorId);
   } catch (error) {
     // The tenant still enforces the old settings, so the row goes back to
-    // them: the page shows what is in force, and saving again retries.
+    // them: the page shows what is in force, and saving again retries. Only
+    // while the row still holds this save, so a later save that did land is
+    // never undone.
+    const stillThisSave = and(
+      isTarget,
+      eq(members.admin, input.admin),
+      sql`${members.grants} = ${JSON.stringify(grants)}::jsonb`
+    );
     await (before === undefined
-      ? db().delete(members).where(isTarget)
+      ? db().delete(members).where(stillThisSave)
       : db()
           .update(members)
           .set({ admin: before.admin, grants: before.grants })
-          .where(isTarget));
+          .where(stillThisSave));
     throw error;
   }
   // Their next request gets a credential with the new grants. A narrowed
@@ -294,11 +321,16 @@ export async function removeMember(
     };
     unwrap(await tenant.revoke(request, proveRevoke(actor, request)));
   }
-  const [row] = await keepingAnAdmin(org, userId, target.admin, async (tx) =>
-    tx
-      .delete(members)
-      .where(and(eq(members.org, org), eq(members.userId, userId)))
-      .returning()
+  const [row] = await keepingAnAdmin(
+    org,
+    actorId,
+    userId,
+    target.admin,
+    async (tx) =>
+      tx
+        .delete(members)
+        .where(and(eq(members.org, org), eq(members.userId, userId)))
+        .returning()
   );
   try {
     await syncPolicy(org, actorId);
@@ -348,6 +380,7 @@ async function assertAnotherAdmin(
  */
 async function keepingAnAdmin<T>(
   org: string,
+  actorId: string,
   userId: string,
   losesAdmin: boolean,
   change: (tx: Tx) => Promise<T>
@@ -358,6 +391,15 @@ async function keepingAnAdmin<T>(
       .from(organizations)
       .where(eq(organizations.handle, org))
       .for('update');
+    // The actor was an admin when the request began; another admin may have
+    // demoted them since. Under the lock, that is settled.
+    const [actor] = await tx
+      .select({ admin: members.admin })
+      .from(members)
+      .where(and(eq(members.org, org), eq(members.userId, actorId)));
+    if (actor?.admin !== true) {
+      throw new HubError(403, 'not_an_admin', 'only an admin may do this');
+    }
     if (losesAdmin) await assertAnotherAdmin(tx, org, userId);
     return change(tx);
   });

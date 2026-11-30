@@ -270,6 +270,10 @@ export async function completeLink(body: {
       'waiting for approval in the browser'
     );
   }
+  // The machine names the service DID in every credential request it makes.
+  // Read it before the code is spent: if KMS cannot answer, the machine can
+  // try again with the same code.
+  const service = (await serviceSigner(hubEnv())).did;
   // Checking and spending the code is one statement, so it works once.
   const spent = await db()
     .update(linkRequests)
@@ -322,8 +326,6 @@ export async function completeLink(body: {
     .select({ email: user.email })
     .from(user)
     .where(eq(user.id, userId));
-  // The machine names this DID in every credential request it makes.
-  const service = (await serviceSigner(hubEnv())).did;
   return { email: owner?.email ?? '', did, service };
 }
 

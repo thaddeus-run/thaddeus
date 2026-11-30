@@ -5,6 +5,7 @@ import {
   base64url,
   byCodeUnit,
   fromBase64url,
+  serviceSigningBytes,
   signedBytes,
   verifyDid,
 } from './codec';
@@ -165,7 +166,7 @@ export function verifyHeadRecord(
       'the head signature is malformed'
     );
   }
-  if (!verifyDid(service, headBytes(unsigned), sig)) {
+  if (!verifyDid(service, serviceSigningBytes(headBytes(unsigned)), sig)) {
     throw new AuthorityError(
       'invalid_claim',
       'the head record signature is invalid'

@@ -1,4 +1,11 @@
-import { base64url, decodeUtf8, fromBase64url, utf8, verifyDid } from './codec';
+import {
+  base64url,
+  decodeUtf8,
+  fromBase64url,
+  serviceSigningBytes,
+  utf8,
+  verifyDid,
+} from './codec';
 import { AuthorityError } from './errors';
 import {
   assertKind,
@@ -54,7 +61,9 @@ async function sealToken(
   signer: ServiceSigner
 ): Promise<string> {
   const body = base64url(utf8(JSON.stringify(payload)));
-  const sig = await signer.sign(utf8(`${domain}\n${body}`));
+  const sig = await signer.sign(
+    serviceSigningBytes(utf8(`${domain}\n${body}`))
+  );
   return `${prefix}.${body}.${base64url(sig)}`;
 }
 
@@ -73,7 +82,13 @@ function openToken(
     throw new AuthorityError('malformed', `expected a ${prefix} token`);
   }
   const [, body = '', sig = ''] = parts;
-  if (!verifyDid(issuer, utf8(`${domain}\n${body}`), fromBase64url(sig))) {
+  if (
+    !verifyDid(
+      issuer,
+      serviceSigningBytes(utf8(`${domain}\n${body}`)),
+      fromBase64url(sig)
+    )
+  ) {
     throw new AuthorityError(
       'bad_credential',
       'the token was not signed by this service'

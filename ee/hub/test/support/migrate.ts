@@ -14,10 +14,11 @@ export async function migrateRepo(
   owner: Identity,
   org: string,
   repo: string,
-  versions: Record<string, string | null>[]
+  versions: Record<string, string | null>[],
+  options: { maxRequestBodyBytes?: number } = {}
 ): Promise<{ source: Keyless; hub: HubClient; service: string }> {
   const name = `src/${repo}`;
-  const source = await sourceRepo(owner, name, versions);
+  const source = await sourceRepo(owner, name, versions, options);
   const hub = new HubClient(dev.base, owner);
   const service = await hub.prepare(org, repo, {
     server: source.url,

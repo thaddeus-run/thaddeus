@@ -30,6 +30,8 @@ const db = {
 // missing secret never ships a Worker that refuses every request.
 const PROD_REQUIRED = [
   'HUB_DB_HOST',
+  'HUB_DB_PORT',
+  'HUB_DB_NAME',
   'HUB_DB_USER',
   'HUB_DB_PASSWORD',
   'HUB_AUTH_SECRET',
@@ -86,6 +88,10 @@ export default Alchemy.Stack(
     const database = yield* Cloudflare.Hyperdrive.Connection('Db', {
       origin: db,
       caching: { disabled: true },
+      // The PlanetScale cluster allows 25 connections, three of them for
+      // superusers, and other apps share it. Hyperdrive's default pool held
+      // seven idle ones and filled the cluster; 5 is Cloudflare's minimum.
+      originConnectionLimit: 5,
       dev: { ...db, sslmode: 'disable' },
     });
     const website = yield* Cloudflare.Website.Vite('Website', {

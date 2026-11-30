@@ -7,8 +7,9 @@ import { AwsClient } from 'aws4fetch';
 // that wraps every data key and web key. Neither key leaves KMS; the Worker
 // sends bytes to sign or wrap and gets the result back.
 
-/** An exact KMS key ARN; the region comes from it. */
-const KEY_ARN = /^arn:aws:kms:([a-z0-9-]+):\d{12}:key\/[0-9a-f-]{36}$/;
+/** An exact KMS key ARN, single- or multi-Region; the region comes from it. */
+const KEY_ARN =
+  /^arn:aws:kms:([a-z0-9-]+):\d{12}:key\/(?:[0-9a-f-]{36}|mrk-[0-9a-f]{32})$/;
 // KMS signs at most 4096 bytes in RAW mode. Ed25519 has no pre-hashed form
 // that verifies as plain Ed25519, so a longer message is refused here.
 const MAX_SIGN_BYTES = 4096;

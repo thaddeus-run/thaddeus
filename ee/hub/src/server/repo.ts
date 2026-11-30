@@ -134,6 +134,8 @@ export interface ChangedFile {
   readonly before: string | null;
   readonly after: string | null;
   readonly binary: boolean;
+  // Past the bytes one page may load (READ_AT_BUDGET); shown without text.
+  readonly tooLarge: boolean;
 }
 
 export interface ChangePage {
@@ -189,19 +191,24 @@ export async function loadChange(
   const slice = files.slice(page * CHANGE_PAGE, (page + 1) * CHANGE_PAGE);
   const texts: ChangedFile[] = [];
   if (slice.length > 0) {
-    const read = async (at: number, wanted: string[]) =>
-      wanted.length === 0
-        ? new Map<string, Uint8Array>()
-        : new Map(
-            value(
-              await tenant.readAt(
-                await signedRead(signedIn, org, repo, wanted),
-                VIEW,
-                at,
-                wanted
-              )
-            ).map((r) => [r.path, new Uint8Array(r.bytes)])
-          );
+    const tooLarge = new Set<string>();
+    const read = async (at: number, wanted: string[]) => {
+      const found = new Map<string, Uint8Array>();
+      if (wanted.length === 0) return found;
+      const files = value(
+        await tenant.readAt(
+          await signedRead(signedIn, org, repo, wanted),
+          VIEW,
+          at,
+          wanted
+        )
+      );
+      for (const r of files) {
+        if (r.bytes === null) tooLarge.add(r.path);
+        else found.set(r.path, new Uint8Array(r.bytes));
+      }
+      return found;
+    };
     const before = await read(
       version - 1,
       slice.filter((f) => f.before !== null).map((f) => f.path)
@@ -212,14 +219,16 @@ export async function loadChange(
     );
     const decoder = new TextDecoder();
     for (const f of slice) {
-      const b = before.get(f.path);
-      const a = after.get(f.path);
+      const large = tooLarge.has(f.path);
+      const b = large ? undefined : before.get(f.path);
+      const a = large ? undefined : after.get(f.path);
       const binary =
         (b !== undefined && isBinary(b)) || (a !== undefined && isBinary(a));
       texts.push({
         path: f.path,
         kind: f.kind,
         binary,
+        tooLarge: large,
         before: b === undefined || binary ? null : decoder.decode(b),
         after: a === undefined || binary ? null : decoder.decode(a),
       });

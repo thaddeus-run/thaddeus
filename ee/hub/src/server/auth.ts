@@ -50,6 +50,11 @@ export function auth() {
       schema: { user, session, account, verification },
     }),
     socialProviders: github,
+    // Better Auth limits its own routes per address, sign-in links among
+    // them. It turns that on only when NODE_ENV is production, which a Worker
+    // never sets, so it is on here except on test stages, whose tests sign in
+    // many times a minute from one address. The counts live in each isolate.
+    rateLimit: { enabled: env.HUB_TEST_HOOKS !== '1' },
     session: {
       expiresIn: SESSION_SECONDS,
       // The expiry never moves, so every web session ends eight hours after

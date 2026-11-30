@@ -171,6 +171,12 @@ describe('KMS root key', () => {
 
   test('takes the region from an exact key ARN and nothing else', () => {
     expect(regionOf('HUB_ROOT_KMS_KEY_ARN', ROOT_ARN)).toBe('eu-central-1');
+    expect(
+      regionOf(
+        'HUB_ROOT_KMS_KEY_ARN',
+        'arn:aws:kms:us-east-1:123456789012:key/mrk-1234abcd12ab34cd56ef1234567890ab'
+      )
+    ).toBe('us-east-1');
     expect(() =>
       regionOf('HUB_ROOT_KMS_KEY_ARN', 'alias/thadhub-root')
     ).toThrow(/HUB_ROOT_KMS_KEY_ARN must be an exact AWS KMS key ARN/);

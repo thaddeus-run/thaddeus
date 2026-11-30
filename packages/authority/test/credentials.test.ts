@@ -45,6 +45,51 @@ async function acme() {
   return { w, admin, alice, agent, worker };
 }
 
+describe('a credential through a key store that signs at most 4096 bytes', () => {
+  test('one carrying grants on 60 repositories is signed as a digest and verifies', async () => {
+    const key = Identity.create();
+    const lengths: number[] = [];
+    const w = await world({
+      signer: {
+        did: key.did,
+        sign: (bytes) => {
+          lengths.push(bytes.length);
+          if (bytes.length > 4096)
+            throw new Error('KMS: message over 4096 bytes');
+          return key.sign(bytes);
+        },
+      },
+    });
+    const admin = Identity.create();
+    const grants = Array.from({ length: 60 }, (_, i) => ({
+      repo: `repository-${i}`,
+      scopes: ['edit', 'execute', 'integrate', 'read', 'review'] as const,
+      paths: ['**'],
+    }));
+    await w.authority.createTenant(
+      TENANT,
+      policy(
+        [admin],
+        [
+          member(
+            admin,
+            'human',
+            grants.map((g) => ({ ...g, scopes: [...g.scopes] }))
+          ),
+        ]
+      )
+    );
+    const token = await issue(w, admin, {
+      tenant: TENANT,
+      kind: 'human',
+      grants: grants.map((g) => ({ ...g, scopes: [...g.scopes] })),
+    });
+    expect(token.length).toBeGreaterThan(4096);
+    expect(decodeCredential(token, w.authority.did).grants).toHaveLength(60);
+    expect(Math.max(...lengths)).toBeLessThanOrEqual(4096);
+  });
+});
+
 describe('issuing credentials', () => {
   test('a member gets a holder-bound credential cut from its policy grants', async () => {
     const { w, agent } = await acme();

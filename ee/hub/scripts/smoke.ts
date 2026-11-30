@@ -16,17 +16,23 @@ if (base === undefined || !/^https?:\/\//.test(base)) {
   process.exit(2);
 }
 
-// Retries while a fresh deploy is still rolling out.
-async function eventually(name: string, check: () => Promise<void>) {
+// Retries while a fresh deploy is still rolling out, for about a minute.
+// `gapMs` spaces the tries; a link start keeps under the hub's own limit of
+// ten a minute per address.
+async function eventually(
+  name: string,
+  check: () => Promise<void>,
+  gapMs = 5000
+) {
   let last: unknown;
-  for (let attempt = 0; attempt < 12; attempt++) {
+  for (let attempt = 0; attempt * gapMs < 60_000; attempt++) {
     try {
       await check();
       console.log(`ok: ${name}`);
       return;
     } catch (error) {
       last = error;
-      await Bun.sleep(5000);
+      await Bun.sleep(gapMs);
     }
   }
   console.error(`failed: ${name}: ${String(last)}`);
@@ -48,11 +54,15 @@ await eventually('sign-in page', async () => {
     throw new Error(`status ${res.status}`);
   }
 });
-await eventually('machine link start', async () => {
-  const started = await new HubClient(base, Identity.create()).startLink(
-    'deploy smoke check'
-  );
-  if (!/^[A-Z]{4}-[A-Z]{4}$/.test(started.userCode)) {
-    throw new Error('no user code in the answer');
-  }
-});
+await eventually(
+  'machine link start',
+  async () => {
+    const started = await new HubClient(base, Identity.create()).startLink(
+      'deploy smoke check'
+    );
+    if (!/^[A-Z]{4}-[A-Z]{4}$/.test(started.userCode)) {
+      throw new Error('no user code in the answer');
+    }
+  },
+  12_000
+);

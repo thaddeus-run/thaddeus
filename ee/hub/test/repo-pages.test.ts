@@ -165,6 +165,42 @@ describe('the file page', () => {
 });
 
 describe('the change page', () => {
+  test('a page answers with at most 8 MiB of file text and marks the rest too large', async () => {
+    // Three files of 2.8 MiB: the third passes the 8 MiB budget.
+    const size = Math.round(2.8 * 1024 * 1024);
+    const big = (fill: string) => fill.repeat(size);
+    await migrateRepo(
+      dev,
+      aliceKey,
+      org,
+      'big',
+      [
+        { 'a.txt': big('a'), 'b.txt': big('b'), 'c.txt': big('c') },
+        { 'a.txt': big('A'), 'b.txt': big('B'), 'c.txt': big('C') },
+      ],
+      { maxRequestBodyBytes: 64 * 1024 * 1024 }
+    );
+    const res = await alice.fetch(`/api/changes/${org}/big/2`);
+    expect(res.status).toBe(200);
+    const {
+      texts,
+    }: {
+      texts: {
+        path: string;
+        tooLarge: boolean;
+        before: string | null;
+        after: string | null;
+      }[];
+    } = await res.json();
+    expect(
+      texts.map((t) => [t.path, t.tooLarge, t.after?.length ?? null])
+    ).toEqual([
+      ['a.txt', false, size],
+      ['b.txt', false, size],
+      ['c.txt', true, null],
+    ]);
+  }, 240_000);
+
   interface Change {
     files: { path: string; kind: string }[];
     hidden: number;

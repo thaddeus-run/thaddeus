@@ -1,4 +1,5 @@
 import type { Identity } from '@thaddeus.run/identity';
+import { MemoryBackend } from '@thaddeus.run/persist';
 
 // A keyless Thaddeus server in the test process with one repository, built
 // with the migrate package's own test helpers. The hub never talks to it:
@@ -9,6 +10,7 @@ import {
   type Keyless,
   readSource,
 } from '../../../../packages/migrate/test/helpers';
+import { createServer } from '../../../../packages/server/src';
 
 export { readSource };
 // From the same source files as readSource, so its Source type matches.
@@ -17,16 +19,26 @@ export type { Keyless };
 
 /**
  * Creates `name` on a fresh keyless server, owned by `owner`, with one
- * published version per entry of `versions`.
+ * published version per entry of `versions`. `maxRequestBodyBytes` raises
+ * the server's 16 MiB limit on one push, for versions with large files.
  */
 export async function sourceRepo(
   owner: Identity,
   name: string,
-  versions: Record<string, string | null>[]
+  versions: Record<string, string | null>[],
+  options: { maxRequestBodyBytes?: number } = {}
 ): Promise<Keyless> {
-  const server = keyless(
-    `http://keyless-${crypto.randomUUID().slice(0, 6)}.test`
-  );
+  const url = `http://keyless-${crypto.randomUUID().slice(0, 6)}.test`;
+  const server =
+    options.maxRequestBodyBytes === undefined
+      ? keyless(url)
+      : (() => {
+          const s = createServer({
+            backend: new MemoryBackend(),
+            maxRequestBodyBytes: options.maxRequestBodyBytes,
+          });
+          return { url, fetch: s.fetch.bind(s) };
+        })();
   const author = await Author.create(server, owner, name);
   for (const files of versions) await author.publish(files);
   return server;

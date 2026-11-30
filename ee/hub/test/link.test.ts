@@ -32,7 +32,10 @@ async function approve(
     await jar.json(
       '/api/hub/link/approve',
       { userCode },
-      origin === undefined ? {} : { origin }
+      // A request from another origin is refused before its body is read,
+      // and the dev proxy then drops the connection; keeping it out of the
+      // pool stops the next test from reusing a closed one.
+      origin === undefined ? {} : { origin, keepalive: false }
     )
   ).status;
 }

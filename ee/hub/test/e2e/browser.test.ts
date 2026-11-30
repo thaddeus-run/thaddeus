@@ -193,4 +193,25 @@ describe('in a browser', () => {
       await alice.unroute(big);
     }
   }, 120_000);
+
+  test('a large change shows 50 files first and the rest on request', async () => {
+    const key = Identity.create();
+    await linkKeyByHook(dev, 'alice@hub.test', key.did);
+    const files = (n: number) =>
+      Object.fromEntries(
+        Array.from({ length: 60 }, (_, i) => [
+          `lib/f${String(i).padStart(2, '0')}.ts`,
+          `export const v = ${n};\n`,
+        ])
+      );
+    await migrateRepo(dev, key, org, 'many', [files(1), files(2)]);
+    await open(alice, `/${org}/many/changes/2`);
+    await alice.getByText('showing 50 of 60').waitFor({ timeout: 60_000 });
+    await alice.getByRole('button', { name: 'Show the next 10' }).click();
+    await alice.getByText('showing 50 of 60').waitFor({ state: 'detached' });
+    expect(
+      await alice.getByRole('button', { name: /Show the next/ }).count()
+    ).toBe(0);
+    await alice.screenshot({ path: join(shots, 'browser-change-more.png') });
+  }, 240_000);
 });

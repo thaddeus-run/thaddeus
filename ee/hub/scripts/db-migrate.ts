@@ -1,7 +1,7 @@
 import { drizzle } from 'drizzle-orm/postgres-js';
 import { migrate } from 'drizzle-orm/postgres-js/migrator';
 // Applies every migration in drizzle/ to the database named by HUB_DB_HOST,
-// HUB_DB_PORT, HUB_DB_NAME, HUB_DB_USER and HUB_DB_PASSWORD, over TLS. The
+// HUB_DB_PORT, HUB_DB_NAME, HUB_DB_USER and HUB_DB_PASSWORD, over verified TLS. The
 // deploy runs it before the Worker so a new schema is in place first; a
 // migration already applied is skipped.
 import { join } from 'node:path';
@@ -22,7 +22,9 @@ const sql = postgres({
   database: need('HUB_DB_NAME'),
   username: need('HUB_DB_USER'),
   password: need('HUB_DB_PASSWORD'),
-  ssl: 'require',
+  // Checks the server's certificate against the system roots, as
+  // PlanetScale's own URLs ask (sslrootcert=system); 'require' would not.
+  ssl: 'verify-full',
   max: 1,
   connect_timeout: 30,
   onnotice: () => undefined,
