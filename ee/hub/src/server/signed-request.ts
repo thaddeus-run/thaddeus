@@ -106,7 +106,7 @@ export async function verifyBodySignature(
 export async function boundedBody(
   request: Request,
   limit: number
-): Promise<Uint8Array> {
+): Promise<Uint8Array<ArrayBuffer>> {
   const tooLarge = () =>
     new HubError(413, 'too_large', `the body is over ${limit} bytes`);
   if (Number(request.headers.get('content-length') ?? '0') > limit) {

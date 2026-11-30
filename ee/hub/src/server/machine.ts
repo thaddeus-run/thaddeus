@@ -6,7 +6,6 @@ import type {
   Scope,
 } from '@thaddeus.run/authority';
 import type { HeadRecord } from '@thaddeus.run/log';
-import type { Evidence } from '@thaddeus.run/migrate';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { and, eq, isNotNull, isNull, or } from 'drizzle-orm';
 
@@ -160,13 +159,13 @@ export async function migrateStep(
   const signed: Signed = { token, action, proof };
   const tenant = tenantOf(hubEnv(), org);
   switch (step) {
-    case 'begin': {
-      const { consent, evidence } = decodeRecord(body) as {
-        consent: string;
-        evidence: Evidence;
-      };
-      return answer(await tenant.migrateBegin(signed, consent, evidence));
-    }
+    case 'begin':
+      // As a stream: the evidence covers every file of every version, and
+      // for a large repository it is over the 32 MiB Workers RPC allows for
+      // a value passed whole.
+      return answer(
+        await tenant.migrateBegin(signed, new Blob([body]).stream())
+      );
     case 'missing':
       return answer(await tenant.migrateMissing(signed));
     case 'put':

@@ -26,6 +26,7 @@ import {
   type Report,
   type VersionChanges,
 } from '@thaddeus.run/migrate';
+import { decodeRecord } from '@thaddeus.run/store';
 import { DurableObject } from 'cloudflare:workers';
 
 import type { HubEnv } from '../env';
@@ -192,12 +193,21 @@ export class TenantObject extends DurableObject<HubEnv> {
   // repository; the authority checks the signature, the credential and the
   // current policy; the migrator checks the consent and the evidence.
 
+  // The begin body arrives as a byte stream and is decoded here, since its
+  // evidence can be over the 32 MiB Workers RPC allows for a value passed
+  // whole.
   async migrateBegin(
     signed: Signed,
-    consent: string,
-    evidence: Evidence
+    body: ReadableStream<Uint8Array>
   ): Promise<Outcome<Progress>> {
-    return this.#step(signed, 'begin', (m, a) => m.begin(a, consent, evidence));
+    return this.#step(signed, 'begin', async (m, a) => {
+      const bytes = new Uint8Array(await new Response(body).arrayBuffer());
+      const { consent, evidence } = decodeRecord(bytes) as {
+        consent: string;
+        evidence: Evidence;
+      };
+      return m.begin(a, consent, evidence);
+    });
   }
 
   async migrateMissing(signed: Signed): Promise<Outcome<FileRef[]>> {

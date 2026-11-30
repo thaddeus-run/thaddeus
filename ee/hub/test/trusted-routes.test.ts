@@ -107,6 +107,34 @@ describe('signed migration routes', () => {
     ).toEqual(['web']);
   });
 
+  test('a begin body over 32 MiB is accepted', async () => {
+    // Real evidence padded past what Workers RPC passes as one value; the
+    // migrator ignores the extra field. Passed whole, it fails with a 500.
+    const hub = new HubClient(dev.base, aliceKey, (request) =>
+      fetch(request, { keepalive: false })
+    );
+    const service = await hub.prepare(org, 'huge', {
+      server: source.url,
+      repo: 'acme/web',
+    });
+    const token = await hub.issue(org, 'huge', service);
+    const read = await readSource(source, aliceKey, 'acme/web');
+    const consent = read.consent(aliceKey, {
+      service,
+      tenant: org,
+      repo: 'huge',
+    });
+    const padded = {
+      ...read.evidence,
+      padding: 'x'.repeat(33 * 1024 * 1024),
+    } as typeof read.evidence;
+    expect(
+      await refusedWith(
+        hub.migration(org, 'huge', token, service).begin(consent, padded)
+      )
+    ).toBe('ok');
+  });
+
   test('a key that is not linked gets nothing', async () => {
     const hub = new HubClient(dev.base, Identity.create());
     expect(
