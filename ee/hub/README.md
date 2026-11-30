@@ -126,7 +126,9 @@ bun ee/hub/scripts/smoke.ts https://hub.thaddeus.run
 
 The Cloudflare token needs the Workers template's permissions plus Hyperdrive,
 Secrets Store and DNS edit on the account and the `thaddeus.run` zone. A prod
-deploy stops before it changes anything when a required value is missing.
+deploy stops before it touches Cloudflare when a required value is missing.
+Database migrations run first and may already have applied. So far they only add
+tables and columns, so the Worker still running keeps working.
 
 ### Operating it
 
