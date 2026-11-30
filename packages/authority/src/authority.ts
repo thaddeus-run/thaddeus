@@ -14,6 +14,7 @@ import {
   deepFreeze,
   digest,
   randomId,
+  serviceSigningBytes,
 } from './codec';
 import { AuthorityError, type AuthorityErrorCode } from './errors';
 import {
@@ -1147,7 +1148,9 @@ export class Authority {
             },
             actorClaims,
           };
-          const signature = await this.#signer.sign(headBytes(unsigned));
+          const signature = await this.#signer.sign(
+            serviceSigningBytes(headBytes(unsigned))
+          );
           const record: ServiceHeadRecord = deepFreeze({
             ...unsigned,
             id: headId(unsigned),

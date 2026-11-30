@@ -22,6 +22,7 @@ import {
   proveIssue,
   proveRevoke,
   type RevokeTarget,
+  type ServiceSigner,
 } from '../src';
 
 await ready();
@@ -63,6 +64,8 @@ export async function world(
     backend?: Durable;
     clock?: Clock;
     service?: Identity;
+    // Signs in place of `service`, such as one that refuses long messages.
+    signer?: ServiceSigner;
     rootBytes?: Uint8Array;
     nonceCapacity?: number;
   } = {}
@@ -75,7 +78,7 @@ export async function world(
   const root = LocalRootKey.fromBytes(rootBytes);
   const authority = await Authority.open({
     backend,
-    signer: service,
+    signer: options.signer ?? service,
     now: clock.now,
     ...(options.nonceCapacity === undefined
       ? {}

@@ -181,6 +181,31 @@ describe('organizations', () => {
     }
   });
 
+  test('a tenant created by a try whose answer was lost stays with its creator', async () => {
+    const handle = `lost-${crypto.randomUUID().slice(0, 6)}`;
+    expect((await createOrg(alice, handle)).status).toBe(201);
+    // As if the answer from createTenant never came back: the hub removed
+    // the rows, while the tenant itself was created.
+    const db = postgres(dev.postgres.url, { max: 1 });
+    try {
+      await db`delete from organization where handle = ${handle}`;
+    } finally {
+      await db.end();
+    }
+    // Someone else cannot take the handle the tenant holds for Alice.
+    const carol = await signInByMagicLink(dev.base, 'carol@hub.test');
+    expect((await createOrg(carol, handle)).status).toBe(409);
+    // Alice trying again gets her organization back.
+    expect((await createOrg(alice, handle)).status).toBe(201);
+    const mine = JSON.parse(await (await alice.fetch('/api/orgs')).text()) as {
+      org: string;
+      admin: boolean;
+    }[];
+    expect(mine).toContainEqual(
+      expect.objectContaining({ org: handle, admin: true })
+    );
+  });
+
   test('a tenant that fails while being created leaves the handle free', async () => {
     const handle = `fail-${crypto.randomUUID().slice(0, 6)}`;
     await fetch(

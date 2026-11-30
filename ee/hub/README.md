@@ -64,8 +64,11 @@ Alchemy reads these when it starts and binds them to the Worker.
 
 | Variable                   | Meaning                                                                        |
 | -------------------------- | ------------------------------------------------------------------------------ |
-| `HUB_SERVICE_SEED`         | 32 bytes as 64 hex characters. The trusted service's signing key. Required.    |
-| `HUB_ROOT_KEY`             | 32 bytes as 64 hex characters. Wraps data keys and web keys. Required.         |
+| `HUB_SERVICE_SEED`         | 32 bytes as 64 hex characters. The trusted service's signing key, without KMS. |
+| `HUB_ROOT_KEY`             | 32 bytes as 64 hex characters. Wraps data keys and web keys, without KMS.      |
+| `HUB_SERVICE_KMS_KEY_ARN`  | An Ed25519 AWS KMS key that signs instead of `HUB_SERVICE_SEED`.               |
+| `HUB_ROOT_KMS_KEY_ARN`     | A symmetric AWS KMS key that wraps instead of `HUB_ROOT_KEY`.                  |
+| `HUB_AWS_ACCESS_KEY_ID`    | With `HUB_AWS_SECRET_ACCESS_KEY`: the access key that may use those two keys.  |
 | `HUB_AUTH_SECRET`          | Better Auth's secret for signing cookies and tokens. Required.                 |
 | `HUB_ORIGIN`               | The site's origin, such as `http://localhost:1337`. Writes must come from it.  |
 | `HUB_ALLOWED_EMAILS`       | Comma-separated emails that may sign in at all.                                |
@@ -76,12 +79,67 @@ Alchemy reads these when it starts and binds them to the Worker.
 | `HUB_LINK_START_LIMIT`     | Link starts per address per minute. Defaults to 10.                            |
 | `HUB_DB_HOST`              | With `HUB_DB_PORT`, `HUB_DB_NAME`, `HUB_DB_USER`, `HUB_DB_PASSWORD`: Postgres. |
 | `HUB_DEV_PORT`             | The local port. Defaults to 1337.                                              |
-| `HUB_STATE`                | `cloudflare` keeps Alchemy state on the account, for deploys (THA-47).         |
+| `HUB_STATE`                | `cloudflare` keeps Alchemy state on the account. `hub:deploy` sets it.         |
 
-The database variables default to what `hub:db-up` starts.
-`HUB_SERVICE_KMS_KEY_ARN` and `HUB_ROOT_KMS_KEY_ARN` are reserved for AWS KMS
-custody, which comes with the first deploy (THA-47). Setting either one stops
-the Worker today rather than falling back to a local key.
+The database variables default to what `hub:db-up` starts. Either key may come
+from KMS or from hex; a KMS ARN wins when both are set.
+
+## Production
+
+<https://hub.thaddeus.run> is the `prod` stage of `alchemy.run.ts`.
+
+- **Cloudflare.** The Worker, one Durable Object per organization, the R2 bucket
+  for sealed file contents, a Hyperdrive connection with its query cache off,
+  and the custom domain. Alchemy keeps its state in the `thadhub-alchemy-state`
+  Worker on the account, with its two secrets in the account's Secrets Store.
+- **Postgres.** The `thadhub` database on the PlanetScale cluster, used as the
+  `thadhub` role, whose name carries the branch id (`thadhub.<branch>`). The
+  cluster's `postgres` admin inherits the role, so an admin connection can open
+  the database too.
+- **AWS KMS, eu-central-1.** `alias/thadhub-service`, an Ed25519 key that signs
+  credentials and head records, and `alias/thadhub-root`, a symmetric key with
+  yearly rotation that wraps every data key and web key. The Worker calls KMS as
+  the IAM user `thadhub-runtime`, which may only sign with the first and encrypt
+  and decrypt with the second.
+- **Resend.** Sign-in email goes from `ThadHub <hub@thaddeus.run>` with a key
+  that may only send for `thaddeus.run`.
+- **GitHub.** The ThadHub OAuth app, with the callback
+  `https://hub.thaddeus.run/api/auth/callback/github`.
+
+### Deploying
+
+`.github/workflows/hub-deploy.yml` deploys on every push to `main` that touches
+the hub or the packages it builds from, and by hand from the Actions tab. It
+reads every value from the `hub-production` environment, runs
+`moon run hub:deploy -- --stage prod --yes`, which applies new migrations
+(`hub:db-migrate`) before it updates Cloudflare, and then runs
+`scripts/smoke.ts`: health, the sign-in page, and a machine link start, which
+loads libsodium in the Worker and writes to Postgres.
+
+To deploy from a machine, export the same values plus `CLOUDFLARE_API_TOKEN` and
+`CLOUDFLARE_ACCOUNT_ID`, then:
+
+```bash
+CI=true moonx hub:deploy -- --stage prod --yes
+bun ee/hub/scripts/smoke.ts https://hub.thaddeus.run
+```
+
+The Cloudflare token needs the Workers template's permissions plus Hyperdrive,
+Secrets Store and DNS edit on the account and the `thaddeus.run` zone. A prod
+deploy stops before it touches Cloudflare when a required value is missing.
+Database migrations run first and may already have applied. So far they only add
+tables and columns, so the Worker still running keeps working.
+
+### Operating it
+
+- **Logs.** `wrangler tail <worker> --format json` streams requests and
+  `console` output. An error that becomes a bare 500 is logged with its stack
+  and cause as `unexpected error in …`.
+- **Who may sign in.** Change `HUB_ALLOWED_EMAILS` in the environment and
+  redeploy. Removing an address ends that person's sessions on their next
+  request.
+- **Rate limits.** Link starts are limited per address and approvals per user,
+  across isolates, by Cloudflare rate-limit bindings on the prod stage only.
 
 ## Tests
 

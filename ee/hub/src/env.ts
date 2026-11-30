@@ -21,4 +21,8 @@ export interface HubEnv extends KeyEnv {
   HUB_EMAIL_FROM?: string;
   // Link starts allowed per address per minute; 10 unless set.
   HUB_LINK_START_LIMIT?: string;
+  // Cloudflare rate limits shared by every isolate, bound on the prod stage
+  // only: link starts per address, and approvals per user.
+  LINK_START_LIMITER?: RateLimit;
+  LINK_APPROVE_LIMITER?: RateLimit;
 }

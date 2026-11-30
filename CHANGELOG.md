@@ -7,6 +7,14 @@ All notable changes to Thaddeus. Format follows
 
 ### Added
 
+- ThadHub runs at <https://hub.thaddeus.run> (THA-47). Its signing key and root
+  key live in AWS KMS, used through a runtime user that may only sign with one
+  and wrap with the other; the product database is a PlanetScale Postgres behind
+  Hyperdrive with its query cache off; sign-in email goes through Resend. A
+  GitHub Actions workflow migrates the database, deploys through Alchemy and
+  smoke-checks the result on every push to `main` that touches the hub. Link
+  starts and approvals are also rate limited across Worker isolates.
+
 - ThadHub (THA-54 / #108), the first hosted web app, in `ee/hub` under the FSL.
   People sign in with GitHub or a 10-minute email link. A web session lasts 8
   hours from sign-in, ends after an hour without use, and can be signed out from

@@ -9,6 +9,7 @@ export interface ChangedText {
   readonly before: string | null;
   readonly after: string | null;
   readonly binary: boolean;
+  readonly tooLarge?: boolean;
 }
 
 const LAYOUT_KEY = 'thadhub-diff-layout';
@@ -19,6 +20,12 @@ function storedLayout(): 'split' | 'unified' {
   } catch {
     return 'split';
   }
+}
+
+// A file whose two sides hold more than this many characters together.
+const LARGE_DIFF_CHARS = 20_000;
+function large(f: ChangedText): boolean {
+  return (f.before?.length ?? 0) + (f.after?.length ?? 0) > LARGE_DIFF_CHARS;
 }
 
 // Every changed file's diff, highlighted by Highlights and virtualized, in a
@@ -64,7 +71,11 @@ export function ChangeView(props: {
             id={`diff-${encodeURIComponent(f.path)}`}
             data-path={f.path}
           >
-            {f.binary ? (
+            {f.tooLarge === true ? (
+              <p className="border-rule text-muted border-b px-4 py-3">
+                {f.path}: {f.kind}, too large to show on this page
+              </p>
+            ) : f.binary ? (
               <p className="border-rule text-muted border-b px-4 py-3">
                 {f.path}: binary file {f.kind}
               </p>
@@ -77,6 +88,9 @@ export function ChangeView(props: {
                   preferredHighlighter: 'highlights',
                   diffStyle: layout,
                   overflow: 'scroll',
+                  // Word-level marks inside changed lines cost most on big
+                  // diffs, so a large file shows whole-line changes only.
+                  ...(large(f) ? { lineDiffType: 'none' as const } : {}),
                 }}
               />
             )}

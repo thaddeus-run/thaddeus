@@ -82,6 +82,19 @@ export function rateLimited(
   return false;
 }
 
+/**
+ * Counts one call against a Cloudflare rate limit shared by every isolate,
+ * and answers whether it is still under the limit. Without the binding, as
+ * under alchemy dev, only the in-memory counters apply.
+ */
+async function sharedLimit(
+  limiter: RateLimit | undefined,
+  key: string
+): Promise<boolean> {
+  if (limiter === undefined) return true;
+  return (await limiter.limit({ key })).success;
+}
+
 function origin(): string {
   return new URL(hubEnv().HUB_ORIGIN ?? 'http://localhost:1337').origin;
 }
@@ -103,7 +116,10 @@ export async function startLink(
   ip: string
 ) {
   const limit = Number(hubEnv().HUB_LINK_START_LIMIT ?? START_LIMIT);
-  if (rateLimited(starts, ip, limit, Date.now())) {
+  if (
+    rateLimited(starts, ip, limit, Date.now()) ||
+    !(await sharedLimit(hubEnv().LINK_START_LIMITER, `start:${ip}`))
+  ) {
     throw new HubError(
       429,
       'slow_down',
@@ -171,7 +187,10 @@ export async function approveLink(userId: string, code: string) {
   const recent = (failedApprovals.get(userId) ?? []).filter(
     (t) => now - t < 60_000
   );
-  if (recent.length >= APPROVE_FAILURE_LIMIT) {
+  if (
+    recent.length >= APPROVE_FAILURE_LIMIT ||
+    !(await sharedLimit(hubEnv().LINK_APPROVE_LIMITER, `approve:${userId}`))
+  ) {
     throw new HubError(429, 'slow_down', 'too many wrong codes; wait a minute');
   }
   const approved = await db()
@@ -251,6 +270,10 @@ export async function completeLink(body: {
       'waiting for approval in the browser'
     );
   }
+  // The machine names the service DID in every credential request it makes.
+  // Read it before the code is spent: if KMS cannot answer, the machine can
+  // try again with the same code.
+  const service = (await serviceSigner(hubEnv())).did;
   // Checking and spending the code is one statement, so it works once.
   const spent = await db()
     .update(linkRequests)
@@ -303,8 +326,6 @@ export async function completeLink(body: {
     .select({ email: user.email })
     .from(user)
     .where(eq(user.id, userId));
-  // The machine names this DID in every credential request it makes.
-  const service = serviceSigner(hubEnv()).did;
   return { email: owner?.email ?? '', did, service };
 }
 

@@ -10,11 +10,14 @@ import type { TenantObject } from './src/trusted/tenant-object';
 // one TenantObject Durable Object per organization, an R2 bucket for sealed
 // file contents, and a Hyperdrive binding to the product database.
 //
-// THA-54 runs it under `alchemy dev` only. State then lives in .alchemy/ and
-// no Cloudflare account is needed. Deploys (THA-47) set HUB_STATE=cloudflare
-// to keep state in a Worker on the account, like the landing does.
+// `alchemy dev` keeps state in .alchemy/ and needs no Cloudflare account. The
+// `prod` stage is hub.thaddeus.run: `moonx hub:deploy` sets HUB_STATE=cloudflare
+// so state lives in a Worker on the account, like the landing's, and every
+// value in PROD_REQUIRED must be set (docs in README.md).
 const env = process.env;
-// The product database. The defaults match `moonx hub:db-up`.
+const PROD_DOMAIN = 'hub.thaddeus.run';
+// The product database. The defaults match `moonx hub:db-up`; prod points at
+// the thadhub database on PlanetScale.
 const db = {
   scheme: 'postgres' as const,
   host: env.HUB_DB_HOST ?? 'localhost',
@@ -23,6 +26,24 @@ const db = {
   user: env.HUB_DB_USER ?? 'postgres',
   password: Redacted.make(env.HUB_DB_PASSWORD ?? 'postgres'),
 };
+// A prod deploy stops before it starts unless all of these are set, so a
+// missing secret never ships a Worker that refuses every request.
+const PROD_REQUIRED = [
+  'HUB_DB_HOST',
+  'HUB_DB_PORT',
+  'HUB_DB_NAME',
+  'HUB_DB_USER',
+  'HUB_DB_PASSWORD',
+  'HUB_AUTH_SECRET',
+  'HUB_ALLOWED_EMAILS',
+  'HUB_SERVICE_KMS_KEY_ARN',
+  'HUB_ROOT_KMS_KEY_ARN',
+  'HUB_AWS_ACCESS_KEY_ID',
+  'HUB_AWS_SECRET_ACCESS_KEY',
+  'HUB_RESEND_API_KEY',
+  'HUB_GITHUB_CLIENT_ID',
+  'HUB_GITHUB_CLIENT_SECRET',
+];
 
 // Binds a secret from the environment only when it is set, so a missing one
 // surfaces as the Worker's own startup error that names it.
@@ -49,34 +70,73 @@ export default Alchemy.Stack(
   },
   Effect.gen(function* () {
     const stage = yield* Alchemy.Stage;
+    const prod = stage === 'prod';
+    if (prod) {
+      const missing = PROD_REQUIRED.filter(
+        (name) => env[name] === undefined || env[name] === ''
+      );
+      if (missing.length > 0) {
+        return yield* Effect.die(
+          new Error(`the prod stage needs ${missing.join(', ')}`)
+        );
+      }
+    }
     const content = yield* Cloudflare.R2.Bucket('Content');
     // Under `alchemy dev` the binding points at the `dev` origin, a local
-    // Postgres. The deployed origin is PlanetScale, configured in THA-47.
+    // Postgres. Caching stays off: sessions, revocations and grants are read
+    // through this binding and must never be served stale.
     const database = yield* Cloudflare.Hyperdrive.Connection('Db', {
       origin: db,
+      caching: { disabled: true },
+      // The PlanetScale cluster allows 25 connections, three of them for
+      // superusers, and other apps share it. Hyperdrive's default pool held
+      // seven idle ones and filled the cluster; 5 is Cloudflare's minimum.
+      originConnectionLimit: 5,
       dev: { ...db, sslmode: 'disable' },
     });
     const website = yield* Cloudflare.Website.Vite('Website', {
       main: 'src/worker.ts',
       compatibility: { flags: ['nodejs_compat'] },
+      // A hostname belongs to one Worker, so only prod takes the domain.
+      domain: prod ? { name: PROD_DOMAIN } : undefined,
       env: {
         TENANT: Cloudflare.DurableObject<TenantObject>('TenantObject'),
         CONTENT: content,
         DB: database,
         // Test hook routes exist only on stages whose name starts with test.
         HUB_TEST_HOOKS: stage.startsWith('test') ? '1' : '0',
-        // The service signing seed and the root key, 32 bytes as hex each.
-        // The Worker refuses to start without them (src/trusted/keys.ts).
+        ...(prod
+          ? { HUB_ORIGIN: `https://${PROD_DOMAIN}` }
+          : plain('HUB_ORIGIN')),
+        // Development keys as hex: the service signing seed and the root key.
         ...secret('HUB_SERVICE_SEED'),
         ...secret('HUB_ROOT_KEY'),
+        // Deployed keys in AWS KMS, used with the restricted runtime user.
+        ...plain('HUB_SERVICE_KMS_KEY_ARN'),
+        ...plain('HUB_ROOT_KMS_KEY_ARN'),
+        ...secret('HUB_AWS_ACCESS_KEY_ID'),
+        ...secret('HUB_AWS_SECRET_ACCESS_KEY'),
         ...secret('HUB_AUTH_SECRET'),
         ...secret('HUB_GITHUB_CLIENT_SECRET'),
         ...secret('HUB_RESEND_API_KEY'),
-        ...plain('HUB_ORIGIN'),
         ...plain('HUB_ALLOWED_EMAILS'),
         ...plain('HUB_GITHUB_CLIENT_ID'),
         ...plain('HUB_EMAIL_FROM'),
         ...plain('HUB_LINK_START_LIMIT'),
+        // Limits shared by every isolate of the deployed Worker, on top of
+        // the in-memory counters that cover one isolate (src/server/link.ts).
+        ...(prod
+          ? {
+              LINK_START_LIMITER: Cloudflare.RateLimit('LINK_START_LIMITER', {
+                namespaceId: 4701,
+                simple: { limit: 10, period: 60 },
+              }),
+              LINK_APPROVE_LIMITER: Cloudflare.RateLimit(
+                'LINK_APPROVE_LIMITER',
+                { namespaceId: 4702, simple: { limit: 20, period: 60 } }
+              ),
+            }
+          : {}),
       },
       dev: {
         port: Number(env.HUB_DEV_PORT ?? '1337'),

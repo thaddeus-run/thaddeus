@@ -6,9 +6,11 @@ import {
   describeAttribution,
   type HeadContent,
   type ServiceHeadRecord,
+  type ServiceSigner,
   signActorClaim,
   verifyHeadRecord,
 } from '../src';
+import { headBytes } from '../src/head';
 import {
   fileBackend,
   Identity,
@@ -23,8 +25,14 @@ import {
 
 const TENANT = 'acme';
 
-async function setup(backend?: ReturnType<typeof fileBackend>) {
-  const w = await world(backend === undefined ? {} : { backend });
+async function setup(
+  backend?: ReturnType<typeof fileBackend>,
+  signer?: ServiceSigner
+) {
+  const w = await world({
+    ...(backend === undefined ? {} : { backend }),
+    ...(signer === undefined ? {} : { signer }),
+  });
   const admin = Identity.create();
   const agent = Identity.create();
   const worker = Identity.create();
@@ -56,6 +64,60 @@ async function setup(backend?: ReturnType<typeof fileBackend>) {
     });
   return { w, admin, agent, worker, workerToken, integrate };
 }
+
+// Signs the way AWS KMS does: plain Ed25519 over at most 4096 bytes. It
+// records the length of everything it was asked to sign.
+function kmsLikeSigner(): { signer: ServiceSigner; lengths: number[] } {
+  const key = Identity.create();
+  const lengths: number[] = [];
+  return {
+    lengths,
+    signer: {
+      did: key.did,
+      sign: (bytes) => {
+        lengths.push(bytes.length);
+        if (bytes.length > 4096)
+          throw new Error('KMS: message over 4096 bytes');
+        return key.sign(bytes);
+      },
+    },
+  };
+}
+
+describe('service signatures through a key store that signs at most 4096 bytes', () => {
+  test('a record listing 300 changed paths is signed as a digest and verifies', async () => {
+    const { signer, lengths } = kmsLikeSigner();
+    const { w, integrate } = await setup(undefined, signer);
+    const paths = Array.from(
+      { length: 300 },
+      (_, i) => `src/components/module-${i}/index.ts`
+    );
+    const record = await w.authority.advance(await integrate(paths), {
+      view: 'main',
+      expectedVersion: null,
+      revision: 'rev-1',
+      changedPaths: paths,
+    });
+    const { id: _id, signature: _sig, ...unsigned } = record;
+    expect(headBytes(unsigned).length).toBeGreaterThan(4096);
+    verifyHeadRecord(record, w.authority.did);
+    expect(Math.max(...lengths)).toBeLessThanOrEqual(4096);
+  });
+
+  test('a short record is still signed byte for byte, as before the rule', async () => {
+    const { signer, lengths } = kmsLikeSigner();
+    const { w, integrate } = await setup(undefined, signer);
+    const record = await w.authority.advance(await integrate(), {
+      view: 'main',
+      expectedVersion: null,
+      revision: 'rev-1',
+      changedPaths: ['src/a.ts'],
+    });
+    const { id: _id, signature: _sig, ...unsigned } = record;
+    expect(lengths).toContain(headBytes(unsigned).length);
+    verifyHeadRecord(record, w.authority.did);
+  });
+});
 
 describe('service-authorized history advancement', () => {
   test('the service signs a chained record of who asked for each advancement', async () => {

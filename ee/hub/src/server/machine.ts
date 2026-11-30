@@ -12,7 +12,7 @@ import { and, eq, isNotNull, isNull, or } from 'drizzle-orm';
 import { type Outcome, type Signed, tenantOf } from '../trusted/client';
 import { db, hubEnv } from './context';
 import { linkedKeys, members, organizations, repositories } from './db/schema';
-import { errorResponse, HubError } from './errors';
+import { errorResponse, HubError, logUnexpected } from './errors';
 import { refreshCredentials, syncPolicy } from './orgs';
 import {
   boundedBody,
@@ -96,6 +96,7 @@ export async function machineRoute(
     return await run();
   } catch (error) {
     if (error instanceof HubError) return errorResponse(error);
+    logUnexpected('a machine route', error);
     throw error;
   }
 }
@@ -191,11 +192,21 @@ export async function migrateStep(
     }
     case 'rollback': {
       const outcome = await tenant.migrateRollback(signed);
-      if (outcome.ok) {
+      const isRepo = and(
+        eq(repositories.org, org),
+        eq(repositories.name, repo)
+      );
+      if (outcome.ok && outcome.value === null) {
+        // A reservation that no migration used: it goes, and any source may
+        // take the name again.
+        await db()
+          .delete(repositories)
+          .where(and(isRepo, isNull(repositories.cutoverAt)));
+      } else if (outcome.ok) {
         await db()
           .update(repositories)
           .set({ withdrawnAt: new Date() })
-          .where(and(eq(repositories.org, org), eq(repositories.name, repo)));
+          .where(isRepo);
       }
       return answer(outcome);
     }
@@ -290,6 +301,23 @@ async function prepare(
       'not_an_admin',
       'only an admin of the organization moves a repository in'
     );
+  }
+  // A cutover whose own Postgres write failed leaves the row pending while
+  // the tenant already serves the repository. Record it now, and answer as
+  // for any repository already moved in.
+  const migration = await tenantOf(hubEnv(), org).migrationState(repo);
+  if (migration.ok && migration.value?.state === 'cutover') {
+    await db()
+      .update(repositories)
+      .set({ cutoverAt: new Date(migration.value.at), withdrawnAt: null })
+      .where(
+        and(
+          eq(repositories.org, org),
+          eq(repositories.name, repo),
+          isNull(repositories.cutoverAt)
+        )
+      );
+    throw new HubError(409, 'exists', `${org}/${repo} is already in ThadHub`);
   }
   // Records the repository and its source in one statement. An existing row
   // is taken over only by its own source, when it was withdrawn or is an

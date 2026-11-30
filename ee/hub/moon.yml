@@ -24,6 +24,30 @@ tasks:
       persistent: true
       runInCI: 'skip'
 
+  # Applies drizzle/ to the database in HUB_DB_* over TLS, such as prod's
+  # PlanetScale database. The deploy runs it first.
+  db-migrate:
+    command: 'bun scripts/db-migrate.ts'
+    options:
+      cache: false
+      runInCI: 'always'
+
+  # Deploys a stage to Cloudflare with state kept on the account. Forward the
+  # stage, e.g. `CI= moonx hub:deploy -- --stage prod --yes`. The prod stage
+  # needs the variables listed in alchemy.run.ts (PROD_REQUIRED) and
+  # CLOUDFLARE_API_TOKEN with CLOUDFLARE_ACCOUNT_ID. Launched through bun
+  # because Alchemy rejects the pinned node 24.11.0.
+  deploy:
+    command: 'bun alchemy deploy'
+    env:
+      HUB_STATE: 'cloudflare'
+    deps:
+      - '^:build'
+      - 'db-migrate'
+    options:
+      cache: false
+      runInCI: 'always'
+
   # Writes a migration into drizzle/ for schema changes in src/server/db.
   db-generate:
     command: 'drizzle-kit generate'

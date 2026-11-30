@@ -87,6 +87,9 @@ const STEP_SCOPE: Record<string, Scope> = {
  * The Worker never holds a credential's authorization or a data key. It sends
  * a signed request, and everything that checks or uses it happens in here.
  */
+/** The most file bytes one readAt answers with. */
+export const READ_AT_BUDGET = 8 * 1024 * 1024;
+
 export class TenantObject extends DurableObject<HubEnv> {
   readonly #tenant: string;
   #service: Service | undefined;
@@ -108,7 +111,7 @@ export class TenantObject extends DurableObject<HubEnv> {
       const backend = new DurableBackend(ctx.storage, env.CONTENT, name);
       const authority = await Authority.open({
         backend,
-        signer: serviceSigner(env),
+        signer: await serviceSigner(env),
         now: () => Date.now() + this.#clockOffset,
       });
       const custody = new KeyCustody({
@@ -145,6 +148,15 @@ export class TenantObject extends DurableObject<HubEnv> {
         throw error;
       }
     });
+  }
+
+  /**
+   * The newest state of a repository's migration, or null when none began.
+   * The hub reads it to record a cutover whose own Postgres write failed and
+   * to cancel a reservation that no migration ever used.
+   */
+  async migrationState(repo: string): Promise<Outcome<MigrationState | null>> {
+    return this.#run(() => this.#svc().migrator.status(this.#tenant, repo));
   }
 
   async changePolicy(
@@ -235,11 +247,16 @@ export class TenantObject extends DurableObject<HubEnv> {
   // A rollback of a migration that is already rolled back answers with that
   // state instead of refusing. The hub records a rollback in Postgres after
   // this call, so if that write failed, running the same rollback again
-  // lets the hub record it.
-  async migrateRollback(signed: Signed): Promise<Outcome<MigrationState>> {
+  // lets the hub record it. With no migration at all, as after a prepare
+  // that never began, it answers null: there is nothing here to withdraw,
+  // and the hub cancels the reservation.
+  async migrateRollback(
+    signed: Signed
+  ): Promise<Outcome<MigrationState | null>> {
     return this.#step(signed, 'rollback', async (m, a) => {
       const current = await m.status(a.tenant, a.repo);
-      return current?.state === 'rolled_back' ? current : m.rollback(a);
+      if (current === null) return null;
+      return current.state === 'rolled_back' ? current : m.rollback(a);
     });
   }
 
@@ -278,16 +295,30 @@ export class TenantObject extends DurableObject<HubEnv> {
     return this.#read(signed, (m, a) => m.treeAt(a, view, version));
   }
 
+  // Files of one version, in order, up to READ_AT_BUDGET bytes in all. A file
+  // that would pass the budget comes back with null bytes, so one answer
+  // stays well under the 32 MiB Workers RPC carries and the page can say the
+  // file is too large to show.
   async readAt(
     signed: Signed,
     view: string,
     version: number,
     paths: string[]
-  ): Promise<Outcome<{ path: string; bytes: Uint8Array }[]>> {
+  ): Promise<Outcome<{ path: string; bytes: Uint8Array | null }[]>> {
     return this.#read(signed, async (m, a) => {
-      const out: { path: string; bytes: Uint8Array }[] = [];
+      const out: { path: string; bytes: Uint8Array | null }[] = [];
+      let total = 0;
       for (const path of paths) {
-        out.push({ path, bytes: await m.readAt(a, view, version, path) });
+        const bytes =
+          total >= READ_AT_BUDGET
+            ? null
+            : await m.readAt(a, view, version, path);
+        if (bytes === null || total + bytes.byteLength > READ_AT_BUDGET) {
+          out.push({ path, bytes: null });
+          continue;
+        }
+        total += bytes.byteLength;
+        out.push({ path, bytes });
       }
       return out;
     });

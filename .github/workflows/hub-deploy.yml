@@ -1,0 +1,85 @@
+# Deploys ThadHub (ee/hub) to hub.thaddeus.run, the `prod` stage of
+# ee/hub/alchemy.run.ts. It runs when a push to main touches the hub or the
+# packages it builds from, and by hand. Pull requests reach main only after CI
+# passed on them, so this does not run the tests again.
+#
+# `moon run hub:deploy` applies the database migrations first (hub:db-migrate),
+# then lets Alchemy update the Worker, the Durable Objects, R2, Hyperdrive and
+# the custom domain. Alchemy keeps its state in a Worker on the Cloudflare
+# account, so a run picks up where the last deploy left off.
+#
+# Every value comes from the `hub-production` environment; ee/hub/README.md
+# lists them and what each is for.
+name: Deploy ThadHub
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'ee/hub/**'
+      - 'packages/**'
+      - 'package.json'
+      - 'bun.lock'
+      - 'patches/**'
+      - '.prototools'
+      - '.github/workflows/hub-deploy.yml'
+  workflow_dispatch:
+
+# One deploy at a time, and a running deploy is never cancelled halfway.
+concurrency:
+  group: hub-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    # A run started by hand from another branch would deploy that branch.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: hub-production
+      url: https://hub.thaddeus.run
+    steps:
+      # Both actions are pinned to a commit: this job holds production secrets.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install proto toolchain
+        uses: moonrepo/setup-toolchain@261c62cb5b0f580c7be7c8cd0f023a2e96756095 # v0.6.4
+        with:
+          auto-install: true
+
+      - name: Install dependencies
+        run: |
+          sed -i 's/^minimumReleaseAge = .*/minimumReleaseAge = 0/' bunfig.toml
+          bun install --frozen-lockfile
+
+      # The deploy task is runInCI: 'always'; the CI= prefix is not needed.
+      - name: Migrate the database and deploy
+        run: moon run hub:deploy -- --stage prod --yes
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          HUB_DB_HOST: ${{ secrets.HUB_DB_HOST }}
+          HUB_DB_PORT: ${{ vars.HUB_DB_PORT }}
+          HUB_DB_NAME: ${{ vars.HUB_DB_NAME }}
+          HUB_DB_USER: ${{ secrets.HUB_DB_USER }}
+          HUB_DB_PASSWORD: ${{ secrets.HUB_DB_PASSWORD }}
+          HUB_AUTH_SECRET: ${{ secrets.HUB_AUTH_SECRET }}
+          HUB_ALLOWED_EMAILS: ${{ vars.HUB_ALLOWED_EMAILS }}
+          HUB_SERVICE_KMS_KEY_ARN: ${{ vars.HUB_SERVICE_KMS_KEY_ARN }}
+          HUB_ROOT_KMS_KEY_ARN: ${{ vars.HUB_ROOT_KMS_KEY_ARN }}
+          HUB_AWS_ACCESS_KEY_ID: ${{ secrets.HUB_AWS_ACCESS_KEY_ID }}
+          HUB_AWS_SECRET_ACCESS_KEY: ${{ secrets.HUB_AWS_SECRET_ACCESS_KEY }}
+          HUB_RESEND_API_KEY: ${{ secrets.HUB_RESEND_API_KEY }}
+          HUB_EMAIL_FROM: ${{ vars.HUB_EMAIL_FROM }}
+          HUB_GITHUB_CLIENT_ID: ${{ vars.HUB_GITHUB_CLIENT_ID }}
+          HUB_GITHUB_CLIENT_SECRET: ${{ secrets.HUB_GITHUB_CLIENT_SECRET }}
+
+      # Health, the sign-in page, and a machine link start, which loads
+      # libsodium in the Worker and writes to Postgres (ee/hub/scripts/smoke.ts).
+      - name: Smoke-check the deployed hub
+        working-directory: ee/hub
+        run: bun scripts/smoke.ts https://hub.thaddeus.run
