@@ -26,6 +26,12 @@ the CLI, every `@thaddeus.run/*` package, `lazythad`, the docs and the landing
 page stay outside `ee/` under Apache-2.0. When in doubt, ask: would someone
 running their own Thaddeus server need this? If yes, it is not `ee/`.
 
+## Projects
+
+- [`hub/`](./hub/README.md): the ThadHub web app. Sign-in, organizations, linked
+  machine keys, and pages for reading repositories moved in from a Thaddeus
+  server.
+
 ## Adding a project
 
 Create `ee/<name>/` with its own `package.json` and `moon.yml`. Bun's

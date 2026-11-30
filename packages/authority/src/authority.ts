@@ -1004,6 +1004,44 @@ export class Authority {
   }
 
   /**
+   * The service head record for one version of a view, or null when the view
+   * has no record at that version. It is checked the same way as `head`, so a
+   * record moved under another view or version is refused. The record is
+   * frozen.
+   */
+  async headAt(
+    tenant: string,
+    repo: string,
+    view: string,
+    version: number
+  ): Promise<ServiceHeadRecord | null> {
+    assertTenant(tenant);
+    assertName('repo', repo);
+    assertName('view', view);
+    if (!Number.isSafeInteger(version) || version < 0) {
+      throw new RangeError('a head version is a non-negative integer');
+    }
+    const record = await this.#read<ServiceHeadRecord>(
+      `${headPrefix(tenant, repo, view)}${pad(version, 12)}`
+    );
+    if (record === undefined) return null;
+    verifyHeadRecord(record, this.did);
+    if (
+      record.tenant !== tenant ||
+      record.repo !== repo ||
+      record.view !== view ||
+      record.version !== version
+    ) {
+      throw new AuthorityError(
+        'invalid_claim',
+        'the head record is stored under another view or version'
+      );
+    }
+    deepFreeze(record);
+    return record;
+  }
+
+  /**
    * Advances a view's shared history under an `integrate` authorization. The
    * policy check and the version check happen inside the tenant's lock, so a
    * policy change or revocation either lands first and refuses this, or lands

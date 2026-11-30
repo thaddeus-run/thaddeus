@@ -1,0 +1,321 @@
+import { type Action, proveAction } from '@thaddeus.run/authority';
+import { count, eq } from 'drizzle-orm';
+
+import type { HubEnv } from '../env';
+import { rootKey } from '../trusted/keys';
+import type { BackendProbe } from '../trusted/tenant-object';
+import { authorizeWeb } from './authorize';
+import { db } from './context';
+import { linkedKeys, members, organizations, user, webKeys } from './db/schema';
+import { MAILBOX } from './email';
+import { syncUserOrgs } from './orgs';
+import { webSession } from './session';
+import { cachedWebKeys, forgetWebKeys, webKeyOf } from './web-key';
+
+// Routes under /__test/ that tests use to reach inside the Worker, such as
+// writing straight to a tenant object. They answer only when HUB_TEST_HOOKS
+// is '1', which alchemy.run.ts sets for stages whose name starts with `test`.
+// Otherwise this returns null and the request falls through to the app,
+// which answers 404 like for any unknown path.
+export async function testHook(
+  request: Request,
+  env: HubEnv
+): Promise<Response | null> {
+  const url = new URL(request.url);
+  if (!url.pathname.startsWith('/__test/') || env.HUB_TEST_HOOKS !== '1') {
+    return null;
+  }
+  const [area, tenant, op] = url.pathname.split('/').slice(2);
+  if (area === 'email') {
+    const to = (url.searchParams.get('to') ?? '').toLowerCase();
+    const found = JSON.parse(
+      await env.TENANT.getByName(MAILBOX).testBackend({
+        op: 'get',
+        key: `mail/${to}`,
+      })
+    ) as { value?: string } | null;
+    return found === null
+      ? new Response('no email', { status: 404 })
+      : new Response(atob(found.value ?? ''), {
+          headers: { 'content-type': 'application/json' },
+        });
+  }
+  // The fake GitHub's authorize page: signs in as the email in fake_email
+  // by handing it back as the code.
+  if (area === 'oauth' && tenant === 'authorize') {
+    const redirect = new URL(url.searchParams.get('redirect_uri') ?? '/');
+    redirect.searchParams.set(
+      'code',
+      btoa(url.searchParams.get('fake_email') ?? '')
+    );
+    redirect.searchParams.set('state', url.searchParams.get('state') ?? '');
+    return Response.redirect(redirect.toString(), 302);
+  }
+  if (area === 'db' && tenant === 'roundtrip' && request.method === 'POST') {
+    return Response.json(await dbRoundtrip());
+  }
+  // Signs an action for the browser's session and asks the tenant whether
+  // it may, as a page would before reading.
+  if (
+    area === 'authorize' &&
+    tenant !== undefined &&
+    request.method === 'POST'
+  ) {
+    const signedIn = await webSession();
+    if (signedIn === null)
+      return new Response('sign in first', { status: 401 });
+    const action = await request.json<Omit<Action, 'tenant'>>();
+    try {
+      const signed = await authorizeWeb(signedIn, tenant, action);
+      const outcome = await env.TENANT.getByName(tenant).whoCan(signed);
+      return Response.json({ token: signed.token, outcome });
+    } catch (error) {
+      const status = (error as { status?: unknown }).status;
+      return Response.json({
+        refused: typeof status === 'number' ? status : 500,
+        error: String(error),
+      });
+    }
+  }
+  // Uses a stored credential again with a fresh proof from the user's web
+  // key, as someone who kept the token would.
+  if (area === 'replay' && tenant !== undefined && request.method === 'POST') {
+    const body = await request.json<{
+      userId: string;
+      token: string;
+      action: Omit<Action, 'tenant'>;
+    }>();
+    const key = await webKeyOf(body.userId);
+    const action: Action = { ...body.action, tenant };
+    const outcome = await env.TENANT.getByName(tenant).whoCan({
+      token: body.token,
+      action,
+      proof: proveAction(key, body.token, action),
+    });
+    return Response.json(outcome);
+  }
+  // Links a machine key to a user without the device flow, for tests of the
+  // routes a linked machine calls.
+  if (area === 'link-key' && request.method === 'POST') {
+    const body = await request.json<{
+      userId: string;
+      did: string;
+      machine?: string;
+    }>();
+    await db()
+      .insert(linkedKeys)
+      .values({
+        did: body.did,
+        userId: body.userId,
+        machine: body.machine ?? 'test',
+      })
+      .onConflictDoNothing();
+    await syncUserOrgs(body.userId);
+    return new Response('ok');
+  }
+  if (area === 'webkey' && tenant !== undefined && request.method === 'POST') {
+    return Response.json(await webKeyHook(env, tenant, url.searchParams));
+  }
+  if (tenant === undefined) return unknown();
+  const object = env.TENANT.getByName(tenant);
+
+  // A string value under one key, for the restart checks.
+  if (area === 'tenant') {
+    const key = url.searchParams.get('k') ?? '';
+    if (op === 'put' && request.method === 'POST') {
+      const value = url.searchParams.get('v') ?? '';
+      await object.testBackend({ op: 'put', key, value: btoa(value) });
+      return new Response('ok');
+    }
+    if (op === 'get') {
+      const found = JSON.parse(
+        await object.testBackend({ op: 'get', key })
+      ) as { value?: string } | null;
+      return found === null
+        ? new Response('missing', { status: 404 })
+        : new Response(atob(found.value ?? ''));
+    }
+  }
+
+  if (area === 'tenant' && op === 'evict' && request.method === 'POST') {
+    // The object resets itself, so the call that asked fails by design.
+    await object.testEvict().catch(() => undefined);
+    return new Response('ok');
+  }
+  if (area === 'tenant' && op === 'fail' && request.method === 'POST') {
+    await object.testFailNext(url.searchParams.get('method') ?? '');
+    return new Response('ok');
+  }
+  if (area === 'tenant' && op === 'clock' && request.method === 'POST') {
+    await object.testClock(Number(url.searchParams.get('ms') ?? '0'));
+    return new Response('ok');
+  }
+
+  // One tenant object method, with its arguments as a JSON array.
+  if (area === 'trusted' && op !== undefined && request.method === 'POST') {
+    const args = await request.json<unknown[]>();
+    if (!(TRUSTED_METHODS as readonly string[]).includes(op)) return unknown();
+    // The stub is a proxy, so call the method on it rather than through
+    // Function.prototype.apply, which it would take for a remote method.
+    const stub = object as unknown as Record<
+      TrustedMethod,
+      (...a: unknown[]) => Promise<unknown>
+    >;
+    return Response.json(await stub[op as TrustedMethod](...args));
+  }
+
+  // Any backend operation, as JSON in and out.
+  if (area === 'backend' && request.method === 'POST') {
+    const probe = await request.json<BackendProbe>();
+    try {
+      return Response.json({
+        ok: true,
+        result: JSON.parse(await object.testBackend(probe)) as unknown,
+      });
+    } catch (error) {
+      return Response.json({
+        ok: false,
+        error:
+          error instanceof Error
+            ? `${error.name}: ${error.message}`
+            : String(error),
+      });
+    }
+  }
+  return unknown();
+}
+
+const TRUSTED_METHODS = [
+  'did',
+  'createTenant',
+  'policy',
+  'changePolicy',
+  'issue',
+  'revoke',
+  'whoCan',
+] as const;
+type TrustedMethod = (typeof TRUSTED_METHODS)[number];
+
+// Writes a user, an organization and a membership through the Worker's
+// Hyperdrive binding and reads the membership back.
+async function dbRoundtrip(): Promise<unknown> {
+  const id = crypto.randomUUID();
+  const handle = `org-${id.slice(0, 8)}`;
+  await db()
+    .insert(user)
+    .values({ id, name: 'Probe', email: `${id}@probe.test` });
+  await db()
+    .insert(organizations)
+    .values({ handle, name: 'Probe', createdBy: id });
+  await db()
+    .insert(members)
+    .values({
+      org: handle,
+      userId: id,
+      admin: true,
+      grants: [{ repo: 'app', scopes: ['read'], paths: ['src/**'] }],
+    });
+  return db().select().from(members).where(eq(members.org, handle));
+}
+
+// Web key checks that have to run inside the Worker, next to the root key.
+async function webKeyHook(
+  env: HubEnv,
+  op: string,
+  params: URLSearchParams
+): Promise<unknown> {
+  const userId = params.get('user') ?? '';
+  if (op === 'users') {
+    const ids = Array.from({ length: Number(params.get('n') ?? '1') }, () =>
+      crypto.randomUUID()
+    );
+    for (const id of ids) {
+      await db()
+        .insert(user)
+        .values({ id, name: 'Probe', email: `${id}@probe.test` });
+    }
+    return ids;
+  }
+  if (op === 'did') {
+    if (params.get('fresh') === '1') forgetWebKeys();
+    return { did: (await webKeyOf(userId)).did };
+  }
+  if (op === 'cached') {
+    return { cached: cachedWebKeys(Number(params.get('aged') ?? '0')) };
+  }
+  if (op === 'race') {
+    forgetWebKeys();
+    const keys = await Promise.all(
+      Array.from({ length: Number(params.get('n') ?? '20') }, () =>
+        webKeyOf(userId)
+      )
+    );
+    const [rows] = await db()
+      .select({ n: count() })
+      .from(webKeys)
+      .where(eq(webKeys.userId, userId));
+    return { dids: new Set(keys.map((k) => k.did)).size, rows: rows?.n ?? 0 };
+  }
+  if (op === 'inspect') {
+    const [row] = await db()
+      .select()
+      .from(webKeys)
+      .where(eq(webKeys.userId, userId));
+    if (row === undefined) return null;
+    const seed = await rootKey(env).unwrap(
+      row.wrapped,
+      new TextEncoder().encode(`thaddeus.hub.web-key.v1\0${userId}`)
+    );
+    return {
+      wrappedLength: row.wrapped.byteLength,
+      seedInWrapped: contains(row.wrapped, seed),
+    };
+  }
+  if (op === 'move') {
+    // Copies one user's row over another's, as someone with database access
+    // might, then tries to use it as the second user's key.
+    const to = params.get('to') ?? '';
+    const [row] = await db()
+      .select()
+      .from(webKeys)
+      .where(eq(webKeys.userId, userId));
+    if (row === undefined) return null;
+    // The DID is unique, so the original row moves rather than duplicates,
+    // and it is put back afterwards.
+    await db().delete(webKeys).where(eq(webKeys.userId, to));
+    await db().delete(webKeys).where(eq(webKeys.userId, userId));
+    await db()
+      .insert(webKeys)
+      .values({ ...row, userId: to });
+    forgetWebKeys();
+    let outcome: { unwrapped: boolean; error?: string };
+    try {
+      await webKeyOf(to);
+      outcome = { unwrapped: true };
+    } catch (error) {
+      const code = (error as { code?: unknown }).code;
+      outcome = {
+        unwrapped: false,
+        error: `${String(code)}: ${String(error)}`,
+      };
+    }
+    await db().delete(webKeys).where(eq(webKeys.userId, to));
+    await db().insert(webKeys).values(row);
+    return outcome;
+  }
+  return { error: `unknown web key hook ${op}` };
+}
+
+function contains(haystack: Uint8Array, needle: Uint8Array): boolean {
+  outer: for (let i = 0; i + needle.length <= haystack.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return true;
+  }
+  return false;
+}
+
+function unknown(): Response {
+  return new Response('unknown test hook', { status: 404 });
+}

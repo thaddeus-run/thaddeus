@@ -90,6 +90,7 @@
     "{packages,apps}/*/.source/**",
     "{packages,apps}/*/.vinxi/**",
     "{packages,apps}/*/.output/**",
-    "{packages,apps}/*/.vercel/**"
+    "{packages,apps}/*/.vercel/**",
+    "**/routeTree.gen.ts"
   ]
 }

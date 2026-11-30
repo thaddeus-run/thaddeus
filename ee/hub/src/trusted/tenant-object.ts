@@ -1,0 +1,479 @@
+import {
+  Authority,
+  AuthorityError,
+  type Authorization,
+  type Issued,
+  type IssueRequest,
+  KeyCustody,
+  type PolicyBody,
+  type PolicyChange,
+  type Proof,
+  type RevokeRequest,
+  type Scope,
+  type TenantPolicy,
+} from '@thaddeus.run/authority';
+import { ready } from '@thaddeus.run/identity';
+import type { HeadRecord } from '@thaddeus.run/log';
+import {
+  type Cutover,
+  type Entry,
+  type Evidence,
+  type FileRef,
+  type MigratedVersion,
+  type MigrationState,
+  Migrator,
+  type Progress,
+  type Report,
+  type VersionChanges,
+} from '@thaddeus.run/migrate';
+import { decodeRecord } from '@thaddeus.run/store';
+import { DurableObject } from 'cloudflare:workers';
+
+import type { HubEnv } from '../env';
+import type { Outcome, Signed } from './client';
+import { DurableBackend } from './durable-backend';
+import { rootKey, serviceSigner } from './keys';
+
+// One request to the backend, sent by the /__test/backend hook. Values travel
+// as base64, or as `fill` to have the object generate `size` bytes itself so
+// a test can store a large value without sending it.
+export interface BackendProbe {
+  readonly op:
+    | 'put'
+    | 'putIfAbsent'
+    | 'get'
+    | 'list'
+    | 'delete'
+    | 'consumeNonce'
+    | 'racePutIfAbsent'
+    | 'inspect';
+  readonly key?: string;
+  readonly value?: string;
+  readonly fill?: { readonly size: number; readonly seed: number };
+  readonly prefix?: string;
+  readonly count?: number;
+  readonly nonce?: {
+    readonly key: string;
+    readonly expiresAt: number;
+    readonly now: number;
+    readonly capacity: number;
+  };
+}
+
+interface Service {
+  readonly backend: DurableBackend;
+  readonly authority: Authority;
+  readonly custody: KeyCustody;
+  readonly migrator: Migrator;
+}
+
+// The scope each migration step needs, over the whole repository.
+const STEP_SCOPE: Record<string, Scope> = {
+  begin: 'edit',
+  missing: 'edit',
+  put: 'edit',
+  verify: 'read',
+  cutover: 'integrate',
+  rollback: 'integrate',
+  status: 'read',
+};
+
+/**
+ * One trusted-service tenant: the authority, key custody and storage for one
+ * organization. Cloudflare runs exactly one instance of this object per name
+ * at a time, which the authority's in-memory per-tenant lock requires, and
+ * keeps its SQLite storage across restarts and evictions.
+ *
+ * The Worker never holds a credential's authorization or a data key. It sends
+ * a signed request, and everything that checks or uses it happens in here.
+ */
+export class TenantObject extends DurableObject<HubEnv> {
+  readonly #tenant: string;
+  #service: Service | undefined;
+  // Added to the clock by the /__test/ clock hook. Always 0 otherwise.
+  #clockOffset = 0;
+  // A method the /__test/ fail hook makes throw once, to test recovery.
+  #failNext: string | undefined;
+
+  constructor(ctx: DurableObjectState, env: HubEnv) {
+    super(ctx, env);
+    const name = ctx.id.name;
+    if (name === undefined) {
+      throw new Error('a TenantObject is addressed by its tenant name');
+    }
+    this.#tenant = name;
+    // Opening reads the tenant's state from storage. Requests wait for it.
+    void ctx.blockConcurrencyWhile(async () => {
+      await ready();
+      const backend = new DurableBackend(ctx.storage, env.CONTENT, name);
+      const authority = await Authority.open({
+        backend,
+        signer: serviceSigner(env),
+        now: () => Date.now() + this.#clockOffset,
+      });
+      const custody = new KeyCustody({
+        authority,
+        backend,
+        root: rootKey(env),
+      });
+      const migrator = new Migrator({ authority, custody, backend });
+      this.#service = { backend, authority, custody, migrator };
+    });
+  }
+
+  /** The service DID that signs this tenant's credentials. */
+  async did(): Promise<string> {
+    return this.#svc().authority.did;
+  }
+
+  /** Creates this tenant with its first policy, version 0. */
+  async createTenant(body: PolicyBody): Promise<Outcome<TenantPolicy>> {
+    this.#maybeFail('createTenant');
+    return this.#run(() =>
+      this.#svc().authority.createTenant(this.#tenant, body)
+    );
+  }
+
+  /** The tenant's current policy, or null before createTenant. */
+  async policy(): Promise<Outcome<TenantPolicy | null>> {
+    return this.#run(() => {
+      try {
+        return this.#svc().authority.policy(this.#tenant);
+      } catch (error) {
+        if (error instanceof AuthorityError && error.code === 'unknown_tenant')
+          return null;
+        throw error;
+      }
+    });
+  }
+
+  async changePolicy(
+    change: PolicyChange,
+    proof: Proof
+  ): Promise<Outcome<TenantPolicy>> {
+    this.#maybeFail('changePolicy');
+    return this.#run(() => {
+      this.#mine(change.tenant);
+      return this.#svc().authority.changePolicy(change, proof);
+    });
+  }
+
+  async issue(request: IssueRequest, proof: Proof): Promise<Outcome<Issued>> {
+    return this.#run(() => {
+      this.#mine(request.tenant);
+      return this.#svc().authority.issue(request, proof);
+    });
+  }
+
+  async revoke(request: RevokeRequest, proof: Proof): Promise<Outcome<null>> {
+    return this.#run(async () => {
+      this.#mine(request.tenant);
+      await this.#svc().authority.revoke(request, proof);
+      return null;
+    });
+  }
+
+  /** Checks a signed action against the current policy without doing it. */
+  async whoCan(
+    signed: Signed
+  ): Promise<Outcome<{ allowed: true; principal: string }>> {
+    return this.#run(async () => {
+      this.#mine(signed.action.tenant);
+      const authorization = await this.#svc().authority.authorize(
+        signed.token,
+        signed.action,
+        signed.proof
+      );
+      return { allowed: true as const, principal: authorization.principal };
+    });
+  }
+
+  // Migration, step by step, each under its own signed authorization. The
+  // routes check that the action names the step's scope over the whole
+  // repository; the authority checks the signature, the credential and the
+  // current policy; the migrator checks the consent and the evidence.
+
+  // The begin body arrives as a byte stream and is decoded here, since its
+  // evidence can be over the 32 MiB Workers RPC allows for a value passed
+  // whole.
+  async migrateBegin(
+    signed: Signed,
+    body: ReadableStream<Uint8Array>
+  ): Promise<Outcome<Progress>> {
+    return this.#step(signed, 'begin', async (m, a) => {
+      const bytes = new Uint8Array(await new Response(body).arrayBuffer());
+      const { consent, evidence } = decodeRecord(bytes) as {
+        consent: string;
+        evidence: Evidence;
+      };
+      return m.begin(a, consent, evidence);
+    });
+  }
+
+  async migrateMissing(signed: Signed): Promise<Outcome<FileRef[]>> {
+    return this.#step(signed, 'missing', (m, a) => m.missing(a));
+  }
+
+  async migratePut(
+    signed: Signed,
+    file: { path: string; contentId: string; bytes: Uint8Array }
+  ): Promise<Outcome<'stored' | 'present'>> {
+    return this.#step(signed, 'put', (m, a) => m.put(a, file));
+  }
+
+  async migrateVerify(signed: Signed): Promise<Outcome<Report>> {
+    return this.#step(signed, 'verify', (m, a) => m.verify(a));
+  }
+
+  async migrateCutover(
+    signed: Signed,
+    latest: HeadRecord[]
+  ): Promise<Outcome<Cutover>> {
+    return this.#step(signed, 'cutover', (m, a) => m.cutover(a, latest));
+  }
+
+  // A rollback of a migration that is already rolled back answers with that
+  // state instead of refusing. The hub records a rollback in Postgres after
+  // this call, so if that write failed, running the same rollback again
+  // lets the hub record it.
+  async migrateRollback(signed: Signed): Promise<Outcome<MigrationState>> {
+    return this.#step(signed, 'rollback', async (m, a) => {
+      const current = await m.status(a.tenant, a.repo);
+      return current?.state === 'rolled_back' ? current : m.rollback(a);
+    });
+  }
+
+  async migrateStatus(signed: Signed): Promise<Outcome<MigrationState | null>> {
+    return this.#step(signed, 'status', (m, a) => m.status(a.tenant, a.repo));
+  }
+
+  // Reads of a cut-over repository, for the file and change pages. The
+  // migrator refuses a repository that is not cut over, so a withdrawn one is
+  // never served.
+
+  async tree(signed: Signed, view: string): Promise<Outcome<Entry[]>> {
+    return this.#read(signed, (m, a) => m.tree(a, view));
+  }
+
+  async read(
+    signed: Signed,
+    view: string,
+    path: string
+  ): Promise<Outcome<Uint8Array>> {
+    return this.#read(signed, (m, a) => m.read(a, view, path));
+  }
+
+  async versions(
+    signed: Signed,
+    view: string
+  ): Promise<Outcome<MigratedVersion[]>> {
+    return this.#read(signed, (m, a) => m.versions(a, view));
+  }
+
+  async treeAt(
+    signed: Signed,
+    view: string,
+    version: number
+  ): Promise<Outcome<Entry[]>> {
+    return this.#read(signed, (m, a) => m.treeAt(a, view, version));
+  }
+
+  async readAt(
+    signed: Signed,
+    view: string,
+    version: number,
+    paths: string[]
+  ): Promise<Outcome<{ path: string; bytes: Uint8Array }[]>> {
+    return this.#read(signed, async (m, a) => {
+      const out: { path: string; bytes: Uint8Array }[] = [];
+      for (const path of paths) {
+        out.push({ path, bytes: await m.readAt(a, view, version, path) });
+      }
+      return out;
+    });
+  }
+
+  async changes(
+    signed: Signed,
+    view: string,
+    version: number
+  ): Promise<Outcome<VersionChanges>> {
+    return this.#read(signed, (m, a) => m.changes(a, view, version));
+  }
+
+  async #step<T>(
+    signed: Signed,
+    step: string,
+    run: (migrator: Migrator, authorization: Authorization) => Promise<T>
+  ): Promise<Outcome<T>> {
+    return this.#run(async () => {
+      const scope = STEP_SCOPE[step];
+      const { action } = signed;
+      if (
+        scope === undefined ||
+        action.scope !== scope ||
+        action.paths.length !== 1 ||
+        action.paths[0] !== '**'
+      ) {
+        throw new AuthorityError(
+          'scope_denied',
+          `${step} needs ${String(scope)} over the whole repository`
+        );
+      }
+      return run(this.#svc().migrator, await this.#authorize(signed));
+    });
+  }
+
+  async #read<T>(
+    signed: Signed,
+    run: (migrator: Migrator, authorization: Authorization) => Promise<T>
+  ): Promise<Outcome<T>> {
+    return this.#run(async () => {
+      if (signed.action.scope !== 'read') {
+        throw new AuthorityError('scope_denied', 'reading needs read');
+      }
+      return run(this.#svc().migrator, await this.#authorize(signed));
+    });
+  }
+
+  async #authorize(signed: Signed): Promise<Authorization> {
+    this.#mine(signed.action.tenant);
+    return this.#svc().authority.authorize(
+      signed.token,
+      signed.action,
+      signed.proof
+    );
+  }
+
+  // Test hook: runs one backend operation inside the object and returns its
+  // result as JSON text.
+  async testBackend(probe: BackendProbe): Promise<string> {
+    return JSON.stringify((await this.#probe(probe)) ?? null);
+  }
+
+  // Test hook: makes the next call to `method` throw, as a failing tenant
+  // would.
+  async testFailNext(method: string): Promise<void> {
+    this.#failNext = method;
+  }
+
+  #maybeFail(method: string): void {
+    if (this.#failNext !== method) return;
+    this.#failNext = undefined;
+    throw new Error(`${method} failed on purpose`);
+  }
+
+  // Test hook: moves this object's clock, for expiry checks.
+  async testClock(offsetMs: number): Promise<void> {
+    this.#clockOffset = offsetMs;
+  }
+
+  // Test hook: throws the object away. The next call builds a new instance
+  // from storage, as after Cloudflare evicts an idle object.
+  async testEvict(): Promise<void> {
+    this.ctx.abort('evicted by a test');
+  }
+
+  #svc(): Service {
+    if (this.#service === undefined) {
+      throw new Error('the tenant object has not finished opening');
+    }
+    return this.#service;
+  }
+
+  // Refuses a request that names another tenant than this object's.
+  #mine(tenant: string): void {
+    if (tenant !== this.#tenant) {
+      throw new AuthorityError(
+        'wrong_tenant',
+        `this object serves ${this.#tenant}, not ${tenant}`
+      );
+    }
+  }
+
+  // Runs one call and turns a refusal into data, since Workers RPC would drop
+  // the error's code. Anything that is not a refusal still throws.
+  async #run<T>(call: () => T | Promise<T>): Promise<Outcome<T>> {
+    try {
+      return { ok: true, value: await call() };
+    } catch (error) {
+      const code = (error as { code?: unknown }).code;
+      if (error instanceof Error && typeof code === 'string') {
+        return { ok: false, code, message: error.message };
+      }
+      throw error;
+    }
+  }
+
+  async #probe(probe: BackendProbe): Promise<unknown> {
+    const b = this.#svc().backend;
+    const key = probe.key ?? '';
+    const bytes = (): Uint8Array =>
+      probe.fill !== undefined
+        ? fill(probe.fill.size, probe.fill.seed)
+        : Uint8Array.from(atob(probe.value ?? ''), (c) => c.charCodeAt(0));
+    switch (probe.op) {
+      case 'put':
+        await b.put(key, bytes());
+        return null;
+      case 'putIfAbsent':
+        return b.putIfAbsent(key, bytes());
+      case 'racePutIfAbsent': {
+        const results = await Promise.all(
+          Array.from({ length: probe.count ?? 2 }, (_, i) =>
+            b.putIfAbsent(
+              key,
+              probe.fill !== undefined
+                ? fill(probe.fill.size, probe.fill.seed + i)
+                : bytes()
+            )
+          )
+        );
+        return results.filter(Boolean).length;
+      }
+      case 'get': {
+        const value = await b.get(key);
+        if (value === undefined) return null;
+        return {
+          size: value.byteLength,
+          sha256: await sha256(value),
+          value:
+            value.byteLength <= 4096
+              ? btoa(String.fromCharCode(...value))
+              : undefined,
+        };
+      }
+      case 'list':
+        return b.list(probe.prefix ?? '');
+      case 'delete':
+        await b.delete(key);
+        return null;
+      case 'consumeNonce':
+        if (probe.nonce === undefined) throw new Error('nonce missing');
+        return b.consumeNonce(probe.nonce);
+      case 'inspect': {
+        const row = this.ctx.storage.sql
+          .exec<{ r2: string | null }>('SELECT r2 FROM kv WHERE k = ?', key)
+          .toArray()[0];
+        const objects = await this.env.CONTENT.list({
+          prefix: `${this.#tenant}/`,
+        });
+        return { r2: row?.r2 ?? null, r2Objects: objects.objects.length };
+      }
+    }
+  }
+}
+
+// Deterministic test bytes, so the test can hash the same content itself.
+export function fill(size: number, seed: number): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(size);
+  for (let i = 0; i < size; i++) out[i] = (i * 31 + seed) & 0xff;
+  return out;
+}
+
+async function sha256(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', bytes.slice());
+  return [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}

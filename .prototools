@@ -1,6 +1,6 @@
 bun = "1.3.14"
 gh = "2.93.0"
-node = "24.11.0"
+node = "24.11.1"
 proto = "0.57.4"
 moon = "2.3.3"
 # The lazythad TUI crate (lazythad/) is Rust; pin the toolchain here so `proto

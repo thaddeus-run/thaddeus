@@ -131,9 +131,13 @@ next check, with no revocation step.
 caches and subscription events. `Authority.check(authorization)` repeats steps 4
 to 7, so a long-lived subscription checks it before every event.
 
-Browsers hold a non-extractable Ed25519 key in WebCrypto and sign proofs with
-it, so a browser session is holder-bound like an agent credential. A proof's
-`digest` field lets the browser's transport bind a proof to one HTTP request.
+This design had browsers hold a non-extractable Ed25519 key in WebCrypto and
+sign proofs with it.
+[ADR 0007](../../adr/0007-thadhub-holds-the-key-behind-a-web-session.md)
+replaces that for ThadHub: the browser holds only a session cookie, and the
+service signs with a per-user web key it keeps wrapped by the root key, so the
+authority contract is unchanged. A proof's `digest` field lets a transport bind
+a proof to one HTTP request, which ThadHub's machine routes use.
 
 ## 5. Revocation
 

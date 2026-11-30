@@ -1,0 +1,511 @@
+import { Client } from '@thaddeus.run/client';
+import type { Identity } from '@thaddeus.run/identity';
+import {
+  type Cutover,
+  type MigrationPhase,
+  Source,
+  transferTo,
+} from '@thaddeus.run/migrate';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { hostname } from 'node:os';
+import { join } from 'node:path';
+import { parseArgs, type ParseArgsConfig } from 'node:util';
+
+import { cliConfigDir, isServerUrl } from './config';
+import { HubClient, HubRefusal, type Linked } from './hub-client';
+import { loadIdentity } from './identity';
+import { abortableSleep, type WatchSleep } from './watch';
+
+// `thaddeus hub`: link this machine's key to an account on a hub, then move
+// a repository from a keyless server into one of the hub's organizations and,
+// if needed, withdraw it again. The wire protocol is in hub-client.ts; this
+// file is the commands and the small hub.json that remembers the link.
+
+/** The hub `thaddeus hub login` links to when no URL is given. */
+export const DEFAULT_HUB = 'https://hub.thaddeus.run';
+
+// Files sent per transferTo call, and so per progress line.
+const BATCH = 100;
+
+const NOT_LOGGED_IN = 'not logged in to a hub, run thaddeus hub login';
+
+const USAGE = [
+  'usage: thaddeus hub login [url]',
+  '       thaddeus hub logout',
+  '       thaddeus hub migrate <server-url> <source-repo> --to <org>/<repo>',
+  '       thaddeus hub status <org>/<repo>',
+  '       thaddeus hub rollback <org>/<repo> [--yes]',
+].join('\n');
+
+// How `hub status` words each migration state, followed by its time.
+const PHASE: Record<MigrationPhase, string> = {
+  importing: 'importing since',
+  verified: 'verified at',
+  cutover: 'cut over at',
+  rolled_back: 'rolled back at',
+};
+
+// An organization or repository name as it may appear in a hub URL path.
+const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+export interface HubEnv {
+  readonly home: string;
+  readonly fetchImpl?: (request: Request) => Promise<Response>;
+  readonly out: (line: string) => void;
+  readonly err: (line: string) => void;
+  // How login waits between polls; tests pass one that returns at once.
+  readonly sleep?: WatchSleep;
+  readonly signal?: AbortSignal;
+  // Asks one question and returns the line typed. The binary passes one so a
+  // terminal user only presses Enter; without it the answer is the first
+  // line of `stdin`, which reads to the end of input.
+  readonly ask?: (question: string) => Promise<string>;
+  readonly stdin: () => Promise<string>;
+}
+
+/** What `~/.config/thaddeus/hub.json` holds once this machine is linked. */
+export interface HubLogin {
+  readonly url: string;
+  readonly email: string;
+  // The machine key the hub linked, so a rotated identity is noticed.
+  readonly did: string;
+  // The DID of the hub's trusted service. A credential request must name it,
+  // and only prepare tells it, so the first migrate stores it here for
+  // status and rollback.
+  readonly service?: string;
+}
+
+/** Where the hub link lives under a config home. */
+export function hubPath(home: string): string {
+  return join(cliConfigDir(home), 'hub.json');
+}
+
+/** The saved hub link, or null when this machine is not logged in. */
+export function loadHubLogin(home: string): HubLogin | null {
+  const path = hubPath(home);
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new Error(`${path} is not valid JSON; run thaddeus hub login again`);
+  }
+  const login = value as Partial<HubLogin> | null;
+  if (
+    login === null ||
+    typeof login !== 'object' ||
+    typeof login.url !== 'string' ||
+    typeof login.email !== 'string' ||
+    typeof login.did !== 'string' ||
+    (login.service !== undefined && typeof login.service !== 'string')
+  ) {
+    throw new Error(
+      `${path} needs url, email and did; run thaddeus hub login again`
+    );
+  }
+  return login as HubLogin;
+}
+
+// Writes hub.json readable by this user only, in a directory only this user
+// may enter, like the identity seed beside it.
+function saveHubLogin(home: string, login: HubLogin): void {
+  mkdirSync(cliConfigDir(home), { recursive: true, mode: 0o700 });
+  const path = hubPath(home);
+  writeFileSync(path, `${JSON.stringify(login, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(path, 0o600);
+}
+
+/**
+ * Why `url` cannot be a hub, or null when it can. A hub sees plaintext, so
+ * it must be reached over https; plain http is allowed only on this machine,
+ * for a hub under local development.
+ */
+export function hubUrlProblem(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return `not a URL: ${url}`;
+  }
+  if (parsed.protocol === 'https:') return null;
+  if (
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+  ) {
+    return null;
+  }
+  return `refusing ${url}: a hub URL must use https, except on localhost or 127.0.0.1`;
+}
+
+// `<org>/<repo>`, or null when it is not one.
+function parseTarget(
+  value: string | undefined
+): { org: string; repo: string } | null {
+  const parts = (value ?? '').split('/');
+  const [org = '', repo = ''] = parts;
+  if (parts.length !== 2 || !NAME.test(org) || !NAME.test(repo)) return null;
+  return { org, repo };
+}
+
+// parseArgs, with null in place of its throw on an unknown or malformed flag
+// so the caller can print usage and exit 2.
+function parse<T extends NonNullable<ParseArgsConfig['options']>>(
+  args: readonly string[],
+  options: T
+) {
+  try {
+    return parseArgs({ args: [...args], options, allowPositionals: true });
+  } catch {
+    return null;
+  }
+}
+
+function positive(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? value
+    : fallback;
+}
+
+// The saved link and this machine's key, or null after printing why the
+// command cannot go on.
+function signedIn(
+  env: HubEnv
+): { login: HubLogin; identity: Identity; hub: HubClient } | null {
+  const login = loadHubLogin(env.home);
+  if (login === null) {
+    env.err(NOT_LOGGED_IN);
+    return null;
+  }
+  const identity = loadIdentity(env.home);
+  if (identity.did !== login.did) {
+    env.err(
+      `this machine's key changed since it was linked to ${login.url}; run thaddeus hub login again`
+    );
+    return null;
+  }
+  return {
+    login,
+    identity,
+    hub: new HubClient(login.url, identity, env.fetchImpl),
+  };
+}
+
+// The service DID status and rollback need, or null after saying how to
+// learn it.
+function knownService(env: HubEnv, login: HubLogin): string | null {
+  if (login.service !== undefined) return login.service;
+  env.err(
+    `this machine has not moved a repository into ${login.url} yet; run thaddeus hub migrate first`
+  );
+  return null;
+}
+
+/** Runs `thaddeus hub <action> ...` and returns the exit code. */
+export async function runHub(
+  args: readonly string[],
+  env: HubEnv
+): Promise<number> {
+  const [action, ...rest] = args;
+  // Set once a migration has begun, when rerunning the command resumes it.
+  const progress = { resumable: false };
+  try {
+    switch (action) {
+      case 'login':
+        return await login(rest, env);
+      case 'logout':
+        return logout(rest, env);
+      case 'migrate':
+        return await migrate(rest, env, progress);
+      case 'status':
+        return await status(rest, env);
+      case 'rollback':
+        return await rollback(rest, env);
+      default:
+        env.out(USAGE);
+        return 2;
+    }
+  } catch (error) {
+    if (error instanceof HubRefusal) {
+      env.err(`refused: ${error.message} (${error.code})`);
+    } else {
+      env.err(
+        `error: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+    if (progress.resumable) {
+      env.err('Run the same command again to pick up where it stopped.');
+    }
+    return 1;
+  }
+}
+
+/**
+ * Links this machine's key to a hub account with a device code: print the
+ * user code, wait while the user approves it in the browser, then save the
+ * link. The hub decides how often to poll and when the code expires.
+ */
+async function login(args: readonly string[], env: HubEnv): Promise<number> {
+  const parsed = parse(args, {});
+  if (parsed === null || parsed.positionals.length > 1) {
+    env.out(USAGE);
+    return 2;
+  }
+  const url = parsed.positionals[0] ?? DEFAULT_HUB;
+  const problem = hubUrlProblem(url);
+  if (problem !== null) {
+    env.err(problem);
+    return 2;
+  }
+  const identity = loadIdentity(env.home);
+  const hub = new HubClient(url, identity, env.fetchImpl);
+  const name = hostname().trim();
+  const machine = name === '' ? 'this machine' : name;
+  const start = await hub.startLink(machine);
+  env.out(`Open ${start.verifyUrl} and enter ${start.userCode}`);
+  env.out(`This links the key ${identity.did} on ${machine} to your account.`);
+  env.out('Waiting for approval...');
+
+  const interval = positive(start.interval, 5);
+  const expiresIn = positive(start.expiresIn, 600);
+  const sleep = env.sleep ?? abortableSleep;
+  const signal = env.signal ?? new AbortController().signal;
+  const expired = (): number => {
+    env.err('the code expired; run thaddeus hub login again');
+    return 1;
+  };
+  let linked: Linked | null = null;
+  for (let waited = 0; linked === null; waited += interval) {
+    if (waited + interval > expiresIn) return expired();
+    await sleep(interval * 1000, signal);
+    if (signal.aborted) {
+      env.err('login cancelled');
+      return 1;
+    }
+    try {
+      linked = await hub.completeLink(start.deviceCode);
+    } catch (error) {
+      if (error instanceof HubRefusal && error.code === 'expired_token') {
+        return expired();
+      }
+      throw error;
+    }
+  }
+  if (linked.did !== identity.did) {
+    throw new Error(
+      `the hub linked ${linked.did}, not this machine's key ${identity.did}`
+    );
+  }
+
+  // The hub names its service DID when linking, which status and rollback
+  // need for a credential. An older hub that does not keeps the one a migrate
+  // learned, if this is the same hub.
+  let previous: HubLogin | null = null;
+  try {
+    previous = loadHubLogin(env.home);
+  } catch {
+    // An unreadable old link is replaced.
+  }
+  const service =
+    linked.service ??
+    (previous?.url === hub.url ? previous.service : undefined);
+  saveHubLogin(env.home, {
+    url: hub.url,
+    email: linked.email,
+    did: identity.did,
+    ...(service === undefined ? {} : { service }),
+  });
+  env.out(`linked ${identity.did} to ${linked.email} on ${hub.url}`);
+  return 0;
+}
+
+// Forgets the link on this machine. The identity stays, and so does the
+// hub's record of the key until the user removes it there.
+function logout(args: readonly string[], env: HubEnv): number {
+  const parsed = parse(args, {});
+  if (parsed === null || parsed.positionals.length !== 0) {
+    env.out(USAGE);
+    return 2;
+  }
+  const path = hubPath(env.home);
+  if (!existsSync(path)) {
+    env.out('not logged in to a hub; nothing to remove');
+    return 0;
+  }
+  let previous: HubLogin | null = null;
+  try {
+    previous = loadHubLogin(env.home);
+  } catch {
+    // An unreadable link is still removed.
+  }
+  rmSync(path, { force: true });
+  env.out(
+    previous === null
+      ? `removed ${path}; your identity is unchanged`
+      : `logged out of ${previous.url} (${previous.email}); your identity is unchanged`
+  );
+  env.out('The hub keeps this key linked until you remove it there.');
+  return 0;
+}
+
+/**
+ * Moves a keyless repository into `<org>/<repo>` on the linked hub: read and
+ * verify the source, have the hub prepare the repository, sign the owner's
+ * consent for the hub's service, upload every file in batches, then verify
+ * and cut over. A rerun after a failure uploads only what the hub lacks.
+ */
+async function migrate(
+  args: readonly string[],
+  env: HubEnv,
+  progress: { resumable: boolean }
+): Promise<number> {
+  const parsed = parse(args, { to: { type: 'string' } });
+  const target = parseTarget(parsed?.values.to);
+  const [server, sourceRepo] = parsed?.positionals ?? [];
+  if (
+    parsed === null ||
+    parsed.positionals.length !== 2 ||
+    !isServerUrl(server) ||
+    sourceRepo === undefined ||
+    target === null
+  ) {
+    env.out(USAGE);
+    return 2;
+  }
+  const session = signedIn(env);
+  if (session === null) return 1;
+  const { login: saved, identity, hub } = session;
+  const { org, repo } = target;
+
+  const source = await Source.read(
+    new Client(server, identity, env.fetchImpl),
+    sourceRepo,
+    { server }
+  );
+  // Only the owner can consent; stop before the hub records anything.
+  if (source.owner !== identity.did) {
+    env.err(
+      `${sourceRepo} is owned by ${source.owner}, not this machine's key ${identity.did}`
+    );
+    return 1;
+  }
+  const service = await hub.prepare(org, repo, {
+    server,
+    repo: sourceRepo,
+  });
+  if (service !== saved.service) saveHubLogin(env.home, { ...saved, service });
+  const token = await hub.issue(org, repo, service);
+  const migration = hub.migration(org, repo, token, service);
+  const consent = source.consent(identity, { service, tenant: org, repo });
+  const begun = await migration.begin(consent, source.evidence);
+  progress.resumable = true;
+  if (begun.missing < begun.files) {
+    env.out(
+      `resuming: ${begun.files - begun.missing} of ${begun.files} files are already on the hub`
+    );
+  }
+
+  let sent = 0;
+  let remaining = begun.missing;
+  while (remaining > 0) {
+    const batch = await transferTo(source, identity, migration, consent, {
+      limit: BATCH,
+    });
+    sent += batch.stored + batch.present;
+    remaining = batch.remaining;
+    env.out(`uploaded ${sent} of ${begun.missing} files`);
+    // Every missing file has gone once; a hub that still lacks some is not
+    // recording them, and another pass would loop.
+    if (remaining > 0 && sent >= begun.missing) {
+      throw new Error(
+        `the hub still lacks ${remaining} files after ${sent} uploads`
+      );
+    }
+  }
+
+  await migration.verify();
+  const cutover = await migration.cutover(await source.latest());
+  env.out(
+    `migrated ${begun.files} files, cut over at version ${mainVersion(cutover)}`
+  );
+  return 0;
+}
+
+// The version main reached at cutover, or the newest of any view without one.
+function mainVersion(cutover: Cutover): number {
+  return (
+    cutover.views.find((v) => v.view === 'main')?.head.version ??
+    Math.max(...cutover.views.map((v) => v.head.version))
+  );
+}
+
+// Prints where a migration into `<org>/<repo>` stands.
+async function status(args: readonly string[], env: HubEnv): Promise<number> {
+  const parsed = parse(args, {});
+  const target = parseTarget(parsed?.positionals[0]);
+  if (parsed === null || parsed.positionals.length !== 1 || target === null) {
+    env.out(USAGE);
+    return 2;
+  }
+  const session = signedIn(env);
+  if (session === null) return 1;
+  const service = knownService(env, session.login);
+  if (service === null) return 1;
+  const { org, repo } = target;
+  const token = await session.hub.issue(org, repo, service);
+  const state = await session.hub.migration(org, repo, token, service).status();
+  env.out(
+    state === null
+      ? `${org}/${repo}: no migration`
+      : `${org}/${repo}: ${PHASE[state.state]} ${new Date(state.at).toISOString()}`
+  );
+  return 0;
+}
+
+// Withdraws `<org>/<repo>` from the hub after the user confirms. The keyless
+// source was never changed by the migration, so nothing there needs undoing.
+async function rollback(args: readonly string[], env: HubEnv): Promise<number> {
+  const parsed = parse(args, { yes: { type: 'boolean' } });
+  const target = parseTarget(parsed?.positionals[0]);
+  if (parsed === null || parsed.positionals.length !== 1 || target === null) {
+    env.out(USAGE);
+    return 2;
+  }
+  const session = signedIn(env);
+  if (session === null) return 1;
+  const service = knownService(env, session.login);
+  if (service === null) return 1;
+  const { org, repo } = target;
+  if (parsed.values.yes !== true) {
+    const question = `Withdraw ${org}/${repo} from ${session.login.url}? The keyless source stays as it is. [y/N] `;
+    let answer: string;
+    if (env.ask === undefined) {
+      env.out(question);
+      answer = (await env.stdin()).trim().split('\n')[0] ?? '';
+    } else {
+      answer = await env.ask(question);
+    }
+    if (!['y', 'yes'].includes(answer.trim().toLowerCase())) {
+      env.err('rollback cancelled');
+      return 1;
+    }
+  }
+  const token = await session.hub.issue(org, repo, service);
+  await session.hub.migration(org, repo, token, service).rollback();
+  env.out(
+    `withdrew ${org}/${repo} from ${session.login.url}; the keyless source is the only copy again`
+  );
+  return 0;
+}

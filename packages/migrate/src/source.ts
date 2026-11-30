@@ -19,7 +19,7 @@ import { decodeConsent, type PinnedView, signConsent } from './consent';
 import { MigrationError } from './errors';
 import type { Evidence } from './evidence';
 import { type Entry, historyOf, sortEntries, type Version } from './history';
-import type { FileRef, Migrator } from './migrator';
+import type { FileRef, FileUpload, Migrator } from './migrator';
 
 export interface ReadSourceOptions {
   // The server URL the consent names as the source. The client already
@@ -303,6 +303,34 @@ function collect(
 }
 
 /**
+ * Where an import sends files: the two migration steps an owner's client
+ * calls while it uploads, without the `Migrator` or `Authorization` behind
+ * them. A host process wraps a migrator with `boundTarget`; a client talking
+ * to a hosted service over HTTP implements the same three members itself.
+ */
+export interface MigrationTarget {
+  // The DID of the service that receives the files. `transferTo` sends
+  // nothing unless the owner's consent names this service.
+  readonly service: string;
+  // Files the current consent needs that the service has not sealed yet.
+  missing(): Promise<FileRef[]>;
+  // Seals one decrypted file; 'present' when it was already sealed.
+  put(file: FileUpload): Promise<'stored' | 'present'>;
+}
+
+/** A migration target that calls `migrator` with one edit authorization. */
+export function boundTarget(
+  migrator: Migrator,
+  authorization: Authorization
+): MigrationTarget {
+  return {
+    service: migrator.service,
+    missing: () => migrator.missing(authorization),
+    put: (file) => migrator.put(authorization, file),
+  };
+}
+
+/**
  * Sends every file the migrator still lacks, decrypting each one with the
  * owner's keys just before it goes. Refuses unless `token` is a consent the
  * owner signed for this migrator's service, so plaintext never leaves for a
@@ -317,6 +345,28 @@ export async function transfer(
   token: string,
   options: { readonly limit?: number } = {}
 ): Promise<{ stored: number; present: number; remaining: number }> {
+  return transferTo(
+    source,
+    owner,
+    boundTarget(migrator, authorization),
+    token,
+    options
+  );
+}
+
+/**
+ * `transfer` to any migration target. It asks the target what is missing
+ * once, then decrypts and sends those files one at a time, so running it
+ * again after an interruption sends only what the target still reports
+ * missing. The consent checks run before the target is asked anything.
+ */
+export async function transferTo(
+  source: Source,
+  owner: Identity,
+  target: MigrationTarget,
+  token: string,
+  options: { readonly limit?: number } = {}
+): Promise<{ stored: number; present: number; remaining: number }> {
   const consent = decodeConsent(token);
   if (consent.source.owner !== owner.did || owner.did !== source.owner) {
     throw new MigrationError(
@@ -324,19 +374,19 @@ export async function transfer(
       `the consent and source must both belong to ${owner.did}`
     );
   }
-  if (consent.service !== migrator.service) {
+  if (consent.service !== target.service) {
     throw new MigrationError(
       'wrong_service',
       `the consent names ${consent.service}, not the service being sent to`
     );
   }
-  const missing = await migrator.missing(authorization);
+  const missing = await target.missing();
   let stored = 0;
   let present = 0;
   const limit = options.limit ?? missing.length;
   for (const file of missing.slice(0, limit)) {
     const bytes = await source.plaintext(owner, file);
-    const outcome = await migrator.put(authorization, { ...file, bytes });
+    const outcome = await target.put({ ...file, bytes });
     if (outcome === 'stored') stored += 1;
     else present += 1;
   }

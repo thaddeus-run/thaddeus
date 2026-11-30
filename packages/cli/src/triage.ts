@@ -572,7 +572,7 @@ function spawnOnTerminal(launch: AgentLaunch): Promise<number> {
 
 // One question on the terminal. A closed stdin answers with an empty string
 // instead of leaving the promise pending forever.
-async function askOnTerminal(question: string): Promise<string> {
+export async function askOnTerminal(question: string): Promise<string> {
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   try {
     return await new Promise<string>((resolve) => {

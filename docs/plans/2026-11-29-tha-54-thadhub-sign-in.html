@@ -1,0 +1,2631 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>
+      THA-54 ThadHub sign-in, organizations and repository pages: implementation
+      plan
+    </title>
+    <style>
+      :root {
+        /* Near-black editorial palette. Dark-only by design — do not add a light theme. */
+        --bg: #000000;
+        --surface: #0c0c0c; /* cards */
+        --rule: #232323; /* hairlines, card borders */
+        --fg: #ededed; /* body text */
+        --fg-strong: #ffffff; /* headings */
+        --muted: #8b8b8b; /* secondary text, table heads */
+        --code-bg: #242424; /* inline code chip */
+        --block-bg: #0e0e0e; /* pre blocks */
+        --accent: #6fdc8c; /* links, skill names, checked state */
+        --s: #5ee08a;
+        --a: #a8e05f;
+        --b: #e0c95e;
+        --c: #e0a35e;
+        --d: #e06f6f;
+        --x: #7a7a7a;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        -webkit-text-size-adjust: 100%;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font:
+          17px/1.7 system-ui,
+          -apple-system,
+          'Helvetica Neue',
+          'Segoe UI',
+          Arial,
+          sans-serif;
+        font-synthesis-weight: none;
+        -webkit-font-smoothing: antialiased;
+      }
+      .wrap {
+        max-width: 900px;
+        margin: 0 auto;
+        padding: 4rem 1.5rem 8rem;
+      }
+
+      /* ---------- Type ---------- */
+      h1,
+      h2,
+      h3 {
+        color: var(--fg-strong);
+        font-weight: 700;
+        letter-spacing: -0.021em;
+      }
+      h1 {
+        font-size: 2.25rem;
+        line-height: 1.15;
+        margin: 0 0 1rem;
+      }
+      h2 {
+        font-size: 1.4rem;
+        line-height: 1.25;
+        margin: 0 0 1.25rem;
+      }
+      h3 {
+        font-size: 1.05rem;
+        line-height: 1.4;
+        margin: 2rem 0 0.5rem;
+      }
+      p {
+        margin: 0 0 1.1rem;
+      }
+      a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      .lede {
+        color: var(--muted);
+        font-size: 1.05rem;
+        margin: 0;
+      }
+      .muted {
+        color: var(--muted);
+      }
+
+      /* Sections are separated by a hairline and a lot of air — no boxes around prose. */
+      section.block {
+        border-top: 1px solid var(--rule);
+        padding-top: 2.5rem;
+        margin-top: 2.5rem;
+      }
+      header {
+        padding-bottom: 1.75rem;
+      }
+
+      /* ---------- Code ---------- */
+      code {
+        font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, monospace;
+        font-size: 0.855em;
+        background: var(--code-bg);
+        color: #e8e8e8;
+        padding: 0.12em 0.42em;
+        border-radius: 4px;
+        white-space: nowrap;
+      }
+      pre {
+        background: var(--block-bg);
+        border: 1px solid var(--rule);
+        border-radius: 8px;
+        padding: 1rem 1.1rem;
+        overflow-x: auto;
+        font-size: 0.875rem;
+        line-height: 1.6;
+        margin: 0.9rem 0;
+      }
+      pre code {
+        background: none;
+        padding: 0;
+        font-size: inherit;
+        white-space: pre;
+        color: var(--fg);
+      }
+
+      /* ---------- Stat cards ---------- */
+      .stats {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+        gap: 0.9rem;
+        margin: 1.75rem 0;
+      }
+      .stat {
+        background: var(--surface);
+        border: 1px solid var(--rule);
+        border-radius: 10px;
+        padding: 1.2rem 1.3rem 1.35rem;
+      }
+      .stat b {
+        display: block;
+        color: var(--fg-strong);
+        font-size: 2rem;
+        font-weight: 500;
+        letter-spacing: -0.02em;
+        line-height: 1.1;
+        margin-bottom: 0.5rem;
+      }
+      .stat span {
+        color: var(--muted);
+        font-size: 0.95rem;
+        line-height: 1.45;
+      }
+
+      /* ---------- Tables: uppercase muted heads, hairline rows, no vertical rules ---------- */
+      .table-scroll {
+        overflow-x: auto;
+        margin: 1.5rem 0;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+      }
+      th {
+        text-align: left;
+        vertical-align: bottom;
+        color: var(--muted);
+        font-size: 0.74rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.1em;
+        padding: 0 1.5rem 0.8rem 0;
+        border-bottom: 1px solid var(--rule);
+        white-space: nowrap;
+      }
+      td {
+        text-align: left;
+        vertical-align: top;
+        padding: 0.95rem 1.5rem 0.95rem 0;
+        border-bottom: 1px solid var(--rule);
+      }
+      th:last-child,
+      td:last-child {
+        padding-right: 0;
+      }
+      tbody tr:last-child td {
+        border-bottom: 0;
+      }
+      td.num {
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* ---------- Tier / status legend ---------- */
+      .legend {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1.25rem;
+        color: var(--muted);
+        font-size: 0.95rem;
+        margin: 0 0 0.75rem;
+      }
+      .tier {
+        font-weight: 700;
+      }
+      .tier-s {
+        color: var(--s);
+      }
+      .tier-a {
+        color: var(--a);
+      }
+      .tier-b {
+        color: var(--b);
+      }
+      .tier-c {
+        color: var(--c);
+      }
+      .tier-d {
+        color: var(--d);
+      }
+      .tier-x {
+        color: var(--x);
+      }
+      .name {
+        color: var(--accent);
+        font-weight: 600;
+      }
+
+      /* ---------- Callout ---------- */
+      .callout {
+        background: var(--surface);
+        border: 1px solid var(--rule);
+        border-radius: 10px;
+        padding: 1.15rem 1.35rem;
+        margin: 1.5rem 0;
+      }
+      .callout > :last-child {
+        margin-bottom: 0;
+      }
+      .callout strong {
+        color: var(--fg-strong);
+      }
+      .callout ul {
+        margin: 0.6rem 0 0;
+        padding-left: 1.15rem;
+      }
+      .callout li {
+        margin: 0.3rem 0;
+      }
+
+      /* ---------- Tasks ---------- */
+      section.task {
+        background: var(--surface);
+        border: 1px solid var(--rule);
+        border-radius: 10px;
+        padding: 1.4rem 1.6rem;
+        margin: 1.25rem 0;
+      }
+      .files {
+        font-size: 0.92rem;
+        color: var(--muted);
+        margin: 0 0 1rem;
+      }
+      .files code {
+        color: var(--fg);
+        white-space: normal;
+      }
+      .io {
+        margin: 0 0 1.25rem;
+        font-size: 0.95rem;
+      }
+      .io dt {
+        color: var(--muted);
+        font-size: 0.74rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.1em;
+      }
+      .io dd {
+        margin: 0.2rem 0 0.75rem;
+      }
+      ol.steps {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+      }
+      ol.steps > li {
+        display: flex;
+        gap: 0.7rem;
+        align-items: flex-start;
+        padding: 0.7rem 0;
+        border-top: 1px solid var(--rule);
+      }
+      ol.steps > li:first-child {
+        border-top: 0;
+        padding-top: 0;
+      }
+      ol.steps input {
+        margin: 0.42rem 0 0;
+        flex: none;
+        width: 1rem;
+        height: 1rem;
+        accent-color: var(--accent);
+      }
+      ol.steps input:checked + .label {
+        color: var(--muted);
+      }
+      ol.steps input:checked + .label strong {
+        color: var(--muted);
+        text-decoration: line-through;
+      }
+      .label {
+        flex: 1;
+        min-width: 0;
+      }
+      .label strong {
+        color: var(--fg-strong);
+        font-weight: 600;
+      }
+
+      .progress {
+        color: var(--muted);
+        font-size: 0.95rem;
+        margin-top: 3rem;
+        border-top: 1px solid var(--rule);
+        padding-top: 1.5rem;
+      }
+      .progress b {
+        color: var(--accent);
+      }
+
+      @media (max-width: 620px) {
+        body {
+          font-size: 16px;
+        }
+        h1 {
+          font-size: 1.8rem;
+        }
+        .wrap {
+          padding: 2.5rem 1.1rem 5rem;
+        }
+        section.task {
+          padding: 1.1rem 1.15rem;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <h1>THA-54 ThadHub sign-in, organizations and repository pages</h1>
+        <p class="lede">
+          Implementation plan for the first ThadHub application. It follows the
+          design in
+          <code
+            >docs/superpowers/specs/2026-11-29-tha-54-thadhub-sign-in-design.md</code
+          >
+          and ADR 0007, on branch
+          <code
+            >feature/tha-54-009-thadhub-normal-sign-in-and-revocable-web</code
+          >.
+        </p>
+      </header>
+
+      <section class="block">
+        <h2>Goal and shape</h2>
+        <p>
+          <strong>Goal.</strong> A development user signs in with GitHub or a
+          magic link, creates an organization, links a machine key, moves a
+          repository in from a Thaddeus server, and reads its files and changes
+          in the browser, with every read checked against the tenant policy.
+        </p>
+        <p>
+          <strong>Architecture.</strong> <code>ee/hub</code> is a TanStack Start
+          app on one Cloudflare Worker. Each organization's tenant runs
+          <code>Authority</code>, <code>KeyCustody</code> and
+          <code>Migrator</code> in its own Durable Object, with records in the
+          object's SQLite and sealed file contents in R2. Users, linked keys,
+          web sessions and memberships live in Postgres. The Worker holds each
+          user's web key wrapped by the root key provider and signs authority
+          requests with it, so the tenant object treats a browser and a machine
+          the same.
+        </p>
+        <p>
+          <strong>Tech stack.</strong> TanStack Start 1.168, Alchemy
+          2.0.0-beta.87, Cloudflare Workers, Durable Objects and R2, PlanetScale
+          Postgres through Hyperdrive, Drizzle, Better Auth, Resend,
+          <code>@pierre/trees</code>, <code>@pierre/diffs</code>,
+          <code>@pierre/highlights</code>, Playwright for the browser cases.
+        </p>
+
+        <div class="stats">
+          <div class="stat">
+            <b>17</b><span>tasks, each committable on its own</span>
+          </div>
+          <div class="stat">
+            <b>14</b><span>verification cases from section 8 of the spec</span>
+          </div>
+          <div class="stat">
+            <b>9</b><span>catalog additions, listed in task 2</span>
+          </div>
+        </div>
+
+        <div class="callout">
+          <strong>Rules for every task</strong>
+          <ul>
+            <li>
+              Run <code>export AGENT=1</code> first. Use <code>bun</code> and
+              <code>moon</code>, never <code>npm</code> or <code>pnpm</code>.
+            </li>
+            <li>
+              Dependency versions go in the root
+              <code>workspaces.catalog</code>. Package manifests say
+              <code>"catalog:"</code>.
+            </li>
+            <li>
+              Everything under <code>ee/hub</code> is
+              <code>"private": true</code> with
+              <code>"license": "FSL-1.1-ALv2"</code>. Changes to
+              <code>packages/*</code> stay Apache-2.0 and hold nothing
+              ThadHub-specific.
+            </li>
+            <li>
+              Repository logic stays in core packages. The app calls the tenant
+              object and never reads sealed content itself.
+            </li>
+            <li>
+              After each task run
+              <code>moon run root:format root:lint</code> plus the typecheck and
+              tests of every project the task touched.
+            </li>
+            <li>
+              Commits follow Conventional Commits with a scope, for example
+              <code>feat(hub): add the web session gate</code>.
+            </li>
+            <li>
+              Test hooks exist only when <code>HUB_TEST_HOOKS=1</code>, which
+              <code>alchemy.run.ts</code> sets for stages whose name starts with
+              <code>test</code>. Every hook route returns 404 otherwise, and a
+              test proves it.
+            </li>
+          </ul>
+        </div>
+      </section>
+
+      <section class="block">
+        <h2>What the code says today</h2>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Signal</th>
+                <th>Evidence</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>No ThadHub code exists</td>
+                <td>
+                  <code>ee/</code> holds <code>README.md</code> and
+                  <code>LICENSE</code> only. Bun workspaces and moon already
+                  include <code>ee/*</code>.
+                </td>
+              </tr>
+              <tr>
+                <td>The web stack and Alchemy are already in use</td>
+                <td>
+                  <code>apps/landing</code> runs TanStack Start and deploys to
+                  Cloudflare through
+                  <code>apps/landing/alchemy.run.ts</code> with
+                  <code>Cloudflare.Website.Vite</code>. Its
+                  <code>vite.config.ts</code> drops Nitro when
+                  <code>ALCHEMY_CLOUDFLARE_VITE_INJECTED=1</code>.
+                </td>
+              </tr>
+              <tr>
+                <td>The authority needs one instance per tenant</td>
+                <td>
+                  <code>packages/authority/src/authority.ts:297</code> keeps
+                  <code>#locks</code> in memory.
+                  <code>AuthorityOptions.backend</code> is
+                  <code>Backend &amp; ReplayNonceBackend</code>.
+                </td>
+              </tr>
+              <tr>
+                <td>Only two storage backends exist</td>
+                <td>
+                  <code>packages/persist/src</code> has
+                  <code>FileBackend</code> and <code>MemoryBackend</code>. The
+                  contract is in <code>packages/store/src/backend.ts</code>.
+                </td>
+              </tr>
+              <tr>
+                <td>The authority runs in a Durable Object</td>
+                <td>
+                  Spike on 2026-11-29 under <code>wrangler dev</code>: issue and
+                  authorize worked on DO SQLite, and a consumed nonce returned
+                  <code>refused:replayed</code> after a restart. Not covered:
+                  <code>KeyCustody</code>, revocation, policy change,
+                  concurrency, <code>alchemy dev</code>.
+                </td>
+              </tr>
+              <tr>
+                <td>libsodium's WebAssembly does not load in workerd</td>
+                <td>
+                  <code
+                    >CompileError: WebAssembly.instantiate(): Wasm code
+                    generation disallowed by embedder</code
+                  >. The JavaScript fallback took 1.5 to 1.7 s for 200
+                  sign-and-verify pairs. Static import also failed with
+                  <code>No secure random number generator found</code>.
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  Migrated repositories can be listed and read at their head
+                  only
+                </td>
+                <td>
+                  <code>Migrator.tree</code> and <code>Migrator.read</code> at
+                  <code>packages/migrate/src/migrator.ts:568</code> read the
+                  current head. Earlier versions are stored as head records and
+                  revisions but have no reader.
+                </td>
+              </tr>
+              <tr>
+                <td>Migration has no HTTP routes and no CLI command</td>
+                <td>
+                  <code>packages/migrate/README.md</code> says so.
+                  <code>packages/cli/src/run.ts</code> has no
+                  <code>hub</code> or <code>migrate</code> case.
+                </td>
+              </tr>
+              <tr>
+                <td>A machine has one key</td>
+                <td>
+                  <code>packages/cli/src/identity.ts:7</code> stores it at
+                  <code>~/.config/thaddeus/identity.json</code>.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="block">
+        <h2>Names used across tasks</h2>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Where</th>
+                <th>Meaning</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>TenantObject</code></td>
+                <td><code>ee/hub/src/trusted/tenant-object.ts</code></td>
+                <td>
+                  The Durable Object class. One per tenant, addressed by tenant
+                  name.
+                </td>
+              </tr>
+              <tr>
+                <td><code>DurableBackend</code></td>
+                <td><code>ee/hub/src/trusted/durable-backend.ts</code></td>
+                <td>
+                  <code>Backend &amp; ReplayNonceBackend</code> on DO SQLite and
+                  R2.
+                </td>
+              </tr>
+              <tr>
+                <td><code>tenantOf(env, org)</code></td>
+                <td><code>ee/hub/src/trusted/client.ts</code></td>
+                <td>
+                  Returns the typed RPC stub for an organization's tenant
+                  object.
+                </td>
+              </tr>
+              <tr>
+                <td><code>requireWebSession(request)</code></td>
+                <td><code>ee/hub/src/server/session.ts</code></td>
+                <td>
+                  Returns <code>{ user, session }</code> or throws a 401
+                  response.
+                </td>
+              </tr>
+              <tr>
+                <td><code>assertSameOrigin(request)</code></td>
+                <td><code>ee/hub/src/server/origin.ts</code></td>
+                <td>
+                  Throws a 403 response for a non-GET request without a matching
+                  <code>Origin</code>.
+                </td>
+              </tr>
+              <tr>
+                <td><code>webKeyOf(userId)</code></td>
+                <td><code>ee/hub/src/server/web-key.ts</code></td>
+                <td>
+                  Returns the user's web key as an <code>Identity</code>,
+                  creating it on first use.
+                </td>
+              </tr>
+              <tr>
+                <td><code>derivePolicy(members)</code></td>
+                <td><code>ee/hub/src/server/policy.ts</code></td>
+                <td>
+                  Pure function from membership rows to a
+                  <code>PolicyBody</code>.
+                </td>
+              </tr>
+              <tr>
+                <td><code>authorizeWeb(ctx, org, action)</code></td>
+                <td><code>ee/hub/src/server/authorize.ts</code></td>
+                <td>
+                  Finds or issues the session credential, signs a proof and
+                  returns the pair the tenant object needs.
+                </td>
+              </tr>
+              <tr>
+                <td><code>Signed</code></td>
+                <td><code>ee/hub/src/trusted/client.ts</code></td>
+                <td>
+                  <code>{ token: string; action: Action; proof: Proof }</code>,
+                  the argument every tenant object read or write takes.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="block">
+        <h2>Task 1: make libsodium's WebAssembly load in workerd</h2>
+        <section class="task">
+          <p class="files">
+            Modify <code>patches/libsodium-wrappers-sumo@0.7.16.patch</code> ·
+            Modify <code>packages/identity/src</code> where
+            <code>ready()</code> loads libsodium · Create
+            <code>packages/identity/test/workerd/</code> with a Worker, a
+            <code>wrangler.toml</code> and <code>workerd.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Produces</dt>
+            <dd>
+              <code>ready()</code> that resolves in workerd without a dynamic
+              import workaround, and a recorded number for sign-and-verify cost
+              there and under Bun.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t1s1" /><span class="label">
+                <strong>Write the failing test.</strong>
+                <code>workerd.test.ts</code> starts <code>wrangler dev</code> on
+                the fixture Worker, which imports
+                <code>@thaddeus.run/identity</code> at the top of the module,
+                and requests <code>/check</code>.
+                <pre><code>test('identity signs and verifies in workerd on the wasm build', async () =&gt; {
+  const res = await fetch(`${base}/check`);
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({
+    verifies: true,
+    tamperedVerifies: false,
+    backend: 'wasm',
+  });
+});</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t1s2" /><span class="label">
+                <strong>Run it and watch it fail.</strong>
+                <code>moonx identity:test</code>, expect
+                <code>No secure random number generator found</code> at startup.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t1s3" /><span class="label">
+                <strong>Load the module the way workerd allows.</strong> workerd
+                refuses to compile WebAssembly from bytes at runtime and accepts
+                a <code>.wasm</code> file imported as a module. Extend the
+                existing patch so libsodium takes a precompiled
+                <code>WebAssembly.Module</code> when one is supplied, and so it
+                probes randomness inside <code>ready()</code>, not at module
+                evaluation. Add a <code>workerd</code> export condition in
+                <code>packages/identity/package.json</code> that imports the
+                <code>.wasm</code> file and passes it in. Report
+                <code>backend</code> from the fixture by checking which build
+                libsodium selected.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t1s4" /><span class="label">
+                <strong>Run it and watch it pass,</strong> then run
+                <code
+                  >moonx identity:test authority:test migrate:test
+                  cli:test</code
+                >
+                to prove Bun and Node paths did not change.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t1s5" /><span class="label">
+                <strong>Measure.</strong> Add <code>/bench</code> to the
+                fixture: 200 sign-and-verify pairs and one 5 MB
+                XChaCha20-Poly1305 seal and open. Run the same loop under Bun.
+                Write both results into
+                <code>docs/tha-54-verification.md</code> with the machine and
+                date.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t1s6" /><span class="label">
+                <strong>Stop rule.</strong> If the WebAssembly build does not
+                load after one working day, keep the fallback, change the
+                expected <code>backend</code> to <code>'js'</code>, record the
+                numbers and the error text in the verification file, and tell
+                the user before task 2. Do not replace libsodium.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t1s7" /><span class="label">
+                <strong>Commit.</strong>
+                <pre><code>git commit -m "feat(identity): load libsodium from a precompiled module in workerd"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 2: scaffold <code>ee/hub</code> and prove it runs</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/package.json</code>, <code>moon.yml</code>,
+            <code>tsconfig.json</code>, <code>vite.config.ts</code>,
+            <code>alchemy.run.ts</code>, <code>src/router.tsx</code>,
+            <code>src/routes/__root.tsx</code>,
+            <code>src/routes/index.tsx</code>,
+            <code>src/routes/api/health.ts</code>,
+            <code>src/trusted/tenant-object.ts</code>,
+            <code>test/support/dev.ts</code>, <code>test/health.test.ts</code> ·
+            Modify <code>package.json</code> catalog
+          </p>
+          <dl class="io">
+            <dt>Produces</dt>
+            <dd>
+              <code>moonx hub:dev</code>, <code>moonx hub:test</code>,
+              <code
+                >startDev(): Promise&lt;{ base: string; restart():
+                Promise&lt;void&gt;; stop(): Promise&lt;void&gt; }&gt;</code
+              >
+              in <code>test/support/dev.ts</code>, and bindings
+              <code>TENANT</code>, <code>CONTENT</code> and <code>DB</code> on
+              the Worker.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t2s1" /><span class="label">
+                <strong>Add the catalog entries.</strong> Pin exact current
+                versions of <code>better-auth</code>, <code>drizzle-orm</code>,
+                <code>drizzle-kit</code>, <code>postgres</code>,
+                <code>resend</code>, <code>@pierre/trees</code>,
+                <code>@pierre/diffs</code>, <code>@pierre/highlights</code> and
+                <code>playwright</code>. Read each version from the registry
+                with <code>bun info &lt;name&gt; version</code> and write that
+                number.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t2s2" /><span class="label">
+                <strong>Write the failing tests.</strong>
+                <pre><code>test('the dev runtime serves the health route', async () =&gt; {
+  const res = await fetch(`${dev.base}/api/health`);
+  expect(await res.json()).toEqual({ ok: true });
+});
+
+test('a tenant object keeps its storage across a dev restart', async () =&gt; {
+  await fetch(`${dev.base}/__test/tenant/acme/put?k=a&amp;v=1`, { method: 'POST' });
+  await dev.restart();
+  const res = await fetch(`${dev.base}/__test/tenant/acme/get?k=a`);
+  expect(await res.text()).toBe('1');
+});
+
+test('test hooks are absent without HUB_TEST_HOOKS', async () =&gt; {
+  const plain = await startDev({ hooks: false });
+  const res = await fetch(`${plain.base}/__test/tenant/acme/get?k=a`);
+  expect(res.status).toBe(404);
+  await plain.stop();
+});</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t2s3" /><span class="label">
+                <strong>Write the app.</strong> Copy the Start, Tailwind and
+                alias setup from
+                <code>apps/landing/vite.config.ts</code> without the Nitro
+                plugin, since this app only builds through Alchemy. Declare the
+                stack:
+                <pre><code>export default Alchemy.Stack(
+  'ThadHub',
+  {
+    providers: Cloudflare.providers(),
+    state: Cloudflare.state({ workerName: 'thadhub-alchemy-state' }),
+  },
+  Effect.gen(function* () {
+    const stage = yield* Alchemy.Stage;
+    const content = yield* Cloudflare.R2Bucket('Content');
+    const db = yield* Cloudflare.Hyperdrive('Db', {
+      origin: process.env.HUB_DATABASE_URL,
+    });
+    const website = yield* Cloudflare.Website.Vite('Website', {
+      compatibilityFlags: ['nodejs_compat'],
+      env: {
+        TENANT: Cloudflare.DurableObject('TenantObject'),
+        CONTENT: content,
+        DB: db,
+        HUB_TEST_HOOKS: stage.startsWith('test') ? '1' : '0',
+      },
+    });
+    return { url: website.url.as&lt;string&gt;() };
+  })
+);</code></pre>
+                The resource and option names above come from the Alchemy docs
+                index and the landing stack. Check each against
+                <code>alchemy.run/cloudflare/data/r2</code>,
+                <code>/data/hyperdrive</code>,
+                <code>/compute/durable-objects</code> and
+                <code>/frontend/tanstack-start</code> for beta.87 and correct
+                them before running. <code>TenantObject</code> is a plain
+                <code>class extends DurableObject</code> with
+                <code>put</code> and <code>get</code> over
+                <code>ctx.storage.sql</code> for now, exported from the Worker
+                entry.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t2s4" /><span class="label">
+                <strong>Write <code>startDev</code>.</strong> It spawns
+                <code>bun alchemy dev --stage test-&lt;random&gt;</code> in
+                <code>ee/hub</code> on a free port, waits for
+                <code>/api/health</code>, and <code>restart</code> kills the
+                process and starts it again on the same stage so local state is
+                reused.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t2s5" /><span class="label">
+                <strong
+                  >Run <code>moonx hub:test</code> and watch all three
+                  pass.</strong
+                >
+                If the restart test fails because <code>alchemy dev</code> does
+                not keep Durable Object storage, find its persistence setting.
+                If none exists, stop and tell the user, because verification
+                case 7 depends on it.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t2s6" /><span class="label">
+                <strong>Commit.</strong>
+                <pre><code>git commit -m "feat(hub): scaffold the ThadHub app on Cloudflare with Alchemy"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 3: <code>DurableBackend</code> on SQLite and R2</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/trusted/durable-backend.ts</code>,
+            <code>ee/hub/test/durable-backend.test.ts</code> · Modify
+            <code>ee/hub/src/trusted/tenant-object.ts</code> to expose the
+            backend to test hooks
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>Backend</code>, <code>BackendScan</code>,
+              <code>scanKeys</code> from <code>@thaddeus.run/store</code>; the
+              replay nonce types from
+              <code>packages/persist/src/replay.ts</code>.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              <code
+                >class DurableBackend implements Backend,
+                ReplayNonceBackend</code
+              >
+              with constructor
+              <code>(sql: SqlStorage, bucket: R2Bucket, tenant: string)</code>.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t3s1" /><span class="label">
+                <strong>Write the failing tests</strong> through hook routes
+                that call the backend inside the object. Cover:
+                <code>put</code> then <code>get</code> returns the bytes;
+                <code>putIfAbsent</code> returns <code>true</code> then
+                <code>false</code> and keeps the first value; 50 concurrent
+                <code>putIfAbsent</code> calls on one key yield exactly one
+                <code>true</code>; <code>list('a/')</code> excludes
+                <code>ab</code>; <code>delete</code> removes the row and the R2
+                object; a 1 MB value round-trips and lands in R2;
+                <code>consumeNonce</code> returns <code>consumed</code>, then
+                <code>replayed</code>, then <code>capacity</code> with
+                <code>retryAt</code> once <code>capacity</code> live nonces
+                exist; an expired nonce frees its slot; every one of these still
+                holds after <code>dev.restart()</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t3s2" /><span class="label">
+                <strong>Run and watch them fail</strong> with
+                <code>404</code> from the missing hook.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t3s3" /><span class="label">
+                <strong>Write the backend.</strong>
+                <pre><code>const INLINE_LIMIT = 32 * 1024;
+
+// kv.v is the bytes for small values. For large ones it is null and r2 holds
+// the object key, so sealed file contents never fill the object's SQLite.
+sql.exec(`CREATE TABLE IF NOT EXISTS kv (
+  k TEXT PRIMARY KEY, v BLOB, r2 TEXT
+) WITHOUT ROWID`);
+sql.exec(`CREATE TABLE IF NOT EXISTS nonce (
+  k TEXT PRIMARY KEY, expires_at INTEGER NOT NULL
+) WITHOUT ROWID`);
+sql.exec(`CREATE INDEX IF NOT EXISTS nonce_exp ON nonce (expires_at)`);</code></pre>
+                A large <code>put</code> writes R2 at
+                <code>&lt;tenant&gt;/&lt;uuid&gt;</code> first, then upserts the
+                pointer row and deletes the object the row pointed at before.
+                <code>putIfAbsent</code> runs <code>INSERT OR IGNORE</code> and
+                deletes its own R2 object when the insert was ignored.
+                <code>list</code> uses
+                <code>WHERE k &gt;= ? AND k &lt; ?</code> with the prefix and
+                its successor. <code>openScan</code> wraps
+                <code>scanKeys</code> over a cursor.
+                <code>consumeNonce</code> runs in
+                <code>ctx.storage.transactionSync</code>: delete rows with
+                <code>expires_at &lt;= now</code>, return
+                <code>replayed</code> if the key exists, return
+                <code>capacity</code> with the smallest
+                <code>expires_at</code> as <code>retryAt</code> when the count
+                has reached <code>capacity</code>, otherwise insert and return
+                <code>consumed</code>. Read
+                <code>persist/src/replay.ts</code> first and match its input
+                validation and result shape exactly.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t3s4" /><span class="label">
+                <strong
+                  >Run <code>moonx hub:test</code> and watch them pass.</strong
+                >
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t3s5" /><span class="label">
+                <strong>Commit.</strong>
+                <pre><code>git commit -m "feat(hub): store trusted-service state in Durable Object SQLite and R2"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 4: the tenant object runs the trusted service</h2>
+        <section class="task">
+          <p class="files">
+            Modify <code>ee/hub/src/trusted/tenant-object.ts</code> · Create
+            <code>ee/hub/src/trusted/client.ts</code>,
+            <code>ee/hub/src/trusted/keys.ts</code>,
+            <code>ee/hub/test/tenant-object.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>DurableBackend</code>; <code>Authority.open</code>,
+              <code>KeyCustody</code>, <code>LocalRootKey</code>,
+              <code>RootKeyProvider</code>, <code>ServiceSigner</code>.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              RPC methods on <code>TenantObject</code>: <code>did()</code>,
+              <code>createTenant(body: PolicyBody)</code>,
+              <code>policy()</code>, <code>changePolicy(change, proof)</code>,
+              <code>issue(request, proof)</code>,
+              <code>revoke(request, proof)</code>,
+              <code>audit(signed: Signed)</code>. Also
+              <code>serviceSigner(env)</code> and <code>rootKey(env)</code> in
+              <code>keys.ts</code>, and <code>tenantOf(env, org)</code>.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t4s1" /><span class="label">
+                <strong>Write the failing tests</strong> against hook routes
+                that forward to the stub. Create tenant <code>acme</code> with
+                one admin and one member; a second
+                <code>createTenant</code> fails with <code>tenant_exists</code>;
+                issue a credential for the member and get a token starting
+                <code>thc1.</code>; a stranger's issue request fails with
+                <code>not_a_member</code>; a policy change signed by the admin
+                raises the version to 1 and one signed by the member fails with
+                <code>not_an_admin</code>; a revoked credential fails later use
+                with the authority's revocation error; after
+                <code>dev.restart()</code> and after the eviction hook the
+                policy version is still 1 and the revocation still holds; two
+                tenants do not see each other's policy.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t4s2" /><span class="label">
+                <strong>Run and watch them fail.</strong>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t4s3" /><span class="label">
+                <strong>Write the object.</strong> The constructor opens the
+                service once, inside <code>ctx.blockConcurrencyWhile</code>:
+                <pre><code>this.ready = ctx.blockConcurrencyWhile(async () =&gt; {
+  await ready();
+  const backend = new DurableBackend(ctx.storage.sql, env.CONTENT, tenant);
+  this.authority = await Authority.open({
+    backend,
+    signer: await serviceSigner(env),
+    now: () =&gt; Date.now() + this.clockOffset,
+  });
+  this.custody = new KeyCustody({
+    authority: this.authority,
+    backend,
+    root: await rootKey(env),
+  });
+});</code></pre>
+                The tenant name comes from the object's name and every method
+                refuses a request that names another tenant.
+                <code>clockOffset</code> is 0 unless the test hook sets it.
+                <code>serviceSigner</code> returns a KMS signer when
+                <code>HUB_SERVICE_KMS_KEY_ARN</code> is set, following
+                <code>packages/cli/src/aws-kms.ts</code>, and otherwise an
+                <code>Identity</code> from the secret
+                <code>HUB_SERVICE_SEED</code>. <code>rootKey</code> returns a
+                KMS provider when <code>HUB_ROOT_KMS_KEY_ARN</code> is set and
+                <code>LocalRootKey.fromBytes</code> of
+                <code>HUB_ROOT_KEY</code> otherwise. Both throw at startup when
+                neither variable is present.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t4s4" /><span class="label">
+                <strong>Add the eviction hook.</strong>
+                <code>POST /__test/tenant/:t/evict</code> calls
+                <code>ctx.abort()</code> so the next request rebuilds the object
+                from storage.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t4s5" /><span class="label">
+                <strong
+                  >Run <code>moonx hub:test</code> and watch them pass.</strong
+                >
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t4s6" /><span class="label">
+                <strong>Commit.</strong>
+                <pre><code>git commit -m "feat(hub): run the authority and key custody in one object per tenant"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 5: Postgres schema</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/server/db/schema.ts</code>,
+            <code>db/client.ts</code>, <code>ee/hub/drizzle.config.ts</code>,
+            <code>ee/hub/drizzle/</code>, <code>ee/hub/compose.yml</code>,
+            <code>ee/hub/test/db.test.ts</code> · Modify
+            <code>ee/hub/moon.yml</code>
+          </p>
+          <dl class="io">
+            <dt>Produces</dt>
+            <dd>
+              <code>db(env)</code> returning a Drizzle client over
+              <code>env.DB.connectionString</code>, tasks
+              <code>hub:db-up</code>, <code>hub:db-generate</code>,
+              <code>hub:db-migrate</code>, and the tables below. Better Auth's
+              own tables are generated into the same schema file in task 6.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t5s1" /><span class="label">
+                <strong>Write the schema.</strong>
+                <pre><code>export const webKeys = pgTable('web_key', {
+  userId: text('user_id').primaryKey(),
+  did: text('did').notNull().unique(),
+  wrapped: bytea('wrapped').notNull(),
+  rootKeyId: text('root_key_id').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const linkedKeys = pgTable('linked_key', {
+  did: text('did').primaryKey(),
+  userId: text('user_id').notNull(),
+  machine: text('machine').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const organizations = pgTable('organization', {
+  handle: text('handle').primaryKey(),
+  name: text('name').notNull(),
+  createdBy: text('created_by').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const members = pgTable('member', {
+  org: text('org').notNull().references(() =&gt; organizations.handle),
+  userId: text('user_id').notNull(),
+  admin: boolean('admin').notNull().default(false),
+  grants: jsonb('grants').$type&lt;Grant[]&gt;().notNull().default([]),
+}, (t) =&gt; [primaryKey({ columns: [t.org, t.userId] })]);
+
+export const repositories = pgTable('repository', {
+  org: text('org').notNull().references(() =&gt; organizations.handle),
+  name: text('name').notNull(),
+  sourceServer: text('source_server').notNull(),
+  createdBy: text('created_by').notNull(),
+  withdrawnAt: timestamp('withdrawn_at', { withTimezone: true }),
+}, (t) =&gt; [primaryKey({ columns: [t.org, t.name] })]);
+
+export const sessionCredentials = pgTable('session_credential', {
+  sessionId: text('session_id').notNull(),
+  org: text('org').notNull(),
+  token: text('token').notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+}, (t) =&gt; [primaryKey({ columns: [t.sessionId, t.org] })]);
+
+export const linkRequests = pgTable('link_request', {
+  deviceCodeHash: text('device_code_hash').primaryKey(),
+  userCode: text('user_code').notNull().unique(),
+  did: text('did').notNull(),
+  machine: text('machine').notNull(),
+  approvedBy: text('approved_by'),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  usedAt: timestamp('used_at', { withTimezone: true }),
+});</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t5s2" /><span class="label">
+                <strong>Add local Postgres.</strong>
+                <code>compose.yml</code> runs <code>postgres:17</code> on port
+                54329 with database <code>hub</code>. <code>startDev</code> sets
+                <code>HUB_DATABASE_URL</code> to it and creates a fresh database
+                per test run, then applies the migrations.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t5s3" /><span class="label">
+                <strong>Write and run the test.</strong>
+                <code>db.test.ts</code> inserts an organization and a member
+                through a hook route inside the Worker and reads them back,
+                which proves the Hyperdrive binding reaches Postgres from
+                workerd. Run
+                <code>moonx hub:db-up hub:db-generate hub:test</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t5s4" /><span class="label">
+                <strong>Commit.</strong>
+                <pre><code>git commit -m "feat(hub): add the Postgres schema for users, keys and organizations"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 6: sign-in with GitHub and magic link</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/server/auth.ts</code>,
+            <code>src/server/email.ts</code>,
+            <code>src/routes/api/auth/$.ts</code>,
+            <code>src/routes/sign-in.tsx</code>,
+            <code>src/lib/auth-client.ts</code>,
+            <code>test/support/browser.ts</code>,
+            <code>test/sign-in.test.ts</code> · Modify
+            <code>src/server/db/schema.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Produces</dt>
+            <dd>
+              <code>auth(env)</code>, the Better Auth instance;
+              <code>sendEmail(env, message)</code>; test helpers
+              <code
+                >signInByMagicLink(base, email): Promise&lt;CookieJar&gt;</code
+              >
+              and
+              <code
+                >signInByFakeGithub(base, email): Promise&lt;CookieJar&gt;</code
+              >.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t6s1" /><span class="label">
+                <strong>Read the current Better Auth docs</strong> for the
+                options this task sets: session <code>expiresIn</code> and how
+                to turn refresh off, cookie name and attributes, the cookie
+                cache, account linking with trusted providers, the magic link
+                plugin, the generic OAuth plugin, database hooks, the Drizzle
+                adapter and <code>tanstackStartCookies</code>. Write the option
+                names found there, not names from memory.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t6s2" /><span class="label">
+                <strong>Write the failing tests.</strong> An allowed email
+                receives a magic link, and following it returns a cookie whose
+                name starts with <code>__Host-</code> and whose attributes
+                include <code>HttpOnly</code>, <code>Secure</code> and
+                <code>SameSite=Lax</code>. An email outside
+                <code>HUB_ALLOWED_EMAILS</code> gets no email and the same
+                response body. A fake GitHub sign-in for the same email reaches
+                the same user id. A magic link works once. A session cookie
+                value sent with the sign-in request is not the cookie value
+                afterwards. The session row expires 8 hours after creation and a
+                request at 7 hours does not move that time.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t6s3" /><span class="label">
+                <strong>Run and watch them fail.</strong>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t6s4" /><span class="label">
+                <strong>Configure Better Auth.</strong> Drizzle adapter on the
+                task 5 client. GitHub provider from
+                <code>HUB_GITHUB_CLIENT_ID</code> and
+                <code>HUB_GITHUB_CLIENT_SECRET</code>. Magic link plugin with a
+                10 minute link that calls <code>sendEmail</code>. Account
+                linking on, trusting GitHub's verified email. Session lifetime
+                28,800 seconds with refresh off and the cookie cache off, so
+                every request reads the row. A hook that refuses to create a
+                user whose email is not in <code>HUB_ALLOWED_EMAILS</code>. Add
+                a <code>lastSeenAt</code> field to the session for task 7. Put
+                <code>tanstackStartCookies()</code> last in the plugin list.
+                When <code>HUB_TEST_HOOKS=1</code>, register a generic OAuth
+                provider named <code>github-fake</code> whose endpoints are hook
+                routes in this Worker.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t6s5" /><span class="label">
+                <strong>Write <code>sendEmail</code>.</strong> With
+                <code>HUB_RESEND_API_KEY</code> it sends through Resend from
+                <code>HUB_EMAIL_FROM</code>. Without it, it logs the message
+                and, when hooks are on, stores it so
+                <code>GET /__test/email?to=</code> returns the last message for
+                that address.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t6s6" /><span class="label">
+                <strong>Write the sign-in page</strong> with one GitHub button
+                and one email field. Use the tokens from
+                <code>@thaddeus.run/theme</code> and the mono Ledger look of the
+                landing. No marketing copy.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t6s7" /><span class="label">
+                <strong
+                  >Run <code>moonx hub:db-generate hub:test</code> and watch
+                  them pass.</strong
+                >
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t6s8" /><span class="label">
+                <strong>Commit.</strong>
+                <pre><code>git commit -m "feat(hub): sign in with GitHub or a magic link"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 7: the web session gate, logout and revocation</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/server/origin.ts</code>,
+            <code>src/server/session.ts</code>,
+            <code>src/server/clock.ts</code>, <code>src/routes/_app.tsx</code>,
+            <code>src/routes/_app/settings/sessions.tsx</code>,
+            <code>src/routes/api/sessions/$id.revoke.ts</code>,
+            <code>src/routes/api/logout.ts</code>,
+            <code>test/origin.test.ts</code>, <code>test/session.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd><code>auth(env)</code>.</dd>
+            <dt>Produces</dt>
+            <dd>
+              <code
+                >assertSameOrigin(request: Request, siteOrigin: string):
+                void</code
+              >,
+              <code
+                >requireWebSession(request): Promise&lt;{ user: User; session:
+                WebSession }&gt;</code
+              >,
+              <code>endWebSession(env, sessionId): Promise&lt;void&gt;</code>,
+              <code>now(env): number</code>.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t7s1" /><span class="label">
+                <strong>Write the failing unit test.</strong>
+                <pre><code>const site = 'https://hub.test';
+const req = (method: string, origin?: string) =&gt;
+  new Request(`${site}/api/logout`, {
+    method,
+    headers: origin === undefined ? {} : { origin },
+  });
+
+test('GET and HEAD pass without an Origin header', () =&gt; {
+  expect(() =&gt; assertSameOrigin(req('GET'), site)).not.toThrow();
+  expect(() =&gt; assertSameOrigin(req('HEAD'), site)).not.toThrow();
+});
+test('POST passes with the site origin', () =&gt; {
+  expect(() =&gt; assertSameOrigin(req('POST', site), site)).not.toThrow();
+});
+test.each([undefined, 'https://evil.test', 'null', 'https://hub.test.evil.test'])(
+  'POST with origin %p is refused',
+  (origin) =&gt; {
+    expect(() =&gt; assertSameOrigin(req('POST', origin), site)).toThrow();
+  }
+);</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t7s2" /><span class="label">
+                <strong>Write the implementation.</strong>
+                <pre><code>// Refuses a state-changing request that a page on another site could have
+// sent with the user's cookie. Cookie-authenticated routes call this first.
+export function assertSameOrigin(request: Request, siteOrigin: string): void {
+  if (request.method === 'GET' || request.method === 'HEAD') return;
+  if (request.headers.get('origin') !== siteOrigin) {
+    throw new Response('cross-origin request refused', { status: 403 });
+  }
+}</code></pre>
+                Call it in the Start request middleware for every route except
+                <code>/api/trusted/*</code> and
+                <code>/api/hub/link/start</code>,
+                <code>/api/hub/link/complete</code>, which authenticate by
+                signature.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t7s3" /><span class="label">
+                <strong>Write the failing session tests.</strong> With the clock
+                hook: a request at 7 h 59 m succeeds when the session was used
+                within the hour, a request at 8 h 1 m returns 401, and a request
+                61 minutes after the last one returns 401 and deletes the row.
+                Alice signs in from two cookie jars, lists two sessions, revokes
+                the first from the second, and the first jar's next request
+                returns 401. Logout returns 401 on the next request and clears
+                the cookie. A cross-origin POST to
+                <code>/api/logout</code> returns 403 and the session still
+                works. All of it holds after <code>dev.restart()</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t7s4" /><span class="label">
+                <strong>Write the gate.</strong>
+                <code>requireWebSession</code> reads the Better Auth session,
+                refuses when <code>now - lastSeenAt &gt; 3_600_000</code> by
+                calling <code>endWebSession</code>, and writes
+                <code>lastSeenAt</code> when the stored value is more than 60
+                seconds old. <code>endWebSession</code> deletes the session row.
+                Task 10 extends it to revoke session credentials.
+                <code>now(env)</code> returns <code>Date.now()</code> plus the
+                hook offset, which is always 0 without hooks.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t7s5" /><span class="label">
+                <strong>Write the sessions page.</strong> It lists the user's
+                web sessions with browser, sign-in time and last use, marks the
+                current one, and each row has a "Sign out" button that posts to
+                the revoke route.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t7s6" /><span class="label">
+                <strong
+                  >Run <code>moonx hub:test</code> and watch them pass.</strong
+                >
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t7s7" /><span class="label">
+                <strong>Commit.</strong>
+                <pre><code>git commit -m "feat(hub): expire, list and revoke web sessions and refuse cross-origin writes"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 8: web keys</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/server/web-key.ts</code>,
+            <code>ee/hub/test/web-key.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>rootKey(env)</code>, <code>webKeys</code> table,
+              <code>Identity</code>.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              <code>webKeyOf(env, userId): Promise&lt;Identity&gt;</code> and
+              <code>webDidOf(env, userId): Promise&lt;string&gt;</code>.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t8s1" /><span class="label">
+                <strong>Write the failing tests.</strong> Two calls for one user
+                return the same DID. Two users get different DIDs. Twenty
+                concurrent first calls for one user leave one row. The stored
+                <code>wrapped</code> bytes do not contain the key's seed. A row
+                copied to another user id fails to unwrap. The DID is unchanged
+                after <code>dev.restart()</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t8s2" /><span class="label">
+                <strong>Write the implementation.</strong> Create with
+                <code>Identity.create()</code>, wrap the seed with
+                <code
+                  >root.wrap(seed, utf8('thaddeus.hub.web-key.v1\0' +
+                  userId))</code
+                >, and insert with <code>ON CONFLICT DO NOTHING</code>, then
+                read the row back so a lost race returns the winner. Unwrap with
+                the same context. Keep unwrapped identities in a module-level
+                map for 5 minutes, keyed by user id.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t8s3" /><span class="label">
+                <strong
+                  >Run <code>moonx hub:test</code>, watch them pass,
+                  commit.</strong
+                >
+                <pre><code>git commit -m "feat(hub): keep one wrapped web key per user"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 9: organizations, members and the derived policy</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/server/policy.ts</code>,
+            <code>src/server/orgs.ts</code>,
+            <code>src/routes/_app/index.tsx</code>,
+            <code>src/routes/_app/new.tsx</code>,
+            <code>src/routes/_app/$org/settings/members.tsx</code>,
+            <code>test/policy.test.ts</code>, <code>test/orgs.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>tenantOf</code>, <code>webKeyOf</code>,
+              <code>requireWebSession</code>,
+              <code>proveChangePolicy</code> from
+              <code>@thaddeus.run/authority</code>.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              <code>derivePolicy(rows: MemberKeys[]): PolicyBody</code> where
+              <code
+                >MemberKeys = { admin: boolean; grants: Grant[]; dids: string[]
+                }</code
+              >; <code>createOrg</code>, <code>setMember</code>,
+              <code>removeMember</code>,
+              <code>syncPolicy(env, org, actingUserId)</code> in
+              <code>orgs.ts</code>.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t9s1" /><span class="label">
+                <strong
+                  >Write the failing unit test for
+                  <code>derivePolicy</code>.</strong
+                >
+                <pre><code>test('every key of a member carries that member\'s grants', () =&gt; {
+  const body = derivePolicy([
+    { admin: true, grants: [all('app')], dids: ['did:key:zA', 'did:key:zA2'] },
+    { admin: false, grants: [read('app', 'src/**')], dids: ['did:key:zB'] },
+  ]);
+  expect(body.admins).toEqual(['did:key:zA', 'did:key:zA2']);
+  expect(body.members.map((m) =&gt; m.subject)).toEqual([
+    'did:key:zA', 'did:key:zA2', 'did:key:zB',
+  ]);
+  expect(body.members.every((m) =&gt; m.kind === 'human')).toBe(true);
+  expect(body.members[2]?.grants).toEqual([read('app', 'src/**')]);
+});
+test('a member with no keys contributes nothing', () =&gt; {
+  expect(derivePolicy([{ admin: false, grants: [], dids: [] }]).members).toEqual([]);
+});</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t9s2" /><span class="label">
+                <strong>Write <code>derivePolicy</code></strong> as a pure
+                function that sorts by DID and passes the result through
+                <code>canonicalPolicyBody</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t9s3" /><span class="label">
+                <strong>Write the failing end-to-end tests.</strong> Alice
+                creates <code>acme</code>, and the tenant policy at version 0
+                lists her web key as admin. A handle that fails
+                <code>^[a-z0-9][a-z0-9-]{0,38}$</code> or already exists is
+                refused. Alice adds Bob with <code>read</code> on
+                <code>app</code> paths <code>src/**</code>, the policy version
+                rises by one, and <code>changedBy</code> is Alice's web DID.
+                Adding an email outside the allowlist is refused. Bob, not an
+                admin, gets 404 on the members page and 403 on its POST. Alice
+                cannot remove herself while she is the only admin. Removing Bob
+                drops his key from the policy. Two admins saving at once both
+                end up in the final policy.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t9s4" /><span class="label">
+                <strong>Write <code>orgs.ts</code>.</strong>
+                <code>createOrg</code> inserts the organization and the creator
+                as admin, then calls
+                <code>tenantOf(env, handle).createTenant(body)</code>. If the
+                tenant call fails, it deletes the rows.
+                <code>syncPolicy</code> reads members and their web and linked
+                keys, derives the body, reads the current version, and submits
+                <code>changePolicy</code> signed by the acting admin's web key.
+                On a version conflict it reloads and retries up to 5 times.
+                Users added before their first sign-in get a user row and a web
+                key at that moment, so the policy can name them.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t9s5" /><span class="label">
+                <strong>Write the pages.</strong> The home page lists the user's
+                organizations and their repositories. The members page shows one
+                row per member with an admin switch and, per repository, five
+                scope checkboxes and a path pattern field that defaults to
+                <code>**</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t9s6" /><span class="label">
+                <strong
+                  >Run <code>moonx hub:test</code>, watch them pass,
+                  commit.</strong
+                >
+                <pre><code>git commit -m "feat(hub): let users create organizations and set member grants"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 10: session credentials and <code>authorizeWeb</code></h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/server/authorize.ts</code>,
+            <code>ee/hub/test/authorize.test.ts</code> · Modify
+            <code>src/server/session.ts</code>, <code>src/server/orgs.ts</code>,
+            <code>src/trusted/tenant-object.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>webKeyOf</code>, <code>proveIssue</code>,
+              <code>proveAction</code>, <code>proveRevoke</code>,
+              <code>sessionCredentials</code> table.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              <code
+                >authorizeWeb(ctx: { env; user; session }, org: string, action:
+                Action): Promise&lt;Signed&gt;</code
+              >
+              and tenant object method
+              <code
+                >whoCan(signed: Signed): Promise&lt;{ allowed: true }&gt;</code
+              >
+              used by tests.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t10s1" /><span class="label">
+                <strong>Write the failing tests.</strong> Bob's first request to
+                <code>acme</code> creates one
+                <code>session_credential</code> row whose expiry equals his web
+                session's. A second request reuses it. A user who is not a
+                member gets the standard 404 and no row. After Alice narrows
+                Bob's grant, his existing credential is refused for the dropped
+                path with no revocation step. After Bob logs out, replaying his
+                stored token with a fresh proof signed through a hook is refused
+                as revoked. After Alice removes Bob, his next request returns
+                404. Revoking one of Alice's two web sessions leaves the other
+                session's credential working.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t10s2" /><span class="label">
+                <strong>Write <code>authorizeWeb</code>.</strong> Look up the
+                row for <code>(session.id, org)</code>. When absent or expired,
+                read the member's grants, build an
+                <code>IssueRequest</code> with <code>principal</code> and
+                <code>subject</code> both the web DID,
+                <code>kind: 'human'</code> and <code>ttlMs</code> equal to the
+                session's remaining lifetime, sign it with
+                <code>proveIssue</code>, call <code>issue</code> on the tenant
+                object and store the token. Then sign
+                <code>proveAction(webKey, token, action)</code> and return
+                <code>{ token, action, proof }</code>. Map
+                <code>not_a_member</code> and <code>unknown_tenant</code> to a
+                404 response.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t10s3" /><span class="label">
+                <strong>Extend <code>endWebSession</code>.</strong> For each
+                credential row of the session, call <code>revoke</code> on that
+                tenant with <code>target: { credential: token }</code> signed by
+                the user's web key, then delete the rows and the session. Run
+                the expiry sweep on the same path, so an idle or expired session
+                revokes too. <code>removeMember</code> calls
+                <code>revoke</code> with <code>target: { did }</code> for each
+                of the user's keys before <code>syncPolicy</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t10s4" /><span class="label">
+                <strong
+                  >Run <code>moonx hub:test</code>, watch them pass,
+                  commit.</strong
+                >
+                <pre><code>git commit -m "feat(hub): issue and revoke a session credential per organization"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 11: read earlier versions of a migrated repository</h2>
+        <section class="task">
+          <p class="files">
+            Modify <code>packages/migrate/src/migrator.ts</code>,
+            <code>src/source.ts</code>, <code>src/index.ts</code>,
+            <code>README.md</code> · Create
+            <code>packages/migrate/test/versions.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Produces</dt>
+            <dd>
+              On <code>Migrator</code>:
+              <code
+                >versions(authorization, view): Promise&lt;{ version: number;
+                revision: string; at: number }[]&gt;</code
+              >,
+              <code
+                >treeAt(authorization, view, version):
+                Promise&lt;Entry[]&gt;</code
+              >,
+              <code
+                >readAt(authorization, view, version, path):
+                Promise&lt;Uint8Array&gt;</code
+              >,
+              <code
+                >changes(authorization, view, version): Promise&lt;{ changed: {
+                path: string; before: string | null; after: string | null }[];
+                hidden: number }&gt;</code
+              >. Exported <code>MigrationTarget</code>,
+              <code>boundTarget</code> and <code>transferTo</code>.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t11s1" /><span class="label">
+                <strong>Write the failing tests</strong> using the fixtures in
+                <code>packages/migrate/test/helpers.ts</code>. A repository
+                migrated with three versions lists versions 1 to 3 in order.
+                <code>treeAt</code> for version 2 equals the source's tree at
+                version 2, and for the latest version equals <code>tree</code>.
+                <code>readAt</code> returns the bytes of a file later deleted.
+                <code>changes</code> for version 3 lists exactly the paths
+                <code>changedPaths</code> reports, with
+                <code>before: null</code> for an added file. A credential
+                limited to <code>src/**</code> gets only those paths and
+                <code>hidden</code> equal to the number left out. All four
+                refuse a rolled-back repository with
+                <code>wrong_state</code> and a credential without
+                <code>read</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t11s2" /><span class="label">
+                <strong
+                  >Run <code>moonx migrate:test</code> and watch them
+                  fail.</strong
+                >
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t11s3" /><span class="label">
+                <strong>Implement.</strong> Walk the service head records of the
+                view from the current head back through each record's previous
+                pointer to collect versions. Load the revision of the requested
+                version the way <code>tree</code> loads the head's, and filter
+                with <code>authorization.allows</code>.
+                <code>changes</code> compares the entry lists of version
+                <code>n</code> and <code>n - 1</code> by path and content id,
+                and treats version 1 as all additions. Refactor
+                <code>tree</code> and <code>read</code> to call the new methods
+                with the head's version. <code>transfer</code> at
+                <code>src/source.ts:312</code> takes a <code>Migrator</code> and
+                an <code>Authorization</code>, and a remote caller has neither.
+                Define <code>MigrationTarget</code> as
+                <code
+                  >{ missing(): Promise&lt;FileRef[]&gt;; put(file: FileUpload):
+                  Promise&lt;void&gt; }</code
+                >, add
+                <code
+                  >boundTarget(migrator, authorization): MigrationTarget</code
+                >, and add
+                <code>transferTo(source, owner, target, token, options)</code>
+                holding the loop. <code>transfer</code> keeps its signature and
+                calls <code>transferTo</code> with <code>boundTarget</code>, so
+                existing callers and tests do not change.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t11s4" /><span class="label">
+                <strong
+                  >Run <code>moonx migrate:test migrate:typecheck</code>, watch
+                  all tests pass, commit.</strong
+                >
+                <pre><code>git commit -m "feat(migrate): read any migrated version and list what changed in it"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 12: signed routes for machines</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/server/signed-request.ts</code>,
+            <code>src/routes/api/trusted/$org/issue.ts</code>,
+            <code>src/routes/api/trusted/$org/$repo/migrate/$step.ts</code>,
+            <code>test/trusted-routes.test.ts</code> · Modify
+            <code>src/trusted/tenant-object.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>Migrator</code> with the task 11 methods,
+              <code>linkedKeys</code>, <code>repositories</code>,
+              <code>syncPolicy</code>.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              Tenant object methods <code>migrateBegin</code>,
+              <code>migrateMissing</code>, <code>migratePut</code>,
+              <code>migrateVerify</code>, <code>migrateCutover</code>,
+              <code>migrateRollback</code>, <code>migrateStatus</code>,
+              <code>tree</code>, <code>read</code>, <code>versions</code>,
+              <code>changes</code>, each taking a <code>Signed</code> first.
+              <code>requestDigest(method, path, body): string</code> in
+              <code>signed-request.ts</code>, exported for the CLI to copy.
+            </dd>
+          </dl>
+          <div class="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>Route</th>
+                  <th>Scope</th>
+                  <th>Body</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>POST /api/trusted/:org/issue</code></td>
+                  <td>none, signed issue request</td>
+                  <td><code>{ request, proof }</code></td>
+                </tr>
+                <tr>
+                  <td><code>POST …/:repo/migrate/begin</code></td>
+                  <td>edit</td>
+                  <td><code>{ token, proof, consent, evidence }</code></td>
+                </tr>
+                <tr>
+                  <td><code>POST …/:repo/migrate/missing</code></td>
+                  <td>edit</td>
+                  <td><code>{ token, proof }</code></td>
+                </tr>
+                <tr>
+                  <td><code>POST …/:repo/migrate/put</code></td>
+                  <td>edit</td>
+                  <td>
+                    file bytes, with token, proof, path and content id in
+                    headers
+                  </td>
+                </tr>
+                <tr>
+                  <td><code>POST …/:repo/migrate/verify</code></td>
+                  <td>read</td>
+                  <td><code>{ token, proof }</code></td>
+                </tr>
+                <tr>
+                  <td><code>POST …/:repo/migrate/cutover</code></td>
+                  <td>integrate</td>
+                  <td><code>{ token, proof, latest }</code></td>
+                </tr>
+                <tr>
+                  <td><code>POST …/:repo/migrate/rollback</code></td>
+                  <td>integrate</td>
+                  <td><code>{ token, proof }</code></td>
+                </tr>
+                <tr>
+                  <td><code>POST …/:repo/migrate/status</code></td>
+                  <td>read</td>
+                  <td><code>{ token, proof }</code></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t12s1" /><span class="label">
+                <strong>Write the failing tests</strong> with real identities in
+                the test process and a keyless server started from the compiled
+                CLI as
+                <code>.agents/skills/verify-thaddeus/SKILL.md</code> describes.
+                A linked admin key obtains a credential and runs begin, put for
+                every missing file, verify and cutover, and
+                <code>status</code> reports <code>cutover</code>. A key that is
+                not linked gets <code>not_a_member</code> on issue. A proof
+                whose digest was made for another path or body is refused. A
+                replayed request is refused. A member who is not an admin cannot
+                begin a migration into a new repository name. Bob's linked key
+                cannot begin with a consent Alice's key signed. A
+                <code>put</code> larger than 16 MiB returns 413. After cutover a
+                <code>repository</code> row exists with the consent's source
+                server URL. Rollback sets <code>withdrawnAt</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t12s2" /><span class="label">
+                <strong>Write <code>requestDigest</code>.</strong> SHA-256 over
+                <code
+                  >'thaddeus.hub.request.v1\0' + method + '\0' + path + '\0' +
+                  hex(sha256(body))</code
+                >, base64url. Each route recomputes it and requires
+                <code>action.digest</code> to equal it before calling the tenant
+                object. Read how <code>proof.ts</code> names and carries the
+                digest field and use that field.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t12s3" /><span class="label">
+                <strong>Write the routes and methods.</strong> Each tenant
+                object method calls
+                <code>authority.authorize(token, action, proof)</code> and
+                passes the resulting <code>Authorization</code> to the
+                <code>Migrator</code>. The read methods first call
+                <code>migrator.status</code> and throw
+                <code>wrong_state</code> unless it is <code>cutover</code>. The
+                <code>begin</code> route checks in Postgres that the caller's
+                DID belongs to an admin of the organization. For a new
+                repository name it adds all five scopes on <code>**</code> to
+                that admin's grants and runs <code>syncPolicy</code> before
+                forwarding, so the issue request that follows fits the policy.
+                The CLI therefore asks for its credential after
+                <code>begin</code> is prepared: split it as
+                <code>POST …/migrate/prepare</code>, signed with a proof under
+                the domain <code>thaddeus.hub.prepare.v1</code>, which does only
+                the Postgres and policy step, followed by <code>issue</code> and
+                <code>begin</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t12s4" /><span class="label">
+                <strong
+                  >Run <code>CI= moon run cli:compile</code> then
+                  <code>moonx hub:test</code>, watch them pass, commit.</strong
+                >
+                <pre><code>git commit -m "feat(hub): accept signed migration requests from linked keys"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 13: linking a machine key</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/server/link.ts</code>,
+            <code>src/routes/api/hub/link/start.ts</code>,
+            <code>approve.ts</code>, <code>complete.ts</code>,
+            <code>src/routes/_app/link.tsx</code>,
+            <code>src/routes/_app/settings/keys.tsx</code>,
+            <code>src/routes/api/keys/$did.remove.ts</code>,
+            <code>test/link.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>linkRequests</code>, <code>linkedKeys</code>,
+              <code>syncPolicy</code>, <code>requireWebSession</code>.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              <code
+                >linkChallenge(deviceCode: string, serviceOrigin: string):
+                Uint8Array</code
+              >, returning the UTF-8 bytes of
+              <code
+                >'thaddeus.hub.link.v1\0' + serviceOrigin + '\0' +
+                deviceCode</code
+              >.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t13s1" /><span class="label">
+                <strong>Write the failing tests.</strong>
+                <code>start</code> with a DID and a machine name returns a
+                40-character device code, an 8-character user code shaped
+                <code>XXXX-XXXX</code>, <code>verifyUrl</code> and
+                <code>expiresIn: 600</code>. <code>complete</code> before
+                approval returns <code>authorization_pending</code>. After Alice
+                approves the user code, <code>complete</code> with a signature
+                over <code>linkChallenge</code> by that DID's key links the key,
+                and it appears in every policy of Alice's organizations with her
+                grants. A signature by another key is refused. A second
+                <code>complete</code> with the same device code is refused. With
+                the clock moved 601 seconds, approval and completion are both
+                refused. Approving from another origin returns 403. A DID
+                already linked to another user is refused. Alice links a second
+                key, removes the first on the keys page, the first key's issue
+                request returns <code>not_a_member</code> and the second still
+                works. Removing a key calls <code>revoke</code> with that DID on
+                each tenant. Used and expired codes stay refused after
+                <code>dev.restart()</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t13s2" /><span class="label">
+                <strong>Write <code>link.ts</code> and the routes.</strong>
+                Store the SHA-256 of the device code, never the code. Generate
+                the user code from the alphabet
+                <code>BCDFGHJKLMNPQRSTVWXZ</code> so it spells nothing.
+                <code>start</code> is rate limited to 10 per minute per IP
+                through the Cloudflare rate limit binding, with an in-memory
+                counter under <code>alchemy dev</code>.
+                <code>complete</code> verifies the signature with
+                <code>Identity</code>'s public verify, sets
+                <code>usedAt</code> in the same statement that checks it is
+                null, inserts the linked key and runs
+                <code>syncPolicy</code> for each of the user's organizations,
+                signed by the user's own web key where they are admin and
+                otherwise by any admin's web key of that organization.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t13s3" /><span class="label">
+                <strong>Write the approve page.</strong> It shows the user code,
+                the machine name and the first and last 6 characters of the DID,
+                with "Link this machine" and "Cancel". The keys page lists
+                linked keys with machine name and date, and a remove button.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t13s4" /><span class="label">
+                <strong
+                  >Run <code>moonx hub:test</code>, watch them pass,
+                  commit.</strong
+                >
+                <pre><code>git commit -m "feat(hub): link a machine key to a user with a device code"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 14: <code>thaddeus hub</code> commands</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>packages/cli/src/hub.ts</code>,
+            <code>packages/cli/test/hub.test.ts</code> · Modify
+            <code>packages/cli/src/run.ts</code>, <code>src/help.ts</code>,
+            <code>packages/cli/README.md</code>,
+            <code>packages/cli/package.json</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>Source</code>, <code>transferTo</code>,
+              <code>MigrationTarget</code> from
+              <code>@thaddeus.run/migrate</code>; <code>proveIssue</code>,
+              <code>proveAction</code> from
+              <code>@thaddeus.run/authority</code>; the routes of tasks 12 and
+              13.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              <code>thaddeus hub login [url]</code>, <code>hub logout</code>,
+              <code
+                >hub migrate &lt;server-url&gt; &lt;repo&gt; --to
+                &lt;org&gt;/&lt;repo&gt;</code
+              >, <code>hub status &lt;org&gt;/&lt;repo&gt;</code>,
+              <code>hub rollback &lt;org&gt;/&lt;repo&gt;</code>, and
+              <code>~/.config/thaddeus/hub.json</code> holding
+              <code>{ url, service }</code>.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t14s1" /><span class="label">
+                <strong>Write the failing unit tests</strong> in
+                <code>packages/cli/test</code> against a fake HTTP target built
+                on <code>Bun.serve</code> that wraps a real in-memory
+                <code>Authority</code> and <code>Migrator</code>, so no ThadHub
+                code enters the Apache-2.0 package. <code>login</code> prints
+                the user code and URL, polls every 2 seconds, and writes
+                <code>hub.json</code> on success. <code>migrate</code> without a
+                login exits 1 with
+                <code>not logged in to a hub, run thaddeus hub login</code>.
+                <code>migrate</code> prints one progress line per 100 files and
+                <code
+                  >migrated &lt;n&gt; files, cut over at version &lt;v&gt;</code
+                >. Killing the fake target after 3 puts and rerunning uploads
+                only the remaining files. <code>rollback</code> asks for
+                confirmation unless <code>--yes</code> is passed.
+                <code>logout</code> deletes <code>hub.json</code> and leaves
+                <code>identity.json</code> untouched.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t14s2" /><span class="label">
+                <strong
+                  >Run <code>moonx cli:test</code> and watch them fail.</strong
+                >
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t14s3" /><span class="label">
+                <strong>Write <code>hub.ts</code>.</strong>
+                <code>HttpTarget</code> implements
+                <code>MigrationTarget</code> by posting to the task 12 routes,
+                signing each request with a fresh <code>proveAction</code> whose
+                digest is <code>requestDigest</code>. Copy
+                <code>requestDigest</code> and <code>linkChallenge</code> into
+                <code>hub.ts</code> with a comment naming the route that must
+                compute the same bytes. <code>migrate</code> runs: read the
+                source with <code>Source.read</code>, call <code>prepare</code>,
+                issue an edit, read and integrate credential, sign the consent
+                with <code>source.consent</code> naming the service DID from
+                <code>hub.json</code>, then <code>begin</code>,
+                <code>transferTo</code>, <code>verify</code>,
+                <code>cutover</code>. The default URL is
+                <code>https://hub.thaddeus.run</code>, and a URL that is not
+                HTTPS is refused unless its host is <code>localhost</code> or
+                <code>127.0.0.1</code>. Add <code>case 'hub'</code> in
+                <code>run.ts</code> and a help topic.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t14s4" /><span class="label">
+                <strong
+                  >Run <code>moonx cli:test cli:typecheck</code>, watch them
+                  pass, commit.</strong
+                >
+                <pre><code>git commit -m "feat(cli): link a machine to a hub and migrate repositories into it"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 15: the file page</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/server/repo.ts</code>,
+            <code>src/routes/_app/$org/$repo/tree.$.tsx</code>,
+            <code>src/routes/api/raw/$org/$repo/$.ts</code>,
+            <code>src/components/repo-tree.tsx</code>,
+            <code>src/components/file-view.tsx</code>,
+            <code>src/routes/_app/$org/$repo/settings.tsx</code>,
+            <code>test/file-page.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>authorizeWeb</code>, tenant object <code>tree</code> and
+              <code>read</code>, <code>@pierre/trees</code>,
+              <code>@pierre/diffs</code>, <code>@pierre/highlights</code>.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              <code>listTree(ctx, org, repo): Promise&lt;Entry[]&gt;</code> and
+              <code
+                >readFile(ctx, org, repo, path): Promise&lt;Uint8Array&gt;</code
+              >, both throwing one shared <code>notFound()</code> response.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t15s1" /><span class="label">
+                <strong>Read the Pierre docs and the package license.</strong>
+                Open <code>trees.software/llms-full.txt</code> and the Diffs
+                docs, and read <code>LICENSE</code> in
+                <code>pierrecomputer/pierre</code>. Note the server preload
+                entry of each package, the single-file component of
+                <code>@pierre/diffs</code>, and how to select
+                <code>preferredHighlighter: 'highlights'</code>. Record the
+                license name in the PR body.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t15s2" /><span class="label">
+                <strong>Write the failing tests</strong> on a repository
+                migrated in test setup. Alice with <code>**</code> sees
+                <code>src/a.ts</code> and <code>secret/key.txt</code> in the
+                tree JSON and reads both. Bob with <code>src/**</code> sees only
+                <code>src/a.ts</code>. Bob's request for
+                <code>secret/key.txt</code>, for a path that does not exist, for
+                a repository in <code>beta</code> where he is not a member and
+                for an organization that does not exist return responses with
+                the same status 404 and byte-identical bodies. A request with no
+                cookie redirects to <code>/sign-in</code> for pages and returns
+                401 for <code>/api/raw</code>. After rollback every one of
+                Alice's URLs returns that 404. A file with a NUL byte renders
+                "Binary file" and its raw route sends
+                <code>application/octet-stream</code> with
+                <code>Content-Disposition: attachment</code> and
+                <code>X-Content-Type-Options: nosniff</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t15s3" /><span class="label">
+                <strong>Write <code>repo.ts</code> and the routes.</strong> The
+                loader calls <code>authorizeWeb</code> with
+                <code>{ scope: 'read', tenant: org, repo, paths: ['**'] }</code>
+                for the tree when the member holds it, and otherwise with the
+                member's own patterns, then one action for the exact file path.
+                Any authority or migration error becomes
+                <code>notFound()</code>. Render the tree with the server preload
+                of <code>@pierre/trees</code> and hydrate it. Send file text to
+                the client and highlight there with Highlights, so a
+                100,000-line file does not pass through server rendering. Raw
+                responses never use a text or HTML content type.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t15s4" /><span class="label">
+                <strong>Write the repository settings page</strong> for admins:
+                source server URL, migration state, and a "Withdraw repository"
+                button that asks the admin to run
+                <code>thaddeus hub rollback</code> from the machine that holds
+                the owner key, and shows the exact command. Rollback needs an
+                integrate credential for the owner's key, which the browser does
+                not hold.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t15s5" /><span class="label">
+                <strong
+                  >Run <code>moonx hub:test</code>, watch them pass,
+                  commit.</strong
+                >
+                <pre><code>git commit -m "feat(hub): browse the files a member may read"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 16: the change page</h2>
+        <section class="task">
+          <p class="files">
+            Create
+            <code>ee/hub/src/routes/_app/$org/$repo/changes.index.tsx</code>,
+            <code>changes.$version.tsx</code>,
+            <code>src/components/change-view.tsx</code>,
+            <code>test/change-page.test.ts</code> · Modify
+            <code>src/server/repo.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              Tenant object <code>versions</code>, <code>changes</code> and a
+              <code>readAt</code> method added here.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              <code>listVersions(ctx, org, repo)</code> and
+              <code>loadChange(ctx, org, repo, version)</code> returning
+              <code
+                >{ files: { path; before: string | null; after: string | null
+                }[]; hidden: number }</code
+              >
+              with file text.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t16s1" /><span class="label">
+                <strong>Write the failing tests.</strong> The versions page
+                lists 1 to 3. Version 3 for Alice shows the changed files with
+                their text before and after. The same URL for Bob shows only
+                files under <code>src/</code> and the text "2 files hidden", and
+                the response body contains neither hidden path. Version 1 shows
+                every file as added. Version 0, version 4 and a non-numeric
+                version return the standard 404. A change with 2,000 files
+                returns the file list first and loads file text in pages of 50.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t16s2" /><span class="label">
+                <strong>Write the loaders and page.</strong> A Trees sidebar
+                lists changed files with added, modified and deleted markers.
+                <code>@pierre/diffs</code> renders each file from its before and
+                after text with Highlights as the highlighter, virtualized, in
+                split or stacked layout by a toggle stored in
+                <code>localStorage</code>. Authorize once per page of files,
+                naming exactly the paths in that page.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t16s3" /><span class="label">
+                <strong
+                  >Run <code>moonx hub:test</code>, watch them pass,
+                  commit.</strong
+                >
+                <pre><code>git commit -m "feat(hub): show what changed in each version of a repository"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 17: the full matrix, measurements and docs</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/test/e2e/matrix.test.ts</code>,
+            <code>ee/hub/test/e2e/browser.test.ts</code>,
+            <code>ee/hub/test/perf/measure.ts</code>,
+            <code>ee/hub/README.md</code>,
+            <code>docs/tha-54-verification.md</code> · Modify
+            <code>CHANGELOG.md</code>, <code>ARCHITECTURE.md</code>,
+            <code>docs/agent-first-architecture.md</code>,
+            <code
+              >docs/superpowers/specs/2026-11-06-tha-150-trusted-service-authority-design.md</code
+            >, <code>packages/authority/README.md</code>,
+            <code>ee/README.md</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              Everything above, the compiled <code>thaddeus</code> binary, a
+              keyless server started on a free port with its own
+              <code>--data</code>, and one <code>HOME</code> per identity.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t17s1" /><span class="label">
+                <strong>Write <code>matrix.test.ts</code></strong> with one test
+                per case in section 8 of the spec, numbered the same way,
+                driving only HTTP and the compiled CLI. Cases 7 and 13 call
+                <code>dev.restart()</code> and the eviction hook between steps.
+                Case 13 also kills the CLI with SIGKILL after it has uploaded
+                part of the files.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t17s2" /><span class="label">
+                <strong>Write <code>browser.test.ts</code></strong> with
+                Playwright for cases 1 and 9: sign in by magic link in a real
+                Chromium, open a file, open a change, and assert the visible
+                text. Assert that Bob's page for a forbidden file shows the 404
+                page.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t17s3" /><span class="label">
+                <strong
+                  >Run <code>CI= moon run cli:compile</code> and
+                  <code>moonx hub:test</code>.</strong
+                >
+                Fix what fails. Do not skip or weaken a case. A case that cannot
+                pass is reported to the user with its output.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t17s4" /><span class="label">
+                <strong>Measure the targets.</strong>
+                <code>measure.ts</code> generates a repository with 50,000
+                files, one 100,000-line TypeScript file and one version that
+                changes 100,000 lines across 200 files, pushes it to the keyless
+                server and migrates it with the CLI. With Playwright it records,
+                five runs each, the time from navigation start until the tree
+                accepts a click, until the file view's last visible line is
+                highlighted and the view has scrolled once, and the same for the
+                change view. Record how long the migration itself took.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t17s5" /><span class="label">
+                <strong>Exercise real GitHub once by hand.</strong> Create a
+                GitHub OAuth app for <code>http://localhost</code>, sign in
+                through it under <code>alchemy dev</code>, and confirm the user
+                matches a prior magic link sign-in for the same email. Ask the
+                user for the OAuth app credentials through a secret prompt if
+                none are configured.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t17s6" /><span class="label">
+                <strong>Write <code>docs/tha-54-verification.md</code>.</strong>
+                For each of the 14 cases: the command run and the output seen.
+                The three measurements with median and worst run, the machine,
+                the date, and whether each target was met. The task 1 crypto
+                numbers. A list of what was not exercised, which includes a real
+                Cloudflare deploy, PlanetScale, AWS KMS and Resend delivery.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t17s7" /><span class="label">
+                <strong>Update the docs.</strong>
+                <code>ee/hub/README.md</code> covers local setup, every
+                environment variable and the test hooks. The THA-150 design and
+                the authority README point to ADR 0007 where they describe a
+                browser-held key. The architecture contract's build queue row
+                for THA-54 gains the new scope. Add the changelog entry.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t17s8" /><span class="label">
+                <strong>Run the baseline and commit.</strong>
+                <pre><code>moon run root:format root:lint
+moonx hub:typecheck hub:test cli:test migrate:test identity:test authority:test
+git commit -m "test(hub): exercise two users, two organizations, restarts and migration end to end"</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t17s9" /><span class="label">
+                <strong>Open the pull request</strong> titled
+                <code
+                  >feat(hub): sign in, create organizations, link machines and
+                  read migrated repositories</code
+                >, following <code>.github/pull_request_template.md</code> with
+                <code>Closes #108</code>, <code>Linear: THA-54</code>, the
+                observed verification, the list of what was not exercised, and
+                the model and tool that did the work.
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Sequencing</h2>
+        <p class="legend">
+          <span
+            ><span class="tier tier-s">S</span> do first, later work depends on
+            the result</span
+          >
+          <span
+            ><span class="tier tier-a">A</span> the trusted service and
+            sign-in</span
+          >
+          <span
+            ><span class="tier tier-b">B</span> machines and repositories</span
+          >
+          <span><span class="tier tier-c">C</span> pages and proof</span>
+        </p>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Task</th>
+                <th>Tier</th>
+                <th>Why it lands here</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="num">1</td>
+                <td><span class="name">libsodium in workerd</span></td>
+                <td><span class="tier tier-s">S</span></td>
+                <td>
+                  Every signature and every file read pays its cost. Has a
+                  one-day stop rule.
+                </td>
+              </tr>
+              <tr>
+                <td class="num">2</td>
+                <td><span class="name">scaffold</span></td>
+                <td><span class="tier tier-s">S</span></td>
+                <td>
+                  Answers whether <code>alchemy dev</code> keeps object storage
+                  across a restart.
+                </td>
+              </tr>
+              <tr>
+                <td class="num">3, 4</td>
+                <td><span class="name">backend, tenant object</span></td>
+                <td><span class="tier tier-a">A</span></td>
+                <td>
+                  Organizations, credentials and repositories all call the
+                  tenant object.
+                </td>
+              </tr>
+              <tr>
+                <td class="num">5 to 8</td>
+                <td>
+                  <span class="name">schema, sign-in, gate, web keys</span>
+                </td>
+                <td><span class="tier tier-a">A</span></td>
+                <td>Independent of tasks 3 and 4 until task 9 joins them.</td>
+              </tr>
+              <tr>
+                <td class="num">9, 10</td>
+                <td><span class="name">organizations, credentials</span></td>
+                <td><span class="tier tier-a">A</span></td>
+                <td>
+                  First point where a signed-in user reaches the authority.
+                </td>
+              </tr>
+              <tr>
+                <td class="num">11</td>
+                <td><span class="name">migrate versions</span></td>
+                <td><span class="tier tier-b">B</span></td>
+                <td>
+                  Core change with no dependency on the app. Can start any time.
+                </td>
+              </tr>
+              <tr>
+                <td class="num">12 to 14</td>
+                <td><span class="name">signed routes, linking, CLI</span></td>
+                <td><span class="tier tier-b">B</span></td>
+                <td>
+                  Task 12's tests link keys through a hook until task 13 adds
+                  the real flow.
+                </td>
+              </tr>
+              <tr>
+                <td class="num">15, 16</td>
+                <td><span class="name">file page, change page</span></td>
+                <td><span class="tier tier-c">C</span></td>
+                <td>Need a migrated repository to show.</td>
+              </tr>
+              <tr>
+                <td class="num">17</td>
+                <td><span class="name">matrix and record</span></td>
+                <td><span class="tier tier-c">C</span></td>
+                <td>
+                  Runs the whole path through the compiled CLI and a browser.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="block">
+        <h2>Requirement check</h2>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Acceptance criterion</th>
+                <th>Tasks</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>
+                  Established sign-in flow, short-lived sessions, logout,
+                  server-side revocation
+                </td>
+                <td>6, 7, 10</td>
+              </tr>
+              <tr>
+                <td>
+                  Repository and path permissions on every read and mutation
+                </td>
+                <td>4, 9, 10, 12, 15, 16</td>
+              </tr>
+              <tr>
+                <td>CSRF and session fixation protection</td>
+                <td>6, 7</td>
+              </tr>
+              <tr>
+                <td>
+                  No <code>did:key</code> browser signing for ordinary use
+                </td>
+                <td>8, 10, ADR 0007</td>
+              </tr>
+              <tr>
+                <td>
+                  Optional agent identity evidence preserved through the
+                  authority API
+                </td>
+                <td>
+                  12 passes actor claims unchanged; 17 asserts a web-made record
+                  has no <code>signedBy</code>
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  Two users, two tenants, expired and revoked sessions,
+                  unauthorized file URLs
+                </td>
+                <td>17, cases 1 to 7</td>
+              </tr>
+              <tr>
+                <td>Real user path, restart recovery, second identity</td>
+                <td>17, cases 7, 9, 10, 13</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout">
+          <strong
+            >Two places where this plan departs from a planning answer</strong
+          >
+          <ul>
+            <li>
+              A web session holds one session credential per organization, not
+              one in total, because the authority binds a credential to a
+              tenant.
+            </li>
+            <li>
+              The dashboard's withdraw button shows the
+              <code>thaddeus hub rollback</code> command and does not roll back
+              by itself. Rollback needs a credential for the key that signed the
+              source history, and the browser does not hold that key.
+            </li>
+          </ul>
+        </div>
+      </section>
+
+      <p class="progress">
+        <b><span id="done">0</span></b> of <span id="total">0</span> steps
+        complete
+      </p>
+    </div>
+    <script>
+      // Progress counter. Inline only — external script src is rejected by postplan.
+      var boxes = document.querySelectorAll('ol.steps input[type=checkbox]');
+      var doneEl = document.getElementById('done');
+      document.getElementById('total').textContent = String(boxes.length);
+      function refresh() {
+        var n = 0;
+        boxes.forEach(function (b) {
+          if (b.checked) n++;
+        });
+        doneEl.textContent = String(n);
+      }
+      boxes.forEach(function (b) {
+        b.addEventListener('change', refresh);
+      });
+      refresh();
+    </script>
+  </body>
+</html>

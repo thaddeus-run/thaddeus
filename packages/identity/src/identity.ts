@@ -5,9 +5,25 @@ import { decodeDidKey, encodeDidKey } from './did';
 let initialized = false;
 
 // libsodium loads its wasm asynchronously; call once before using this module.
+// In a Cloudflare Worker, call it inside a handler: it starts the deferred load
+// that @thaddeus.run/identity/workerd sets up.
 export async function ready(): Promise<void> {
+  (
+    globalThis as { libsodium_mod?: { start?: () => void } }
+  ).libsodium_mod?.start?.();
   await sodium.ready;
   initialized = true;
+}
+
+// Which libsodium build is running. 'js' means libsodium fell back to its
+// JavaScript build because the runtime would not run its WebAssembly, which
+// makes every signature and seal several times slower.
+export function cryptoBackend(): 'wasm' | 'js' {
+  assertReady();
+  const core = (
+    sodium as unknown as { libsodium?: { usingBackupModule?: boolean } }
+  ).libsodium;
+  return core?.usingBackupModule === true ? 'js' : 'wasm';
 }
 
 function assertReady(): void {

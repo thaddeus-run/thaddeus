@@ -175,6 +175,23 @@ delegates scoped, budgeted push to other DIDs/agents via P09 `Delegation`s
 over those authors when the owner signs a landing. Delegates cannot
 independently advance shared heads. Offline sync and conflict UX are next.
 
+`thaddeus hub login` links the machine's own key to a hub user with a device
+code, and `thaddeus hub migrate` moves a keyless repository into a hub
+organization through `@thaddeus.run/migrate`, signing every request with that
+key. The protocol client is `packages/cli/src/hub-client.ts`.
+
+## ThadHub (`ee/hub`, source-available)
+
+ThadHub is the hosted web app, under the FSL in `ee/`. One Cloudflare Worker
+runs the TanStack Start app, and one Durable Object per organization runs the
+trusted service (`authority` + `migrate`) on its own SQLite, with sealed file
+contents in R2. Postgres holds users, web sessions, linked keys, organizations
+and grants; each tenant's policy is derived from it. A browser holds only a
+session cookie: the Worker signs authority requests with a per-user web key
+wrapped by the root key
+([ADR 0007](docs/adr/0007-thadhub-holds-the-key-behind-a-web-session.md)). See
+[`ee/hub/README.md`](ee/hub/README.md).
+
 ## Per-primitive loop
 
 read `ARCHITECTURE.md` → brainstorm → spec (`docs/specs/`) → plan

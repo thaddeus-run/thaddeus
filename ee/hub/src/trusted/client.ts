@@ -1,0 +1,39 @@
+import type { Action, Proof } from '@thaddeus.run/authority';
+
+import type { HubEnv } from '../env';
+
+// What every read or write on a tenant object carries: a credential, the one
+// action it is used for, and the holder's single-use signature over both.
+export interface Signed {
+  readonly token: string;
+  readonly action: Action;
+  readonly proof: Proof;
+}
+
+// How a tenant object answers. Workers RPC keeps only an error's message, so
+// refusals travel as data with the authority's or migrator's stable code.
+export type Outcome<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly code: string; readonly message: string };
+
+/** A refusal from the trusted service, with its stable code. */
+export class TrustedError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = 'TrustedError';
+    this.code = code;
+  }
+}
+
+/** Returns the value of an outcome or throws its refusal as a TrustedError. */
+export function unwrap<T>(outcome: Outcome<T>): T {
+  if (outcome.ok) return outcome.value;
+  throw new TrustedError(outcome.code, outcome.message);
+}
+
+/** The RPC stub of the tenant object that backs one organization. */
+export function tenantOf(env: HubEnv, org: string) {
+  return env.TENANT.getByName(org);
+}

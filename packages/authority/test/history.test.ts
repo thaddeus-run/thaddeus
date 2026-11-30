@@ -89,6 +89,42 @@ describe('service-authorized history advancement', () => {
     }).toThrow(TypeError);
   });
 
+  test('headAt returns each earlier record and refuses one stored elsewhere', async () => {
+    const { w, integrate } = await setup();
+    const first = await w.authority.advance(await integrate(), {
+      view: 'main',
+      expectedVersion: null,
+      revision: 'rev-1',
+      changedPaths: ['src/a.ts'],
+    });
+    const second = await w.authority.advance(await integrate(['src/b.ts']), {
+      view: 'main',
+      expectedVersion: 0,
+      revision: 'rev-2',
+      changedPaths: ['src/b.ts'],
+    });
+    expect(await w.authority.headAt(TENANT, 'app', 'main', 0)).toEqual(first);
+    expect(await w.authority.headAt(TENANT, 'app', 'main', 1)).toEqual(second);
+    expect(await w.authority.headAt(TENANT, 'app', 'main', 2)).toBeNull();
+    expect(await w.authority.headAt(TENANT, 'app', 'other', 0)).toBeNull();
+    let caught: unknown;
+    try {
+      await w.authority.headAt(TENANT, 'app', 'main', -1);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(RangeError);
+    // A genuine record copied to another version's place is refused.
+    const keys = [...(await w.backend.list('authority/head/'))].sort();
+    const [zeroKey, oneKey] = keys as [string, string];
+    await w.backend.put(zeroKey, (await w.backend.get(oneKey))!);
+    const restarted = await w.reopen();
+    await refused(
+      restarted.authority.headAt(TENANT, 'app', 'main', 0),
+      'invalid_claim'
+    );
+  });
+
   test('a service record is never presented as an actor signature', async () => {
     const { w, worker, integrate } = await setup();
     const record = await w.authority.advance(await integrate(), {

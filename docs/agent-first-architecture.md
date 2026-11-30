@@ -208,81 +208,81 @@ Rows marked "ThadHub, private" are product work that lives under `ee/` and is
 source-available under the Functional Source License (`ee/LICENSE`), not
 Apache-2.0.
 
-| Order | Issue                                                    | Title                                                                                          |
-| ----- | -------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| 001   | [THA-29](https://linear.app/thaddeus-run/issue/THA-29)   | DX: fix getting-started clone-path bug, version drift, and ship a runnable agent-governed demo |
-| 002   | [THA-33](https://linear.app/thaddeus-run/issue/THA-33)   | PRODUCT: establish the agent-first architecture and migration contract                         |
-| 003   | [THA-113](https://linear.app/thaddeus-run/issue/THA-113) | DECISION: define semantic authority and mixed-edit transactions                                |
-| 004   | THA-117                                                  | PERF: define the 1,000-agent hot-repository workload and scale contract. ThadHub, private      |
-| 005   | [THA-5](https://linear.app/thaddeus-run/issue/THA-5)     | P11: Reproducible benchmark suite + FileBackend baseline                                       |
-| 006   | [THA-118](https://linear.app/thaddeus-run/issue/THA-118) | PERF: replayable agent workload and fault harness                                              |
-| 007   | [THA-150](https://linear.app/thaddeus-run/issue/THA-150) | CORE: trusted-service authority and scoped agent sessions                                      |
-| 008   | [THA-151](https://linear.app/thaddeus-run/issue/THA-151) | CORE: migrate encrypted repositories to trusted-service storage                                |
-| 009   | THA-54                                                   | THADHUB: normal sign-in and revocable web sessions. ThadHub, private                           |
-| 010   | THA-89                                                   | THADHUB: authenticated browser access and mutation boundary. ThadHub, private                  |
-| 011   | THA-91                                                   | SECURITY: tenant, credential and plaintext-handling conformance. ThadHub, private              |
-| 012   | THA-47                                                   | THADHUB: minimal development deployment and delivery pipeline. ThadHub, private                |
-| 013   | THA-46                                                   | H0: namespace routing for handle/repository URLs. ThadHub, private                             |
-| 014   | THA-48                                                   | THADHUB: real repository file browser for development. ThadHub, private                        |
-| 015   | THA-93                                                   | THADHUB: private repository access and permission-aware browsing. ThadHub, private             |
-| 016   | THA-50                                                   | H0: provenance why view. ThadHub, private                                                      |
-| 017   | THA-90                                                   | H1: shared verified/unverified presentation contract across ThadHub. ThadHub, private          |
-| 018   | [THA-15](https://linear.app/thaddeus-run/issue/THA-15)   | P14: Define backend CAS / conditional-write semantics                                          |
-| 019   | [THA-16](https://linear.app/thaddeus-run/issue/THA-16)   | P14: S3-compatible backend (behind flag)                                                       |
-| 020   | [THA-18](https://linear.app/thaddeus-run/issue/THA-18)   | P14: Backend conformance tests + migration/rollback + backup drills                            |
-| 021   | [THA-67](https://linear.app/thaddeus-run/issue/THA-67)   | CORE: atomic, policy-authorized shared-head advancement                                        |
-| 022   | [THA-70](https://linear.app/thaddeus-run/issue/THA-70)   | CORE: shared object caches and versioned derived caches                                        |
-| 023   | [THA-69](https://linear.app/thaddeus-run/issue/THA-69)   | CORE: refuse multi-node startup without a CAS-capable backend                                  |
-| 024   | [THA-68](https://linear.app/thaddeus-run/issue/THA-68)   | CORE: multi-node repository and workspace coordination                                         |
-| 025   | [THA-152](https://linear.app/thaddeus-run/issue/THA-152) | CORE: remote workspace API for external agents                                                 |
-| 026   | [THA-153](https://linear.app/thaddeus-run/issue/THA-153) | CORE: durable autosave batches and explicit checkpoints                                        |
-| 027   | THA-154                                                  | THADHUB: live development workspace and semantic inspector. ThadHub, private                   |
-| 028   | [THA-21](https://linear.app/thaddeus-run/issue/THA-21)   | PERF: fix OpLog O(n²) conflicts()/materialize() and graph/query full re-derivation             |
-| 029   | [THA-36](https://linear.app/thaddeus-run/issue/THA-36)   | CORE: incremental semantic model with stable symbol identity                                   |
-| 030   | [THA-42](https://linear.app/thaddeus-run/issue/THA-42)   | CORE: indexed repository and semantic queries with subscriptions                               |
-| 031   | [THA-145](https://linear.app/thaddeus-run/issue/THA-145) | CORE: transactional symbol rename and function editing                                         |
-| 032   | [THA-37](https://linear.app/thaddeus-run/issue/THA-37)   | CORE: revision-bound semantic diff and impact evidence                                         |
-| 033   | [THA-115](https://linear.app/thaddeus-run/issue/THA-115) | CORE: symbol-scoped agent authority                                                            |
-| 034   | [THA-148](https://linear.app/thaddeus-run/issue/THA-148) | CORE: server-side repository and semantic query API                                            |
-| 035   | [THA-38](https://linear.app/thaddeus-run/issue/THA-38)   | CLI: implement missing query one-liners for path, tag diff, and next                           |
-| 036   | THA-59                                                   | THADHUB: permission-aware repository metadata index. ThadHub, private                          |
-| 037   | THA-60                                                   | THADHUB: code and symbol search over the core query API. ThadHub, private                      |
-| 038   | THA-76                                                   | THADHUB: authorized private-code search. ThadHub, private                                      |
-| 039   | THA-136                                                  | RUNNERS: isolate untrusted workspace execution. ThadHub, private                               |
-| 040   | THA-140                                                  | RUNNERS: scoped secrets and workload credentials. ThadHub, private                             |
-| 041   | [THA-132](https://linear.app/thaddeus-run/issue/THA-132) | CORE: portable checkpoint execution and check evidence                                         |
-| 042   | THA-137                                                  | RUNNERS: on-demand checkpoint execution and persistent dev workers. ThadHub, private           |
-| 043   | THA-139                                                  | RUNNERS: logs, artifacts and scoped execution caches. ThadHub, private                         |
-| 044   | THA-66                                                   | THADHUB: run checkpoint checks and display execution evidence. ThadHub, private                |
-| 045   | [THA-58](https://linear.app/thaddeus-run/issue/THA-58)   | CLI: verify repository integrity against independent checkpoints                               |
-| 046   | [THA-11](https://linear.app/thaddeus-run/issue/THA-11)   | CORE: safe-checkpoint workspace base updates                                                   |
-| 047   | [THA-12](https://linear.app/thaddeus-run/issue/THA-12)   | CORE: conflict inspection and three-way integration                                            |
-| 048   | [THA-85](https://linear.app/thaddeus-run/issue/THA-85)   | CORE: workspace synchronization at explicit safe boundaries                                    |
-| 049   | [THA-97](https://linear.app/thaddeus-run/issue/THA-97)   | CORE: path-sensitive integration policy and reviewer authority                                 |
-| 050   | [THA-98](https://linear.app/thaddeus-run/issue/THA-98)   | CORE: review and integration queue contract                                                    |
-| 051   | [THA-155](https://linear.app/thaddeus-run/issue/THA-155) | CORE: bounded integration-agent coordination                                                   |
-| 052   | THA-55                                                   | THADHUB: review, veto and integration decisions. ThadHub, private                              |
-| 053   | THA-57                                                   | THADHUB: agent access and revocation console. ThadHub, private                                 |
-| 054   | THA-53                                                   | THADHUB: policy-authorized release creation. ThadHub, private                                  |
-| 055   | THA-52                                                   | H0: release pages and manifests. ThadHub, private                                              |
-| 056   | [THA-156](https://linear.app/thaddeus-run/issue/THA-156) | CORE: suspend, resume and discard remote workspaces                                            |
-| 057   | [THA-157](https://linear.app/thaddeus-run/issue/THA-157) | CORE: bounded autosave retention and checkpoint garbage collection                             |
-| 058   | [THA-41](https://linear.app/thaddeus-run/issue/THA-41)   | CORE: define the named virtual-filesystem API and evaluate FUSE                                |
-| 059   | [THA-114](https://linear.app/thaddeus-run/issue/THA-114) | CORE: lightweight workspace filesystem and selective materialization                           |
-| 060   | [THA-119](https://linear.app/thaddeus-run/issue/THA-119) | SPEC: authorized immutable-object and revision-manifest delivery                               |
-| 061   | [THA-120](https://linear.app/thaddeus-run/issue/THA-120) | CORE: implement selective revision and object delivery                                         |
-| 062   | THA-121                                                  | EDGE: scoped private-object delivery authorization. ThadHub, private                           |
-| 063   | [THA-13](https://linear.app/thaddeus-run/issue/THA-13)   | CORE: sparse resumable synchronization and local-folder access                                 |
-| 064   | [THA-25](https://linear.app/thaddeus-run/issue/THA-25)   | SECURITY: meter delegation maxSpend, or remove the field                                       |
-| 065   | [THA-116](https://linear.app/thaddeus-run/issue/THA-116) | CORE: durable multi-node delegation expiry and budget accounting                               |
-| 066   | THA-142                                                  | RUNNERS: scale execution with fairness and bounded queues. ThadHub, private                    |
-| 067   | [THA-83](https://linear.app/thaddeus-run/issue/THA-83)   | SECURITY: consistent revocation across sessions, agents and workers                            |
-| 068   | [THA-149](https://linear.app/thaddeus-run/issue/THA-149) | CORE: auditable bisect and signed or attributed revert                                         |
-| 069   | [THA-130](https://linear.app/thaddeus-run/issue/THA-130) | PERF: qualify 1,000+ simultaneous agents on a populated repository                             |
-| 070   | THA-131                                                  | RELEASE GATE: qualify hosted agent scale and recovery. ThadHub, private                        |
-| 071   | [THA-32](https://linear.app/thaddeus-run/issue/THA-32)   | CORE: Git gateway for importing and exporting Git history                                      |
-| 072   | [THA-74](https://linear.app/thaddeus-run/issue/THA-74)   | CLI: portable repository export and migration between trusted hosts                            |
-| 073   | THA-82                                                   | THADHUB: customer-hosted deployment of the trusted service. ThadHub, private                   |
+| Order | Issue                                                    | Title                                                                                                                                                          |
+| ----- | -------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 001   | [THA-29](https://linear.app/thaddeus-run/issue/THA-29)   | DX: fix getting-started clone-path bug, version drift, and ship a runnable agent-governed demo                                                                 |
+| 002   | [THA-33](https://linear.app/thaddeus-run/issue/THA-33)   | PRODUCT: establish the agent-first architecture and migration contract                                                                                         |
+| 003   | [THA-113](https://linear.app/thaddeus-run/issue/THA-113) | DECISION: define semantic authority and mixed-edit transactions                                                                                                |
+| 004   | THA-117                                                  | PERF: define the 1,000-agent hot-repository workload and scale contract. ThadHub, private                                                                      |
+| 005   | [THA-5](https://linear.app/thaddeus-run/issue/THA-5)     | P11: Reproducible benchmark suite + FileBackend baseline                                                                                                       |
+| 006   | [THA-118](https://linear.app/thaddeus-run/issue/THA-118) | PERF: replayable agent workload and fault harness                                                                                                              |
+| 007   | [THA-150](https://linear.app/thaddeus-run/issue/THA-150) | CORE: trusted-service authority and scoped agent sessions                                                                                                      |
+| 008   | [THA-151](https://linear.app/thaddeus-run/issue/THA-151) | CORE: migrate encrypted repositories to trusted-service storage                                                                                                |
+| 009   | [THA-54](https://linear.app/thaddeus-run/issue/THA-54)   | THADHUB: normal sign-in and revocable web sessions, organizations, machine key linking, migration into ThadHub and the file and change pages. ThadHub, private |
+| 010   | THA-89                                                   | THADHUB: authenticated browser access and mutation boundary. ThadHub, private                                                                                  |
+| 011   | THA-91                                                   | SECURITY: tenant, credential and plaintext-handling conformance. ThadHub, private                                                                              |
+| 012   | THA-47                                                   | THADHUB: minimal development deployment and delivery pipeline. ThadHub, private                                                                                |
+| 013   | THA-46                                                   | H0: namespace routing for handle/repository URLs. ThadHub, private                                                                                             |
+| 014   | THA-48                                                   | THADHUB: real repository file browser for development. ThadHub, private                                                                                        |
+| 015   | THA-93                                                   | THADHUB: private repository access and permission-aware browsing. ThadHub, private                                                                             |
+| 016   | THA-50                                                   | H0: provenance why view. ThadHub, private                                                                                                                      |
+| 017   | THA-90                                                   | H1: shared verified/unverified presentation contract across ThadHub. ThadHub, private                                                                          |
+| 018   | [THA-15](https://linear.app/thaddeus-run/issue/THA-15)   | P14: Define backend CAS / conditional-write semantics                                                                                                          |
+| 019   | [THA-16](https://linear.app/thaddeus-run/issue/THA-16)   | P14: S3-compatible backend (behind flag)                                                                                                                       |
+| 020   | [THA-18](https://linear.app/thaddeus-run/issue/THA-18)   | P14: Backend conformance tests + migration/rollback + backup drills                                                                                            |
+| 021   | [THA-67](https://linear.app/thaddeus-run/issue/THA-67)   | CORE: atomic, policy-authorized shared-head advancement                                                                                                        |
+| 022   | [THA-70](https://linear.app/thaddeus-run/issue/THA-70)   | CORE: shared object caches and versioned derived caches                                                                                                        |
+| 023   | [THA-69](https://linear.app/thaddeus-run/issue/THA-69)   | CORE: refuse multi-node startup without a CAS-capable backend                                                                                                  |
+| 024   | [THA-68](https://linear.app/thaddeus-run/issue/THA-68)   | CORE: multi-node repository and workspace coordination                                                                                                         |
+| 025   | [THA-152](https://linear.app/thaddeus-run/issue/THA-152) | CORE: remote workspace API for external agents                                                                                                                 |
+| 026   | [THA-153](https://linear.app/thaddeus-run/issue/THA-153) | CORE: durable autosave batches and explicit checkpoints                                                                                                        |
+| 027   | THA-154                                                  | THADHUB: live development workspace and semantic inspector. ThadHub, private                                                                                   |
+| 028   | [THA-21](https://linear.app/thaddeus-run/issue/THA-21)   | PERF: fix OpLog O(n²) conflicts()/materialize() and graph/query full re-derivation                                                                             |
+| 029   | [THA-36](https://linear.app/thaddeus-run/issue/THA-36)   | CORE: incremental semantic model with stable symbol identity                                                                                                   |
+| 030   | [THA-42](https://linear.app/thaddeus-run/issue/THA-42)   | CORE: indexed repository and semantic queries with subscriptions                                                                                               |
+| 031   | [THA-145](https://linear.app/thaddeus-run/issue/THA-145) | CORE: transactional symbol rename and function editing                                                                                                         |
+| 032   | [THA-37](https://linear.app/thaddeus-run/issue/THA-37)   | CORE: revision-bound semantic diff and impact evidence                                                                                                         |
+| 033   | [THA-115](https://linear.app/thaddeus-run/issue/THA-115) | CORE: symbol-scoped agent authority                                                                                                                            |
+| 034   | [THA-148](https://linear.app/thaddeus-run/issue/THA-148) | CORE: server-side repository and semantic query API                                                                                                            |
+| 035   | [THA-38](https://linear.app/thaddeus-run/issue/THA-38)   | CLI: implement missing query one-liners for path, tag diff, and next                                                                                           |
+| 036   | THA-59                                                   | THADHUB: permission-aware repository metadata index. ThadHub, private                                                                                          |
+| 037   | THA-60                                                   | THADHUB: code and symbol search over the core query API. ThadHub, private                                                                                      |
+| 038   | THA-76                                                   | THADHUB: authorized private-code search. ThadHub, private                                                                                                      |
+| 039   | THA-136                                                  | RUNNERS: isolate untrusted workspace execution. ThadHub, private                                                                                               |
+| 040   | THA-140                                                  | RUNNERS: scoped secrets and workload credentials. ThadHub, private                                                                                             |
+| 041   | [THA-132](https://linear.app/thaddeus-run/issue/THA-132) | CORE: portable checkpoint execution and check evidence                                                                                                         |
+| 042   | THA-137                                                  | RUNNERS: on-demand checkpoint execution and persistent dev workers. ThadHub, private                                                                           |
+| 043   | THA-139                                                  | RUNNERS: logs, artifacts and scoped execution caches. ThadHub, private                                                                                         |
+| 044   | THA-66                                                   | THADHUB: run checkpoint checks and display execution evidence. ThadHub, private                                                                                |
+| 045   | [THA-58](https://linear.app/thaddeus-run/issue/THA-58)   | CLI: verify repository integrity against independent checkpoints                                                                                               |
+| 046   | [THA-11](https://linear.app/thaddeus-run/issue/THA-11)   | CORE: safe-checkpoint workspace base updates                                                                                                                   |
+| 047   | [THA-12](https://linear.app/thaddeus-run/issue/THA-12)   | CORE: conflict inspection and three-way integration                                                                                                            |
+| 048   | [THA-85](https://linear.app/thaddeus-run/issue/THA-85)   | CORE: workspace synchronization at explicit safe boundaries                                                                                                    |
+| 049   | [THA-97](https://linear.app/thaddeus-run/issue/THA-97)   | CORE: path-sensitive integration policy and reviewer authority                                                                                                 |
+| 050   | [THA-98](https://linear.app/thaddeus-run/issue/THA-98)   | CORE: review and integration queue contract                                                                                                                    |
+| 051   | [THA-155](https://linear.app/thaddeus-run/issue/THA-155) | CORE: bounded integration-agent coordination                                                                                                                   |
+| 052   | THA-55                                                   | THADHUB: review, veto and integration decisions. ThadHub, private                                                                                              |
+| 053   | THA-57                                                   | THADHUB: agent access and revocation console. ThadHub, private                                                                                                 |
+| 054   | THA-53                                                   | THADHUB: policy-authorized release creation. ThadHub, private                                                                                                  |
+| 055   | THA-52                                                   | H0: release pages and manifests. ThadHub, private                                                                                                              |
+| 056   | [THA-156](https://linear.app/thaddeus-run/issue/THA-156) | CORE: suspend, resume and discard remote workspaces                                                                                                            |
+| 057   | [THA-157](https://linear.app/thaddeus-run/issue/THA-157) | CORE: bounded autosave retention and checkpoint garbage collection                                                                                             |
+| 058   | [THA-41](https://linear.app/thaddeus-run/issue/THA-41)   | CORE: define the named virtual-filesystem API and evaluate FUSE                                                                                                |
+| 059   | [THA-114](https://linear.app/thaddeus-run/issue/THA-114) | CORE: lightweight workspace filesystem and selective materialization                                                                                           |
+| 060   | [THA-119](https://linear.app/thaddeus-run/issue/THA-119) | SPEC: authorized immutable-object and revision-manifest delivery                                                                                               |
+| 061   | [THA-120](https://linear.app/thaddeus-run/issue/THA-120) | CORE: implement selective revision and object delivery                                                                                                         |
+| 062   | THA-121                                                  | EDGE: scoped private-object delivery authorization. ThadHub, private                                                                                           |
+| 063   | [THA-13](https://linear.app/thaddeus-run/issue/THA-13)   | CORE: sparse resumable synchronization and local-folder access                                                                                                 |
+| 064   | [THA-25](https://linear.app/thaddeus-run/issue/THA-25)   | SECURITY: meter delegation maxSpend, or remove the field                                                                                                       |
+| 065   | [THA-116](https://linear.app/thaddeus-run/issue/THA-116) | CORE: durable multi-node delegation expiry and budget accounting                                                                                               |
+| 066   | THA-142                                                  | RUNNERS: scale execution with fairness and bounded queues. ThadHub, private                                                                                    |
+| 067   | [THA-83](https://linear.app/thaddeus-run/issue/THA-83)   | SECURITY: consistent revocation across sessions, agents and workers                                                                                            |
+| 068   | [THA-149](https://linear.app/thaddeus-run/issue/THA-149) | CORE: auditable bisect and signed or attributed revert                                                                                                         |
+| 069   | [THA-130](https://linear.app/thaddeus-run/issue/THA-130) | PERF: qualify 1,000+ simultaneous agents on a populated repository                                                                                             |
+| 070   | THA-131                                                  | RELEASE GATE: qualify hosted agent scale and recovery. ThadHub, private                                                                                        |
+| 071   | [THA-32](https://linear.app/thaddeus-run/issue/THA-32)   | CORE: Git gateway for importing and exporting Git history                                                                                                      |
+| 072   | [THA-74](https://linear.app/thaddeus-run/issue/THA-74)   | CLI: portable repository export and migration between trusted hosts                                                                                            |
+| 073   | THA-82                                                   | THADHUB: customer-hosted deployment of the trusted service. ThadHub, private                                                                                   |
 
 ## 7. Superseded, rewritten and parked
 

@@ -7,6 +7,41 @@ All notable changes to Thaddeus. Format follows
 
 ### Added
 
+- ThadHub (THA-54 / #108), the first hosted web app, in `ee/hub` under the FSL.
+  People sign in with GitHub or a 10-minute email link. A web session lasts 8
+  hours from sign-in, ends after an hour without use, and can be signed out from
+  any other browser; its cookie is `__Host-`, HttpOnly, Secure and SameSite=Lax,
+  and every write must come from the site's own origin. Users create
+  organizations, add members by email and set per-repository grants by scope and
+  path; each organization's tenant policy is derived from that and signed by the
+  acting admin. The browser holds no key: ThadHub signs for a web session with a
+  per-user web key wrapped by the root key (ADR 0007), and each session holds
+  one revocable session credential per organization. Repositories moved in from
+  a Thaddeus server show their files and each version's changes through Pierre's
+  trees and diffs, and every read is checked against the current policy, with
+  one identical 404 for anything the viewer may not see. It runs as one
+  Cloudflare Worker with one Durable Object per organization, set up by Alchemy;
+  THA-54 runs it under `alchemy dev`, and the deploy comes with THA-47.
+
+- `thaddeus hub login`, `migrate`, `status`, `rollback` and `logout` link a
+  machine's own key to a hub user with a device code, as GitHub's CLI signs in,
+  and move a keyless repository into a hub organization. Every request is signed
+  by the machine's key with a single-use proof bound to the exact request; no
+  bearer token exists. An interrupted migration resumes from the files the hub
+  still lacks.
+
+- `@thaddeus.run/identity/workerd` makes libsodium run its WebAssembly build in
+  Cloudflare Workers, which refuse to compile WebAssembly from bytes. In workerd
+  it signs and verifies about 35 times faster than the JavaScript fallback did,
+  and `cryptoBackend()` reports which build is running.
+
+- `@thaddeus.run/migrate` reads any migrated version (`versions`, `treeAt`,
+  `readAt`) and lists what a version changed against the one before it
+  (`changes`), filtered by the credential's paths with a count of the changed
+  paths it may not see. `transferTo` sends missing files to any
+  `MigrationTarget`, such as a hub over HTTP. `Authority.headAt` returns the
+  service head record of an earlier version.
+
 - `@thaddeus.run/migrate` (THA-151 / #220) moves a repository from the keyless
   server into trusted-service storage. The owner's client clones every signed
   view, signs a consent that names the service, the target tenant and

@@ -1,0 +1,180 @@
+import { and, eq } from 'drizzle-orm';
+
+import { TrustedError } from '../trusted/client';
+import { auth, emailAllowed, SESSION_COOKIE } from './auth';
+import { revokeSessionCredentials } from './authorize';
+import { currentRequest, db, hubEnv } from './context';
+import { session as sessions } from './db/schema';
+import { errorResponse, HubError, notFound } from './errors';
+import { boundedBody } from './signed-request';
+
+// A web session ends after an hour without a request.
+export const IDLE_MS = 60 * 60 * 1000;
+// lastSeenAt is written at most once a minute, so most requests only read.
+const TOUCH_MS = 60 * 1000;
+
+export interface User {
+  readonly id: string;
+  readonly email: string;
+  readonly name: string;
+}
+
+export interface WebSession {
+  readonly id: string;
+  readonly userId: string;
+  readonly createdAt: Date;
+  readonly expiresAt: Date;
+  readonly lastSeenAt: Date;
+}
+
+/**
+ * The signed-in user and web session of the current request, or null. Better
+ * Auth refuses an expired session; this also ends one that has been idle for
+ * an hour, and records the request as the session's last use.
+ */
+export async function webSession(): Promise<{
+  user: User;
+  session: WebSession;
+} | null> {
+  const request = currentRequest();
+  const found = await auth().api.getSession({ headers: request.headers });
+  if (found === null) return null;
+  // Taking an address off the allowlist ends that user's live sessions on
+  // their next request, not only their next sign-in.
+  if (!emailAllowed(hubEnv(), found.user.email)) {
+    await endWebSession(found.session.id);
+    return null;
+  }
+  const now = Date.now();
+  const lastSeenAt = found.session.lastSeenAt ?? found.session.createdAt;
+  if (now - lastSeenAt.getTime() > IDLE_MS) {
+    await endWebSession(found.session.id);
+    return null;
+  }
+  if (now - lastSeenAt.getTime() > TOUCH_MS) {
+    await db()
+      .update(sessions)
+      .set({ lastSeenAt: new Date(now) })
+      .where(eq(sessions.id, found.session.id));
+  }
+  return {
+    user: {
+      id: found.user.id,
+      email: found.user.email,
+      name: found.user.name,
+    },
+    session: {
+      id: found.session.id,
+      userId: found.session.userId,
+      createdAt: found.session.createdAt,
+      expiresAt: found.session.expiresAt,
+      lastSeenAt: new Date(Math.max(now, lastSeenAt.getTime())),
+    },
+  };
+}
+
+/** Like webSession, but answers 401 when nobody is signed in. */
+export async function requireWebSession(): Promise<{
+  user: User;
+  session: WebSession;
+}> {
+  const found = await webSession();
+  if (found === null) {
+    throw Response.json({ error: 'sign in first' }, { status: 401 });
+  }
+  return found;
+}
+
+/**
+ * Ends one web session: deletes its row, so the cookie that names it stops
+ * working at once, then revokes each session credential it held.
+ */
+export async function endWebSession(sessionId: string): Promise<void> {
+  const [row] = await db()
+    .select({ userId: sessions.userId })
+    .from(sessions)
+    .where(eq(sessions.id, sessionId));
+  await db().delete(sessions).where(eq(sessions.id, sessionId));
+  if (row !== undefined) await revokeSessionCredentials(row.userId, sessionId);
+}
+
+/** Ends one of a user's web sessions, if it is theirs. */
+export async function endOwnWebSession(
+  userId: string,
+  sessionId: string
+): Promise<boolean> {
+  const own = await db()
+    .select({ id: sessions.id })
+    .from(sessions)
+    .where(and(eq(sessions.id, sessionId), eq(sessions.userId, userId)));
+  if (own.length === 0) return false;
+  await endWebSession(sessionId);
+  return true;
+}
+
+/** A Set-Cookie value that removes the session cookie from the browser. */
+export function clearedSessionCookie(): string {
+  return `${SESSION_COOKIE}=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax`;
+}
+
+/** The user's web sessions, newest first. */
+export async function listWebSessions(userId: string) {
+  return db()
+    .select({
+      id: sessions.id,
+      userAgent: sessions.userAgent,
+      createdAt: sessions.createdAt,
+      lastSeenAt: sessions.lastSeenAt,
+      expiresAt: sessions.expiresAt,
+    })
+    .from(sessions)
+    .where(eq(sessions.userId, userId))
+    .orderBy(sessions.createdAt);
+}
+
+/**
+ * Runs an API handler for a signed-in user, answering 401 when nobody is
+ * signed in. A HubError becomes its status, and a trusted-service refusal
+ * that means "not yours" becomes the shared 404.
+ */
+export async function withWebSession(
+  handler: (signedIn: { user: User; session: WebSession }) => Promise<Response>
+): Promise<Response> {
+  try {
+    return await handler(await requireWebSession());
+  } catch (error) {
+    if (error instanceof Response) return error;
+    if (error instanceof HubError) return errorResponse(error);
+    if (error instanceof TrustedError) {
+      if (NOT_YOURS.has(error.code)) return errorResponse(notFound());
+      return errorResponse(new HubError(500, error.code, error.message));
+    }
+    throw error;
+  }
+}
+
+// Refusals that only mean the viewer has no business here.
+const NOT_YOURS = new Set([
+  'not_a_member',
+  'unknown_tenant',
+  'scope_denied',
+  'policy_denied',
+  'revoked',
+  'not_in_evidence',
+  'wrong_state',
+]);
+
+// The largest JSON body a route takes. Counted while the body streams in, so
+// an oversized one, even on the unauthenticated link routes, is refused with
+// 413 before it is read whole.
+const JSON_LIMIT = 1024 * 1024;
+
+/** Reads a JSON body, answering 400 when it is not JSON. */
+export async function jsonBody<T>(request: Request): Promise<T> {
+  const bytes = await boundedBody(request, JSON_LIMIT);
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes)) as T;
+  } catch {
+    throw new HubError(400, 'bad_json', 'the body must be JSON');
+  }
+}

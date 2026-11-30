@@ -49,7 +49,12 @@ export type {
   RevokeRequest,
   RevokeTarget,
 } from './proof';
-export { PRINCIPAL_KINDS, patternCovers, SCOPES } from './scope';
+export {
+  canonicalGrants,
+  PRINCIPAL_KINDS,
+  patternCovers,
+  SCOPES,
+} from './scope';
 export type { Grant, PrincipalKind, Scope } from './scope';
 export { decodeCredential } from './token';
 export type { CredentialClaims, ServiceSigner } from './token';

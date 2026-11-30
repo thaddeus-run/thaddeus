@@ -1,9 +1,10 @@
-import type {
-  Authority,
-  Authorization,
-  KeyCustody,
-  SealedContent,
-  ServiceHeadRecord,
+import {
+  type Authority,
+  AuthorityError,
+  type Authorization,
+  type KeyCustody,
+  type SealedContent,
+  type ServiceHeadRecord,
 } from '@thaddeus.run/authority';
 import { type HeadRecord, verifyHead } from '@thaddeus.run/log';
 import {
@@ -80,6 +81,33 @@ export interface Cutover {
   }[];
 }
 
+/** One version of a cut-over view, as a service head record names it. */
+export interface MigratedVersion {
+  readonly version: number;
+  readonly revision: string;
+  // When the service recorded this version, in milliseconds.
+  readonly at: number;
+}
+
+/**
+ * One path a version changed. `before` and `after` are content ids, null on
+ * the side where the file is absent.
+ */
+export interface FileChange {
+  readonly path: string;
+  readonly before: string | null;
+  readonly after: string | null;
+}
+
+/**
+ * The paths one version changed that an authorization may read, and how many
+ * changed paths it may not.
+ */
+export interface VersionChanges {
+  readonly changed: FileChange[];
+  readonly hidden: number;
+}
+
 export interface MigratorOptions {
   readonly authority: Authority;
   readonly custody: KeyCustody;
@@ -125,7 +153,6 @@ const migratePrefix = (tenant: string, repo: string): string =>
   `migrate/${tenant}/${repoKey(repo)}/`;
 const contentKey = (tenant: string, repo: string, f: FileRef): string =>
   `${trustedPrefix(tenant, repo)}content/${digest('thaddeus.migrate.path', f.path)}/${f.contentId}`;
-
 function unsupported(what: string, value: unknown): never {
   throw new MigrationError(
     'unsupported_format',
@@ -566,27 +593,8 @@ export class Migrator {
    * read, from the trusted-service format alone.
    */
   async tree(authorization: Authorization, view: string): Promise<Entry[]> {
-    const { tenant, repo } = this.#target(authorization, 'read', false);
-    await this.#require(tenant, repo, authorization, ['cutover'], false);
-    const head = await this.#authority.head(tenant, repo, view);
-    if (head === null) {
-      throw new MigrationError('wrong_state', `${view} has no trusted history`);
-    }
-    const revision = await this.#read<{
-      v: number;
-      id: string;
-      entries: [string, string][];
-    }>(`${trustedPrefix(tenant, repo)}revision/${head.revision}`);
-    if (revision === undefined) {
-      throw new MigrationError(
-        'incomplete',
-        `revision ${head.revision} is missing`
-      );
-    }
-    if (revision.v !== 1) unsupported('revision version', revision.v);
-    return revision.entries
-      .map(([path, contentId]) => ({ path, contentId }))
-      .filter((e) => authorization.allows(e.path));
+    const { head } = await this.#served(authorization, view);
+    return this.treeAt(authorization, view, head.version);
   }
 
   /** One file at a cut-over view's current head, opened through key custody. */
@@ -595,14 +603,64 @@ export class Migrator {
     view: string,
     path: string
   ): Promise<Uint8Array> {
+    const { head } = await this.#served(authorization, view);
+    return this.readAt(authorization, view, head.version, path);
+  }
+
+  /**
+   * Every version of a cut-over view, oldest first: one per service head
+   * record, from version 0 to the current head. Any read authorization for
+   * the repository may list them, whatever paths it covers.
+   */
+  async versions(
+    authorization: Authorization,
+    view: string
+  ): Promise<MigratedVersion[]> {
+    const { tenant, repo, head } = await this.#served(authorization, view);
+    const records = await this.#chain(tenant, repo, view, head, 0);
+    return records.reverse().map((r) => ({
+      version: r.version,
+      revision: r.revision,
+      at: r.at,
+    }));
+  }
+
+  /**
+   * The files at one version of a cut-over view that `authorization` may
+   * read. Refuses with `not_in_evidence` for a version the view does not
+   * have.
+   */
+  async treeAt(
+    authorization: Authorization,
+    view: string,
+    version: number
+  ): Promise<Entry[]> {
+    const { tenant, repo, head } = await this.#served(authorization, view);
+    this.#has(view, head, version);
+    const records = await this.#chain(tenant, repo, view, head, version);
+    const entries = await this.#entries(tenant, repo, records.at(-1));
+    return entries.filter((e) => authorization.allows(e.path));
+  }
+
+  /**
+   * One file at one version of a cut-over view, opened through key custody,
+   * including a file a later version deleted. Refuses with `not_in_evidence`
+   * when that version holds no file at `path` that `authorization` may read.
+   */
+  async readAt(
+    authorization: Authorization,
+    view: string,
+    version: number,
+    path: string
+  ): Promise<Uint8Array> {
     const { tenant, repo } = this.#target(authorization, 'read', false);
-    const entry = (await this.tree(authorization, view)).find(
+    const entry = (await this.treeAt(authorization, view, version)).find(
       (e) => e.path === path
     );
     if (entry === undefined) {
       throw new MigrationError(
         'not_in_evidence',
-        `${view} has no readable ${path}`
+        `${view} has no readable ${path} at version ${version}`
       );
     }
     const bytes = await this.#open(tenant, repo, authorization, entry);
@@ -610,6 +668,44 @@ export class Migrator {
       throw new MigrationError('incomplete', `${path} is not sealed`);
     }
     return bytes;
+  }
+
+  /**
+   * What one version of a cut-over view changed against the version before
+   * it, compared by path and content id. Version 0 has nothing before it, so
+   * every file in it is added. Paths `authorization` may not read are left
+   * out and only counted in `hidden`.
+   */
+  async changes(
+    authorization: Authorization,
+    view: string,
+    version: number
+  ): Promise<VersionChanges> {
+    const { tenant, repo, head } = await this.#served(authorization, view);
+    this.#has(view, head, version);
+    const records = await this.#chain(
+      tenant,
+      repo,
+      view,
+      head,
+      Math.max(0, version - 1)
+    );
+    const at = (v: number): ServiceHeadRecord | undefined =>
+      records.find((r) => r.version === v);
+    const after = await this.#entries(tenant, repo, at(version));
+    const before =
+      version === 0 ? [] : await this.#entries(tenant, repo, at(version - 1));
+    const idBefore = new Map(before.map((e) => [e.path, e.contentId]));
+    const idAfter = new Map(after.map((e) => [e.path, e.contentId]));
+    const paths = changedPaths(before, after);
+    const changed = paths
+      .filter((path) => authorization.allows(path))
+      .map((path) => ({
+        path,
+        before: idBefore.get(path) ?? null,
+        after: idAfter.get(path) ?? null,
+      }));
+    return { changed, hidden: paths.length - changed.length };
   }
 
   // Checks the authorization is genuine and live for this step's scope. Steps
@@ -780,6 +876,106 @@ export class Migrator {
       );
     }
     return tip;
+  }
+
+  // The current service head of a view the trusted service serves. Checks
+  // first that `authorization` is a read authorization and that the
+  // repository is cut over, so a rolled-back repository is never served.
+  async #served(
+    authorization: Authorization,
+    view: string
+  ): Promise<{ tenant: string; repo: string; head: ServiceHeadRecord }> {
+    const { tenant, repo } = this.#target(authorization, 'read', false);
+    await this.#require(tenant, repo, authorization, ['cutover'], false);
+    const head = await this.#authority.head(tenant, repo, view);
+    if (head === null) {
+      throw new MigrationError('wrong_state', `${view} has no trusted history`);
+    }
+    return { tenant, repo, head };
+  }
+
+  // Refuses a version number outside 0 to the current head.
+  #has(view: string, head: ServiceHeadRecord, version: number): void {
+    if (
+      !Number.isSafeInteger(version) ||
+      version < 0 ||
+      version > head.version
+    ) {
+      throw new MigrationError(
+        'not_in_evidence',
+        `${view} has no version ${version}; its versions are 0 to ${head.version}`
+      );
+    }
+  }
+
+  // The service head records of a view from `head` back to version
+  // `oldest`, newest first. The authority checks each record's signature and
+  // where it was stored; this checks that each is the record its successor's
+  // `previous` points at, so a record swapped in storage is refused rather
+  // than served.
+  async #chain(
+    tenant: string,
+    repo: string,
+    view: string,
+    head: ServiceHeadRecord,
+    oldest: number
+  ): Promise<ServiceHeadRecord[]> {
+    const records = [head];
+    let child = head;
+    while (child.version > oldest) {
+      const version = child.version - 1;
+      const record = await this.#authority
+        .headAt(tenant, repo, view, version)
+        .catch((error: unknown) => {
+          if (!(error instanceof AuthorityError)) throw error;
+          throw new MigrationError(
+            'invalid_evidence',
+            `the service head record for ${view} version ${version} is not genuine`
+          );
+        });
+      if (record === null) {
+        throw new MigrationError(
+          'incomplete',
+          `the service head record for ${view} version ${version} is missing`
+        );
+      }
+      if (record.id !== child.previous) {
+        throw new MigrationError(
+          'invalid_evidence',
+          `the service head record for ${view} version ${version} is not the one version ${child.version} follows`
+        );
+      }
+      records.push(record);
+      child = record;
+    }
+    return records;
+  }
+
+  // Every file in the revision a head record names, before any path filter.
+  async #entries(
+    tenant: string,
+    repo: string,
+    record: ServiceHeadRecord | undefined
+  ): Promise<Entry[]> {
+    if (record === undefined) {
+      throw new MigrationError(
+        'incomplete',
+        'a service head record is missing'
+      );
+    }
+    const revision = await this.#read<{
+      v: number;
+      id: string;
+      entries: [string, string][];
+    }>(`${trustedPrefix(tenant, repo)}revision/${record.revision}`);
+    if (revision === undefined) {
+      throw new MigrationError(
+        'incomplete',
+        `revision ${record.revision} is missing`
+      );
+    }
+    if (revision.v !== 1) unsupported('revision version', revision.v);
+    return revision.entries.map(([path, contentId]) => ({ path, contentId }));
   }
 
   #index(

@@ -3,3 +3,18 @@ $schema: 'https://moonrepo.dev/schemas/project.json'
 language: 'typescript'
 layer: 'library'
 tags: ['tsdown', 'publishable']
+
+tasks:
+  # test/real-path.test.ts compiles the CLI from source, and the CLI imports
+  # this package, so the test needs this package's dist and the dist of every
+  # package the CLI imports. They are listed here rather than as a dependency
+  # on the CLI, which depends on this package and would make a cycle. Keep
+  # this list in step with packages/cli/package.json.
+  test:
+    deps:
+      - '^:build'
+      - 'build'
+      - 'fs:build'
+      - 'query:build'
+      - 'reputation:build'
+      - 'watch:build'

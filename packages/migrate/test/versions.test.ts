@@ -1,0 +1,402 @@
+import {
+  type Authorization,
+  proveAction,
+  proveIssue,
+} from '@thaddeus.run/authority';
+import { Identity } from '@thaddeus.run/identity';
+import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
+import { describe, expect, test } from 'bun:test';
+
+import {
+  boundTarget,
+  changedPaths,
+  type FileUpload,
+  type MigrationTarget,
+  transfer,
+  transferTo,
+} from '../src';
+import {
+  Author,
+  keyless,
+  readSource,
+  refused,
+  service,
+  type Service,
+  steps,
+  tenant,
+  text,
+} from './helpers';
+
+// A keyless repository with three published versions on main, migrated and
+// cut over. Version 0 is the empty tree `createRepo` signs, so the service
+// holds versions 0 to 3:
+//   1. adds README.md, docs/guide.md and src/main.rs
+//   2. changes src/main.rs and adds src/lib.rs
+//   3. deletes README.md, changes docs/guide.md and src/main.rs, adds
+//      src/util.rs
+async function migrated() {
+  const owner = Identity.create();
+  const server = keyless();
+  const web = await Author.create(server, owner, 'acme/web');
+  await web.publish({
+    'README.md': 'hello readme',
+    'docs/guide.md': 'guide one',
+    'src/main.rs': 'fn main() {}',
+  });
+  await web.publish({
+    'src/main.rs': 'fn main() { run() }',
+    'src/lib.rs': 'pub fn run() {}',
+  });
+  await web.publish({
+    'README.md': null,
+    'docs/guide.md': 'guide two',
+    'src/main.rs': 'fn main() { run(); }',
+    'src/util.rs': 'pub fn util() {}',
+  });
+  const s = await service();
+  await tenant(s, 'acme', [{ who: owner, repos: ['web'] }]);
+  const source = await readSource(server, owner, 'acme/web');
+  const token = source.consent(owner, {
+    service: s.authority.did,
+    tenant: 'acme',
+    repo: 'web',
+  });
+  const st = await steps(s, owner, 'acme', 'web');
+  await s.migrator.begin(st.edit, token, source.evidence);
+  await transfer(source, owner, s.migrator, st.edit, token);
+  await s.migrator.verify(st.read);
+  await s.migrator.cutover(st.integrate, await source.latest());
+  const main = source.views.find((v) => v.view === 'main');
+  if (main === undefined) throw new Error('the source has no main view');
+  return { owner, s, source, st, main };
+}
+
+// A read authorization for `who` that covers only `paths`.
+async function readOnly(
+  s: Service,
+  who: Identity,
+  paths: string[]
+): Promise<Authorization> {
+  const request = {
+    service: s.authority.did,
+    tenant: 'acme',
+    principal: who.did,
+    subject: who.did,
+    kind: 'human' as const,
+    grants: [{ repo: 'web', scopes: ['read' as const], paths }],
+  };
+  const { token } = await s.authority.issue(
+    request,
+    proveIssue(who, request, { now: s.clock.now() })
+  );
+  const action = { scope: 'read' as const, tenant: 'acme', repo: 'web', paths };
+  return s.authority.authorize(
+    token,
+    action,
+    proveAction(who, token, action, { now: s.clock.now() })
+  );
+}
+
+describe('reading earlier versions of a migrated repository', () => {
+  test('versions lists every service head record of the view, oldest first', async () => {
+    const { s, st, main } = await migrated();
+    const versions = await s.migrator.versions(st.read, 'main');
+    expect(versions.map((v) => v.version)).toEqual([0, 1, 2, 3]);
+    expect(versions.map((v) => v.revision)).toEqual(
+      main.history.map((h) => h.revision)
+    );
+    expect(versions.every((v) => v.at === s.clock.now())).toBe(true);
+    const head = await s.authority.head('acme', 'web', 'main');
+    expect(versions.at(-1)?.revision).toBe(head?.revision);
+  });
+
+  test('treeAt returns the source tree at that version, and tree is the latest one', async () => {
+    const { s, st, main } = await migrated();
+    expect(await s.migrator.treeAt(st.read, 'main', 2)).toEqual([
+      ...(main.history[2]?.entries ?? []),
+    ]);
+    expect(
+      (await s.migrator.treeAt(st.read, 'main', 2)).map((e) => e.path)
+    ).toEqual(['README.md', 'docs/guide.md', 'src/lib.rs', 'src/main.rs']);
+    expect(await s.migrator.treeAt(st.read, 'main', 3)).toEqual(
+      await s.migrator.tree(st.read, 'main')
+    );
+    expect(await s.migrator.treeAt(st.read, 'main', 0)).toEqual([]);
+  });
+
+  test('readAt returns a file that a later version deleted', async () => {
+    const { s, st } = await migrated();
+    expect(text(await s.migrator.readAt(st.read, 'main', 2, 'README.md'))).toBe(
+      'hello readme'
+    );
+    expect(
+      text(await s.migrator.readAt(st.read, 'main', 1, 'src/main.rs'))
+    ).toBe('fn main() {}');
+    expect(text(await s.migrator.read(st.read, 'main', 'src/main.rs'))).toBe(
+      'fn main() { run(); }'
+    );
+    await refused(
+      s.migrator.readAt(st.read, 'main', 3, 'README.md'),
+      'not_in_evidence'
+    );
+    await refused(
+      s.migrator.read(st.read, 'main', 'README.md'),
+      'not_in_evidence'
+    );
+  });
+
+  test('changes lists the paths changedPaths reports, with the content id on each side', async () => {
+    const { s, st, main } = await migrated();
+    const before = main.history[2]?.entries ?? [];
+    const after = main.history[3]?.entries ?? [];
+    const idBefore = new Map(before.map((e) => [e.path, e.contentId]));
+    const idAfter = new Map(after.map((e) => [e.path, e.contentId]));
+
+    const third = await s.migrator.changes(st.read, 'main', 3);
+    expect(third.hidden).toBe(0);
+    expect(third.changed.map((c) => c.path)).toEqual(
+      changedPaths(before, after)
+    );
+    expect(third.changed.map((c) => c.path)).toEqual([
+      'README.md',
+      'docs/guide.md',
+      'src/main.rs',
+      'src/util.rs',
+    ]);
+    for (const change of third.changed) {
+      expect(change.before).toBe(idBefore.get(change.path) ?? null);
+      expect(change.after).toBe(idAfter.get(change.path) ?? null);
+    }
+    expect(third.changed.find((c) => c.path === 'src/util.rs')?.before).toBe(
+      null
+    );
+    expect(third.changed.find((c) => c.path === 'README.md')?.after).toBe(null);
+
+    // Version 1 follows the empty version 0, so every file in it is added.
+    const first = await s.migrator.changes(st.read, 'main', 1);
+    expect(first).toEqual({
+      changed: (main.history[1]?.entries ?? []).map((e) => ({
+        path: e.path,
+        before: null,
+        after: e.contentId,
+      })),
+      hidden: 0,
+    });
+    expect(first.changed).toHaveLength(3);
+    expect(await s.migrator.changes(st.read, 'main', 0)).toEqual({
+      changed: [],
+      hidden: 0,
+    });
+  });
+
+  test('a credential limited to src/** sees only those paths and a count of the rest', async () => {
+    const { owner, s } = await migrated();
+    const narrow = await readOnly(s, owner, ['src/**']);
+    expect(
+      (await s.migrator.treeAt(narrow, 'main', 2)).map((e) => e.path)
+    ).toEqual(['src/lib.rs', 'src/main.rs']);
+    expect((await s.migrator.tree(narrow, 'main')).map((e) => e.path)).toEqual([
+      'src/lib.rs',
+      'src/main.rs',
+      'src/util.rs',
+    ]);
+
+    const third = await s.migrator.changes(narrow, 'main', 3);
+    expect(third.changed.map((c) => c.path)).toEqual([
+      'src/main.rs',
+      'src/util.rs',
+    ]);
+    expect(third.hidden).toBe(2);
+    const first = await s.migrator.changes(narrow, 'main', 1);
+    expect(first.changed.map((c) => c.path)).toEqual(['src/main.rs']);
+    expect(first.hidden).toBe(2);
+
+    expect(text(await s.migrator.readAt(narrow, 'main', 2, 'src/lib.rs'))).toBe(
+      'pub fn run() {}'
+    );
+    // Outside the grant, readAt refuses the way read does.
+    await refused(
+      s.migrator.readAt(narrow, 'main', 2, 'README.md'),
+      'not_in_evidence'
+    );
+    await refused(
+      s.migrator.read(narrow, 'main', 'docs/guide.md'),
+      'not_in_evidence'
+    );
+  });
+
+  test('all four refuse a credential without read and a rolled-back repository', async () => {
+    const { s, st } = await migrated();
+    for (const wrong of [st.edit, st.integrate]) {
+      await refused(s.migrator.versions(wrong, 'main'), 'scope_denied');
+      await refused(s.migrator.treeAt(wrong, 'main', 1), 'scope_denied');
+      await refused(
+        s.migrator.readAt(wrong, 'main', 1, 'README.md'),
+        'scope_denied'
+      );
+      await refused(s.migrator.changes(wrong, 'main', 1), 'scope_denied');
+    }
+
+    await s.migrator.rollback(st.integrate);
+    await refused(s.migrator.versions(st.read, 'main'), 'wrong_state');
+    await refused(s.migrator.treeAt(st.read, 'main', 1), 'wrong_state');
+    await refused(
+      s.migrator.readAt(st.read, 'main', 1, 'README.md'),
+      'wrong_state'
+    );
+    await refused(s.migrator.changes(st.read, 'main', 1), 'wrong_state');
+  });
+
+  test('a version the view does not have is refused', async () => {
+    const { s, st } = await migrated();
+    for (const version of [-1, 4, 1.5, Number.NaN]) {
+      await refused(
+        s.migrator.treeAt(st.read, 'main', version),
+        'not_in_evidence'
+      );
+      await refused(
+        s.migrator.readAt(st.read, 'main', version, 'src/main.rs'),
+        'not_in_evidence'
+      );
+      await refused(
+        s.migrator.changes(st.read, 'main', version),
+        'not_in_evidence'
+      );
+    }
+    await refused(s.migrator.versions(st.read, 'release'), 'wrong_state');
+  });
+
+  test('an earlier head record that was changed or lost in storage is refused', async () => {
+    const { s, st } = await migrated();
+    // The only view is main, so its records sort by version.
+    const keys = [...(await s.backend.list('authority/head/acme/'))].sort();
+    expect(keys).toHaveLength(4);
+    const [zero, one] = keys as [string, string];
+    const record = decodeRecord((await s.backend.get(one))!) as {
+      revision: string;
+    };
+    await s.backend.put(
+      one,
+      encodeRecord({ ...record, revision: 'f'.repeat(64) })
+    );
+    await refused(s.migrator.treeAt(st.read, 'main', 1), 'invalid_evidence');
+    await refused(s.migrator.versions(st.read, 'main'), 'invalid_evidence');
+    // Versions after the changed one never reach it.
+    expect(await s.migrator.treeAt(st.read, 'main', 2)).toHaveLength(4);
+
+    await s.backend.delete(zero);
+    await s.backend.put(one, encodeRecord(record));
+    await refused(s.migrator.changes(st.read, 'main', 1), 'incomplete');
+    expect((await s.migrator.changes(st.read, 'main', 2)).changed).toHaveLength(
+      2
+    );
+  });
+});
+
+describe('sending files to a migration target', () => {
+  // A source read for migration and a service that has accepted its consent.
+  async function begun() {
+    const owner = Identity.create();
+    const server = keyless();
+    const web = await Author.create(server, owner, 'acme/web');
+    await web.publish({ 'a.txt': 'a', 'b.txt': 'b', 'c.txt': 'c' });
+    await web.publish({ 'd.txt': 'd', 'e.txt': 'e', 'a.txt': 'a two' });
+    const s = await service();
+    await tenant(s, 'acme', [{ who: owner, repos: ['web'] }]);
+    const source = await readSource(server, owner, 'acme/web');
+    const token = source.consent(owner, {
+      service: s.authority.did,
+      tenant: 'acme',
+      repo: 'web',
+    });
+    const st = await steps(s, owner, 'acme', 'web');
+    const { files } = await s.migrator.begin(st.edit, token, source.evidence);
+    return { owner, s, source, token, st, files };
+  }
+
+  // Wraps `inner` the way a remote client would, counting what it uploads
+  // and failing like a dropped connection after `failAfter` uploads.
+  function remote(inner: MigrationTarget, failAfter = Infinity) {
+    const sent: FileUpload[] = [];
+    let asked = 0;
+    const target: MigrationTarget = {
+      service: inner.service,
+      missing: () => {
+        asked += 1;
+        return inner.missing();
+      },
+      put: async (file) => {
+        if (sent.length >= failAfter) throw new Error('connection dropped');
+        sent.push(file);
+        return inner.put(file);
+      },
+    };
+    return { target, sent, asked: () => asked };
+  }
+
+  test('transferTo resumes after an interruption and sends only what is still missing', async () => {
+    const { owner, s, source, token, st, files } = await begun();
+    expect(files).toBe(6);
+
+    const first = remote(boundTarget(s.migrator, st.edit), 3);
+    let caught: unknown;
+    try {
+      await transferTo(source, owner, first.target, token);
+    } catch (error) {
+      caught = error;
+    }
+    expect((caught as Error).message).toBe('connection dropped');
+    expect(first.sent).toHaveLength(3);
+    expect(await s.migrator.missing(st.edit)).toHaveLength(files - 3);
+
+    const second = remote(boundTarget(s.migrator, st.edit));
+    expect(await transferTo(source, owner, second.target, token)).toEqual({
+      stored: files - 3,
+      present: 0,
+      remaining: 0,
+    });
+    const firstSent = new Set(
+      first.sent.map((f) => `${f.path}\0${f.contentId}`)
+    );
+    expect(
+      second.sent.some((f) => firstSent.has(`${f.path}\0${f.contentId}`))
+    ).toBe(false);
+    expect(await s.migrator.missing(st.edit)).toEqual([]);
+    expect((await s.migrator.verify(st.read)).files).toBe(files);
+  });
+
+  test('transferTo keeps the limit option of transfer', async () => {
+    const { owner, s, source, token, st, files } = await begun();
+    const target = boundTarget(s.migrator, st.edit);
+    expect(
+      await transferTo(source, owner, target, token, { limit: 2 })
+    ).toEqual({ stored: 2, present: 0, remaining: files - 2 });
+    expect(await transferTo(source, owner, target, token)).toEqual({
+      stored: files - 2,
+      present: 0,
+      remaining: 0,
+    });
+  });
+
+  test('transferTo refuses another service or another owner before asking the target anything', async () => {
+    const { owner, s, source, token, st } = await begun();
+    const elsewhere = remote({
+      ...boundTarget(s.migrator, st.edit),
+      service: Identity.create().did,
+    });
+    await refused(
+      transferTo(source, owner, elsewhere.target, token),
+      'wrong_service'
+    );
+    const stranger = remote(boundTarget(s.migrator, st.edit));
+    await refused(
+      transferTo(source, Identity.create(), stranger.target, token),
+      'not_owner'
+    );
+    for (const attempt of [elsewhere, stranger]) {
+      expect(attempt.asked()).toBe(0);
+      expect(attempt.sent).toHaveLength(0);
+    }
+    expect(await s.backend.list('trusted/acme/')).toHaveLength(1);
+  });
+});

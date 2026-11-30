@@ -1,2 +1,2 @@
 export { decodeDidKey, encodeDidKey } from './did';
-export { Identity, PublicIdentity, ready } from './identity';
+export { cryptoBackend, Identity, PublicIdentity, ready } from './identity';

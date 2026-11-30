@@ -1,5 +1,6 @@
 import { blake3 } from '@noble/hashes/blake3';
 import { bytesToHex } from '@noble/hashes/utils';
+import { ready } from '@thaddeus.run/identity';
 import { type Backend, decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import sodium from 'libsodium-wrappers-sumo';
 
@@ -58,7 +59,7 @@ export class LocalRootKey implements RootKeyProvider {
   }
 
   async wrap(key: Uint8Array, context: Uint8Array): Promise<Uint8Array> {
-    await sodium.ready;
+    await ready();
     const nonce = sodium.randombytes_buf(
       sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES
     );
@@ -76,7 +77,7 @@ export class LocalRootKey implements RootKeyProvider {
   }
 
   async unwrap(wrapped: Uint8Array, context: Uint8Array): Promise<Uint8Array> {
-    await sodium.ready;
+    await ready();
     const size = sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES;
     try {
       return sodium.crypto_aead_xchacha20poly1305_ietf_decrypt(
@@ -168,7 +169,7 @@ export class KeyCustody {
     plaintext: Uint8Array
   ): Promise<SealedContent> {
     return this.#gate(authorization, 'edit', path, async (checked) => {
-      await sodium.ready;
+      await ready();
       const key = await this.#dataKey(checked.claims.tenant, checked.repo);
       const nonce = sodium.randombytes_buf(
         sodium.crypto_aead_xchacha20poly1305_ietf_NPUBBYTES
@@ -207,7 +208,7 @@ export class KeyCustody {
       ) {
         throw new AuthorityError('malformed', 'unsupported sealed content');
       }
-      await sodium.ready;
+      await ready();
       const key = await this.#dataKey(checked.claims.tenant, checked.repo);
       let plaintext: Uint8Array;
       try {
@@ -325,7 +326,7 @@ export class KeyCustody {
     const context = dataKeyContext(tenant, repo, KEY_VERSION);
     const existing = await this.#backend.get(key);
     if (existing === undefined) {
-      await sodium.ready;
+      await ready();
       const fresh = sodium.crypto_aead_xchacha20poly1305_ietf_keygen();
       const wrapped = await this.#root.wrap(fresh, context);
       const record = encodeRecord({ v: 1, provider: this.#root.id, wrapped });
