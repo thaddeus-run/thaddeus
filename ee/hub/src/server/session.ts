@@ -1,9 +1,9 @@
 import { and, eq } from 'drizzle-orm';
 
 import { TrustedError } from '../trusted/client';
-import { auth, SESSION_COOKIE } from './auth';
+import { auth, emailAllowed, SESSION_COOKIE } from './auth';
 import { revokeSessionCredentials } from './authorize';
-import { currentRequest, db } from './context';
+import { currentRequest, db, hubEnv } from './context';
 import { session as sessions } from './db/schema';
 import { errorResponse, HubError, notFound } from './errors';
 import { boundedBody } from './signed-request';
@@ -39,6 +39,12 @@ export async function webSession(): Promise<{
   const request = currentRequest();
   const found = await auth().api.getSession({ headers: request.headers });
   if (found === null) return null;
+  // Taking an address off the allowlist ends that user's live sessions on
+  // their next request, not only their next sign-in.
+  if (!emailAllowed(hubEnv(), found.user.email)) {
+    await endWebSession(found.session.id);
+    return null;
+  }
   const now = Date.now();
   const lastSeenAt = found.session.lastSeenAt ?? found.session.createdAt;
   if (now - lastSeenAt.getTime() > IDLE_MS) {

@@ -117,6 +117,24 @@ describe('sign-in', () => {
       await sql.end();
     }
   });
+  test('a signed-in user whose address leaves the allowlist is signed out', async () => {
+    const jar = await signInByMagicLink(dev.base, 'erin@hub.test');
+    const before = await sessionOf(jar);
+    expect(before?.user.email).toBe('erin@hub.test');
+    // The allowlist is fixed for this dev server, so the user's address
+    // moves off it instead.
+    const sql = postgres(dev.postgres.url, { max: 1 });
+    try {
+      await sql`update "user" set email = 'erin-gone@hub.test' where id = ${before?.user.id ?? ''}`;
+      expect((await jar.fetch('/api/me')).status).toBe(401);
+      const [left] = await sql<{ n: number }[]>`
+        select count(*)::int as n from session where id = ${before?.session.id ?? ''}`;
+      expect(left?.n).toBe(0);
+    } finally {
+      await sql.end();
+    }
+  });
+
   test('an existing user taken off the allowlist cannot sign in', async () => {
     const sql = postgres(dev.postgres.url, { max: 1 });
     try {

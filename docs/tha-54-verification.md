@@ -84,7 +84,7 @@ pass in both runs, 0 fail. The lines in quotes are what run 46320014793 printed.
 | Suite                                                                           | Result                  |
 | ------------------------------------------------------------------------------- | ----------------------- |
 | `moonx hub:test` in CI on 1822c40 (17 files, with the matrix and browser tests) | 132 pass, 0 fail, 652 s |
-| `moonx hub:test` locally, after the last fix (18 files)                         | 138 pass, 0 fail, 571 s |
+| `moonx hub:test` locally, after the last fix (18 files)                         | 139 pass, 0 fail, 439 s |
 | `ee/hub/test/e2e/browser.test.ts` (Chromium)                                    | 6 pass                  |
 | `moonx cli:test`                                                                | 231 pass, 0 fail        |
 | `packages/cli/test/hub.test.ts` after the service DID change                    | 13 pass                 |
@@ -184,8 +184,8 @@ streams it (dae87e6).
 
 ## Review rounds
 
-Codex reviewed the pull request after each push, and seven of its reviews had
-findings. 25 were fixed and 5 were declined with a reason in their thread. Every
+Codex reviewed the pull request after each push, and eight of its reviews had
+findings. 26 were fixed and 5 were declined with a reason in their thread. Every
 fix but two has a test that failed before the fix and passes after it. Two have
 none: rechecking that an admin is still an admin before `prepare` adds grants,
 since the race needs a demotion between two statements of one request, and
@@ -209,7 +209,8 @@ Better Auth's client-IP header, since its rate limiter is off in development;
 - the link-start limiter forgets addresses that have been quiet for a minute,
   and does not record starts past the limit;
 - `prepare` adds grants only for a member who is still an admin;
-- Better Auth reads the caller's address from `cf-connecting-ip`.
+- Better Auth reads the caller's address from `cf-connecting-ip`;
+- a live session ends on its next request once its address leaves the allowlist.
 
 Declined, and kept as follow-ups:
 
