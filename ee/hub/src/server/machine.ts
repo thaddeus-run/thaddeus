@@ -292,10 +292,12 @@ async function prepare(
     );
   }
   // Records the repository and its source in one statement. An existing row
-  // is taken over only when it was withdrawn, or when it is an import still
-  // in progress from this same source. Postgres runs two of these for one
-  // repository one after the other, so of two machines naming different
-  // sources at once, one gets the repository and the other is refused.
+  // is taken over only by its own source, when it was withdrawn or is an
+  // import still in progress: the tenant keeps a withdrawn repository's
+  // signed history, which another source's history would not extend.
+  // Postgres runs two of these for one repository one after the other, so
+  // of two machines naming different sources at once, one gets the
+  // repository and the other is refused.
   const reserved = await db()
     .insert(repositories)
     .values({
@@ -313,13 +315,10 @@ async function prepare(
         cutoverAt: null,
         withdrawnAt: null,
       },
-      setWhere: or(
-        isNotNull(repositories.withdrawnAt),
-        and(
-          isNull(repositories.cutoverAt),
-          eq(repositories.sourceServer, body.source.server),
-          eq(repositories.sourceRepo, body.source.repo)
-        )
+      setWhere: and(
+        eq(repositories.sourceServer, body.source.server),
+        eq(repositories.sourceRepo, body.source.repo),
+        or(isNotNull(repositories.withdrawnAt), isNull(repositories.cutoverAt))
       ),
     })
     .returning({ name: repositories.name });
@@ -328,6 +327,13 @@ async function prepare(
       .select()
       .from(repositories)
       .where(and(eq(repositories.org, org), eq(repositories.name, repo)));
+    if (existing?.withdrawnAt != null) {
+      throw new HubError(
+        409,
+        'withdrawn',
+        `${org}/${repo} was moved in from ${existing.sourceServer} ${existing.sourceRepo} and withdrawn; only that source can use the name again`
+      );
+    }
     if (existing?.cutoverAt != null) {
       throw new HubError(409, 'exists', `${org}/${repo} is already in ThadHub`);
     }

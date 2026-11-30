@@ -325,6 +325,22 @@ describe('signed migration routes', () => {
       await sql.end();
     }
   });
+
+  test('a withdrawn name takes back only the source it came from', async () => {
+    // The tenant keeps web's signed history after the rollback above, and
+    // another source's history would never extend it.
+    const hub = new HubClient(dev.base, aliceKey);
+    expect(
+      await refusedWith(
+        hub.prepare(org, 'web', { server: 'http://other.test', repo: 'x/y' })
+      )
+    ).toBe('409 withdrawn');
+    expect(
+      await refusedWith(
+        hub.prepare(org, 'web', { server: source.url, repo: 'acme/web' })
+      )
+    ).toBe('ok');
+  });
 });
 
 test('a name that is no organization is a 404 before any tenant object', async () => {

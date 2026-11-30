@@ -244,6 +244,30 @@ describe('linking a machine key', () => {
     }
   });
 
+  test('a JSON body over 1 MiB is refused with 413 before it is parsed', async () => {
+    const res = await fetch(`${dev.base}/api/hub/link/start`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ did: 'x', machine: 'm'.repeat(2 * 1024 * 1024) }),
+      keepalive: false,
+    });
+    expect(res.status).toBe(413);
+  });
+
+  test('after ten wrong codes in a minute a user must wait, even with a right one', async () => {
+    const carol = await signInByMagicLink(dev.base, 'carol@hub.test');
+    for (let i = 0; i < 10; i++) {
+      expect(await approve(carol, 'ZZZZ-ZZZZ')).toBe(400);
+    }
+    expect(await approve(carol, 'ZZZZ-ZZZZ')).toBe(429);
+    const started = await new HubClient(dev.base, Identity.create()).startLink(
+      'laptop'
+    );
+    expect(await approve(carol, started.userCode)).toBe(429);
+    // Someone else is not held up by Carol's mistakes.
+    expect(await approve(alice, started.userCode)).toBe(200);
+  });
+
   test('used and expired codes stay refused after a dev restart', async () => {
     const key = Identity.create();
     const hub = new HubClient(dev.base, key);

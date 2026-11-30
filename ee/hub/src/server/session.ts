@@ -6,6 +6,7 @@ import { revokeSessionCredentials } from './authorize';
 import { currentRequest, db } from './context';
 import { session as sessions } from './db/schema';
 import { errorResponse, HubError, notFound } from './errors';
+import { boundedBody } from './signed-request';
 
 // A web session ends after an hour without a request.
 export const IDLE_MS = 60 * 60 * 1000;
@@ -157,10 +158,16 @@ const NOT_YOURS = new Set([
   'wrong_state',
 ]);
 
+// The largest JSON body a route takes. Counted while the body streams in, so
+// an oversized one, even on the unauthenticated link routes, is refused with
+// 413 before it is read whole.
+const JSON_LIMIT = 1024 * 1024;
+
 /** Reads a JSON body, answering 400 when it is not JSON. */
 export async function jsonBody<T>(request: Request): Promise<T> {
+  const bytes = await boundedBody(request, JSON_LIMIT);
   try {
-    return (await request.json()) as T;
+    return JSON.parse(new TextDecoder().decode(bytes)) as T;
   } catch {
     throw new HubError(400, 'bad_json', 'the body must be JSON');
   }

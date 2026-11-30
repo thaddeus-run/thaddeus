@@ -27,6 +27,9 @@ const START_LIMIT = 10;
 
 const encoder = new TextEncoder();
 const starts = new Map<string, number[]>();
+// Wrong codes one user may enter in a minute, and when each was entered.
+const APPROVE_FAILURE_LIMIT = 10;
+const failedApprovals = new Map<string, number[]>();
 
 /** The bytes a machine signs to finish linking. */
 export function linkChallenge(
@@ -147,8 +150,19 @@ export async function pendingLink(code: string) {
   return { userCode: row.userCode, machine: row.machine, did: row.did };
 }
 
-/** POST /api/hub/link/approve, from the signed-in browser. */
+/**
+ * POST /api/hub/link/approve, from the signed-in browser. A code is eight
+ * letters, so wrong codes are limited: after ten in a minute a user waits
+ * before trying again, and guessing someone else's pending code is slow.
+ */
 export async function approveLink(userId: string, code: string) {
+  const now = Date.now();
+  const recent = (failedApprovals.get(userId) ?? []).filter(
+    (t) => now - t < 60_000
+  );
+  if (recent.length >= APPROVE_FAILURE_LIMIT) {
+    throw new HubError(429, 'slow_down', 'too many wrong codes; wait a minute');
+  }
   const approved = await db()
     .update(linkRequests)
     .set({ approvedBy: userId })
@@ -162,6 +176,7 @@ export async function approveLink(userId: string, code: string) {
     )
     .returning();
   if (approved.length === 0) {
+    failedApprovals.set(userId, [...recent, now]);
     throw new HubError(
       400,
       'expired_token',
