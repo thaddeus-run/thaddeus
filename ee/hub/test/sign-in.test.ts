@@ -99,7 +99,9 @@ describe('sign-in', () => {
     if (before === null) throw new Error('not signed in');
     const created = Date.parse(before.session.createdAt);
     const expires = Date.parse(before.session.expiresAt);
-    expect(expires - created).toBe(8 * 60 * 60 * 1000);
+    // Better Auth reads the clock once for each field, so CI has seen them a
+    // millisecond apart. The request below must not move expiresAt at all.
+    expect(Math.abs(expires - created - 8 * 60 * 60 * 1000)).toBeLessThan(1000);
     // Seven hours pass: move the row's times back instead of the clock.
     const sql = postgres(dev.postgres.url, { max: 1 });
     try {
