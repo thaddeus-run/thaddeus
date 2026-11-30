@@ -108,7 +108,7 @@ export class TenantObject extends DurableObject<HubEnv> {
       const backend = new DurableBackend(ctx.storage, env.CONTENT, name);
       const authority = await Authority.open({
         backend,
-        signer: serviceSigner(env),
+        signer: await serviceSigner(env),
         now: () => Date.now() + this.#clockOffset,
       });
       const custody = new KeyCustody({

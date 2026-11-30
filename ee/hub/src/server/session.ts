@@ -5,7 +5,7 @@ import { auth, emailAllowed, SESSION_COOKIE } from './auth';
 import { revokeSessionCredentials } from './authorize';
 import { currentRequest, db, hubEnv } from './context';
 import { session as sessions } from './db/schema';
-import { errorResponse, HubError, notFound } from './errors';
+import { errorResponse, HubError, logUnexpected, notFound } from './errors';
 import { boundedBody } from './signed-request';
 
 // A web session ends after an hour without a request.
@@ -149,6 +149,7 @@ export async function withWebSession(
       if (NOT_YOURS.has(error.code)) return errorResponse(notFound());
       return errorResponse(new HubError(500, error.code, error.message));
     }
+    logUnexpected('a signed-in route', error);
     throw error;
   }
 }

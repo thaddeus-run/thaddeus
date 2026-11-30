@@ -13,4 +13,18 @@ export default defineConfig({
   resolve: {
     alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) },
   },
+  environments: {
+    // The Worker's first import, @thaddeus.run/identity/workerd, must run
+    // before libsodium loads (see src/worker.ts). A production build splits
+    // the server into chunks and otherwise runs a chunk's imports, libsodium
+    // among them, before code inlined above them in the entry; libsodium then
+    // falls back to its JavaScript build and fails at startup. This keeps
+    // module bodies in source order. `alchemy dev` loads modules one by one,
+    // so only the build needs it.
+    ssr: {
+      build: {
+        rolldownOptions: { output: { strictExecutionOrder: true } },
+      },
+    },
+  },
 });

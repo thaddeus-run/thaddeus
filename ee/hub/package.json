@@ -17,6 +17,7 @@
     "@thaddeus.run/migrate": "workspace:*",
     "@thaddeus.run/persist": "workspace:*",
     "@thaddeus.run/store": "workspace:*",
+    "aws4fetch": "catalog:",
     "better-auth": "catalog:",
     "drizzle-orm": "catalog:",
     "postgres": "catalog:",

@@ -12,7 +12,7 @@ import { and, eq, isNotNull, isNull, or } from 'drizzle-orm';
 import { type Outcome, type Signed, tenantOf } from '../trusted/client';
 import { db, hubEnv } from './context';
 import { linkedKeys, members, organizations, repositories } from './db/schema';
-import { errorResponse, HubError } from './errors';
+import { errorResponse, HubError, logUnexpected } from './errors';
 import { refreshCredentials, syncPolicy } from './orgs';
 import {
   boundedBody,
@@ -96,6 +96,7 @@ export async function machineRoute(
     return await run();
   } catch (error) {
     if (error instanceof HubError) return errorResponse(error);
+    logUnexpected('a machine route', error);
     throw error;
   }
 }

@@ -32,3 +32,16 @@ export function errorResponse(error: HubError): Response {
     headers: { 'content-type': 'application/json' },
   });
 }
+
+/**
+ * Logs an error that is about to become a bare 500, with its stack and cause.
+ * TanStack's own answer to it names neither, so without this a deployed
+ * Worker's logs show only "HTTPError".
+ */
+export function logUnexpected(where: string, error: unknown): void {
+  const describe = (e: unknown): string =>
+    e instanceof Error
+      ? `${e.name}: ${e.message}${e.stack === undefined ? '' : `\n${e.stack}`}${e.cause === undefined ? '' : `\ncaused by ${describe(e.cause)}`}`
+      : String(e);
+  console.error(`unexpected error in ${where}: ${describe(error)}`);
+}
