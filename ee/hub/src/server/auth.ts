@@ -60,10 +60,6 @@ export function auth() {
     rateLimit: {
       enabled: env.HUB_RATE_LIMIT === '1',
       customStorage: sharedRateLimitStorage(env),
-      // The magic-link plugin brings its own rule for this path, 5 per
-      // minute, which beats the 3 per 10 s that every other sign-in path
-      // gets. Asking for a link follows the sign-in rule too.
-      customRules: { '/sign-in/magic-link': { window: 10, max: 3 } },
     },
     session: {
       expiresIn: SESSION_SECONDS,
