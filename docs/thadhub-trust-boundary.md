@@ -1,0 +1,107 @@
+# ThadHub's trust boundary
+
+ThadHub reads repository code to answer requests it authorized, as
+[ADR 0003](adr/0003-trusted-code-processing-service.md) decided. This page says
+who else can read it, what each store holds, and what one leaked piece gives
+away. [THA-91](https://linear.app/thaddeus-run/issue/THA-91) checked it against
+a running ThadHub; [the verification record](tha-91-verification.md) has what
+each check printed.
+
+## The people who run ThadHub are trusted
+
+Whoever operates ThadHub can read every repository in it. ThadHub does not
+defend against them, and nothing in this page claims otherwise. That covers
+anyone who can do one of these:
+
+- deploy or change the `ThadHub` Worker on the Cloudflare account, or read its
+  secrets;
+- merge to `main` or run the deploy workflow, since `main` deploys to production
+  with the `hub-production` environment's secrets;
+- use the `thadhub-runtime` AWS user, which may call the KMS root key and the
+  service signing key;
+- read the tenant objects' storage and also call the KMS root key.
+
+Any of them can get at every file. Code running in the Worker can unwrap any
+repository's data key, and so can someone holding storage and the root key. Code
+in the Worker can also act as any signed-in user, because ThadHub holds each
+user's web key
+([ADR 0007](adr/0007-thadhub-holds-the-key-behind-a-web-session.md)). The
+service signing key alone mints credentials the service accepts. A team that
+cannot extend this trust needs customer hosting, a separate trust boundary that
+THA-91 does not cover.
+
+## Who else can read code
+
+Only a request the trusted service authorized gets plaintext. The tenant object
+of the organization checks a credential, a single-use proof from the holder's
+key, the scope, the paths and the current policy, then decrypts through key
+custody and writes an audit record. That holds for:
+
+- a signed-in member, inside their grant, through the pages and the API;
+- a linked machine, inside its user's grant, through the signed routes;
+- a worker or agent credential, inside its grant and its organization.
+
+Everyone else gets the same 404, `{"error":"not_found"}`, for a path outside
+their grant, a repository in another organization, and one that does not exist.
+
+## What each store holds
+
+| Store                          | Holds                                                                                                                                                                                                                            | Holds no                       |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| Postgres (PlanetScale)         | Users and emails, Better Auth sessions with their tokens, session credential tokens, web keys wrapped by the root key, linked key DIDs, hashed link codes, members and grants, repository names and sources                      | File text, unwrapped keys      |
+| Tenant object storage (SQLite) | Policy versions, revocations, nonces, audit records, head records, the owner-signed migration evidence, the repository's wrapped data key, sealed file contents up to 32 KiB, and every path, size and content hash in the clear | File text, unwrapped keys      |
+| R2                             | Sealed file contents over 32 KiB, named `<organization>/<random UUID>`, with no metadata                                                                                                                                         | Paths, names, types, file text |
+| AWS KMS                        | The service signing key and the root key. Neither leaves KMS.                                                                                                                                                                    | Anything else                  |
+| Worker memory                  | A user's unwrapped web key for up to 5 minutes, a repository's data key while its tenant object runs                                                                                                                             | Nothing durable                |
+
+Paths, sizes and content hashes are not secret from someone who reads tenant
+object storage. Content hashes let that reader confirm a guess about a file's
+contents. File text itself is sealed with XChaCha20-Poly1305 under the
+repository's data key, bound to its organization, repository and path.
+
+## What one leaked piece gives away
+
+| Leaked                                             | Gives                                                                                                                                                                                                                                                                             |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A Postgres dump                                    | Who uses ThadHub, organizations, grants and repository names. No code. A session token forms no cookie without `HUB_AUTH_SECRET`, and a credential token is useless without the web key, which only KMS unwraps.                                                                  |
+| A copy of tenant object storage or R2              | Paths, sizes, content hashes and history. No file text without the data key, which only KMS unwraps.                                                                                                                                                                              |
+| A Postgres dump and `HUB_AUTH_SECRET`              | A working cookie for every live web session, so that user's access until the session ends or is revoked.                                                                                                                                                                          |
+| Storage and the KMS runtime access key             | Everything. This is the operator's position.                                                                                                                                                                                                                                      |
+| A session cookie                                   | That user's access for at most 8 hours, less after an hour without use, or until they sign that browser out.                                                                                                                                                                      |
+| A credential token (web, machine, worker or agent) | Nothing. Every use needs a fresh proof signed by the holder's key, and each proof works once.                                                                                                                                                                                     |
+| A linked machine key                               | Its user's grants until the user removes the key, which revokes it by DID.                                                                                                                                                                                                        |
+| A worker key                                       | Its own grant in its own organization, through credentials that last at most 1 hour, until an admin revokes its DID and drops it from the policy. It cannot widen its grant, change the policy, revoke others or read another organization. Agent sessions it issued end with it. |
+
+## Logs, traces and caches
+
+- Cloudflare Workers Logs keep invocation logs, which include request URLs. No
+  long-lived secret travels in a URL. The magic-link token and the GitHub OAuth
+  code do, and the request that logs each one also uses it up.
+- Credentials travel in the session cookie and the `x-thaddeus-token` header. A
+  credential token does nothing without its holder's key.
+- The Worker logs an unexpected database error by its SQL, never the values
+  bound to it. Refusals carry a code and a message, never the credential they
+  refused.
+- A sign-in email is printed to the log only on a stage without a Resend key.
+  The prod stage refuses to deploy without one.
+- Every Worker response that names no cache policy gets
+  `Cache-Control: private, no-store`, so no browser or proxy keeps a page or an
+  API answer. Hyperdrive's query cache is off, so a revocation is never served
+  stale.
+
+## Not built yet
+
+THA-91 checks what ThadHub runs today. These do not exist in ThadHub yet, so
+nothing here vouches for them:
+
+- Search, semantic queries and subscriptions. The authority's
+  `Authorization.allows` and `Authority.check` are where they will filter and
+  re-check (THA-148, THA-152).
+- Execution workers and their isolation from other tenants and from service
+  credentials. ThadHub derives every policy from its people, so no worker can
+  join one through ThadHub yet. The checks add workers to a tenant policy
+  directly, which the next membership change in ThadHub removes again.
+- Changing repository files from the browser (THA-89).
+- Revocation that holds across more than one instance of a tenant object.
+  Cloudflare runs one instance per organization, which the authority needs
+  (THA-83).

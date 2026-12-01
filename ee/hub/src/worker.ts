@@ -29,10 +29,25 @@ export default {
         throw refusal;
       }
     }
-    return inRequest(env, ctx, request, async () => {
+    const response = await inRequest(env, ctx, request, async () => {
       const hooked = await testHook(request, env);
       if (hooked !== null) return hooked;
       return handler.fetch(request);
     });
+    return privateByDefault(response);
   },
 };
+
+// Every answer the Worker gives depends on who asked: a page carries file
+// text, a list names members and sessions. A browser or proxy must not keep
+// one, so a response that names no cache policy gets `private, no-store`.
+// Static assets never reach the Worker, and a route that sets its own policy
+// keeps it.
+function privateByDefault(response: Response): Response {
+  if (response.status === 101 || response.headers.has('cache-control')) {
+    return response;
+  }
+  const out = new Response(response.body, response);
+  out.headers.set('cache-control', 'private, no-store');
+  return out;
+}

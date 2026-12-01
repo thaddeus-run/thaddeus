@@ -78,6 +78,16 @@ function record(value: unknown, status = 200): Response {
   });
 }
 
+// Decodes a body sent as a store record. Anything else is refused with 400
+// here, before it reaches a tenant object, instead of failing as a 500.
+function decodeBody<T>(bytes: Uint8Array): T {
+  try {
+    return decodeRecord(bytes) as T;
+  } catch {
+    throw new HubError(400, 'malformed', 'the body is not a store record');
+  }
+}
+
 // Refuses a name that is not an organization before anything reaches a
 // tenant object, so a request cannot make Cloudflare create one.
 async function requireOrg(org: string): Promise<void> {
@@ -107,10 +117,9 @@ export async function issueForMachine(
   request: Request
 ): Promise<Response> {
   await requireOrg(org);
-  const body = decodeRecord(await boundedBody(request, 1024 * 1024)) as {
-    request?: IssueRequest;
-    proof?: Proof;
-  };
+  const body = decodeBody<{ request?: IssueRequest; proof?: Proof }>(
+    await boundedBody(request, 1024 * 1024)
+  );
   if (body.request === undefined || body.proof === undefined) {
     throw new HubError(400, 'malformed', 'the body needs request and proof');
   }
@@ -180,7 +189,7 @@ export async function migrateStep(
     case 'verify':
       return answer(await tenant.migrateVerify(signed));
     case 'cutover': {
-      const { latest } = decodeRecord(body) as { latest: HeadRecord[] };
+      const { latest } = decodeBody<{ latest: HeadRecord[] }>(body);
       const outcome = await tenant.migrateCutover(signed, latest);
       if (outcome.ok) {
         await db()

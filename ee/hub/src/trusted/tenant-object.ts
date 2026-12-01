@@ -46,12 +46,16 @@ export interface BackendProbe {
     | 'delete'
     | 'consumeNonce'
     | 'racePutIfAbsent'
-    | 'inspect';
+    | 'inspect'
+    | 'find'
+    | 'objects';
   readonly key?: string;
   readonly value?: string;
   readonly fill?: { readonly size: number; readonly seed: number };
   readonly prefix?: string;
   readonly count?: number;
+  // For `find`: byte strings, as base64, to look for in everything stored.
+  readonly needles?: readonly string[];
   readonly nonce?: {
     readonly key: string;
     readonly expiresAt: number;
@@ -496,8 +500,92 @@ export class TenantObject extends DurableObject<HubEnv> {
         });
         return { r2: row?.r2 ?? null, r2Objects: objects.objects.length };
       }
+      case 'find':
+        return this.#find(
+          (probe.needles ?? []).map((n) =>
+            Uint8Array.from(atob(n), (c) => c.charCodeAt(0))
+          )
+        );
+      case 'objects':
+        return (await allObjects(this.env.CONTENT, true)).map((o) => ({
+          key: o.key,
+          size: o.size,
+          customMetadata: o.customMetadata ?? {},
+          httpMetadata: o.httpMetadata ?? {},
+        }));
     }
   }
+
+  // Test hook: looks for each needle in every key and value this object
+  // stores, its nonce table and every object in the R2 bucket, so a test can
+  // show that no plaintext or key sits anywhere in storage.
+  async #find(needles: Uint8Array[]): Promise<{
+    rows: number;
+    objects: number;
+    hits: { at: string; needle: number }[];
+  }> {
+    const hits: { at: string; needle: number }[] = [];
+    const look = (at: string, bytes: Uint8Array) => {
+      needles.forEach((needle, i) => {
+        if (contains(bytes, needle)) hits.push({ at, needle: i });
+      });
+    };
+    const encoder = new TextEncoder();
+    let rows = 0;
+    const kv = this.ctx.storage.sql.exec<{ k: string; v: ArrayBuffer | null }>(
+      'SELECT k, v FROM kv'
+    );
+    for (const row of kv) {
+      rows++;
+      look(`kv key ${row.k}`, encoder.encode(row.k));
+      if (row.v !== null) look(`kv ${row.k}`, new Uint8Array(row.v));
+    }
+    const nonces = this.ctx.storage.sql.exec<{ k: string }>(
+      'SELECT k FROM nonce'
+    );
+    for (const row of nonces) {
+      rows++;
+      look(`nonce ${row.k}`, encoder.encode(row.k));
+    }
+    const objects = await allObjects(this.env.CONTENT, false);
+    for (const o of objects) {
+      look(`r2 key ${o.key}`, encoder.encode(o.key));
+      const body = await this.env.CONTENT.get(o.key);
+      if (body !== null)
+        look(`r2 ${o.key}`, new Uint8Array(await body.arrayBuffer()));
+    }
+    return { rows, objects: objects.length, hits };
+  }
+}
+
+// Every object in the bucket, across pages.
+async function allObjects(
+  bucket: R2Bucket,
+  metadata: boolean
+): Promise<R2Object[]> {
+  const out: R2Object[] = [];
+  let cursor: string | undefined;
+  for (;;) {
+    const page = await bucket.list({
+      cursor,
+      ...(metadata ? { include: ['httpMetadata', 'customMetadata'] } : {}),
+    });
+    out.push(...page.objects);
+    if (!page.truncated) return out;
+    cursor = page.cursor;
+  }
+}
+
+/** Whether `needle` occurs in `haystack`. Test hooks use it. */
+export function contains(haystack: Uint8Array, needle: Uint8Array): boolean {
+  if (needle.length === 0) return true;
+  outer: for (let i = 0; i + needle.length <= haystack.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return true;
+  }
+  return false;
 }
 
 // Deterministic test bytes, so the test can hash the same content itself.

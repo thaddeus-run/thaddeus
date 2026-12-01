@@ -10,6 +10,9 @@ The design is in
 [the THA-54 spec](../../docs/superpowers/specs/2026-11-29-tha-54-thadhub-sign-in-design.md)
 and
 [ADR 0007](../../docs/adr/0007-thadhub-holds-the-key-behind-a-web-session.md).
+[ThadHub's trust boundary](../../docs/thadhub-trust-boundary.md) says who can
+read code and what each store holds;
+[`test/conformance.test.ts`](./test/conformance.test.ts) checks it.
 
 ## How it fits together
 
