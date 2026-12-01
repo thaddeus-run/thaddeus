@@ -7,11 +7,12 @@ import {
   signInByMagicLink,
 } from './support/browser';
 import { type Dev, startDev } from './support/dev';
-import { createOrg, setMember, userIdOf } from './support/hub';
+import { createOrg, setMember, tenantIdOf, userIdOf } from './support/hub';
 
 let dev: Dev;
 let alice: CookieJar;
 const org = `acme-${crypto.randomUUID().slice(0, 6)}`;
+let orgId = '';
 const readSrc = [{ repo: 'app', scopes: ['read'], paths: ['src/**'] }];
 const readAll = [{ repo: 'app', scopes: ['read'], paths: ['**'] }];
 
@@ -31,7 +32,7 @@ async function authorize(jar: CookieJar, path: string): Promise<Authorized> {
 }
 
 async function replay(userId: string, token: string, path: string) {
-  const res = await fetch(`${dev.base}/__test/replay/${org}`, {
+  const res = await fetch(`${dev.base}/__test/replay/${orgId}`, {
     method: 'POST',
     body: JSON.stringify({
       userId,
@@ -55,6 +56,7 @@ beforeAll(async () => {
   dev = await startDev();
   alice = await signInByMagicLink(dev.base, 'alice@hub.test');
   expect((await createOrg(alice, org)).status).toBe(201);
+  orgId = await tenantIdOf(dev, org);
   expect(
     (await setMember(alice, org, 'alice@hub.test', readAll, true)).status
   ).toBe(204);
@@ -81,7 +83,7 @@ describe('session credentials', () => {
       (sql) => sql<{ token: string; credential: Date; session: Date }[]>`
         select c.token, c.expires_at as credential, s.expires_at as session
         from session_credential c join session s on s.id = c.session_id
-        where c.session_id = ${sessionId} and c.org = ${org}`
+        where c.session_id = ${sessionId} and c.org = ${orgId}`
     );
     expect(held).toHaveLength(1);
     expect(

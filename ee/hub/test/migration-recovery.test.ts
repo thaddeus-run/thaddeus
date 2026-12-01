@@ -59,7 +59,7 @@ async function migrate(
   const token = await hub.issue(at(repo), service);
   const migration = hub.migration(at(repo), token, service);
   const read = await readSource(source, owner, name);
-  const consent = read.consent(owner, { service, tenant: org, repo });
+  const consent = read.consent(owner, { service, tenant: orgId, repo });
   await migration.begin(consent, read.evidence);
   await transferTo(read, owner, migration, consent);
   await migration.verify();
@@ -135,7 +135,7 @@ test('a cutover whose Postgres write failed is recorded by the next prepare', as
   // As if the tenant cut over but the hub's own write was lost.
   await sql(
     (db) =>
-      db`update repository set cutover_at = null where org = ${org} and name = 'docs'`
+      db`update repository set cutover_at = null where org = ${orgId} and name = 'docs'`
   );
   const hub = new HubClient(dev.base, owner);
   expect(
@@ -145,7 +145,7 @@ test('a cutover whose Postgres write failed is recorded by the next prepare', as
   ).toBe('409 exists');
   const [row] = await sql(
     (db) => db<{ cutover_at: Date | null }[]>`
-    select cutover_at from repository where org = ${org} and name = 'docs'`
+    select cutover_at from repository where org = ${orgId} and name = 'docs'`
   );
   expect(row?.cutover_at).not.toBeNull();
 }, 240_000);
@@ -170,7 +170,7 @@ test('rolling back a reservation no migration used frees the name for any source
   ).toBe('ok');
   const rows = await sql(
     (db) => db`
-    select 1 from repository where org = ${org} and name = 'spare'`
+    select 1 from repository where org = ${orgId} and name = 'spare'`
   );
   expect(rows).toHaveLength(0);
   expect(await migrate(second, 'acme/two', 'spare')).toBe(1);

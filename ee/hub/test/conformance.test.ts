@@ -56,6 +56,9 @@ const NOT_FOUND = '{"error":"not_found"}';
 const HOUR = 60 * 60 * 1000;
 const acme = `acme-${crypto.randomUUID().slice(0, 6)}`;
 const globex = `globex-${crypto.randomUUID().slice(0, 6)}`;
+// Their tenant IDs, which name their tenant objects.
+let acmeId = '';
+let globexId = '';
 // The stage's secrets, chosen here so the tests can look for them.
 const ROOT_KEY = randomHex(32);
 const SERVICE_SEED = randomHex(32);
@@ -114,6 +117,7 @@ beforeAll(async () => {
   });
   alice = await signInByMagicLink(dev.base, 'alice@hub.test');
   expect((await createOrg(alice, acme)).status).toBe(201);
+  acmeId = await tenantIdOf(dev, acme);
   aliceKey = Identity.create();
   await linkKeyByHook(dev, 'alice@hub.test', aliceKey.did);
   ({ service } = await migrateRepo(dev, aliceKey, acme, 'web', [
@@ -134,6 +138,7 @@ beforeAll(async () => {
   // A second organization with its own repository and its own admin.
   carol = await signInByMagicLink(dev.base, 'carol@hub.test');
   expect((await createOrg(carol, globex)).status).toBe(201);
+  globexId = await tenantIdOf(dev, globex);
   carolKey = Identity.create();
   await linkKeyByHook(dev, 'carol@hub.test', carolKey.did);
   await migrateRepo(dev, carolKey, globex, 'api', [
@@ -168,12 +173,13 @@ afterAll(async () => {
 
 // --- helpers ---------------------------------------------------------------
 
-// One backend operation inside a tenant object, through the test hook.
+// One backend operation inside the tenant object named `name`, through the
+// test hook.
 async function probe<T>(
-  org: string,
+  name: string,
   body: Record<string, unknown>
 ): Promise<T> {
-  const res = await fetch(`${dev.base}/__test/backend/${org}`, {
+  const res = await fetch(`${dev.base}/__test/backend/${name}`, {
     method: 'POST',
     body: JSON.stringify(body),
   });
@@ -190,8 +196,8 @@ interface Found {
 
 // Searches every stored row of a tenant object and every R2 object for the
 // needles, inside the object, and returns where each was found.
-async function find(org: string, needles: Uint8Array[]): Promise<Found> {
-  return probe<Found>(org, {
+async function find(name: string, needles: Uint8Array[]): Promise<Found> {
+  return probe<Found>(name, {
     op: 'find',
     needles: needles.map((n) => {
       let binary = '';
@@ -269,14 +275,15 @@ async function tokensInPostgres(): Promise<string[]> {
 // derives policies from its own members, which are all people, so this is
 // how a worker gets into one; the next change in ThadHub drops it again.
 async function addMembers(
-  org: string,
+  handle: string,
   admin: Identity,
   extra: PolicyBody['members']
 ): Promise<void> {
-  const current = await policyOf(dev, org);
+  const current = await policyOf(dev, handle);
+  const orgId = await tenantIdOf(dev, handle);
   const change = {
     service,
-    tenant: org,
+    tenant: orgId,
     admin: admin.did,
     expectedVersion: current.version,
     policy: {
@@ -287,7 +294,7 @@ async function addMembers(
   value(
     await call(
       dev,
-      org,
+      orgId,
       'changePolicy',
       change,
       proveChangePolicy(admin, change)
@@ -298,18 +305,18 @@ async function addMembers(
 // Asks the issue route for a credential, signed by `principal`, as a worker
 // or machine does over HTTP.
 async function issueOver(
-  org: string,
+  handle: string,
   principal: Identity,
   fields: Partial<IssueRequest> & Pick<IssueRequest, 'kind' | 'grants'>
 ): Promise<{ status: number; code: string; token: string }> {
   const request: IssueRequest = {
     service,
-    tenant: org,
+    tenant: await tenantIdOf(dev, handle),
     principal: principal.did,
     subject: principal.did,
     ...fields,
   };
-  const res = await fetch(`${dev.base}/api/trusted/${org}/issue`, {
+  const res = await fetch(`${dev.base}/api/trusted/${handle}/issue`, {
     method: 'POST',
     headers: { 'content-type': 'application/octet-stream' },
     body: new Uint8Array(
@@ -337,7 +344,7 @@ async function readAs(
   holder: Identity,
   token: string,
   path: string,
-  { at = acme, tenant = acme }: { at?: string; tenant?: string } = {}
+  { at = acmeId, tenant = acmeId }: { at?: string; tenant?: string } = {}
 ): Promise<Outcome<{ $u8: string }>> {
   const action: Action = { scope: 'read', tenant, repo: 'web', paths: [path] };
   return call<Outcome<{ $u8: string }>>(
@@ -467,7 +474,7 @@ describe('another tenant', () => {
     // Naming acme, at acme's object: the token belongs to globex.
     const foreign: Action = {
       scope: 'read',
-      tenant: acme,
+      tenant: acmeId,
       repo: 'web',
       paths: ['src/app.ts'],
     };
@@ -475,7 +482,7 @@ describe('another tenant', () => {
       codeOf(
         await call(
           dev,
-          acme,
+          acmeId,
           'read',
           signed(carolKey, token, foreign),
           'main',
@@ -486,13 +493,13 @@ describe('another tenant', () => {
     // Naming globex, sent to acme's object.
     const own: Action = {
       scope: 'read',
-      tenant: globex,
+      tenant: globexId,
       repo: 'api',
       paths: ['**'],
     };
     expect(
       codeOf(
-        await call(dev, acme, 'tree', signed(carolKey, token, own), 'main')
+        await call(dev, acmeId, 'tree', signed(carolKey, token, own), 'main')
       )
     ).toBe('wrong_tenant');
     // Over HTTP, a signed step on acme's repository.
@@ -726,11 +733,11 @@ describe('a worker, and a worker that was compromised', () => {
     const tree = value(
       await call<Outcome<{ path: string }[]>>(
         dev,
-        acme,
+        acmeId,
         'tree',
         signed(reader, readerToken, {
           scope: 'read',
-          tenant: acme,
+          tenant: acmeId,
           repo: 'web',
           paths: ['src/**'],
         }),
@@ -757,11 +764,11 @@ describe('a worker, and a worker that was compromised', () => {
       codeOf(
         await call(
           dev,
-          acme,
+          acmeId,
           'tree',
           signed(reader, readerToken, {
             scope: 'read',
-            tenant: acme,
+            tenant: acmeId,
             repo: 'web',
             paths: ['**'],
           }),
@@ -820,7 +827,9 @@ describe('a worker, and a worker that was compromised', () => {
     );
     expect(
       codeOf(
-        await readAs(outsider, outsiderToken, 'src/app.ts', { tenant: globex })
+        await readAs(outsider, outsiderToken, 'src/app.ts', {
+          tenant: globexId,
+        })
       )
     ).toBe('wrong_tenant');
     expect(
@@ -835,16 +844,16 @@ describe('a worker, and a worker that was compromised', () => {
     );
     const action: Action = {
       scope: 'read',
-      tenant: acme,
+      tenant: acmeId,
       repo: 'web',
       paths: ['src/app.ts'],
     };
     const captured = signed(reader, readerToken, action);
     expect(
-      codeOf(await call(dev, acme, 'read', captured, 'main', 'src/app.ts'))
+      codeOf(await call(dev, acmeId, 'read', captured, 'main', 'src/app.ts'))
     ).toBe('ok');
     expect(
-      codeOf(await call(dev, acme, 'read', captured, 'main', 'src/app.ts'))
+      codeOf(await call(dev, acmeId, 'read', captured, 'main', 'src/app.ts'))
     ).toBe('replayed');
   });
 
@@ -881,7 +890,7 @@ describe('a worker, and a worker that was compromised', () => {
     const current = await policyOf(dev, acme);
     const change = {
       service,
-      tenant: acme,
+      tenant: acmeId,
       admin: reader.did,
       expectedVersion: current.version,
       policy: {
@@ -892,7 +901,7 @@ describe('a worker, and a worker that was compromised', () => {
     answers.policy = codeOf(
       await call(
         dev,
-        acme,
+        acmeId,
         'changePolicy',
         change,
         proveChangePolicy(reader, change)
@@ -900,12 +909,12 @@ describe('a worker, and a worker that was compromised', () => {
     );
     const revoke = {
       service,
-      tenant: acme,
+      tenant: acmeId,
       actor: reader.did,
       target: { did: aliceKey.did },
     };
     answers.revokeOther = codeOf(
-      await call(dev, acme, 'revoke', revoke, proveRevoke(reader, revoke))
+      await call(dev, acmeId, 'revoke', revoke, proveRevoke(reader, revoke))
     );
     console.log(`[worker widening] ${JSON.stringify(answers)}`);
     for (const code of Object.values(answers)) expect(code).not.toBe('ok');
@@ -936,12 +945,12 @@ describe('a worker, and a worker that was compromised', () => {
     // An admin revokes the compromised worker's key.
     const revoke = {
       service,
-      tenant: acme,
+      tenant: acmeId,
       actor: aliceKey.did,
       target: { did: reader.did },
     };
     value(
-      await call(dev, acme, 'revoke', revoke, proveRevoke(aliceKey, revoke))
+      await call(dev, acmeId, 'revoke', revoke, proveRevoke(aliceKey, revoke))
     );
     expect(codeOf(await readAs(reader, readerToken, 'src/app.ts'))).toBe(
       'revoked'
@@ -959,11 +968,11 @@ describe('a worker, and a worker that was compromised', () => {
 describe('what the service stores', () => {
   test('no stored row or object of either tenant holds file text, and the scan does find stored paths', async () => {
     const marks = Object.values(MARK).flatMap((m) => forms(utf8(m)));
-    for (const [org, path] of [
-      [acme, 'src/app.ts'],
-      [globex, 'src/main.ts'],
+    for (const [org, orgId, path] of [
+      [acme, acmeId, 'src/app.ts'],
+      [globex, globexId, 'src/main.ts'],
     ] as const) {
-      const found = await find(org, marks);
+      const found = await find(orgId, marks);
       console.log(
         `[storage ${org.split('-')[0]}] ${found.rows} rows and ${found.objects} R2 objects searched, ${found.hits.length} hits`
       );
@@ -971,36 +980,36 @@ describe('what the service stores', () => {
       expect(found.objects).toBeGreaterThan(0);
       expect(found.hits).toEqual([]);
       // Paths are stored in the clear, so a scan that works finds this one.
-      expect((await find(org, [utf8(path)])).hits.length).toBeGreaterThan(0);
+      expect((await find(orgId, [utf8(path)])).hits.length).toBeGreaterThan(0);
     }
   });
 
   test('the data key is stored only wrapped, and the wrap opens only for its own tenant and repository', async () => {
-    const [key] = await probe<string[]>(acme, {
+    const [key] = await probe<string[]>(acmeId, {
       op: 'list',
-      prefix: `authority/key/${acme}/`,
+      prefix: `authority/key/${acmeId}/`,
     });
     if (key === undefined) throw new Error('no data key record');
-    const stored = await probe<{ value: string }>(acme, { op: 'get', key });
+    const stored = await probe<{ value: string }>(acmeId, { op: 'get', key });
     const { wrapped } = decodeRecord(Buffer.from(stored.value, 'base64')) as {
       wrapped: Uint8Array;
     };
     const root = LocalRootKey.fromBytes(Buffer.from(ROOT_KEY, 'hex'));
     const context = (tenant: string, repo: string) =>
       utf8(JSON.stringify(['thaddeus.authority.data-key.v1', tenant, repo, 1]));
-    const dataKey = await root.unwrap(wrapped, context(acme, 'web'));
+    const dataKey = await root.unwrap(wrapped, context(acmeId, 'web'));
     expect(dataKey.length).toBe(32);
     keep('acme/web data key', dataKey);
-    for (const org of [acme, globex]) {
-      expect((await find(org, forms(dataKey))).hits).toEqual([]);
+    for (const orgId of [acmeId, globexId]) {
+      expect((await find(orgId, forms(dataKey))).hits).toEqual([]);
     }
     const opens = (ctx: Uint8Array) =>
       root.unwrap(wrapped, ctx).then(
         () => 'opened',
         () => 'refused'
       );
-    expect(await opens(context(globex, 'web'))).toBe('refused');
-    expect(await opens(context(acme, 'api'))).toBe('refused');
+    expect(await opens(context(globexId, 'web'))).toBe('refused');
+    expect(await opens(context(acmeId, 'api'))).toBe('refused');
   });
 
   test('Postgres holds no file text and no unwrapped key', async () => {
@@ -1124,11 +1133,11 @@ describe('HTTP caches', () => {
         customMetadata: Record<string, string>;
         httpMetadata: Record<string, unknown>;
       }[]
-    >(acme, { op: 'objects' });
-    const mine = objects.filter((o) => o.key.startsWith(`${acme}/`));
+    >(acmeId, { op: 'objects' });
+    const mine = objects.filter((o) => o.key.startsWith(`${acmeId}/`));
     expect(mine.length).toBeGreaterThan(0);
     for (const o of mine) {
-      expect(o.key).toMatch(new RegExp(`^${acme}/[0-9a-f-]{36}$`));
+      expect(o.key).toMatch(new RegExp(`^${acmeId}/[0-9a-f-]{36}$`));
       expect(o.customMetadata).toEqual({});
       expect(o.httpMetadata).toEqual({});
     }
@@ -1148,7 +1157,7 @@ describe('errors', () => {
       const body = new Uint8Array();
       const action: Action = {
         scope: 'read',
-        tenant: acme,
+        tenant: acmeId,
         repo: 'web',
         paths: ['**'],
         digest: await requestDigest('POST', path, body),
@@ -1214,7 +1223,7 @@ describe('after a runtime restart and an eviction', () => {
     try {
       const rows = await sql<{ token: string }[]>`
         select c.token from session_credential c join session s on s.id = c.session_id
-        where s.user_id = ${bobId} and c.org = ${acme}`;
+        where s.user_id = ${bobId} and c.org = ${acmeId}`;
       bobToken = rows[0]?.token ?? '';
     } finally {
       await sql.end();
@@ -1226,7 +1235,7 @@ describe('after a runtime restart and an eviction', () => {
     );
     const replay = async () =>
       (
-        await fetch(`${dev.base}/__test/replay/${acme}`, {
+        await fetch(`${dev.base}/__test/replay/${acmeId}`, {
           method: 'POST',
           body: JSON.stringify({
             userId: bobId,
@@ -1238,7 +1247,7 @@ describe('after a runtime restart and an eviction', () => {
     expect(codeOf(await replay())).toBe('revoked');
 
     await dev.restart();
-    await evict(dev, acme);
+    await evict(dev, acmeId);
 
     expect(codeOf(await replay())).toBe('revoked');
     // The revoked worker and the agent session it issued, with fresh proofs.
@@ -1277,9 +1286,12 @@ describe('at the end, every secret the run handled', () => {
         form,
       }))
     );
-    for (const org of [acme, globex]) {
+    for (const [org, orgId] of [
+      [acme, acmeId],
+      [globex, globexId],
+    ] as const) {
       const found = await find(
-        org,
+        orgId,
         needles.map((n) => n.form)
       );
       const hits = [

@@ -4,7 +4,11 @@ export type Outcome<T = unknown> =
   | { ok: true; value: T }
   | { ok: false; code: string; message: string };
 
-/** Calls one tenant object method through the /__test/trusted hook. */
+/**
+ * Calls one method of the tenant object named `tenant` through the
+ * /__test/trusted hook. An organization's object is named by its tenant ID,
+ * never its handle; `tenantIdOf` looks the ID up.
+ */
 export async function call<T = unknown>(
   dev: Dev,
   tenant: string,
@@ -35,6 +39,7 @@ export function codeOf(outcome: Outcome): string {
   return outcome.ok ? 'ok' : outcome.code;
 }
 
+/** Throws away the tenant object named `tenant`, as Cloudflare evicts one. */
 export async function evict(dev: Dev, tenant: string): Promise<void> {
   const res = await fetch(`${dev.base}/__test/tenant/${tenant}/evict`, {
     method: 'POST',

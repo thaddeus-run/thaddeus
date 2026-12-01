@@ -29,7 +29,7 @@ export async function migrateRepo(
   const token = await hub.issue(target, service);
   const migration = hub.migration(target, token, service);
   const read = await readSource(source, owner, name);
-  const consent = read.consent(owner, { service, tenant: org, repo });
+  const consent = read.consent(owner, { service, tenant, repo });
   await migration.begin(consent, read.evidence);
   await transferTo(read, owner, migration, consent);
   await migration.verify();

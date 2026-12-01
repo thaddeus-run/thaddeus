@@ -13,14 +13,15 @@ export interface Policy {
 }
 
 /**
- * The tenant policy behind an organization, by its tenant ID. An
- * organization's ID is its handle until organizations get random IDs.
+ * The tenant policy behind the organization with this handle, read from the
+ * tenant object named by its tenant ID.
  */
-export async function policyOf(dev: Dev, orgId: string): Promise<Policy> {
+export async function policyOf(dev: Dev, handle: string): Promise<Policy> {
+  const orgId = await tenantIdOf(dev, handle);
   const policy = value(
     await call<Outcome<Policy | null>>(dev, orgId, 'policy')
   );
-  if (policy === null) throw new Error(`${orgId} has no tenant`);
+  if (policy === null) throw new Error(`${handle} has no tenant`);
   return policy;
 }
 
@@ -90,6 +91,20 @@ export async function seedOrg(
       derivePolicy([{ admin: true, grants: [], dids: [did] }])
     )
   );
+}
+
+/**
+ * Makes the next organization created on this stage get `id` as its tenant
+ * ID instead of a random one, so a test can arm a failure on its tenant
+ * object before the organization exists.
+ */
+export async function nextTenantId(dev: Dev, id: string): Promise<void> {
+  const res = await fetch(`${dev.base}/__test/next-tenant-id/${id}`, {
+    method: 'POST',
+  });
+  if (res.status !== 200) {
+    throw new Error(`next-tenant-id answered ${res.status}`);
+  }
 }
 
 export async function createOrg(

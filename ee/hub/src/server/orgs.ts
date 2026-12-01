@@ -46,12 +46,63 @@ const RESERVED = new Set([
   'node_modules',
 ]);
 
+// A tenant ID: `org-` and 36 lowercase hex characters from 18 random bytes.
+// At 40 characters it is longer than any handle, so it never equals a handle
+// or the ID of an organization made before tenant IDs, which is a handle.
+export const TENANT_ID = /^org-[0-9a-f]{36}$/;
+
+/** A new, random tenant ID. */
+export function newTenantId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(18));
+  return `org-${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
+
 // An organization: its tenant ID, which never changes, and its current
 // handle.
 export interface Org {
   readonly id: string;
   readonly handle: string;
   readonly name: string;
+}
+
+/**
+ * A tenant object names its tenant in some refusal messages, and an
+ * organization's tenant is its tenant ID, which nothing shows a person. The
+ * hub calls this before it passes such a message to a browser or a machine:
+ * it puts each organization's handle where that organization's ID stands.
+ * Any other tenant ID, such as the one a foreign credential names, becomes
+ * "another organization": its handle could tell the reader more than they
+ * may know. Only a whole name is replaced, so the ID of an organization made
+ * before tenant IDs, which can be a short word, leaves the same letters
+ * inside a DID or another name alone.
+ */
+export function withHandles(
+  message: string,
+  orgs: readonly Pick<Org, 'id' | 'handle'>[]
+): string {
+  let shown = message;
+  for (const { id, handle } of orgs) {
+    if (id === handle) continue;
+    shown = shown.replace(
+      new RegExp(`(?<![a-z0-9-])${id}(?![a-z0-9-])`, 'g'),
+      handle
+    );
+  }
+  return shown.replace(
+    /(?<![a-z0-9-])org-[0-9a-f]{36}(?![a-z0-9-])/g,
+    'another organization'
+  );
+}
+
+/** The tenant ID and handle of each organization a user belongs to. */
+export async function orgsOf(
+  userId: string
+): Promise<Pick<Org, 'id' | 'handle'>[]> {
+  return db()
+    .select({ id: organizations.id, handle: organizations.handle })
+    .from(members)
+    .innerJoin(organizations, eq(organizations.id, members.orgId))
+    .where(eq(members.userId, userId));
 }
 
 /** The organization whose current handle this is, or null. */
@@ -157,6 +208,16 @@ async function requireAdmin(
   return mine;
 }
 
+// The tenant ID the next organization gets instead of a random one. Only the
+// /__test/ hooks set it, so a test can make the tenant object behind a new
+// organization fail before the organization exists. Undefined otherwise.
+let testTenantId: string | undefined;
+
+/** Gives the next organization this isolate creates `id`. Tests use it. */
+export function useTenantIdNext(id: string): void {
+  testTenantId = id;
+}
+
 /**
  * Creates an organization with its creator as the only admin, and the tenant
  * behind it with a policy naming the creator's web key. If the tenant cannot
@@ -175,10 +236,10 @@ export async function createOrg(
     );
   }
   const did = await webDidOf(userId);
-  // The tenant ID equals the handle for now, as it does for every
-  // organization made before tenant IDs. Task 3 of the tenant ID plan
-  // replaces this with a random ID.
-  const id = handle;
+  // Every try draws a fresh ID, so a retry never meets the tenant of the try
+  // before it.
+  const id = testTenantId ?? newTenantId();
+  testTenantId = undefined;
   try {
     await db().transaction(async (tx) => {
       await tx.insert(organizations).values({
@@ -198,7 +259,10 @@ export async function createOrg(
     throw error;
   }
   // Any failure here, refused or thrown, removes the rows again, so the
-  // handle is free to try once more.
+  // handle is free to try once more, and the next try draws a new ID. A try
+  // whose answer was lost on the way back may have created its tenant all
+  // the same; that tenant object stays behind, empty, and nothing points at
+  // it.
   let outcome: Awaited<ReturnType<ReturnType<typeof tenantOf>['createTenant']>>;
   try {
     outcome = await tenantOf(hubEnv(), id).createTenant(
@@ -209,31 +273,14 @@ export async function createOrg(
     throw error;
   }
   if (!outcome.ok) {
-    // An earlier try may have created this tenant and lost the answer on the
-    // way back. If the tenant holds that try's first policy, naming this
-    // creator as the only admin, the organization is theirs and stays.
-    if (outcome.code === 'tenant_exists' && (await createdBy(id, did))) {
-      return;
-    }
     await db().delete(organizations).where(eq(organizations.id, id));
-    if (outcome.code === 'tenant_exists') {
-      throw new HubError(409, 'handle_taken', `${handle} is taken`);
-    }
-    throw new TrustedError(outcome.code, outcome.message);
+    // The rows are gone, so the browser's route cannot look this
+    // organization up to name it by handle; name it here.
+    throw new TrustedError(
+      outcome.code,
+      withHandles(outcome.message, [{ id, handle }])
+    );
   }
-}
-
-// Whether a tenant still holds the first policy createOrg gives it, with
-// `did` as its only admin and no change since.
-async function createdBy(orgId: string, did: string): Promise<boolean> {
-  const current = await tenantOf(hubEnv(), orgId).policy();
-  if (!current.ok || current.value === null) return false;
-  const policy = current.value;
-  return (
-    policy.version === 0 &&
-    policy.admins.length === 1 &&
-    policy.admins[0] === did
-  );
 }
 
 export interface MemberInput {

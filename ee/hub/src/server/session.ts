@@ -6,6 +6,7 @@ import { revokeSessionCredentials } from './authorize';
 import { currentRequest, db, hubEnv } from './context';
 import { session as sessions } from './db/schema';
 import { errorResponse, HubError, logUnexpected, notFound } from './errors';
+import { orgsOf, withHandles } from './orgs';
 import { boundedBody } from './signed-request';
 
 // A web session ends after an hour without a request.
@@ -135,19 +136,26 @@ export async function listWebSessions(userId: string) {
 /**
  * Runs an API handler for a signed-in user, answering 401 when nobody is
  * signed in. A HubError becomes its status, and a trusted-service refusal
- * that means "not yours" becomes the shared 404.
+ * that means "not yours" becomes the shared 404. Any other refusal keeps its
+ * message, with the user's organizations named by handle.
  */
 export async function withWebSession(
   handler: (signedIn: { user: User; session: WebSession }) => Promise<Response>
 ): Promise<Response> {
+  let userId: string | undefined;
   try {
-    return await handler(await requireWebSession());
+    const signedIn = await requireWebSession();
+    userId = signedIn.user.id;
+    return await handler(signedIn);
   } catch (error) {
     if (error instanceof Response) return error;
     if (error instanceof HubError) return errorResponse(error);
     if (error instanceof TrustedError) {
       if (NOT_YOURS.has(error.code)) return errorResponse(notFound());
-      return errorResponse(new HubError(500, error.code, error.message));
+      const theirs = userId === undefined ? [] : await orgsOf(userId);
+      return errorResponse(
+        new HubError(500, error.code, withHandles(error.message, theirs))
+      );
     }
     logUnexpected('a signed-in route', error);
     throw error;

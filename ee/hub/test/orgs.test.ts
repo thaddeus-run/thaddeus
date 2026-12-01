@@ -1,19 +1,23 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import postgres from 'postgres';
 
+import { TENANT_ID } from '../src/server/orgs';
 import {
   type CookieJar,
   sessionOf,
   signInByMagicLink,
 } from './support/browser';
-import { type Dev, startDev } from './support/dev';
+import { type Dev, randomHex, startDev } from './support/dev';
 import {
   createOrg,
+  nextTenantId,
   policyOf,
   setMember,
+  tenantIdOf,
   userIdOf,
   webDid,
 } from './support/hub';
+import { call, type Outcome, value } from './support/trusted';
 
 let dev: Dev;
 let alice: CookieJar;
@@ -152,6 +156,7 @@ describe('organizations', () => {
       (await setMember(alice, handle, 'carol@hub.test', [], true)).status
     ).toBe(204);
     const carol = await signInByMagicLink(dev.base, 'carol@hub.test');
+    const orgId = await tenantIdOf(dev, handle);
     const sql = postgres(dev.postgres.url, { max: 1 });
     try {
       for (let round = 0; round < 3; round++) {
@@ -160,7 +165,7 @@ describe('organizations', () => {
           setMember(carol, handle, 'alice@hub.test', [], false),
         ]);
         const [admins] = await sql<{ n: number }[]>`
-          select count(*)::int as n from member where org = ${handle} and admin`;
+          select count(*)::int as n from member where org = ${orgId} and admin`;
         expect(admins?.n).toBe(1);
         // One lands, and the other is refused: last_admin, or not_an_admin
         // when the first finished before the second began.
@@ -181,37 +186,48 @@ describe('organizations', () => {
     }
   });
 
-  test('a tenant created by a try whose answer was lost stays with its creator', async () => {
+  test('a create the tenant refuses leaves no rows, and the retry succeeds with a new ID', async () => {
     const handle = `lost-${crypto.randomUUID().slice(0, 6)}`;
-    expect((await createOrg(alice, handle)).status).toBe(201);
-    // As if the answer from createTenant never came back: the hub removed
-    // the rows, while the tenant itself was created.
-    const db = postgres(dev.postgres.url, { max: 1 });
-    try {
-      await db`delete from organization where handle = ${handle}`;
-    } finally {
-      await db.end();
-    }
-    // Someone else cannot take the handle the tenant holds for Alice.
-    const carol = await signInByMagicLink(dev.base, 'carol@hub.test');
-    expect((await createOrg(carol, handle)).status).toBe(409);
-    // Alice trying again gets her organization back.
-    expect((await createOrg(alice, handle)).status).toBe(201);
-    const mine = JSON.parse(await (await alice.fetch('/api/orgs')).text()) as {
-      org: string;
-      admin: boolean;
-    }[];
-    expect(mine).toContainEqual(
-      expect.objectContaining({ org: handle, admin: true })
+    // A tenant object that already holds a tenant, like one an earlier try
+    // created before its answer was lost. The next organization gets its ID.
+    const taken = `org-${randomHex(18)}`;
+    value(
+      await call<Outcome>(dev, taken, 'createTenant', {
+        admins: [aliceWeb],
+        members: [{ subject: aliceWeb, kind: 'human', grants: [] }],
+      })
     );
+    await nextTenantId(dev, taken);
+    const refused = await createOrg(alice, handle);
+    expect(refused.status).toBe(500);
+    // The refusal names the organization by handle, not by tenant ID.
+    expect(JSON.parse(await refused.text())).toEqual({
+      error: 'tenant_exists',
+      message: `${handle} already exists`,
+    });
+    const sql = postgres(dev.postgres.url, { max: 1 });
+    try {
+      const orgs = await sql`
+        select 1 from organization where id = ${taken} or handle = ${handle}`;
+      const members = await sql`select 1 from member where org = ${taken}`;
+      expect([orgs.length, members.length]).toEqual([0, 0]);
+    } finally {
+      await sql.end();
+    }
+    expect((await createOrg(alice, handle)).status).toBe(201);
+    const id = await tenantIdOf(dev, handle);
+    expect(id).toMatch(TENANT_ID);
+    expect(id).not.toBe(taken);
   });
 
   test('a tenant that fails while being created leaves the handle free', async () => {
     const handle = `fail-${crypto.randomUUID().slice(0, 6)}`;
+    const failing = `org-${randomHex(18)}`;
     await fetch(
-      `${dev.base}/__test/tenant/${handle}/fail?method=createTenant`,
+      `${dev.base}/__test/tenant/${failing}/fail?method=createTenant`,
       { method: 'POST' }
     );
+    await nextTenantId(dev, failing);
     expect((await createOrg(alice, handle)).status).toBe(500);
     expect((await createOrg(alice, handle)).status).toBe(201);
   });
@@ -219,9 +235,10 @@ describe('organizations', () => {
   test('a removal that fails partway leaves the member, and a retry finishes it', async () => {
     const daveId = await userIdOf(dev, 'dave@hub.test');
     const daveWeb = await webDid(dev, daveId);
-    await fetch(`${dev.base}/__test/tenant/${org}/fail?method=changePolicy`, {
-      method: 'POST',
-    });
+    await fetch(
+      `${dev.base}/__test/tenant/${await tenantIdOf(dev, org)}/fail?method=changePolicy`,
+      { method: 'POST' }
+    );
     const failed = await alice.fetch(
       `/api/orgs/${org}/members/${daveId}/remove`,
       { method: 'POST' }
@@ -254,9 +271,10 @@ describe('organizations', () => {
           await (await alice.fetch(`/api/orgs/${org}/members`)).text()
         ) as { members: { email: string; grants: unknown }[] }
       ).members.find((m) => m.email === 'erin@hub.test')?.grants;
-    await fetch(`${dev.base}/__test/tenant/${org}/fail?method=changePolicy`, {
-      method: 'POST',
-    });
+    await fetch(
+      `${dev.base}/__test/tenant/${await tenantIdOf(dev, org)}/fail?method=changePolicy`,
+      { method: 'POST' }
+    );
     expect(
       (await setMember(alice, org, 'erin@hub.test', narrowed)).status
     ).toBe(500);

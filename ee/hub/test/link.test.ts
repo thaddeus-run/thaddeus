@@ -99,7 +99,7 @@ describe('linking a machine key', () => {
     expect(await hub.completeLink(started.deviceCode)).toEqual({
       email: 'alice@hub.test',
       did: key.did,
-      service: await call<string>(dev, org, 'did'),
+      service: await call<string>(dev, await tenantIdOf(dev, org), 'did'),
     });
     // The key acts for Alice in every organization she belongs to.
     for (const handle of [org, orgB]) {
@@ -220,9 +220,10 @@ describe('linking a machine key', () => {
         }[]
       ).map((k) => k.did);
     const remove = `/api/keys/${encodeURIComponent(key.did)}/remove`;
-    await fetch(`${dev.base}/__test/tenant/${org}/fail?method=changePolicy`, {
-      method: 'POST',
-    });
+    await fetch(
+      `${dev.base}/__test/tenant/${await tenantIdOf(dev, org)}/fail?method=changePolicy`,
+      { method: 'POST' }
+    );
     expect((await alice.fetch(remove, { method: 'POST' })).status).toBe(500);
     expect(await listed()).toContain(key.did);
     expect((await alice.fetch(remove, { method: 'POST' })).status).toBe(204);

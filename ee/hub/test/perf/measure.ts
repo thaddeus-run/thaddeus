@@ -123,11 +123,8 @@ try {
   await linkKeyByHook(dev, 'alice@hub.test', owner.did);
   const [, migrateMs] = await timed(async () => {
     const hub = new HubClient(dev.base, owner);
-    const target = {
-      org,
-      tenant: await tenantIdOf(dev, org),
-      repo: 'perf',
-    };
+    const tenant = await tenantIdOf(dev, org);
+    const target = { org, tenant, repo: 'perf' };
     const service = await step('prepare', () =>
       hub.prepare(target, { server: source.url, repo: name })
     );
@@ -136,7 +133,7 @@ try {
     const read = await step('read the source', () =>
       readSource(source, owner, name)
     );
-    const consent = read.consent(owner, { service, tenant: org, repo: 'perf' });
+    const consent = read.consent(owner, { service, tenant, repo: 'perf' });
     const begun = await step('begin', () =>
       migration.begin(consent, read.evidence)
     );

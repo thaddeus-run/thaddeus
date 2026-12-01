@@ -414,14 +414,15 @@ describe('THA-54 verification matrix', () => {
     const service = JSON.parse(
       readFileSync(join(aliceHome, '.config', 'thaddeus', 'hub.json'), 'utf8')
     ).service as string;
+    const orgAId = await tenantIdOf(dev, orgA);
     const token = await hub.issue(
-      { org: orgA, tenant: await tenantIdOf(dev, orgA), repo: 'web' },
+      { org: orgA, tenant: orgAId, repo: 'web' },
       service
     );
     const path = `/api/trusted/${orgA}/web/migrate/status`;
     const action = {
       scope: 'read' as const,
-      tenant: orgA,
+      tenant: orgAId,
       repo: 'web',
       paths: ['**'],
       digest: await requestDigest('POST', path, new Uint8Array()),
@@ -439,7 +440,9 @@ describe('THA-54 verification matrix', () => {
     ).toBe(200);
 
     await dev.restart();
-    await fetch(`${dev.base}/__test/tenant/${orgA}/evict`, { method: 'POST' });
+    await fetch(`${dev.base}/__test/tenant/${orgAId}/evict`, {
+      method: 'POST',
+    });
 
     expect((await alice.fetch('/api/me')).status).toBe(200);
     expect((await raw(alice, orgA, 'src/main.ts')).status).toBe(200);

@@ -52,8 +52,8 @@ function hex(length: number): string {
 }
 
 // An organization whose tenant ID is not its handle, as every organization
-// made from now on will be. Seeded straight into Postgres, because
-// createOrg still gives the handle as the ID.
+// made from now on is. Seeded straight into Postgres, so the test picks the
+// ID.
 const beta = `beta-${crypto.randomUUID().slice(0, 6)}`;
 const betaId = `org-${hex(36)}`;
 // An organization made before tenant IDs: its ID is its handle.
@@ -155,7 +155,7 @@ describe('signed migration routes', () => {
     const read = await readSource(source, aliceKey, 'acme/web');
     const consent = read.consent(aliceKey, {
       service,
-      tenant: org,
+      tenant: orgId,
       repo: 'web',
     });
     const progress = await migration.begin(consent, read.evidence);
@@ -164,7 +164,7 @@ describe('signed migration routes', () => {
     expect(sent.remaining).toBe(0);
     expect(await migration.missing()).toEqual([]);
     const report = await migration.verify();
-    expect(report.target).toEqual({ service, tenant: org, repo: 'web' });
+    expect(report.target).toEqual({ service, tenant: orgId, repo: 'web' });
     await migration.cutover(await read.latest());
     expect((await migration.status())?.state).toBe('cutover');
     const sql = postgres(dev.postgres.url, { max: 1 });
@@ -172,7 +172,7 @@ describe('signed migration routes', () => {
       const [row] = await sql<
         { source_server: string; cutover_at: Date | null }[]
       >`
-        select source_server, cutover_at from repository where org = ${org} and name = 'web'`;
+        select source_server, cutover_at from repository where org = ${orgId} and name = 'web'`;
       expect(row?.source_server).toBe(source.url);
       expect(row?.cutover_at).not.toBeNull();
     } finally {
@@ -203,7 +203,7 @@ describe('signed migration routes', () => {
     const read = await readSource(source, aliceKey, 'acme/web');
     const consent = read.consent(aliceKey, {
       service,
-      tenant: org,
+      tenant: orgId,
       repo: 'huge',
     });
     const padded = {
@@ -258,7 +258,7 @@ describe('signed migration routes', () => {
     ) => {
       const action = {
         scope: 'read' as const,
-        tenant: org,
+        tenant: orgId,
         repo: 'web',
         paths: ['**'],
         digest: await requestDigest('POST', digestPath, body),
@@ -324,7 +324,7 @@ describe('signed migration routes', () => {
     const read = await readSource(source, aliceKey, 'acme/web');
     const consent = read.consent(aliceKey, {
       service,
-      tenant: org,
+      tenant: orgId,
       repo: 'web3',
     });
     expect(
@@ -378,7 +378,7 @@ describe('signed migration routes', () => {
     const sql = postgres(dev.postgres.url, { max: 1 });
     try {
       const [row] = await sql<{ withdrawn_at: Date | null }[]>`
-        select withdrawn_at from repository where org = ${org} and name = 'web'`;
+        select withdrawn_at from repository where org = ${orgId} and name = 'web'`;
       expect(row?.withdrawn_at).not.toBeNull();
     } finally {
       await sql.end();
@@ -389,7 +389,7 @@ describe('signed migration routes', () => {
     // As if the tenant rolled back but the hub's own write failed after.
     const sql = postgres(dev.postgres.url, { max: 1 });
     try {
-      await sql`update repository set withdrawn_at = null where org = ${org} and name = 'web'`;
+      await sql`update repository set withdrawn_at = null where org = ${orgId} and name = 'web'`;
       const hub = new HubClient(dev.base, aliceKey);
       const service = await hub.prepare(at('web2'), {
         server: source.url,
@@ -400,7 +400,7 @@ describe('signed migration routes', () => {
         await refusedWith(hub.migration(at('web'), token, service).rollback())
       ).toBe('ok');
       const [row] = await sql<{ withdrawn_at: Date | null }[]>`
-        select withdrawn_at from repository where org = ${org} and name = 'web'`;
+        select withdrawn_at from repository where org = ${orgId} and name = 'web'`;
       expect(row?.withdrawn_at).not.toBeNull();
     } finally {
       await sql.end();
@@ -662,7 +662,7 @@ test('of two machines naming different sources at once, one gets the repository'
       ]);
       expect([mine, theirs].sort()).toEqual(['409 pending', 'ok']);
       const [row] = await sql<{ source_server: string }[]>`
-        select source_server from repository where org = ${org} and name = ${name}`;
+        select source_server from repository where org = ${orgId} and name = ${name}`;
       expect(row?.source_server).toBe(
         mine === 'ok' ? source.url : 'http://other.test'
       );
@@ -687,7 +687,7 @@ test('one admin preparing two repositories at once keeps both grants', async () 
       );
       const [row] = await sql<{ grants: { repo: string }[] }[]>`
         select m.grants from member m join "user" u on u.id = m.user_id
-        where m.org = ${org} and u.email = 'alice@hub.test'`;
+        where m.org = ${orgId} and u.email = 'alice@hub.test'`;
       expect(row?.grants.map((g) => g.repo)).toEqual(
         expect.arrayContaining(names)
       );

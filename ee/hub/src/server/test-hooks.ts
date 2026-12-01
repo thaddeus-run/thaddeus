@@ -9,7 +9,7 @@ import { db } from './context';
 import { linkedKeys, members, organizations, user, webKeys } from './db/schema';
 import { MAILBOX } from './email';
 import { notFound } from './errors';
-import { findOrg, syncUserOrgs } from './orgs';
+import { findOrg, syncUserOrgs, TENANT_ID, useTenantIdNext } from './orgs';
 import { webSession } from './session';
 import { cachedWebKeys, forgetWebKeys, webKeyOf } from './web-key';
 
@@ -119,6 +119,17 @@ export async function testHook(
   }
   if (area === 'webkey' && tenant !== undefined && request.method === 'POST') {
     return Response.json(await webKeyHook(env, tenant, url.searchParams));
+  }
+  // Gives the next organization created the tenant ID in the path, so a
+  // test can arm a failure on its tenant object before it exists.
+  if (
+    area === 'next-tenant-id' &&
+    tenant !== undefined &&
+    request.method === 'POST'
+  ) {
+    if (!TENANT_ID.test(tenant)) return unknown();
+    useTenantIdNext(tenant);
+    return new Response('ok');
   }
   if (tenant === undefined) return unknown();
   const object = env.TENANT.getByName(tenant);

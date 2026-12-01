@@ -13,7 +13,14 @@ import { type Outcome, type Signed, tenantOf } from '../trusted/client';
 import { db, hubEnv } from './context';
 import { linkedKeys, members, repositories } from './db/schema';
 import { errorResponse, HubError, logUnexpected } from './errors';
-import { findOrg, membership, refreshCredentials, syncPolicy } from './orgs';
+import {
+  findOrg,
+  membership,
+  type Org,
+  refreshCredentials,
+  syncPolicy,
+  withHandles,
+} from './orgs';
 import {
   boundedBody,
   PREPARE_DOMAIN,
@@ -63,10 +70,16 @@ function statusFor(code: string): number {
   return 403;
 }
 
-function answer<T>(outcome: Outcome<T>, status = 200): Response {
+// The tenant object's answer as a response to a machine. A refusal's message
+// names the organization `org` by handle, never by tenant ID.
+function answer<T>(outcome: Outcome<T>, org: Org, status = 200): Response {
   if (!outcome.ok) {
     return errorResponse(
-      new HubError(statusFor(outcome.code), outcome.code, outcome.message)
+      new HubError(
+        statusFor(outcome.code),
+        outcome.code,
+        withHandles(outcome.message, [org])
+      )
     );
   }
   return record(outcome.value, status);
@@ -100,13 +113,13 @@ function isObject(value: unknown): value is object {
   return typeof value === 'object' && value !== null;
 }
 
-// The tenant ID of the organization with this handle. A name that is not an
-// organization is refused before anything reaches a tenant object, so a
-// request cannot make Cloudflare create one.
-async function requireOrg(handle: string): Promise<string> {
+// The organization with this handle. A name that is not an organization is
+// refused before anything reaches a tenant object, so a request cannot make
+// Cloudflare create one.
+async function requireOrg(handle: string): Promise<Org> {
   const found = await findOrg(handle);
   if (found === null) throw new HubError(404, 'not_found', 'not found');
-  return found.id;
+  return found;
 }
 
 // The refusal for a CLI from before tenant IDs, which signs an
@@ -238,7 +251,8 @@ export async function issueForMachine(
   handle: string,
   request: Request
 ): Promise<Response> {
-  const orgId = await requireOrg(handle);
+  const org = await requireOrg(handle);
+  const orgId = org.id;
   const body = decodeBody<{ request: IssueRequest; proof: Proof }>(
     await boundedBody(request, 1024 * 1024)
   );
@@ -259,7 +273,8 @@ export async function issueForMachine(
             expiresAt: outcome.value.claims.expiresAt,
           },
         }
-      : outcome
+      : outcome,
+    org
   );
 }
 
@@ -270,7 +285,8 @@ export async function migrateStep(
   step: string,
   request: Request
 ): Promise<Response> {
-  const orgId = await requireOrg(handle);
+  const org = await requireOrg(handle);
+  const orgId = org.id;
   if (!REPO.test(repo)) throw new HubError(404, 'not_found', 'not found');
   if (step === 'prepare') return prepare(handle, orgId, repo, request);
   const scope = STEPS[step];
@@ -300,20 +316,22 @@ export async function migrateStep(
       // for a large repository it is over the 32 MiB Workers RPC allows for
       // a value passed whole.
       return answer(
-        await tenant.migrateBegin(signed, new Blob([body]).stream())
+        await tenant.migrateBegin(signed, new Blob([body]).stream()),
+        org
       );
     case 'missing':
-      return answer(await tenant.migrateMissing(signed));
+      return answer(await tenant.migrateMissing(signed), org);
     case 'put':
       return answer(
         await tenant.migratePut(signed, {
           path: url.searchParams.get('path') ?? '',
           contentId: url.searchParams.get('content') ?? '',
           bytes: body,
-        })
+        }),
+        org
       );
     case 'verify':
-      return answer(await tenant.migrateVerify(signed));
+      return answer(await tenant.migrateVerify(signed), org);
     case 'cutover': {
       const { latest } = decodeBody<{ latest: HeadRecord[] }>(body);
       if (!Array.isArray(latest)) {
@@ -328,7 +346,7 @@ export async function migrateStep(
             and(eq(repositories.orgId, orgId), eq(repositories.name, repo))
           );
       }
-      return answer(outcome);
+      return answer(outcome, org);
     }
     case 'rollback': {
       const outcome = await tenant.migrateRollback(signed);
@@ -348,10 +366,10 @@ export async function migrateStep(
           .set({ withdrawnAt: new Date() })
           .where(isRepo);
       }
-      return answer(outcome);
+      return answer(outcome, org);
     }
     default:
-      return answer(await tenant.migrateStatus(signed));
+      return answer(await tenant.migrateStatus(signed), org);
   }
 }
 
