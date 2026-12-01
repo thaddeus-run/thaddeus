@@ -10,23 +10,52 @@ import { type HeadRecord, verifyHead } from '@thaddeus.run/log';
 import {
   address,
   type Backend,
-  decodeRecord,
   encodeRecord,
+  type EncryptedObject,
 } from '@thaddeus.run/store';
 
-import { base64url, byCodeUnit, decodeUtf8, digest, utf8 } from './codec';
-import { type Consent, decodeConsent } from './consent';
-import { MigrationError } from './errors';
 import {
+  base64url,
+  byCodeUnit,
+  decodeUtf8,
+  digest,
+  isRecord,
+  pad,
+  utf8,
+} from './codec';
+import { type Consent, decodeConsent } from './consent';
+import { MigrationError, unsupported } from './errors';
+import {
+  checkGraph,
+  checkRecord,
   type Evidence,
+  EVIDENCE_KINDS,
+  type EvidenceGraph,
+  type EvidenceKind,
   type EvidenceRecord,
   evidenceRecords,
   fromRecords,
+  type ObjectRef,
   type VerifiedEvidence,
   verifyEvidence,
 } from './evidence';
 import { changedPaths, type Entry } from './history';
-import { buildReport, evidenceDigest, type Report } from './report';
+import {
+  buildReport,
+  evidenceDigest,
+  namesDigest,
+  type Report,
+  reportFrom,
+} from './report';
+import {
+  holds,
+  readChunk,
+  readHistory,
+  readRecord,
+  requireMeta,
+  type SummaryMeta,
+  writeSummary,
+} from './summary';
 
 /** The trusted-service repository format a migration writes. */
 export const TRUSTED_FORMAT = 'thaddeus.trusted-repo.v1';
@@ -36,10 +65,18 @@ export const ARCHIVE_FORMAT = 'thaddeus.migration-archive.v1';
 const SKEW_MS = 5 * 60 * 1000;
 
 export type MigrationPhase =
+  | 'receiving'
   | 'importing'
   | 'verified'
   | 'cutover'
   | 'rolled_back';
+
+// The phases of a migration that has not been cut over or rolled back.
+const PENDING: readonly MigrationPhase[] = [
+  'receiving',
+  'importing',
+  'verified',
+];
 
 /**
  * One entry in a repository's migration state log. The log only grows, and
@@ -72,6 +109,12 @@ export interface Progress {
   readonly consent: string;
   readonly files: number;
   readonly missing: number;
+}
+
+/** How many evidence records a consent has received so far. */
+export interface EvidenceProgress {
+  readonly consent: string;
+  readonly received: number;
 }
 
 export interface Cutover {
@@ -124,6 +167,8 @@ interface StoredContent {
   readonly sealed: SealedContent;
 }
 
+// Every record a consent received, by `kind/key`, sorted, and their digest.
+// `export` reads the evidence back through it.
 interface StoredIndex {
   readonly v: 1;
   readonly consent: string;
@@ -131,33 +176,68 @@ interface StoredIndex {
   readonly digest: string;
 }
 
-// A consent with its evidence loaded and checked.
+interface StoredEvidence extends EvidenceRecord {
+  readonly v: number;
+}
+
+interface StoredRef extends ObjectRef {
+  readonly v: number;
+}
+
+// A consent with its evidence loaded and checked, for `export`.
 interface Loaded {
   readonly token: string;
   readonly consent: Consent;
   readonly records: readonly EvidenceRecord[];
   readonly verified: VerifiedEvidence;
-  readonly needed: ReadonlySet<string>;
 }
 
-const pad = (n: number): string => String(n).padStart(12, '0');
+// One record of an evidence part that passed its checks, and for an
+// encrypted object the ObjectRef to store beside it, if one is not stored
+// already.
+interface Checked {
+  readonly record: EvidenceRecord;
+  readonly ref?: ObjectRef;
+}
+
+// How many keys a scan of stored records reads at a time.
+const SCAN_PAGE = 1_000;
+
 const repoKey = (repo: string): string => digest('thaddeus.migrate.name', repo);
 const fileKey = (f: FileRef): string => `${f.path}\0${f.contentId}`;
 
 // `trusted/` holds the repository in the trusted-service format: sealed
 // content and the revisions service head records name. `migrate/` holds how
 // it got there: consents, the original signed evidence and the state log.
+//
+// Under `migrate/<tenant>/<repo digest>/`:
+//   consent/<consent>                 the owner's consent token
+//   evidence/<kind>/<key>             each original signed record, once
+//   objref/<object id>                an encrypted object's ObjectRef
+//   received/<consent>/<kind>/<key>   a record received under a consent
+//   index/<consent>                   the received records and their digest
+//   summary/<consent>/...             what later steps read (see summary.ts)
+//   state/<seq>                       the state log
 const trustedPrefix = (tenant: string, repo: string): string =>
   `trusted/${tenant}/${repoKey(repo)}/`;
 const migratePrefix = (tenant: string, repo: string): string =>
   `migrate/${tenant}/${repoKey(repo)}/`;
 const contentKey = (tenant: string, repo: string, f: FileRef): string =>
   `${trustedPrefix(tenant, repo)}content/${digest('thaddeus.migrate.path', f.path)}/${f.contentId}`;
-function unsupported(what: string, value: unknown): never {
-  throw new MigrationError(
-    'unsupported_format',
-    `${what} ${JSON.stringify(value)} is not a format this migrator reads`
-  );
+const consentKey = (base: string, consent: string): string =>
+  `${base}consent/${consent}`;
+const evidenceKey = (base: string, name: string): string =>
+  `${base}evidence/${name}`;
+const refKey = (base: string, id: string): string => `${base}objref/${id}`;
+const receivedPrefix = (base: string, consent: string): string =>
+  `${base}received/${consent}/`;
+const indexKey = (base: string, consent: string): string =>
+  `${base}index/${consent}`;
+const summaryPrefix = (base: string, consent: string): string =>
+  `${base}summary/${consent}/`;
+
+function invalid(message: string): never {
+  throw new MigrationError('invalid_evidence', message);
 }
 
 /**
@@ -165,8 +245,11 @@ function unsupported(what: string, value: unknown): never {
  * an authorization from the service's `Authority`, and only the repository
  * owner the consent names may run them:
  *
- * 1. `begin` (edit) accepts the owner's consent and the original signed
- *    records, checks them all and keeps them unchanged.
+ * 1. `openEvidence` (edit) accepts the owner's consent. `addEvidence` (edit)
+ *    takes the original signed records in parts, checks each record as it
+ *    arrives and keeps it unchanged. `finishEvidence` (edit) checks how the
+ *    records fit together and stores a summary that every later step reads
+ *    instead of the evidence. `begin` runs the three in turn.
  * 2. `put` (edit) takes one file the owner decrypted on its own machine,
  *    checks it hashes to the content id the owner signed and seals it under
  *    the repository's data key. `missing` says what is left, so an
@@ -186,7 +269,6 @@ export class Migrator {
   readonly #backend: Backend;
   readonly #now: () => number;
   readonly #locks = new Map<string, Promise<unknown>>();
-  readonly #loaded = new Map<string, Promise<Loaded>>();
 
   constructor(options: MigratorOptions) {
     if (typeof options.backend.putIfAbsent !== 'function') {
@@ -217,10 +299,13 @@ export class Migrator {
   }
 
   /**
-   * Accepts the owner's consent and the original signed records. Running it
-   * again with the same consent resumes; a newer consent from the same owner
-   * for a source that moved replaces the pending one and keeps the files
-   * already sealed. Another source cannot take over a pending migration.
+   * Accepts the owner's consent and the original signed records in one
+   * call, for a caller that holds the whole evidence in memory. It checks
+   * the whole evidence before anything is stored, so evidence that would be
+   * refused leaves nothing behind, then does what `openEvidence`,
+   * `addEvidence` and `finishEvidence` do in turn. It records only the move
+   * to `importing`, as it did before evidence came in parts. Running it
+   * again with the same consent resumes.
    */
   async begin(
     authorization: Authorization,
@@ -228,78 +313,129 @@ export class Migrator {
     evidence: Evidence
   ): Promise<Progress> {
     const { tenant, repo } = this.#target(authorization, 'edit', true);
+    const consent = decodeConsent(token);
+    this.#accept(consent, tenant, repo, authorization);
+    verifyEvidence(evidence, consent);
+    return this.#lock(tenant, repo, async () => {
+      const { state, fresh } = await this.#start(tenant, repo, consent, token);
+      if (fresh || state?.state === 'receiving') {
+        await this.#add(
+          migratePrefix(tenant, repo),
+          consent.id,
+          evidenceRecords(evidence)
+        );
+        return this.#finish(tenant, repo, authorization, state, consent);
+      }
+      return this.#progress(tenant, repo, consent.id);
+    });
+  }
+
+  /**
+   * Accepts the owner's consent and starts receiving its evidence. Running
+   * it again with the same consent changes nothing and reports how many
+   * records arrived. A newer consent from the same owner for a source that
+   * moved replaces the pending one and keeps the files already sealed.
+   * Another source cannot take over a pending migration.
+   */
+  async openEvidence(
+    authorization: Authorization,
+    token: string
+  ): Promise<EvidenceProgress> {
+    const { tenant, repo } = this.#target(authorization, 'edit', true);
     return this.#lock(tenant, repo, async () => {
       const consent = decodeConsent(token);
       this.#accept(consent, tenant, repo, authorization);
-      verifyEvidence(evidence, consent);
-      const state = await this.status(tenant, repo);
-      if (state?.state === 'cutover') {
-        throw new MigrationError(
-          'wrong_state',
-          `${repo} is already cut over; roll it back before migrating again`
-        );
-      }
-      const pending =
-        state !== null &&
-        (state.state === 'importing' || state.state === 'verified');
-      if (pending && state.consent !== consent.id) {
-        const current = (await this.#load(tenant, repo, state.consent, false))
-          .consent.source;
-        if (
-          current.owner !== consent.source.owner ||
-          current.repo !== consent.source.repo
-        ) {
-          throw new MigrationError(
-            'wrong_state',
-            `${repo} is being migrated from ${current.repo} by ${current.owner}; that owner must roll it back first`
-          );
-        }
-      }
-      const records = evidenceRecords(evidence);
-      if (!(pending && state.consent === consent.id)) {
-        await this.#writeFormat(tenant, repo);
-        const base = migratePrefix(tenant, repo);
-        await this.#create(`${base}consent/${consent.id}`, utf8(token));
-        for (const record of records) {
-          await this.#create(
-            `${base}evidence/${record.kind}/${record.key}`,
-            encodeRecord({ v: 1, ...record })
-          );
-        }
-        const index: StoredIndex = {
-          v: 1,
-          consent: consent.id,
-          keys: records.map((r) => `${r.kind}/${r.key}`),
-          digest: evidenceDigest(records),
-        };
-        await this.#create(`${base}index/${consent.id}`, encodeRecord(index));
+      const { state, fresh } = await this.#start(tenant, repo, consent, token);
+      if (fresh) {
         await this.#transition(
           tenant,
           repo,
           state,
-          'importing',
+          'receiving',
           consent.id,
           authorization
         );
       }
-      // Every later step works from what is stored, so read it back.
-      const loaded = await this.#load(tenant, repo, consent.id, true);
       return {
         consent: consent.id,
-        files: loaded.verified.files.length,
-        missing: (await this.#missing(tenant, repo, loaded)).length,
+        received: await this.#received(migratePrefix(tenant, repo), consent.id),
       };
     });
   }
 
-  /** Files the current consent needs that are not sealed yet, sorted. */
-  async missing(authorization: Authorization): Promise<FileRef[]> {
+  /**
+   * Takes one part of the evidence: original signed records, each filed
+   * under its kind and the key its content gives it. Every record is
+   * checked on its own (signatures, address and key) before any is stored,
+   * so a part with one bad record stores nothing. A record that arrives
+   * twice is kept once. How the records fit together is checked by
+   * `finishEvidence`.
+   */
+  async addEvidence(
+    authorization: Authorization,
+    records: readonly EvidenceRecord[]
+  ): Promise<EvidenceProgress> {
     const { tenant, repo } = this.#target(authorization, 'edit', true);
-    const loaded = await this.#current(tenant, repo, authorization, [
+    return this.#lock(tenant, repo, async () => {
+      const { state } = await this.#owned(tenant, repo, authorization, [
+        'receiving',
+      ]);
+      const base = migratePrefix(tenant, repo);
+      await this.#add(base, state.consent, records);
+      return {
+        consent: state.consent,
+        received: await this.#received(base, state.consent),
+      };
+    });
+  }
+
+  /**
+   * Checks how the records received under the consent fit together and
+   * against the consent, then stores the summary later steps read and moves
+   * the migration to `importing`. It reads every received record except
+   * ciphertext: the one step whose memory grows with the repository, by
+   * about 1 KB per operation. Refused evidence stays received, so the
+   * owner can send what was missing and finish again.
+   */
+  async finishEvidence(authorization: Authorization): Promise<Progress> {
+    const { tenant, repo } = this.#target(authorization, 'edit', true);
+    return this.#lock(tenant, repo, async () => {
+      const { state, consent } = await this.#owned(
+        tenant,
+        repo,
+        authorization,
+        PENDING
+      );
+      if (state.state !== 'receiving') {
+        return this.#progress(tenant, repo, state.consent);
+      }
+      return this.#finish(tenant, repo, authorization, state, consent);
+    });
+  }
+
+  /**
+   * Files the current consent needs that are not sealed yet, sorted, at
+   * most `limit` of them. It reads the stored summary a chunk at a time and
+   * stops once it has `limit`.
+   */
+  async missing(
+    authorization: Authorization,
+    limit?: number
+  ): Promise<FileRef[]> {
+    const { tenant, repo } = this.#target(authorization, 'edit', true);
+    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) {
+      throw new MigrationError(
+        'malformed',
+        'a limit is a positive whole number'
+      );
+    }
+    const { state } = await this.#owned(tenant, repo, authorization, [
       'importing',
       'verified',
     ]);
-    return this.#missing(tenant, repo, loaded);
+    const prefix = summaryPrefix(migratePrefix(tenant, repo), state.consent);
+    const meta = await requireMeta(this.#backend, prefix);
+    return this.#missing(tenant, repo, prefix, meta, limit);
   }
 
   /**
@@ -313,12 +449,16 @@ export class Migrator {
   ): Promise<'stored' | 'present'> {
     const { tenant, repo } = this.#target(authorization, 'edit', true);
     return this.#lock(tenant, repo, async () => {
-      const loaded = await this.#current(tenant, repo, authorization, [
-        'importing',
-        'verified',
-      ]);
-      this.#live(loaded.consent);
-      if (!loaded.needed.has(fileKey(file))) {
+      const { state, consent } = await this.#owned(
+        tenant,
+        repo,
+        authorization,
+        ['importing', 'verified']
+      );
+      const prefix = summaryPrefix(migratePrefix(tenant, repo), state.consent);
+      const meta = await requireMeta(this.#backend, prefix);
+      this.#live(consent);
+      if (!(await holds(this.#backend, prefix, meta, file))) {
         throw new MigrationError(
           'not_in_evidence',
           `no migrated version holds ${file.contentId} at ${file.path}`
@@ -353,38 +493,41 @@ export class Migrator {
   }
 
   /**
-   * Compares the trusted copy with the source before cutover. Reloads the
-   * evidence from storage and checks it again, opens every sealed file
-   * through key custody and checks its hash, and rebuilds every version's
-   * revision. Refuses with `incomplete` while files are missing.
+   * Compares the trusted copy with the source before cutover. Checks every
+   * evidence record the consent received is still stored, opens every
+   * sealed file through key custody and checks its hash, and builds the
+   * report from the stored summary of the checked history. Refuses with
+   * `incomplete` while files are missing.
    */
   async verify(authorization: Authorization): Promise<Report> {
     const { tenant, repo } = this.#target(authorization, 'read', true);
     return this.#lock(tenant, repo, async () => {
-      const state = await this.#require(tenant, repo, authorization, [
-        'importing',
-        'verified',
-      ]);
-      const loaded = await this.#load(tenant, repo, state.consent, true);
-      const sizes = new Map<string, number>();
-      const absent: FileRef[] = [];
-      for (const file of loaded.verified.files) {
-        const bytes = await this.#open(tenant, repo, authorization, file);
-        if (bytes === undefined) absent.push(file);
-        else sizes.set(fileKey(file), bytes.length);
+      const { state, consent } = await this.#owned(
+        tenant,
+        repo,
+        authorization,
+        ['importing', 'verified']
+      );
+      const base = migratePrefix(tenant, repo);
+      const prefix = summaryPrefix(base, state.consent);
+      const meta = await requireMeta(this.#backend, prefix);
+      await this.#checkStored(base, state.consent, meta);
+      const inventory: [string, string, number][] = [];
+      let absent = 0;
+      for (let index = 0; index < meta.chunks.length; index++) {
+        for (const file of await readChunk(this.#backend, prefix, index)) {
+          const bytes = await this.#openFile(tenant, repo, authorization, file);
+          if (bytes === undefined) absent += 1;
+          else inventory.push([file.path, file.contentId, bytes.length]);
+        }
       }
-      if (absent.length > 0) {
+      if (absent > 0) {
         throw new MigrationError(
           'incomplete',
-          `${absent.length} of ${loaded.verified.files.length} files are not sealed yet`
+          `${absent} of ${meta.files} files are not sealed yet`
         );
       }
-      const report = buildReport(
-        loaded.consent,
-        loaded.verified,
-        sizes,
-        evidenceDigest(loaded.records)
-      );
+      const report = reportFrom(consent, meta.views, inventory, meta.evidence);
       const reportDigest = digest(
         'thaddeus.migrate.report.v1',
         JSON.stringify(report)
@@ -410,7 +553,7 @@ export class Migrator {
    * reads from the keyless server just before; if any pinned view has moved
    * the cutover is refused. Each source version becomes one service head
    * record at the same version, so an interrupted cutover resumes from the
-   * last record it wrote.
+   * last record it wrote. It reads one version's stored history at a time.
    */
   async cutover(
     authorization: Authorization,
@@ -418,13 +561,15 @@ export class Migrator {
   ): Promise<Cutover> {
     const { tenant, repo } = this.#target(authorization, 'integrate', true);
     return this.#lock(tenant, repo, async () => {
-      const state = await this.#require(tenant, repo, authorization, [
-        'verified',
-        'cutover',
-      ]);
-      const loaded = await this.#load(tenant, repo, state.consent, false);
-      const { consent, verified } = loaded;
+      const { state, consent } = await this.#owned(
+        tenant,
+        repo,
+        authorization,
+        ['verified', 'cutover']
+      );
+      const prefix = summaryPrefix(migratePrefix(tenant, repo), state.consent);
       if (state.state === 'verified') {
+        const meta = await requireMeta(this.#backend, prefix);
         for (const pinned of consent.views) {
           const record = latest.find((r) => r.view === pinned.view);
           if (record === undefined) {
@@ -451,47 +596,61 @@ export class Migrator {
             );
           }
         }
-        for (const view of verified.views) {
-          for (const version of view.history) {
+        for (const view of meta.views) {
+          for (const { version } of view.versions) {
+            const current = await readHistory(
+              this.#backend,
+              prefix,
+              view.view,
+              version
+            );
             await this.#create(
-              `${trustedPrefix(tenant, repo)}revision/${version.revision}`,
+              `${trustedPrefix(tenant, repo)}revision/${current.revision}`,
               encodeRecord({
                 v: 1,
-                id: version.revision,
-                entries: version.entries.map((e) => [e.path, e.contentId]),
+                id: current.revision,
+                entries: current.entries.map((e) => [e.path, e.contentId]),
               })
             );
           }
         }
       }
       const views: { view: string; head: ServiceHeadRecord }[] = [];
-      for (const view of verified.views) {
-        const history = view.history;
-        let tip = await this.#tip(tenant, repo, view.view, history);
+      for (const pinned of consent.views) {
+        const revisions = pinned.revisions;
+        let tip = await this.#tip(tenant, repo, pinned.view, revisions);
+        let before: readonly Entry[] | undefined;
         for (
           let i = tip === null ? 0 : tip.version + 1;
-          i < history.length;
+          i < revisions.length;
           i++
         ) {
-          const current = history[i];
-          if (current === undefined) break;
+          const current = await readHistory(
+            this.#backend,
+            prefix,
+            pinned.view,
+            i
+          );
+          before ??=
+            i === 0
+              ? []
+              : (await readHistory(this.#backend, prefix, pinned.view, i - 1))
+                  .entries;
           tip = await this.#authority.advance(authorization, {
-            view: view.view,
+            view: pinned.view,
             expectedVersion: i === 0 ? null : i - 1,
             revision: current.revision,
-            changedPaths: changedPaths(
-              history[i - 1]?.entries ?? [],
-              current.entries
-            ),
+            changedPaths: changedPaths(before, current.entries),
           });
+          before = current.entries;
         }
         if (tip === null) {
           throw new MigrationError(
             'wrong_state',
-            `${view.view} has no versions`
+            `${pinned.view} has no versions`
           );
         }
-        views.push({ view: view.view, head: tip });
+        views.push({ view: pinned.view, head: tip });
       }
       if (state.state === 'verified') {
         await this.#transition(
@@ -510,21 +669,23 @@ export class Migrator {
   /**
    * Withdraws the trusted copy and hands authority back to the keyless
    * source, which the migration never changed. Allowed while no service
-   * history goes beyond what was migrated, so nothing is lost. The sealed
-   * content and revisions are deleted; the consent, evidence and state log
-   * stay as the record of what happened.
+   * history goes beyond what was migrated, so nothing is lost. It reads only
+   * the stored consent, whose pinned revisions say what was migrated, so a
+   * migration an older hub cut over rolls back too. The sealed content and
+   * revisions are deleted; the consent, evidence and state log stay as the
+   * record of what happened.
    */
   async rollback(authorization: Authorization): Promise<MigrationState> {
     const { tenant, repo } = this.#target(authorization, 'integrate', true);
     return this.#lock(tenant, repo, async () => {
-      const state = await this.#require(tenant, repo, authorization, [
-        'importing',
-        'verified',
-        'cutover',
-      ]);
-      const loaded = await this.#load(tenant, repo, state.consent, false);
-      for (const view of loaded.verified.views) {
-        await this.#tip(tenant, repo, view.view, view.history);
+      const { state, consent } = await this.#owned(
+        tenant,
+        repo,
+        authorization,
+        [...PENDING, 'cutover']
+      );
+      for (const pinned of consent.views) {
+        await this.#tip(tenant, repo, pinned.view, pinned.revisions);
       }
       for (const key of await this.#backend.list(trustedPrefix(tenant, repo))) {
         await this.#backend.delete(key);
@@ -544,20 +705,20 @@ export class Migrator {
    * A deterministic archive of the verified migration: the consent, every
    * original signed record and every migrated file. The same migration
    * always exports the same text, and `verifyArchive` checks it with no
-   * service at hand.
+   * service at hand. It is the one step that loads the whole evidence.
    */
   async export(authorization: Authorization): Promise<string> {
     const { tenant, repo } = this.#target(authorization, 'read', true);
     return this.#lock(tenant, repo, async () => {
-      const state = await this.#require(tenant, repo, authorization, [
+      const { state } = await this.#owned(tenant, repo, authorization, [
         'verified',
         'cutover',
       ]);
-      const loaded = await this.#load(tenant, repo, state.consent, true);
+      const loaded = await this.#load(tenant, repo, state.consent);
       const sizes = new Map<string, number>();
       const files: { path: string; contentId: string; data: string }[] = [];
       for (const file of loaded.verified.files) {
-        const bytes = await this.#open(tenant, repo, authorization, file);
+        const bytes = await this.#openFile(tenant, repo, authorization, file);
         if (bytes === undefined) {
           throw new MigrationError('incomplete', `${file.path} is not sealed`);
         }
@@ -663,7 +824,7 @@ export class Migrator {
         `${view} has no readable ${path} at version ${version}`
       );
     }
-    const bytes = await this.#open(tenant, repo, authorization, entry);
+    const bytes = await this.#openFile(tenant, repo, authorization, entry);
     if (bytes === undefined) {
       throw new MigrationError('incomplete', `${path} is not sealed`);
     }
@@ -778,14 +939,11 @@ export class Migrator {
     }
   }
 
-  // The newest state, which must be one of `allowed` and, unless `owned` is
-  // false, belong to a consent signed by the principal that is asking.
+  // The newest state, which must be one of `allowed`.
   async #require(
     tenant: string,
     repo: string,
-    authorization: Authorization,
-    allowed: readonly MigrationPhase[],
-    owned = true
+    allowed: readonly MigrationPhase[]
   ): Promise<MigrationState> {
     const state = await this.status(tenant, repo);
     if (state === null || !allowed.includes(state.state)) {
@@ -794,39 +952,376 @@ export class Migrator {
         `${repo} is ${state?.state ?? 'not being migrated'}; this step needs ${allowed.join(' or ')}`
       );
     }
-    if (owned) {
-      const loaded = await this.#load(tenant, repo, state.consent, false);
-      this.#owner(loaded.consent, authorization);
-    }
     return state;
   }
 
-  async #current(
+  // The newest state, which must be one of `allowed`, and its consent, which
+  // the principal that is asking must have signed. It reads the state and
+  // the stored consent and nothing else.
+  async #owned(
     tenant: string,
     repo: string,
     authorization: Authorization,
     allowed: readonly MigrationPhase[]
-  ): Promise<Loaded> {
-    const state = await this.#require(tenant, repo, authorization, allowed);
-    return this.#load(tenant, repo, state.consent, false);
+  ): Promise<{ state: MigrationState; consent: Consent }> {
+    const state = await this.#require(tenant, repo, allowed);
+    const consent = await this.#consent(tenant, repo, state.consent);
+    this.#owner(consent, authorization);
+    return { state, consent };
   }
 
+  // A consent stored by `openEvidence` or `begin`, decoded and checked.
+  async #consent(
+    tenant: string,
+    repo: string,
+    consentId: string
+  ): Promise<Consent> {
+    const bytes = await this.#backend.get(
+      consentKey(migratePrefix(tenant, repo), consentId)
+    );
+    if (bytes === undefined) {
+      throw new MigrationError(
+        'incomplete',
+        `the consent ${consentId} is missing`
+      );
+    }
+    return decodeConsent(decodeUtf8(bytes));
+  }
+
+  // The checks `openEvidence` and `begin` share before they accept a
+  // consent: nothing is cut over, a pending migration has the summary this
+  // hub keeps, and only the owner of the pending source may replace its
+  // consent. `fresh` is true when the consent is not the pending one, in
+  // which case it is stored here.
+  async #start(
+    tenant: string,
+    repo: string,
+    consent: Consent,
+    token: string
+  ): Promise<{ state: MigrationState | null; fresh: boolean }> {
+    const state = await this.status(tenant, repo);
+    if (state?.state === 'cutover') {
+      throw new MigrationError(
+        'wrong_state',
+        `${repo} is already cut over; roll it back before migrating again`
+      );
+    }
+    const base = migratePrefix(tenant, repo);
+    const pending = state !== null && PENDING.includes(state.state);
+    if (pending && state.state !== 'receiving') {
+      // A migration an older hub began has no summary to resume from.
+      await requireMeta(this.#backend, summaryPrefix(base, state.consent));
+    }
+    if (pending && state.consent !== consent.id) {
+      const current = (await this.#consent(tenant, repo, state.consent)).source;
+      if (
+        current.owner !== consent.source.owner ||
+        current.repo !== consent.source.repo
+      ) {
+        throw new MigrationError(
+          'wrong_state',
+          `${repo} is being migrated from ${current.repo} by ${current.owner}; that owner must roll it back first`
+        );
+      }
+    }
+    const fresh = !(pending && state.consent === consent.id);
+    if (fresh) {
+      await this.#writeFormat(tenant, repo);
+      await this.#create(consentKey(base, consent.id), utf8(token));
+    }
+    return { state, fresh };
+  }
+
+  // Checks every record of a part, then stores each one with, for an
+  // encrypted object, its ObjectRef, and marks it received under the
+  // consent. Nothing is stored unless every record passed.
+  async #add(
+    base: string,
+    consentId: string,
+    records: readonly EvidenceRecord[]
+  ): Promise<void> {
+    const part = await this.#checkPart(base, records);
+    const received = receivedPrefix(base, consentId);
+    for (const { record, ref } of part) {
+      const name = `${record.kind}/${record.key}`;
+      // The ObjectRef goes first and the marker last, so a record counts as
+      // received only once it and its ObjectRef are both stored.
+      if (ref !== undefined) {
+        await this.#create(
+          refKey(base, ref.id),
+          encodeRecord({ v: 1, ...ref })
+        );
+      }
+      await this.#create(
+        evidenceKey(base, name),
+        encodeRecord({ v: 1, ...record })
+      );
+      await this.#create(`${received}${name}`, new Uint8Array());
+    }
+  }
+
+  // Runs `checkRecord` on every record of a part, which also checks each is
+  // filed under the key its content gives it. An encrypted object's address
+  // covers its ciphertext but not the plaintext id it claims, so an object
+  // whose address was stored before must claim the plaintext id stored then,
+  // and two copies in one part must agree. The ObjectRef comes from the
+  // checked record itself, never from a reference the client sends.
+  async #checkPart(
+    base: string,
+    records: readonly EvidenceRecord[]
+  ): Promise<Checked[]> {
+    if (!Array.isArray(records)) invalid('an evidence part is not a list');
+    const claims = new Map<string, { plaintext: string; stored: boolean }>();
+    const out: Checked[] = [];
+    for (const record of records) {
+      const raw: unknown = record;
+      if (!isRecord(raw) || typeof raw.key !== 'string') {
+        invalid('an evidence record is malformed');
+      }
+      checkRecord(record);
+      if (record.kind !== 'object') {
+        out.push({ record });
+        continue;
+      }
+      const object = record.record as EncryptedObject;
+      let claim = claims.get(object.id);
+      if (claim === undefined) {
+        const known = await this.#storedRef(base, object.id);
+        claim = {
+          plaintext: known?.ref.plaintext_id ?? object.plaintext_id,
+          stored: known?.written ?? false,
+        };
+        claims.set(object.id, claim);
+      }
+      if (claim.plaintext !== object.plaintext_id) {
+        invalid(
+          `encrypted object ${object.id} was already received holding ${claim.plaintext}`
+        );
+      }
+      out.push({
+        record,
+        ...(claim.stored
+          ? {}
+          : { ref: { id: object.id, plaintext_id: object.plaintext_id } }),
+      });
+    }
+    return out;
+  }
+
+  // The ObjectRef stored for an object address, or one read from the object
+  // record an older hub stored without it. `written` says whether the
+  // ObjectRef itself is stored.
+  async #storedRef(
+    base: string,
+    id: string
+  ): Promise<{ ref: ObjectRef; written: boolean } | undefined> {
+    const ref = await this.#read<StoredRef>(refKey(base, id));
+    if (ref !== undefined) {
+      if (ref.v !== 1) unsupported('object reference version', ref.v);
+      return {
+        ref: { id: ref.id, plaintext_id: ref.plaintext_id },
+        written: true,
+      };
+    }
+    const stored = await this.#read<StoredEvidence>(
+      evidenceKey(base, `object/${id}`)
+    );
+    if (stored === undefined) return undefined;
+    if (stored.v !== 1) unsupported('evidence version', stored.v);
+    const value = stored.record;
+    if (!isRecord(value) || typeof value.plaintext_id !== 'string') {
+      invalid(`the stored encrypted object ${id} is malformed`);
+    }
+    return { ref: { id, plaintext_id: value.plaintext_id }, written: false };
+  }
+
+  // How many records a consent has received, counted a page of keys at a
+  // time so a large evidence set is never listed into memory at once.
+  async #received(base: string, consentId: string): Promise<number> {
+    let count = 0;
+    await this.#scan(receivedPrefix(base, consentId), () => {
+      count += 1;
+    });
+    return count;
+  }
+
+  // Every record received under a consent, as sorted `kind/key` names.
+  async #names(base: string, consentId: string): Promise<string[]> {
+    const prefix = receivedPrefix(base, consentId);
+    const names: string[] = [];
+    await this.#scan(prefix, (key) => {
+      names.push(key.slice(prefix.length));
+    });
+    return names.sort(byCodeUnit);
+  }
+
+  // The graph `checkGraph` reads, built from the records received under a
+  // consent as they were stored after `checkRecord` passed on them. Objects
+  // come from their stored ObjectRefs, so no ciphertext is read.
+  async #graph(base: string, names: readonly string[]): Promise<EvidenceGraph> {
+    const records: EvidenceRecord[] = [];
+    const objects: ObjectRef[] = [];
+    for (const name of names) {
+      const slash = name.indexOf('/');
+      const kind = name.slice(0, slash) as EvidenceKind;
+      const key = name.slice(slash + 1);
+      if (slash < 0 || !EVIDENCE_KINDS.includes(kind)) {
+        invalid(`received evidence ${name} has no kind`);
+      }
+      if (kind === 'object') {
+        const ref = await this.#read<StoredRef>(refKey(base, key));
+        if (ref === undefined) {
+          invalid(`the reference for encrypted object ${key} is missing`);
+        }
+        if (ref.v !== 1) unsupported('object reference version', ref.v);
+        if (ref.id !== key) {
+          invalid(`the reference stored for ${key} names ${ref.id}`);
+        }
+        objects.push({ id: ref.id, plaintext_id: ref.plaintext_id });
+        continue;
+      }
+      const stored = await this.#read<StoredEvidence>(evidenceKey(base, name));
+      if (stored === undefined) invalid(`evidence ${name} is missing`);
+      if (stored.v !== 1) unsupported('evidence version', stored.v);
+      if (stored.kind !== kind || stored.key !== key) {
+        invalid(`evidence ${name} is stored as ${stored.kind}/${stored.key}`);
+      }
+      records.push({ kind, key, record: stored.record });
+    }
+    return { ...fromRecords(records), objects };
+  }
+
+  // Checks the received evidence as a whole, then writes the index of every
+  // received record and the summary later steps read, and moves to
+  // `importing`. `prior` is the state it moves from.
+  async #finish(
+    tenant: string,
+    repo: string,
+    authorization: Authorization,
+    prior: MigrationState | null,
+    consent: Consent
+  ): Promise<Progress> {
+    const base = migratePrefix(tenant, repo);
+    const names = await this.#names(base, consent.id);
+    const verified = checkGraph(await this.#graph(base, names), consent);
+    const evidence = namesDigest(names);
+    const index: StoredIndex = {
+      v: 1,
+      consent: consent.id,
+      keys: names,
+      digest: evidence,
+    };
+    await this.#backend.put(indexKey(base, consent.id), encodeRecord(index));
+    await writeSummary(
+      this.#backend,
+      summaryPrefix(base, consent.id),
+      consent.id,
+      verified,
+      evidence
+    );
+    await this.#transition(
+      tenant,
+      repo,
+      prior,
+      'importing',
+      consent.id,
+      authorization
+    );
+    const sealed = await this.#sealed(tenant, repo);
+    return {
+      consent: consent.id,
+      files: verified.files.length,
+      missing: verified.files.filter(
+        (f) => !sealed.has(contentKey(tenant, repo, f))
+      ).length,
+    };
+  }
+
+  // Where a migration past its evidence step stands, from its summary.
+  async #progress(
+    tenant: string,
+    repo: string,
+    consentId: string
+  ): Promise<Progress> {
+    const prefix = summaryPrefix(migratePrefix(tenant, repo), consentId);
+    const meta = await requireMeta(this.#backend, prefix);
+    const missing = await this.#missing(tenant, repo, prefix, meta);
+    return { consent: consentId, files: meta.files, missing: missing.length };
+  }
+
+  // Checks that every record the index names is still stored and that the
+  // index is the one the summary was built from. A record lost from
+  // storage after it was checked fails here.
+  async #checkStored(
+    base: string,
+    consentId: string,
+    meta: SummaryMeta
+  ): Promise<void> {
+    const index = await this.#read<StoredIndex>(indexKey(base, consentId));
+    if (index === undefined) {
+      invalid(`the evidence index for ${consentId} is missing`);
+    }
+    if (index.v !== 1) unsupported('evidence index version', index.v);
+    if (
+      index.consent !== consentId ||
+      index.digest !== meta.evidence ||
+      namesDigest(index.keys) !== index.digest
+    ) {
+      invalid('the stored evidence no longer matches its index');
+    }
+    const wanted = new Set(index.keys);
+    const prefix = `${base}evidence/`;
+    await this.#scan(prefix, (key) => {
+      wanted.delete(key.slice(prefix.length));
+    });
+    for (const name of wanted) invalid(`evidence ${name} is missing`);
+  }
+
+  // Every sealed content key of a repository.
+  async #sealed(tenant: string, repo: string): Promise<Set<string>> {
+    return new Set(
+      await this.#backend.list(`${trustedPrefix(tenant, repo)}content/`)
+    );
+  }
+
+  // Files the summary names that are not sealed yet, sorted, at most
+  // `limit`. It reads the file chunks in order and stops at `limit`.
   async #missing(
     tenant: string,
     repo: string,
-    loaded: Loaded
+    prefix: string,
+    meta: SummaryMeta,
+    limit = Number.POSITIVE_INFINITY
   ): Promise<FileRef[]> {
-    const present = new Set(
-      await this.#backend.list(`${trustedPrefix(tenant, repo)}content/`)
-    );
-    return loaded.verified.files
-      .filter((f) => !present.has(contentKey(tenant, repo, f)))
-      .map((f) => ({ path: f.path, contentId: f.contentId }));
+    const sealed = await this.#sealed(tenant, repo);
+    const out: FileRef[] = [];
+    for (let index = 0; index < meta.chunks.length; index++) {
+      for (const file of await readChunk(this.#backend, prefix, index)) {
+        if (sealed.has(contentKey(tenant, repo, file))) continue;
+        out.push({ path: file.path, contentId: file.contentId });
+        if (out.length >= limit) return out;
+      }
+    }
+    return out;
+  }
+
+  // Visits every key under `prefix` a page at a time.
+  async #scan(prefix: string, visit: (key: string) => void): Promise<void> {
+    const scan = await this.#backend.openScan(prefix);
+    try {
+      while (true) {
+        const page = await scan.read(SCAN_PAGE);
+        for (const key of page.keys) visit(key);
+        if (page.done) return;
+      }
+    } finally {
+      await scan.close();
+    }
   }
 
   // Opens one sealed file and checks it is the content the owner signed.
   // Undefined when the file was never sealed.
-  async #open(
+  async #openFile(
     tenant: string,
     repo: string,
     authorization: Authorization,
@@ -857,19 +1352,18 @@ export class Migrator {
     return bytes;
   }
 
-  // The service head of a view, checked against the migrated history: it is
-  // either absent or exactly the record for one migrated version. Anything
-  // else means history was built on the trusted copy.
+  // The service head of a view, checked against the revisions the owner
+  // pinned: it is either absent or exactly the record for one migrated
+  // version. Anything else means history was built on the trusted copy.
   async #tip(
     tenant: string,
     repo: string,
     view: string,
-    history: VerifiedEvidence['views'][number]['history']
+    revisions: readonly string[]
   ): Promise<ServiceHeadRecord | null> {
     const tip = await this.#authority.head(tenant, repo, view);
     if (tip === null) return null;
-    const planned = history[tip.version];
-    if (planned === undefined || planned.revision !== tip.revision) {
+    if (revisions[tip.version] !== tip.revision) {
       throw new MigrationError(
         'diverged',
         `${view} has trusted history beyond what was migrated (version ${tip.version})`
@@ -886,7 +1380,7 @@ export class Migrator {
     view: string
   ): Promise<{ tenant: string; repo: string; head: ServiceHeadRecord }> {
     const { tenant, repo } = this.#target(authorization, 'read', false);
-    await this.#require(tenant, repo, authorization, ['cutover'], false);
+    await this.#require(tenant, repo, ['cutover']);
     const head = await this.#authority.head(tenant, repo, view);
     if (head === null) {
       throw new MigrationError('wrong_state', `${view} has no trusted history`);
@@ -978,83 +1472,47 @@ export class Migrator {
     return revision.entries.map(([path, contentId]) => ({ path, contentId }));
   }
 
-  #index(
-    token: string,
-    consent: Consent,
-    records: readonly EvidenceRecord[],
-    verified: VerifiedEvidence
-  ): Loaded {
+  // Loads a consent and its whole evidence from storage and checks it all
+  // again. Only `export` uses it, because an archive holds every record.
+  async #load(
+    tenant: string,
+    repo: string,
+    consentId: string
+  ): Promise<Loaded> {
+    const base = migratePrefix(tenant, repo);
+    const tokenBytes = await this.#backend.get(consentKey(base, consentId));
+    const index = await this.#read<StoredIndex>(indexKey(base, consentId));
+    if (tokenBytes === undefined || index === undefined) {
+      throw new MigrationError(
+        'incomplete',
+        `the consent or evidence index for ${consentId} is missing`
+      );
+    }
+    if (index.v !== 1) unsupported('evidence index version', index.v);
+    const token = decodeUtf8(tokenBytes);
+    const consent = decodeConsent(token);
+    const records: EvidenceRecord[] = [];
+    for (const name of index.keys) {
+      const stored = await this.#read<StoredEvidence>(evidenceKey(base, name));
+      if (stored === undefined) invalid(`evidence ${name} is missing`);
+      if (stored.v !== 1) unsupported('evidence version', stored.v);
+      records.push({
+        kind: stored.kind,
+        key: stored.key,
+        record: stored.record,
+      });
+    }
+    const evidence = fromRecords(records);
+    const recomputed = evidenceRecords(evidence);
+    if (evidenceDigest(recomputed) !== index.digest) {
+      invalid('the stored evidence no longer matches its index');
+    }
     return {
       token,
       consent,
-      records,
-      verified,
-      needed: new Set(verified.files.map(fileKey)),
+      records: recomputed,
+      verified: verifyEvidence(evidence, consent),
     };
-  }
-
-  // Loads a consent and its evidence from storage and checks them again.
-  // `fresh` skips the cache, so verification and export read what is stored.
-  #load(
-    tenant: string,
-    repo: string,
-    consentId: string,
-    fresh: boolean
-  ): Promise<Loaded> {
-    const cacheKey = `${tenant}\n${repo}\n${consentId}`;
-    const cached = this.#loaded.get(cacheKey);
-    if (cached !== undefined && !fresh) return cached;
-    const pending = (async () => {
-      const base = migratePrefix(tenant, repo);
-      const tokenBytes = await this.#backend.get(`${base}consent/${consentId}`);
-      const index = await this.#read<StoredIndex>(`${base}index/${consentId}`);
-      if (tokenBytes === undefined || index === undefined) {
-        throw new MigrationError(
-          'incomplete',
-          `the consent or evidence index for ${consentId} is missing`
-        );
-      }
-      if (index.v !== 1) unsupported('evidence index version', index.v);
-      const token = decodeUtf8(tokenBytes);
-      const consent = decodeConsent(token);
-      const records: EvidenceRecord[] = [];
-      for (const name of index.keys) {
-        const stored = await this.#read<EvidenceRecord & { v: number }>(
-          `${base}evidence/${name}`
-        );
-        if (stored === undefined) {
-          throw new MigrationError(
-            'invalid_evidence',
-            `evidence ${name} is missing`
-          );
-        }
-        if (stored.v !== 1) unsupported('evidence version', stored.v);
-        records.push({
-          kind: stored.kind,
-          key: stored.key,
-          record: stored.record,
-        });
-      }
-      const evidence = fromRecords(records);
-      const recomputed = evidenceRecords(evidence);
-      if (evidenceDigest(recomputed) !== index.digest) {
-        throw new MigrationError(
-          'invalid_evidence',
-          'the stored evidence no longer matches its index'
-        );
-      }
-      return this.#index(
-        token,
-        consent,
-        recomputed,
-        verifyEvidence(evidence, consent)
-      );
-    })();
-    this.#loaded.set(cacheKey, pending);
-    pending.catch(() => {
-      if (this.#loaded.get(cacheKey) === pending) this.#loaded.delete(cacheKey);
-    });
-    return pending;
   }
 
   async #writeFormat(tenant: string, repo: string): Promise<void> {
@@ -1108,17 +1566,8 @@ export class Migrator {
     return state;
   }
 
-  async #read<T>(key: string): Promise<T | undefined> {
-    const bytes = await this.#backend.get(key);
-    if (bytes === undefined) return undefined;
-    try {
-      return decodeRecord(bytes) as T;
-    } catch {
-      throw new MigrationError(
-        'malformed',
-        `the record at ${key} does not decode`
-      );
-    }
+  #read<T>(key: string): Promise<T | undefined> {
+    return readRecord<T>(this.#backend, key);
   }
 
   // Content-addressed records are written once; a second write of the same

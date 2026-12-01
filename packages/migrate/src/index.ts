@@ -45,6 +45,7 @@ export type { Entry, Version } from './history';
 export { ARCHIVE_FORMAT, Migrator, TRUSTED_FORMAT } from './migrator';
 export type {
   Cutover,
+  EvidenceProgress,
   FileChange,
   FileRef,
   FileUpload,

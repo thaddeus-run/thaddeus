@@ -40,10 +40,12 @@ export interface Report {
 
 /** The digest of an evidence set: every record's kind and content key, sorted. */
 export function evidenceDigest(records: readonly EvidenceRecord[]): string {
-  return digest(
-    'thaddeus.migrate.evidence-index.v1',
-    JSON.stringify(records.map((r) => `${r.kind}/${r.key}`))
-  );
+  return namesDigest(records.map((r) => `${r.kind}/${r.key}`));
+}
+
+/** `evidenceDigest` of records named `kind/key`, already sorted. */
+export function namesDigest(names: readonly string[]): string {
+  return digest('thaddeus.migrate.evidence-index.v1', JSON.stringify(names));
 }
 
 /** Builds the deterministic report from checked evidence and file sizes. */
@@ -53,13 +55,42 @@ export function buildReport(
   sizes: ReadonlyMap<string, number>,
   evidence: string
 ): Report {
-  const inventory: [string, string, number][] = [];
+  return reportFrom(
+    consent,
+    verified.views.map((view) => ({
+      view: view.view,
+      versions: view.history.map((v) => ({
+        version: v.version,
+        head: v.head,
+        revision: v.revision,
+        files: v.entries.length,
+      })),
+    })),
+    verified.files.map((file) => [
+      file.path,
+      file.contentId,
+      sizes.get(`${file.path}\0${file.contentId}`) ?? -1,
+    ]),
+    evidence
+  );
+}
+
+/**
+ * The same report from its parts: each view's versions and every (path,
+ * content id, size), sorted. A migration builds it from its stored summary
+ * without the evidence at hand, and gets the report `buildReport` gives.
+ */
+export function reportFrom(
+  consent: Consent,
+  views: readonly {
+    readonly view: string;
+    readonly versions: readonly ReportVersion[];
+  }[],
+  inventory: readonly (readonly [string, string, number])[],
+  evidence: string
+): Report {
   let bytes = 0;
-  for (const file of verified.files) {
-    const size = sizes.get(`${file.path}\0${file.contentId}`) ?? -1;
-    inventory.push([file.path, file.contentId, size]);
-    bytes += size;
-  }
+  for (const [, , size] of inventory) bytes += size;
   return {
     format: REPORT_FORMAT,
     consent: consent.id,
@@ -69,16 +100,16 @@ export function buildReport(
       tenant: consent.tenant,
       repo: consent.repo,
     },
-    views: verified.views.map((view) => ({
+    views: views.map((view) => ({
       view: view.view,
-      versions: view.history.map((v) => ({
+      versions: view.versions.map((v) => ({
         version: v.version,
         head: v.head,
         revision: v.revision,
-        files: v.entries.length,
+        files: v.files,
       })),
     })),
-    files: verified.files.length,
+    files: inventory.length,
     bytes,
     inventory: digest(
       'thaddeus.migrate.inventory.v1',
