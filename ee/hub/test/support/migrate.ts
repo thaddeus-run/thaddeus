@@ -1,6 +1,7 @@
 import type { Identity } from '@thaddeus.run/identity';
 import {
   type Cutover,
+  EVIDENCE_PART_BYTES,
   type EvidenceRecord,
   PATCH_FILES,
   type Progress,
@@ -36,8 +37,8 @@ export interface StepOptions {
   // evidence parts or half the uploads, or after one patch or one verified
   // file.
   readonly stop?: Stop;
-  // The most encoded bytes one evidence part holds; 8 MiB, as the CLI
-  // sends, unless a test wants several small parts.
+  // The most encoded bytes one evidence part holds; EVIDENCE_PART_BYTES
+  // unless a test wants several small parts.
   readonly partBytes?: number;
 }
 
@@ -49,19 +50,23 @@ export interface StepRun {
 }
 
 /**
- * Splits evidence records into parts of at most `partBytes` encoded bytes,
- * in order. A record larger than that goes in a part of its own.
+ * Splits evidence records into parts of at most `partBytes` bytes once
+ * encoded as one record list, in order. A record larger than that goes in a
+ * part of its own.
  */
 export function evidenceParts(
   records: readonly EvidenceRecord[],
   partBytes: number
 ): EvidenceRecord[][] {
+  // Each record encoded alone carries the record wrapper, which is more
+  // than the comma it costs in a list; the list's own wrapper fits in 64.
+  const budget = partBytes - 64;
   const parts: EvidenceRecord[][] = [];
   let part: EvidenceRecord[] = [];
   let bytes = 0;
   for (const record of records) {
     const size = encodeRecord(record).byteLength;
-    if (part.length > 0 && bytes + size > partBytes) {
+    if (part.length > 0 && bytes + size > budget) {
       parts.push(part);
       part = [];
       bytes = 0;
@@ -95,7 +100,7 @@ export async function migrateSteps(
   if (stop === 'open') return stopped();
   const parts = evidenceParts(
     evidenceRecords(read.evidence),
-    options.partBytes ?? 8 * 1024 * 1024
+    options.partBytes ?? EVIDENCE_PART_BYTES
   );
   const sent =
     stop === 'evidence' ? parts.slice(0, Math.ceil(parts.length / 2)) : parts;

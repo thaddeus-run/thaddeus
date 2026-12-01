@@ -1,6 +1,10 @@
 import { proveAction } from '@thaddeus.run/authority';
 import { Identity, ready } from '@thaddeus.run/identity';
-import type { EvidenceRecord } from '@thaddeus.run/migrate';
+import {
+  EVIDENCE_PART_BYTES,
+  type EvidenceRecord,
+  MISSING_LIMIT,
+} from '@thaddeus.run/migrate';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import postgres from 'postgres';
@@ -24,7 +28,7 @@ import {
   tenantIdOf,
   userIdOf,
 } from './support/hub';
-import { evidenceParts } from './support/migrate';
+import { evidenceParts, migrateSteps } from './support/migrate';
 import {
   evidenceRecords,
   type Keyless,
@@ -270,7 +274,7 @@ describe('signed migration routes', () => {
     expect(await migration.status()).toBeNull();
   });
 
-  test('an evidence part over 32 MiB is refused with 413', async () => {
+  test('an evidence part over 8 MiB is refused with 413', async () => {
     // The hub answers before reading the whole body and the connection
     // closes, so this client keeps its own connections out of the pool the
     // later tests reuse.
@@ -291,15 +295,90 @@ describe('signed migration routes', () => {
       { kind: 'op', key: 'padding', record: 'x'.repeat(size) },
     ];
     // Just under the bound, a part reaches the migrator, which refuses the
-    // record itself. Passed to the tenant object whole instead of as a
-    // stream, it would fail with a 500.
+    // record itself.
     expect(
-      await refusedWith(migration.evidence(padded(31 * 1024 * 1024)))
+      await refusedWith(migration.evidence(padded(EVIDENCE_PART_BYTES - 4096)))
     ).toBe('400 invalid_evidence');
     expect(
-      await refusedWith(migration.evidence(padded(33 * 1024 * 1024)))
+      await refusedWith(migration.evidence(padded(EVIDENCE_PART_BYTES)))
     ).toBe('413 too_large');
   });
+
+  test('an upload of several files, and of one large file alone, stores them', async () => {
+    // 5 MiB is about the largest file whose evidence fits one 8 MiB part:
+    // the encrypted object travels in base64.
+    const large = 'L'.repeat(5 * 1024 * 1024);
+    const bulk = await sourceRepo(
+      aliceKey,
+      'acme/bulk',
+      [
+        {
+          'a.txt': 'a\n',
+          'b.bin': 'b\0\x01\n',
+          'c.txt': 'c\n',
+          'large.txt': large,
+        },
+      ],
+      { maxRequestBodyBytes: 64 * 1024 * 1024 }
+    );
+    const hub = new HubClient(dev.base, aliceKey);
+    const service = await hub.prepare(at('bulk'), {
+      server: bulk.url,
+      repo: 'acme/bulk',
+    });
+    const token = await hub.issue(at('bulk'), service);
+    const migration = hub.migration(at('bulk'), token, service);
+    const read = await readSource(bulk, aliceKey, 'acme/bulk');
+    const consent = read.consent(aliceKey, {
+      service,
+      tenant: orgId,
+      repo: 'bulk',
+    });
+    await migrateSteps(migration, read, aliceKey, consent, { stop: 'finish' });
+    // A limit lowers the page and says more remain; one over MISSING_LIMIT
+    // is cut to it, not refused.
+    const first = await migration.missingPage(2);
+    expect(first.files).toHaveLength(2);
+    expect(first.more).toBe(true);
+    const all = await migration.missingPage(MISSING_LIMIT + 1);
+    expect(all.files.map((f) => f.path)).toEqual([
+      'a.txt',
+      'b.bin',
+      'c.txt',
+      'large.txt',
+    ]);
+    expect(all.more).toBe(false);
+    const upload = async (files: typeof all.files) =>
+      Promise.all(
+        files.map(async (f) => ({
+          ...f,
+          bytes: await read.plaintext(aliceKey, f),
+        }))
+      );
+    // The migrator hashes every file's bytes, so a file cut at the wrong
+    // offset would be refused as content_mismatch.
+    const small = await upload(all.files.slice(0, 3));
+    expect(await migration.putMany(small)).toEqual({ stored: 3, present: 0 });
+    expect(await migration.putMany(small)).toEqual({ stored: 0, present: 3 });
+    const alone = await upload(all.files.slice(3));
+    expect(alone.map((f) => f.bytes.byteLength)).toEqual([large.length]);
+    expect(await migration.putMany(alone)).toEqual({ stored: 1, present: 0 });
+    expect(await migration.missingPage()).toEqual({ files: [], more: false });
+    // A file of exactly 16 MiB passes the body bound and the framing and
+    // reaches the migrator, which hashes it: these bytes are not a.txt's.
+    const [a] = all.files;
+    expect(
+      await refusedWith(
+        migration.putMany([
+          {
+            path: 'a.txt',
+            contentId: a?.contentId ?? '',
+            bytes: new Uint8Array(16 * 1024 * 1024),
+          },
+        ])
+      )
+    ).toBe('403 content_mismatch');
+  }, 120_000);
 
   test('patches without a read proof is refused', async () => {
     const hub = new HubClient(dev.base, aliceKey);
@@ -474,9 +553,8 @@ describe('signed migration routes', () => {
   });
 
   test('an upload of a file over 16 MiB is refused with 413', async () => {
-    // One file may be up to 16 MiB; its upload body, about 21 MiB with the
-    // bytes in base64, is under the 32 MiB bound, so the tenant object
-    // refuses it.
+    // One file may be up to 16 MiB. This body is under the 17 MiB bound on
+    // an upload, so the tenant object reads the header and refuses it.
     const hub = new HubClient(dev.base, aliceKey);
     const service = await hub.prepare(at('web2'), {
       server: source.url,

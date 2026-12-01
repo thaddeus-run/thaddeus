@@ -6,10 +6,16 @@ import type {
   Scope,
 } from '@thaddeus.run/authority';
 import type { HeadRecord } from '@thaddeus.run/log';
+import { EVIDENCE_PART_BYTES } from '@thaddeus.run/migrate';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { and, eq, isNotNull, isNull, or } from 'drizzle-orm';
 
-import { type Outcome, type Signed, tenantOf } from '../trusted/client';
+import {
+  type Outcome,
+  type Signed,
+  tenantOf,
+  UPLOAD_LIMIT,
+} from '../trusted/client';
 import type { ReadProof } from '../trusted/tenant-object';
 import { db, hubEnv } from './context';
 import { linkedKeys, members, repositories } from './db/schema';
@@ -41,8 +47,8 @@ import {
 const ALL_SCOPES: Scope[] = ['edit', 'execute', 'integrate', 'read', 'review'];
 // A repository name inside an organization.
 const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
-// Every step body: an evidence part, a batch of files, or less. The tenant
-// object refuses a single file over PUT_LIMIT inside a batch.
+// The body of any other step. An evidence part is at most
+// EVIDENCE_PART_BYTES and an upload at most UPLOAD_LIMIT.
 const BODY_LIMIT = 32 * 1024 * 1024;
 // How far the clock of a resolve or prepare request may be from ours.
 const SIGNED_BODY_SKEW_MS = 5 * 60 * 1000;
@@ -325,6 +331,13 @@ async function cliTooOld(request: Request): Promise<Response> {
   );
 }
 
+// The most bytes a step's body may hold before it is refused with 413.
+function bodyLimit(step: string): number {
+  if (step === 'evidence') return EVIDENCE_PART_BYTES;
+  if (step === 'upload') return UPLOAD_LIMIT;
+  return BODY_LIMIT;
+}
+
 // The `limit` query a sliced step takes: a positive whole number. Undefined
 // when it is absent and the step does not need one.
 function limitOf(url: URL, required: boolean): number | undefined {
@@ -408,7 +421,7 @@ export async function migrateStep(
   if (RETIRED_STEPS.has(step)) return cliTooOld(request);
   const scope = STEPS[step];
   if (scope === undefined) throw new HubError(404, 'not_found', 'not found');
-  const body = await boundedBody(request, BODY_LIMIT);
+  const body = await boundedBody(request, bodyLimit(step));
   const url = new URL(request.url);
   const { token, proof } = signedHeaders(request);
   const action: Action = {
@@ -432,8 +445,8 @@ export async function migrateStep(
       }
       return answer(await tenant.migrateOpen(signed, consent), org);
     }
-    // As streams: a part or a batch can be up to 32 MiB, as large as the
-    // most Workers RPC passes as one value.
+    // As streams, which the tenant object reads itself, never one RPC
+    // value.
     case 'evidence':
       return answer(
         await tenant.migrateEvidence(signed, new Blob([body]).stream()),

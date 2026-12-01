@@ -134,6 +134,34 @@ async function refusal(res: Response): Promise<HubRefusal> {
   }
 }
 
+/**
+ * Frames a batch of files as one upload body: a 4-byte big-endian header
+ * length, the header, a store record listing `{ path, contentId, length }`
+ * for each file, then the files' bytes back to back in that order. The hub
+ * reads it in ee/hub/src/trusted/tenant-object.ts (uploadFiles); change both
+ * together.
+ */
+export function uploadBody(files: readonly FileUpload[]): Uint8Array {
+  const header = encodeRecord(
+    files.map((f) => ({
+      path: f.path,
+      contentId: f.contentId,
+      length: f.bytes.byteLength,
+    }))
+  );
+  let size = 4 + header.byteLength;
+  for (const f of files) size += f.bytes.byteLength;
+  const body = new Uint8Array(size);
+  new DataView(body.buffer).setUint32(0, header.byteLength);
+  body.set(header, 4);
+  let offset = 4 + header.byteLength;
+  for (const f of files) {
+    body.set(f.bytes, offset);
+    offset += f.bytes.byteLength;
+  }
+  return body;
+}
+
 export interface LinkStart {
   readonly deviceCode: string;
   readonly userCode: string;
@@ -437,7 +465,10 @@ export class HubMigration implements MigrationTarget {
     return this.#step('open', 'edit', encodeRecord({ consent }));
   }
 
-  /** Sends one part of the evidence, as a record list. */
+  /**
+   * Sends one part of the evidence, as a record list. The hub refuses a
+   * part over EVIDENCE_PART_BYTES encoded.
+   */
   evidence(records: readonly EvidenceRecord[]): Promise<EvidenceProgress> {
     return this.#step('evidence', 'edit', encodeRecord(records));
   }
@@ -447,8 +478,11 @@ export class HubMigration implements MigrationTarget {
     return this.#step('finish', 'edit');
   }
 
-  /** Files the hub still lacks, sorted; at most `limit` when given. */
-  missing(limit?: number): Promise<FileRef[]> {
+  /**
+   * Files the hub still lacks, sorted: at most MISSING_LIMIT, or `limit`
+   * when it is lower, and whether more remain after them.
+   */
+  missingPage(limit?: number): Promise<{ files: FileRef[]; more: boolean }> {
     return this.#step(
       'missing',
       'edit',
@@ -457,21 +491,16 @@ export class HubMigration implements MigrationTarget {
     );
   }
 
-  /** Uploads a batch of decrypted files, as a record list. */
+  /** The files of `missingPage`. */
+  async missing(limit?: number): Promise<FileRef[]> {
+    return (await this.missingPage(limit)).files;
+  }
+
+  /** Uploads a batch of decrypted files, framed by `uploadBody`. */
   putMany(
     files: readonly FileUpload[]
   ): Promise<{ stored: number; present: number }> {
-    return this.#step(
-      'upload',
-      'edit',
-      encodeRecord(
-        files.map((f) => ({
-          path: f.path,
-          contentId: f.contentId,
-          bytes: f.bytes,
-        }))
-      )
-    );
+    return this.#step('upload', 'edit', uploadBody(files));
   }
 
   /**

@@ -346,6 +346,18 @@ export const BATCH_FILES = 200;
  */
 export const BATCH_BYTES: number = 8 * 1024 * 1024;
 
+/**
+ * The most files a host lists in one answer to `missing`, whatever limit is
+ * asked. A client uploads them and asks again until the list is empty.
+ */
+export const MISSING_LIMIT = 5_000;
+
+/**
+ * The most bytes of one evidence part as a host receives it: the part's
+ * records encoded as one store record list.
+ */
+export const EVIDENCE_PART_BYTES: number = 8 * 1024 * 1024;
+
 /** The most files one `verifyNext` slice opens; a larger limit is cut to it. */
 export const VERIFY_FILES = 500;
 

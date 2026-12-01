@@ -25,6 +25,7 @@ import {
   type MigratedVersion,
   type MigrationState,
   Migrator,
+  MISSING_LIMIT,
   type PatchProgress,
   type Progress,
   type StoredFilePatch,
@@ -35,7 +36,7 @@ import { decodeRecord } from '@thaddeus.run/store';
 import { DurableObject } from 'cloudflare:workers';
 
 import type { HubEnv } from '../env';
-import { type Outcome, type Signed, TrustedError } from './client';
+import { type Outcome, PUT_LIMIT, type Signed, TrustedError } from './client';
 import { DurableBackend } from './durable-backend';
 import { rootKey, serviceSigner } from './keys';
 
@@ -92,9 +93,6 @@ const STEP_SCOPE: Record<string, Scope> = {
   status: 'read',
 };
 
-/** The most bytes one uploaded file may hold. */
-export const PUT_LIMIT = 16 * 1024 * 1024;
-
 /**
  * The second proof a patches request carries: a read action over the whole
  * repository, for the same request and the same credential as its edit
@@ -103,6 +101,15 @@ export const PUT_LIMIT = 16 * 1024 * 1024;
 export interface ReadProof {
   readonly action: Action;
   readonly proof: Proof;
+}
+
+/**
+ * One answer to `missing`: at most MISSING_LIMIT files, and whether more
+ * are missing after them.
+ */
+export interface MissingPage {
+  readonly files: FileRef[];
+  readonly more: boolean;
 }
 
 /**
@@ -241,9 +248,8 @@ export class TenantObject extends DurableObject<HubEnv> {
     return this.#step(signed, 'open', (m, a) => m.openEvidence(a, consent));
   }
 
-  // The evidence and upload bodies arrive as byte streams and are decoded
-  // here: a part can be up to 32 MiB, as large as the most Workers RPC passes
-  // as one value.
+  // The evidence and upload bodies arrive as byte streams and are read here,
+  // so the route never passes one as a single RPC value.
   async migrateEvidence(
     signed: Signed,
     body: ReadableStream<Uint8Array>
@@ -257,37 +263,31 @@ export class TenantObject extends DurableObject<HubEnv> {
     return this.#step(signed, 'finish', (m, a) => m.finishEvidence(a));
   }
 
+  // At most MISSING_LIMIT files, or `limit` when it is lower. Asking the
+  // migrator for one more says whether more remain.
   async migrateMissing(
     signed: Signed,
     limit?: number
-  ): Promise<Outcome<FileRef[]>> {
-    return this.#step(signed, 'missing', (m, a) => m.missing(a, limit));
+  ): Promise<Outcome<MissingPage>> {
+    return this.#step(signed, 'missing', async (m, a) => {
+      const most = Math.min(limit ?? MISSING_LIMIT, MISSING_LIMIT);
+      const files = await m.missing(a, most + 1);
+      return { files: files.slice(0, most), more: files.length > most };
+    });
   }
 
-  // The body is a record list of { path, contentId, bytes }. A file over
-  // PUT_LIMIT is refused before the migrator sees the batch.
+  // The body is framed by uploadFiles. A file over PUT_LIMIT is refused
+  // before the migrator sees the batch.
   async migrateUpload(
     signed: Signed,
     body: ReadableStream<Uint8Array>
   ): Promise<Outcome<{ stored: number; present: number }>> {
-    return this.#step(signed, 'upload', async (m, a) => {
-      const files = await decodeBody(body);
-      if (!Array.isArray(files)) {
-        throw new TrustedError('malformed', 'an upload is a list of files');
-      }
-      for (const file of files as Partial<FileUpload>[]) {
-        if (
-          file?.bytes instanceof Uint8Array &&
-          file.bytes.byteLength > PUT_LIMIT
-        ) {
-          throw new TrustedError(
-            'too_large',
-            `${String(file.path)} is over ${PUT_LIMIT} bytes`
-          );
-        }
-      }
-      return m.putMany(a, files as FileUpload[]);
-    });
+    return this.#step(signed, 'upload', async (m, a) =>
+      m.putMany(
+        a,
+        uploadFiles(new Uint8Array(await new Response(body).arrayBuffer()))
+      )
+    );
   }
 
   // Builds patches under two authorizations from one credential: the
@@ -694,6 +694,64 @@ async function decodeBody(body: ReadableStream<Uint8Array>): Promise<unknown> {
   } catch {
     throw new TrustedError('malformed', 'the body is not a store record');
   }
+}
+
+/**
+ * Splits an upload body into its files. The body is a 4-byte big-endian
+ * header length, the header, a store record listing `{ path, contentId,
+ * length }` for each file, then the files' bytes back to back in that
+ * order. Each file's bytes are a view into the body, not a copy, so a
+ * 16 MiB file costs its 16 MiB once. packages/cli/src/hub-client.ts frames
+ * it; change both together.
+ */
+function uploadFiles(body: Uint8Array): FileUpload[] {
+  function malformed(why: string): never {
+    throw new TrustedError('malformed', `the upload body ${why}`);
+  }
+  if (body.byteLength < 4) malformed('has no header length');
+  const headerLength = new DataView(
+    body.buffer,
+    body.byteOffset,
+    body.byteLength
+  ).getUint32(0);
+  let offset = 4 + headerLength;
+  if (offset > body.byteLength) malformed('ends inside its header');
+  let header: unknown;
+  try {
+    header = decodeRecord(body.subarray(4, offset));
+  } catch {
+    malformed('has a header that is not a store record');
+  }
+  if (!Array.isArray(header)) malformed('header is not a list');
+  const files: FileUpload[] = [];
+  for (const entry of header as Partial<{
+    path: unknown;
+    contentId: unknown;
+    length: unknown;
+  }>[]) {
+    const { path, contentId, length } = entry ?? {};
+    if (
+      typeof path !== 'string' ||
+      typeof contentId !== 'string' ||
+      typeof length !== 'number' ||
+      !Number.isSafeInteger(length) ||
+      length < 0
+    ) {
+      malformed('header lists a file without path, contentId and length');
+    }
+    if (length > PUT_LIMIT) {
+      throw new TrustedError('too_large', `${path} is over ${PUT_LIMIT} bytes`);
+    }
+    if (offset + length > body.byteLength) malformed('ends inside a file');
+    files.push({
+      path,
+      contentId,
+      bytes: body.subarray(offset, offset + length),
+    });
+    offset += length;
+  }
+  if (offset !== body.byteLength) malformed('has bytes after its last file');
+  return files;
 }
 
 // Deterministic test bytes, so the test can hash the same content itself.
