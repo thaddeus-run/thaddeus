@@ -50,6 +50,13 @@ and [ADR 0006](adr/0006-the-service-records-actors-may-sign.md) hold the
 details. Revocation is single-node until
 [THA-83](https://linear.app/thaddeus-run/issue/THA-83).
 
+ThadHub (`ee/hub`) runs that authority in one Durable Object per organization.
+The people who operate ThadHub can read every repository in it and remain
+trusted. [ThadHub's trust boundary](thadhub-trust-boundary.md) lists who else
+can read code, what each store holds and what one leaked piece gives away;
+[THA-91](https://linear.app/thaddeus-run/issue/THA-91) checked it against a
+running ThadHub.
+
 The `@thaddeus.run/migrate` package implements the migration contract in section
 8 as a library, again without server routes. The
 [THA-151 design](superpowers/specs/2026-11-06-tha-151-repository-migration-design.md)

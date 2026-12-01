@@ -3,7 +3,7 @@ import { count, eq } from 'drizzle-orm';
 
 import type { HubEnv } from '../env';
 import { rootKey } from '../trusted/keys';
-import type { BackendProbe } from '../trusted/tenant-object';
+import { type BackendProbe, contains } from '../trusted/tenant-object';
 import { authorizeWeb } from './authorize';
 import { db } from './context';
 import { linkedKeys, members, organizations, user, webKeys } from './db/schema';
@@ -161,7 +161,14 @@ export async function testHook(
       TrustedMethod,
       (...a: unknown[]) => Promise<unknown>
     >;
-    return Response.json(await stub[op as TrustedMethod](...args));
+    // File bytes come back as { $u8: base64 }, as store records carry them.
+    const body = JSON.stringify(
+      await stub[op as TrustedMethod](...args),
+      (_k, v: unknown) => (v instanceof Uint8Array ? { $u8: base64(v) } : v)
+    );
+    return new Response(body, {
+      headers: { 'content-type': 'application/json' },
+    });
   }
 
   // Any backend operation, as JSON in and out.
@@ -193,6 +200,9 @@ const TRUSTED_METHODS = [
   'issue',
   'revoke',
   'whoCan',
+  // Reads, so a test can act as a worker that holds its own credential.
+  'tree',
+  'read',
 ] as const;
 type TrustedMethod = (typeof TRUSTED_METHODS)[number];
 
@@ -306,14 +316,10 @@ async function webKeyHook(
   return { error: `unknown web key hook ${op}` };
 }
 
-function contains(haystack: Uint8Array, needle: Uint8Array): boolean {
-  outer: for (let i = 0; i + needle.length <= haystack.length; i++) {
-    for (let j = 0; j < needle.length; j++) {
-      if (haystack[i + j] !== needle[j]) continue outer;
-    }
-    return true;
-  }
-  return false;
+function base64(bytes: Uint8Array): string {
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary);
 }
 
 function unknown(): Response {

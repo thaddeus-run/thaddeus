@@ -78,6 +78,26 @@ function record(value: unknown, status = 200): Response {
   });
 }
 
+// Decodes a body sent as a store record holding an object. Anything else is
+// refused with 400 here, before it reaches a tenant object, instead of
+// failing as a 500.
+function decodeBody<T>(bytes: Uint8Array): Partial<T> {
+  let value: unknown;
+  try {
+    value = decodeRecord(bytes);
+  } catch {
+    throw new HubError(400, 'malformed', 'the body is not a store record');
+  }
+  if (!isObject(value)) {
+    throw new HubError(400, 'malformed', 'the body holds no object');
+  }
+  return value as Partial<T>;
+}
+
+function isObject(value: unknown): value is object {
+  return typeof value === 'object' && value !== null;
+}
+
 // Refuses a name that is not an organization before anything reaches a
 // tenant object, so a request cannot make Cloudflare create one.
 async function requireOrg(org: string): Promise<void> {
@@ -107,11 +127,10 @@ export async function issueForMachine(
   request: Request
 ): Promise<Response> {
   await requireOrg(org);
-  const body = decodeRecord(await boundedBody(request, 1024 * 1024)) as {
-    request?: IssueRequest;
-    proof?: Proof;
-  };
-  if (body.request === undefined || body.proof === undefined) {
+  const body = decodeBody<{ request: IssueRequest; proof: Proof }>(
+    await boundedBody(request, 1024 * 1024)
+  );
+  if (!isObject(body.request) || !isObject(body.proof)) {
     throw new HubError(400, 'malformed', 'the body needs request and proof');
   }
   const outcome = await tenantOf(hubEnv(), org).issue(body.request, body.proof);
@@ -180,7 +199,10 @@ export async function migrateStep(
     case 'verify':
       return answer(await tenant.migrateVerify(signed));
     case 'cutover': {
-      const { latest } = decodeRecord(body) as { latest: HeadRecord[] };
+      const { latest } = decodeBody<{ latest: HeadRecord[] }>(body);
+      if (!Array.isArray(latest)) {
+        throw new HubError(400, 'malformed', 'the body needs latest');
+      }
       const outcome = await tenant.migrateCutover(signed, latest);
       if (outcome.ok) {
         await db()
@@ -243,6 +265,7 @@ async function prepare(
     throw new HubError(400, 'malformed', 'the body must be JSON');
   }
   if (
+    !isObject(body) ||
     body.org !== org ||
     body.repo !== repo ||
     typeof body.did !== 'string' ||

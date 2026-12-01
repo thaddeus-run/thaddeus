@@ -173,9 +173,16 @@ const JSON_LIMIT = 1024 * 1024;
 /** Reads a JSON body, answering 400 when it is not JSON. */
 export async function jsonBody<T>(request: Request): Promise<T> {
   const bytes = await boundedBody(request, JSON_LIMIT);
+  let value: unknown;
   try {
-    return JSON.parse(new TextDecoder().decode(bytes)) as T;
+    value = JSON.parse(new TextDecoder().decode(bytes));
   } catch {
     throw new HubError(400, 'bad_json', 'the body must be JSON');
   }
+  // Every caller reads fields off it, so `null` or a number would crash
+  // the route into a 500.
+  if (typeof value !== 'object' || value === null) {
+    throw new HubError(400, 'bad_json', 'the body must be a JSON object');
+  }
+  return value as T;
 }
