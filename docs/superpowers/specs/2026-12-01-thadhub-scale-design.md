@@ -321,6 +321,32 @@ follows the recommendation I gave.
   step whose memory grows with the repository. Operation signatures are checked
   once, as each part arrives; the graph check does not check them again.
 
+## Settled during implementation
+
+Task reviews measured what the patch step costs and these limits came out of
+it. They replace the fixed 4,000-edit cap in 4.1.
+
+- **Edit cap scales with size.** `maxEditLength` is the smaller of 4,000 and
+  200,000,000 divided by the two sides' line count. One file took 20.6 s at a
+  fixed 4,000 and takes under 1 s this way. The output does not depend on
+  machine speed.
+- **Patch text has a size bound.** Text is computed and stored only when both
+  sides together are within 4 MiB and 200,000 lines; jsdiff used about 74 bytes
+  of heap per line. Any other change is a whole-file patch.
+- **Whole-file patches are not stored as text.** Added and deleted files, and
+  changes past the cap or the bound, are stored as a small sealed record. The
+  change route builds their text from the two versions when it serves them,
+  with the same `wholeFilePatch` function the step uses.
+- **Facts recorded at upload.** Each upload also stores the file's size, line
+  count and whether it is binary, in a small record of its own. The patch step
+  settles large and binary files from it without opening them, and `verify`
+  checks the facts against the bytes.
+- **Each sealed patch names its view and version**, checked when it is read.
+- **Known limit.** Opening any 16 MiB sealed file in the tenant object costs
+  about 75 to 115 MiB (the content record's JSON and base64, and libsodium's
+  memory growth). `verify` and the raw file route pay it today, as before this
+  work.
+
 ## Left to the builder
 
 - Storage layout of the evidence index, the patch records and the step cursors.
