@@ -72,6 +72,7 @@ export type {
 export {
   PATCH_EDIT_BUDGET,
   PATCH_MAX_EDIT_LENGTH,
+  PATCH_TEXT_BYTES,
   patchFor,
   wholeFilePatch,
 } from './patch';

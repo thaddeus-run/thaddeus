@@ -13,6 +13,7 @@ import {
   PATCH_FILES,
   PATCH_MAX_EDIT_LENGTH,
   PATCH_SLICE_MS,
+  PATCH_TEXT_BYTES,
   patchFor,
   type Source,
   type StoredFilePatch,
@@ -215,6 +216,29 @@ describe('patchFor', () => {
     expect(patch.text?.slice(0, head.length)).toBe(head);
   });
 
+  test('a change of more than PATCH_TEXT_BYTES, both sides together, is whole', () => {
+    // One line of 4 MiB a side, differing in one character: 8 MiB in all
+    // gets a diff, one byte more does not.
+    const side = PATCH_TEXT_BYTES / 2;
+    const old = new Uint8Array(side).fill(0x61);
+    const now = old.slice();
+    now[side - 1] = 0x62;
+    const diffed = storedPatchFor('min.js', old, now);
+    expect(diffed.whole).toBe(false);
+    expect(diffed.text?.split('\n', 4)[3]).toBe('@@ -1 +1 @@');
+    const longer = new Uint8Array(side + 1).fill(0x61);
+    expect(storedPatchFor('min.js', old, longer)).toEqual({
+      path: 'min.js',
+      kind: 'modified',
+      binary: false,
+      whole: true,
+      text: null,
+    });
+    expect(patchFor('min.js', old, longer).text).toBe(
+      wholeFilePatch('min.js', 'modified', old, longer)
+    );
+  });
+
   test('wholeFilePatch is the patch patchFor gives an added, deleted or rewritten file', () => {
     const one = utf8('a\nb\n');
     const two = utf8('c\nd');
@@ -246,6 +270,7 @@ describe('patchFor', () => {
     expect(PATCH_FILES).toBe(200);
     expect(PATCH_BYTES).toBe(64 * 1024 * 1024);
     expect(PATCH_SLICE_MS).toBe(1_000);
+    expect(PATCH_TEXT_BYTES).toBe(8 * 1024 * 1024);
   });
 });
 
@@ -545,6 +570,56 @@ describe('patches built during migration', () => {
       total: PAIRS,
     });
     expect(await audited(s, 'plaintext.write')).toBe(files + PAIRS);
+  });
+
+  test('a pair over PATCH_TEXT_BYTES is stored whole without text', async () => {
+    // 4.5 MiB of short lines, then one line of it changed: 9 MiB in all.
+    const owner = Identity.create();
+    const server = keyless();
+    const web = await Author.create(server, owner, 'acme/web');
+    const big = lines(400_000);
+    expect(big.length).toBeGreaterThan(PATCH_TEXT_BYTES / 2);
+    await web.publish({ 'big.log': big, 'small.txt': lines(10) });
+    await web.publish({
+      'big.log': big.replace('line 5\n', 'five\n'),
+      'small.txt': lines(10).replace('line 5\n', 'five\n'),
+    });
+    const s = await service();
+    await tenant(s, 'acme', [{ who: owner, repos: ['web'] }]);
+    const source = await readSource(server, owner, 'acme/web');
+    const token = source.consent(owner, {
+      service: s.authority.did,
+      tenant: 'acme',
+      repo: 'web',
+    });
+    const st = await steps(s, owner, 'acme', 'web');
+    await s.migrator.begin(st.edit, token, source.evidence);
+    await transfer(source, owner, s.migrator, st.edit, token);
+    await buildPatches(s.migrator, st);
+    await s.migrator.verify(st.read);
+    await s.migrator.cutover(st.integrate, await source.latest());
+
+    const [large, small] = await s.migrator.patchesAt(st.read, 'main', 2, [
+      'big.log',
+      'small.txt',
+    ]);
+    expect(large).toEqual({
+      path: 'big.log',
+      kind: 'modified',
+      binary: false,
+      whole: true,
+      text: null,
+    });
+    expect(small?.text).toContain('-line 5\n+five\n');
+    // The record keeps both sizes and no text.
+    const record = decodeRecord(
+      (await s.backend.get(patchKey('main', 2, 'big.log'))) as Uint8Array
+    ) as { before: number; after: number; size: number };
+    expect(record).toMatchObject({
+      before: big.length,
+      after: big.length - 2,
+      size: 0,
+    });
   });
 
   test("patches needs the owner's read and edit authorizations for one repository", async () => {

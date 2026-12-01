@@ -291,6 +291,18 @@ interface BuiltPatch {
   readonly after: number | null;
 }
 
+// One pair's header and what is sealed: the header line, then the text.
+interface PlainPatch {
+  readonly header: PatchHeader;
+  readonly plaintext: Uint8Array;
+}
+
+// One pair's header and its sealed plaintext.
+interface SealedPatch {
+  readonly header: PatchHeader;
+  readonly sealed: SealedContent;
+}
+
 // A consent with its evidence loaded and checked, for `export`.
 interface Loaded {
   readonly token: string;
@@ -1856,21 +1868,34 @@ export class Migrator {
         );
       }
       for (const change of changes.slice(cursor.offset)) {
-        const pair = await this.#buildPatch(tenant, repo, auth.read, change);
-        if (pair === undefined) {
+        const made = await this.#sealPatch(
+          tenant,
+          repo,
+          auth,
+          view.view,
+          cursor.version,
+          change
+        );
+        if (made === undefined) {
           await save(cursor);
           throw new MigrationError(
             'incomplete',
             `${change.path} is not sealed yet; patches are built once every file is uploaded`
           );
         }
-        await this.#storePatch(
-          tenant,
-          repo,
-          auth.edit,
-          view.view,
-          cursor.version,
-          pair
+        const { header } = made;
+        const record: PatchRecord = {
+          v: 1,
+          before: header.before,
+          after: header.after,
+          size: header.size,
+          sealed: made.sealed,
+        };
+        // Replaces any earlier copy, so a pair built again after a crash
+        // leaves one patch.
+        await this.#backend.put(
+          patchKey(tenant, repo, view.view, cursor.version, change.path),
+          encodeRecord(record)
         );
         const last = cursor.offset + 1 >= changes.length;
         cursor = {
@@ -1881,7 +1906,7 @@ export class Migrator {
         };
         await save(cursor);
         built += 1;
-        opened += (pair.before ?? 0) + (pair.after ?? 0);
+        opened += (header.before ?? 0) + (header.after ?? 0);
         if (
           built >= limit ||
           opened >= this.#patchBytes ||
@@ -1898,9 +1923,68 @@ export class Migrator {
     return cursor;
   }
 
+  // Builds one pair's patch and seals it under the file's path. Each stage
+  // returns only what the next needs, so the sides are gone before the text
+  // is encoded, the text before it is sealed, and the plaintext before the
+  // record is encoded. Undefined when a side is not sealed yet.
+  async #sealPatch(
+    tenant: string,
+    repo: string,
+    auth: { readonly read: Authorization; readonly edit: Authorization },
+    view: string,
+    version: number,
+    change: FileChange
+  ): Promise<SealedPatch | undefined> {
+    const plain = await this.#plainPatch(
+      tenant,
+      repo,
+      auth.read,
+      view,
+      version,
+      change
+    );
+    if (plain === undefined) return undefined;
+    return {
+      header: plain.header,
+      sealed: await this.#custody.seal(auth.edit, change.path, plain.plaintext),
+    };
+  }
+
+  // One pair's PatchHeader and sealed plaintext: the header line, then the
+  // patch text when it is stored, encoded once.
+  async #plainPatch(
+    tenant: string,
+    repo: string,
+    read: Authorization,
+    view: string,
+    version: number,
+    change: FileChange
+  ): Promise<PlainPatch | undefined> {
+    const built = await this.#buildPatch(tenant, repo, read, change);
+    if (built === undefined) return undefined;
+    const { patch } = built;
+    const text = patch.text ?? '';
+    const size = Buffer.byteLength(text, 'utf8');
+    const header: PatchHeader = {
+      v: 1,
+      view,
+      version,
+      kind: patch.kind,
+      form: patch.binary ? 'binary' : patch.whole ? 'whole' : 'text',
+      before: built.before,
+      after: built.after,
+      size,
+    };
+    const head = utf8(`${JSON.stringify(header)}\n`);
+    const plaintext = new Uint8Array(head.length + size);
+    plaintext.set(head);
+    new TextEncoder().encodeInto(text, plaintext.subarray(head.length));
+    return { header, plaintext };
+  }
+
   // Opens both sides of one change and works out what to store for it.
   // Undefined when a side is not sealed yet. The sides are dropped when it
-  // returns, so sealing the patch never holds them too.
+  // returns.
   async #buildPatch(
     tenant: string,
     repo: string,
@@ -1990,48 +2074,6 @@ export class Migrator {
         ? []
         : (await readHistory(this.#backend, prefix, view, version - 1)).entries;
     return fileChanges(before, after.entries);
-  }
-
-  // Seals one patch under its file's path: a PatchHeader line, then the
-  // patch text when it is stored. It replaces any earlier copy, so a pair
-  // built again after a crash leaves one patch.
-  async #storePatch(
-    tenant: string,
-    repo: string,
-    edit: Authorization,
-    view: string,
-    version: number,
-    built: BuiltPatch
-  ): Promise<void> {
-    const { patch } = built;
-    const text = patch.text ?? '';
-    const size = Buffer.byteLength(text, 'utf8');
-    const header: PatchHeader = {
-      v: 1,
-      view,
-      version,
-      kind: patch.kind,
-      form: patch.binary ? 'binary' : patch.whole ? 'whole' : 'text',
-      before: built.before,
-      after: built.after,
-      size,
-    };
-    const head = utf8(`${JSON.stringify(header)}\n`);
-    // The text is encoded once, straight after the header.
-    const plaintext = new Uint8Array(head.length + size);
-    plaintext.set(head);
-    new TextEncoder().encodeInto(text, plaintext.subarray(head.length));
-    const record: PatchRecord = {
-      v: 1,
-      before: built.before,
-      after: built.after,
-      size,
-      sealed: await this.#custody.seal(edit, patch.path, plaintext),
-    };
-    await this.#backend.put(
-      patchKey(tenant, repo, view, version, patch.path),
-      encodeRecord(record)
-    );
   }
 
   // One stored patch, opened through key custody; null when none is stored.

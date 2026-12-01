@@ -18,6 +18,14 @@ export const PATCH_MAX_EDIT_LENGTH = 4_000;
  */
 export const PATCH_EDIT_BUDGET = 200_000_000;
 
+/**
+ * The most bytes, both sides together, of a change that gets a diff and
+ * stored text. A larger pair is stored as whole, decided on its byte
+ * lengths without decoding either side, so the step's memory stays a few
+ * times this rather than a few times a 16 MiB file.
+ */
+export const PATCH_TEXT_BYTES: number = 8 * 1024 * 1024;
+
 // Lines of context around each change, as git writes by default.
 const CONTEXT = 3;
 
@@ -91,7 +99,8 @@ export function patchFor(
 /**
  * What the migration stores for one file's change: `patchFor`, except that
  * a whole patch is only marked, not written out. Only a modified text file
- * within the edit cap runs jsdiff.
+ * of at most PATCH_TEXT_BYTES, both sides together, runs jsdiff and keeps
+ * text when its change is within the edit cap.
  */
 export function storedPatchFor(
   path: string,
@@ -117,6 +126,7 @@ export function storedPatchFor(
     text: null,
   };
   if (before === null || after === null) return whole;
+  if (before.length + after.length > PATCH_TEXT_BYTES) return whole;
   const oldLines = countLines(before);
   const newLines = countLines(after);
   const cap = Math.min(
