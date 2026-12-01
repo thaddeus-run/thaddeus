@@ -100,11 +100,13 @@ export class TenantObject extends DurableObject<HubEnv> {
 
   constructor(ctx: DurableObjectState, env: HubEnv) {
     super(ctx, env);
+    // Every method needs the tenant's name, which only a stub made from the
+    // name carries. Cloudflare's Data Studio opens an object by its ID to run
+    // SQL on its storage and calls no method, so an unnamed object still
+    // starts; it never opens the tenant, and #svc() refuses every method.
     const name = ctx.id.name;
-    if (name === undefined) {
-      throw new Error('a TenantObject is addressed by its tenant name');
-    }
-    this.#tenant = name;
+    this.#tenant = name ?? '';
+    if (name === undefined) return;
     // Opening reads the tenant's state from storage. Requests wait for it.
     void ctx.blockConcurrencyWhile(async () => {
       await ready();
@@ -406,6 +408,9 @@ export class TenantObject extends DurableObject<HubEnv> {
   }
 
   #svc(): Service {
+    if (this.#tenant === '') {
+      throw new Error('a TenantObject is addressed by its tenant name');
+    }
     if (this.#service === undefined) {
       throw new Error('the tenant object has not finished opening');
     }
