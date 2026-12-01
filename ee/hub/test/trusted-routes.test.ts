@@ -267,10 +267,19 @@ describe('signed migration routes', () => {
       tenant: orgId,
       repo: 'old',
     });
-    const begun = await migration.begin(consent, read.evidence).then(
-      () => null,
-      (error: unknown) => error
-    );
+    // The CLI no longer has a begin step, so sign one as 0.1.12-alpha did.
+    const begun = await hub
+      .step(
+        at('old'),
+        token,
+        'begin',
+        'edit',
+        encodeRecord({ consent, evidence: read.evidence })
+      )
+      .then(
+        () => null,
+        (error: unknown) => error
+      );
     expect(begun).toBeInstanceOf(HubRefusal);
     expect((begun as HubRefusal).status).toBe(410);
     expect((begun as HubRefusal).code).toBe('cli_too_old');

@@ -2,14 +2,13 @@ import type { Identity } from '@thaddeus.run/identity';
 import {
   type Cutover,
   EVIDENCE_PART_BYTES,
-  type EvidenceRecord,
   PATCH_FILES,
   type Progress,
   VERIFY_FILES,
 } from '@thaddeus.run/migrate';
 
 import {
-  evidenceSize,
+  evidenceParts,
   HubClient,
   type HubMigration,
 } from '../../../../packages/cli/src/hub-client';
@@ -49,36 +48,8 @@ export interface StepRun {
   readonly cutover: Cutover | null;
 }
 
-/**
- * Splits evidence records into parts of at most `partBytes` bytes once
- * framed as HubMigration.evidence frames them, in order. A record larger
- * than that, such as a large file's encrypted object, goes in a part of its
- * own.
- */
-export function evidenceParts(
-  records: readonly EvidenceRecord[],
-  partBytes: number
-): EvidenceRecord[][] {
-  // Each header entry encoded alone carries the record wrapper, which is
-  // more than the comma it costs in a list; the frame's length and the
-  // list's own wrapper fit in 64.
-  const budget = partBytes - 64;
-  const parts: EvidenceRecord[][] = [];
-  let part: EvidenceRecord[] = [];
-  let bytes = 0;
-  for (const record of records) {
-    const size = evidenceSize(record);
-    if (part.length > 0 && bytes + size > budget) {
-      parts.push(part);
-      part = [];
-      bytes = 0;
-    }
-    part.push(record);
-    bytes += size;
-  }
-  if (part.length > 0) parts.push(part);
-  return parts;
-}
+// The CLI's own split, re-exported for the tests that size parts.
+export { evidenceParts };
 
 /**
  * Runs the steps `thaddeus hub migrate` runs against a hub, in order: open

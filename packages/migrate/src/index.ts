@@ -83,4 +83,9 @@ export type { FileFacts, FilePatch, StoredFilePatch } from './patch';
 export { buildReport, evidenceDigest, REPORT_FORMAT } from './report';
 export type { Report, ReportVersion } from './report';
 export { boundTarget, Source, transfer, transferTo } from './source';
-export type { MigrationTarget, ReadSourceOptions, SourceView } from './source';
+export type {
+  MigrationTarget,
+  ReadSourceOptions,
+  SourceView,
+  TransferOptions,
+} from './source';

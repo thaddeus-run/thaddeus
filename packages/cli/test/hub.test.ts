@@ -36,10 +36,29 @@ const keyless = createServer({ backend: new MemoryBackend() });
 const keylessFetch = keyless.fetch.bind(keyless);
 
 // The CLI's single fetch, sent to the keyless server or the hub by host.
-function route(hub: FakeHub): (request: Request) => Promise<Response> {
+// `closed` keyless requests fail first as Bun's fetch fails when a server's
+// idle timeout closes the connection before it answers.
+function route(
+  hub: FakeHub,
+  closed = 0
+): (request: Request) => Promise<Response> {
+  let toClose = closed;
   return (request) => {
     const { host } = new URL(request.url);
-    if (host === 'keyless.test') return keylessFetch(request);
+    if (host === 'keyless.test') {
+      if (toClose > 0) {
+        toClose -= 1;
+        return Promise.reject(
+          Object.assign(
+            new Error(
+              'The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()'
+            ),
+            { code: 'ECONNRESET' }
+          )
+        );
+      }
+      return keylessFetch(request);
+    }
     if (host === 'localhost:4455') return hub.fetch(request);
     return Promise.reject(new TypeError(`no route to ${host}`));
   };
@@ -57,7 +76,7 @@ async function cli(
   home: string,
   hub: FakeHub,
   argv: string[],
-  options: { stdin?: string; ask?: string } = {}
+  options: { stdin?: string; ask?: string; closed?: number } = {}
 ): Promise<Captured & { code: number }> {
   const captured: Captured = {
     out: [],
@@ -70,7 +89,7 @@ async function cli(
   const env: CliEnv = {
     cwd: home,
     home,
-    fetchImpl: route(hub),
+    fetchImpl: route(hub, options.closed),
     out: (line) => captured.out.push(line),
     err: (line) => captured.err.push(line),
     sleep: (ms) => {
@@ -256,9 +275,12 @@ describe('thaddeus hub migrate', () => {
     expect(hub.requests).toBe(0);
   });
 
-  test('uploads in batches of 100 and cuts over', async () => {
+  test('hub migrate runs every step and prints progress for each', async () => {
     const hub = await FakeHub.open();
     await login(ownerHome, hub);
+    // A page of missing files smaller than the 150 to send, so the upload
+    // step asks again until nothing is missing.
+    hub.missingLimit = 100;
 
     const result = await cli(ownerHome, hub, [
       'migrate',
@@ -270,14 +292,36 @@ describe('thaddeus hub migrate', () => {
 
     expect(result.err).toEqual([]);
     expect(result.code).toBe(0);
-    expect(uploads(result.out)).toEqual([
+    // A patches slice ends after a second, so a slow machine may print
+    // more than one line for it.
+    const patchLines = result.out.filter((l) => l.startsWith('built '));
+    expect(patchLines.at(-1)).toBe('built 150 of 150 patches');
+    expect(result.out.filter((l) => !l.startsWith('built '))).toEqual([
+      `reading me/big from ${KEYLESS}`,
+      'opened the migration into acme/web',
+      'sent evidence part 1 of 1',
+      'checked the evidence of 150 files',
       'uploaded 100 of 150 files',
       'uploaded 150 of 150 files',
+      'verified 150 of 150 files',
+      'migrated 150 files, cut over at version 2',
     ]);
+    expect([...new Set(hub.steps)]).toEqual([
+      'open',
+      'evidence',
+      'finish',
+      'missing',
+      'upload',
+      'patches',
+      'verify',
+      'cutover',
+    ]);
+    // Two pages of missing files, then an empty one.
+    expect(hub.steps.filter((s) => s === 'missing')).toHaveLength(3);
+    expect(hub.steps.filter((s) => s === 'upload')).toHaveLength(2);
+    expect(hub.uploaded).toBe(150);
     const head = await hub.authority.head(hub.tenantOf('acme'), 'web', 'main');
     expect(head?.version).toBe(2);
-    expect(result.out.at(-1)).toBe('migrated 150 files, cut over at version 2');
-    expect(hub.puts).toBe(150);
     expect((await hub.status('acme', 'web'))?.state).toBe('cutover');
     expect(hub.prepared).toEqual([
       {
@@ -301,36 +345,104 @@ describe('thaddeus hub migrate', () => {
   test('a rerun after the hub dies uploads only the files it lacks', async () => {
     const hub = await FakeHub.open();
     await login(ownerHome, hub);
-    hub.dieAfterPuts = 3;
+    hub.missingLimit = 100;
+    hub.dieAt = { step: 'upload', after: 1 };
     const argv = ['migrate', KEYLESS, 'me/big', '--to', 'acme/web'];
 
     const first = await cli(ownerHome, hub, argv);
 
     expect(first.code).toBe(1);
-    expect(hub.puts).toBe(3);
-    expect(uploads(first.out)).toEqual([]);
-    expect([...first.out, ...first.err].join('\n')).toContain(
-      'the hub went away'
-    );
+    expect(hub.uploaded).toBe(100);
+    expect(uploads(first.out)).toEqual(['uploaded 100 of 150 files']);
+    expect(first.err).toEqual([
+      'error: the hub went away',
+      'Run the same command again to pick up where it stopped.',
+    ]);
     expect((await hub.status('acme', 'web'))?.state).toBe('importing');
 
     await hub.restart();
-    hub.dieAfterPuts = undefined;
-    hub.puts = 0;
+    hub.dieAt = undefined;
+    hub.uploaded = 0;
     const second = await cli(ownerHome, hub, argv);
 
     expect(second.err).toEqual([]);
     expect(second.code).toBe(0);
-    expect(hub.puts).toBe(147);
+    expect(hub.uploaded).toBe(50);
     expect(second.out).toContain(
-      'resuming: 3 of 150 files are already on the hub'
+      'resuming: 100 of 150 files are already on the hub'
     );
-    expect(uploads(second.out)).toEqual([
-      'uploaded 100 of 147 files',
-      'uploaded 147 of 147 files',
-    ]);
+    expect(uploads(second.out)).toEqual(['uploaded 50 of 50 files']);
     expect(second.out.at(-1)).toBe('migrated 150 files, cut over at version 2');
     expect((await hub.status('acme', 'web'))?.state).toBe('cutover');
+  });
+
+  test.each(['open', 'evidence', 'finish', 'patches', 'verify', 'cutover'])(
+    'a run stopped in %s finishes on the next run',
+    async (step) => {
+      const hub = await FakeHub.open();
+      await login(ownerHome, hub);
+      hub.dieAt = { step, after: 0 };
+      const argv = ['migrate', KEYLESS, 'me/small', '--to', 'acme/small'];
+
+      const first = await cli(ownerHome, hub, argv);
+
+      expect(first.code).toBe(1);
+      expect(first.err[0]).toBe('error: the hub went away');
+      await hub.restart();
+      hub.dieAt = undefined;
+      const second = await cli(ownerHome, hub, argv);
+
+      expect(second.err).toEqual([]);
+      expect(second.code).toBe(0);
+      expect(second.out.at(-1)).toBe('migrated 1 files, cut over at version 1');
+      expect((await hub.status('acme', 'small'))?.state).toBe('cutover');
+    }
+  );
+
+  test('a read the keyless server closes before answering is sent again', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+
+    // `thaddeus serve` closes a request after 10 s without traffic, and its
+    // first request loads the whole repository, so the first answers of a
+    // large source can be lost while the server goes on loading.
+    const result = await cli(
+      ownerHome,
+      hub,
+      ['migrate', KEYLESS, 'me/small', '--to', 'acme/small'],
+      { closed: 2 }
+    );
+
+    expect(result.err).toEqual([]);
+    expect(result.code).toBe(0);
+    expect(
+      result.out.filter((l) => l.startsWith('the keyless server closed'))
+    ).toEqual([
+      'the keyless server closed a read before answering; sending it again (attempt 2 of 30)',
+      'the keyless server closed a read before answering; sending it again (attempt 3 of 30)',
+    ]);
+    expect(result.sleeps).toEqual([1000, 1000]);
+    expect(result.out.at(-1)).toBe('migrated 1 files, cut over at version 1');
+  });
+
+  test('a read the keyless server keeps closing stops after 30 attempts', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+
+    const result = await cli(
+      ownerHome,
+      hub,
+      ['migrate', KEYLESS, 'me/small', '--to', 'acme/small'],
+      { closed: 100 }
+    );
+
+    expect(result.code).toBe(1);
+    expect(result.err).toEqual([
+      'error: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()',
+    ]);
+    expect(result.sleeps).toHaveLength(29);
+    // Nothing reached the hub before the source was read.
+    expect(hub.prepared).toEqual([]);
   });
 
   test('a refusal from the hub prints its message and code', async () => {
@@ -500,8 +612,12 @@ describe("an organization's tenant ID", () => {
         'prepare',
         'issue',
         'consent',
-        'begin',
-        'put',
+        'open',
+        'evidence',
+        'finish',
+        'missing',
+        'upload',
+        'patches',
         'verify',
         'cutover',
         'status',

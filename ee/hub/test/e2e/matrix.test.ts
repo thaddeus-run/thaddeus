@@ -256,8 +256,19 @@ describe('THA-54 verification matrix', () => {
       `${orgA}/web`,
     ]);
     expect(migrated.code, migrated.err).toBe(0);
-    expect(migrated.out).toMatch(/migrated \d+ files, cut over at version 3/);
     show('case 9 hub migrate', migrated.out);
+    // One line of progress per step: five files over three versions, so
+    // five patches, and one request each for evidence, upload and verify.
+    expect(migrated.out.trim().split('\n')).toEqual([
+      `reading acme/web from ${server}`,
+      `opened the migration into ${orgA}/web`,
+      'sent evidence part 1 of 1',
+      'checked the evidence of 5 files',
+      'uploaded 5 of 5 files',
+      'built 5 of 5 patches',
+      'verified 5 of 5 files',
+      'migrated 5 files, cut over at version 3',
+    ]);
     expect(await repoNames(alice, orgA)).toEqual(['web']);
     expect((await raw(alice, orgA, 'src/main.ts')).body).toBe(
       'export const version = 2;\n'
@@ -557,7 +568,7 @@ describe('THA-54 verification matrix', () => {
       '--to',
       `${orgA}/big`,
     ]);
-    await killed.until(/uploaded 100 of 400 files/, 240_000);
+    await killed.until(/uploaded 200 of 400 files/, 240_000);
     killed.proc.kill('SIGKILL');
     await killed.proc.exited;
     show('case 13 killed run', killed.out());
@@ -573,8 +584,13 @@ describe('THA-54 verification matrix', () => {
       /resuming: \d+ of 400 files are already on the hub/,
       240_000
     );
-    // Cut this run off with a restart of the whole runtime.
-    await resumed.until(/uploaded \d+ of \d+ files/, 240_000);
+    // Cut this run off with a restart of the whole runtime, once it is past
+    // the evidence. The kill above may have come after the second upload,
+    // so this run may upload nothing and go on to the patches.
+    await resumed.until(
+      /uploaded \d+ of \d+ files|built \d+ of \d+ patches/,
+      240_000
+    );
     await dev.restart();
     const interrupted = (await resumed.proc.exited) !== 0;
     // The restart normally cuts the run off. If the run had already sent its

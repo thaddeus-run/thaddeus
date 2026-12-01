@@ -1086,9 +1086,8 @@ describe('batched uploads and verify in slices', () => {
       ...inner,
       putMany: (files) => {
         batches.push([...files]);
-        return inner.putMany?.(files) ?? Promise.reject(new Error('no batch'));
+        return inner.putMany(files);
       },
-      put: () => Promise.reject(new Error('put one at a time')),
     };
 
     expect(await transferTo(source, owner, target, token)).toEqual({
@@ -1146,14 +1145,16 @@ describe('batched uploads and verify in slices', () => {
       ],
     });
     const batches: number[][] = [];
+    // Lists every file it has not accepted yet.
+    const sealed = new Set<string>();
     const target: MigrationTarget = {
       service: hub,
-      missing: () => Promise.resolve(files),
+      missing: () => Promise.resolve(files.filter((f) => !sealed.has(f.path))),
       putMany: (batch) => {
         batches.push(batch.map((f) => f.bytes.length));
+        for (const f of batch) sealed.add(f.path);
         return Promise.resolve({ stored: batch.length, present: 0 });
       },
-      put: () => Promise.reject(new Error('put one at a time')),
     };
 
     expect(await transferTo(source, owner, target, token)).toEqual({
@@ -1171,6 +1172,7 @@ describe('batched uploads and verify in slices', () => {
 
     // A limit stops after that many files, mid-batch.
     batches.length = 0;
+    sealed.clear();
     expect(
       await transferTo(source, owner, target, token, { limit: 210 })
     ).toEqual({ stored: 210, present: 0, remaining: files.length - 210 });

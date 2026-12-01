@@ -1,4 +1,5 @@
 import { Identity, ready } from '@thaddeus.run/identity';
+import { PATCH_FILES } from '@thaddeus.run/migrate';
 import { encodeRecord } from '@thaddeus.run/store';
 import {
   afterAll,
@@ -29,7 +30,12 @@ import {
   webDid,
 } from './support/hub';
 import { migrateRepo } from './support/migrate';
-import { readSource, sourceRepo, transferTo } from './support/source';
+import {
+  evidenceRecords,
+  readSource,
+  sourceRepo,
+  transferTo,
+} from './support/source';
 import { call, type Outcome, value } from './support/trusted';
 
 // An admin renames an organization's handle. Its tenant ID, and with it
@@ -729,7 +735,9 @@ describe('machine routes', () => {
       service
     );
     const consent = read.consent(aliceKey, { service, tenant, repo: 'moving' });
-    const begun = await migration.begin(consent, read.evidence);
+    await migration.open(consent);
+    await migration.evidence(evidenceRecords(read.evidence));
+    const begun = await migration.finish();
     expect(begun.missing).toBe(begun.files);
     expect(
       await transferTo(read, aliceKey, migration, consent, { limit: 1 })
@@ -766,9 +774,12 @@ describe('machine routes', () => {
       tenant,
       repo: 'moving',
     });
-    const resumed = await rerun.begin(consent2, read.evidence);
+    await rerun.open(consent2);
+    await rerun.evidence(evidenceRecords(read.evidence));
+    const resumed = await rerun.finish();
     expect(resumed.files - resumed.missing).toBe(1);
     await transferTo(read, aliceKey, rerun, consent2);
+    while (!(await rerun.patches(PATCH_FILES)).done);
     await rerun.verify();
     await rerun.cutover(await read.latest());
     expect(

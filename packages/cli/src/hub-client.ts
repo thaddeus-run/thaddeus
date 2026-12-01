@@ -10,6 +10,7 @@ import {
 import type { Identity } from '@thaddeus.run/identity';
 import {
   type Cutover,
+  EVIDENCE_PART_BYTES,
   type EvidenceProgress,
   type EvidenceRecord,
   type FileRef,
@@ -199,6 +200,37 @@ function framedRecord(record: EvidenceRecord): {
 export function evidenceSize(record: EvidenceRecord): number {
   const { entry, bytes } = framedRecord(record);
   return encodeRecord(entry).byteLength + (bytes?.byteLength ?? 0);
+}
+
+/**
+ * Splits evidence records into parts of at most `partBytes` bytes once
+ * framed by `evidenceBody`, in order. A record larger than that, such as a
+ * large file's encrypted object, goes in a part of its own, which the hub
+ * takes up to its upload limit.
+ */
+export function evidenceParts(
+  records: readonly EvidenceRecord[],
+  partBytes: number = EVIDENCE_PART_BYTES
+): EvidenceRecord[][] {
+  // Each header entry encoded alone carries the record wrapper, which is
+  // more than the comma it costs in a list; the frame's length and the
+  // list's own wrapper fit in 64.
+  const budget = partBytes - 64;
+  const parts: EvidenceRecord[][] = [];
+  let part: EvidenceRecord[] = [];
+  let bytes = 0;
+  for (const record of records) {
+    const size = evidenceSize(record);
+    if (part.length > 0 && bytes + size > budget) {
+      parts.push(part);
+      part = [];
+      bytes = 0;
+    }
+    part.push(record);
+    bytes += size;
+  }
+  if (part.length > 0) parts.push(part);
+  return parts;
 }
 
 /**
@@ -496,20 +528,6 @@ export class HubMigration implements MigrationTarget {
       body,
       query
     );
-  }
-
-  // The steps of thaddeus 0.1.12-alpha and older, which a current hub
-  // answers with 410 cli_too_old. They stay until the migrate command
-  // drives the steps below.
-  begin(consent: string, evidence: unknown): Promise<Progress> {
-    return this.#step('begin', 'edit', encodeRecord({ consent, evidence }));
-  }
-
-  put(file: FileUpload): Promise<'stored' | 'present'> {
-    return this.#step('put', 'edit', file.bytes, {
-      path: file.path,
-      content: file.contentId,
-    });
   }
 
   /** Accepts the owner's consent and starts receiving its evidence. */

@@ -15,23 +15,31 @@
 //   cd ee/hub && bun test/perf/measure.ts
 //
 // and it prints one JSON report. It is not part of `moonx hub:test`.
+// PERF_ONLY=migrate stops after the migration, with each step's time in the
+// report's `migrateSteps`.
 import { Identity, ready } from '@thaddeus.run/identity';
+import { PATCH_FILES, VERIFY_FILES } from '@thaddeus.run/migrate';
 import { MemoryBackend } from '@thaddeus.run/persist';
 import { join } from 'node:path';
 import { chromium, type Page } from 'playwright';
 
-import { HubClient } from '../../../../packages/cli/src/hub-client';
+import {
+  evidenceParts,
+  HubClient,
+} from '../../../../packages/cli/src/hub-client';
 import { Author } from '../../../../packages/migrate/test/helpers';
 import { createServer } from '../../../../packages/server/src';
 import { lastEmail, signInByMagicLink } from '../support/browser';
 import { startDev } from '../support/dev';
 import { createOrg, linkKeyByHook, tenantIdOf } from '../support/hub';
-import { readSource, transferTo } from '../support/source';
+import { evidenceRecords, readSource, transferTo } from '../support/source';
 
 await ready();
 const org = 'perf';
 // PERF_SCALE=small rehearses the whole script on a small repository.
 const small = process.env.PERF_SCALE === 'small';
+// PERF_ONLY=migrate measures the migration and skips the pages.
+const migrateOnly = process.env.PERF_ONLY === 'migrate';
 // PERF_FILES sets the repository's file count. A keyless server refuses a
 // push into a repository past about 20,000 files (quota_batch_too_large, a
 // fixed 64 MiB limit), so 50,000 files cannot be built through one today.
@@ -48,10 +56,16 @@ const timed = async <T>(run: () => Promise<T>): Promise<[T, number]> => {
   const value = await run();
   return [value, Math.round(performance.now() - start)];
 };
-// One line per step on stderr, so a failure shows how far it got.
-async function step<T>(name: string, run: () => Promise<T>): Promise<T> {
+// One line per step on stderr, so a failure shows how far it got. `into`
+// also keeps the step's time under its name.
+async function step<T>(
+  name: string,
+  run: () => Promise<T>,
+  into?: Record<string, number>
+): Promise<T> {
   const [value, ms] = await timed(run);
   console.error(`[perf] ${name}: ${ms} ms`);
+  if (into !== undefined) into[name] = ms;
   return value;
 }
 
@@ -121,33 +135,53 @@ try {
   const alice = await signInByMagicLink(dev.base, 'alice@hub.test');
   await createOrg(alice, org);
   await linkKeyByHook(dev, 'alice@hub.test', owner.did);
+  // Each migration step's time, as `thaddeus hub migrate` runs them: every
+  // step repeated until the hub says it is done.
+  const migrateSteps: Record<string, number> = {};
+  const migrateStep = <T>(name: string, run: () => Promise<T>): Promise<T> =>
+    step(name, run, migrateSteps);
   const [, migrateMs] = await timed(async () => {
     const hub = new HubClient(dev.base, owner);
     const tenant = await tenantIdOf(dev, org);
     const target = { org, tenant, repo: 'perf' };
-    const service = await step('prepare', () =>
+    const service = await migrateStep('prepare', () =>
       hub.prepare(target, { server: source.url, repo: name })
     );
-    const token = await step('issue', () => hub.issue(target, service));
+    const token = await migrateStep('issue', () => hub.issue(target, service));
     const migration = hub.migration(target, token, service);
-    const read = await step('read the source', () =>
+    const read = await migrateStep('read the source', () =>
       readSource(source, owner, name)
     );
     const consent = read.consent(owner, { service, tenant, repo: 'perf' });
-    const begun = await step('begin', () =>
-      migration.begin(consent, read.evidence)
+    await migrateStep('open', () => migration.open(consent));
+    const parts = evidenceParts(evidenceRecords(read.evidence));
+    report.evidenceParts = parts.length;
+    await migrateStep('evidence', async () => {
+      for (const part of parts) await migration.evidence(part);
+    });
+    const finished = await migrateStep('finish', () => migration.finish());
+    report.migratedFiles = finished.files;
+    await migrateStep('upload', () =>
+      transferTo(read, owner, migration, consent)
     );
-    let remaining = begun.missing;
-    while (remaining > 0) {
-      const batch = await step('upload a batch', () =>
-        transferTo(read, owner, migration, consent, { limit: 500 })
-      );
-      remaining = batch.remaining;
-    }
-    await step('verify', () => migration.verify());
-    await step('cutover', async () => migration.cutover(await read.latest()));
+    await migrateStep('patches', async () => {
+      while (!(await migration.patches(PATCH_FILES)).done);
+    });
+    await migrateStep('verify', async () => {
+      while (!(await migration.verifyNext(VERIFY_FILES)).done);
+    });
+    await migrateStep('cutover', async () =>
+      migration.cutover(await read.latest())
+    );
   });
   report.migrateMs = migrateMs;
+  report.migrateSteps = migrateSteps;
+  if (migrateOnly) {
+    // process.exit skips the finally below, so stop the hub here.
+    await dev.stop();
+    console.log(JSON.stringify(report, null, 2));
+    process.exit(0);
+  }
 
   // 3. The pages, five times each, in a browser signed in as Alice.
   const browser = await chromium.launch();

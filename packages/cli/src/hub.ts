@@ -2,9 +2,13 @@ import { Client } from '@thaddeus.run/client';
 import type { Identity } from '@thaddeus.run/identity';
 import {
   type Cutover,
+  evidenceRecords,
   type MigrationPhase,
+  PATCH_FILES,
+  type Report,
   Source,
   transferTo,
+  VERIFY_FILES,
 } from '@thaddeus.run/migrate';
 import {
   chmodSync,
@@ -20,7 +24,10 @@ import { parseArgs, type ParseArgsConfig } from 'node:util';
 
 import { cliConfigDir, isServerUrl } from './config';
 import {
+  evidenceParts,
+  type FetchLike,
   HubClient,
+  type HubMigration,
   HubRefusal,
   type HubTarget,
   type Linked,
@@ -36,10 +43,15 @@ import { abortableSleep, type WatchSleep } from './watch';
 /** The hub `thaddeus hub login` links to when no URL is given. */
 export const DEFAULT_HUB = 'https://hub.thaddeus.run';
 
-// Files sent per transferTo call, and so per progress line.
-const BATCH = 100;
-
 const NOT_LOGGED_IN = 'not logged in to a hub, run thaddeus hub login';
+
+/**
+ * How many times in all `thaddeus hub migrate` sends one read to the
+ * keyless source when the server closes it before answering, and the pause
+ * between two sends.
+ */
+const SOURCE_ATTEMPTS = 30;
+const SOURCE_PAUSE_MS = 1_000;
 
 const USAGE = [
   'usage: thaddeus hub login [url]',
@@ -383,8 +395,9 @@ function logout(args: readonly string[], env: HubEnv): number {
 /**
  * Moves a keyless repository into `<org>/<repo>` on the linked hub: read and
  * verify the source, have the hub prepare the repository, sign the owner's
- * consent for the hub's service, upload every file in batches, then verify
- * and cut over. A rerun after a failure uploads only what the hub lacks.
+ * consent for the hub's service, then run the hub's bounded steps in order
+ * (see `runSteps`). A rerun after a failure signs a new consent and uploads
+ * only what the hub lacks.
  */
 async function migrate(
   args: readonly string[],
@@ -408,9 +421,15 @@ async function migrate(
   if (session === null) return 1;
   const { login: saved, identity, hub } = session;
   const resolved = await resolveTarget(env, hub, target);
+  const { org, repo } = resolved;
 
+  env.out(`reading ${sourceRepo} from ${server}`);
   const source = await Source.read(
-    new Client(server, identity, env.fetchImpl),
+    new Client(
+      server,
+      identity,
+      sourceFetch(env.fetchImpl ?? ((request) => fetch(request)), env)
+    ),
     sourceRepo,
     { server }
   );
@@ -431,40 +450,130 @@ async function migrate(
   const consent = source.consent(identity, {
     service,
     tenant: resolved.tenant,
-    repo: resolved.repo,
+    repo,
   });
-  const begun = await migration.begin(consent, source.evidence);
+  await migration.open(consent);
   progress.resumable = true;
-  if (begun.missing < begun.files) {
-    env.out(
-      `resuming: ${begun.files - begun.missing} of ${begun.files} files are already on the hub`
+  env.out(`opened the migration into ${org}/${repo}`);
+  const { files, cutover } = await runSteps(
+    migration,
+    source,
+    identity,
+    consent,
+    env.out
+  );
+  env.out(
+    `migrated ${files} files, cut over at version ${mainVersion(cutover)}`
+  );
+  return 0;
+}
+
+/**
+ * The steps after `open`, each repeated until the hub says it is done and
+ * each printing a line of progress: the evidence in parts of at most
+ * EVIDENCE_PART_BYTES, finish, uploads of what the hub still lacks, patches
+ * PATCH_FILES pairs at a time, verify VERIFY_FILES files at a time, then
+ * cutover against the source's current heads. A rerun signs a new consent:
+ * the hub keeps the files it sealed, so only missing ones go up again, but
+ * it sends the evidence again and builds patches and verifies from the
+ * start, since their cursors belong to the consent.
+ */
+async function runSteps(
+  migration: HubMigration,
+  source: Source,
+  identity: Identity,
+  consent: string,
+  out: (line: string) => void
+): Promise<{ files: number; cutover: Cutover }> {
+  const parts = evidenceParts(evidenceRecords(source.evidence));
+  for (const [i, part] of parts.entries()) {
+    await migration.evidence(part);
+    out(`sent evidence part ${i + 1} of ${parts.length}`);
+  }
+  const finished = await migration.finish();
+  out(`checked the evidence of ${finished.files} files`);
+  if (finished.missing < finished.files) {
+    out(
+      `resuming: ${finished.files - finished.missing} of ${finished.files} files are already on the hub`
     );
   }
 
   let sent = 0;
-  let remaining = begun.missing;
-  while (remaining > 0) {
-    const batch = await transferTo(source, identity, migration, consent, {
-      limit: BATCH,
-    });
-    sent += batch.stored + batch.present;
-    remaining = batch.remaining;
-    env.out(`uploaded ${sent} of ${begun.missing} files`);
-    // Every missing file has gone once; a hub that still lacks some is not
-    // recording them, and another pass would loop.
-    if (remaining > 0 && sent >= begun.missing) {
-      throw new Error(
-        `the hub still lacks ${remaining} files after ${sent} uploads`
-      );
-    }
+  await transferTo(source, identity, migration, consent, {
+    onBatch: (batch) => {
+      sent += batch.stored + batch.present;
+      out(`uploaded ${sent} of ${finished.missing} files`);
+    },
+  });
+
+  for (;;) {
+    const built = await migration.patches(PATCH_FILES);
+    out(`built ${built.built} of ${built.total} patches`);
+    if (built.done) break;
   }
 
-  await migration.verify();
+  let report: Report;
+  for (;;) {
+    const checked = await migration.verifyNext(VERIFY_FILES);
+    if (checked.done) {
+      report = checked.report;
+      break;
+    }
+    out(`verified ${checked.checked} of ${checked.total} files`);
+  }
+  out(`verified ${report.files} of ${report.files} files`);
+
   const cutover = await migration.cutover(await source.latest());
-  env.out(
-    `migrated ${begun.files} files, cut over at version ${mainVersion(cutover)}`
-  );
-  return 0;
+  return { files: finished.files, cutover };
+}
+
+/**
+ * The fetch `thaddeus hub migrate` reads the keyless source with.
+ * `thaddeus serve` closes a request after 10 s without traffic, and the
+ * first request after the server starts loads the whole repository before
+ * it answers. A 15,000-file repository on a disk the page cache did not
+ * hold took longer than that, so the read failed with "The socket
+ * connection was closed unexpectedly". The server goes on loading after it
+ * closes the connection and keeps the repository in memory, so the same
+ * read sent again gets its answer once the load is done. Only reads (GET
+ * and HEAD) are sent again, only when the connection closed before an
+ * answer, and at most SOURCE_ATTEMPTS times in all.
+ */
+export function sourceFetch(
+  fetchImpl: FetchLike,
+  env: Pick<HubEnv, 'out' | 'sleep' | 'signal'>
+): FetchLike {
+  const sleep = env.sleep ?? abortableSleep;
+  const signal = env.signal ?? new AbortController().signal;
+  return async (request) => {
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      return fetchImpl(request);
+    }
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        // A copy each time, as a Request may be used once.
+        return await fetchImpl(new Request(request));
+      } catch (error) {
+        if (!closedEarly(error) || attempt >= SOURCE_ATTEMPTS) throw error;
+        env.out(
+          `the keyless server closed a read before answering; sending it again (attempt ${attempt + 1} of ${SOURCE_ATTEMPTS})`
+        );
+        await sleep(SOURCE_PAUSE_MS, signal);
+        if (signal.aborted) throw error;
+      }
+    }
+  };
+}
+
+// Whether `error` is a connection the server closed before it answered:
+// ECONNRESET as Bun's fetch reports it, UND_ERR_SOCKET as Node's does.
+function closedEarly(error: unknown): boolean {
+  const { code, cause } = (error ?? {}) as {
+    code?: unknown;
+    cause?: { code?: unknown };
+  };
+  const reported = code ?? cause?.code;
+  return reported === 'ECONNRESET' || reported === 'UND_ERR_SOCKET';
 }
 
 // The version main reached at cutover, or the newest of any view without one.
