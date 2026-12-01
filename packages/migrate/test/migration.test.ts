@@ -19,6 +19,7 @@ import {
 } from '../src';
 import {
   Author,
+  buildPatches,
   bytes,
   contains,
   keyless,
@@ -78,6 +79,7 @@ async function migrate(
   const st = await steps(s, owner, target.tenant, target.repo);
   await s.migrator.begin(st.edit, token, source.evidence);
   await transfer(source, owner, s.migrator, st.edit, token);
+  await buildPatches(s.migrator, st);
   const report = await s.migrator.verify(st.read);
   const cut = await s.migrator.cutover(st.integrate, await source.latest());
   return { token, st, report, cut };
@@ -121,6 +123,7 @@ describe('the owner migrates a keyless repository', () => {
     expect(sent).toEqual({ stored: progress.files, present: 0, remaining: 0 });
     expect(await s.migrator.missing(st.edit)).toEqual([]);
 
+    await buildPatches(s.migrator, st);
     const report = await s.migrator.verify(st.read);
     expect(report.views.map((v) => v.view)).toEqual(['main', 'release']);
     expect(report.views[0]?.versions.map((v) => v.head)).toEqual(
@@ -567,6 +570,7 @@ describe('evidence and content are checked, not trusted', () => {
     await s.backend.delete(opKey!);
     const fresh = await s.reopen();
     const again = await steps(fresh, owner, 'acme', 'web');
+    await buildPatches(fresh.migrator, again);
     await refused(fresh.migrator.verify(again.read), 'invalid_evidence');
   });
 });
@@ -585,6 +589,7 @@ describe('old clients, a moving source and restarts', () => {
     const st = await steps(s, owner, 'acme', 'web');
     await s.migrator.begin(st.edit, token, source.evidence);
     await transfer(source, owner, s.migrator, st.edit, token);
+    await buildPatches(s.migrator, st);
     await s.migrator.verify(st.read);
 
     // The shipped client keeps publishing to the keyless source mid-migration.
@@ -618,6 +623,7 @@ describe('old clients, a moving source and restarts', () => {
       present: 0,
       remaining: 0,
     });
+    await buildPatches(s.migrator, st);
     await s.migrator.verify(st.read);
     const cut = await s.migrator.cutover(st.integrate, await newer.latest());
     expect(cut.views.find((v) => v.view === 'main')?.head.version).toBe(5);
@@ -665,6 +671,7 @@ describe('old clients, a moving source and restarts', () => {
         present: 0,
         remaining: 0,
       });
+      await buildPatches(after.migrator, st2);
       await after.migrator.verify(st2.read);
 
       // Cutover stopped after two versions of main.
@@ -782,10 +789,13 @@ describe('independent repositories', () => {
     await s.migrator.begin(sb.edit, tb, b.evidence);
     await transfer(b, other, s.migrator, sb.edit, tb);
     await transfer(a, owner, s.migrator, sa.edit, ta, { limit: 1 });
+    await buildPatches(s.migrator, sb);
     await s.migrator.verify(sb.read);
+    await refused(s.migrator.patches(sa.read, sa.edit, 200), 'incomplete');
     await refused(s.migrator.verify(sa.read), 'incomplete');
     await s.migrator.cutover(sb.integrate, await b.latest());
     await transfer(a, owner, s.migrator, sa.edit, ta);
+    await buildPatches(s.migrator, sa);
     await s.migrator.verify(sa.read);
     await s.migrator.cutover(sa.integrate, await a.latest());
 

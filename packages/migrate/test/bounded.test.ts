@@ -27,12 +27,13 @@ import {
 } from '../src';
 import { chunkOf, holds, readMeta, writeSummary } from '../src/summary';
 import {
+  audited,
   Author,
+  buildPatches,
   bytes,
   keyless,
   readSource,
   refused,
-  type Service,
   service,
   steps,
   tenant,
@@ -137,6 +138,7 @@ describe('evidence in parts', () => {
 
     const begun = await s.migrator.begin(st.edit, token, source.evidence);
     await transfer(source, owner, s.migrator, st.edit, token);
+    await buildPatches(s.migrator, st);
     const viaBegin = await s.migrator.verify(st.read);
 
     // A second service with the same identity accepts the same consent.
@@ -163,6 +165,7 @@ describe('evidence in parts', () => {
       'importing'
     );
     await transfer(source, owner, other.migrator, ot.edit, token);
+    await buildPatches(other.migrator, ot);
     expect(await other.migrator.verify(ot.read)).toEqual(viaBegin);
     const digest = (await s.migrator.status('acme', 'web'))?.report;
     expect(digest).toBeString();
@@ -313,6 +316,7 @@ describe('evidence in parts', () => {
     expect(decodeConsent(second).id).not.toBe(decodeConsent(token).id);
     await inParts(s.migrator, st.edit, second, records);
     await transfer(source, owner, s.migrator, st.edit, second);
+    await buildPatches(s.migrator, st);
     await s.migrator.verify(st.read);
     // The export carries X as the second consent received it.
     const archive = verifyArchive(await s.migrator.export(st.read));
@@ -436,6 +440,7 @@ describe('evidence in parts', () => {
       'importing'
     );
     await transfer(source, owner, after.migrator, st2.edit, token);
+    await buildPatches(after.migrator, st2);
     expect((await after.migrator.verify(st2.read)).files).toBe(progress.files);
   });
 });
@@ -476,6 +481,7 @@ describe('a stored summary', () => {
     });
     await inParts(s.migrator, st.edit, token, records);
     await transfer(source, owner, s.migrator, st.edit, token);
+    await buildPatches(s.migrator, st);
     await s.migrator.verify(st.read);
     await s.migrator.cutover(st.integrate, await source.latest());
     // A repository cut over by an older hub has no summary.
@@ -547,17 +553,6 @@ describe('a stored summary', () => {
     }
   });
 });
-
-// How many plaintext reads or writes key custody has audited for acme. Each
-// open and each seal writes one record, so a step's opens are the
-// difference across it.
-async function audited(
-  s: Service,
-  event: 'plaintext.read' | 'plaintext.write'
-): Promise<number> {
-  return (await s.authority.audit('acme')).filter((r) => r.event === event)
-    .length;
-}
 
 // Decrypts `files` with the owner's keys, as transferTo does before a batch.
 async function uploads(
@@ -649,6 +644,7 @@ describe('batched uploads and verify in slices', () => {
     const { owner, identity, s, source, token, st, records } = await sizable();
     await inParts(s.migrator, st.edit, token, records);
     await transfer(source, owner, s.migrator, st.edit, token);
+    await buildPatches(s.migrator, st);
     const whole = await s.migrator.verify(st.read);
 
     // A second service with the same identity takes the same consent and
@@ -658,6 +654,7 @@ describe('batched uploads and verify in slices', () => {
     const ot = await steps(other, owner, 'acme', 'web');
     const progress = await inParts(other.migrator, ot.edit, token, records);
     await transfer(source, owner, other.migrator, ot.edit, token);
+    await buildPatches(other.migrator, ot);
     const total = progress.files;
     expect(total).toBeGreaterThan(14);
 
@@ -692,6 +689,7 @@ describe('batched uploads and verify in slices', () => {
     const { owner, s, source, token, st, records } = await sizable();
     const progress = await inParts(s.migrator, st.edit, token, records);
     await transfer(source, owner, s.migrator, st.edit, token);
+    await buildPatches(s.migrator, st);
 
     const opened: number[] = [];
     let done = false;
@@ -713,6 +711,9 @@ describe('batched uploads and verify in slices', () => {
     const { owner, s, source, token, st, records } = await sizable();
     const progress = await inParts(s.migrator, st.edit, token, records);
     await transfer(source, owner, s.migrator, st.edit, token);
+    await buildPatches(s.migrator, st);
+    // The opens building the patches made, before verify opens any file.
+    const patching = await audited(s, 'plaintext.read');
     const total = progress.files;
     await s.migrator.verifyNext(st.read, 7);
     expect(await s.migrator.verifyNext(st.read, 7)).toEqual({
@@ -733,7 +734,7 @@ describe('batched uploads and verify in slices', () => {
     expect((await after.migrator.status('acme', 'web'))?.state).toBe(
       'verified'
     );
-    expect(await audited(after, 'plaintext.read')).toBe(total);
+    expect(await audited(after, 'plaintext.read')).toBe(patching + total);
 
     // A verified migration answers again from its stored sizes, opening
     // nothing.
@@ -741,20 +742,20 @@ describe('batched uploads and verify in slices', () => {
       done: true,
       report,
     });
-    expect(await audited(after, 'plaintext.read')).toBe(total);
+    expect(await audited(after, 'plaintext.read')).toBe(patching + total);
   });
 
   test('verify still refuses with incomplete while files are missing', async () => {
     const { owner, s, source, token, st, records } = await sizable();
     const progress = await inParts(s.migrator, st.edit, token, records);
     const total = progress.files;
+    // Summary order, which verification follows.
+    const order = await s.migrator.missing(st.edit);
     await transfer(source, owner, s.migrator, st.edit, token, { limit: 10 });
 
-    expect(await s.migrator.verifyNext(st.read, 7)).toEqual({
-      done: false,
-      checked: 7,
-      total,
-    });
+    // Patches open both sides of every change, so they wait for every file,
+    // and verify waits for them.
+    await refused(s.migrator.patches(st.read, st.edit, 200), 'incomplete');
     await refused(s.migrator.verifyNext(st.read, 7), 'incomplete');
     await refused(s.migrator.verify(st.read), 'incomplete');
     expect((await s.migrator.status('acme', 'web'))?.state).toBe('importing');
@@ -763,10 +764,31 @@ describe('batched uploads and verify in slices', () => {
       'wrong_state'
     );
 
+    // The eleventh file is lost from storage after the patches are built:
+    // verify checks the ten before it and refuses there.
+    await transfer(source, owner, s.migrator, st.edit, token);
+    await buildPatches(s.migrator, st);
+    const lost = order[10];
+    if (lost === undefined) throw new Error('need eleven files');
+    const key = (await s.backend.list('trusted/acme/')).find(
+      (k) => k.includes('/content/') && k.endsWith(`/${lost.contentId}`)
+    );
+    if (key === undefined) throw new Error('the eleventh file is not sealed');
+    await s.backend.delete(key);
+    const patching = await audited(s, 'plaintext.read');
+    expect(await s.migrator.verifyNext(st.read, 7)).toEqual({
+      done: false,
+      checked: 7,
+      total,
+    });
+    await refused(s.migrator.verifyNext(st.read, 7), 'incomplete');
+    await refused(s.migrator.verify(st.read), 'incomplete');
+    expect((await s.migrator.status('acme', 'web'))?.state).toBe('importing');
+
     await transfer(source, owner, s.migrator, st.edit, token);
     expect((await s.migrator.verify(st.read)).files).toBe(total);
     // The ten files checked before the refusal were not opened again.
-    expect(await audited(s, 'plaintext.read')).toBe(total);
+    expect((await audited(s, 'plaintext.read')) - patching).toBe(total);
   });
 
   test('the step limits are the numbers the hub bounds requests with', () => {
@@ -828,6 +850,8 @@ describe('batched uploads and verify in slices', () => {
       (f) => f.bytes.length
     );
     await transfer(source, owner, s.migrator, st.edit, token);
+    await buildPatches(s.migrator, st);
+    const patching = await audited(s, 'plaintext.read');
     const budgeted = (verifyBytes: number) =>
       new Migrator({
         authority: s.authority,
@@ -871,24 +895,28 @@ describe('batched uploads and verify in slices', () => {
     expect(Math.max(...lengths)).toBeLessThan(7);
     expect(report.files).toBe(order.length);
     expect(report.bytes).toBe(sizes.reduce((a, b) => a + b, 0));
-    expect(await audited(s, 'plaintext.read')).toBe(order.length);
+    expect((await audited(s, 'plaintext.read')) - patching).toBe(order.length);
   });
 
   test('verify starts over after a rollback under the same consent', async () => {
     const { owner, s, source, token, st, records } = await sizable();
-    const progress = await inParts(s.migrator, st.edit, token, records);
+    await inParts(s.migrator, st.edit, token, records);
     await transfer(source, owner, s.migrator, st.edit, token);
+    await buildPatches(s.migrator, st);
     const report = await s.migrator.verify(st.read);
+    // Every open the patches and verification made.
+    const once = await audited(s, 'plaintext.read');
     await s.migrator.rollback(st.integrate);
 
-    // The rollback withdrew every sealed file, so the stored cursor must
-    // not carry the earlier verification over.
+    // The rollback withdrew every sealed file and patch, so the stored
+    // cursors must not carry the earlier patches or verification over.
     await inParts(s.migrator, st.edit, token, records);
     await refused(s.migrator.verifyNext(st.read, 7), 'incomplete');
     expect((await s.migrator.status('acme', 'web'))?.state).toBe('importing');
     await transfer(source, owner, s.migrator, st.edit, token);
+    await buildPatches(s.migrator, st);
     expect(await s.migrator.verify(st.read)).toEqual(report);
-    expect(await audited(s, 'plaintext.read')).toBe(2 * progress.files);
+    expect(await audited(s, 'plaintext.read')).toBe(2 * once);
   });
 
   test('transferTo sends what is missing through putMany', async () => {

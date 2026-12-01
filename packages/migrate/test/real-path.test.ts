@@ -246,7 +246,10 @@ test('the CLI user path, two killed migration processes and a second identity', 
     plaintextLeak: false,
   });
   expect(result.keysChecked).toBeGreaterThan(0);
-  expect(result.plaintextWrites).toBe(4);
+  // Four files sealed, and one patch for each of the four (version, path)
+  // pairs: README.md and src/main.rs added, src/main.rs changed,
+  // src/auth.rs added.
+  expect(result.plaintextWrites).toBe(8);
   expect(result.plaintextReads).toBeGreaterThan(0);
 
   // The keyless source was never changed: the shipped CLI still pulls,

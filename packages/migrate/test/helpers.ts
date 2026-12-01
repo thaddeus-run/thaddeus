@@ -23,6 +23,7 @@ import {
   MigrationError,
   type MigrationErrorCode,
   Migrator,
+  PATCH_FILES,
   Source,
 } from '../src';
 
@@ -263,6 +264,57 @@ export async function steps(
     read: await use('read'),
     integrate: await use('integrate'),
   };
+}
+
+/**
+ * Runs the patches step to the end, as the CLI does between the uploads and
+ * verify. Verify refuses until it has.
+ */
+export async function buildPatches(
+  migrator: Migrator,
+  st: Pick<Steps, 'read' | 'edit'>
+): Promise<void> {
+  let done = false;
+  while (!done) {
+    done = (await migrator.patches(st.read, st.edit, PATCH_FILES)).done;
+  }
+}
+
+// A read authorization for `who` in acme/web that covers only `paths`.
+export async function readOnly(
+  s: Service,
+  who: Identity,
+  paths: string[]
+): Promise<Authorization> {
+  const request = {
+    service: s.authority.did,
+    tenant: 'acme',
+    principal: who.did,
+    subject: who.did,
+    kind: 'human' as const,
+    grants: [{ repo: 'web', scopes: ['read' as const], paths }],
+  };
+  const { token } = await s.authority.issue(
+    request,
+    proveIssue(who, request, { now: s.clock.now() })
+  );
+  const action = { scope: 'read' as const, tenant: 'acme', repo: 'web', paths };
+  return s.authority.authorize(
+    token,
+    action,
+    proveAction(who, token, action, { now: s.clock.now() })
+  );
+}
+
+// How many plaintext reads or writes key custody has audited for acme. Each
+// open and each seal writes one record, so a step's opens are the
+// difference across it.
+export async function audited(
+  s: Service,
+  event: 'plaintext.read' | 'plaintext.write'
+): Promise<number> {
+  return (await s.authority.audit('acme')).filter((r) => r.event === event)
+    .length;
 }
 
 /** Reads `author`'s repository as its owner's client would for migration. */

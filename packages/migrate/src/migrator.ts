@@ -41,6 +41,7 @@ import {
   verifyEvidence,
 } from './evidence';
 import { changedPaths, type Entry } from './history';
+import { type FilePatch, patchFor } from './patch';
 import {
   buildReport,
   evidenceDigest,
@@ -121,6 +122,16 @@ export type VerifyProgress =
   | { readonly done: false; readonly checked: number; readonly total: number }
   | { readonly done: true; readonly report: Report };
 
+/**
+ * Where building a consent's patches stands: how many (version, changed
+ * path) pairs have a stored patch, out of how many in all.
+ */
+export interface PatchProgress {
+  readonly done: boolean;
+  readonly built: number;
+  readonly total: number;
+}
+
 /** How many evidence records a consent has received so far. */
 export interface EvidenceProgress {
   readonly consent: string;
@@ -170,6 +181,9 @@ export interface MigratorOptions {
   // The plaintext bytes after which a verify slice ends; VERIFY_BYTES
   // unless a test sets a smaller budget.
   readonly verifyBytes?: number;
+  // The plaintext bytes after which a patches slice ends; PATCH_BYTES
+  // unless a test sets a smaller budget.
+  readonly patchBytes?: number;
 }
 
 interface StoredContent {
@@ -226,6 +240,33 @@ interface StoredSizes {
   readonly sizes: readonly number[];
 }
 
+// How far building a consent's patches has got: the next pair is the
+// `offset`th changed path of version `version` of the `view`th view of the
+// summary, `built` pairs come before it, and there are `total` in all. It
+// is done when `built` reaches `total`.
+interface PatchCursor {
+  readonly v: 1;
+  readonly view: number;
+  readonly version: number;
+  readonly offset: number;
+  readonly built: number;
+  readonly total: number;
+}
+
+// One file's patch in one version of a view. The text is sealed under the
+// file's path; a binary file has none and `size` 0.
+interface StoredPatch {
+  readonly v: 1;
+  readonly view: string;
+  readonly version: number;
+  readonly path: string;
+  readonly kind: FilePatch['kind'];
+  readonly binary: boolean;
+  // The UTF-8 bytes of the patch text.
+  readonly size: number;
+  readonly sealed: SealedContent | null;
+}
+
 // A consent with its evidence loaded and checked, for `export`.
 interface Loaded {
   readonly token: string;
@@ -262,12 +303,30 @@ export const VERIFY_FILES = 500;
  */
 export const VERIFY_BYTES: number = 64 * 1024 * 1024;
 
+/**
+ * The most (version, changed path) pairs one `patches` slice builds; a
+ * larger limit is cut to it.
+ */
+export const PATCH_FILES = 200;
+
+/**
+ * The plaintext bytes after which a `patches` slice ends. A slice builds at
+ * least one pair, so it opens at most this plus one pair's two files.
+ */
+export const PATCH_BYTES: number = 64 * 1024 * 1024;
+
 const repoKey = (repo: string): string => digest('thaddeus.migrate.name', repo);
 const fileKey = (f: FileRef): string => `${f.path}\0${f.contentId}`;
 
 // `trusted/` holds the repository in the trusted-service format: sealed
-// content and the revisions service head records name. `migrate/` holds how
-// it got there: consents, the original signed evidence and the state log.
+// content, the revisions service head records name, and each migrated
+// version's patches. `migrate/` holds how it got there: consents, the
+// original signed evidence and the state log.
+//
+// Under `trusted/<tenant>/<repo digest>/`:
+//   content/<path digest>/<content id>                 a sealed file
+//   revision/<revision>                                a revision's entries
+//   patch/<view digest>/<version>/<path digest>        a file's patch
 //
 // Under `migrate/<tenant>/<repo digest>/`:
 //   consent/<consent>                 the owner's consent token
@@ -280,6 +339,7 @@ const fileKey = (f: FileRef): string => `${f.path}\0${f.contentId}`;
 //   summary/<consent>/...             what later steps read (see summary.ts)
 //   verify/<consent>/cursor           how far verification has got
 //   verify/<consent>/sizes/<n>        sizes of the opened files of chunk n
+//   patches/<consent>/cursor          how far building patches has got
 //   state/<seq>                       the state log
 const trustedPrefix = (tenant: string, repo: string): string =>
   `trusted/${tenant}/${repoKey(repo)}/`;
@@ -303,6 +363,18 @@ const cursorKey = (base: string, consent: string): string =>
   `${base}verify/${consent}/cursor`;
 const sizesKey = (base: string, consent: string, chunk: number): string =>
   `${base}verify/${consent}/sizes/${pad(chunk)}`;
+const patchCursorKey = (base: string, consent: string): string =>
+  `${base}patches/${consent}/cursor`;
+// View names may hold `/`, so a view is filed under a digest of its name, as
+// the summary files its history.
+const patchKey = (
+  tenant: string,
+  repo: string,
+  view: string,
+  version: number,
+  path: string
+): string =>
+  `${trustedPrefix(tenant, repo)}patch/${digest('thaddeus.migrate.view', view)}/${pad(version)}/${digest('thaddeus.migrate.path', path)}`;
 
 function invalid(message: string): never {
   throw new MigrationError('invalid_evidence', message);
@@ -313,6 +385,21 @@ function checkLimit(limit: number): void {
   if (!Number.isSafeInteger(limit) || limit <= 0) {
     throw new MigrationError('malformed', 'a limit is a positive whole number');
   }
+}
+
+// Every path whose content differs between two trees, sorted, with its
+// content id on each side; null where the file is absent.
+function fileChanges(
+  before: readonly Entry[],
+  after: readonly Entry[]
+): FileChange[] {
+  const idBefore = new Map(before.map((e) => [e.path, e.contentId]));
+  const idAfter = new Map(after.map((e) => [e.path, e.contentId]));
+  return changedPaths(before, after).map((path) => ({
+    path,
+    before: idBefore.get(path) ?? null,
+    after: idAfter.get(path) ?? null,
+  }));
 }
 
 /**
@@ -329,15 +416,19 @@ function checkLimit(limit: number): void {
  *    machine, checks each hashes to the content id the owner signed and
  *    seals it under the repository's data key; `put` takes one. `missing`
  *    says what is left, so an interrupted import resumes where it stopped.
- * 3. `verifyNext` (read) opens the next slice of sealed files again and
- *    checks each, keeping a cursor; the last slice compares the
- *    reconstructed history with the revisions the owner signed. `verify`
- *    runs it to the end.
- * 4. `cutover` (integrate) refuses if the source moved, then replays every
+ * 3. `patches` (read and edit) builds the patch of every file each version
+ *    changed, a slice at a time with a stored cursor: it opens both sides
+ *    and seals the patch under the file's path. `patchesAt` serves them
+ *    after cutover.
+ * 4. `verifyNext` (read) refuses until the patches are built, then opens
+ *    the next slice of sealed files again and checks each, keeping a
+ *    cursor; the last slice compares the reconstructed history with the
+ *    revisions the owner signed. `verify` runs it to the end.
+ * 5. `cutover` (integrate) refuses if the source moved, then replays every
  *    source version as a service head record.
- * 5. `rollback` (integrate) withdraws the trusted copy while nothing has
+ * 6. `rollback` (integrate) withdraws the trusted copy while nothing has
  *    been built on it; the keyless source was never changed.
- * 6. `export` (read) writes a deterministic archive of the evidence and the
+ * 7. `export` (read) writes a deterministic archive of the evidence and the
  *    files that `verifyArchive` checks offline.
  */
 export class Migrator {
@@ -346,6 +437,7 @@ export class Migrator {
   readonly #backend: Backend;
   readonly #now: () => number;
   readonly #verifyBytes: number;
+  readonly #patchBytes: number;
   readonly #locks = new Map<string, Promise<unknown>>();
 
   constructor(options: MigratorOptions) {
@@ -357,6 +449,7 @@ export class Migrator {
     this.#backend = options.backend;
     this.#now = options.now ?? Date.now;
     this.#verifyBytes = options.verifyBytes ?? VERIFY_BYTES;
+    this.#patchBytes = options.patchBytes ?? PATCH_BYTES;
   }
 
   /** The DID of the service this migrator writes for. */
@@ -611,6 +704,60 @@ export class Migrator {
   }
 
   /**
+   * Builds the patch of every file each migrated version changed, a slice at
+   * a time, after the uploads and before `verifyNext`. Each call takes the
+   * (version, changed path) pairs after a stored cursor, in summary order:
+   * it opens both sides through key custody with `read`, seals `patchFor`'s
+   * text under the file's path with `edit` and stores it with the file's
+   * kind. A binary file's kind is stored with no text. A slice ends after
+   * `limit` pairs (at most PATCH_FILES) or once it has opened PATCH_BYTES of
+   * plaintext, and builds at least one. Refuses with `incomplete` at the
+   * first file that is not sealed yet, keeping the patches built before it.
+   * Both authorizations must cover the whole repository and be the
+   * migrating owner's.
+   */
+  async patches(
+    read: Authorization,
+    edit: Authorization,
+    limit: number
+  ): Promise<PatchProgress> {
+    const { tenant, repo } = this.#target(edit, 'edit', true);
+    const target = this.#target(read, 'read', true);
+    if (target.tenant !== tenant || target.repo !== repo) {
+      throw new MigrationError(
+        'wrong_target',
+        `the read authorization is for ${target.tenant}/${target.repo}, not ${tenant}/${repo}`
+      );
+    }
+    checkLimit(limit);
+    const most = Math.min(limit, PATCH_FILES);
+    return this.#lock(tenant, repo, async () => {
+      const { state, consent } = await this.#owned(tenant, repo, edit, [
+        'importing',
+        'verified',
+      ]);
+      this.#owner(consent, read);
+      this.#live(consent);
+      const prefix = summaryPrefix(migratePrefix(tenant, repo), state.consent);
+      const meta = await requireMeta(this.#backend, prefix);
+      const cursor = await this.#patchSlice(
+        tenant,
+        repo,
+        { read, edit },
+        prefix,
+        meta,
+        state.consent,
+        most
+      );
+      return {
+        done: cursor.built >= cursor.total,
+        built: cursor.built,
+        total: cursor.total,
+      };
+    });
+  }
+
+  /**
    * Compares the trusted copy with the source before cutover, a slice at a
    * time. Each call opens sealed files after a stored cursor through key
    * custody, checks each hash and stores its size, until it has opened
@@ -618,9 +765,9 @@ export class Migrator {
    * call that checks the last file also checks every evidence record the
    * consent received is still stored, builds the report from the stored
    * summary and sizes, and moves the migration to `verified`. Refuses with
-   * `incomplete` at the first file that is not sealed yet, keeping what it
-   * checked before it. Once every file is checked, calling again rebuilds
-   * the same report without opening a file.
+   * `incomplete` until `patches` is done, and at the first file that is not
+   * sealed yet, keeping what it checked before it. Once every file is
+   * checked, calling again rebuilds the same report without opening a file.
    */
   async verifyNext(
     authorization: Authorization,
@@ -639,6 +786,9 @@ export class Migrator {
       const base = migratePrefix(tenant, repo);
       const prefix = summaryPrefix(base, state.consent);
       const meta = await requireMeta(this.#backend, prefix);
+      if (!(await this.#patched(base, state.consent))) {
+        throw new MigrationError('incomplete', 'patches are not built yet');
+      }
       const { checked } = await this.#verifySlice(
         tenant,
         repo,
@@ -679,7 +829,8 @@ export class Migrator {
 
   /**
    * Runs `verifyNext` to the end, 500 files a slice, and returns the
-   * report. Refuses with `incomplete` while files are missing.
+   * report. Refuses with `incomplete` while files are missing or patches
+   * are not built.
    */
   async verify(authorization: Authorization): Promise<Report> {
     while (true) {
@@ -997,17 +1148,45 @@ export class Migrator {
     const after = await this.#entries(tenant, repo, at(version));
     const before =
       version === 0 ? [] : await this.#entries(tenant, repo, at(version - 1));
-    const idBefore = new Map(before.map((e) => [e.path, e.contentId]));
-    const idAfter = new Map(after.map((e) => [e.path, e.contentId]));
-    const paths = changedPaths(before, after);
-    const changed = paths
-      .filter((path) => authorization.allows(path))
-      .map((path) => ({
-        path,
-        before: idBefore.get(path) ?? null,
-        after: idAfter.get(path) ?? null,
-      }));
-    return { changed, hidden: paths.length - changed.length };
+    const all = fileChanges(before, after);
+    const changed = all.filter((c) => authorization.allows(c.path));
+    return { changed, hidden: all.length - changed.length };
+  }
+
+  /**
+   * The stored patches of `paths` at one version of a cut-over view, in the
+   * order asked, each opened through key custody. Null where that version
+   * stored no patch for a path: the path did not change, or the repository
+   * was migrated before patches were built. Every path must be one
+   * `authorization` may read: a call that names another is refused with
+   * `scope_denied` before anything is opened, never answered without it.
+   */
+  async patchesAt(
+    authorization: Authorization,
+    view: string,
+    version: number,
+    paths: readonly string[]
+  ): Promise<(FilePatch | null)[]> {
+    const { tenant, repo, head } = await this.#served(authorization, view);
+    this.#has(view, head, version);
+    if (!Array.isArray(paths) || paths.some((p) => typeof p !== 'string')) {
+      throw new MigrationError('malformed', 'paths is a list of paths');
+    }
+    for (const path of paths) {
+      if (!authorization.allows(path)) {
+        throw new MigrationError(
+          'scope_denied',
+          `${path} is outside the authorized paths`
+        );
+      }
+    }
+    const out: (FilePatch | null)[] = [];
+    for (const path of paths) {
+      out.push(
+        await this.#openPatch(tenant, repo, authorization, view, version, path)
+      );
+    }
+    return out;
   }
 
   // Checks the authorization is genuine and live for this step's scope. Steps
@@ -1368,8 +1547,9 @@ export class Migrator {
     };
     await this.#backend.put(indexKey(base, consent.id), encodeRecord(index));
     // A rollback since an earlier verification under this consent withdrew
-    // the files it checked, so verification starts over.
+    // the files it checked and the patches it built, so both start over.
     await this.#backend.delete(cursorKey(base, consent.id));
+    await this.#backend.delete(patchCursorKey(base, consent.id));
     await writeSummary(
       this.#backend,
       summaryPrefix(base, consent.id),
@@ -1588,6 +1768,224 @@ export class Migrator {
       );
     }
     return inventory;
+  }
+
+  // Builds patches after the stored cursor, in summary order (each view,
+  // each version oldest first, each changed path sorted), until it has
+  // built `limit` or opened the byte budget of plaintext, then stores the
+  // cursor after them. It builds at least one. A side that is not sealed
+  // yet ends the slice with `incomplete` once the cursor is stored. A pair
+  // built again after a crash before the cursor moved replaces its patch.
+  // Returns the cursor it ends on.
+  async #patchSlice(
+    tenant: string,
+    repo: string,
+    auth: { readonly read: Authorization; readonly edit: Authorization },
+    prefix: string,
+    meta: SummaryMeta,
+    consentId: string,
+    limit: number
+  ): Promise<PatchCursor> {
+    const base = migratePrefix(tenant, repo);
+    let cursor = await this.#patchCursor(base, prefix, meta, consentId);
+    let built = 0;
+    let opened = 0;
+    let unsealed: string | undefined;
+    const side = async (
+      path: string,
+      contentId: string | null
+    ): Promise<Uint8Array | null | undefined> =>
+      contentId === null
+        ? null
+        : this.#openFile(tenant, repo, auth.read, { path, contentId });
+    while (
+      cursor.built < cursor.total &&
+      built < limit &&
+      opened < this.#patchBytes &&
+      unsealed === undefined
+    ) {
+      const view = meta.views[cursor.view];
+      if (view === undefined) {
+        throw new MigrationError(
+          'malformed',
+          `the patches cursor counts ${cursor.total} pairs, but the history ends after ${cursor.built}`
+        );
+      }
+      if (cursor.version >= view.versions.length) {
+        cursor = { ...cursor, view: cursor.view + 1, version: 0, offset: 0 };
+        continue;
+      }
+      const changes = await this.#changed(prefix, view.view, cursor.version);
+      if (cursor.offset > changes.length) {
+        throw new MigrationError(
+          'malformed',
+          `the patches cursor is past the changes of ${view.view} version ${cursor.version}`
+        );
+      }
+      for (const change of changes.slice(cursor.offset)) {
+        const before = await side(change.path, change.before);
+        const after = await side(change.path, change.after);
+        if (before === undefined || after === undefined) {
+          unsealed = change.path;
+          break;
+        }
+        opened += (before?.length ?? 0) + (after?.length ?? 0);
+        await this.#storePatch(
+          tenant,
+          repo,
+          auth.edit,
+          view.view,
+          cursor.version,
+          patchFor(change.path, before, after)
+        );
+        cursor = {
+          ...cursor,
+          offset: cursor.offset + 1,
+          built: cursor.built + 1,
+        };
+        built += 1;
+        if (built >= limit || opened >= this.#patchBytes) break;
+      }
+      if (cursor.offset >= changes.length) {
+        cursor = { ...cursor, version: cursor.version + 1, offset: 0 };
+      }
+    }
+    await this.#backend.put(
+      patchCursorKey(base, consentId),
+      encodeRecord(cursor)
+    );
+    if (unsealed !== undefined) {
+      throw new MigrationError(
+        'incomplete',
+        `${unsealed} is not sealed yet; patches are built once every file is uploaded`
+      );
+    }
+    return cursor;
+  }
+
+  // The stored patches cursor of a consent. The first slice has none: it
+  // counts every (version, changed path) pair in the stored history, two
+  // versions' histories in memory at a time, and starts at the first.
+  async #patchCursor(
+    base: string,
+    prefix: string,
+    meta: SummaryMeta,
+    consentId: string
+  ): Promise<PatchCursor> {
+    const stored = await this.#read<PatchCursor>(
+      patchCursorKey(base, consentId)
+    );
+    if (stored !== undefined) {
+      if (stored.v !== 1) unsupported('patches cursor version', stored.v);
+      return stored;
+    }
+    let total = 0;
+    for (const view of meta.views) {
+      let before: readonly Entry[] = [];
+      for (let version = 0; version < view.versions.length; version++) {
+        const { entries } = await readHistory(
+          this.#backend,
+          prefix,
+          view.view,
+          version
+        );
+        total += changedPaths(before, entries).length;
+        before = entries;
+      }
+    }
+    return { v: 1, view: 0, version: 0, offset: 0, built: 0, total };
+  }
+
+  // True once `patches` has built every pair of the consent's history.
+  async #patched(base: string, consentId: string): Promise<boolean> {
+    const cursor = await this.#read<PatchCursor>(
+      patchCursorKey(base, consentId)
+    );
+    if (cursor === undefined) return false;
+    if (cursor.v !== 1) unsupported('patches cursor version', cursor.v);
+    return cursor.built >= cursor.total;
+  }
+
+  // What one version of a view changed against the version before it, from
+  // the stored history. Version 0 adds every file it holds.
+  async #changed(
+    prefix: string,
+    view: string,
+    version: number
+  ): Promise<FileChange[]> {
+    const after = await readHistory(this.#backend, prefix, view, version);
+    const before =
+      version === 0
+        ? []
+        : (await readHistory(this.#backend, prefix, view, version - 1)).entries;
+    return fileChanges(before, after.entries);
+  }
+
+  // Seals one patch's text under its file's path and stores it with its
+  // kind, replacing any earlier copy. A binary file's patch has no text and
+  // reaches no custody.
+  async #storePatch(
+    tenant: string,
+    repo: string,
+    edit: Authorization,
+    view: string,
+    version: number,
+    patch: FilePatch
+  ): Promise<void> {
+    const text = patch.text === null ? null : utf8(patch.text);
+    const record: StoredPatch = {
+      v: 1,
+      view,
+      version,
+      path: patch.path,
+      kind: patch.kind,
+      binary: patch.binary,
+      size: text?.length ?? 0,
+      sealed:
+        text === null ? null : await this.#custody.seal(edit, patch.path, text),
+    };
+    await this.#backend.put(
+      patchKey(tenant, repo, view, version, patch.path),
+      encodeRecord(record)
+    );
+  }
+
+  // One stored patch, opened through key custody and checked to be the
+  // patch of `path` at this version; null when none is stored.
+  async #openPatch(
+    tenant: string,
+    repo: string,
+    authorization: Authorization,
+    view: string,
+    version: number,
+    path: string
+  ): Promise<FilePatch | null> {
+    const record = await this.#read<StoredPatch>(
+      patchKey(tenant, repo, view, version, path)
+    );
+    if (record === undefined) return null;
+    if (record.v !== 1) unsupported('patch version', record.v);
+    if (
+      record.path !== path ||
+      record.view !== view ||
+      record.version !== version ||
+      record.binary !== (record.sealed === null)
+    ) {
+      throw new MigrationError(
+        'content_mismatch',
+        `the patch stored for ${path} at ${view} version ${version} names another patch`
+      );
+    }
+    const { kind, binary } = record;
+    if (record.sealed === null) return { path, kind, binary, text: null };
+    const bytes = await this.#custody.open(authorization, path, record.sealed);
+    if (bytes.length !== record.size) {
+      throw new MigrationError(
+        'content_mismatch',
+        `the patch of ${path} at ${view} version ${version} does not decrypt to its size`
+      );
+    }
+    return { path, kind, binary, text: decodeUtf8(bytes) };
   }
 
   // Every sealed content key of a repository.

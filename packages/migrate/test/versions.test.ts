@@ -1,8 +1,3 @@
-import {
-  type Authorization,
-  proveAction,
-  proveIssue,
-} from '@thaddeus.run/authority';
 import { Identity } from '@thaddeus.run/identity';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { describe, expect, test } from 'bun:test';
@@ -17,11 +12,12 @@ import {
 } from '../src';
 import {
   Author,
+  buildPatches,
   keyless,
+  readOnly,
   readSource,
   refused,
   service,
-  type Service,
   steps,
   tenant,
   text,
@@ -64,37 +60,12 @@ async function migrated() {
   const st = await steps(s, owner, 'acme', 'web');
   await s.migrator.begin(st.edit, token, source.evidence);
   await transfer(source, owner, s.migrator, st.edit, token);
+  await buildPatches(s.migrator, st);
   await s.migrator.verify(st.read);
   await s.migrator.cutover(st.integrate, await source.latest());
   const main = source.views.find((v) => v.view === 'main');
   if (main === undefined) throw new Error('the source has no main view');
   return { owner, s, source, st, main };
-}
-
-// A read authorization for `who` that covers only `paths`.
-async function readOnly(
-  s: Service,
-  who: Identity,
-  paths: string[]
-): Promise<Authorization> {
-  const request = {
-    service: s.authority.did,
-    tenant: 'acme',
-    principal: who.did,
-    subject: who.did,
-    kind: 'human' as const,
-    grants: [{ repo: 'web', scopes: ['read' as const], paths }],
-  };
-  const { token } = await s.authority.issue(
-    request,
-    proveIssue(who, request, { now: s.clock.now() })
-  );
-  const action = { scope: 'read' as const, tenant: 'acme', repo: 'web', paths };
-  return s.authority.authorize(
-    token,
-    action,
-    proveAction(who, token, action, { now: s.clock.now() })
-  );
 }
 
 describe('reading earlier versions of a migrated repository', () => {
@@ -362,6 +333,7 @@ describe('sending files to a migration target', () => {
       second.sent.some((f) => firstSent.has(`${f.path}\0${f.contentId}`))
     ).toBe(false);
     expect(await s.migrator.missing(st.edit)).toEqual([]);
+    await buildPatches(s.migrator, st);
     expect((await s.migrator.verify(st.read)).files).toBe(files);
   });
 

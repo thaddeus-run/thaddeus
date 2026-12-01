@@ -47,6 +47,8 @@ export {
   BATCH_BYTES,
   BATCH_FILES,
   Migrator,
+  PATCH_BYTES,
+  PATCH_FILES,
   TRUSTED_FORMAT,
   VERIFY_BYTES,
   VERIFY_FILES,
@@ -61,10 +63,13 @@ export type {
   MigrationPhase,
   MigrationState,
   MigratorOptions,
+  PatchProgress,
   Progress,
   VerifyProgress,
   VersionChanges,
 } from './migrator';
+export { PATCH_MAX_EDIT_LENGTH, patchFor } from './patch';
+export type { FilePatch } from './patch';
 export { buildReport, evidenceDigest, REPORT_FORMAT } from './report';
 export type { Report, ReportVersion } from './report';
 export { boundTarget, Source, transfer, transferTo } from './source';
