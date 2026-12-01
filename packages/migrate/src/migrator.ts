@@ -21,6 +21,7 @@ import {
   digest,
   isRecord,
   pad,
+  recordKey,
   utf8,
 } from './codec';
 import { type Consent, decodeConsent } from './consent';
@@ -180,8 +181,19 @@ interface StoredEvidence extends EvidenceRecord {
   readonly v: number;
 }
 
-interface StoredRef extends ObjectRef {
+// The value of an encrypted object's received marker: the object as one
+// consent received it, with its ciphertext left out. The ciphertext is
+// stored once per repository under the address that binds it.
+interface ReceivedObject {
   readonly v: number;
+  readonly object: Omit<EncryptedObject, 'ciphertext'> & {
+    readonly ciphertext: null;
+  };
+}
+
+interface StoredCount {
+  readonly v: number;
+  readonly received: number;
 }
 
 // A consent with its evidence loaded and checked, for `export`.
@@ -192,12 +204,11 @@ interface Loaded {
   readonly verified: VerifiedEvidence;
 }
 
-// One record of an evidence part that passed its checks, and for an
-// encrypted object the ObjectRef to store beside it, if one is not stored
-// already.
+// One record of an evidence part that passed its checks, and the value of
+// its received marker.
 interface Checked {
   readonly record: EvidenceRecord;
-  readonly ref?: ObjectRef;
+  readonly marker: Uint8Array;
 }
 
 // How many keys a scan of stored records reads at a time.
@@ -213,8 +224,10 @@ const fileKey = (f: FileRef): string => `${f.path}\0${f.contentId}`;
 // Under `migrate/<tenant>/<repo digest>/`:
 //   consent/<consent>                 the owner's consent token
 //   evidence/<kind>/<key>             each original signed record, once
-//   objref/<object id>                an encrypted object's ObjectRef
-//   received/<consent>/<kind>/<key>   a record received under a consent
+//   received/<consent>/<kind>/<key>   a record received under a consent;
+//                                     for an object, the object as that
+//                                     consent received it, no ciphertext
+//   count/<consent>                   how many records it has received
 //   index/<consent>                   the received records and their digest
 //   summary/<consent>/...             what later steps read (see summary.ts)
 //   state/<seq>                       the state log
@@ -228,7 +241,8 @@ const consentKey = (base: string, consent: string): string =>
   `${base}consent/${consent}`;
 const evidenceKey = (base: string, name: string): string =>
   `${base}evidence/${name}`;
-const refKey = (base: string, id: string): string => `${base}objref/${id}`;
+const countKey = (base: string, consent: string): string =>
+  `${base}count/${consent}`;
 const receivedPrefix = (base: string, consent: string): string =>
   `${base}received/${consent}/`;
 const indexKey = (base: string, consent: string): string =>
@@ -358,7 +372,7 @@ export class Migrator {
       }
       return {
         consent: consent.id,
-        received: await this.#received(migratePrefix(tenant, repo), consent.id),
+        received: await this.#count(migratePrefix(tenant, repo), consent.id),
       };
     });
   }
@@ -380,11 +394,13 @@ export class Migrator {
       const { state } = await this.#owned(tenant, repo, authorization, [
         'receiving',
       ]);
-      const base = migratePrefix(tenant, repo);
-      await this.#add(base, state.consent, records);
       return {
         consent: state.consent,
-        received: await this.#received(base, state.consent),
+        received: await this.#add(
+          migratePrefix(tenant, repo),
+          state.consent,
+          records
+        ),
       };
     });
   }
@@ -1032,46 +1048,47 @@ export class Migrator {
     return { state, fresh };
   }
 
-  // Checks every record of a part, then stores each one with, for an
-  // encrypted object, its ObjectRef, and marks it received under the
-  // consent. Nothing is stored unless every record passed.
+  // Checks every record of a part, then stores each one and marks it
+  // received under the consent. Nothing is stored unless every record
+  // passed. Returns how many records the consent has received in all.
   async #add(
     base: string,
     consentId: string,
     records: readonly EvidenceRecord[]
-  ): Promise<void> {
-    const part = await this.#checkPart(base, records);
+  ): Promise<number> {
+    const part = await this.#checkPart(base, consentId, records);
     const received = receivedPrefix(base, consentId);
-    for (const { record, ref } of part) {
+    let added = 0;
+    for (const { record, marker } of part) {
       const name = `${record.kind}/${record.key}`;
-      // The ObjectRef goes first and the marker last, so a record counts as
-      // received only once it and its ObjectRef are both stored.
-      if (ref !== undefined) {
-        await this.#create(
-          refKey(base, ref.id),
-          encodeRecord({ v: 1, ...ref })
-        );
-      }
       await this.#create(
         evidenceKey(base, name),
         encodeRecord({ v: 1, ...record })
       );
-      await this.#create(`${received}${name}`, new Uint8Array());
+      // The marker goes last, so a record counts as received only once it
+      // is stored.
+      if (await this.#create(`${received}${name}`, marker)) added += 1;
     }
+    const count = (await this.#count(base, consentId)) + added;
+    if (added > 0) await this.#setCount(base, consentId, count);
+    return count;
   }
 
   // Runs `checkRecord` on every record of a part, which also checks each is
-  // filed under the key its content gives it. An encrypted object's address
-  // covers its ciphertext but not the plaintext id it claims, so an object
-  // whose address was stored before must claim the plaintext id stored then,
-  // and two copies in one part must agree. The ObjectRef comes from the
-  // checked record itself, never from a reference the client sends.
+  // filed under the key its content gives it, and gives each the value of
+  // its received marker: empty, or for an encrypted object the object as
+  // this consent received it without its ciphertext. An object's address
+  // covers its ciphertext and nothing else, so its plaintext id, algorithm
+  // and nonce are kept per consent: an object received twice under one
+  // consent must not change them, and another consent's copy has no say.
   async #checkPart(
     base: string,
+    consentId: string,
     records: readonly EvidenceRecord[]
   ): Promise<Checked[]> {
     if (!Array.isArray(records)) invalid('an evidence part is not a list');
-    const claims = new Map<string, { plaintext: string; stored: boolean }>();
+    const empty = new Uint8Array();
+    const claims = new Map<string, string>();
     const out: Checked[] = [];
     for (const record of records) {
       const raw: unknown = record;
@@ -1080,69 +1097,77 @@ export class Migrator {
       }
       checkRecord(record);
       if (record.kind !== 'object') {
-        out.push({ record });
+        out.push({ record, marker: empty });
         continue;
       }
       const object = record.record as EncryptedObject;
-      let claim = claims.get(object.id);
-      if (claim === undefined) {
-        const known = await this.#storedRef(base, object.id);
-        claim = {
-          plaintext: known?.ref.plaintext_id ?? object.plaintext_id,
-          stored: known?.written ?? false,
-        };
-        claims.set(object.id, claim);
+      if (typeof object.plaintext_id !== 'string') {
+        invalid(`encrypted object ${object.id} names no plaintext id`);
       }
-      if (claim.plaintext !== object.plaintext_id) {
+      const received: ReceivedObject = {
+        v: 1,
+        object: { ...object, ciphertext: null },
+      };
+      const claim = recordKey('object', received.object);
+      let earlier = claims.get(object.id);
+      if (earlier === undefined) {
+        const marked = await this.#receivedObject(base, consentId, object.id);
+        earlier = marked === undefined ? claim : recordKey('object', marked);
+        claims.set(object.id, earlier);
+      }
+      if (earlier !== claim) {
         invalid(
-          `encrypted object ${object.id} was already received holding ${claim.plaintext}`
+          `encrypted object ${object.id} was already received under this consent with other fields`
         );
       }
-      out.push({
-        record,
-        ...(claim.stored
-          ? {}
-          : { ref: { id: object.id, plaintext_id: object.plaintext_id } }),
-      });
+      out.push({ record, marker: encodeRecord(received) });
     }
     return out;
   }
 
-  // The ObjectRef stored for an object address, or one read from the object
-  // record an older hub stored without it. `written` says whether the
-  // ObjectRef itself is stored.
-  async #storedRef(
+  // An encrypted object as a consent received it, without its ciphertext,
+  // or undefined when the consent has not received it.
+  async #receivedObject(
     base: string,
+    consentId: string,
     id: string
-  ): Promise<{ ref: ObjectRef; written: boolean } | undefined> {
-    const ref = await this.#read<StoredRef>(refKey(base, id));
-    if (ref !== undefined) {
-      if (ref.v !== 1) unsupported('object reference version', ref.v);
-      return {
-        ref: { id: ref.id, plaintext_id: ref.plaintext_id },
-        written: true,
-      };
-    }
-    const stored = await this.#read<StoredEvidence>(
-      evidenceKey(base, `object/${id}`)
+  ): Promise<ReceivedObject['object'] | undefined> {
+    const marked = await this.#read<ReceivedObject>(
+      `${receivedPrefix(base, consentId)}object/${id}`
     );
-    if (stored === undefined) return undefined;
-    if (stored.v !== 1) unsupported('evidence version', stored.v);
-    const value = stored.record;
-    if (!isRecord(value) || typeof value.plaintext_id !== 'string') {
-      invalid(`the stored encrypted object ${id} is malformed`);
+    if (marked === undefined) return undefined;
+    if (marked.v !== 1) unsupported('received object version', marked.v);
+    const object: unknown = marked.object;
+    if (
+      !isRecord(object) ||
+      object.id !== id ||
+      typeof object.plaintext_id !== 'string'
+    ) {
+      invalid(
+        `the encrypted object ${id} received under ${consentId} is malformed`
+      );
     }
-    return { ref: { id, plaintext_id: value.plaintext_id }, written: false };
+    return marked.object;
   }
 
-  // How many records a consent has received, counted a page of keys at a
-  // time so a large evidence set is never listed into memory at once.
-  async #received(base: string, consentId: string): Promise<number> {
-    let count = 0;
-    await this.#scan(receivedPrefix(base, consentId), () => {
-      count += 1;
-    });
-    return count;
+  // How many records a consent has received: a counter each part adds to,
+  // so no step counts the received records one by one. A crash between a
+  // part's markers and the counter leaves it low, never high, and
+  // `finishEvidence` sets it to the true count.
+  async #count(base: string, consentId: string): Promise<number> {
+    const stored = await this.#read<StoredCount>(countKey(base, consentId));
+    if (stored === undefined) return 0;
+    if (stored.v !== 1) unsupported('received count version', stored.v);
+    return stored.received;
+  }
+
+  async #setCount(
+    base: string,
+    consentId: string,
+    received: number
+  ): Promise<void> {
+    const count: StoredCount = { v: 1, received };
+    await this.#backend.put(countKey(base, consentId), encodeRecord(count));
   }
 
   // Every record received under a consent, as sorted `kind/key` names.
@@ -1156,9 +1181,14 @@ export class Migrator {
   }
 
   // The graph `checkGraph` reads, built from the records received under a
-  // consent as they were stored after `checkRecord` passed on them. Objects
-  // come from their stored ObjectRefs, so no ciphertext is read.
-  async #graph(base: string, names: readonly string[]): Promise<EvidenceGraph> {
+  // consent as they were stored after `checkRecord` passed on them. Each
+  // object's ObjectRef comes from its received marker, so no ciphertext is
+  // read and no other consent's copy of the object is used.
+  async #graph(
+    base: string,
+    consentId: string,
+    names: readonly string[]
+  ): Promise<EvidenceGraph> {
     const records: EvidenceRecord[] = [];
     const objects: ObjectRef[] = [];
     for (const name of names) {
@@ -1169,15 +1199,11 @@ export class Migrator {
         invalid(`received evidence ${name} has no kind`);
       }
       if (kind === 'object') {
-        const ref = await this.#read<StoredRef>(refKey(base, key));
-        if (ref === undefined) {
-          invalid(`the reference for encrypted object ${key} is missing`);
+        const object = await this.#receivedObject(base, consentId, key);
+        if (object === undefined) {
+          invalid(`encrypted object ${key} is missing`);
         }
-        if (ref.v !== 1) unsupported('object reference version', ref.v);
-        if (ref.id !== key) {
-          invalid(`the reference stored for ${key} names ${ref.id}`);
-        }
-        objects.push({ id: ref.id, plaintext_id: ref.plaintext_id });
+        objects.push({ id: object.id, plaintext_id: object.plaintext_id });
         continue;
       }
       const stored = await this.#read<StoredEvidence>(evidenceKey(base, name));
@@ -1203,7 +1229,11 @@ export class Migrator {
   ): Promise<Progress> {
     const base = migratePrefix(tenant, repo);
     const names = await this.#names(base, consent.id);
-    const verified = checkGraph(await this.#graph(base, names), consent);
+    await this.#setCount(base, consent.id, names.length);
+    const verified = checkGraph(
+      await this.#graph(base, consent.id, names),
+      consent
+    );
     const evidence = namesDigest(names);
     const index: StoredIndex = {
       v: 1,
@@ -1499,7 +1529,10 @@ export class Migrator {
       records.push({
         kind: stored.kind,
         key: stored.key,
-        record: stored.record,
+        record:
+          stored.kind === 'object'
+            ? await this.#objectFor(base, consentId, stored)
+            : stored.record,
       });
     }
     const evidence = fromRecords(records);
@@ -1513,6 +1546,29 @@ export class Migrator {
       records: recomputed,
       verified: verifyEvidence(evidence, consent),
     };
+  }
+
+  // An encrypted object as a consent received it: its own fields from the
+  // consent's received marker and the ciphertext from the one stored record
+  // for its address, which another consent may have written. A migration an
+  // older hub began has no markers, and its stored records are used as
+  // they are.
+  async #objectFor(
+    base: string,
+    consentId: string,
+    stored: StoredEvidence
+  ): Promise<unknown> {
+    const object = await this.#receivedObject(base, consentId, stored.key);
+    if (object === undefined) return stored.record;
+    const value: unknown = stored.record;
+    if (
+      !isRecord(value) ||
+      !(value.ciphertext instanceof Uint8Array) ||
+      address(value.ciphertext) !== stored.key
+    ) {
+      invalid(`the ciphertext stored for ${stored.key} is not addressed by it`);
+    }
+    return { ...object, ciphertext: value.ciphertext };
   }
 
   async #writeFormat(tenant: string, repo: string): Promise<void> {
@@ -1571,9 +1627,9 @@ export class Migrator {
   }
 
   // Content-addressed records are written once; a second write of the same
-  // key is the same record and is skipped.
-  async #create(key: string, bytes: Uint8Array): Promise<void> {
-    await this.#backend.putIfAbsent?.(key, bytes);
+  // key is the same record and is skipped. True when this call wrote it.
+  async #create(key: string, bytes: Uint8Array): Promise<boolean> {
+    return (await this.#backend.putIfAbsent?.(key, bytes)) === true;
   }
 
   // Runs `work` after every earlier step for the same repository.

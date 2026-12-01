@@ -13,6 +13,7 @@ import {
   type Migrator,
   Source,
   transfer,
+  verifyArchive,
 } from '../src';
 import { chunkOf, holds, readMeta, writeSummary } from '../src/summary';
 import {
@@ -28,14 +29,25 @@ import {
 const OLDER_HUB =
   'This migration began on an older hub. Roll it back and start again.';
 
-// A MemoryBackend that remembers every key read, so a test can say which
-// stored records a step touched.
+// A MemoryBackend that remembers every key read and every prefix scanned
+// (`list` scans too), so a test can say which stored records a step touched.
 class Counting extends MemoryBackend {
   readonly gets: string[] = [];
+  readonly scans: string[] = [];
 
   override async get(key: string): Promise<Uint8Array | undefined> {
     this.gets.push(key);
     return super.get(key);
+  }
+
+  override async openScan(prefix: string) {
+    this.scans.push(prefix);
+    return super.openScan(prefix);
+  }
+
+  forget(): void {
+    this.gets.length = 0;
+    this.scans.length = 0;
   }
 }
 
@@ -152,7 +164,7 @@ describe('evidence in parts', () => {
     });
     const progress = await inParts(s.migrator, st.edit, token, records);
 
-    backend.gets.length = 0;
+    backend.forget();
     const missing = await s.migrator.missing(st.edit);
     expect(missing).toHaveLength(progress.files);
     expect(await s.migrator.missing(st.edit, 3)).toEqual(missing.slice(0, 3));
@@ -172,7 +184,7 @@ describe('evidence in parts', () => {
 
     // One put reads one file chunk to learn the file belongs.
     const bytes = await source.plaintext(owner, second);
-    backend.gets.length = 0;
+    backend.forget();
     await s.migrator.put(st.edit, { ...second, bytes });
     expect(
       backend.gets.filter(
@@ -221,6 +233,13 @@ describe('evidence in parts', () => {
     if (object === undefined || other === undefined) {
       throw new Error('need two objects');
     }
+    // An object whose plaintext id is not a string is malformed.
+    await refused(
+      s.migrator.addEvidence(st.edit, [
+        { ...other, record: { ...(other.record as object), plaintext_id: 42 } },
+      ]),
+      'invalid_evidence'
+    );
     await s.migrator.addEvidence(st.edit, [object]);
     // Same ciphertext, so the same address, but another file's plaintext id:
     // it passes the per-record check and must not replace the stored claim.
@@ -245,6 +264,74 @@ describe('evidence in parts', () => {
       await s.migrator.addEvidence(st.edit, part);
     }
     expect((await s.migrator.finishEvidence(st.edit)).files).toBeGreaterThan(0);
+  });
+
+  test('a mislabelled object under one consent does not block the right one under the next', async () => {
+    const { owner, s, source, token, st, records } = await sizable();
+    const objects = records.filter((r) => r.kind === 'object');
+    const [x, g] = objects;
+    if (x === undefined || g === undefined) throw new Error('need two objects');
+    // X's real ciphertext, labelled with G's plaintext id and another nonce.
+    // Each record passes on its own; only the graph refuses it.
+    const mislabelled = {
+      ...x,
+      record: {
+        ...(x.record as EncryptedObject),
+        plaintext_id: (g.record as EncryptedObject).plaintext_id,
+        nonce: new Uint8Array(24),
+      },
+    };
+    await s.migrator.openEvidence(st.edit, token);
+    await s.migrator.addEvidence(st.edit, [mislabelled]);
+    for (const part of parts(
+      records.filter((r) => r !== x),
+      50
+    )) {
+      await s.migrator.addEvidence(st.edit, part);
+    }
+    await refused(s.migrator.finishEvidence(st.edit), 'invalid_evidence');
+    await s.migrator.rollback(st.integrate);
+
+    // The owner starts again with a new consent and the right object X.
+    const second = source.consent(owner, {
+      service: s.authority.did,
+      tenant: 'acme',
+      repo: 'web',
+    });
+    expect(decodeConsent(second).id).not.toBe(decodeConsent(token).id);
+    await inParts(s.migrator, st.edit, second, records);
+    await transfer(source, owner, s.migrator, st.edit, second);
+    await s.migrator.verify(st.read);
+    // The export carries X as the second consent received it.
+    const archive = verifyArchive(await s.migrator.export(st.read));
+    expect(archive.evidence.objects.find((o) => o.id === x.key)).toEqual(
+      x.record as EncryptedObject
+    );
+  });
+
+  test('a part reads a bounded number of records however many arrived before', async () => {
+    const backend = new Counting();
+    const { s, token, st, records, consent } = await sizable({ backend });
+    await s.migrator.openEvidence(st.edit, token);
+    let received = 0;
+    for (const part of parts(records, 10)) {
+      backend.forget();
+      received += part.length;
+      expect(await s.migrator.addEvidence(st.edit, part)).toEqual({
+        consent,
+        received,
+      });
+      // The state, the consent, the count, and at most one read per record.
+      expect(backend.gets.length).toBeLessThanOrEqual(part.length + 3);
+      expect(backend.scans.filter((p) => p.includes('/received/'))).toEqual([]);
+    }
+    backend.forget();
+    expect(await s.migrator.openEvidence(st.edit, token)).toEqual({
+      consent,
+      received: records.length,
+    });
+    expect(backend.gets.length).toBeLessThanOrEqual(3);
+    expect(backend.scans.filter((p) => p.includes('/received/'))).toEqual([]);
   });
 
   test('finishEvidence refuses when an op the graph needs never arrived', async () => {
@@ -384,7 +471,7 @@ describe('a stored summary', () => {
       if (key.includes('/summary/')) await backend.delete(key);
     }
 
-    backend.gets.length = 0;
+    backend.forget();
     expect((await s.migrator.rollback(st.integrate)).state).toBe('rolled_back');
     const consentKey = (await backend.list('migrate/')).find((k) =>
       k.endsWith(`/consent/${consent}`)
