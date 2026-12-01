@@ -44,12 +44,13 @@ import { changedPaths, type Entry } from './history';
 import {
   buildReport,
   evidenceDigest,
+  Inventory,
   namesDigest,
   type Report,
-  reportFrom,
+  reportWith,
 } from './report';
 import {
-  holds,
+  holder,
   readChunk,
   readHistory,
   readRecord,
@@ -111,6 +112,14 @@ export interface Progress {
   readonly files: number;
   readonly missing: number;
 }
+
+/**
+ * Where a verification stands. Until every file is checked it says how many
+ * are; the slice that checks the last one returns the report.
+ */
+export type VerifyProgress =
+  | { readonly done: false; readonly checked: number; readonly total: number }
+  | { readonly done: true; readonly report: Report };
 
 /** How many evidence records a consent has received so far. */
 export interface EvidenceProgress {
@@ -196,6 +205,24 @@ interface StoredCount {
   readonly received: number;
 }
 
+// How far verification of a consent's files has got: the next file to open
+// is entry `offset` of file chunk `chunk`, and `checked` files come before
+// it in summary order.
+interface VerifyCursor {
+  readonly v: 1;
+  readonly chunk: number;
+  readonly offset: number;
+  readonly checked: number;
+}
+
+// The sizes of the files of one chunk that verification has opened so far,
+// in chunk order.
+interface StoredSizes {
+  readonly v: 1;
+  readonly chunk: number;
+  readonly sizes: readonly number[];
+}
+
 // A consent with its evidence loaded and checked, for `export`.
 interface Loaded {
   readonly token: string;
@@ -214,6 +241,9 @@ interface Checked {
 // How many keys a scan of stored records reads at a time.
 const SCAN_PAGE = 1_000;
 
+// How many files `verify` opens per slice.
+const VERIFY_SLICE = 500;
+
 const repoKey = (repo: string): string => digest('thaddeus.migrate.name', repo);
 const fileKey = (f: FileRef): string => `${f.path}\0${f.contentId}`;
 
@@ -230,6 +260,8 @@ const fileKey = (f: FileRef): string => `${f.path}\0${f.contentId}`;
 //   count/<consent>                   how many records it has received
 //   index/<consent>                   the received records and their digest
 //   summary/<consent>/...             what later steps read (see summary.ts)
+//   verify/<consent>/cursor           how far verification has got
+//   verify/<consent>/sizes/<n>        sizes of the opened files of chunk n
 //   state/<seq>                       the state log
 const trustedPrefix = (tenant: string, repo: string): string =>
   `trusted/${tenant}/${repoKey(repo)}/`;
@@ -249,9 +281,20 @@ const indexKey = (base: string, consent: string): string =>
   `${base}index/${consent}`;
 const summaryPrefix = (base: string, consent: string): string =>
   `${base}summary/${consent}/`;
+const cursorKey = (base: string, consent: string): string =>
+  `${base}verify/${consent}/cursor`;
+const sizesKey = (base: string, consent: string, chunk: number): string =>
+  `${base}verify/${consent}/sizes/${pad(chunk)}`;
 
 function invalid(message: string): never {
   throw new MigrationError('invalid_evidence', message);
+}
+
+// Refuses a limit that is not a positive whole number.
+function checkLimit(limit: number): void {
+  if (!Number.isSafeInteger(limit) || limit <= 0) {
+    throw new MigrationError('malformed', 'a limit is a positive whole number');
+  }
 }
 
 /**
@@ -264,12 +307,14 @@ function invalid(message: string): never {
  *    arrives and keeps it unchanged. `finishEvidence` (edit) checks how the
  *    records fit together and stores a summary that every later step reads
  *    instead of the evidence. `begin` runs the three in turn.
- * 2. `put` (edit) takes one file the owner decrypted on its own machine,
- *    checks it hashes to the content id the owner signed and seals it under
- *    the repository's data key. `missing` says what is left, so an
- *    interrupted import resumes where it stopped.
- * 3. `verify` (read) opens every sealed file again and compares the
- *    reconstructed history with the revisions the owner signed.
+ * 2. `putMany` (edit) takes a batch of files the owner decrypted on its own
+ *    machine, checks each hashes to the content id the owner signed and
+ *    seals it under the repository's data key; `put` takes one. `missing`
+ *    says what is left, so an interrupted import resumes where it stopped.
+ * 3. `verifyNext` (read) opens the next slice of sealed files again and
+ *    checks each, keeping a cursor; the last slice compares the
+ *    reconstructed history with the revisions the owner signed. `verify`
+ *    runs it to the end.
  * 4. `cutover` (integrate) refuses if the source moved, then replays every
  *    source version as a service head record.
  * 5. `rollback` (integrate) withdraws the trusted copy while nothing has
@@ -439,12 +484,7 @@ export class Migrator {
     limit?: number
   ): Promise<FileRef[]> {
     const { tenant, repo } = this.#target(authorization, 'edit', true);
-    if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) {
-      throw new MigrationError(
-        'malformed',
-        'a limit is a positive whole number'
-      );
-    }
+    if (limit !== undefined) checkLimit(limit);
     const { state } = await this.#owned(tenant, repo, authorization, [
       'importing',
       'verified',
@@ -455,15 +495,33 @@ export class Migrator {
   }
 
   /**
-   * Seals one file the owner decrypted. The bytes must hash to the content
-   * id the owner's signed operations name, at a path some migrated version
-   * holds. A file that is already sealed is left as it is.
+   * Seals one file the owner decrypted, as a batch of one. A file that is
+   * already sealed is left as it is.
    */
   async put(
     authorization: Authorization,
     file: FileUpload
   ): Promise<'stored' | 'present'> {
+    const { stored } = await this.putMany(authorization, [file]);
+    return stored === 1 ? 'stored' : 'present';
+  }
+
+  /**
+   * Seals a batch of files the owner decrypted, under one authorization.
+   * Each file's bytes must hash to the content id the owner's signed
+   * operations name, at a path some migrated version holds. Every file is
+   * checked before any is sealed, so a batch with one bad file seals
+   * nothing. A file already sealed, or sent twice in the batch, counts as
+   * present.
+   */
+  async putMany(
+    authorization: Authorization,
+    files: readonly FileUpload[]
+  ): Promise<{ stored: number; present: number }> {
     const { tenant, repo } = this.#target(authorization, 'edit', true);
+    if (!Array.isArray(files) || files.some((file) => !isRecord(file))) {
+      throw new MigrationError('malformed', 'a batch is a list of files');
+    }
     return this.#lock(tenant, repo, async () => {
       const { state, consent } = await this.#owned(
         tenant,
@@ -474,49 +532,63 @@ export class Migrator {
       const prefix = summaryPrefix(migratePrefix(tenant, repo), state.consent);
       const meta = await requireMeta(this.#backend, prefix);
       this.#live(consent);
-      if (!(await holds(this.#backend, prefix, meta, file))) {
-        throw new MigrationError(
-          'not_in_evidence',
-          `no migrated version holds ${file.contentId} at ${file.path}`
-        );
+      const belongs = holder(this.#backend, prefix, meta);
+      for (const file of files) {
+        if (!(await belongs(file))) {
+          throw new MigrationError(
+            'not_in_evidence',
+            `no migrated version holds ${file.contentId} at ${file.path}`
+          );
+        }
+        if (
+          !(file.bytes instanceof Uint8Array) ||
+          address(file.bytes) !== file.contentId
+        ) {
+          throw new MigrationError(
+            'content_mismatch',
+            `the bytes for ${file.path} do not hash to ${file.contentId}`
+          );
+        }
       }
-      if (
-        !(file.bytes instanceof Uint8Array) ||
-        address(file.bytes) !== file.contentId
-      ) {
-        throw new MigrationError(
-          'content_mismatch',
-          `the bytes for ${file.path} do not hash to ${file.contentId}`
+      let stored = 0;
+      for (const file of files) {
+        const key = contentKey(tenant, repo, file);
+        if ((await this.#backend.get(key)) !== undefined) continue;
+        const sealed = await this.#custody.seal(
+          authorization,
+          file.path,
+          file.bytes
         );
+        const record: StoredContent = {
+          v: 1,
+          path: file.path,
+          contentId: file.contentId,
+          size: file.bytes.length,
+          sealed,
+        };
+        if (await this.#create(key, encodeRecord(record))) stored += 1;
       }
-      const key = contentKey(tenant, repo, file);
-      if ((await this.#backend.get(key)) !== undefined) return 'present';
-      const sealed = await this.#custody.seal(
-        authorization,
-        file.path,
-        file.bytes
-      );
-      const record: StoredContent = {
-        v: 1,
-        path: file.path,
-        contentId: file.contentId,
-        size: file.bytes.length,
-        sealed,
-      };
-      await this.#create(key, encodeRecord(record));
-      return 'stored';
+      return { stored, present: files.length - stored };
     });
   }
 
   /**
-   * Compares the trusted copy with the source before cutover. Checks every
-   * evidence record the consent received is still stored, opens every
-   * sealed file through key custody and checks its hash, and builds the
-   * report from the stored summary of the checked history. Refuses with
-   * `incomplete` while files are missing.
+   * Compares the trusted copy with the source before cutover, `limit` files
+   * at a time. Each call opens the next `limit` sealed files after a stored
+   * cursor through key custody, checks each hash and stores its size. The
+   * call that checks the last file also checks every evidence record the
+   * consent received is still stored, builds the report from the stored
+   * summary and sizes, and moves the migration to `verified`. Refuses with
+   * `incomplete` at the first file that is not sealed yet, keeping what it
+   * checked before it. Once every file is checked, calling again rebuilds
+   * the same report without opening a file.
    */
-  async verify(authorization: Authorization): Promise<Report> {
+  async verifyNext(
+    authorization: Authorization,
+    limit: number
+  ): Promise<VerifyProgress> {
     const { tenant, repo } = this.#target(authorization, 'read', true);
+    checkLimit(limit);
     return this.#lock(tenant, repo, async () => {
       const { state, consent } = await this.#owned(
         tenant,
@@ -527,23 +599,25 @@ export class Migrator {
       const base = migratePrefix(tenant, repo);
       const prefix = summaryPrefix(base, state.consent);
       const meta = await requireMeta(this.#backend, prefix);
+      const { checked } = await this.#verifySlice(
+        tenant,
+        repo,
+        authorization,
+        prefix,
+        meta,
+        state.consent,
+        limit
+      );
+      if (checked < meta.files) {
+        return { done: false, checked, total: meta.files };
+      }
       await this.#checkStored(base, state.consent, meta);
-      const inventory: [string, string, number][] = [];
-      let absent = 0;
-      for (let index = 0; index < meta.chunks.length; index++) {
-        for (const file of await readChunk(this.#backend, prefix, index)) {
-          const bytes = await this.#openFile(tenant, repo, authorization, file);
-          if (bytes === undefined) absent += 1;
-          else inventory.push([file.path, file.contentId, bytes.length]);
-        }
-      }
-      if (absent > 0) {
-        throw new MigrationError(
-          'incomplete',
-          `${absent} of ${meta.files} files are not sealed yet`
-        );
-      }
-      const report = reportFrom(consent, meta.views, inventory, meta.evidence);
+      const report = reportWith(
+        consent,
+        meta.views,
+        await this.#inventory(base, prefix, meta, state.consent),
+        meta.evidence
+      );
       const reportDigest = digest(
         'thaddeus.migrate.report.v1',
         JSON.stringify(report)
@@ -559,8 +633,19 @@ export class Migrator {
           reportDigest
         );
       }
-      return report;
+      return { done: true, report };
     });
+  }
+
+  /**
+   * Runs `verifyNext` to the end, 500 files a slice, and returns the
+   * report. Refuses with `incomplete` while files are missing.
+   */
+  async verify(authorization: Authorization): Promise<Report> {
+    while (true) {
+      const progress = await this.verifyNext(authorization, VERIFY_SLICE);
+      if (progress.done) return progress.report;
+    }
   }
 
   /**
@@ -1242,6 +1327,9 @@ export class Migrator {
       digest: evidence,
     };
     await this.#backend.put(indexKey(base, consent.id), encodeRecord(index));
+    // A rollback since an earlier verification under this consent withdrew
+    // the files it checked, so verification starts over.
+    await this.#backend.delete(cursorKey(base, consent.id));
     await writeSummary(
       this.#backend,
       summaryPrefix(base, consent.id),
@@ -1305,6 +1393,153 @@ export class Migrator {
       wanted.delete(key.slice(prefix.length));
     });
     for (const name of wanted) invalid(`evidence ${name} is missing`);
+  }
+
+  // Opens and checks up to `limit` files after the stored cursor, in summary
+  // order, then stores their sizes and the cursor after them. A file that is
+  // not sealed yet ends the slice with `incomplete` once what came before it
+  // is stored. Returns the cursor it ends on.
+  async #verifySlice(
+    tenant: string,
+    repo: string,
+    authorization: Authorization,
+    prefix: string,
+    meta: SummaryMeta,
+    consentId: string,
+    limit: number
+  ): Promise<VerifyCursor> {
+    const base = migratePrefix(tenant, repo);
+    let cursor = await this.#cursor(base, consentId);
+    let opened = 0;
+    while (opened < limit && cursor.chunk < meta.chunks.length) {
+      const entries = await readChunk(this.#backend, prefix, cursor.chunk);
+      const sizes = await this.#sizes(base, consentId, cursor);
+      if (cursor.offset >= entries.length) {
+        throw new MigrationError(
+          'malformed',
+          `the verification cursor is past the end of file chunk ${cursor.chunk}`
+        );
+      }
+      let absent = false;
+      for (const file of entries.slice(
+        cursor.offset,
+        cursor.offset + limit - opened
+      )) {
+        const bytes = await this.#openFile(tenant, repo, authorization, file);
+        if (bytes === undefined) {
+          absent = true;
+          break;
+        }
+        sizes.push(bytes.length);
+      }
+      const done = sizes.length - cursor.offset;
+      if (done > 0) {
+        opened += done;
+        const ended = sizes.length === entries.length;
+        const stored: StoredSizes = { v: 1, chunk: cursor.chunk, sizes };
+        await this.#backend.put(
+          sizesKey(base, consentId, cursor.chunk),
+          encodeRecord(stored)
+        );
+        cursor = {
+          v: 1,
+          chunk: ended ? cursor.chunk + 1 : cursor.chunk,
+          offset: ended ? 0 : sizes.length,
+          checked: cursor.checked + done,
+        };
+        // The cursor goes after the sizes, so it never points past a size
+        // that was not stored.
+        await this.#backend.put(
+          cursorKey(base, consentId),
+          encodeRecord(cursor)
+        );
+      }
+      if (absent) {
+        const missing = await this.#missing(tenant, repo, prefix, meta);
+        throw new MigrationError(
+          'incomplete',
+          `${missing.length} of ${meta.files} files are not sealed yet`
+        );
+      }
+    }
+    return cursor;
+  }
+
+  // The stored verification cursor of a consent, or the start when it has
+  // none.
+  async #cursor(base: string, consentId: string): Promise<VerifyCursor> {
+    const cursor = await this.#read<VerifyCursor>(cursorKey(base, consentId));
+    if (cursor === undefined) return { v: 1, chunk: 0, offset: 0, checked: 0 };
+    if (cursor.v !== 1) unsupported('verification cursor version', cursor.v);
+    return cursor;
+  }
+
+  // The sizes verification stored for the cursor's chunk, up to the cursor.
+  // A slice that stopped between storing sizes and moving the cursor left
+  // sizes past it, which are dropped and checked again.
+  async #sizes(
+    base: string,
+    consentId: string,
+    cursor: VerifyCursor
+  ): Promise<number[]> {
+    if (cursor.offset === 0) return [];
+    const stored = await this.#read<StoredSizes>(
+      sizesKey(base, consentId, cursor.chunk)
+    );
+    if (stored === undefined) {
+      throw new MigrationError(
+        'incomplete',
+        `the verified sizes of file chunk ${cursor.chunk} are missing`
+      );
+    }
+    if (stored.v !== 1) unsupported('verified sizes version', stored.v);
+    if (stored.chunk !== cursor.chunk || stored.sizes.length < cursor.offset) {
+      throw new MigrationError(
+        'malformed',
+        `the verified sizes of file chunk ${cursor.chunk} do not reach the cursor`
+      );
+    }
+    return stored.sizes.slice(0, cursor.offset);
+  }
+
+  // The report's inventory, from the stored summary and the sizes
+  // verification stored, one chunk at a time.
+  async #inventory(
+    base: string,
+    prefix: string,
+    meta: SummaryMeta,
+    consentId: string
+  ): Promise<Inventory> {
+    const inventory = new Inventory();
+    for (let index = 0; index < meta.chunks.length; index++) {
+      const entries = await readChunk(this.#backend, prefix, index);
+      const stored = await this.#read<StoredSizes>(
+        sizesKey(base, consentId, index)
+      );
+      if (stored === undefined) {
+        throw new MigrationError(
+          'incomplete',
+          `the verified sizes of file chunk ${index} are missing`
+        );
+      }
+      if (stored.v !== 1) unsupported('verified sizes version', stored.v);
+      if (stored.chunk !== index || stored.sizes.length !== entries.length) {
+        throw new MigrationError(
+          'malformed',
+          `the verified sizes of file chunk ${index} do not match it`
+        );
+      }
+      for (const [at, file] of entries.entries()) {
+        inventory.add(file.path, file.contentId, stored.sizes[at]);
+      }
+    }
+    if (inventory.files !== meta.files) {
+      throw new MigrationError(
+        'malformed',
+        `the file chunks hold ${inventory.files} files, not ${meta.files}`
+      );
+    }
+    return inventory;
   }
 
   // Every sealed content key of a repository.

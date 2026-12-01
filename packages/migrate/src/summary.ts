@@ -231,27 +231,46 @@ export async function holds(
   meta: SummaryMeta,
   file: Entry
 ): Promise<boolean> {
-  if (typeof file.path !== 'string' || typeof file.contentId !== 'string') {
+  return holder(backend, prefix, meta)(file);
+}
+
+/**
+ * `holds` for many files in turn, as a batch upload checks them. It keeps
+ * the last chunk it read, so a sorted batch reads each chunk once and holds
+ * at most one chunk in memory.
+ */
+export function holder(
+  backend: Backend,
+  prefix: string,
+  meta: SummaryMeta
+): (file: Entry) => Promise<boolean> {
+  let last: { readonly index: number; readonly entries: Entry[] } | undefined;
+  return async (file) => {
+    if (typeof file.path !== 'string' || typeof file.contentId !== 'string') {
+      return false;
+    }
+    const index = chunkOf(meta, file);
+    if (index < 0) return false;
+    if (last?.index !== index) {
+      last = { index, entries: await readChunk(backend, prefix, index) };
+    }
+    const { entries } = last;
+    let low = 0;
+    let high = entries.length - 1;
+    while (low <= high) {
+      const mid = (low + high) >>> 1;
+      const entry = entries[mid];
+      if (entry === undefined) break;
+      const order = compare(file.path, file.contentId, [
+        entry.path,
+        entry.contentId,
+      ]);
+      if (order === 0) return true;
+      if (order > 0) low = mid + 1;
+      else high = mid - 1;
+    }
     return false;
-  }
-  const index = chunkOf(meta, file);
-  if (index < 0) return false;
-  const entries = await readChunk(backend, prefix, index);
-  let low = 0;
-  let high = entries.length - 1;
-  while (low <= high) {
-    const mid = (low + high) >>> 1;
-    const entry = entries[mid];
-    if (entry === undefined) break;
-    const order = compare(file.path, file.contentId, [
-      entry.path,
-      entry.contentId,
-    ]);
-    if (order === 0) return true;
-    if (order > 0) low = mid + 1;
-    else high = mid - 1;
-  }
-  return false;
+  };
 }
 
 /** One version of one view: its source head, revision and entries. */

@@ -302,19 +302,32 @@ function collect(
   };
 }
 
+// The most files, and plaintext bytes, `transferTo` sends in one batch. A
+// file larger than the byte bound goes in a batch of its own.
+const BATCH_FILES = 200;
+const BATCH_BYTES = 8 * 1024 * 1024;
+
 /**
- * Where an import sends files: the two migration steps an owner's client
- * calls while it uploads, without the `Migrator` or `Authorization` behind
- * them. A host process wraps a migrator with `boundTarget`; a client talking
- * to a hosted service over HTTP implements the same three members itself.
+ * Where an import sends files: the migration steps an owner's client calls
+ * while it uploads, without the `Migrator` or `Authorization` behind them.
+ * A host process wraps a migrator with `boundTarget`; a client talking to a
+ * hosted service over HTTP implements the same members itself.
  */
 export interface MigrationTarget {
   // The DID of the service that receives the files. `transferTo` sends
   // nothing unless the owner's consent names this service.
   readonly service: string;
-  // Files the current consent needs that the service has not sealed yet.
-  missing(): Promise<FileRef[]>;
-  // Seals one decrypted file; 'present' when it was already sealed.
+  // Files the current consent needs that the service has not sealed yet,
+  // sorted; at most `limit` of them when it is given.
+  missing(limit?: number): Promise<FileRef[]>;
+  // Seals a batch of decrypted files, all or none: how many were sealed
+  // now and how many were already. `transferTo` sends batches through it
+  // when the target has it.
+  putMany?(
+    files: readonly FileUpload[]
+  ): Promise<{ stored: number; present: number }>;
+  // Seals one decrypted file; 'present' when it was already sealed. A
+  // target without `putMany` gets one file at a time.
   put(file: FileUpload): Promise<'stored' | 'present'>;
 }
 
@@ -325,7 +338,8 @@ export function boundTarget(
 ): MigrationTarget {
   return {
     service: migrator.service,
-    missing: () => migrator.missing(authorization),
+    missing: (limit) => migrator.missing(authorization, limit),
+    putMany: (files) => migrator.putMany(authorization, files),
     put: (file) => migrator.put(authorization, file),
   };
 }
@@ -356,9 +370,10 @@ export async function transfer(
 
 /**
  * `transfer` to any migration target. It asks the target what is missing
- * once, then decrypts and sends those files one at a time, so running it
- * again after an interruption sends only what the target still reports
- * missing. The consent checks run before the target is asked anything.
+ * once, then decrypts those files and sends them in batches of at most 200
+ * files or 8 MiB of plaintext, so running it again after an interruption
+ * sends only what the target still reports missing. The consent checks run
+ * before the target is asked anything.
  */
 export async function transferTo(
   source: Source,
@@ -381,14 +396,45 @@ export async function transferTo(
     );
   }
   const missing = await target.missing();
+  const limit = options.limit ?? missing.length;
+  const most = target.putMany === undefined ? 1 : BATCH_FILES;
   let stored = 0;
   let present = 0;
-  const limit = options.limit ?? missing.length;
+  let batch: FileUpload[] = [];
+  let bytes = 0;
+  const send = async (): Promise<void> => {
+    if (batch.length === 0) return;
+    const outcome = await sendBatch(target, batch);
+    stored += outcome.stored;
+    present += outcome.present;
+    batch = [];
+    bytes = 0;
+  };
   for (const file of missing.slice(0, limit)) {
-    const bytes = await source.plaintext(owner, file);
-    const outcome = await target.put({ ...file, bytes });
-    if (outcome === 'stored') stored += 1;
-    else present += 1;
+    const plaintext = await source.plaintext(owner, file);
+    if (
+      batch.length >= most ||
+      (batch.length > 0 && bytes + plaintext.length > BATCH_BYTES)
+    ) {
+      await send();
+    }
+    batch.push({ ...file, bytes: plaintext });
+    bytes += plaintext.length;
   }
+  await send();
   return { stored, present, remaining: Math.max(0, missing.length - limit) };
+}
+
+// Sends one batch through `putMany`, or file by file through `put` to a
+// target that takes no batches.
+async function sendBatch(
+  target: MigrationTarget,
+  files: readonly FileUpload[]
+): Promise<{ stored: number; present: number }> {
+  if (target.putMany !== undefined) return target.putMany(files);
+  let stored = 0;
+  for (const file of files) {
+    if ((await target.put(file)) === 'stored') stored += 1;
+  }
+  return { stored, present: files.length - stored };
 }

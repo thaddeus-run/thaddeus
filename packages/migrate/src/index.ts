@@ -54,6 +54,7 @@ export type {
   MigrationState,
   MigratorOptions,
   Progress,
+  VerifyProgress,
   VersionChanges,
 } from './migrator';
 export { buildReport, evidenceDigest, REPORT_FORMAT } from './report';

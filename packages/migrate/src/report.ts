@@ -1,4 +1,7 @@
-import { digest } from './codec';
+import { blake3 } from '@noble/hashes/blake3';
+import { bytesToHex } from '@noble/hashes/utils';
+
+import { digest, utf8 } from './codec';
 import type { Consent, ConsentSource } from './consent';
 import type { EvidenceRecord, VerifiedEvidence } from './evidence';
 
@@ -89,8 +92,61 @@ export function reportFrom(
   inventory: readonly (readonly [string, string, number])[],
   evidence: string
 ): Report {
-  let bytes = 0;
-  for (const [, , size] of inventory) bytes += size;
+  const hashed = new Inventory();
+  for (const [path, contentId, size] of inventory) {
+    hashed.add(path, contentId, size);
+  }
+  return reportWith(consent, views, hashed, evidence);
+}
+
+/**
+ * The report's inventory fields taken one file at a time, in sorted order,
+ * so a step can build them without holding every file in memory. The
+ * digest is BLAKE3 of the domain, a NUL and the JSON list of every (path,
+ * content id, size), fed in pieces: the same digest `digest` gives over the
+ * whole list at once.
+ */
+export class Inventory {
+  #files = 0;
+  #bytes = 0;
+  readonly #hash = blake3.create({});
+
+  constructor() {
+    this.#hash.update(utf8('thaddeus.migrate.inventory.v1\0['));
+  }
+
+  get files(): number {
+    return this.#files;
+  }
+
+  get bytes(): number {
+    return this.#bytes;
+  }
+
+  add(path: string, contentId: string, size: number): void {
+    const item = JSON.stringify([path, contentId, size]);
+    this.#hash.update(utf8(this.#files === 0 ? item : `,${item}`));
+    this.#files += 1;
+    this.#bytes += size;
+  }
+
+  // The digest of every file added. It ends the hash, so call it once.
+  digest(): string {
+    this.#hash.update(utf8(']'));
+    return bytesToHex(this.#hash.digest());
+  }
+}
+
+/** The report from each view's versions and an inventory built file by file. */
+export function reportWith(
+  consent: Consent,
+  views: readonly {
+    readonly view: string;
+    readonly versions: readonly ReportVersion[];
+  }[],
+  inventory: Inventory,
+  evidence: string
+): Report {
   return {
     format: REPORT_FORMAT,
     consent: consent.id,
@@ -109,12 +165,9 @@ export function reportFrom(
         files: v.files,
       })),
     })),
-    files: inventory.length,
-    bytes,
-    inventory: digest(
-      'thaddeus.migrate.inventory.v1',
-      JSON.stringify(inventory)
-    ),
+    files: inventory.files,
+    bytes: inventory.bytes,
+    inventory: inventory.digest(),
     evidence,
   };
 }

@@ -7,20 +7,28 @@ import type { EncryptedObject } from '@thaddeus.run/store';
 import { describe, expect, test } from 'bun:test';
 
 import {
+  boundTarget,
   decodeConsent,
   type EvidenceRecord,
   evidenceRecords,
+  type FileRef,
+  type FileUpload,
+  type MigrationTarget,
   type Migrator,
+  signConsent,
   Source,
   transfer,
+  transferTo,
   verifyArchive,
 } from '../src';
 import { chunkOf, holds, readMeta, writeSummary } from '../src/summary';
 import {
   Author,
+  bytes,
   keyless,
   readSource,
   refused,
+  type Service,
   service,
   steps,
   tenant,
@@ -533,5 +541,344 @@ describe('a stored summary', () => {
     ]) {
       expect(await holds(backend, prefix, meta, absent)).toBe(false);
     }
+  });
+});
+
+// How many plaintext reads or writes key custody has audited for acme. Each
+// open and each seal writes one record, so a step's opens are the
+// difference across it.
+async function audited(
+  s: Service,
+  event: 'plaintext.read' | 'plaintext.write'
+): Promise<number> {
+  return (await s.authority.audit('acme')).filter((r) => r.event === event)
+    .length;
+}
+
+// Decrypts `files` with the owner's keys, as transferTo does before a batch.
+async function uploads(
+  source: Source,
+  owner: Identity,
+  files: readonly FileRef[]
+): Promise<FileUpload[]> {
+  const out: FileUpload[] = [];
+  for (const file of files) {
+    out.push({ ...file, bytes: await source.plaintext(owner, file) });
+  }
+  return out;
+}
+
+describe('batched uploads and verify in slices', () => {
+  test('putMany stores a batch and reports present ones', async () => {
+    const { owner, s, source, token, st, records } = await sizable();
+    await inParts(s.migrator, st.edit, token, records);
+    const missing = await s.migrator.missing(st.edit);
+    const batch = await uploads(source, owner, missing.slice(0, 5));
+    const [first, second] = batch;
+    if (first === undefined || second === undefined) {
+      throw new Error('need five files');
+    }
+
+    expect(await s.migrator.putMany(st.edit, [first, second])).toEqual({
+      stored: 2,
+      present: 0,
+    });
+    expect(await s.migrator.putMany(st.edit, batch)).toEqual({
+      stored: 3,
+      present: 2,
+    });
+    expect(await s.migrator.missing(st.edit)).toEqual(missing.slice(5));
+    // A file twice in one batch is sealed once.
+    const [sixth] = await uploads(source, owner, missing.slice(5, 6));
+    if (sixth === undefined) throw new Error('need a sixth file');
+    expect(await s.migrator.putMany(st.edit, [sixth, sixth])).toEqual({
+      stored: 1,
+      present: 1,
+    });
+    expect(await s.migrator.putMany(st.edit, [])).toEqual({
+      stored: 0,
+      present: 0,
+    });
+    // `put` is a batch of one.
+    expect(await s.migrator.put(st.edit, first)).toBe('present');
+    expect(await audited(s, 'plaintext.write')).toBe(6);
+  });
+
+  test('putMany refuses the whole batch when one file does not hash to its content id', async () => {
+    const { owner, s, source, token, st, records } = await sizable();
+    await inParts(s.migrator, st.edit, token, records);
+    const missing = await s.migrator.missing(st.edit);
+    const batch = await uploads(source, owner, missing.slice(0, 4));
+    const last = batch[3];
+    if (last === undefined) throw new Error('need four files');
+
+    await refused(
+      s.migrator.putMany(st.edit, [
+        ...batch.slice(0, 3),
+        { ...last, bytes: bytes('not the signed content') },
+      ]),
+      'content_mismatch'
+    );
+    // A file at a path no migrated version holds refuses the batch too.
+    await refused(
+      s.migrator.putMany(st.edit, [
+        ...batch.slice(0, 3),
+        { ...last, path: 'elsewhere.txt' },
+      ]),
+      'not_in_evidence'
+    );
+    await refused(
+      s.migrator.putMany(st.edit, 'not a list' as never),
+      'malformed'
+    );
+    // Nothing from the refused batches was sealed or reached custody.
+    expect(await s.migrator.missing(st.edit)).toEqual(missing);
+    expect(await audited(s, 'plaintext.write')).toBe(0);
+
+    expect(await s.migrator.putMany(st.edit, batch)).toEqual({
+      stored: 4,
+      present: 0,
+    });
+  });
+
+  test('verify in slices of 7 builds the same report as one call', async () => {
+    const { owner, identity, s, source, token, st, records } = await sizable();
+    await inParts(s.migrator, st.edit, token, records);
+    await transfer(source, owner, s.migrator, st.edit, token);
+    const whole = await s.migrator.verify(st.read);
+
+    // A second service with the same identity takes the same consent and
+    // verifies seven files at a time.
+    const other = await service({ identity });
+    await tenant(other, 'acme', [{ who: owner, repos: ['web'] }]);
+    const ot = await steps(other, owner, 'acme', 'web');
+    const progress = await inParts(other.migrator, ot.edit, token, records);
+    await transfer(source, owner, other.migrator, ot.edit, token);
+    const total = progress.files;
+    expect(total).toBeGreaterThan(14);
+
+    let checked = 0;
+    while (true) {
+      const step = await other.migrator.verifyNext(ot.read, 7);
+      if (step.done) {
+        expect(step.report).toEqual(whole);
+        break;
+      }
+      checked += 7;
+      expect(step).toEqual({ done: false, checked, total });
+      expect((await other.migrator.status('acme', 'web'))?.state).toBe(
+        'importing'
+      );
+    }
+    expect(checked).toBe(Math.ceil(total / 7) * 7 - 7);
+    const state = await other.migrator.status('acme', 'web');
+    expect(state?.state).toBe('verified');
+    expect(state?.report).toBe(
+      (await s.migrator.status('acme', 'web'))?.report as string
+    );
+    // The verified copy cuts over.
+    const cut = await other.migrator.cutover(
+      ot.integrate,
+      await source.latest()
+    );
+    expect(cut.views.map((v) => v.view)).toEqual(['main']);
+  });
+
+  test('a verify slice opens at most its limit', async () => {
+    const { owner, s, source, token, st, records } = await sizable();
+    const progress = await inParts(s.migrator, st.edit, token, records);
+    await transfer(source, owner, s.migrator, st.edit, token);
+
+    const opened: number[] = [];
+    let done = false;
+    while (!done) {
+      const before = await audited(s, 'plaintext.read');
+      done = (await s.migrator.verifyNext(st.read, 7)).done;
+      opened.push((await audited(s, 'plaintext.read')) - before);
+    }
+    expect(Math.max(...opened)).toBeLessThanOrEqual(7);
+    // Every file is opened once across the slices.
+    expect(opened.reduce((a, b) => a + b, 0)).toBe(progress.files);
+
+    await refused(s.migrator.verifyNext(st.read, 0), 'malformed');
+    await refused(s.migrator.verifyNext(st.read, 1.5), 'malformed');
+    await refused(s.migrator.verifyNext(st.edit, 7), 'scope_denied');
+  });
+
+  test('verify resumes from its cursor after the migrator is reopened', async () => {
+    const { owner, s, source, token, st, records } = await sizable();
+    const progress = await inParts(s.migrator, st.edit, token, records);
+    await transfer(source, owner, s.migrator, st.edit, token);
+    const total = progress.files;
+    await s.migrator.verifyNext(st.read, 7);
+    expect(await s.migrator.verifyNext(st.read, 7)).toEqual({
+      done: false,
+      checked: 14,
+      total,
+    });
+
+    const after = await s.reopen();
+    const st2 = await steps(after, owner, 'acme', 'web');
+    expect(await after.migrator.verifyNext(st2.read, 7)).toEqual({
+      done: false,
+      checked: 21,
+      total,
+    });
+    const report = await after.migrator.verify(st2.read);
+    expect(report.files).toBe(total);
+    expect((await after.migrator.status('acme', 'web'))?.state).toBe(
+      'verified'
+    );
+    expect(await audited(after, 'plaintext.read')).toBe(total);
+
+    // A verified migration answers again from its stored sizes, opening
+    // nothing.
+    expect(await after.migrator.verifyNext(st2.read, 7)).toEqual({
+      done: true,
+      report,
+    });
+    expect(await audited(after, 'plaintext.read')).toBe(total);
+  });
+
+  test('verify still refuses with incomplete while files are missing', async () => {
+    const { owner, s, source, token, st, records } = await sizable();
+    const progress = await inParts(s.migrator, st.edit, token, records);
+    const total = progress.files;
+    await transfer(source, owner, s.migrator, st.edit, token, { limit: 10 });
+
+    expect(await s.migrator.verifyNext(st.read, 7)).toEqual({
+      done: false,
+      checked: 7,
+      total,
+    });
+    await refused(s.migrator.verifyNext(st.read, 7), 'incomplete');
+    await refused(s.migrator.verify(st.read), 'incomplete');
+    expect((await s.migrator.status('acme', 'web'))?.state).toBe('importing');
+    await refused(
+      s.migrator.cutover(st.integrate, await source.latest()),
+      'wrong_state'
+    );
+
+    await transfer(source, owner, s.migrator, st.edit, token);
+    expect((await s.migrator.verify(st.read)).files).toBe(total);
+    // The ten files checked before the refusal were not opened again.
+    expect(await audited(s, 'plaintext.read')).toBe(total);
+  });
+
+  test('verify starts over after a rollback under the same consent', async () => {
+    const { owner, s, source, token, st, records } = await sizable();
+    const progress = await inParts(s.migrator, st.edit, token, records);
+    await transfer(source, owner, s.migrator, st.edit, token);
+    const report = await s.migrator.verify(st.read);
+    await s.migrator.rollback(st.integrate);
+
+    // The rollback withdrew every sealed file, so the stored cursor must
+    // not carry the earlier verification over.
+    await inParts(s.migrator, st.edit, token, records);
+    await refused(s.migrator.verifyNext(st.read, 7), 'incomplete');
+    expect((await s.migrator.status('acme', 'web'))?.state).toBe('importing');
+    await transfer(source, owner, s.migrator, st.edit, token);
+    expect(await s.migrator.verify(st.read)).toEqual(report);
+    expect(await audited(s, 'plaintext.read')).toBe(2 * progress.files);
+  });
+
+  test('transferTo sends what is missing through putMany', async () => {
+    const { owner, s, source, token, st, records } = await sizable();
+    const progress = await inParts(s.migrator, st.edit, token, records);
+    const inner = boundTarget(s.migrator, st.edit);
+    const batches: FileUpload[][] = [];
+    const target: MigrationTarget = {
+      ...inner,
+      putMany: (files) => {
+        batches.push([...files]);
+        return inner.putMany?.(files) ?? Promise.reject(new Error('no batch'));
+      },
+      put: () => Promise.reject(new Error('put one at a time')),
+    };
+
+    expect(await transferTo(source, owner, target, token)).toEqual({
+      stored: progress.files,
+      present: 0,
+      remaining: 0,
+    });
+    expect(batches.flat()).toHaveLength(progress.files);
+    for (const batch of batches) {
+      expect(batch.length).toBeLessThanOrEqual(200);
+      expect(batch.reduce((n, f) => n + f.bytes.length, 0)).toBeLessThanOrEqual(
+        8 * 1024 * 1024
+      );
+    }
+    expect(await s.migrator.missing(st.edit)).toEqual([]);
+    expect(await inner.missing(1)).toEqual([]);
+  });
+
+  test('transferTo sends batches of at most 200 files or 8 MiB', async () => {
+    const owner = Identity.create();
+    const hub = Identity.create().did;
+    const MiB = 1024 * 1024;
+    // 250 small files, three of 3 MiB, one of 9 MiB and two more small ones.
+    const sizes = [
+      ...Array<number>(250).fill(10),
+      3 * MiB,
+      3 * MiB,
+      3 * MiB,
+      9 * MiB,
+      10,
+      10,
+    ];
+    const files = sizes.map((size, i) => ({
+      path: `f/${String(i).padStart(4, '0')}`,
+      contentId: String(size),
+    }));
+    // Only what transferTo reads of a source: its owner and plaintext.
+    const source = {
+      owner: owner.did,
+      plaintext: (_: Identity, file: FileRef) =>
+        Promise.resolve(new Uint8Array(Number(file.contentId))),
+    } as unknown as Source;
+    const token = signConsent(owner, {
+      service: hub,
+      tenant: 'acme',
+      repo: 'web',
+      source: { server: 'http://keyless.test', repo: 'acme/web' },
+      views: [
+        {
+          view: 'main',
+          version: 0,
+          head: 'a'.repeat(64),
+          revisions: ['b'.repeat(64)],
+        },
+      ],
+    });
+    const batches: number[][] = [];
+    const target: MigrationTarget = {
+      service: hub,
+      missing: () => Promise.resolve(files),
+      putMany: (batch) => {
+        batches.push(batch.map((f) => f.bytes.length));
+        return Promise.resolve({ stored: batch.length, present: 0 });
+      },
+      put: () => Promise.reject(new Error('put one at a time')),
+    };
+
+    expect(await transferTo(source, owner, target, token)).toEqual({
+      stored: files.length,
+      present: 0,
+      remaining: 0,
+    });
+    expect(batches.map((b) => b.length)).toEqual([200, 52, 1, 1, 2]);
+    for (const batch of batches) {
+      const total = batch.reduce((a, b) => a + b, 0);
+      // One file larger than the byte bound goes on its own.
+      expect(total <= 8 * MiB || batch.length === 1).toBe(true);
+    }
+    expect(batches.flat()).toEqual(sizes);
+
+    // A limit stops after that many files, mid-batch.
+    batches.length = 0;
+    expect(
+      await transferTo(source, owner, target, token, { limit: 210 })
+    ).toEqual({ stored: 210, present: 0, remaining: files.length - 210 });
+    expect(batches.map((b) => b.length)).toEqual([200, 10]);
   });
 });
