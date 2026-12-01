@@ -323,8 +323,8 @@ follows the recommendation I gave.
 
 ## Settled during implementation
 
-Task reviews measured what the patch step costs and these limits came out of
-it. They replace the fixed 4,000-edit cap in 4.1.
+Task reviews measured what the patch step costs and these limits came out of it.
+They replace the fixed 4,000-edit cap in 4.1.
 
 - **Edit cap scales with size.** `maxEditLength` is the smaller of 4,000 and
   200,000,000 divided by the two sides' line count. One file took 20.6 s at a
@@ -335,8 +335,8 @@ it. They replace the fixed 4,000-edit cap in 4.1.
   of heap per line. Any other change is a whole-file patch.
 - **Whole-file patches are not stored as text.** Added and deleted files, and
   changes past the cap or the bound, are stored as a small sealed record. The
-  change route builds their text from the two versions when it serves them,
-  with the same `wholeFilePatch` function the step uses.
+  change route builds their text from the two versions when it serves them, with
+  the same `wholeFilePatch` function the step uses.
 - **Facts recorded at upload.** Each upload also stores the file's size, line
   count and whether it is binary, in a small record of its own. The patch step
   settles large and binary files from it without opening them, and `verify`

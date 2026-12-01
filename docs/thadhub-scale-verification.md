@@ -35,7 +35,7 @@ migration of this size runs at all. That matches the design's reasoning: `begin`
 decodes and checks the whole evidence in one request, and the tenant object
 keeps all of it afterwards.
 
-In process, without workerd (`packages/migrate` with a `MemoryBackend`, a
-recon script not committed), uploads did not slow down: 1.15 s per 500 files at
-2,000 files, and 1.6 to 1.7 s per 500 at 8,000. An uncached load of the stored
+In process, without workerd (`packages/migrate` with a `MemoryBackend`, a recon
+script not committed), uploads did not slow down: 1.15 s per 500 files at 2,000
+files, and 1.6 to 1.7 s per 500 at 8,000. An uncached load of the stored
 evidence at 2,000 files took 3.5 s and kept about 7 MB.
