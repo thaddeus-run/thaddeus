@@ -77,6 +77,8 @@ let carolKey: Identity;
 
 // Everything that must never show up in storage or a log, by label.
 const secrets = new Map<string, Uint8Array>();
+// Holders revoked during the run, to try again after the restart.
+const revokedHolders: { label: string; holder: Identity; token: string }[] = [];
 const utf8 = (text: string) => new TextEncoder().encode(text);
 function keep(label: string, value: string | Uint8Array): void {
   secrets.set(label, typeof value === 'string' ? utf8(value) : value);
@@ -620,6 +622,31 @@ describe('every route checks access', () => {
     }
     expect(wrong).toEqual([]);
   });
+
+  test('a body in the right format with nothing usable in it is refused with 400, not a crash', async () => {
+    const record = (value: unknown) => JSON.stringify({ v: 'tplv1', d: value });
+    const cases: [string, string][] = [
+      [`/api/trusted/${acme}/issue`, record(null)],
+      [`/api/trusted/${acme}/issue`, record({ request: null, proof: {} })],
+      [`/api/trusted/${acme}/web/migrate/prepare`, 'null'],
+      ['/api/hub/link/start', 'null'],
+      ['/api/hub/link/complete', 'null'],
+    ];
+    const answers: string[] = [];
+    for (const [path, body] of cases) {
+      const res = await fetch(`${dev.base}${path}`, {
+        method: 'POST',
+        keepalive: false,
+        headers: { 'content-type': 'application/json' },
+        body,
+      });
+      answers.push(
+        `${path.replace(acme, 'ACME')} ${res.status} ${await res.text()}`
+      );
+    }
+    console.log(`[empty bodies] ${answers.join(' | ')}`);
+    for (const answer of answers) expect(answer).toMatch(/ 400 \{"error"/);
+  });
 });
 
 describe('a worker, and a worker that was compromised', () => {
@@ -744,11 +771,13 @@ describe('a worker, and a worker that was compromised', () => {
     for (const answer of answers) expect(answer).toMatch(/ 403 scope_denied$/);
     // A cutover body that is no store record is refused before any tenant
     // object sees it, with 400 rather than a crash.
-    const malformed = await hub
-      .step(acme, 'web', readerToken, 'cutover', 'integrate')
-      .then(() => null)
-      .catch((error: unknown) => error as { status: number; code: string });
-    expect([malformed?.status, malformed?.code]).toEqual([400, 'malformed']);
+    for (const body of [new Uint8Array(), encodeRecord({ latest: null })]) {
+      const malformed = await hub
+        .step(acme, 'web', readerToken, 'cutover', 'integrate', body)
+        .then(() => null)
+        .catch((error: unknown) => error as { status: number; code: string });
+      expect([malformed?.status, malformed?.code]).toEqual([400, 'malformed']);
+    }
     // The repository is still served.
     expect((await alice.fetch(`/api/raw/${acme}/web/src/app.ts`)).status).toBe(
       200
@@ -895,6 +924,10 @@ describe('a worker, and a worker that was compromised', () => {
     );
     expect(codeOf(await readAs(agent, agentToken, 'src/app.ts'))).toBe(
       'revoked'
+    );
+    revokedHolders.push(
+      { label: 'worker', holder: reader, token: readerToken },
+      { label: 'agent session', holder: agent, token: agentToken }
     );
   });
 });
@@ -1049,9 +1082,18 @@ describe('HTTP caches', () => {
         wrong.push(`${url} ${res.status} cache-control: ${cache}`);
     }
     expect(wrong).toEqual([]);
+    // The refusal of a write from another site gets the same policy.
+    const refused = await alice.fetch('/api/logout', {
+      method: 'POST',
+      origin: 'https://evil.test',
+    });
+    expect([refused.status, refused.headers.get('cache-control')]).toEqual([
+      403,
+      'private, no-store',
+    ]);
   });
 
-  test('R2 objects carry no path, name, type or other metadata', async () => {
+  test('R2 object names and metadata carry no path, file name or type', async () => {
     const objects = await probe<
       {
         key: string;
@@ -1172,6 +1214,14 @@ describe('after a runtime restart and an eviction', () => {
     await evict(dev, acme);
 
     expect(codeOf(await replay())).toBe('revoked');
+    // The revoked worker and the agent session it issued, with fresh proofs.
+    expect(revokedHolders.length).toBe(2);
+    for (const { label, holder, token } of revokedHolders) {
+      expect([
+        label,
+        codeOf(await readAs(holder, token, 'src/app.ts')),
+      ]).toEqual([label, 'revoked']);
+    }
     const reader = (await policyOf(dev, acme)).members.find(
       (m) => m.kind === 'worker'
     );

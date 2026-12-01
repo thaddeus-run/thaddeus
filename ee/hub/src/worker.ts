@@ -25,7 +25,7 @@ export default {
       try {
         assertSameOrigin(request, env.HUB_ORIGIN ?? url.origin);
       } catch (refusal) {
-        if (refusal instanceof Response) return refusal;
+        if (refusal instanceof Response) return privateByDefault(refusal);
         throw refusal;
       }
     }

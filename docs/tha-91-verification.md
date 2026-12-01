@@ -58,22 +58,23 @@ at the tenant object, the same trusted service the pages use.
 | Three refused signed requests: another key's proof, a token with a forged signature, a token that does not decode                                                                    | `403 bad_proof`, `403 bad_credential` ("the token was not signed by this service"), `400 malformed` ("expected a thc1 token"). No body repeats any part of the token.                                                                                                           |
 | `logUnexpected` given a failed query whose message lists a bound session token                                                                                                       | It logs `failed query: select * from session where token = $1` and not the token.                                                                                                                                                                                               |
 | The whole dev server log, after a restart, searched for every kept secret in the same eight forms                                                                                    | `[logs] 4167 bytes searched for 26 secrets in 208 forms`, 0 hits. The secrets are the root key, service seed and auth secret, the data key, every web key seed, every session token, every session, machine, worker and agent credential, the device code and the four markers. |
-| Both tenants' storage again, after the restart, searched for all 26 secrets in the same eight forms                                                                                  | `[storage acme, at the end] 173 rows and 2 R2 objects searched for 26 secrets, 0 hits`, and the same for `globex` with 43 rows, 0 hits.                                                                                                                                         |
+| Both tenants' storage again, after the restart, searched for all 26 secrets in the same eight forms                                                                                  | `[storage acme, at the end] 175 rows and 2 R2 objects searched for 26 secrets, 0 hits`, and the same for `globex` with 43 rows, 0 hits.                                                                                                                                         |
 
 The log holds the sign-in emails, magic links included, because the stage has no
 Resend key. That is by design, and the prod stage refuses to deploy without one.
 
 ### Caches, URLs, revocation and access checks
 
-| Check                                                                                            | Observed                                                                                                                                                                                                                                                                 |
-| ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 10 API answers and 9 pages Alice opens                                                           | Every one carries `cache-control: private, no-store`. The raw route keeps its own `private, no-store`, and `get-session` keeps Better Auth's.                                                                                                                            |
-| R2 objects of `acme`                                                                             | Named `<acme>/<UUID>`, with no custom or HTTP metadata.                                                                                                                                                                                                                  |
-| Every file under `src/routes/api`, called with no cookie and no signature                        | Session routes answer 401. The signed routes answer 401 `unsigned`, or 400 for a body that is not a signed request. `link/start` and `link/complete` answer 400 for an empty body, `health` 200, `get-session` 200 `null`. A route missing from the list fails the test. |
-| A read worker issues an agent session for `**`, then for `src/**`                                | The first is refused, the second reads `src/app.ts` and gets `scope_denied` for `secrets/prod.env`.                                                                                                                                                                      |
-| Alice revokes the read worker's DID                                                              | The worker's credential and the agent session it issued both answer `revoked`.                                                                                                                                                                                           |
-| Bob signs out; the credential his session held is used again with a fresh proof from his web key | `revoked`.                                                                                                                                                                                                                                                               |
-| `alchemy dev` restarts and `acme`'s tenant object is evicted                                     | The worker, the agent session and Bob's credential still answer `revoked`. The worker is still in the policy, so revocation, not removal, refuses it. Alice still reads the marker; Bob's cookie gets 401.                                                               |
+| Check                                                                                                                                                                                    | Observed                                                                                                                                                                                                                                                                 |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 10 API answers and 9 pages Alice opens                                                                                                                                                   | Every one carries `cache-control: private, no-store`. The raw route keeps its own `private, no-store`, and `get-session` keeps Better Auth's.                                                                                                                            |
+| R2 objects of `acme`                                                                                                                                                                     | Named `<acme>/<UUID>`, with no custom or HTTP metadata.                                                                                                                                                                                                                  |
+| Every file under `src/routes/api`, called with no cookie and no signature                                                                                                                | Session routes answer 401. The signed routes answer 401 `unsigned`, or 400 for a body that is not a signed request. `link/start` and `link/complete` answer 400 for an empty body, `health` 200, `get-session` 200 `null`. A route missing from the list fails the test. |
+| Five bodies in the right format with nothing usable in them: a record holding `null`, a record whose `request` is `null`, and JSON `null` to `prepare`, `link/start` and `link/complete` | Each answers 400 with a code, such as `{"error":"malformed","message":"the body holds no object"}` and `{"error":"bad_json","message":"the body must be a JSON object"}`.                                                                                                |
+| A read worker issues an agent session for `**`, then for `src/**`                                                                                                                        | The first is refused, the second reads `src/app.ts` and gets `scope_denied` for `secrets/prod.env`.                                                                                                                                                                      |
+| Alice revokes the read worker's DID                                                                                                                                                      | The worker's credential and the agent session it issued both answer `revoked`.                                                                                                                                                                                           |
+| Bob signs out; the credential his session held is used again with a fresh proof from his web key                                                                                         | `revoked`.                                                                                                                                                                                                                                                               |
+| `alchemy dev` restarts and `acme`'s tenant object is evicted                                                                                                                             | The worker, the agent session and Bob's credential still answer `revoked`. The worker is still in the policy, so revocation, not removal, refuses it. Alice still reads the marker; Bob's cookie gets 401.                                                               |
 
 Search, semantic queries and subscriptions do not exist in ThadHub yet, so
 nothing checks them. The tree is the only listing, and it is filtered by the
@@ -110,14 +111,30 @@ below. The other three came from two faults in ThadHub:
    browser or proxy was free to keep them. The Worker now gives every response
    that names no policy `Cache-Control: private, no-store`
    (`ee/hub/src/worker.ts`).
-2. **A malformed body crashed two signed routes.**
-   `POST /api/trusted/:org/issue` with a body that is not a store record
-   answered `500 {"status":500,"unhandled":true,"message":"HTTPError"}` and
-   logged `unknown record version: undefined` with a stack, for anyone, before
-   any check. A `cutover` with an empty body did the same with
-   `SyntaxError: Unexpected end of JSON input`. Both now answer 400 `malformed`
-   before a tenant object sees the request (`ee/hub/src/server/machine.ts`).
-   Neither leaked anything, but an anonymous caller could fill the error log.
+2. **A malformed body crashed five routes.** `POST /api/trusted/:org/issue` with
+   a body that is not a store record answered
+   `500 {"status":500,"unhandled":true,"message":"HTTPError"}` and logged
+   `unknown record version: undefined` with a stack, for anyone, before any
+   check. A `cutover` with an empty body did the same with
+   `SyntaxError: Unexpected end of JSON input`. These two now answer 400
+   `malformed` before a tenant object sees the request
+   (`ee/hub/src/server/machine.ts`). Neither leaked anything, but an anonymous
+   caller could fill the error log.
+
+   A review of the first fix found the rest of the same fault. A well-formed
+   record holding `null`, or a `request` of `null`, still crashed the issue
+   route. So did a `cutover` record whose `latest` is `null`. And a JSON body of
+   `null` crashed `migrate/prepare`, `link/start` and `link/complete`, which are
+   older than THA-91. With the first fix only, the suite printed
+   `500 … "HTTPError"` for all five bodies and the `cutover`. Now the issue
+   route and `cutover` refuse a record that holds no object or lacks their
+   fields, `prepare` refuses a body that is no object, and `jsonBody` refuses
+   one for every route that reads JSON (`ee/hub/src/server/session.ts`). All six
+   answer 400 with a code.
+
+The same review noted that the 403 for a write from another site skipped the
+cache rule. It carries `private, no-store` now too. Run against the first fix,
+the suite's check for it failed.
 
 ## Observed, and left as they are
 
@@ -132,6 +149,14 @@ below. The other three came from two faults in ThadHub:
 - ThadHub's next membership change for `acme` would drop the workers the suite
   added, since policies come from Postgres. A worker dropped that way gets
   `policy_denied`, which fails closed.
+- Twice, `alchemy dev` printed `Done: 3 succeeded` and then never answered
+  `/api/health` within the 240 s the test helper waits: once for the second
+  stage of `health.test.ts` in a full run, once for the conformance suite. Both
+  passed on the next run with no change to the code. The host had under 3 GB
+  free.
+- The test hook that searches storage reads every object in the R2 bucket, every
+  tenant's included. That is on purpose: no object anywhere may hold a secret.
+  It runs only on test stages.
 
 ## Not checked
 
@@ -146,7 +171,7 @@ below. The other three came from two faults in ThadHub:
 
 | Suite                                           | Result                                                                                                                                                                                                                                                                                                                                  |
 | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `bun test test/conformance.test.ts`, final code | 23 pass, 0 fail, 36 s                                                                                                                                                                                                                                                                                                                   |
+| `bun test test/conformance.test.ts`, final code | 24 pass, 0 fail                                                                                                                                                                                                                                                                                                                         |
 | `moon run hub:test` on `main` before any change | 150 pass, 2 skip, 0 fail, 1008 s                                                                                                                                                                                                                                                                                                        |
 | `moon run hub:test` with this change            | 171 pass, 2 skip, 1 fail, 723 s. The failure is `health.test.ts`, "test hooks are absent without HUB_TEST_HOOKS". Its second `alchemy dev` started (`Done: 3 succeeded (58.8s)`) but did not answer `/api/health` within the 240 s the helper waits, on a host with under 3 GB free. Run alone, `health.test.ts` passed 3 of 3 in 46 s. |
 | `moon run root:format root:lint`                | 0 errors, and no warning on a changed line                                                                                                                                                                                                                                                                                              |

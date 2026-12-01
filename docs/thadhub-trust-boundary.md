@@ -41,22 +41,25 @@ custody and writes an audit record. That holds for:
 - a linked machine, inside its user's grant, through the signed routes;
 - a worker or agent credential, inside its grant and its organization.
 
-Everyone else gets the same 404, `{"error":"not_found"}`, for a path outside
-their grant, a repository in another organization, and one that does not exist.
+On the pages and the web API, everyone else gets the same 404,
+`{"error":"not_found"}`, for a path outside their grant, a repository in another
+organization, and one that does not exist. The signed machine routes answer a
+caller who has already proved its key with the refusal's code instead, such as
+403 `wrong_tenant` for a credential from another organization.
 
 ## What each store holds
 
-| Store                          | Holds                                                                                                                                                                                                                            | Holds no                       |
-| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
-| Postgres (PlanetScale)         | Users and emails, Better Auth sessions with their tokens, session credential tokens, web keys wrapped by the root key, linked key DIDs, hashed link codes, members and grants, repository names and sources                      | File text, unwrapped keys      |
-| Tenant object storage (SQLite) | Policy versions, revocations, nonces, audit records, head records, the owner-signed migration evidence, the repository's wrapped data key, sealed file contents up to 32 KiB, and every path, size and content hash in the clear | File text, unwrapped keys      |
-| R2                             | Sealed file contents over 32 KiB, named `<organization>/<random UUID>`, with no metadata                                                                                                                                         | Paths, names, types, file text |
-| AWS KMS                        | The service signing key and the root key. Neither leaves KMS.                                                                                                                                                                    | Anything else                  |
-| Worker memory                  | A user's unwrapped web key for up to 5 minutes, a repository's data key while its tenant object runs                                                                                                                             | Nothing durable                |
+| Store                          | Holds                                                                                                                                                                                                                            | Holds no                  |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| Postgres (PlanetScale)         | Users and emails, Better Auth sessions with their tokens, session credential tokens, web keys wrapped by the root key, linked key DIDs, hashed link codes, members and grants, repository names and sources                      | File text, unwrapped keys |
+| Tenant object storage (SQLite) | Policy versions, revocations, nonces, audit records, head records, the owner-signed migration evidence, the repository's wrapped data key, sealed file contents up to 32 KiB, and every path, size and content hash in the clear | File text, unwrapped keys |
+| R2                             | Stored file records over 32 KiB, named `<organization>/<random UUID>`, with no metadata. Each record holds its file's path, size and content hash in the clear beside the sealed text.                                           | File text                 |
+| AWS KMS                        | The service signing key and the root key. Neither leaves KMS.                                                                                                                                                                    | Anything else             |
+| Worker memory                  | A user's unwrapped web key for up to 5 minutes, a repository's data key while its tenant object runs                                                                                                                             | Nothing durable           |
 
 Paths, sizes and content hashes are not secret from someone who reads tenant
-object storage. Content hashes let that reader confirm a guess about a file's
-contents. File text itself is sealed with XChaCha20-Poly1305 under the
+object storage or R2. Content hashes let that reader confirm a guess about a
+file's contents. File text itself is sealed with XChaCha20-Poly1305 under the
 repository's data key, bound to its organization, repository and path.
 
 ## What one leaked piece gives away
