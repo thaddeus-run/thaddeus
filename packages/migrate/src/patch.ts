@@ -20,11 +20,17 @@ export const PATCH_EDIT_BUDGET = 200_000_000;
 
 /**
  * The most bytes, both sides together, of a change that gets a diff and
- * stored text. A larger pair is stored as whole, decided on its byte
- * lengths without decoding either side, so the step's memory stays a few
- * times this rather than a few times a 16 MiB file.
+ * stored text. A larger change is stored as whole, decided without opening
+ * either side, so the memory of building a patch stays a few times this.
  */
-export const PATCH_TEXT_BYTES: number = 8 * 1024 * 1024;
+export const PATCH_TEXT_BYTES: number = 4 * 1024 * 1024;
+
+/**
+ * The most lines, both sides together, of a change that gets a diff and
+ * stored text. jsdiff holds every line as a string of its own, about 74
+ * bytes each, so a file of many short lines costs far more than its bytes.
+ */
+export const PATCH_TEXT_LINES = 200_000;
 
 // Lines of context around each change, as git writes by default.
 const CONTEXT = 3;
@@ -55,12 +61,78 @@ export interface FilePatch {
 /**
  * A patch as the migration stores it and `patchesAt` reads it back. A
  * `whole` patch deletes every old line and adds every new one: an added or
- * deleted file, or a change past the edit cap. Its text is not stored, since
- * it is as large as both versions; `wholeFilePatch` builds it from them.
- * `text` is set only for a modified text file within the cap.
+ * deleted file, or a change over PATCH_TEXT_BYTES or PATCH_TEXT_LINES or
+ * past the edit cap. Its text is not stored, since it is as large as both
+ * versions; `wholeFilePatch` builds it from them. `text` is set only for a
+ * modified text file within those bounds.
  */
 export interface StoredFilePatch extends FilePatch {
   readonly whole: boolean;
+}
+
+/**
+ * What the migration knows of one side of a change without opening it: its
+ * size, and, for a file uploaded since they were recorded, whether it is
+ * binary and how many lines it has. A file is binary when a NUL byte is in
+ * its first 8 KiB. Lines are counted as jsdiff splits them.
+ */
+export interface FileFacts {
+  readonly size: number;
+  readonly binary?: boolean;
+  readonly lines?: number;
+}
+
+/** The facts of a file's bytes, as `putMany` records them. */
+export function fileFacts(bytes: Uint8Array): Required<FileFacts> {
+  return {
+    size: bytes.length,
+    binary: isBinary(bytes),
+    lines: countLines(bytes),
+  };
+}
+
+/**
+ * The patch a change gets when the facts of its sides settle it without
+ * opening either: binary when a side is binary, and whole for an added or
+ * deleted file or a change over PATCH_TEXT_BYTES or PATCH_TEXT_LINES. Null
+ * when a side must be opened: to learn whether it is binary, or to diff a
+ * change within both bounds.
+ */
+export function patchFromFacts(
+  path: string,
+  before: FileFacts | null,
+  after: FileFacts | null
+): StoredFilePatch | null {
+  if (before === null && after === null) {
+    throw new MigrationError(
+      'malformed',
+      `a patch of ${path} needs the file on at least one side`
+    );
+  }
+  const kind: FilePatch['kind'] =
+    before === null ? 'added' : after === null ? 'deleted' : 'modified';
+  if (before?.binary === true || after?.binary === true) {
+    return { path, kind, binary: true, whole: false, text: null };
+  }
+  if (before?.binary === undefined && before !== null) return null;
+  if (after?.binary === undefined && after !== null) return null;
+  const whole: StoredFilePatch = {
+    path,
+    kind,
+    binary: false,
+    whole: true,
+    text: null,
+  };
+  if (before === null || after === null) return whole;
+  if (before.size + after.size > PATCH_TEXT_BYTES) return whole;
+  if (
+    before.lines !== undefined &&
+    after.lines !== undefined &&
+    before.lines + after.lines > PATCH_TEXT_LINES
+  ) {
+    return whole;
+  }
+  return null;
 }
 
 // One hunk as `structuredPatch` gives it: each line with its +, - or space
@@ -78,9 +150,10 @@ interface Hunk {
  * The patch of one file between two versions: `before` is null for an added
  * file and `after` for a deleted one. Text gets `diff --git a/p b/p`, `---`
  * and `+++` lines with /dev/null for the absent side, and hunks with three
- * lines of context. An added or deleted file, or a change past the edit cap,
- * gets one hunk that deletes every old line and adds every new one. A binary
- * file on either side has no text.
+ * lines of context. An added or deleted file, or a change over
+ * PATCH_TEXT_BYTES or PATCH_TEXT_LINES or past the edit cap, gets one hunk
+ * that deletes every old line and adds every new one. A binary file on
+ * either side has no text.
  */
 export function patchFor(
   path: string,
@@ -98,37 +171,37 @@ export function patchFor(
 
 /**
  * What the migration stores for one file's change: `patchFor`, except that
- * a whole patch is only marked, not written out. Only a modified text file
- * of at most PATCH_TEXT_BYTES, both sides together, runs jsdiff and keeps
- * text when its change is within the edit cap.
+ * a whole patch is only marked, not written out. `patchFromFacts` decides
+ * from the bytes' facts; only a modified text file within PATCH_TEXT_BYTES
+ * and PATCH_TEXT_LINES runs jsdiff, and keeps text when its change is
+ * within the edit cap.
  */
 export function storedPatchFor(
   path: string,
   before: Uint8Array | null,
   after: Uint8Array | null
 ): StoredFilePatch {
-  if (before === null && after === null) {
-    throw new MigrationError(
-      'malformed',
-      `a patch of ${path} needs the file on at least one side`
-    );
-  }
-  const kind: FilePatch['kind'] =
-    before === null ? 'added' : after === null ? 'deleted' : 'modified';
-  if (isBinary(before) || isBinary(after)) {
-    return { path, kind, binary: true, whole: false, text: null };
+  const oldFacts = before === null ? null : fileFacts(before);
+  const newFacts = after === null ? null : fileFacts(after);
+  const known = patchFromFacts(path, oldFacts, newFacts);
+  if (known !== null) return known;
+  if (
+    before === null ||
+    after === null ||
+    oldFacts === null ||
+    newFacts === null
+  ) {
+    throw new Error('patchFromFacts left an added or deleted file undecided');
   }
   const whole: StoredFilePatch = {
     path,
-    kind,
+    kind: 'modified',
     binary: false,
     whole: true,
     text: null,
   };
-  if (before === null || after === null) return whole;
-  if (before.length + after.length > PATCH_TEXT_BYTES) return whole;
-  const oldLines = countLines(before);
-  const newLines = countLines(after);
+  const oldLines = oldFacts.lines;
+  const newLines = newFacts.lines;
   const cap = Math.min(
     PATCH_MAX_EDIT_LENGTH,
     Math.floor(PATCH_EDIT_BUDGET / Math.max(1, oldLines + newLines))
@@ -143,7 +216,7 @@ export function storedPatchFor(
   if (patch === undefined) return whole;
   return {
     path,
-    kind,
+    kind: 'modified',
     binary: false,
     whole: false,
     text:
@@ -155,7 +228,8 @@ export function storedPatchFor(
 /**
  * The patch that deletes every line of `before` and adds every line of
  * `after`, in the same format as `patchFor`: what it gives an added or
- * deleted file and a change past the edit cap. The hub builds a stored
+ * deleted file and a change over the text bounds or past the edit cap. The
+ * hub builds a stored
  * whole patch with it from both versions of the file. For text files only.
  */
 export function wholeFilePatch(

@@ -3,7 +3,7 @@ import { Client } from '@thaddeus.run/client';
 import { Identity } from '@thaddeus.run/identity';
 import type { Op } from '@thaddeus.run/log';
 import { MemoryBackend } from '@thaddeus.run/persist';
-import type { EncryptedObject } from '@thaddeus.run/store';
+import { decodeRecord, type EncryptedObject } from '@thaddeus.run/store';
 import { describe, expect, test } from 'bun:test';
 
 import {
@@ -601,6 +601,51 @@ describe('batched uploads and verify in slices', () => {
     // `put` is a batch of one.
     expect(await s.migrator.put(st.edit, first)).toBe('present');
     expect(await audited(s, 'plaintext.write')).toBe(6);
+  });
+
+  test('putMany records whether each file is binary and how many lines it has', async () => {
+    const owner = Identity.create();
+    const server = keyless();
+    const web = await Author.create(server, owner, 'acme/web');
+    await web.publish({
+      'logo.png': 'PNG\u0000data\n',
+      'no-newline.txt': 'a\nb',
+      'two.txt': 'one\ntwo\n',
+      'blank.txt': '\n\n\n',
+    });
+    const s = await service();
+    await tenant(s, 'acme', [{ who: owner, repos: ['web'] }]);
+    const source = await readSource(server, owner, 'acme/web');
+    const token = source.consent(owner, {
+      service: s.authority.did,
+      tenant: 'acme',
+      repo: 'web',
+    });
+    const st = await steps(s, owner, 'acme', 'web');
+    await s.migrator.begin(st.edit, token, source.evidence);
+    await transfer(source, owner, s.migrator, st.edit, token);
+
+    const facts: Record<string, unknown> = {};
+    for (const key of await s.backend.list('trusted/acme/')) {
+      if (!key.includes('/content/')) continue;
+      const record = decodeRecord((await s.backend.get(key)) as Uint8Array) as {
+        path: string;
+        size: number;
+        binary: boolean;
+        lines: number;
+      };
+      facts[record.path] = {
+        size: record.size,
+        binary: record.binary,
+        lines: record.lines,
+      };
+    }
+    expect(facts).toEqual({
+      'logo.png': { size: 9, binary: true, lines: 1 },
+      'no-newline.txt': { size: 3, binary: false, lines: 2 },
+      'two.txt': { size: 8, binary: false, lines: 2 },
+      'blank.txt': { size: 3, binary: false, lines: 3 },
+    });
   });
 
   test('putMany refuses the whole batch when one file does not hash to its content id', async () => {

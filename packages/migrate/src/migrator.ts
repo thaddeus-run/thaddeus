@@ -41,7 +41,14 @@ import {
   verifyEvidence,
 } from './evidence';
 import { changedPaths, type Entry } from './history';
-import { type StoredFilePatch, storedPatchFor } from './patch';
+import {
+  type FileFacts,
+  fileFacts,
+  PATCH_TEXT_BYTES,
+  patchFromFacts,
+  type StoredFilePatch,
+  storedPatchFor,
+} from './patch';
 import {
   buildReport,
   evidenceDigest,
@@ -189,11 +196,16 @@ export interface MigratorOptions {
   readonly patchSliceMs?: number;
 }
 
+// A sealed file. `binary` and `lines` are its FileFacts, recorded at upload
+// so the patches step can decide a binary or whole patch without opening
+// it; a file uploaded before they were recorded has neither.
 interface StoredContent {
   readonly v: 1;
   readonly path: string;
   readonly contentId: string;
   readonly size: number;
+  readonly binary?: boolean;
+  readonly lines?: number;
   readonly sealed: SealedContent;
 }
 
@@ -346,8 +358,9 @@ export const VERIFY_BYTES: number = 64 * 1024 * 1024;
 export const PATCH_FILES = 200;
 
 /**
- * The plaintext bytes after which a `patches` slice ends. A slice builds at
- * least one pair, so it opens at most this plus one pair's two files.
+ * The bytes of files a `patches` slice reads, opened or only looked up,
+ * after which it ends. A slice builds at least one pair, so it reads at
+ * most this plus one pair's two files.
  */
 export const PATCH_BYTES: number = 64 * 1024 * 1024;
 
@@ -735,11 +748,14 @@ export class Migrator {
           file.path,
           file.bytes
         );
+        const { size, binary, lines } = fileFacts(file.bytes);
         const record: StoredContent = {
           v: 1,
           path: file.path,
           contentId: file.contentId,
-          size: file.bytes.length,
+          size,
+          binary,
+          lines,
           sealed,
         };
         if (await this.#create(key, encodeRecord(record))) stored += 1;
@@ -752,11 +768,13 @@ export class Migrator {
    * Builds the patch of every file each migrated version changed, a slice at
    * a time, after the uploads and before `verifyNext`. Each call takes the
    * (version, changed path) pairs after a stored cursor, in summary order:
-   * it opens both sides through key custody with `read`, and seals what
-   * `storedPatchFor` gives under the file's path with `edit`. Only a
-   * modified text file within the edit cap stores patch text; an added or
-   * deleted file, a change past the cap and a binary file store a sealed
-   * header that says so. The cursor is stored after every pair. A slice
+   * it works out the patch and seals it under the file's path with `edit`.
+   * The facts `putMany` stored with each file decide a binary or whole
+   * patch without opening anything; a change within PATCH_TEXT_BYTES and
+   * PATCH_TEXT_LINES is opened through key custody with `read` and diffed.
+   * Only a modified text file within those bounds and the edit cap stores
+   * patch text; every other change stores a sealed header that says what
+   * it is. The cursor is stored after every pair. A slice
    * ends after `limit` pairs (at most PATCH_FILES), once it has opened
    * PATCH_BYTES of plaintext or once PATCH_SLICE_MS have passed, and builds
    * at least one. Refuses with `incomplete` at the first file that is not
@@ -1982,15 +2000,73 @@ export class Migrator {
     return { header, plaintext };
   }
 
-  // Opens both sides of one change and works out what to store for it.
-  // Undefined when a side is not sealed yet. The sides are dropped when it
-  // returns.
+  // Works out one change's patch, opening as little as it can. The facts
+  // stored with each side settle a binary or whole patch without opening
+  // either. Otherwise a change within the text bounds is opened, both sides
+  // at once, for the diff; and a larger or added or deleted file whose
+  // content record predates the facts has each such side opened alone, to
+  // learn whether it is binary. Undefined when a side is not sealed yet.
   async #buildPatch(
     tenant: string,
     repo: string,
     read: Authorization,
     change: FileChange
   ): Promise<BuiltPatch | undefined> {
+    const ref = (contentId: string): FileRef => ({
+      path: change.path,
+      contentId,
+    });
+    const look = (contentId: string | null) =>
+      contentId === null
+        ? Promise.resolve(null)
+        : this.#facts(tenant, repo, ref(contentId));
+    const before = await look(change.before);
+    const after = await look(change.after);
+    if (before === undefined || after === undefined) return undefined;
+    const sizes = { before: before?.size ?? null, after: after?.size ?? null };
+    const known = patchFromFacts(change.path, before, after);
+    if (known !== null) return { patch: known, ...sizes };
+    if (
+      before !== null &&
+      after !== null &&
+      before.size + after.size <= PATCH_TEXT_BYTES
+    ) {
+      const patch = await this.#diffSides(tenant, repo, read, change);
+      return patch === undefined ? undefined : { patch, ...sizes };
+    }
+    // Only whether a side is binary is missing. Each side whose record does
+    // not say is opened alone, and only its facts are kept.
+    const learn = async (
+      facts: FileFacts | null,
+      contentId: string | null
+    ): Promise<FileFacts | null | undefined> => {
+      if (facts === null || contentId === null || facts.binary !== undefined) {
+        return facts;
+      }
+      const bytes = await this.#openFile(tenant, repo, read, ref(contentId));
+      return bytes === undefined ? undefined : fileFacts(bytes);
+    };
+    const learnedBefore = await learn(before, change.before);
+    const learnedAfter = await learn(after, change.after);
+    if (learnedBefore === undefined || learnedAfter === undefined) {
+      return undefined;
+    }
+    const patch = patchFromFacts(change.path, learnedBefore, learnedAfter);
+    if (patch === null) {
+      throw new Error(`${change.path} is over the text bounds but undecided`);
+    }
+    return { patch, ...sizes };
+  }
+
+  // Opens both sides of a change within the text bounds and works out its
+  // patch with `storedPatchFor`; the sides are held only for that.
+  // Undefined when a side is not sealed yet.
+  async #diffSides(
+    tenant: string,
+    repo: string,
+    read: Authorization,
+    change: FileChange
+  ): Promise<StoredFilePatch | undefined> {
     const side = (contentId: string | null) =>
       contentId === null
         ? Promise.resolve(null)
@@ -1998,10 +2074,43 @@ export class Migrator {
     const before = await side(change.before);
     const after = await side(change.after);
     if (before === undefined || after === undefined) return undefined;
+    return storedPatchFor(change.path, before, after);
+  }
+
+  // What a file's stored content record says of it without opening it: its
+  // size, and whether it is binary and how many lines it has when it was
+  // uploaded since those were recorded. Undefined when it is not sealed.
+  async #facts(
+    tenant: string,
+    repo: string,
+    file: FileRef
+  ): Promise<FileFacts | undefined> {
+    const record = await this.#read<StoredContent>(
+      contentKey(tenant, repo, file)
+    );
+    if (record === undefined) return undefined;
+    if (record.v !== 1) unsupported('content version', record.v);
+    if (record.path !== file.path || record.contentId !== file.contentId) {
+      throw new MigrationError(
+        'content_mismatch',
+        `the record stored for ${file.path} names other content`
+      );
+    }
+    const { size, binary, lines } = record;
+    if (
+      !Number.isSafeInteger(size) ||
+      (binary !== undefined && typeof binary !== 'boolean') ||
+      (lines !== undefined && !Number.isSafeInteger(lines))
+    ) {
+      throw new MigrationError(
+        'malformed',
+        `the record stored for ${file.path} has malformed facts`
+      );
+    }
     return {
-      patch: storedPatchFor(change.path, before, after),
-      before: before?.length ?? null,
-      after: after?.length ?? null,
+      size,
+      ...(binary === undefined ? {} : { binary }),
+      ...(lines === undefined ? {} : { lines }),
     };
   }
 
