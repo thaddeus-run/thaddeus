@@ -1,375 +1,829 @@
 <!doctype html>
 <html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="dark">
-<title>ThadHub permanent tenant IDs: implementation plan</title>
-<style>
-  :root {
-    /* Near-black editorial palette. Dark-only by design — do not add a light theme. */
-    --bg:        #000000;
-    --surface:   #0c0c0c;   /* cards */
-    --rule:      #232323;   /* hairlines, card borders */
-    --fg:        #ededed;   /* body text */
-    --fg-strong: #ffffff;   /* headings */
-    --muted:     #8b8b8b;   /* secondary text, table heads */
-    --code-bg:   #242424;   /* inline code chip */
-    --block-bg:  #0e0e0e;   /* pre blocks */
-    --accent:    #6fdc8c;   /* links, skill names, checked state */
-    --s: #5ee08a; --a: #a8e05f; --b: #e0c95e; --c: #e0a35e; --d: #e06f6f; --x: #7a7a7a;
-  }
-  * { box-sizing: border-box; }
-  html { -webkit-text-size-adjust: 100%; }
-  body {
-    margin: 0;
-    background: var(--bg);
-    color: var(--fg);
-    font: 17px/1.7 system-ui, -apple-system, "Helvetica Neue", "Segoe UI", Arial, sans-serif;
-    font-synthesis-weight: none;
-    -webkit-font-smoothing: antialiased;
-  }
-  .wrap { max-width: 900px; margin: 0 auto; padding: 4rem 1.5rem 8rem; }
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>ThadHub permanent tenant IDs: implementation plan</title>
+    <style>
+      :root {
+        /* Near-black editorial palette. Dark-only by design — do not add a light theme. */
+        --bg: #000000;
+        --surface: #0c0c0c; /* cards */
+        --rule: #232323; /* hairlines, card borders */
+        --fg: #ededed; /* body text */
+        --fg-strong: #ffffff; /* headings */
+        --muted: #8b8b8b; /* secondary text, table heads */
+        --code-bg: #242424; /* inline code chip */
+        --block-bg: #0e0e0e; /* pre blocks */
+        --accent: #6fdc8c; /* links, skill names, checked state */
+        --s: #5ee08a;
+        --a: #a8e05f;
+        --b: #e0c95e;
+        --c: #e0a35e;
+        --d: #e06f6f;
+        --x: #7a7a7a;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        -webkit-text-size-adjust: 100%;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font:
+          17px/1.7 system-ui,
+          -apple-system,
+          'Helvetica Neue',
+          'Segoe UI',
+          Arial,
+          sans-serif;
+        font-synthesis-weight: none;
+        -webkit-font-smoothing: antialiased;
+      }
+      .wrap {
+        max-width: 900px;
+        margin: 0 auto;
+        padding: 4rem 1.5rem 8rem;
+      }
 
-  /* ---------- Type ---------- */
-  h1, h2, h3 { color: var(--fg-strong); font-weight: 700; letter-spacing: -.021em; }
-  h1 { font-size: 2.25rem; line-height: 1.15; margin: 0 0 1rem; }
-  h2 { font-size: 1.4rem; line-height: 1.25; margin: 0 0 1.25rem; }
-  h3 { font-size: 1.05rem; line-height: 1.4; margin: 2rem 0 .5rem; }
-  p  { margin: 0 0 1.1rem; }
-  a  { color: var(--accent); text-decoration: none; }
-  a:hover { text-decoration: underline; }
-  .lede  { color: var(--muted); font-size: 1.05rem; margin: 0; }
-  .muted { color: var(--muted); }
+      /* ---------- Type ---------- */
+      h1,
+      h2,
+      h3 {
+        color: var(--fg-strong);
+        font-weight: 700;
+        letter-spacing: -0.021em;
+      }
+      h1 {
+        font-size: 2.25rem;
+        line-height: 1.15;
+        margin: 0 0 1rem;
+      }
+      h2 {
+        font-size: 1.4rem;
+        line-height: 1.25;
+        margin: 0 0 1.25rem;
+      }
+      h3 {
+        font-size: 1.05rem;
+        line-height: 1.4;
+        margin: 2rem 0 0.5rem;
+      }
+      p {
+        margin: 0 0 1.1rem;
+      }
+      a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      .lede {
+        color: var(--muted);
+        font-size: 1.05rem;
+        margin: 0;
+      }
+      .muted {
+        color: var(--muted);
+      }
 
-  /* Sections are separated by a hairline and a lot of air — no boxes around prose. */
-  section.block { border-top: 1px solid var(--rule); padding-top: 2.5rem; margin-top: 2.5rem; }
-  header { padding-bottom: 1.75rem; }
+      /* Sections are separated by a hairline and a lot of air — no boxes around prose. */
+      section.block {
+        border-top: 1px solid var(--rule);
+        padding-top: 2.5rem;
+        margin-top: 2.5rem;
+      }
+      header {
+        padding-bottom: 1.75rem;
+      }
 
-  /* ---------- Code ---------- */
-  code {
-    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
-    font-size: .855em;
-    background: var(--code-bg);
-    color: #e8e8e8;
-    padding: .12em .42em;
-    border-radius: 4px;
-    white-space: nowrap;
-  }
-  pre {
-    background: var(--block-bg); border: 1px solid var(--rule); border-radius: 8px;
-    padding: 1rem 1.1rem; overflow-x: auto; font-size: .875rem; line-height: 1.6;
-    margin: .9rem 0;
-  }
-  pre code { background: none; padding: 0; font-size: inherit; white-space: pre; color: var(--fg); }
+      /* ---------- Code ---------- */
+      code {
+        font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, monospace;
+        font-size: 0.855em;
+        background: var(--code-bg);
+        color: #e8e8e8;
+        padding: 0.12em 0.42em;
+        border-radius: 4px;
+        white-space: nowrap;
+      }
+      pre {
+        background: var(--block-bg);
+        border: 1px solid var(--rule);
+        border-radius: 8px;
+        padding: 1rem 1.1rem;
+        overflow-x: auto;
+        font-size: 0.875rem;
+        line-height: 1.6;
+        margin: 0.9rem 0;
+      }
+      pre code {
+        background: none;
+        padding: 0;
+        font-size: inherit;
+        white-space: pre;
+        color: var(--fg);
+      }
 
-  /* ---------- Stat cards ---------- */
-  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-           gap: .9rem; margin: 1.75rem 0; }
-  .stat { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px;
-          padding: 1.2rem 1.3rem 1.35rem; }
-  .stat b { display: block; color: var(--fg-strong); font-size: 2rem; font-weight: 500;
-            letter-spacing: -.02em; line-height: 1.1; margin-bottom: .5rem; }
-  .stat span { color: var(--muted); font-size: .95rem; line-height: 1.45; }
+      /* ---------- Stat cards ---------- */
+      .stats {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+        gap: 0.9rem;
+        margin: 1.75rem 0;
+      }
+      .stat {
+        background: var(--surface);
+        border: 1px solid var(--rule);
+        border-radius: 10px;
+        padding: 1.2rem 1.3rem 1.35rem;
+      }
+      .stat b {
+        display: block;
+        color: var(--fg-strong);
+        font-size: 2rem;
+        font-weight: 500;
+        letter-spacing: -0.02em;
+        line-height: 1.1;
+        margin-bottom: 0.5rem;
+      }
+      .stat span {
+        color: var(--muted);
+        font-size: 0.95rem;
+        line-height: 1.45;
+      }
 
-  /* ---------- Tables: uppercase muted heads, hairline rows, no vertical rules ---------- */
-  .table-scroll { overflow-x: auto; margin: 1.5rem 0; }
-  table { border-collapse: collapse; width: 100%; }
-  th {
-    text-align: left; vertical-align: bottom; color: var(--muted);
-    font-size: .74rem; font-weight: 600; text-transform: uppercase; letter-spacing: .1em;
-    padding: 0 1.5rem .8rem 0; border-bottom: 1px solid var(--rule); white-space: nowrap;
-  }
-  td { text-align: left; vertical-align: top; padding: .95rem 1.5rem .95rem 0;
-       border-bottom: 1px solid var(--rule); }
-  th:last-child, td:last-child { padding-right: 0; }
-  tbody tr:last-child td { border-bottom: 0; }
-  td.num { color: var(--muted); font-variant-numeric: tabular-nums; }
+      /* ---------- Tables: uppercase muted heads, hairline rows, no vertical rules ---------- */
+      .table-scroll {
+        overflow-x: auto;
+        margin: 1.5rem 0;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+      }
+      th {
+        text-align: left;
+        vertical-align: bottom;
+        color: var(--muted);
+        font-size: 0.74rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.1em;
+        padding: 0 1.5rem 0.8rem 0;
+        border-bottom: 1px solid var(--rule);
+        white-space: nowrap;
+      }
+      td {
+        text-align: left;
+        vertical-align: top;
+        padding: 0.95rem 1.5rem 0.95rem 0;
+        border-bottom: 1px solid var(--rule);
+      }
+      th:last-child,
+      td:last-child {
+        padding-right: 0;
+      }
+      tbody tr:last-child td {
+        border-bottom: 0;
+      }
+      td.num {
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
 
-  /* ---------- Tier / status legend ---------- */
-  .legend { display: flex; flex-wrap: wrap; gap: 1.25rem; color: var(--muted);
-            font-size: .95rem; margin: 0 0 .75rem; }
-  .tier { font-weight: 700; }
-  .tier-s { color: var(--s); } .tier-a { color: var(--a); } .tier-b { color: var(--b); }
-  .tier-c { color: var(--c); } .tier-d { color: var(--d); } .tier-x { color: var(--x); }
-  .name { color: var(--accent); font-weight: 600; }
+      /* ---------- Tier / status legend ---------- */
+      .legend {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1.25rem;
+        color: var(--muted);
+        font-size: 0.95rem;
+        margin: 0 0 0.75rem;
+      }
+      .tier {
+        font-weight: 700;
+      }
+      .tier-s {
+        color: var(--s);
+      }
+      .tier-a {
+        color: var(--a);
+      }
+      .tier-b {
+        color: var(--b);
+      }
+      .tier-c {
+        color: var(--c);
+      }
+      .tier-d {
+        color: var(--d);
+      }
+      .tier-x {
+        color: var(--x);
+      }
+      .name {
+        color: var(--accent);
+        font-weight: 600;
+      }
 
-  /* ---------- Callout ---------- */
-  .callout { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px;
-             padding: 1.15rem 1.35rem; margin: 1.5rem 0; }
-  .callout > :last-child { margin-bottom: 0; }
-  .callout strong { color: var(--fg-strong); }
-  .callout ul { margin: .6rem 0 0; padding-left: 1.15rem; }
-  .callout li { margin: .3rem 0; }
+      /* ---------- Callout ---------- */
+      .callout {
+        background: var(--surface);
+        border: 1px solid var(--rule);
+        border-radius: 10px;
+        padding: 1.15rem 1.35rem;
+        margin: 1.5rem 0;
+      }
+      .callout > :last-child {
+        margin-bottom: 0;
+      }
+      .callout strong {
+        color: var(--fg-strong);
+      }
+      .callout ul {
+        margin: 0.6rem 0 0;
+        padding-left: 1.15rem;
+      }
+      .callout li {
+        margin: 0.3rem 0;
+      }
 
-  /* ---------- Tasks ---------- */
-  section.task { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px;
-                 padding: 1.4rem 1.6rem; margin: 1.25rem 0; }
-  .files { font-size: .92rem; color: var(--muted); margin: 0 0 1rem; }
-  .files code { color: var(--fg); white-space: normal; }
-  .io { margin: 0 0 1.25rem; font-size: .95rem; }
-  .io dt { color: var(--muted); font-size: .74rem; font-weight: 600;
-           text-transform: uppercase; letter-spacing: .1em; }
-  .io dd { margin: .2rem 0 .75rem; }
-  ol.steps { list-style: none; padding: 0; margin: 0; }
-  ol.steps > li { display: flex; gap: .7rem; align-items: flex-start;
-                  padding: .7rem 0; border-top: 1px solid var(--rule); }
-  ol.steps > li:first-child { border-top: 0; padding-top: 0; }
-  ol.steps input { margin: .42rem 0 0; flex: none; width: 1rem; height: 1rem;
-                   accent-color: var(--accent); }
-  ol.steps input:checked + .label { color: var(--muted); }
-  ol.steps input:checked + .label strong { color: var(--muted); text-decoration: line-through; }
-  .label { flex: 1; min-width: 0; }
-  .label strong { color: var(--fg-strong); font-weight: 600; }
+      /* ---------- Tasks ---------- */
+      section.task {
+        background: var(--surface);
+        border: 1px solid var(--rule);
+        border-radius: 10px;
+        padding: 1.4rem 1.6rem;
+        margin: 1.25rem 0;
+      }
+      .files {
+        font-size: 0.92rem;
+        color: var(--muted);
+        margin: 0 0 1rem;
+      }
+      .files code {
+        color: var(--fg);
+        white-space: normal;
+      }
+      .io {
+        margin: 0 0 1.25rem;
+        font-size: 0.95rem;
+      }
+      .io dt {
+        color: var(--muted);
+        font-size: 0.74rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.1em;
+      }
+      .io dd {
+        margin: 0.2rem 0 0.75rem;
+      }
+      ol.steps {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+      }
+      ol.steps > li {
+        display: flex;
+        gap: 0.7rem;
+        align-items: flex-start;
+        padding: 0.7rem 0;
+        border-top: 1px solid var(--rule);
+      }
+      ol.steps > li:first-child {
+        border-top: 0;
+        padding-top: 0;
+      }
+      ol.steps input {
+        margin: 0.42rem 0 0;
+        flex: none;
+        width: 1rem;
+        height: 1rem;
+        accent-color: var(--accent);
+      }
+      ol.steps input:checked + .label {
+        color: var(--muted);
+      }
+      ol.steps input:checked + .label strong {
+        color: var(--muted);
+        text-decoration: line-through;
+      }
+      .label {
+        flex: 1;
+        min-width: 0;
+      }
+      .label strong {
+        color: var(--fg-strong);
+        font-weight: 600;
+      }
 
-  .progress { color: var(--muted); font-size: .95rem; margin-top: 3rem;
-              border-top: 1px solid var(--rule); padding-top: 1.5rem; }
-  .progress b { color: var(--accent); }
+      .progress {
+        color: var(--muted);
+        font-size: 0.95rem;
+        margin-top: 3rem;
+        border-top: 1px solid var(--rule);
+        padding-top: 1.5rem;
+      }
+      .progress b {
+        color: var(--accent);
+      }
 
-  @media (max-width: 620px) {
-    body { font-size: 16px; }
-    h1 { font-size: 1.8rem; }
-    .wrap { padding: 2.5rem 1.1rem 5rem; }
-    section.task { padding: 1.1rem 1.15rem; }
-  }
-</style>
-</head>
-<body>
-<div class="wrap">
+      @media (max-width: 620px) {
+        body {
+          font-size: 16px;
+        }
+        h1 {
+          font-size: 1.8rem;
+        }
+        .wrap {
+          padding: 2.5rem 1.1rem 5rem;
+        }
+        section.task {
+          padding: 1.1rem 1.15rem;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <h1>ThadHub permanent tenant IDs</h1>
+        <p class="lede">
+          An organization's handle becomes a changeable alias. A permanent
+          tenant ID names its Durable Object and its trusted-service tenant, so
+          a rename moves no data and breaks no signature. Branch
+          <code>thadhub-permanent-tenant-id</code>, cut from
+          <code>5e933c1</code>.
+        </p>
+      </header>
 
-<header>
-  <h1>ThadHub permanent tenant IDs</h1>
-  <p class="lede">
-    An organization's handle becomes a changeable alias. A permanent tenant ID names its Durable
-    Object and its trusted-service tenant, so a rename moves no data and breaks no signature.
-    Branch <code>thadhub-permanent-tenant-id</code>, cut from <code>5e933c1</code>.
-  </p>
-</header>
+      <!-- DESIGN -->
+      <section class="block">
+        <h2>Goal and shape</h2>
+        <p>
+          <strong>Goal.</strong> Give every organization a tenant ID that never
+          changes, key Postgres and the tenant object by it, and let an admin
+          rename the handle.
+        </p>
+        <p>
+          <strong>Architecture.</strong> The tenant object already takes its
+          tenant name from the name it is addressed by, so the object, the
+          authority, key custody, head records and the R2 prefix follow whatever
+          the Worker passes to <code>tenantOf</code>. The work is in the Worker:
+          resolve the handle in the URL to an organization row once, then pass
+          the row's ID everywhere a tenant is named. The CLI asks the hub for
+          the ID and signs it. Existing organizations keep their handle as their
+          ID, so nothing stored today changes.
+        </p>
+        <p>
+          <strong>Tech stack.</strong> TanStack Start on Cloudflare Workers,
+          Durable Objects, R2, Postgres through Drizzle, Bun tests under
+          <code>alchemy dev</code>, the compiled <code>thaddeus</code> CLI.
+        </p>
 
-<!-- DESIGN -->
-<section class="block">
-  <h2>Goal and shape</h2>
-  <p><strong>Goal.</strong> Give every organization a tenant ID that never changes, key Postgres
-  and the tenant object by it, and let an admin rename the handle.</p>
-  <p><strong>Architecture.</strong> The tenant object already takes its tenant name from the name
-  it is addressed by, so the object, the authority, key custody, head records and the R2 prefix
-  follow whatever the Worker passes to <code>tenantOf</code>. The work is in the Worker: resolve
-  the handle in the URL to an organization row once, then pass the row's ID everywhere a tenant is
-  named. The CLI asks the hub for the ID and signs it. Existing organizations keep their handle as
-  their ID, so nothing stored today changes.</p>
-  <p><strong>Tech stack.</strong> TanStack Start on Cloudflare Workers, Durable Objects, R2,
-  Postgres through Drizzle, Bun tests under <code>alchemy dev</code>, the compiled
-  <code>thaddeus</code> CLI.</p>
+        <div class="stats">
+          <div class="stat">
+            <b>5</b><span>tasks, each committed and reviewed on its own</span>
+          </div>
+          <div class="stat">
+            <b>1</b><span>Postgres migration, <code>0002_tenant_id</code></span>
+          </div>
+          <div class="stat">
+            <b>0</b><span>new dependencies, and no stored data moves</span>
+          </div>
+        </div>
 
-  <div class="stats">
-    <div class="stat"><b>5</b><span>tasks, each committed and reviewed on its own</span></div>
-    <div class="stat"><b>1</b><span>Postgres migration, <code>0002_tenant_id</code></span></div>
-    <div class="stat"><b>0</b><span>new dependencies, and no stored data moves</span></div>
-  </div>
+        <h3>Vocabulary</h3>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Word</th>
+                <th>Meaning</th>
+                <th>In code</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Handle</td>
+                <td>
+                  The changeable alias in every URL. Matches
+                  <code>/^[a-z0-9][a-z0-9-]{0,38}$/</code>, at most 39
+                  characters.
+                </td>
+                <td>
+                  <code>handle</code>. Route params stay <code>$org</code> and
+                  hold a handle.
+                </td>
+              </tr>
+              <tr>
+                <td>Tenant ID</td>
+                <td>
+                  The permanent name of the organization's Durable Object and
+                  authority tenant.
+                </td>
+                <td>
+                  <code>orgId</code>, or <code>id</code> on an organization row.
+                </td>
+              </tr>
+              <tr>
+                <td>Legacy organization</td>
+                <td>
+                  One created before this change. Its tenant ID equals the
+                  handle it had at the time.
+                </td>
+                <td><code>id === handle</code> until renamed.</td>
+              </tr>
+              <tr>
+                <td>Retired handle</td>
+                <td>A handle an organization used to have.</td>
+                <td>A row in <code>retired_handle</code>.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
 
-  <h3>Vocabulary</h3>
-  <div class="table-scroll">
-    <table>
-      <thead><tr><th>Word</th><th>Meaning</th><th>In code</th></tr></thead>
-      <tbody>
-        <tr><td>Handle</td><td>The changeable alias in every URL. Matches
-          <code>/^[a-z0-9][a-z0-9-]{0,38}$/</code>, at most 39 characters.</td>
-          <td><code>handle</code>. Route params stay <code>$org</code> and hold a handle.</td></tr>
-        <tr><td>Tenant ID</td><td>The permanent name of the organization's Durable Object and
-          authority tenant.</td><td><code>orgId</code>, or <code>id</code> on an organization
-          row.</td></tr>
-        <tr><td>Legacy organization</td><td>One created before this change. Its tenant ID equals
-          the handle it had at the time.</td><td><code>id === handle</code> until renamed.</td></tr>
-        <tr><td>Retired handle</td><td>A handle an organization used to have.</td>
-          <td>A row in <code>retired_handle</code>.</td></tr>
-      </tbody>
-    </table>
-  </div>
+        <h3>Decisions</h3>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Question</th>
+                <th>Decision</th>
+                <th>Why</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>ID format</td>
+                <td>
+                  <code>org-</code> plus 36 lowercase hex characters from 18
+                  random bytes. Pattern <code>/^org-[0-9a-f]{36}$/</code>, 40
+                  characters.
+                </td>
+                <td>
+                  It fits the authority's tenant pattern
+                  <code>/^[a-z0-9][a-z0-9-]{0,62}$/</code>. A handle is at most
+                  39 characters, so a new ID never equals any handle or any
+                  legacy ID.
+                </td>
+              </tr>
+              <tr>
+                <td>Legacy organizations</td>
+                <td>The migration sets <code>id = handle</code>.</td>
+                <td>
+                  Their Durable Object, data keys, credentials and head records
+                  already carry that name.
+                </td>
+              </tr>
+              <tr>
+                <td>Postgres column names</td>
+                <td>
+                  <code>member.org</code>, <code>repository.org</code> and
+                  <code>session_credential.org</code> keep their names and now
+                  hold the tenant ID. The Drizzle properties become
+                  <code>orgId</code>.
+                </td>
+                <td>
+                  The deploy migrates the database a few minutes before the new
+                  Worker goes live. The old Worker's reads keep working in that
+                  window because every existing ID equals its handle. Creating
+                  an organization fails for those minutes, which is acceptable.
+                </td>
+              </tr>
+              <tr>
+                <td>Can another organization claim an old handle?</td>
+                <td>
+                  No. A retired handle stays with its organization for good. The
+                  organization may rename back to it.
+                </td>
+                <td>
+                  Releasing a handle lets a stranger receive the redirects and
+                  the trust that went with it. Loosening this later is a policy
+                  change. Tightening it later would not undo a takeover.
+                </td>
+              </tr>
+              <tr>
+                <td>Is the tenant ID shown to users?</td>
+                <td>
+                  No. The CLI and the pages keep showing handles. The ID is not
+                  a secret, but nothing prints it.
+                </td>
+                <td>
+                  Nobody needs to type it, and every place that shows it is a
+                  place that has to keep working.
+                </td>
+              </tr>
+              <tr>
+                <td>Who gets the old-handle redirect?</td>
+                <td>
+                  Only a signed-in member of the organization, on GET. Everyone
+                  else gets what they get for a handle that never existed.
+                </td>
+                <td>
+                  A redirect tells the reader that the organization exists and
+                  what it is called now. The shared 404 must not leak that.
+                </td>
+              </tr>
+              <tr>
+                <td>How does the CLI learn the ID?</td>
+                <td>
+                  A signed <code>POST /api/trusted/:org/resolve</code> answers
+                  <code>{ tenant, handle }</code> to a linked key whose user is
+                  a member.
+                </td>
+                <td>
+                  Status and rollback never call prepare, so prepare alone
+                  cannot carry it.
+                </td>
+              </tr>
+              <tr>
+                <td>Older CLI</td>
+                <td>
+                  It signs the handle as the tenant. Where the ID differs,
+                  prepare and issue answer <code>426 update_cli</code>.
+                </td>
+                <td>
+                  Without this the tenant object answers
+                  <code>wrong_tenant</code>, which tells the user nothing.
+                </td>
+              </tr>
+              <tr>
+                <td>Create retry</td>
+                <td>
+                  Every try draws a fresh ID. The
+                  <code>tenant_exists</code> recovery in
+                  <code>createOrg</code> goes away.
+                </td>
+                <td>
+                  A retry can no longer meet the tenant of the try before it. A
+                  lost answer leaves an empty, unreachable tenant object behind,
+                  which costs a few bytes.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
 
-  <h3>Decisions</h3>
-  <div class="table-scroll">
-    <table>
-      <thead><tr><th>Question</th><th>Decision</th><th>Why</th></tr></thead>
-      <tbody>
-        <tr><td>ID format</td><td><code>org-</code> plus 36 lowercase hex characters from 18 random
-          bytes. Pattern <code>/^org-[0-9a-f]{36}$/</code>, 40 characters.</td>
-          <td>It fits the authority's tenant pattern <code>/^[a-z0-9][a-z0-9-]{0,62}$/</code>. A
-          handle is at most 39 characters, so a new ID never equals any handle or any legacy
-          ID.</td></tr>
-        <tr><td>Legacy organizations</td><td>The migration sets <code>id = handle</code>.</td>
-          <td>Their Durable Object, data keys, credentials and head records already carry that
-          name.</td></tr>
-        <tr><td>Postgres column names</td><td><code>member.org</code>, <code>repository.org</code>
-          and <code>session_credential.org</code> keep their names and now hold the tenant ID. The
-          Drizzle properties become <code>orgId</code>.</td>
-          <td>The deploy migrates the database a few minutes before the new Worker goes live. The
-          old Worker's reads keep working in that window because every existing ID equals its
-          handle. Creating an organization fails for those minutes, which is acceptable.</td></tr>
-        <tr><td>Can another organization claim an old handle?</td><td>No. A retired handle stays
-          with its organization for good. The organization may rename back to it.</td>
-          <td>Releasing a handle lets a stranger receive the redirects and the trust that went
-          with it. Loosening this later is a policy change. Tightening it later would not undo a
-          takeover.</td></tr>
-        <tr><td>Is the tenant ID shown to users?</td><td>No. The CLI and the pages keep showing
-          handles. The ID is not a secret, but nothing prints it.</td>
-          <td>Nobody needs to type it, and every place that shows it is a place that has to keep
-          working.</td></tr>
-        <tr><td>Who gets the old-handle redirect?</td><td>Only a signed-in member of the
-          organization, on GET. Everyone else gets what they get for a handle that never existed.</td>
-          <td>A redirect tells the reader that the organization exists and what it is called now.
-          The shared 404 must not leak that.</td></tr>
-        <tr><td>How does the CLI learn the ID?</td><td>A signed
-          <code>POST /api/trusted/:org/resolve</code> answers <code>{ tenant, handle }</code> to a
-          linked key whose user is a member.</td><td>Status and rollback never call prepare, so
-          prepare alone cannot carry it.</td></tr>
-        <tr><td>Older CLI</td><td>It signs the handle as the tenant. Where the ID differs, prepare
-          and issue answer <code>426 update_cli</code>.</td><td>Without this the tenant object
-          answers <code>wrong_tenant</code>, which tells the user nothing.</td></tr>
-        <tr><td>Create retry</td><td>Every try draws a fresh ID. The <code>tenant_exists</code>
-          recovery in <code>createOrg</code> goes away.</td><td>A retry can no longer meet the
-          tenant of the try before it. A lost answer leaves an empty, unreachable tenant object
-          behind, which costs a few bytes.</td></tr>
-      </tbody>
-    </table>
-  </div>
+        <div class="callout">
+          <strong>Global constraints</strong>
+          <ul>
+            <li>
+              No stored data moves. Do not change behavior in
+              <code>ee/hub/src/trusted/tenant-object.ts</code>,
+              <code>ee/hub/src/trusted/durable-backend.ts</code> or
+              <code>packages/authority</code>. Fix comments there only where
+              this change makes them false.
+            </li>
+            <li>
+              The handle appears in no Durable Object name, authority tenant,
+              data-key context, head record or R2 key of a new organization.
+            </li>
+            <li>
+              Every refusal that means "not yours" keeps the shared 404 with the
+              body <code>{"error":"not_found"}</code>, byte for byte. A second
+              organization gets it for the first one's files before and after a
+              rename.
+            </li>
+            <li>
+              A response that depends on who is signed in carries
+              <code>cache-control: private, no-store</code>. That includes the
+              redirects this plan adds.
+            </li>
+            <li>
+              Names: <code>orgId</code> or <code>id</code> for the tenant ID,
+              <code>handle</code> for the handle. Never a variable called
+              <code>org</code> that holds an ID.
+            </li>
+            <li>
+              Test first. Write the failing test, run it, read the failure, then
+              write the code. Never skip, weaken or delete a test to get green.
+              If a test is wrong, say why in the report.
+            </li>
+            <li>
+              <code>bun</code> and <code>moon</code> only. No new dependencies.
+              Run one hub test file with
+              <code
+                >cd ee/hub &amp;&amp; AGENT=1 bun test test/&lt;file&gt;</code
+              >, because <code>moon run hub:test -- &lt;file&gt;</code> runs
+              every file.
+            </li>
+            <li>
+              Before reporting: <code>moon run root:format root:lint</code>,
+              <code>moonx hub:typecheck</code>,
+              <code>moonx cli:typecheck</code> if the CLI changed, and the full
+              <code>moon run hub:test</code>. Paste the summary lines you saw.
+            </li>
+            <li>
+              Known quirks that are not regressions:
+              <code>trusted-routes.test.ts</code> "a body over the limit is cut
+              off while it streams in" flakes.
+              <code>alchemy dev</code> sometimes never answers
+              <code>/api/health</code> when the host is low on memory, and a
+              rerun passes. Under <code>alchemy dev</code> a POST whose body the
+              route never reads breaks the next request on that connection, so
+              send such POSTs without a body. Do not edit files under
+              <code>ee/hub</code> while a test run is going, because dev
+              hot-reloads.
+            </li>
+            <li>
+              Stop leftover <code>alchemy dev</code>, workerd and Postgres
+              processes by PID. Never <code>pkill -f</code>. Other sessions run
+              their own.
+            </li>
+            <li>
+              Commits follow Conventional Commits with a scope, such as
+              <code>feat(hub): key organizations by a permanent tenant ID</code
+              >. End each message with
+              <code
+                >Co-Authored-By: Claude Opus 5.5
+                &lt;noreply@anthropic.com&gt;</code
+              >. Do not push.
+            </li>
+            <li>
+              Comments follow the file's style: a short comment above each
+              non-trivial helper, written for a reader new to the code, in plain
+              words.
+            </li>
+          </ul>
+        </div>
+      </section>
 
-  <div class="callout">
-    <strong>Global constraints</strong>
-    <ul>
-      <li>No stored data moves. Do not change behavior in <code>ee/hub/src/trusted/tenant-object.ts</code>,
-        <code>ee/hub/src/trusted/durable-backend.ts</code> or <code>packages/authority</code>. Fix
-        comments there only where this change makes them false.</li>
-      <li>The handle appears in no Durable Object name, authority tenant, data-key context, head
-        record or R2 key of a new organization.</li>
-      <li>Every refusal that means "not yours" keeps the shared 404 with the body
-        <code>{"error":"not_found"}</code>, byte for byte. A second organization gets it for the
-        first one's files before and after a rename.</li>
-      <li>A response that depends on who is signed in carries <code>cache-control: private, no-store</code>.
-        That includes the redirects this plan adds.</li>
-      <li>Names: <code>orgId</code> or <code>id</code> for the tenant ID, <code>handle</code> for the
-        handle. Never a variable called <code>org</code> that holds an ID.</li>
-      <li>Test first. Write the failing test, run it, read the failure, then write the code. Never
-        skip, weaken or delete a test to get green. If a test is wrong, say why in the report.</li>
-      <li><code>bun</code> and <code>moon</code> only. No new dependencies. Run one hub test file
-        with <code>cd ee/hub &amp;&amp; AGENT=1 bun test test/&lt;file&gt;</code>, because
-        <code>moon run hub:test -- &lt;file&gt;</code> runs every file.</li>
-      <li>Before reporting: <code>moon run root:format root:lint</code>,
-        <code>moonx hub:typecheck</code>, <code>moonx cli:typecheck</code> if the CLI changed, and
-        the full <code>moon run hub:test</code>. Paste the summary lines you saw.</li>
-      <li>Known quirks that are not regressions: <code>trusted-routes.test.ts</code> "a body over
-        the limit is cut off while it streams in" flakes. <code>alchemy dev</code> sometimes never
-        answers <code>/api/health</code> when the host is low on memory, and a rerun passes. Under
-        <code>alchemy dev</code> a POST whose body the route never reads breaks the next request
-        on that connection, so send such POSTs without a body. Do not edit files under
-        <code>ee/hub</code> while a test run is going, because dev hot-reloads.</li>
-      <li>Stop leftover <code>alchemy dev</code>, workerd and Postgres processes by PID. Never
-        <code>pkill -f</code>. Other sessions run their own.</li>
-      <li>Commits follow Conventional Commits with a scope, such as
-        <code>feat(hub): key organizations by a permanent tenant ID</code>. End each message with
-        <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>. Do not push.</li>
-      <li>Comments follow the file's style: a short comment above each non-trivial helper, written
-        for a reader new to the code, in plain words.</li>
-    </ul>
-  </div>
-</section>
+      <section class="block">
+        <h2>What the code says today</h2>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Signal</th>
+                <th>Evidence</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>The handle is the primary key</td>
+                <td>
+                  <code>ee/hub/src/server/db/schema.ts</code>:
+                  <code>organizations.handle</code> is the key, and
+                  <code>members.org</code> and
+                  <code>repositories.org</code> reference it.
+                  <code>sessionCredentials.org</code> has no foreign key.
+                </td>
+              </tr>
+              <tr>
+                <td>The handle names the Durable Object</td>
+                <td>
+                  <code>ee/hub/src/trusted/client.ts:38</code> is
+                  <code>env.TENANT.getByName(org)</code>. The object reads its
+                  tenant from <code>ctx.id.name</code> at
+                  <code>tenant-object.ts:111</code> and passes it to
+                  <code>DurableBackend</code> for the R2 prefix.
+                </td>
+              </tr>
+              <tr>
+                <td>The Worker names the tenant in every signed thing</td>
+                <td>
+                  <code>tenant: org</code> in <code>authorize.ts</code>,
+                  <code>orgs.ts</code>, <code>machine.ts</code> and
+                  <code>link.ts</code>.
+                </td>
+              </tr>
+              <tr>
+                <td>The CLI signs the handle</td>
+                <td>
+                  <code>packages/cli/src/hub-client.ts</code> sets
+                  <code>tenant: org</code> in <code>issue</code> and
+                  <code>step</code>, and <code>hub.ts:411</code> puts it in the
+                  migration consent.
+                </td>
+              </tr>
+              <tr>
+                <td>Tests reach tenant objects by handle</td>
+                <td>
+                  <code>/__test/trusted/&lt;tenant&gt;/…</code> in
+                  <code>ee/hub/src/server/test-hooks.ts</code>, and
+                  <code>policyOf(dev, org)</code> in
+                  <code>ee/hub/test/support/hub.ts</code>.
+                </td>
+              </tr>
+              <tr>
+                <td>Merging deploys</td>
+                <td>
+                  <code>.github/workflows/hub-deploy.yml</code> runs
+                  <code>moon run hub:deploy</code> on push to main, which
+                  applies <code>drizzle/</code> to production first.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <!-- /DESIGN -->
 
-<section class="block">
-  <h2>What the code says today</h2>
-  <div class="table-scroll">
-    <table>
-      <thead><tr><th>Signal</th><th>Evidence</th></tr></thead>
-      <tbody>
-        <tr><td>The handle is the primary key</td><td><code>ee/hub/src/server/db/schema.ts</code>:
-          <code>organizations.handle</code> is the key, and <code>members.org</code> and
-          <code>repositories.org</code> reference it. <code>sessionCredentials.org</code> has no
-          foreign key.</td></tr>
-        <tr><td>The handle names the Durable Object</td><td><code>ee/hub/src/trusted/client.ts:38</code>
-          is <code>env.TENANT.getByName(org)</code>. The object reads its tenant from
-          <code>ctx.id.name</code> at <code>tenant-object.ts:111</code> and passes it to
-          <code>DurableBackend</code> for the R2 prefix.</td></tr>
-        <tr><td>The Worker names the tenant in every signed thing</td><td><code>tenant: org</code>
-          in <code>authorize.ts</code>, <code>orgs.ts</code>, <code>machine.ts</code> and
-          <code>link.ts</code>.</td></tr>
-        <tr><td>The CLI signs the handle</td><td><code>packages/cli/src/hub-client.ts</code> sets
-          <code>tenant: org</code> in <code>issue</code> and <code>step</code>, and
-          <code>hub.ts:411</code> puts it in the migration consent.</td></tr>
-        <tr><td>Tests reach tenant objects by handle</td><td><code>/__test/trusted/&lt;tenant&gt;/…</code>
-          in <code>ee/hub/src/server/test-hooks.ts</code>, and <code>policyOf(dev, org)</code> in
-          <code>ee/hub/test/support/hub.ts</code>.</td></tr>
-        <tr><td>Merging deploys</td><td><code>.github/workflows/hub-deploy.yml</code> runs
-          <code>moon run hub:deploy</code> on push to main, which applies <code>drizzle/</code> to
-          production first.</td></tr>
-      </tbody>
-    </table>
-  </div>
-</section>
-<!-- /DESIGN -->
+      <!-- TASK 1 -->
+      <section class="block" id="task-1">
+        <h2>Task 1: Key Postgres and the Worker by tenant ID</h2>
+        <p>
+          After this task every table and every tenant call uses the ID, and
+          every ID still equals its handle. No behavior a user can see changes,
+          so the existing tests stay green with small edits.
+        </p>
 
-<!-- TASK 1 -->
-<section class="block" id="task-1">
-  <h2>Task 1: Key Postgres and the Worker by tenant ID</h2>
-  <p>After this task every table and every tenant call uses the ID, and every ID still equals its
-  handle. No behavior a user can see changes, so the existing tests stay green with small edits.</p>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/drizzle/0002_tenant_id.sql</code>,
+            <code>ee/hub/drizzle/meta/0002_snapshot.json</code>,
+            <code>ee/hub/test/tenant-id-migration.test.ts</code> · Modify
+            <code>ee/hub/drizzle/meta/_journal.json</code>,
+            <code>ee/hub/src/server/db/schema.ts</code>,
+            <code>ee/hub/src/server/orgs.ts</code>, <code>authorize.ts</code>,
+            <code>repo.ts</code>, <code>machine.ts</code>, <code>link.ts</code>,
+            <code>test-hooks.ts</code>,
+            <code>ee/hub/src/trusted/client.ts</code>,
+            <code>ee/hub/test/support/*</code> and any test that breaks
+          </p>
 
-  <section class="task">
-    <p class="files">
-      Create <code>ee/hub/drizzle/0002_tenant_id.sql</code>,
-      <code>ee/hub/drizzle/meta/0002_snapshot.json</code>,
-      <code>ee/hub/test/tenant-id-migration.test.ts</code> ·
-      Modify <code>ee/hub/drizzle/meta/_journal.json</code>,
-      <code>ee/hub/src/server/db/schema.ts</code>, <code>ee/hub/src/server/orgs.ts</code>,
-      <code>authorize.ts</code>, <code>repo.ts</code>, <code>machine.ts</code>,
-      <code>link.ts</code>, <code>test-hooks.ts</code>, <code>ee/hub/src/trusted/client.ts</code>,
-      <code>ee/hub/test/support/*</code> and any test that breaks
-    </p>
+          <dl class="io">
+            <dt>Produces</dt>
+            <dd>
+              Schema: <code>organizations.id</code> (text, primary key, column
+              <code>id</code>), <code>organizations.handle</code> (not null,
+              unique). <code>members.orgId</code>,
+              <code>repositories.orgId</code> and
+              <code>sessionCredentials.orgId</code>, each on the existing column
+              <code>org</code>, each a foreign key to
+              <code>organization.id</code> with <code>on delete cascade</code>.
+              New table <code>retiredHandles</code>, named
+              <code>retired_handle</code>: <code>handle</code> text primary key,
+              <code>orgId</code> on column <code>org</code> not null with the
+              same foreign key, <code>retiredAt</code> on
+              <code>retired_at</code> defaulting to now. Task 4 is the first to
+              write to it.<br />
+              <code>orgs.ts</code>:
+              <code
+                >interface Org { id: string; handle: string; name: string
+                }</code
+              >,
+              <code>findOrg(handle: string): Promise&lt;Org | null&gt;</code>
+              for current handles, and <code>Membership</code> with a new
+              <code>id</code> field beside <code>org</code>, which stays the
+              current handle.<br />
+              Keyed by tenant ID from here on:
+              <code>tenantOf(env, orgId)</code>,
+              <code>syncPolicy(orgId, actingUserId)</code>,
+              <code>memberPolicy(orgId)</code>,
+              <code>refreshCredentials(orgId, userId)</code>,
+              <code>forgetOrgCredentials(orgId, sessionIds)</code>. Functions
+              the routes call keep taking a handle and resolve it once at the
+              top.
+            </dd>
+          </dl>
 
-    <dl class="io">
-      <dt>Produces</dt>
-      <dd>
-        Schema: <code>organizations.id</code> (text, primary key, column <code>id</code>),
-        <code>organizations.handle</code> (not null, unique). <code>members.orgId</code>,
-        <code>repositories.orgId</code> and <code>sessionCredentials.orgId</code>, each on the
-        existing column <code>org</code>, each a foreign key to <code>organization.id</code> with
-        <code>on delete cascade</code>. New table <code>retiredHandles</code>, named
-        <code>retired_handle</code>: <code>handle</code> text primary key, <code>orgId</code> on
-        column <code>org</code> not null with the same foreign key, <code>retiredAt</code> on
-        <code>retired_at</code> defaulting to now. Task 4 is the first to write to it.<br>
-        <code>orgs.ts</code>: <code>interface Org { id: string; handle: string; name: string }</code>,
-        <code>findOrg(handle: string): Promise&lt;Org | null&gt;</code> for current handles, and
-        <code>Membership</code> with a new <code>id</code> field beside <code>org</code>, which
-        stays the current handle.<br>
-        Keyed by tenant ID from here on: <code>tenantOf(env, orgId)</code>,
-        <code>syncPolicy(orgId, actingUserId)</code>, <code>memberPolicy(orgId)</code>,
-        <code>refreshCredentials(orgId, userId)</code>,
-        <code>forgetOrgCredentials(orgId, sessionIds)</code>. Functions the routes call keep
-        taking a handle and resolve it once at the top.
-      </dd>
-    </dl>
-
-    <ol class="steps">
-      <li><input type="checkbox" id="t1s1"><span class="label">
-        <strong>Write the failing migration test.</strong> In
-        <code>ee/hub/test/tenant-id-migration.test.ts</code>, start a test Postgres with only
-        <code>0000</code> and <code>0001</code> applied. Read
-        <code>test/support/postgres.ts</code> and <code>test/support/migrate.ts</code> first and
-        extend them if they cannot stop at a migration. Insert a user, an organization
-        <code>acme</code>, a member, a repository, a <code>session_credential</code> for
-        <code>acme</code> and one for an organization that does not exist. Apply
-        <code>0002</code>. Assert: <code>organization.id = 'acme'</code> and
-        <code>handle = 'acme'</code>; the member, repository and credential rows still join to it;
-        the orphan credential is gone; inserting a second organization with handle
-        <code>acme</code> fails with <code>23505</code>; inserting a member for an unknown ID
-        fails with <code>23503</code>; deleting the organization removes its member, repository,
-        credential and retired handles.
-      </span></li>
-      <li><input type="checkbox" id="t1s2"><span class="label">
-        <strong>Run it and watch it fail</strong> with <code>cd ee/hub &amp;&amp; AGENT=1 bun test
-        test/tenant-id-migration.test.ts</code>. It fails because <code>0002</code> does not exist.
-      </span></li>
-      <li><input type="checkbox" id="t1s3"><span class="label">
-        <strong>Write the migration and the schema.</strong> The SQL does this in order, in one
-        migration:
-        <pre><code>ALTER TABLE "organization" ADD COLUMN "id" text;
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t1s1" /><span class="label">
+                <strong>Write the failing migration test.</strong> In
+                <code>ee/hub/test/tenant-id-migration.test.ts</code>, start a
+                test Postgres with only <code>0000</code> and
+                <code>0001</code> applied. Read
+                <code>test/support/postgres.ts</code> and
+                <code>test/support/migrate.ts</code> first and extend them if
+                they cannot stop at a migration. Insert a user, an organization
+                <code>acme</code>, a member, a repository, a
+                <code>session_credential</code> for <code>acme</code> and one
+                for an organization that does not exist. Apply
+                <code>0002</code>. Assert:
+                <code>organization.id = 'acme'</code> and
+                <code>handle = 'acme'</code>; the member, repository and
+                credential rows still join to it; the orphan credential is gone;
+                inserting a second organization with handle
+                <code>acme</code> fails with <code>23505</code>; inserting a
+                member for an unknown ID fails with <code>23503</code>; deleting
+                the organization removes its member, repository, credential and
+                retired handles.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t1s2" /><span class="label">
+                <strong>Run it and watch it fail</strong> with
+                <code
+                  >cd ee/hub &amp;&amp; AGENT=1 bun test
+                  test/tenant-id-migration.test.ts</code
+                >. It fails because <code>0002</code> does not exist.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t1s3" /><span class="label">
+                <strong>Write the migration and the schema.</strong> The SQL
+                does this in order, in one migration:
+                <pre><code>ALTER TABLE "organization" ADD COLUMN "id" text;
 UPDATE "organization" SET "id" = "handle";
 ALTER TABLE "organization" ALTER COLUMN "id" SET NOT NULL;
 ALTER TABLE "member" DROP CONSTRAINT "member_org_organization_handle_fk";
@@ -380,444 +834,677 @@ ALTER TABLE "organization" ADD CONSTRAINT "organization_handle_unique" UNIQUE("h
 -- then the three foreign keys to "organization"("id") ON DELETE cascade,
 -- after DELETE FROM "session_credential" WHERE "org" NOT IN (SELECT "id" FROM "organization"),
 -- then CREATE TABLE "retired_handle".</code></pre>
-        Check each constraint name against <code>0000_init.sql</code> and a real database before
-        relying on it. Update <code>schema.ts</code> to match. Produce
-        <code>meta/0002_snapshot.json</code> and the journal entry so that running
-        <code>bunx drizzle-kit generate</code> in <code>ee/hub</code> afterwards reports no schema
-        changes. If drizzle-kit asks a rename question it cannot be answered here, so generate
-        into a scratch directory or write the snapshot by hand, then prove the no-change result.
-        Delete anything the proof run generates.
-      </span></li>
-      <li><input type="checkbox" id="t1s4"><span class="label">
-        <strong>Move the Worker to IDs.</strong> <code>createOrg</code> sets
-        <code>const id = handle</code> for now, with a comment that Task 3 replaces it. Everything
-        else reads the ID from the organization row: <code>membership</code> returns it,
-        <code>authorizeWeb</code> uses it for the credential row, the issue request and the
-        action's tenant, <code>machine.ts</code> resolves the path handle with
-        <code>findOrg</code> and uses the ID for <code>tenantOf</code>, <code>action.tenant</code>
-        and the repository rows. User-facing messages keep the handle. In
-        <code>test-hooks.ts</code>, <code>/__test/authorize/&lt;handle&gt;</code> takes the Durable
-        Object name from the resolved organization, and the hooks that take a tenant name stay raw.
-        Update the comments in <code>schema.ts</code> and <code>trusted/client.ts</code> that say
-        the handle is the tenant's name.
-      </span></li>
-      <li><input type="checkbox" id="t1s5"><span class="label">
-        <strong>Run everything.</strong> The migration test passes, and so do
-        <code>moonx hub:typecheck</code>, <code>moon run root:format root:lint</code> and the full
-        <code>moon run hub:test</code>.
-      </span></li>
-      <li><input type="checkbox" id="t1s6"><span class="label">
-        <strong>Commit</strong> as <code>feat(hub): key organizations by a tenant ID in Postgres and the Worker</code>.
-      </span></li>
-    </ol>
-  </section>
-</section>
-<!-- /TASK 1 -->
+                Check each constraint name against
+                <code>0000_init.sql</code> and a real database before relying on
+                it. Update <code>schema.ts</code> to match. Produce
+                <code>meta/0002_snapshot.json</code> and the journal entry so
+                that running <code>bunx drizzle-kit generate</code> in
+                <code>ee/hub</code> afterwards reports no schema changes. If
+                drizzle-kit asks a rename question it cannot be answered here,
+                so generate into a scratch directory or write the snapshot by
+                hand, then prove the no-change result. Delete anything the proof
+                run generates.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t1s4" /><span class="label">
+                <strong>Move the Worker to IDs.</strong>
+                <code>createOrg</code> sets <code>const id = handle</code> for
+                now, with a comment that Task 3 replaces it. Everything else
+                reads the ID from the organization row:
+                <code>membership</code> returns it,
+                <code>authorizeWeb</code> uses it for the credential row, the
+                issue request and the action's tenant,
+                <code>machine.ts</code> resolves the path handle with
+                <code>findOrg</code> and uses the ID for <code>tenantOf</code>,
+                <code>action.tenant</code>
+                and the repository rows. User-facing messages keep the handle.
+                In
+                <code>test-hooks.ts</code>,
+                <code>/__test/authorize/&lt;handle&gt;</code> takes the Durable
+                Object name from the resolved organization, and the hooks that
+                take a tenant name stay raw. Update the comments in
+                <code>schema.ts</code> and <code>trusted/client.ts</code> that
+                say the handle is the tenant's name.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t1s5" /><span class="label">
+                <strong>Run everything.</strong> The migration test passes, and
+                so do <code>moonx hub:typecheck</code>,
+                <code>moon run root:format root:lint</code> and the full
+                <code>moon run hub:test</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t1s6" /><span class="label">
+                <strong>Commit</strong> as
+                <code
+                  >feat(hub): key organizations by a tenant ID in Postgres and
+                  the Worker</code
+                >.
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+      <!-- /TASK 1 -->
 
-<!-- TASK 2 -->
-<section class="block" id="task-2">
-  <h2>Task 2: The CLI resolves the handle and signs the tenant ID</h2>
-  <p>IDs still equal handles for organizations made through the app, so this task tests the
-  difference with an organization seeded straight into Postgres.</p>
+      <!-- TASK 2 -->
+      <section class="block" id="task-2">
+        <h2>Task 2: The CLI resolves the handle and signs the tenant ID</h2>
+        <p>
+          IDs still equal handles for organizations made through the app, so
+          this task tests the difference with an organization seeded straight
+          into Postgres.
+        </p>
 
-  <section class="task">
-    <p class="files">
-      Create <code>ee/hub/src/routes/api/trusted/$org/resolve.ts</code> ·
-      Modify <code>ee/hub/src/server/machine.ts</code>,
-      <code>ee/hub/src/server/signed-request.ts</code>,
-      <code>packages/cli/src/hub-client.ts</code>, <code>packages/cli/src/hub.ts</code>,
-      <code>ee/hub/test/support/hub.ts</code> ·
-      Test <code>ee/hub/test/trusted-routes.test.ts</code>,
-      <code>packages/cli/test/hub.test.ts</code>, and callers of <code>HubClient</code> in
-      <code>ee/hub/test</code>
-    </p>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/routes/api/trusted/$org/resolve.ts</code> ·
+            Modify <code>ee/hub/src/server/machine.ts</code>,
+            <code>ee/hub/src/server/signed-request.ts</code>,
+            <code>packages/cli/src/hub-client.ts</code>,
+            <code>packages/cli/src/hub.ts</code>,
+            <code>ee/hub/test/support/hub.ts</code> · Test
+            <code>ee/hub/test/trusted-routes.test.ts</code>,
+            <code>packages/cli/test/hub.test.ts</code>, and callers of
+            <code>HubClient</code> in
+            <code>ee/hub/test</code>
+          </p>
 
-    <dl class="io">
-      <dt>Consumes</dt>
-      <dd><code>findOrg(handle)</code>, <code>Org</code>, and the ID-keyed functions from Task 1.</dd>
-      <dt>Produces</dt>
-      <dd>
-        Wire: <code>POST /api/trusted/:org/resolve</code>. The body is JSON
-        <code>{ did, org, at }</code>, signed in <code>x-thaddeus-signature</code> under the domain
-        <code>thaddeus.hub.resolve.v1</code>, exported as <code>RESOLVE_DOMAIN</code> on both
-        sides. The answer is a store record <code>{ tenant, handle }</code>.<br>
-        Wire: the prepare body gains <code>tenant</code>.<br>
-        Wire: refusal <code>426</code> with code <code>update_cli</code> and message
-        <code>this organization needs a newer thaddeus CLI; update the CLI and run the command again</code>.<br>
-        CLI: <code>interface HubTarget { readonly org: string; readonly tenant: string; readonly repo: string }</code>,
-        where <code>org</code> is the current handle.
-        <code>HubClient.resolve(org: string): Promise&lt;{ tenant: string; handle: string }&gt;</code>,
-        <code>prepare(target, source)</code>, <code>issue(target, service, ttlMs?)</code>,
-        <code>step(target, token, step, scope, body?, query?)</code>,
-        <code>migration(target, token, service)</code>.<br>
-        Test support: <code>seedOrg(dev, { id, handle, adminEmail }): Promise&lt;void&gt;</code> in
-        <code>ee/hub/test/support/hub.ts</code>. It inserts the organization and an admin member
-        row and creates the tenant at the object named <code>id</code> through
-        <code>/__test/trusted/&lt;id&gt;/createTenant</code>, with the policy
-        <code>createOrg</code> would give. And
-        <code>tenantIdOf(dev, handle): Promise&lt;string&gt;</code>, read from Postgres.
-      </dd>
-    </dl>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>findOrg(handle)</code>, <code>Org</code>, and the ID-keyed
+              functions from Task 1.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              Wire: <code>POST /api/trusted/:org/resolve</code>. The body is
+              JSON <code>{ did, org, at }</code>, signed in
+              <code>x-thaddeus-signature</code> under the domain
+              <code>thaddeus.hub.resolve.v1</code>, exported as
+              <code>RESOLVE_DOMAIN</code> on both sides. The answer is a store
+              record <code>{ tenant, handle }</code>.<br />
+              Wire: the prepare body gains <code>tenant</code>.<br />
+              Wire: refusal <code>426</code> with code
+              <code>update_cli</code> and message
+              <code
+                >this organization needs a newer thaddeus CLI; update the CLI
+                and run the command again</code
+              >.<br />
+              CLI:
+              <code
+                >interface HubTarget { readonly org: string; readonly tenant:
+                string; readonly repo: string }</code
+              >, where <code>org</code> is the current handle.
+              <code
+                >HubClient.resolve(org: string): Promise&lt;{ tenant: string;
+                handle: string }&gt;</code
+              >, <code>prepare(target, source)</code>,
+              <code>issue(target, service, ttlMs?)</code>,
+              <code>step(target, token, step, scope, body?, query?)</code>,
+              <code>migration(target, token, service)</code>.<br />
+              Test support:
+              <code
+                >seedOrg(dev, { id, handle, adminEmail }):
+                Promise&lt;void&gt;</code
+              >
+              in <code>ee/hub/test/support/hub.ts</code>. It inserts the
+              organization and an admin member row and creates the tenant at the
+              object named <code>id</code> through
+              <code>/__test/trusted/&lt;id&gt;/createTenant</code>, with the
+              policy <code>createOrg</code> would give. And
+              <code>tenantIdOf(dev, handle): Promise&lt;string&gt;</code>, read
+              from Postgres.
+            </dd>
+          </dl>
 
-    <ol class="steps">
-      <li><input type="checkbox" id="t2s1"><span class="label">
-        <strong>Write the failing hub tests</strong> in <code>trusted-routes.test.ts</code>, against
-        an organization seeded with <code>id = 'org-' + 36 hex</code> and a different handle.
-        Resolve: a linked admin gets <code>{ tenant: id, handle }</code>; a linked key whose user
-        is not a member gets 404 with the shared body; an unknown handle gets the same 404; an
-        unlinked key gets <code>403 not_linked</code>; a wrong signature gets
-        <code>403 bad_proof</code>; an <code>at</code> ten minutes off gets
-        <code>403 stale_proof</code>; a body naming another handle than the path gets
-        <code>400 malformed</code>. Old client shape on that organization: prepare without
-        <code>tenant</code> gets <code>426 update_cli</code> with the exact message and reserves no
-        repository row; an issue request with <code>tenant: handle</code> gets
-        <code>426 update_cli</code>. New client shape: prepare with the right
-        <code>tenant</code>, issue, and a full small migration through <code>HubClient</code>
-        succeed, and reads of it work. Prepare with a wrong <code>tenant</code> gets
-        <code>400 malformed</code>. On an organization whose ID equals its handle, the old client
-        shape still runs prepare, issue and a status step.
-      </span></li>
-      <li><input type="checkbox" id="t2s2"><span class="label">
-        <strong>Write the failing CLI tests</strong> in <code>packages/cli/test/hub.test.ts</code>.
-        Make the fake hub answer resolve with a tenant that differs from the handle. Assert that
-        migrate, status and rollback each call resolve first, that the issue request, every step's
-        action and the migration consent name the resolved tenant, that the URL paths use the
-        handle resolve returned, and that when resolve returns another handle than the one typed,
-        the command prints <code>&lt;typed&gt; is now &lt;handle&gt;</code> and uses the returned
-        one in its paths and its output. A <code>426 update_cli</code> refusal prints its message.
-      </span></li>
-      <li><input type="checkbox" id="t2s3"><span class="label">
-        <strong>Run both and watch them fail.</strong>
-      </span></li>
-      <li><input type="checkbox" id="t2s4"><span class="label">
-        <strong>Write the hub side.</strong> <code>resolveForMachine(handle, request)</code> in
-        <code>machine.ts</code> checks, in this order: the body's shape and that
-        <code>body.org</code> is the path handle, the clock skew, the signature, that the key is
-        linked, then that the handle names an organization the key's user belongs to. Share the
-        first four checks with <code>prepare</code> through one helper instead of copying them. In
-        <code>prepare</code>, after the membership and admin checks and before anything is
-        written: an absent <code>tenant</code> is allowed only when the organization's ID equals
-        its handle, otherwise <code>426 update_cli</code>; a present one must equal the ID. In
-        <code>issueForMachine</code>, a request whose tenant is the path handle while the ID
-        differs gets <code>426 update_cli</code>.
-      </span></li>
-      <li><input type="checkbox" id="t2s5"><span class="label">
-        <strong>Write the CLI side.</strong> <code>hub.ts</code> resolves right after it loads the
-        session, in migrate, status and rollback, and builds the <code>HubTarget</code> from the
-        answer. The consent becomes <code>{ service, tenant, repo }</code> with the resolved
-        tenant. Update the header comment of <code>hub-client.ts</code> and the route list in it.
-      </span></li>
-      <li><input type="checkbox" id="t2s6"><span class="label">
-        <strong>Run everything</strong>, including <code>moonx cli:typecheck</code>,
-        <code>moonx cli:test</code> and the full hub suite, whose end-to-end matrix compiles the
-        CLI.
-      </span></li>
-      <li><input type="checkbox" id="t2s7"><span class="label">
-        <strong>Commit</strong> as <code>feat(cli): resolve an organization's tenant ID through the hub and sign it</code>.
-      </span></li>
-    </ol>
-  </section>
-</section>
-<!-- /TASK 2 -->
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t2s1" /><span class="label">
+                <strong>Write the failing hub tests</strong> in
+                <code>trusted-routes.test.ts</code>, against an organization
+                seeded with <code>id = 'org-' + 36 hex</code> and a different
+                handle. Resolve: a linked admin gets
+                <code>{ tenant: id, handle }</code>; a linked key whose user is
+                not a member gets 404 with the shared body; an unknown handle
+                gets the same 404; an unlinked key gets
+                <code>403 not_linked</code>; a wrong signature gets
+                <code>403 bad_proof</code>; an <code>at</code> ten minutes off
+                gets <code>403 stale_proof</code>; a body naming another handle
+                than the path gets <code>400 malformed</code>. Old client shape
+                on that organization: prepare without <code>tenant</code> gets
+                <code>426 update_cli</code> with the exact message and reserves
+                no repository row; an issue request with
+                <code>tenant: handle</code> gets <code>426 update_cli</code>.
+                New client shape: prepare with the right <code>tenant</code>,
+                issue, and a full small migration through
+                <code>HubClient</code> succeed, and reads of it work. Prepare
+                with a wrong <code>tenant</code> gets
+                <code>400 malformed</code>. On an organization whose ID equals
+                its handle, the old client shape still runs prepare, issue and a
+                status step.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t2s2" /><span class="label">
+                <strong>Write the failing CLI tests</strong> in
+                <code>packages/cli/test/hub.test.ts</code>. Make the fake hub
+                answer resolve with a tenant that differs from the handle.
+                Assert that migrate, status and rollback each call resolve
+                first, that the issue request, every step's action and the
+                migration consent name the resolved tenant, that the URL paths
+                use the handle resolve returned, and that when resolve returns
+                another handle than the one typed, the command prints
+                <code>&lt;typed&gt; is now &lt;handle&gt;</code> and uses the
+                returned one in its paths and its output. A
+                <code>426 update_cli</code> refusal prints its message.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t2s3" /><span class="label">
+                <strong>Run both and watch them fail.</strong>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t2s4" /><span class="label">
+                <strong>Write the hub side.</strong>
+                <code>resolveForMachine(handle, request)</code> in
+                <code>machine.ts</code> checks, in this order: the body's shape
+                and that <code>body.org</code> is the path handle, the clock
+                skew, the signature, that the key is linked, then that the
+                handle names an organization the key's user belongs to. Share
+                the first four checks with <code>prepare</code> through one
+                helper instead of copying them. In <code>prepare</code>, after
+                the membership and admin checks and before anything is written:
+                an absent <code>tenant</code> is allowed only when the
+                organization's ID equals its handle, otherwise
+                <code>426 update_cli</code>; a present one must equal the ID. In
+                <code>issueForMachine</code>, a request whose tenant is the path
+                handle while the ID differs gets <code>426 update_cli</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t2s5" /><span class="label">
+                <strong>Write the CLI side.</strong>
+                <code>hub.ts</code> resolves right after it loads the session,
+                in migrate, status and rollback, and builds the
+                <code>HubTarget</code> from the answer. The consent becomes
+                <code>{ service, tenant, repo }</code> with the resolved tenant.
+                Update the header comment of <code>hub-client.ts</code> and the
+                route list in it.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t2s6" /><span class="label">
+                <strong>Run everything</strong>, including
+                <code>moonx cli:typecheck</code>,
+                <code>moonx cli:test</code> and the full hub suite, whose
+                end-to-end matrix compiles the CLI.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t2s7" /><span class="label">
+                <strong>Commit</strong> as
+                <code
+                  >feat(cli): resolve an organization's tenant ID through the
+                  hub and sign it</code
+                >.
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+      <!-- /TASK 2 -->
 
-<!-- TASK 3 -->
-<section class="block" id="task-3">
-  <h2>Task 3: New organizations get a random tenant ID</h2>
+      <!-- TASK 3 -->
+      <section class="block" id="task-3">
+        <h2>Task 3: New organizations get a random tenant ID</h2>
 
-  <section class="task">
-    <p class="files">
-      Create <code>ee/hub/test/tenant-id.test.ts</code> ·
-      Modify <code>ee/hub/src/server/orgs.ts</code>, <code>ee/hub/test/support/hub.ts</code>,
-      <code>ee/hub/test/support/trusted.ts</code> and every hub test that reaches a tenant object
-      by handle
-    </p>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/test/tenant-id.test.ts</code> · Modify
+            <code>ee/hub/src/server/orgs.ts</code>,
+            <code>ee/hub/test/support/hub.ts</code>,
+            <code>ee/hub/test/support/trusted.ts</code> and every hub test that
+            reaches a tenant object by handle
+          </p>
 
-    <dl class="io">
-      <dt>Consumes</dt>
-      <dd><code>seedOrg</code>, <code>tenantIdOf</code>, <code>HubTarget</code> and
-        <code>HubClient.resolve</code> from Task 2.</dd>
-      <dt>Produces</dt>
-      <dd><code>TENANT_ID = /^org-[0-9a-f]{36}$/</code> and <code>newTenantId(): string</code> in
-        <code>orgs.ts</code>. <code>policyOf(dev, handle)</code> resolves the handle through
-        <code>tenantIdOf</code>. <code>call(dev, tenant, …)</code> and <code>evict</code> keep
-        taking the raw Durable Object name.</dd>
-    </dl>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>seedOrg</code>, <code>tenantIdOf</code>,
+              <code>HubTarget</code> and <code>HubClient.resolve</code> from
+              Task 2.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              <code>TENANT_ID = /^org-[0-9a-f]{36}$/</code> and
+              <code>newTenantId(): string</code> in <code>orgs.ts</code>.
+              <code>policyOf(dev, handle)</code> resolves the handle through
+              <code>tenantIdOf</code>. <code>call(dev, tenant, …)</code> and
+              <code>evict</code> keep taking the raw Durable Object name.
+            </dd>
+          </dl>
 
-    <ol class="steps">
-      <li><input type="checkbox" id="t3s1"><span class="label">
-        <strong>Write the failing test</strong> <code>ee/hub/test/tenant-id.test.ts</code>. Create
-        an organization through <code>POST /api/orgs</code> with a handle that carries a random
-        suffix, so its bytes cannot occur by chance. Assert its Postgres ID matches
-        <code>TENANT_ID</code>. Migrate a repository into it through <code>HubClient</code>, with
-        one file larger than 32 KiB so that R2 holds an object. Then, through the test hooks on the
-        object named by the ID: the <code>find</code> probe with the handle's bytes as the needle
-        returns no hits across the object's rows, its nonces and R2; the same probe with the ID's
-        bytes returns hits; the <code>objects</code> probe shows this organization's R2 keys start
-        with <code>&lt;id&gt;/</code> and none start with <code>&lt;handle&gt;/</code>;
-        <code>policy</code> on the object named by the ID is the organization's policy, and
-        <code>policy</code> on an object named by the handle is null. If the fake KMS in the tests
-        records encryption contexts, assert the data key's context names the ID. Reads through the
-        pages' API work for the admin, and a member of a second organization gets the shared 404
-        body for the tree and a raw file.
-      </span></li>
-      <li><input type="checkbox" id="t3s2"><span class="label">
-        <strong>Add the legacy case to the same file.</strong> Seed an organization with
-        <code>seedOrg</code> where the ID equals the handle. Migrate a repository in and read it.
-        Assert its object is the one named by the handle and its R2 keys start with the handle.
-        This is what every organization in production looks like on the day this ships.
-      </span></li>
-      <li><input type="checkbox" id="t3s3"><span class="label">
-        <strong>Run it and watch the first case fail</strong>, because the ID still equals the
-        handle.
-      </span></li>
-      <li><input type="checkbox" id="t3s4"><span class="label">
-        <strong>Write <code>newTenantId</code> and use it in <code>createOrg</code>.</strong>
-        Remove the <code>tenant_exists</code> recovery and the <code>createdBy</code> helper. A
-        refusal or a throw from <code>createTenant</code> still removes the rows, and the next try
-        draws a new ID. Say in the comment that a lost answer leaves an empty tenant object that
-        nothing points at.
-      </span></li>
-      <li><input type="checkbox" id="t3s5"><span class="label">
-        <strong>Fix the tests that used a handle as a tenant name.</strong> Most go through
-        <code>policyOf</code>. The rest take the ID from <code>tenantIdOf</code>. A test of the
-        removed recovery becomes a test that a failed create leaves no rows and that the retry
-        succeeds with a new ID. Do not change what any other test asserts.
-      </span></li>
-      <li><input type="checkbox" id="t3s6"><span class="label">
-        <strong>Run everything.</strong>
-      </span></li>
-      <li><input type="checkbox" id="t3s7"><span class="label">
-        <strong>Commit</strong> as <code>feat(hub): give each new organization a random permanent tenant ID</code>.
-      </span></li>
-    </ol>
-  </section>
-</section>
-<!-- /TASK 3 -->
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t3s1" /><span class="label">
+                <strong>Write the failing test</strong>
+                <code>ee/hub/test/tenant-id.test.ts</code>. Create an
+                organization through <code>POST /api/orgs</code> with a handle
+                that carries a random suffix, so its bytes cannot occur by
+                chance. Assert its Postgres ID matches <code>TENANT_ID</code>.
+                Migrate a repository into it through <code>HubClient</code>,
+                with one file larger than 32 KiB so that R2 holds an object.
+                Then, through the test hooks on the object named by the ID: the
+                <code>find</code> probe with the handle's bytes as the needle
+                returns no hits across the object's rows, its nonces and R2; the
+                same probe with the ID's bytes returns hits; the
+                <code>objects</code> probe shows this organization's R2 keys
+                start with <code>&lt;id&gt;/</code> and none start with
+                <code>&lt;handle&gt;/</code>; <code>policy</code> on the object
+                named by the ID is the organization's policy, and
+                <code>policy</code> on an object named by the handle is null. If
+                the fake KMS in the tests records encryption contexts, assert
+                the data key's context names the ID. Reads through the pages'
+                API work for the admin, and a member of a second organization
+                gets the shared 404 body for the tree and a raw file.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t3s2" /><span class="label">
+                <strong>Add the legacy case to the same file.</strong> Seed an
+                organization with <code>seedOrg</code> where the ID equals the
+                handle. Migrate a repository in and read it. Assert its object
+                is the one named by the handle and its R2 keys start with the
+                handle. This is what every organization in production looks like
+                on the day this ships.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t3s3" /><span class="label">
+                <strong>Run it and watch the first case fail</strong>, because
+                the ID still equals the handle.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t3s4" /><span class="label">
+                <strong
+                  >Write <code>newTenantId</code> and use it in
+                  <code>createOrg</code>.</strong
+                >
+                Remove the <code>tenant_exists</code> recovery and the
+                <code>createdBy</code> helper. A refusal or a throw from
+                <code>createTenant</code> still removes the rows, and the next
+                try draws a new ID. Say in the comment that a lost answer leaves
+                an empty tenant object that nothing points at.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t3s5" /><span class="label">
+                <strong
+                  >Fix the tests that used a handle as a tenant name.</strong
+                >
+                Most go through <code>policyOf</code>. The rest take the ID from
+                <code>tenantIdOf</code>. A test of the removed recovery becomes
+                a test that a failed create leaves no rows and that the retry
+                succeeds with a new ID. Do not change what any other test
+                asserts.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t3s6" /><span class="label">
+                <strong>Run everything.</strong>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t3s7" /><span class="label">
+                <strong>Commit</strong> as
+                <code
+                  >feat(hub): give each new organization a random permanent
+                  tenant ID</code
+                >.
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+      <!-- /TASK 3 -->
 
-<!-- TASK 4 -->
-<section class="block" id="task-4">
-  <h2>Task 4: Rename a handle, and redirect the old one</h2>
+      <!-- TASK 4 -->
+      <section class="block" id="task-4">
+        <h2>Task 4: Rename a handle, and redirect the old one</h2>
 
-  <section class="task">
-    <p class="files">
-      Create <code>ee/hub/src/routes/api/orgs/$org/rename.ts</code>,
-      <code>ee/hub/test/rename.test.ts</code> ·
-      Modify <code>ee/hub/src/server/orgs.ts</code>, <code>errors.ts</code>,
-      <code>session.ts</code>, <code>fns.ts</code>, <code>repo.ts</code>,
-      <code>machine.ts</code>
-    </p>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/routes/api/orgs/$org/rename.ts</code>,
+            <code>ee/hub/test/rename.test.ts</code> · Modify
+            <code>ee/hub/src/server/orgs.ts</code>, <code>errors.ts</code>,
+            <code>session.ts</code>, <code>fns.ts</code>, <code>repo.ts</code>,
+            <code>machine.ts</code>
+          </p>
 
-    <dl class="io">
-      <dt>Consumes</dt>
-      <dd><code>retiredHandles</code>, <code>findOrg</code>, <code>Membership.id</code>,
-        <code>HANDLE</code> and <code>RESERVED</code>.</dd>
-      <dt>Produces</dt>
-      <dd>
-        <code>renameOrg(actorId: string, handle: string, next: string): Promise&lt;string&gt;</code>,
-        returning the handle now in force.<br>
-        <code>POST /api/orgs/:org/rename</code> with JSON <code>{ handle }</code>, answering
-        <code>200 { handle }</code>.<br>
-        <code>class OrgMoved extends HubError</code> with status 308, code <code>moved</code> and
-        <code>readonly handle: string</code>, the current handle.<br>
-        <code>movedTo(handle: string, userId: string): Promise&lt;string | null&gt;</code>: the
-        current handle of the organization that retired <code>handle</code>, if the user is a
-        member of it, otherwise null.
-      </dd>
-    </dl>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>retiredHandles</code>, <code>findOrg</code>,
+              <code>Membership.id</code>, <code>HANDLE</code> and
+              <code>RESERVED</code>.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              <code
+                >renameOrg(actorId: string, handle: string, next: string):
+                Promise&lt;string&gt;</code
+              >, returning the handle now in force.<br />
+              <code>POST /api/orgs/:org/rename</code> with JSON
+              <code>{ handle }</code>, answering
+              <code>200 { handle }</code>.<br />
+              <code>class OrgMoved extends HubError</code> with status 308, code
+              <code>moved</code> and <code>readonly handle: string</code>, the
+              current handle.<br />
+              <code
+                >movedTo(handle: string, userId: string): Promise&lt;string |
+                null&gt;</code
+              >: the current handle of the organization that retired
+              <code>handle</code>, if the user is a member of it, otherwise
+              null.
+            </dd>
+          </dl>
 
-    <ol class="steps">
-      <li><input type="checkbox" id="t4s1"><span class="label">
-        <strong>Write the failing tests</strong> in <code>ee/hub/test/rename.test.ts</code>. Alice
-        is the admin of organization A, which has a repository migrated in and a member Carol with
-        a read grant. Bob is the admin of organization B.
-        <br>Refusals, each leaving A's row, its retired handles and its reads as they were: a
-        non-member gets the shared 404; Carol gets <code>403 not_an_admin</code>; a malformed
-        handle and a reserved one such as <code>api</code> get <code>400 bad_handle</code>; B's
-        handle gets <code>409 handle_taken</code>; signed out gets 401.
-        <br>Success: Alice renames A. Before the rename, record Alice's
-        <code>session_credential</code> row for A. After it: the tree, versions, a change and a
-        raw file answer 200 under the new handle with the same content; that credential row has
-        the same token; the tenant ID in Postgres is unchanged; the <code>find</code> probe finds
-        the new handle nowhere in the tenant object or R2; <code>GET /api/orgs</code> lists the new
-        handle; Carol reads under the new handle with her existing session.
-        <br>Old handle: Alice's GET of the tree, the versions, a change and a raw file under the
-        old handle answers 308 with <code>location</code> set to the same path and query under the
-        new handle and <code>cache-control: private, no-store</code>, and following it gives the
-        bytes. Bob gets the shared 404 body there, byte for byte what he gets for a handle that
-        never existed, and so does a signed-in user with no organization. Signed out gets what a
-        never-used handle gets. A POST to the old handle's members route gets the shared 404.
-        <br>Second organization: Bob gets the shared 404 for A's tree and raw file under the old
-        handle before the rename, and under both handles after it.
-        <br>Reserved for good: Bob cannot rename B to A's old handle and cannot create an
-        organization with it, both <code>409 handle_taken</code>. Alice renames A back to its old
-        handle, and then the handle in between redirects to it.
-        <br>Race: Alice's rename of A to a fresh handle X and Bob's create of X run together with
-        <code>Promise.all</code>, twenty times with fresh handles. Each time exactly one succeeds
-        and the other gets <code>409 handle_taken</code>, and no handle is both current and
-        retired.
-        <br>Machine: resolve with A's old handle answers <code>{ tenant, handle }</code> with the
-        new handle for a linked member, and 404 for Bob's key. A full <code>HubClient</code>
-        migration of a second repository under the new handle succeeds. Prepare under the old
-        handle gets the shared 404.
-        <br>Legacy: seed an organization whose ID equals its handle, migrate a repository in,
-        rename it, and read under the new handle. Its object is still the one named by the old
-        handle. A client of the old shape then gets <code>426 update_cli</code> from prepare.
-        <br>Restart: after <code>dev.restart()</code> the reads under the new handle and the
-        redirect under the old one still work.
-      </span></li>
-      <li><input type="checkbox" id="t4s2"><span class="label">
-        <strong>Run it and watch it fail</strong> on the missing route.
-      </span></li>
-      <li><input type="checkbox" id="t4s3"><span class="label">
-        <strong>Write <code>renameOrg</code>.</strong> Resolve the handle and require an admin as
-        the other admin actions do. Validate <code>next</code> with <code>HANDLE</code> and
-        <code>RESERVED</code>, with the message <code>createOrg</code> uses. The same handle
-        answers without a write. Then one transaction, in this order: lock the organization row
-        for update and check again that the actor is an admin; update
-        <code>organization.handle</code>, turning <code>23505</code> into
-        <code>409 handle_taken</code>; delete this organization's own
-        <code>retired_handle</code> row for <code>next</code>; if any <code>retired_handle</code>
-        row for <code>next</code> remains, throw <code>409 handle_taken</code>, which rolls
-        everything back; insert the old handle into <code>retired_handle</code>. The write to
-        <code>organization.handle</code> comes before the read of <code>retired_handle</code>
-        because the unique index makes two transactions that touch one handle wait for each other,
-        and the read then sees what the other committed. <code>createOrg</code> gets the same
-        check: after it inserts the organization row, in that transaction, a
-        <code>retired_handle</code> row for the handle means <code>409 handle_taken</code>. The
-        rename makes no call to the tenant object.
-      </span></li>
-      <li><input type="checkbox" id="t4s4"><span class="label">
-        <strong>Redirect members from a retired handle.</strong> Where a web request resolves a
-        handle for a signed-in user and finds no organization, ask <code>movedTo</code>, and throw
-        <code>OrgMoved</code> when it answers. <code>withWebSession</code> turns
-        <code>OrgMoved</code> on GET or HEAD into a 308 whose path has the handle segment swapped
-        and the query kept, with <code>cache-control: private, no-store</code>. The handle is path
-        segment 2 under <code>/api/</code>. On any other method it becomes the shared 404. For
-        pages, <code>asPage</code> in <code>fns.ts</code> takes a second argument that builds the
-        TanStack <code>redirect</code> for that page from the new handle, and each of the five
-        page functions passes its own route and params. A request under a current handle must
-        cost no extra query and no extra round trip. In <code>machine.ts</code>, only resolve
-        follows a retired handle.
-      </span></li>
-      <li><input type="checkbox" id="t4s5"><span class="label">
-        <strong>Run everything.</strong>
-      </span></li>
-      <li><input type="checkbox" id="t4s6"><span class="label">
-        <strong>Commit</strong> as <code>feat(hub): let an admin rename an organization's handle and redirect the old one</code>.
-      </span></li>
-    </ol>
-  </section>
-</section>
-<!-- /TASK 4 -->
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t4s1" /><span class="label">
+                <strong>Write the failing tests</strong> in
+                <code>ee/hub/test/rename.test.ts</code>. Alice is the admin of
+                organization A, which has a repository migrated in and a member
+                Carol with a read grant. Bob is the admin of organization B.
+                <br />Refusals, each leaving A's row, its retired handles and
+                its reads as they were: a non-member gets the shared 404; Carol
+                gets <code>403 not_an_admin</code>; a malformed handle and a
+                reserved one such as <code>api</code> get
+                <code>400 bad_handle</code>; B's handle gets
+                <code>409 handle_taken</code>; signed out gets 401.
+                <br />Success: Alice renames A. Before the rename, record
+                Alice's <code>session_credential</code> row for A. After it: the
+                tree, versions, a change and a raw file answer 200 under the new
+                handle with the same content; that credential row has the same
+                token; the tenant ID in Postgres is unchanged; the
+                <code>find</code> probe finds the new handle nowhere in the
+                tenant object or R2; <code>GET /api/orgs</code> lists the new
+                handle; Carol reads under the new handle with her existing
+                session. <br />Old handle: Alice's GET of the tree, the
+                versions, a change and a raw file under the old handle answers
+                308 with <code>location</code> set to the same path and query
+                under the new handle and
+                <code>cache-control: private, no-store</code>, and following it
+                gives the bytes. Bob gets the shared 404 body there, byte for
+                byte what he gets for a handle that never existed, and so does a
+                signed-in user with no organization. Signed out gets what a
+                never-used handle gets. A POST to the old handle's members route
+                gets the shared 404. <br />Second organization: Bob gets the
+                shared 404 for A's tree and raw file under the old handle before
+                the rename, and under both handles after it. <br />Reserved for
+                good: Bob cannot rename B to A's old handle and cannot create an
+                organization with it, both <code>409 handle_taken</code>. Alice
+                renames A back to its old handle, and then the handle in between
+                redirects to it. <br />Race: Alice's rename of A to a fresh
+                handle X and Bob's create of X run together with
+                <code>Promise.all</code>, twenty times with fresh handles. Each
+                time exactly one succeeds and the other gets
+                <code>409 handle_taken</code>, and no handle is both current and
+                retired. <br />Machine: resolve with A's old handle answers
+                <code>{ tenant, handle }</code> with the new handle for a linked
+                member, and 404 for Bob's key. A full <code>HubClient</code>
+                migration of a second repository under the new handle succeeds.
+                Prepare under the old handle gets the shared 404.
+                <br />Legacy: seed an organization whose ID equals its handle,
+                migrate a repository in, rename it, and read under the new
+                handle. Its object is still the one named by the old handle. A
+                client of the old shape then gets
+                <code>426 update_cli</code> from prepare. <br />Restart: after
+                <code>dev.restart()</code> the reads under the new handle and
+                the redirect under the old one still work.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t4s2" /><span class="label">
+                <strong>Run it and watch it fail</strong> on the missing route.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t4s3" /><span class="label">
+                <strong>Write <code>renameOrg</code>.</strong> Resolve the
+                handle and require an admin as the other admin actions do.
+                Validate <code>next</code> with <code>HANDLE</code> and
+                <code>RESERVED</code>, with the message
+                <code>createOrg</code> uses. The same handle answers without a
+                write. Then one transaction, in this order: lock the
+                organization row for update and check again that the actor is an
+                admin; update <code>organization.handle</code>, turning
+                <code>23505</code> into <code>409 handle_taken</code>; delete
+                this organization's own <code>retired_handle</code> row for
+                <code>next</code>; if any <code>retired_handle</code> row for
+                <code>next</code> remains, throw <code>409 handle_taken</code>,
+                which rolls everything back; insert the old handle into
+                <code>retired_handle</code>. The write to
+                <code>organization.handle</code> comes before the read of
+                <code>retired_handle</code> because the unique index makes two
+                transactions that touch one handle wait for each other, and the
+                read then sees what the other committed.
+                <code>createOrg</code> gets the same check: after it inserts the
+                organization row, in that transaction, a
+                <code>retired_handle</code> row for the handle means
+                <code>409 handle_taken</code>. The rename makes no call to the
+                tenant object.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t4s4" /><span class="label">
+                <strong>Redirect members from a retired handle.</strong> Where a
+                web request resolves a handle for a signed-in user and finds no
+                organization, ask <code>movedTo</code>, and throw
+                <code>OrgMoved</code> when it answers.
+                <code>withWebSession</code> turns <code>OrgMoved</code> on GET
+                or HEAD into a 308 whose path has the handle segment swapped and
+                the query kept, with
+                <code>cache-control: private, no-store</code>. The handle is
+                path segment 2 under <code>/api/</code>. On any other method it
+                becomes the shared 404. For pages, <code>asPage</code> in
+                <code>fns.ts</code> takes a second argument that builds the
+                TanStack <code>redirect</code> for that page from the new
+                handle, and each of the five page functions passes its own route
+                and params. A request under a current handle must cost no extra
+                query and no extra round trip. In <code>machine.ts</code>, only
+                resolve follows a retired handle.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t4s5" /><span class="label">
+                <strong>Run everything.</strong>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t4s6" /><span class="label">
+                <strong>Commit</strong> as
+                <code
+                  >feat(hub): let an admin rename an organization's handle and
+                  redirect the old one</code
+                >.
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+      <!-- /TASK 4 -->
 
-<!-- TASK 5 -->
-<section class="block" id="task-5">
-  <h2>Task 5: Settings page, the real CLI path, and the docs</h2>
+      <!-- TASK 5 -->
+      <section class="block" id="task-5">
+        <h2>Task 5: Settings page, the real CLI path, and the docs</h2>
 
-  <section class="task">
-    <p class="files">
-      Create <code>ee/hub/src/routes/_app/$org/settings/index.tsx</code>,
-      <code>ee/hub/test/e2e/rename.test.ts</code>,
-      <code>docs/adr/0008-an-organization-has-a-permanent-tenant-id.md</code> ·
-      Modify <code>ee/hub/src/server/fns.ts</code>, <code>ee/hub/src/server/orgs.ts</code>,
-      <code>ee/hub/src/routes/_app/index.tsx</code>,
-      <code>ee/hub/src/routes/_app/$org/settings/members.tsx</code>,
-      <code>ee/hub/test/e2e/browser.test.ts</code>, <code>ee/hub/README.md</code>,
-      <code>docs/thadhub-trust-boundary.md</code>
-    </p>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/routes/_app/$org/settings/index.tsx</code>,
+            <code>ee/hub/test/e2e/rename.test.ts</code>,
+            <code
+              >docs/adr/0008-an-organization-has-a-permanent-tenant-id.md</code
+            >
+            · Modify <code>ee/hub/src/server/fns.ts</code>,
+            <code>ee/hub/src/server/orgs.ts</code>,
+            <code>ee/hub/src/routes/_app/index.tsx</code>,
+            <code>ee/hub/src/routes/_app/$org/settings/members.tsx</code>,
+            <code>ee/hub/test/e2e/browser.test.ts</code>,
+            <code>ee/hub/README.md</code>,
+            <code>docs/thadhub-trust-boundary.md</code>
+          </p>
 
-    <dl class="io">
-      <dt>Consumes</dt>
-      <dd><code>POST /api/orgs/:org/rename</code>, <code>OrgMoved</code>, and
-        <code>asPage(run, moved)</code> from Task 4. The <code>thaddeus</code> binary's
-        <code>hub migrate</code>, <code>hub status</code> and the
-        <code>&lt;typed&gt; is now &lt;handle&gt;</code> line from Task 2.</dd>
-      <dt>Produces</dt>
-      <dd><code>getOrgSettings</code> in <code>fns.ts</code>, answering
-        <code>{ org, name }</code> to an admin and the page 404 to anyone else. The page
-        <code>/:org/settings</code>.</dd>
-    </dl>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>POST /api/orgs/:org/rename</code>, <code>OrgMoved</code>,
+              and <code>asPage(run, moved)</code> from Task 4. The
+              <code>thaddeus</code> binary's <code>hub migrate</code>,
+              <code>hub status</code> and the
+              <code>&lt;typed&gt; is now &lt;handle&gt;</code> line from Task 2.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              <code>getOrgSettings</code> in <code>fns.ts</code>, answering
+              <code>{ org, name }</code> to an admin and the page 404 to anyone
+              else. The page <code>/:org/settings</code>.
+            </dd>
+          </dl>
 
-    <ol class="steps">
-      <li><input type="checkbox" id="t5s1"><span class="label">
-        <strong>Write the failing end-to-end test</strong>
-        <code>ee/hub/test/e2e/rename.test.ts</code>, built like <code>matrix.test.ts</code>: the
-        compiled binary, a real keyless server, one HOME per identity. Alice creates an
-        organization in the app, links her machine, and runs <code>thaddeus hub migrate</code> for
-        one repository. She renames the organization. Then: <code>thaddeus hub status
-        &lt;new&gt;/&lt;repo&gt;</code> reports the cutover; <code>thaddeus hub migrate … --to
-        &lt;new&gt;/&lt;second&gt;</code> moves a second repository in and its files read back
-        through the raw route; <code>thaddeus hub status &lt;old&gt;/&lt;repo&gt;</code> prints
-        <code>&lt;old&gt; is now &lt;new&gt;</code> and the status; Bob's machine gets a refusal for
-        both handles; after <code>dev.restart()</code> status and a raw read still work. Print the
-        observed lines with <code>show</code> as the matrix does.
-      </span></li>
-      <li><input type="checkbox" id="t5s2"><span class="label">
-        <strong>Write the failing browser test</strong> in
-        <code>ee/hub/test/e2e/browser.test.ts</code>, in that file's style. An admin opens
-        <code>/&lt;handle&gt;/settings</code>, types a new handle, submits, and lands on
-        <code>/&lt;new&gt;/settings</code>. Opening the old files URL
-        <code>/&lt;old&gt;/&lt;repo&gt;/tree/&lt;path&gt;</code> ends on the same path under the new
-        handle with the file shown, both on a full page load and on a client-side navigation. A
-        taken handle shows the refusal text and leaves the URL alone. A member who is not an admin
-        gets the 404 page for the settings URL.
-      </span></li>
-      <li><input type="checkbox" id="t5s3"><span class="label">
-        <strong>Run both and watch them fail.</strong>
-      </span></li>
-      <li><input type="checkbox" id="t5s4"><span class="label">
-        <strong>Build the page.</strong> <code>/_app/$org/settings/index.tsx</code>, titled
-        "Organization settings", in the markup and classes of <code>new.tsx</code> and
-        <code>members.tsx</code>. It shows the current handle, one input with the handle pattern,
-        and a "Rename" button. Under the input, in muted text: "The old handle keeps redirecting
-        members here. Nobody else can take it." On success, navigate to the same page under the
-        new handle. On refusal, show the message. Add a "Settings" link beside "Members" on the
-        home page for admins, and a link between the two settings pages. Give the input, the
-        button and the error <code>data-testid</code> values the test uses.
-      </span></li>
-      <li><input type="checkbox" id="t5s5"><span class="label">
-        <strong>Write the docs.</strong> ADR 0008 in the format of
-        <code>docs/adr/0007-thadhub-holds-the-key-behind-a-web-session.md</code>: the context, the
-        decisions from the table at the top of this plan with their reasons, and the consequences,
-        including the deploy window and the orphaned tenant object after a lost create answer. In
-        <code>ee/hub/README.md</code> and <code>docs/thadhub-trust-boundary.md</code>, correct
-        every sentence that says or implies the handle names the tenant, and describe resolve and
-        rename where the routes are listed. Plain sentences, no em dashes.
-      </span></li>
-      <li><input type="checkbox" id="t5s6"><span class="label">
-        <strong>Run everything.</strong>
-      </span></li>
-      <li><input type="checkbox" id="t5s7"><span class="label">
-        <strong>Commit</strong> as <code>feat(hub): add the organization settings page for renaming a handle</code>.
-      </span></li>
-    </ol>
-  </section>
-</section>
-<!-- /TASK 5 -->
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t5s1" /><span class="label">
+                <strong>Write the failing end-to-end test</strong>
+                <code>ee/hub/test/e2e/rename.test.ts</code>, built like
+                <code>matrix.test.ts</code>: the compiled binary, a real keyless
+                server, one HOME per identity. Alice creates an organization in
+                the app, links her machine, and runs
+                <code>thaddeus hub migrate</code> for one repository. She
+                renames the organization. Then:
+                <code>thaddeus hub status &lt;new&gt;/&lt;repo&gt;</code>
+                reports the cutover;
+                <code
+                  >thaddeus hub migrate … --to &lt;new&gt;/&lt;second&gt;</code
+                >
+                moves a second repository in and its files read back through the
+                raw route;
+                <code>thaddeus hub status &lt;old&gt;/&lt;repo&gt;</code> prints
+                <code>&lt;old&gt; is now &lt;new&gt;</code> and the status;
+                Bob's machine gets a refusal for both handles; after
+                <code>dev.restart()</code> status and a raw read still work.
+                Print the observed lines with <code>show</code> as the matrix
+                does.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t5s2" /><span class="label">
+                <strong>Write the failing browser test</strong> in
+                <code>ee/hub/test/e2e/browser.test.ts</code>, in that file's
+                style. An admin opens <code>/&lt;handle&gt;/settings</code>,
+                types a new handle, submits, and lands on
+                <code>/&lt;new&gt;/settings</code>. Opening the old files URL
+                <code>/&lt;old&gt;/&lt;repo&gt;/tree/&lt;path&gt;</code> ends on
+                the same path under the new handle with the file shown, both on
+                a full page load and on a client-side navigation. A taken handle
+                shows the refusal text and leaves the URL alone. A member who is
+                not an admin gets the 404 page for the settings URL.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t5s3" /><span class="label">
+                <strong>Run both and watch them fail.</strong>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t5s4" /><span class="label">
+                <strong>Build the page.</strong>
+                <code>/_app/$org/settings/index.tsx</code>, titled "Organization
+                settings", in the markup and classes of <code>new.tsx</code> and
+                <code>members.tsx</code>. It shows the current handle, one input
+                with the handle pattern, and a "Rename" button. Under the input,
+                in muted text: "The old handle keeps redirecting members here.
+                Nobody else can take it." On success, navigate to the same page
+                under the new handle. On refusal, show the message. Add a
+                "Settings" link beside "Members" on the home page for admins,
+                and a link between the two settings pages. Give the input, the
+                button and the error <code>data-testid</code> values the test
+                uses.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t5s5" /><span class="label">
+                <strong>Write the docs.</strong> ADR 0008 in the format of
+                <code
+                  >docs/adr/0007-thadhub-holds-the-key-behind-a-web-session.md</code
+                >: the context, the decisions from the table at the top of this
+                plan with their reasons, and the consequences, including the
+                deploy window and the orphaned tenant object after a lost create
+                answer. In <code>ee/hub/README.md</code> and
+                <code>docs/thadhub-trust-boundary.md</code>, correct every
+                sentence that says or implies the handle names the tenant, and
+                describe resolve and rename where the routes are listed. Plain
+                sentences, no em dashes.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t5s6" /><span class="label">
+                <strong>Run everything.</strong>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t5s7" /><span class="label">
+                <strong>Commit</strong> as
+                <code
+                  >feat(hub): add the organization settings page for renaming a
+                  handle</code
+                >.
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+      <!-- /TASK 5 -->
 
-<section class="block">
-  <h2>After the tasks</h2>
-  <p>One review of the whole branch, then a manual run that the tests cannot give: an organization
-  and a migrated repository created by the code on <code>main</code>, upgraded in place to this
-  branch and renamed, and the CLI built from <code>main</code> pointed at a renamed organization
-  to see the <code>update_cli</code> message a real user would see.</p>
-</section>
+      <section class="block">
+        <h2>After the tasks</h2>
+        <p>
+          One review of the whole branch, then a manual run that the tests
+          cannot give: an organization and a migrated repository created by the
+          code on <code>main</code>, upgraded in place to this branch and
+          renamed, and the CLI built from <code>main</code> pointed at a renamed
+          organization to see the <code>update_cli</code> message a real user
+          would see.
+        </p>
+      </section>
 
-<p class="progress"><b><span id="done">0</span></b> of <span id="total">0</span> steps complete</p>
-
-</div>
-<script>
-  // Progress counter. Inline only — external script src is rejected by postplan.
-  var boxes = document.querySelectorAll('ol.steps input[type=checkbox]');
-  var doneEl = document.getElementById('done');
-  document.getElementById('total').textContent = String(boxes.length);
-  function refresh() {
-    var n = 0;
-    boxes.forEach(function (b) { if (b.checked) n++; });
-    doneEl.textContent = String(n);
-  }
-  boxes.forEach(function (b) { b.addEventListener('change', refresh); });
-  refresh();
-</script>
-</body>
+      <p class="progress">
+        <b><span id="done">0</span></b> of <span id="total">0</span> steps
+        complete
+      </p>
+    </div>
+    <script>
+      // Progress counter. Inline only — external script src is rejected by postplan.
+      var boxes = document.querySelectorAll('ol.steps input[type=checkbox]');
+      var doneEl = document.getElementById('done');
+      document.getElementById('total').textContent = String(boxes.length);
+      function refresh() {
+        var n = 0;
+        boxes.forEach(function (b) {
+          if (b.checked) n++;
+        });
+        doneEl.textContent = String(n);
+      }
+      boxes.forEach(function (b) {
+        b.addEventListener('change', refresh);
+      });
+      refresh();
+    </script>
+  </body>
 </html>
