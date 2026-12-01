@@ -1,0 +1,1754 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>ThadHub at scale: implementation plan</title>
+    <style>
+      :root {
+        /* Near-black editorial palette. Dark-only by design — do not add a light theme. */
+        --bg: #000000;
+        --surface: #0c0c0c; /* cards */
+        --rule: #232323; /* hairlines, card borders */
+        --fg: #ededed; /* body text */
+        --fg-strong: #ffffff; /* headings */
+        --muted: #8b8b8b; /* secondary text, table heads */
+        --code-bg: #242424; /* inline code chip */
+        --block-bg: #0e0e0e; /* pre blocks */
+        --accent: #6fdc8c; /* links, skill names, checked state */
+        --s: #5ee08a;
+        --a: #a8e05f;
+        --b: #e0c95e;
+        --c: #e0a35e;
+        --d: #e06f6f;
+        --x: #7a7a7a;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        -webkit-text-size-adjust: 100%;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font:
+          17px/1.7 system-ui,
+          -apple-system,
+          'Helvetica Neue',
+          'Segoe UI',
+          Arial,
+          sans-serif;
+        font-synthesis-weight: none;
+        -webkit-font-smoothing: antialiased;
+      }
+      .wrap {
+        max-width: 900px;
+        margin: 0 auto;
+        padding: 4rem 1.5rem 8rem;
+      }
+
+      /* ---------- Type ---------- */
+      h1,
+      h2,
+      h3 {
+        color: var(--fg-strong);
+        font-weight: 700;
+        letter-spacing: -0.021em;
+      }
+      h1 {
+        font-size: 2.25rem;
+        line-height: 1.15;
+        margin: 0 0 1rem;
+      }
+      h2 {
+        font-size: 1.4rem;
+        line-height: 1.25;
+        margin: 0 0 1.25rem;
+      }
+      h3 {
+        font-size: 1.05rem;
+        line-height: 1.4;
+        margin: 2rem 0 0.5rem;
+      }
+      p {
+        margin: 0 0 1.1rem;
+      }
+      a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      .lede {
+        color: var(--muted);
+        font-size: 1.05rem;
+        margin: 0;
+      }
+      .muted {
+        color: var(--muted);
+      }
+
+      /* Sections are separated by a hairline and a lot of air — no boxes around prose. */
+      section.block {
+        border-top: 1px solid var(--rule);
+        padding-top: 2.5rem;
+        margin-top: 2.5rem;
+      }
+      header {
+        padding-bottom: 1.75rem;
+      }
+
+      /* ---------- Code ---------- */
+      code {
+        font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, monospace;
+        font-size: 0.855em;
+        background: var(--code-bg);
+        color: #e8e8e8;
+        padding: 0.12em 0.42em;
+        border-radius: 4px;
+        white-space: nowrap;
+      }
+      pre {
+        background: var(--block-bg);
+        border: 1px solid var(--rule);
+        border-radius: 8px;
+        padding: 1rem 1.1rem;
+        overflow-x: auto;
+        font-size: 0.875rem;
+        line-height: 1.6;
+        margin: 0.9rem 0;
+      }
+      pre code {
+        background: none;
+        padding: 0;
+        font-size: inherit;
+        white-space: pre;
+        color: var(--fg);
+      }
+
+      /* ---------- Stat cards ---------- */
+      .stats {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+        gap: 0.9rem;
+        margin: 1.75rem 0;
+      }
+      .stat {
+        background: var(--surface);
+        border: 1px solid var(--rule);
+        border-radius: 10px;
+        padding: 1.2rem 1.3rem 1.35rem;
+      }
+      .stat b {
+        display: block;
+        color: var(--fg-strong);
+        font-size: 2rem;
+        font-weight: 500;
+        letter-spacing: -0.02em;
+        line-height: 1.1;
+        margin-bottom: 0.5rem;
+      }
+      .stat span {
+        color: var(--muted);
+        font-size: 0.95rem;
+        line-height: 1.45;
+      }
+
+      /* ---------- Tables: uppercase muted heads, hairline rows, no vertical rules ---------- */
+      .table-scroll {
+        overflow-x: auto;
+        margin: 1.5rem 0;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+      }
+      th {
+        text-align: left;
+        vertical-align: bottom;
+        color: var(--muted);
+        font-size: 0.74rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.1em;
+        padding: 0 1.5rem 0.8rem 0;
+        border-bottom: 1px solid var(--rule);
+        white-space: nowrap;
+      }
+      td {
+        text-align: left;
+        vertical-align: top;
+        padding: 0.95rem 1.5rem 0.95rem 0;
+        border-bottom: 1px solid var(--rule);
+      }
+      th:last-child,
+      td:last-child {
+        padding-right: 0;
+      }
+      tbody tr:last-child td {
+        border-bottom: 0;
+      }
+      td.num {
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* ---------- Tier / status legend ---------- */
+      .legend {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1.25rem;
+        color: var(--muted);
+        font-size: 0.95rem;
+        margin: 0 0 0.75rem;
+      }
+      .tier {
+        font-weight: 700;
+      }
+      .tier-s {
+        color: var(--s);
+      }
+      .tier-a {
+        color: var(--a);
+      }
+      .tier-b {
+        color: var(--b);
+      }
+      .tier-c {
+        color: var(--c);
+      }
+      .tier-d {
+        color: var(--d);
+      }
+      .tier-x {
+        color: var(--x);
+      }
+      .name {
+        color: var(--accent);
+        font-weight: 600;
+      }
+
+      /* ---------- Callout ---------- */
+      .callout {
+        background: var(--surface);
+        border: 1px solid var(--rule);
+        border-radius: 10px;
+        padding: 1.15rem 1.35rem;
+        margin: 1.5rem 0;
+      }
+      .callout > :last-child {
+        margin-bottom: 0;
+      }
+      .callout strong {
+        color: var(--fg-strong);
+      }
+      .callout ul {
+        margin: 0.6rem 0 0;
+        padding-left: 1.15rem;
+      }
+      .callout li {
+        margin: 0.3rem 0;
+      }
+
+      /* ---------- Tasks ---------- */
+      section.task {
+        background: var(--surface);
+        border: 1px solid var(--rule);
+        border-radius: 10px;
+        padding: 1.4rem 1.6rem;
+        margin: 1.25rem 0;
+      }
+      .files {
+        font-size: 0.92rem;
+        color: var(--muted);
+        margin: 0 0 1rem;
+      }
+      .files code {
+        color: var(--fg);
+        white-space: normal;
+      }
+      .io {
+        margin: 0 0 1.25rem;
+        font-size: 0.95rem;
+      }
+      .io dt {
+        color: var(--muted);
+        font-size: 0.74rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.1em;
+      }
+      .io dd {
+        margin: 0.2rem 0 0.75rem;
+      }
+      ol.steps {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+      }
+      ol.steps > li {
+        display: flex;
+        gap: 0.7rem;
+        align-items: flex-start;
+        padding: 0.7rem 0;
+        border-top: 1px solid var(--rule);
+      }
+      ol.steps > li:first-child {
+        border-top: 0;
+        padding-top: 0;
+      }
+      ol.steps input {
+        margin: 0.42rem 0 0;
+        flex: none;
+        width: 1rem;
+        height: 1rem;
+        accent-color: var(--accent);
+      }
+      ol.steps input:checked + .label {
+        color: var(--muted);
+      }
+      ol.steps input:checked + .label strong {
+        color: var(--muted);
+        text-decoration: line-through;
+      }
+      .label {
+        flex: 1;
+        min-width: 0;
+      }
+      .label strong {
+        color: var(--fg-strong);
+        font-weight: 600;
+      }
+
+      .progress {
+        color: var(--muted);
+        font-size: 0.95rem;
+        margin-top: 3rem;
+        border-top: 1px solid var(--rule);
+        padding-top: 1.5rem;
+      }
+      .progress b {
+        color: var(--accent);
+      }
+
+      @media (max-width: 620px) {
+        body {
+          font-size: 16px;
+        }
+        h1 {
+          font-size: 1.8rem;
+        }
+        .wrap {
+          padding: 2.5rem 1.1rem 5rem;
+        }
+        section.task {
+          padding: 1.1rem 1.15rem;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <h1>ThadHub at scale: implementation plan</h1>
+        <p class="lede">
+          An exact sign-in limit, migrations that finish at 15,000 files, a
+          100,000-line file in 1.5 s, and a change page that streams patches the
+          way DiffsHub does. Implements
+          <code>docs/superpowers/specs/2026-12-01-thadhub-scale-design.md</code>
+          on branch <code>feature/thadhub-scale</code>, from
+          <code>main</code> at <code>34168db</code>.
+        </p>
+      </header>
+
+      <section class="block">
+        <h2>Goal and shape</h2>
+        <p>
+          <strong>Goal:</strong> Close the four gaps PR #253 recorded and serve
+          changes of millions of lines with the first screen in 1.5 s.
+        </p>
+        <p>
+          <strong>Architecture:</strong> A <code>RateLimiter</code> Durable
+          Object per Better Auth key gives one count for every isolate. Every
+          migration step does bounded work per request and keeps its progress in
+          storage; evidence arrives in parts and only a compact summary is read
+          after that. Patches are built once per version during migration,
+          sealed per file, streamed in parts and rendered in one Pierre
+          <code>CodeView</code> with a worker pool.
+        </p>
+        <p>
+          <strong>Tech stack:</strong> Cloudflare Workers and Durable Objects
+          under Alchemy, TanStack Start, Better Auth 1.7.27,
+          <code>@pierre/diffs</code> 1.6.4, <code>diff</code> 9.0.0, Bun tests,
+          Playwright.
+        </p>
+
+        <div class="stats">
+          <div class="stat">
+            <b>14</b><span>tasks in two pull requests</span>
+          </div>
+          <div class="stat">
+            <b>1</b
+            ><span
+              >new dependency: <code>diff</code> 9.0.0, already in the tree
+              through Pierre</span
+            >
+          </div>
+          <div class="stat"><b>1</b><span>new Durable Object class</span></div>
+        </div>
+
+        <div class="callout">
+          <strong>Global constraints</strong>
+          <ul>
+            <li>
+              Targets, from navigation start in Chromium at 1440×900 on a
+              production build: file first lines highlighted ≤ 1.5 s; after a
+              400,000 px scroll, lines highlighted ≤ 200 ms; change first
+              changed line highlighted ≤ 1.5 s at 1M and 10M patch lines; next
+              part highlighted ≤ 1 s after reaching the loaded end; 10M lines
+              scrollable to the last file without the tab running out of memory.
+            </li>
+            <li>
+              Migration: 15,000 files over 6 versions, start to cutover through
+              <code>thaddeus hub migrate</code>, under 10 minutes. Each request
+              under 32 MiB of body, 64 MiB of tenant object heap and 5 s of CPU
+              on the KVM host. The final evidence check is the one exception: it
+              holds op metadata, about 1 KB per op.
+            </li>
+            <li>
+              Sign-in: exactly Better Auth's rule (3 per 10 s on
+              <code>/sign-in*</code>) across isolates. If the limiter cannot be
+              reached the request fails; no fallback to per-isolate counts.
+            </li>
+            <li>
+              No patch, part or hidden count reveals anything about a path the
+              viewer may not read. Custody records every plaintext read and
+              write. Patches are stored sealed under their file's path.
+            </li>
+            <li>
+              Every text file up to <code>PUT_LIMIT</code> (16 MiB) shows its
+              patch on a version with stored patches. Parts hold whole files, at
+              most 16 MiB unless one file alone is larger, and stream; never one
+              RPC value.
+            </li>
+            <li>
+              Old migration steps (<code>begin</code>, <code>put</code>) answer
+              410 with code <code>cli_too_old</code> and the message
+              <code
+                >This hub needs thaddeus 0.1.13-alpha or newer to migrate.
+                Update thaddeus and run the command again.</code
+              >
+            </li>
+            <li>
+              Perf numbers only from a production build, a committed tree,
+              nothing heavy alongside, leftovers stopped by PID (never
+              <code>pkill -f</code>). Do not edit files under
+              <code>ee/hub</code> while a run is going.
+            </li>
+            <li>
+              Commits follow Conventional Commits with a scope
+              (<code>hub</code>, <code>migrate</code>, <code>log</code>,
+              <code>cli</code>) and end with
+              <code
+                >Co-Authored-By: Claude Opus 5.5
+                &lt;noreply@anthropic.com&gt;</code
+              >. Run <code>export AGENT=1</code> first. After each task:
+              <code>moon run root:format root:lint</code> plus the touched
+              projects' <code>typecheck</code> and <code>test</code>.
+            </li>
+            <li>
+              Dependencies go in the root <code>workspaces.catalog</code>;
+              packages reference <code>catalog:</code>.
+            </li>
+          </ul>
+        </div>
+
+        <div class="callout">
+          <strong>Review focus</strong>
+          <ul>
+            <li>
+              A part of a change that holds a path the viewer cannot read,
+              beside ones they can: the response names only readable paths and
+              the hidden count stays a number. Test in task 12.
+            </li>
+            <li>
+              A migration interrupted between any two steps (evidence half sent,
+              uploads half done, patches half built, verify half done) resumes
+              from the next request without redoing finished work. Tests in
+              tasks 4, 5 and 6.
+            </li>
+            <li>
+              A file whose whole 100,000 lines changed: the patch is one
+              deletion and one addition, built in under 1 s, not a stall. Test
+              in task 6.
+            </li>
+            <li>
+              A version migrated before this ships (no stored patches): the
+              change page still opens it, computing patches per part. Test in
+              task 12.
+            </li>
+            <li>
+              The limiter object evicted mid-window: the count survives because
+              it is in storage. Test in task 1.
+            </li>
+          </ul>
+        </div>
+      </section>
+
+      <section class="block">
+        <h2>What the code says today</h2>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Signal</th>
+                <th>Evidence</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Sign-in counts per isolate</td>
+                <td>
+                  <code>ee/hub/src/server/auth.ts:57</code> sets
+                  <code>rateLimit: { enabled }</code> with Better Auth's memory
+                  store. Better Auth 1.7.27 calls
+                  <code>customStorage.consume(key, rule)</code> once per request
+                  (<code>better-auth/dist/api/rate-limiter/index.mjs</code>).
+                </td>
+              </tr>
+              <tr>
+                <td>Whole evidence held per tenant object</td>
+                <td>
+                  <code>Migrator.#load</code>
+                  (<code>packages/migrate/src/migrator.ts:998</code>) reads
+                  every evidence record, re-verifies every signature and caches
+                  the result. <code>missing</code>, <code>put</code>, the owner
+                  check and <code>begin</code> all go through it.
+                </td>
+              </tr>
+              <tr>
+                <td>In process, uploads do not stall</td>
+                <td>
+                  2,000 files: 1.15 s per 500, flat. 8,000 files: 1.6 to 1.7 s
+                  per 500. An uncached load at 2,000 files took 3.5 s and kept
+                  about 7 MB.
+                </td>
+              </tr>
+              <tr>
+                <td>One request per file</td>
+                <td>
+                  <code>transferTo</code>
+                  (<code>packages/migrate/src/source.ts:363</code>) calls
+                  <code>target.put</code> per file; <code>verify</code> opens
+                  every file in one request.
+                </td>
+              </tr>
+              <tr>
+                <td>Evidence digest is cheap</td>
+                <td>
+                  <code>evidenceDigest</code>
+                  (<code>packages/migrate/src/report.ts:42</code>) hashes the
+                  sorted record keys, not their contents.
+                </td>
+              </tr>
+              <tr>
+                <td>Op signatures checked in the graph pass</td>
+                <td>
+                  <code>verifyHeadSnapshot</code>
+                  (<code>packages/log/src/head.ts:380</code>) calls
+                  <code>verifyOp</code> on every op it is given.
+                </td>
+              </tr>
+              <tr>
+                <td>Sealing needs edit, opening needs read</td>
+                <td>
+                  <code>KeyCustody.seal</code> and
+                  <code>open</code>
+                  (<code>packages/authority/src/custody.ts:166,195</code>) gate
+                  on the action's scope and audit each path.
+                </td>
+              </tr>
+              <tr>
+                <td>Change page ships full texts</td>
+                <td>
+                  <code>loadChange</code>
+                  (<code>ee/hub/src/server/repo.ts</code>) sends both versions
+                  of 50 files per page; <code>ChangeView</code> renders one
+                  <code>MultiFileDiff</code> per file on the main thread.
+                </td>
+              </tr>
+              <tr>
+                <td>Reads skip the evidence</td>
+                <td>
+                  <code>#served</code> calls <code>#require(..., false)</code>,
+                  so cut-over repositories stay readable under a new storage
+                  layout.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="block">
+        <h2>Pull request A: server</h2>
+
+        <h3>Task 1: Sign-in limit in a Durable Object</h3>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/trusted/rate-limiter.ts</code>,
+            <code>ee/hub/src/server/rate-limit-storage.ts</code>,
+            <code>ee/hub/test/sign-in-limit.test.ts</code> · Modify
+            <code>ee/hub/src/server/auth.ts</code>,
+            <code>ee/hub/src/env.ts</code>, <code>ee/hub/src/worker.ts</code>,
+            <code>ee/hub/alchemy.run.ts</code>,
+            <code>ee/hub/test/support/dev.ts</code>,
+            <code>ee/hub/README.md</code>
+          </p>
+          <dl class="io">
+            <dt>Produces</dt>
+            <dd>
+              <code>class RateLimiter extends DurableObject&lt;HubEnv&gt;</code>
+              with
+              <code
+                >consume(rule: { window: number; max: number }): Promise&lt;{
+                allowed: boolean; retryAfter: number | null }&gt;</code
+              >, deciding like Better Auth's <code>decideConsume</code> (fixed
+              window from the first request; count kept in the object's
+              storage).<br />
+              <code
+                >sharedRateLimitStorage(env: HubEnv): { consume(key: string,
+                rule: { window: number; max: number }): Promise&lt;{ allowed:
+                boolean; retryAfter: number | null }&gt; }</code
+              >
+              calling
+              <code>env.RATE_LIMITER.getByName(key).consume(rule)</code>.<br />
+              Binding
+              <code
+                >RATE_LIMITER: DurableObjectNamespace&lt;RateLimiter&gt;</code
+              >; variable <code>HUB_RATE_LIMIT</code>, <code>'1'</code> on every
+              stage except test stages, where <code>startDev</code> can pass
+              <code>'1'</code>.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t1s1" /><span class="label"
+                ><strong>Write the failing test</strong> in
+                <code>test/sign-in-limit.test.ts</code>, starting dev with
+                <code>HUB_RATE_LIMIT=1</code>:
+                <pre><code>test('counts sign-in requests from one address in one place', async () =&gt; {
+  const send = (ip: string) =&gt; postMagicLink(dev, 'nobody@hub.test', { 'cf-connecting-ip': ip });
+  const codes = await Promise.all(Array.from({ length: 10 }, () =&gt; send('203.0.113.7')));
+  expect(codes.filter((c) =&gt; c === 200)).toHaveLength(3);
+  expect(codes.filter((c) =&gt; c === 429)).toHaveLength(7);
+  expect(await send('203.0.113.8')).toBe(200);
+});
+test('keeps the count when the limiter object is evicted', async () =&gt; {
+  // three allowed, restart dev on the same stage within 10 s, the fourth is 429
+});</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t1s2" /><span class="label"
+                ><strong>Run it and watch it fail</strong>:
+                <code>moonx hub:test -- test/sign-in-limit.test.ts</code>;
+                expect more than 3 answers of 200, because the memory store is
+                per isolate and the restart resets it.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t1s3" /><span class="label"
+                ><strong>Implement</strong> the object, the storage and the
+                binding (a SQLite-backed class in Alchemy, exported from
+                <code>worker.ts</code>), and set
+                <code
+                  >rateLimit: { enabled: env.HUB_RATE_LIMIT === '1',
+                  customStorage: sharedRateLimitStorage(env) }</code
+                >. Keep the address source (<code>cf-connecting-ip</code>).
+                Document <code>HUB_RATE_LIMIT</code> in the README table.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t1s4" /><span class="label"
+                ><strong>Run it and watch it pass</strong>, then
+                <code
+                  >moonx hub:test -- test/sign-in.test.ts
+                  test/rate-limit.test.ts</code
+                >
+                to show sign-in still works with the limit off.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t1s5" /><span class="label"
+                ><strong>Commit</strong>:
+                <code
+                  >feat(hub): count sign-in attempts in one Durable Object per
+                  address across every isolate</code
+                ></span
+              >
+            </li>
+          </ol>
+        </section>
+
+        <h3>Task 2: Reproduce the 15,000-file stall and profile it</h3>
+        <section class="task">
+          <p class="files">
+            Create <code>docs/thadhub-scale-verification.md</code> · Modify
+            <code>ee/hub/test/perf/measure.ts</code> (only to add
+            <code>PERF_ONLY=migrate</code>, committed before the run)
+          </p>
+          <dl class="io">
+            <dt>Produces</dt>
+            <dd>
+              A section "Stall at 15,000 files" in the verification record: what
+              the run did, workerd's CPU and RSS over time, the profile's top
+              frames or heap trend, and whether the hypothesis (the tenant
+              object restarts and reloads all evidence) held. No product code.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t2s1" /><span class="label"
+                ><strong>Add <code>PERF_ONLY=migrate</code></strong> to
+                <code>measure.ts</code> so it stops after migration and prints
+                each step's time. Commit:
+                <code>test(hub): let the perf script stop after migration</code
+                >.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t2s2" /><span class="label"
+                ><strong>Run</strong>
+                <code
+                  >cd ee/hub &amp;&amp; PERF_FILES=15000 PERF_ONLY=migrate
+                  timeout 2700 bun test/perf/measure.ts</code
+                >
+                with workerd's inspector attached if Alchemy exposes one;
+                otherwise sample <code>ps -o pid,pcpu,rss</code> of workerd
+                every 10 s and capture the dev log. Stop after 15 minutes
+                without an upload batch finishing.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t2s3" /><span class="label"
+                ><strong>Clean up</strong>:
+                <code>ps -eo pid,args | grep -E 'alchemy|workerd|postgres'</code
+                >, kill by PID.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t2s4" /><span class="label"
+                ><strong>Record</strong> what was observed, with numbers, and
+                commit:
+                <code
+                  >docs(hub): record what the 15,000-file migration stall looks
+                  like under a profiler</code
+                >.</span
+              >
+            </li>
+          </ol>
+        </section>
+
+        <h3>Task 3: Split evidence checks into per-record and graph</h3>
+        <section class="task">
+          <p class="files">
+            Modify <code>packages/log/src/head.ts</code>,
+            <code>packages/migrate/src/evidence.ts</code>,
+            <code>packages/migrate/src/index.ts</code> · Test
+            <code>packages/log/test/head.test.ts</code>,
+            <code>packages/migrate/test/evidence-parts.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Produces</dt>
+            <dd>
+              <code
+                >verifyHeadSnapshot(head, operations, options?: { readonly
+                opsVerified?: boolean })</code
+              >: with <code>opsVerified: true</code> it skips
+              <code>verifyOp</code> and still checks structure and the
+              snapshot.<br />
+              <code
+                >interface ObjectRef { readonly id: string; readonly
+                plaintext_id: string }</code
+              ><br />
+              <code
+                >interface EvidenceGraph extends Omit&lt;Evidence, 'objects'&gt;
+                { readonly objects: readonly ObjectRef[] }</code
+              ><br />
+              <code>checkRecord(record: EvidenceRecord): void</code>: every
+              signature and address check one record allows (ops via
+              <code>verifyOp</code>, heads, caps, provenance, vetoes, reviews,
+              symbol ops, object addressing). Throws
+              <code>invalid_evidence</code>.<br />
+              <code
+                >checkGraph(graph: EvidenceGraph, consent: Consent):
+                VerifiedEvidence</code
+              >: chains, closure, unreferenced and duplicate checks, history
+              against the consent. Assumes <code>checkRecord</code> passed on
+              every record; verifies no signature.<br />
+              <code>graphOf(evidence: Evidence): EvidenceGraph</code>.
+              <code>verifyEvidence</code> becomes <code>checkRecord</code> on
+              each of <code>evidenceRecords(evidence)</code> then
+              <code>checkGraph(graphOf(evidence), consent)</code>, same results
+              as today.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t3s1" /><span class="label"
+                ><strong>Write the failing tests</strong>:
+                <code
+                  >verifyHeadSnapshot skips op signatures when told they were
+                  verified</code
+                >
+                (a tampered op signature passes with the flag, fails without
+                it);
+                <code>checkRecord refuses an op whose signature fails</code>;
+                <code
+                  >checkRecord refuses an object not addressed by its
+                  ciphertext</code
+                >;
+                <code
+                  >checkGraph refuses an operation no pinned head reaches</code
+                >;
+                <code
+                  >checkGraph over graphOf(evidence) equals
+                  verifyEvidence(evidence)</code
+                >
+                using the <code>Author</code> helper's two-version
+                repository.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t3s2" /><span class="label"
+                ><strong>Run them and watch them fail</strong>:
+                <code>moonx log:test</code> and
+                <code>moonx migrate:test -- test/evidence-parts.test.ts</code
+                >.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t3s3" /><span class="label"
+                ><strong>Implement</strong> the split. Keep error messages as
+                they are today.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t3s4" /><span class="label"
+                ><strong>Run</strong> <code>moonx log:test migrate:test</code>;
+                every existing test passes unchanged.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t3s5" /><span class="label"
+                ><strong>Commit</strong>:
+                <code
+                  >refactor(migrate): check evidence one record at a time and
+                  the graph once</code
+                ></span
+              >
+            </li>
+          </ol>
+        </section>
+
+        <h3>Task 4: Evidence in parts and a stored summary</h3>
+        <section class="task">
+          <p class="files">
+            Modify <code>packages/migrate/src/migrator.ts</code>,
+            <code>packages/migrate/src/index.ts</code> · Create
+            <code>packages/migrate/src/summary.ts</code> · Test
+            <code>packages/migrate/test/bounded.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>checkRecord</code>, <code>checkGraph</code>,
+              <code>ObjectRef</code> from task 3.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              <code>MigrationPhase</code> gains <code>'receiving'</code>, before
+              <code>'importing'</code>; rollback accepts it.<br />
+              <code
+                >openEvidence(authorization: Authorization, token: string):
+                Promise&lt;{ consent: string; received: number }&gt;</code
+              >
+              (edit): the consent checks <code>begin</code> runs today, records
+              the consent and moves to <code>receiving</code>. Idempotent for
+              the same consent.<br />
+              <code
+                >addEvidence(authorization: Authorization, records: readonly
+                EvidenceRecord[]): Promise&lt;{ consent: string; received:
+                number }&gt;</code
+              >
+              (edit): <code>checkRecord</code> on each, stores it, marks its key
+              as received under the consent. A part with one bad record stores
+              nothing.<br />
+              <code
+                >finishEvidence(authorization: Authorization):
+                Promise&lt;Progress&gt;</code
+              >
+              (edit): reads the received records without ciphertext (object
+              records stored with a separate small
+              <code>ObjectRef</code> entry), runs <code>checkGraph</code>,
+              writes the summary and index, moves to
+              <code>importing</code>.<br />
+              Summary (in <code>summary.ts</code>): a meta record (views with
+              chain ids, version count, file count, evidence digest), the sorted
+              files in chunks of 2,000 entries, and one history record per view
+              and version (revision and entries).
+              <code>missing(authorization, limit?: number)</code> returns at
+              most <code>limit</code> refs.
+              <code>begin(authorization, token, evidence)</code> stays as a
+              convenience that calls the three in turn.<br />
+              After <code>finishEvidence</code>, <code>missing</code>,
+              <code>put</code>, <code>status</code> and the owner check read
+              only the meta, one file chunk or the stored consent.
+              <code>#load</code> remains only for <code>export</code>. A
+              migration in <code>importing</code> or
+              <code>verified</code> without a summary is refused with
+              <code>wrong_state</code> and the message
+              <code
+                >This migration began on an older hub. Roll it back and start
+                again.</code
+              >
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t4s1" /><span class="label"
+                ><strong>Write the failing tests</strong> in
+                <code>bounded.test.ts</code>:
+                <code
+                  >evidence sent in parts of 50 migrates to the same report
+                  digest as begin</code
+                >;
+                <code
+                  >after finishEvidence, missing and put read no evidence
+                  record</code
+                >
+                (a counting backend proxy sees no <code>get</code> under
+                <code>migrate/…/evidence/</code>);
+                <code
+                  >a part with a forged op is refused and nothing from it is
+                  stored</code
+                >;
+                <code
+                  >finishEvidence refuses when an op the graph needs never
+                  arrived</code
+                >;
+                <code>evidence parts resume after the migrator is reopened</code
+                >;
+                <code
+                  >an importing migration without a summary asks to roll back
+                  and start again</code
+                >;
+                <code
+                  >rolling back a cut-over repository reads only the
+                  consent</code
+                >.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t4s2" /><span class="label"
+                ><strong>Run and watch them fail</strong>:
+                <code>moonx migrate:test -- test/bounded.test.ts</code>.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t4s3" /><span class="label"
+                ><strong>Implement</strong>. File membership for
+                <code>put</code> is a lookup in the one chunk whose range holds
+                the path.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t4s4" /><span class="label"
+                ><strong>Run</strong> <code>moonx migrate:test</code>; all pass,
+                including <code>migration.test.ts</code> and
+                <code>versions.test.ts</code> unchanged.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t4s5" /><span class="label"
+                ><strong>Commit</strong>:
+                <code
+                  >feat(migrate): take evidence in parts and work from a stored
+                  summary after it is checked</code
+                ></span
+              >
+            </li>
+          </ol>
+        </section>
+
+        <h3>Task 5: Batched uploads and verify in slices</h3>
+        <section class="task">
+          <p class="files">
+            Modify <code>packages/migrate/src/migrator.ts</code>,
+            <code>packages/migrate/src/source.ts</code> · Test
+            <code>packages/migrate/test/bounded.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Produces</dt>
+            <dd>
+              <code
+                >putMany(authorization: Authorization, files: readonly
+                FileUpload[]): Promise&lt;{ stored: number; present: number
+                }&gt;</code
+              >; <code>put</code> calls it with one file.<br />
+              <code
+                >type VerifyProgress = { readonly done: false; readonly checked:
+                number; readonly total: number } | { readonly done: true;
+                readonly report: Report }</code
+              ><br />
+              <code
+                >verifyNext(authorization: Authorization, limit: number):
+                Promise&lt;VerifyProgress&gt;</code
+              >
+              (read): opens and hashes the next <code>limit</code> files after a
+              stored cursor, stores their sizes, and on the last slice checks
+              the stored record keys against the index digest, builds the report
+              and moves to <code>verified</code>.
+              <code>verify(authorization)</code> loops
+              <code>verifyNext</code> with limit 500.<br />
+              <code>MigrationTarget</code> gains <code>putMany</code> and
+              <code>missing(limit?)</code>; <code>transferTo</code> sends
+              batches of at most 200 files or 8 MiB.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t5s1" /><span class="label"
+                ><strong>Write the failing tests</strong>:
+                <code>putMany stores a batch and reports present ones</code>;
+                <code
+                  >putMany refuses the whole batch when one file does not hash
+                  to its content id</code
+                >;
+                <code
+                  >verify in slices of 7 builds the same report as one
+                  call</code
+                >; <code>a verify slice opens at most its limit</code>;
+                <code
+                  >verify resumes from its cursor after the migrator is
+                  reopened</code
+                >;
+                <code
+                  >verify still refuses with incomplete while files are
+                  missing</code
+                >.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t5s2" /><span class="label"
+                ><strong>Run and watch them fail</strong>:
+                <code>moonx migrate:test -- test/bounded.test.ts</code>.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t5s3" /><span class="label"
+                ><strong>Implement.</strong></span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t5s4" /><span class="label"
+                ><strong>Run</strong> <code>moonx migrate:test</code>; all
+                pass.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t5s5" /><span class="label"
+                ><strong>Commit</strong>:
+                <code
+                  >feat(migrate): upload files in batches and verify a migration
+                  a slice at a time</code
+                ></span
+              >
+            </li>
+          </ol>
+        </section>
+
+        <h3>Task 6: Patches built during migration</h3>
+        <section class="task">
+          <p class="files">
+            Create <code>packages/migrate/src/patch.ts</code>,
+            <code>packages/migrate/test/patch.test.ts</code> · Modify
+            <code>packages/migrate/src/migrator.ts</code>,
+            <code>packages/migrate/src/index.ts</code>,
+            <code>packages/migrate/package.json</code>, root
+            <code>package.json</code> (catalog <code>"diff": "9.0.0"</code>)
+          </p>
+          <dl class="io">
+            <dt>Produces</dt>
+            <dd>
+              <code
+                >interface FilePatch { readonly path: string; readonly kind:
+                'added' | 'deleted' | 'modified'; readonly binary: boolean;
+                readonly text: string | null }</code
+              ><br />
+              <code
+                >patchFor(path: string, before: Uint8Array | null, after:
+                Uint8Array | null): FilePatch</code
+              >: one file in git patch format (<code>diff --git a/p b/p</code>,
+              <code>---</code>/<code>+++</code> with <code>/dev/null</code> for
+              an absent side, hunks with 3 lines of context) from
+              <code>structuredPatch</code> with
+              <code>maxEditLength: PATCH_MAX_EDIT_LENGTH</code> (4,000). Past
+              the cap, one hunk that deletes every old line and adds every new
+              one. Binary (NUL in the first 8 KiB of either side):
+              <code>text: null</code>.<br />
+              <code
+                >patches(read: Authorization, edit: Authorization, limit:
+                number): Promise&lt;{ done: boolean; built: number; total:
+                number }&gt;</code
+              >: after uploads, for the next <code>limit</code> (version,
+              changed path) pairs from the stored history, opens both sides
+              through custody (read), seals <code>patchFor</code>'s result under
+              the path (edit) at
+              <code
+                >trusted/&lt;tenant&gt;/&lt;repo&gt;/patch/&lt;view&gt;/&lt;version&gt;/&lt;path
+                digest&gt;</code
+              >, and keeps a cursor.<br />
+              <code
+                >patchesAt(read: Authorization, view: string, version: number,
+                paths: readonly string[]): Promise&lt;(FilePatch |
+                null)[]&gt;</code
+              >: null where no patch is stored.<br />
+              <code>verifyNext</code> refuses with <code>incomplete</code> and
+              <code>patches are not built yet</code> until
+              <code>patches</code> reports done.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t6s1" /><span class="label"
+                ><strong>Write the failing tests</strong>:
+                <pre><code>test('patchFor writes one hunk with three lines of context', () =&gt; {
+  const before = lines(10), after = lines(10).replace('line 5\n', 'five\n');
+  expect(patchFor('a.ts', utf8(before), utf8(after)).text).toBe(
+    'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -2,7 +2,7 @@\n line 2\n line 3\n line 4\n-line 5\n+five\n line 6\n line 7\n line 8\n');
+});
+test('a full rewrite of 100,000 lines becomes one deletion and one addition within 1 s', ...);
+test('an added file diffs against /dev/null', ...);
+test('a binary file has no text', ...);</code></pre>
+                plus
+                <code
+                  >patches builds one sealed patch per changed file per
+                  version</code
+                >, <code>patches resumes from its cursor</code>,
+                <code>patchesAt refuses a path outside the read grant</code>,
+                <code>verify refuses until patches are done</code>.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t6s2" /><span class="label"
+                ><strong>Run and watch them fail</strong>:
+                <code>moonx migrate:test -- test/patch.test.ts</code>.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t6s3" /><span class="label"
+                ><strong>Implement</strong>; add <code>diff</code> to the
+                catalog and to <code>packages/migrate</code> as
+                <code>catalog:</code>; <code>bun install</code>.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t6s4" /><span class="label"
+                ><strong>Run</strong>
+                <code>moonx migrate:test migrate:typecheck</code>; all pass.
+                Update the in-process helpers so existing tests call
+                <code>patches</code> before <code>verify</code>.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t6s5" /><span class="label"
+                ><strong>Commit</strong>:
+                <code
+                  >feat(migrate): build and seal each version's patches during
+                  migration</code
+                ></span
+              >
+            </li>
+          </ol>
+        </section>
+
+        <h3>Task 7: The hub serves the new steps and refuses the old ones</h3>
+        <section class="task">
+          <p class="files">
+            Modify <code>ee/hub/src/trusted/tenant-object.ts</code>,
+            <code>ee/hub/src/server/machine.ts</code>,
+            <code
+              >ee/hub/src/routes/api/trusted/$org/$repo/migrate/$step.ts</code
+            >
+            · Test <code>ee/hub/test/trusted-routes.test.ts</code>,
+            <code>ee/hub/test/migration-recovery.test.ts</code>,
+            <code>ee/hub/test/support/source.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>Tasks 4 to 6.</dd>
+            <dt>Produces</dt>
+            <dd>
+              Steps: <code>open</code>, <code>evidence</code>,
+              <code>finish</code>, <code>missing</code> (query
+              <code>limit</code>), <code>upload</code>,
+              <code>patches</code> (query <code>limit</code>),
+              <code>verify</code> (query <code>limit</code>, answers
+              <code>VerifyProgress</code>), <code>cutover</code>,
+              <code>rollback</code>, <code>status</code>. Scopes:
+              <code>verify</code> and <code>status</code> read,
+              <code>cutover</code> and <code>rollback</code> integrate, the rest
+              edit.<br />
+              <code>evidence</code> and <code>upload</code> bodies are streamed
+              to the tenant object and bounded at 32 MiB (413 above).
+              <code>upload</code> frames files as an encoded record list of
+              <code>{ path, contentId, bytes }</code>.<br />
+              <code>patches</code> carries the usual edit proof plus a read
+              proof for the same token in the body record
+              <code>{ read: { action, proof } }</code>; the tenant object
+              authorizes both.<br />
+              <code>begin</code> and <code>put</code> answer 410
+              <code>{ code: 'cli_too_old', message: … }</code> with the exact
+              message in the global constraints.<br />
+              Tenant object RPC: <code>migrateOpen</code>,
+              <code>migrateEvidence</code>, <code>migrateFinish</code>,
+              <code>migrateMissing</code>, <code>migrateUpload</code>,
+              <code>migratePatches</code>, <code>migrateVerify</code>, and
+              <code>patchesAt(signed, view, version, paths)</code>.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t7s1" /><span class="label"
+                ><strong>Write the failing tests</strong>:
+                <code>the old begin step answers 410 cli_too_old</code>;
+                <code
+                  >a migration through open, evidence parts, finish, upload,
+                  patches, verify and cutover reaches cutover</code
+                >;
+                <code>an evidence part over 32 MiB is refused with 413</code>;
+                <code>patches without a read proof is refused</code>; and the
+                recovery tests reworked so a migration killed in each step
+                finishes on the next run.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t7s2" /><span class="label"
+                ><strong>Run and watch them fail</strong>:
+                <code
+                  >moonx hub:test -- test/trusted-routes.test.ts
+                  test/migration-recovery.test.ts</code
+                >.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t7s3" /><span class="label"
+                ><strong>Implement.</strong></span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t7s4" /><span class="label"
+                ><strong>Run</strong> those two files, then
+                <code>moonx hub:test hub:typecheck</code>.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t7s5" /><span class="label"
+                ><strong>Commit</strong>:
+                <code
+                  >feat(hub)!: migrate in bounded steps and refuse steps from
+                  older CLIs</code
+                >
+                with a <code>BREAKING CHANGE:</code> footer naming
+                0.1.13-alpha.</span
+              >
+            </li>
+          </ol>
+        </section>
+
+        <h3>Task 8: The CLI drives the new steps and reads large sources</h3>
+        <section class="task">
+          <p class="files">
+            Modify <code>packages/cli/src/hub-client.ts</code>,
+            <code>packages/cli/src/hub.ts</code>,
+            <code>packages/migrate/src/source.ts</code> · Test
+            <code>packages/cli/test/hub.test.ts</code>,
+            <code>ee/hub/test/e2e/matrix.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Produces</dt>
+            <dd>
+              <code>HubMigration</code> methods <code>open(consent)</code>,
+              <code>evidence(records)</code>, <code>finish()</code>,
+              <code>missing(limit?)</code>, <code>putMany(files)</code>,
+              <code>patches(limit)</code>, <code>verifyNext(limit)</code>,
+              <code>cutover(latest)</code>, <code>rollback()</code>,
+              <code>status()</code>; <code>begin</code> and
+              <code>put</code> removed.<br />
+              <code>thaddeus hub migrate</code> runs: open, evidence in parts of
+              at most 8 MiB, finish, uploads, patches (limit 200), verify (limit
+              500), cutover, printing progress per step. Each step resumes.<br />
+              Reading a source of 15,000 files from a keyless server that closes
+              a request after 10 s without traffic succeeds;
+              <code>thaddeus serve</code>'s timeout is unchanged.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t8s1" /><span class="label"
+                ><strong>Reproduce the read failure</strong>: a script under
+                <code>.agents/ignore/</code> publishes 15,000 files to
+                <code>thaddeus serve</code> from the compiled CLI over HTTP,
+                then calls <code>Source.read</code>. Expect "The socket
+                connection was closed unexpectedly". Record which request it
+                was.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t8s2" /><span class="label"
+                ><strong>Write the failing tests</strong>:
+                <code
+                  >hub migrate runs every step and prints progress for
+                  each</code
+                >
+                in <code>hub.test.ts</code>; the end-to-end matrix's migration
+                case with the compiled CLI.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t8s3" /><span class="label"
+                ><strong>Implement</strong> the client and the loop; fix the
+                source read on the client side (smaller requests) so the script
+                from step 1 passes.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t8s4" /><span class="label"
+                ><strong>Run</strong> <code>CI= moon run cli:compile</code>,
+                <code>moonx cli:test hub:test</code>, and the step-1 script; all
+                pass.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t8s5" /><span class="label"
+                ><strong>Commit</strong>:
+                <code
+                  >feat(cli): drive the hub's bounded migration steps and read
+                  large sources in smaller requests</code
+                ></span
+              >
+            </li>
+          </ol>
+        </section>
+
+        <h3>Task 9: Measure the migration and open pull request A</h3>
+        <section class="task">
+          <p class="files">
+            Modify <code>docs/thadhub-scale-verification.md</code>,
+            <code>ee/hub/README.md</code>, <code>CHANGELOG.md</code>
+          </p>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t9s1" /><span class="label"
+                ><strong>Run</strong>
+                <code
+                  >PERF_FILES=15000 PERF_ONLY=migrate bun
+                  test/perf/measure.ts</code
+                >
+                on the committed tree; record total time (target under 10
+                minutes), each step's time, the largest request body and
+                workerd's peak RSS.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t9s2" /><span class="label"
+                ><strong
+                  >Run the whole migration through the compiled CLI</strong
+                >
+                against <code>thaddeus serve</code> holding the same 15,000-file
+                repository; record it.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t9s3" /><span class="label"
+                ><strong>Write up</strong> the record, the README's migration
+                notes and a changelog entry; commit
+                <code
+                  >docs(hub): record the bounded migration and the shared
+                  sign-in limit</code
+                >.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t9s4" /><span class="label"
+                ><strong>Review, file, babysit, merge</strong>: the
+                <code>sol-loop</code>, <code>file-pr</code> and
+                <code>babysit-pr</code> skills; after merge, run #253's
+                40-request sign-in probe against hub.thaddeus.run and record the
+                counts.</span
+              >
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Pull request B: viewer</h2>
+
+        <h3>Task 10: Measure on a production build</h3>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/test/support/prod.ts</code> · Modify
+            <code>ee/hub/test/perf/measure.ts</code>,
+            <code>ee/hub/moon.yml</code>
+          </p>
+          <dl class="io">
+            <dt>Produces</dt>
+            <dd>
+              <code>startProd(options?): Promise&lt;Dev&gt;</code>, the same
+              shape as <code>startDev</code>, serving Vite's production build of
+              the Worker and client in workerd with local Postgres, Durable
+              Object and R2 storage. <code>measure.ts</code> takes
+              <code>PERF_BUILD=prod</code> (default) or <code>dev</code>, and
+              <code>PERF_CHANGE_LINES</code> for the change size.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t10s1" /><span class="label"
+                ><strong>Write the check</strong> in <code>measure.ts</code>:
+                the page's main script is a hashed asset from
+                <code>dist/client</code> and React runs in production mode; the
+                run aborts otherwise.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t10s2" /><span class="label"
+                ><strong>Implement <code>startProd</code></strong
+                >.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t10s3" /><span class="label"
+                ><strong>Commit, then run the baseline</strong> at 1,000 files
+                with the 100,000-line file and the 200-file change; record both
+                numbers next to #253's development-build numbers.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t10s4" /><span class="label"
+                ><strong>Commit</strong>:
+                <code
+                  >test(hub): measure pages on a production build</code
+                ></span
+              >
+            </li>
+          </ol>
+        </section>
+
+        <h3>Task 11: Worker pool and an early fetch on the file page</h3>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/components/worker-pool.tsx</code> · Modify
+            <code>ee/hub/src/routes/__root.tsx</code> or <code>_app.tsx</code>,
+            <code>ee/hub/src/components/file-view.tsx</code>,
+            <code>ee/hub/src/routes/_app/$org/$repo/tree.$.tsx</code> · Test
+            <code>ee/hub/test/repo-pages.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Produces</dt>
+            <dd>
+              <code>HighlightPool</code>: a client-only
+              <code>WorkerPoolContextProvider</code> with
+              <code>preferredHighlighter: 'highlights'</code> and the app's
+              themes, using <code>@pierre/diffs/worker/worker.js</code> through
+              Vite's worker import. Used by both pages.<br />
+              A file over 256 KiB starts its raw fetch before hydration, and
+              <code>FileView</code> takes the pending text instead of fetching
+              after mount.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t11s1" /><span class="label"
+                ><strong>Write the failing test</strong>:
+                <code>the file page highlights in a worker</code> (Playwright: a
+                <code>Worker</code> is created for the pool and the first line
+                has token colours) and
+                <code>a large file's raw request starts before hydration</code>
+                (its request starts before the root's hydrated mark).</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t11s2" /><span class="label"
+                ><strong>Run and watch it fail</strong>:
+                <code>moonx hub:test -- test/repo-pages.test.ts</code>.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t11s3" /><span class="label"
+                ><strong>Implement.</strong></span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t11s4" /><span class="label"
+                ><strong>Run</strong> the test, then <code>measure.ts</code> for
+                the file page; record the median of five against the 1.5 s and
+                200 ms targets.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t11s5" /><span class="label"
+                ><strong>Commit</strong>:
+                <code
+                  >perf(hub): highlight files in a worker pool and fetch large
+                  files before hydration</code
+                ></span
+              >
+            </li>
+          </ol>
+        </section>
+
+        <h3>Task 12: Change parts as streamed patches</h3>
+        <section class="task">
+          <p class="files">
+            Modify <code>ee/hub/src/server/repo.ts</code>,
+            <code>ee/hub/src/routes/api/changes/$org/$repo/$version.ts</code>,
+            <code>ee/hub/src/server/fns.ts</code>,
+            <code>ee/hub/src/trusted/tenant-object.ts</code> · Test
+            <code>ee/hub/test/change-parts.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>patchesAt</code>, <code>patchFor</code>,
+              <code>FilePatch</code>.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              Page data
+              <code>{ version, files: { path, kind }[], hidden, parts }</code>
+              with no text.
+              <code>GET /api/changes/:org/:repo/:version?part=n</code> streams
+              <code>application/x-ndjson</code>, one line per file:
+              <code>{ path, kind, binary, patch }</code>. Part 0 holds files up
+              to 256 KiB of patch text; later parts up to 16 MiB; a file larger
+              than that is alone in its part. Part boundaries come from the
+              stored patch sizes. Each part is authorized for exactly its paths.
+              A version without stored patches computes them per part with
+              <code>patchFor</code> from <code>readAt</code>, keeping today's 8
+              MiB budget.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t12s1" /><span class="label"
+                ><strong>Write the failing tests</strong>:
+                <code>a part streams one line per file with its patch</code>;
+                <code
+                  >a part never names a path outside the viewer's grant and the
+                  page reports the hidden count</code
+                >
+                (Bob with <code>src/**</code> only);
+                <code
+                  >a version migrated without patches still serves parts</code
+                >; <code>a 20 MiB patch is alone in its part</code>;
+                <code
+                  >Pierre parses each line's patch back into the file's
+                  hunks</code
+                >
+                (<code>processFile</code> on the output).</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t12s2" /><span class="label"
+                ><strong>Run and watch them fail</strong>:
+                <code>moonx hub:test -- test/change-parts.test.ts</code>.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t12s3" /><span class="label"
+                ><strong>Implement</strong>; the tenant object returns patches
+                as a <code>ReadableStream</code>.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t12s4" /><span class="label"
+                ><strong>Run</strong>
+                <code
+                  >moonx hub:test -- test/change-parts.test.ts
+                  test/repo-pages.test.ts</code
+                >.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t12s5" /><span class="label"
+                ><strong>Commit</strong>:
+                <code
+                  >feat(hub): serve a change as streamed parts of stored
+                  patches</code
+                ></span
+              >
+            </li>
+          </ol>
+        </section>
+
+        <h3>Task 13: The change page on one CodeView</h3>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/components/change-stream.ts</code> · Modify
+            <code>ee/hub/src/components/change-view.tsx</code>,
+            <code>ee/hub/src/routes/_app/$org/$repo/changes.$version.tsx</code>
+            · Test <code>ee/hub/test/repo-pages.test.ts</code>,
+            <code>ee/hub/test/change-stream.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Produces</dt>
+            <dd>
+              <code
+                >readParts(body: ReadableStream&lt;Uint8Array&gt;, onFile:
+                (file: { path: string; kind: string; binary: boolean; patch:
+                string | null }) =&gt; void): Promise&lt;void&gt;</code
+              >, which calls <code>onFile</code> as each line completes.<br />
+              <code>ChangeView</code> holds one <code>CodeView</code> fed by
+              <code>addItems</code> with <code>processFile</code> results;
+              requests the next part when the viewer is within two screens of
+              the loaded end and keeps one part prefetched; expands context with
+              <code>loadDiffFiles</code> through the raw route at both versions;
+              keeps the split and stacked toggle and the tree's open-a-file
+              behaviour.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t13s1" /><span class="label"
+                ><strong>Write the failing tests</strong>:
+                <code
+                  >readParts calls onFile once per line even when a line spans
+                  chunks</code
+                >; in the browser:
+                <code
+                  >the first changed line is on screen and highlighted before
+                  the part finishes</code
+                >, <code>scrolling to the end loads the next part</code>,
+                <code
+                  >opening a file from the tree loads the parts up to it</code
+                >,
+                <code>expanding context shows the unchanged lines</code>.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t13s2" /><span class="label"
+                ><strong>Run and watch them fail</strong>.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t13s3" /><span class="label"
+                ><strong>Implement.</strong></span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t13s4" /><span class="label"
+                ><strong>Run</strong>
+                <code>moonx hub:test hub:typecheck</code>.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t13s5" /><span class="label"
+                ><strong>Commit</strong>:
+                <code
+                  >perf(hub): render a change in one CodeView that streams parts
+                  and highlights in workers</code
+                ></span
+              >
+            </li>
+          </ol>
+        </section>
+
+        <h3>Task 14: Measure 1M and 10M lines and open pull request B</h3>
+        <section class="task">
+          <p class="files">
+            Modify <code>ee/hub/test/perf/measure.ts</code>,
+            <code>ee/hub/src/server/test-hooks.ts</code>,
+            <code>docs/thadhub-scale-verification.md</code>,
+            <code>ee/hub/README.md</code>, <code>CHANGELOG.md</code>
+          </p>
+          <dl class="io">
+            <dt>Produces</dt>
+            <dd>
+              A test hook <code>/__test/seed-patches/:org</code> (test stages
+              only) that, for one version of a migrated repository, replaces
+              each changed file's stored patch with <code>patchFor</code> over
+              generated before and after texts of a given line count, sealed
+              through custody.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t14s1" /><span class="label"
+                ><strong>1M lines through the real path</strong>:
+                <code>PERF_CHANGE_LINES=1000000</code> (400 files rewriting
+                1,250 lines each); record first line, next part and the end of
+                the change.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t14s2" /><span class="label"
+                ><strong>10M lines seeded</strong>: migrate a 2,000-file change
+                for real, then seed 2,500-line rewrites per file through the
+                hook; record the same three numbers and the tab's peak memory.
+                Say in the record which run was seeded. If the host runs out of
+                memory, record that and what ran.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t14s3" /><span class="label"
+                ><strong>Write up</strong> the record, README and changelog;
+                commit
+                <code
+                  >docs(hub): record the file and change page measurements on a
+                  production build</code
+                >.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="t14s4" /><span class="label"
+                ><strong>Review, file, babysit, merge</strong> with
+                <code>sol-loop</code>, <code>file-pr</code> and
+                <code>babysit-pr</code>.</span
+              >
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <p class="progress">
+        <b><span id="done">0</span></b> of <span id="total">0</span> steps
+        complete
+      </p>
+    </div>
+    <script>
+      // Progress counter. Inline only — external script src is rejected by postplan.
+      var boxes = document.querySelectorAll('ol.steps input[type=checkbox]');
+      var doneEl = document.getElementById('done');
+      document.getElementById('total').textContent = String(boxes.length);
+      function refresh() {
+        var n = 0;
+        boxes.forEach(function (b) {
+          if (b.checked) n++;
+        });
+        doneEl.textContent = String(n);
+      }
+      boxes.forEach(function (b) {
+        b.addEventListener('change', refresh);
+      });
+      refresh();
+    </script>
+  </body>
+</html>
