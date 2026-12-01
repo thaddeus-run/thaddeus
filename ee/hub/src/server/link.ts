@@ -362,25 +362,27 @@ export async function removeLinkedKey(
     .where(and(eq(linkedKeys.did, did), eq(linkedKeys.userId, userId)));
   if (row === undefined) throw new HubError(404, 'not_found', 'not found');
   const mine = await db()
-    .select({ org: members.org, admin: members.admin })
+    .select({ orgId: members.orgId, admin: members.admin })
     .from(members)
     .where(eq(members.userId, userId));
-  const signers: { org: string; adminId: string }[] = [];
-  for (const { org, admin } of mine) {
+  const signers: { orgId: string; adminId: string }[] = [];
+  for (const { orgId, admin } of mine) {
     const [anyAdmin] = admin
       ? [{ userId }]
       : await db()
           .select({ userId: members.userId })
           .from(members)
-          .where(and(eq(members.org, org), eq(members.admin, true)));
-    if (anyAdmin !== undefined) signers.push({ org, adminId: anyAdmin.userId });
+          .where(and(eq(members.orgId, orgId), eq(members.admin, true)));
+    if (anyAdmin !== undefined) {
+      signers.push({ orgId, adminId: anyAdmin.userId });
+    }
   }
-  for (const { org, adminId } of signers) {
+  for (const { orgId, adminId } of signers) {
     const actor = await webKeyOf(adminId);
-    const tenant = tenantOf(hubEnv(), org);
+    const tenant = tenantOf(hubEnv(), orgId);
     const request = {
       service: await tenant.did(),
-      tenant: org,
+      tenant: orgId,
       actor: actor.did,
       target: { did },
     };
@@ -388,7 +390,9 @@ export async function removeLinkedKey(
   }
   await db().delete(linkedKeys).where(eq(linkedKeys.did, did));
   try {
-    for (const { org, adminId } of signers) await syncPolicy(org, adminId);
+    for (const { orgId, adminId } of signers) {
+      await syncPolicy(orgId, adminId);
+    }
   } catch (error) {
     await db().insert(linkedKeys).values(row).onConflictDoNothing();
     throw error;

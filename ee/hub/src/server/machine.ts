@@ -11,9 +11,9 @@ import { and, eq, isNotNull, isNull, or } from 'drizzle-orm';
 
 import { type Outcome, type Signed, tenantOf } from '../trusted/client';
 import { db, hubEnv } from './context';
-import { linkedKeys, members, organizations, repositories } from './db/schema';
+import { linkedKeys, members, repositories } from './db/schema';
 import { errorResponse, HubError, logUnexpected } from './errors';
-import { refreshCredentials, syncPolicy } from './orgs';
+import { findOrg, refreshCredentials, syncPolicy } from './orgs';
 import {
   boundedBody,
   PREPARE_DOMAIN,
@@ -98,14 +98,13 @@ function isObject(value: unknown): value is object {
   return typeof value === 'object' && value !== null;
 }
 
-// Refuses a name that is not an organization before anything reaches a
-// tenant object, so a request cannot make Cloudflare create one.
-async function requireOrg(org: string): Promise<void> {
-  const [row] = await db()
-    .select({ handle: organizations.handle })
-    .from(organizations)
-    .where(eq(organizations.handle, org));
-  if (row === undefined) throw new HubError(404, 'not_found', 'not found');
+// The tenant ID of the organization with this handle. A name that is not an
+// organization is refused before anything reaches a tenant object, so a
+// request cannot make Cloudflare create one.
+async function requireOrg(handle: string): Promise<string> {
+  const found = await findOrg(handle);
+  if (found === null) throw new HubError(404, 'not_found', 'not found');
+  return found.id;
 }
 
 /** Runs one machine route and turns a HubError into its response. */
@@ -123,17 +122,20 @@ export async function machineRoute(
 
 /** POST /api/trusted/:org/issue: a credential for a signed issue request. */
 export async function issueForMachine(
-  org: string,
+  handle: string,
   request: Request
 ): Promise<Response> {
-  await requireOrg(org);
+  const orgId = await requireOrg(handle);
   const body = decodeBody<{ request: IssueRequest; proof: Proof }>(
     await boundedBody(request, 1024 * 1024)
   );
   if (!isObject(body.request) || !isObject(body.proof)) {
     throw new HubError(400, 'malformed', 'the body needs request and proof');
   }
-  const outcome = await tenantOf(hubEnv(), org).issue(body.request, body.proof);
+  const outcome = await tenantOf(hubEnv(), orgId).issue(
+    body.request,
+    body.proof
+  );
   return answer(
     outcome.ok
       ? {
@@ -149,14 +151,14 @@ export async function issueForMachine(
 
 /** POST /api/trusted/:org/:repo/migrate/:step. */
 export async function migrateStep(
-  org: string,
+  handle: string,
   repo: string,
   step: string,
   request: Request
 ): Promise<Response> {
-  await requireOrg(org);
+  const orgId = await requireOrg(handle);
   if (!REPO.test(repo)) throw new HubError(404, 'not_found', 'not found');
-  if (step === 'prepare') return prepare(org, repo, request);
+  if (step === 'prepare') return prepare(handle, orgId, repo, request);
   const scope = STEPS[step];
   if (scope === undefined) throw new HubError(404, 'not_found', 'not found');
   const body = await boundedBody(
@@ -167,7 +169,7 @@ export async function migrateStep(
   const { token, proof } = signedHeaders(request);
   const action: Action = {
     scope,
-    tenant: org,
+    tenant: orgId,
     repo,
     paths: ['**'],
     digest: await requestDigest(
@@ -177,7 +179,7 @@ export async function migrateStep(
     ),
   };
   const signed: Signed = { token, action, proof };
-  const tenant = tenantOf(hubEnv(), org);
+  const tenant = tenantOf(hubEnv(), orgId);
   switch (step) {
     case 'begin':
       // As a stream: the evidence covers every file of every version, and
@@ -208,14 +210,16 @@ export async function migrateStep(
         await db()
           .update(repositories)
           .set({ cutoverAt: new Date(), withdrawnAt: null })
-          .where(and(eq(repositories.org, org), eq(repositories.name, repo)));
+          .where(
+            and(eq(repositories.orgId, orgId), eq(repositories.name, repo))
+          );
       }
       return answer(outcome);
     }
     case 'rollback': {
       const outcome = await tenant.migrateRollback(signed);
       const isRepo = and(
-        eq(repositories.org, org),
+        eq(repositories.orgId, orgId),
         eq(repositories.name, repo)
       );
       if (outcome.ok && outcome.value === null) {
@@ -250,10 +254,12 @@ interface PrepareBody {
  * linked to an admin of the organization. For that admin the repository gets
  * all five scopes over every path, so the credential the machine asks for
  * next fits the tenant policy, and the repository is recorded with its
- * source. Answers with the service DID the consent must name.
+ * source. Answers with the service DID the consent must name. The body names
+ * the organization by `handle`; `orgId` is its tenant ID.
  */
 async function prepare(
-  org: string,
+  handle: string,
+  orgId: string,
   repo: string,
   request: Request
 ): Promise<Response> {
@@ -266,7 +272,7 @@ async function prepare(
   }
   if (
     !isObject(body) ||
-    body.org !== org ||
+    body.org !== handle ||
     body.repo !== repo ||
     typeof body.did !== 'string' ||
     typeof body.source?.server !== 'string' ||
@@ -316,7 +322,7 @@ async function prepare(
   const [member] = await db()
     .select()
     .from(members)
-    .where(and(eq(members.org, org), eq(members.userId, linked.userId)));
+    .where(and(eq(members.orgId, orgId), eq(members.userId, linked.userId)));
   if (member === undefined) throw new HubError(404, 'not_found', 'not found');
   if (!member.admin) {
     throw new HubError(
@@ -328,19 +334,23 @@ async function prepare(
   // A cutover whose own Postgres write failed leaves the row pending while
   // the tenant already serves the repository. Record it now, and answer as
   // for any repository already moved in.
-  const migration = await tenantOf(hubEnv(), org).migrationState(repo);
+  const migration = await tenantOf(hubEnv(), orgId).migrationState(repo);
   if (migration.ok && migration.value?.state === 'cutover') {
     await db()
       .update(repositories)
       .set({ cutoverAt: new Date(migration.value.at), withdrawnAt: null })
       .where(
         and(
-          eq(repositories.org, org),
+          eq(repositories.orgId, orgId),
           eq(repositories.name, repo),
           isNull(repositories.cutoverAt)
         )
       );
-    throw new HubError(409, 'exists', `${org}/${repo} is already in ThadHub`);
+    throw new HubError(
+      409,
+      'exists',
+      `${handle}/${repo} is already in ThadHub`
+    );
   }
   // Records the repository and its source in one statement. An existing row
   // is taken over only by its own source, when it was withdrawn or is an
@@ -352,14 +362,14 @@ async function prepare(
   const reserved = await db()
     .insert(repositories)
     .values({
-      org,
+      orgId,
       name: repo,
       sourceServer: body.source.server,
       sourceRepo: body.source.repo,
       createdBy: linked.userId,
     })
     .onConflictDoUpdate({
-      target: [repositories.org, repositories.name],
+      target: [repositories.orgId, repositories.name],
       set: {
         sourceServer: body.source.server,
         sourceRepo: body.source.repo,
@@ -377,16 +387,20 @@ async function prepare(
     const [existing] = await db()
       .select()
       .from(repositories)
-      .where(and(eq(repositories.org, org), eq(repositories.name, repo)));
+      .where(and(eq(repositories.orgId, orgId), eq(repositories.name, repo)));
     if (existing?.withdrawnAt != null) {
       throw new HubError(
         409,
         'withdrawn',
-        `${org}/${repo} was moved in from ${existing.sourceServer} ${existing.sourceRepo} and withdrawn; only that source can use the name again`
+        `${handle}/${repo} was moved in from ${existing.sourceServer} ${existing.sourceRepo} and withdrawn; only that source can use the name again`
       );
     }
     if (existing?.cutoverAt != null) {
-      throw new HubError(409, 'exists', `${org}/${repo} is already in ThadHub`);
+      throw new HubError(
+        409,
+        'exists',
+        `${handle}/${repo} is already in ThadHub`
+      );
     }
     // An import still in progress keeps the source it started from; another
     // source has to wait until it is rolled back.
@@ -397,13 +411,16 @@ async function prepare(
     throw new HubError(
       409,
       'pending',
-      `${org}/${repo} is being moved in${from}`
+      `${handle}/${repo} is being moved in${from}`
     );
   }
   // The grants are read again under a row lock, so two prepares by one
   // admin at once each add their repository to what the other wrote.
   const full: Grant = { repo, scopes: ALL_SCOPES, paths: ['**'] };
-  const isMember = and(eq(members.org, org), eq(members.userId, linked.userId));
+  const isMember = and(
+    eq(members.orgId, orgId),
+    eq(members.userId, linked.userId)
+  );
   await db().transaction(async (tx) => {
     const [current] = await tx
       .select({ grants: members.grants, admin: members.admin })
@@ -424,8 +441,8 @@ async function prepare(
     ];
     await tx.update(members).set({ grants }).where(isMember);
   });
-  await syncPolicy(org, linked.userId);
+  await syncPolicy(orgId, linked.userId);
   // The admin's browsers hold credentials without the new repository.
-  await refreshCredentials(org, linked.userId);
-  return record({ service: await tenantOf(hubEnv(), org).did() });
+  await refreshCredentials(orgId, linked.userId);
+  return record({ service: await tenantOf(hubEnv(), orgId).did() });
 }

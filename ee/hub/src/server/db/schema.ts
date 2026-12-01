@@ -111,22 +111,28 @@ export const linkedKeys = pgTable(
   (t) => [index('linked_key_user_idx').on(t.userId)]
 );
 
-// An organization. Its handle is also the name of the tenant behind it.
+// An organization. Its id is the tenant ID, the name of the tenant behind it,
+// and never changes. Its handle is the name in every URL. An organization
+// made before tenant IDs existed has the handle it had then as its id.
 export const organizations = pgTable('organization', {
-  handle: text('handle').primaryKey(),
+  id: text('id').primaryKey(),
+  handle: text('handle').notNull().unique(),
   name: text('name').notNull(),
   createdBy: text('created_by').notNull(),
   createdAt: time('created_at').notNull().defaultNow(),
 });
+
+// The tables below name an organization by its tenant ID in a column called
+// `org`, the name it had when it held the handle.
 
 // Who belongs to an organization and what they may do. The tenant's policy is
 // derived from these rows after every change.
 export const members = pgTable(
   'member',
   {
-    org: text('org')
+    orgId: text('org')
       .notNull()
-      .references(() => organizations.handle, { onDelete: 'cascade' }),
+      .references(() => organizations.id, { onDelete: 'cascade' }),
     userId: text('user_id')
       .notNull()
       .references(() => user.id, { onDelete: 'cascade' }),
@@ -134,7 +140,7 @@ export const members = pgTable(
     grants: jsonb('grants').$type<Grant[]>().notNull().default([]),
   },
   (t) => [
-    primaryKey({ columns: [t.org, t.userId] }),
+    primaryKey({ columns: [t.orgId, t.userId] }),
     index('member_user_idx').on(t.userId),
   ]
 );
@@ -143,9 +149,9 @@ export const members = pgTable(
 export const repositories = pgTable(
   'repository',
   {
-    org: text('org')
+    orgId: text('org')
       .notNull()
-      .references(() => organizations.handle, { onDelete: 'cascade' }),
+      .references(() => organizations.id, { onDelete: 'cascade' }),
     name: text('name').notNull(),
     sourceServer: text('source_server').notNull(),
     sourceRepo: text('source_repo').notNull(),
@@ -156,7 +162,7 @@ export const repositories = pgTable(
     cutoverAt: time('cutover_at'),
     withdrawnAt: time('withdrawn_at'),
   },
-  (t) => [primaryKey({ columns: [t.org, t.name] })]
+  (t) => [primaryKey({ columns: [t.orgId, t.name] })]
 );
 
 // The session credential a web session holds for one organization's tenant.
@@ -165,12 +171,24 @@ export const sessionCredentials = pgTable(
   'session_credential',
   {
     sessionId: text('session_id').notNull(),
-    org: text('org').notNull(),
+    orgId: text('org')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
     token: text('token').notNull(),
     expiresAt: time('expires_at').notNull(),
   },
-  (t) => [primaryKey({ columns: [t.sessionId, t.org] })]
+  (t) => [primaryKey({ columns: [t.sessionId, t.orgId] })]
 );
+
+// A handle an organization used to have. It stays with that organization, so
+// no other organization can take it.
+export const retiredHandles = pgTable('retired_handle', {
+  handle: text('handle').primaryKey(),
+  orgId: text('org')
+    .notNull()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  retiredAt: time('retired_at').notNull().defaultNow(),
+});
 
 // One `thaddeus hub login` in progress. The device code is stored only as its
 // SHA-256, and a code works once within ten minutes.

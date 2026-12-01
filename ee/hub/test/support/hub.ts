@@ -11,10 +11,15 @@ export interface Policy {
   readonly changedBy: string | null;
 }
 
-/** The tenant policy behind an organization. */
-export async function policyOf(dev: Dev, org: string): Promise<Policy> {
-  const policy = value(await call<Outcome<Policy | null>>(dev, org, 'policy'));
-  if (policy === null) throw new Error(`${org} has no tenant`);
+/**
+ * The tenant policy behind an organization, by its tenant ID. An
+ * organization's ID is its handle until organizations get random IDs.
+ */
+export async function policyOf(dev: Dev, orgId: string): Promise<Policy> {
+  const policy = value(
+    await call<Outcome<Policy | null>>(dev, orgId, 'policy')
+  );
+  if (policy === null) throw new Error(`${orgId} has no tenant`);
   return policy;
 }
 

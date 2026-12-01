@@ -33,7 +33,11 @@ export function unwrap<T>(outcome: Outcome<T>): T {
   throw new TrustedError(outcome.code, outcome.message);
 }
 
-/** The RPC stub of the tenant object that backs one organization. */
-export function tenantOf(env: HubEnv, org: string) {
-  return env.TENANT.getByName(org);
+/**
+ * The RPC stub of the tenant object that backs one organization, named by
+ * the organization's tenant ID and never by its handle, so the object stays
+ * where it is when the handle changes.
+ */
+export function tenantOf(env: HubEnv, orgId: string) {
+  return env.TENANT.getByName(orgId);
 }

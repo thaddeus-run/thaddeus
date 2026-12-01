@@ -25,8 +25,8 @@ import { HubError, notFound } from './errors';
 import { derivePolicy, type MemberKeys, samePolicy } from './policy';
 import { webDidOf, webKeyOf } from './web-key';
 
-// An organization handle is the first part of every repository address and
-// the tenant's name, so it is short, lowercase and URL-safe.
+// An organization handle is the first part of every repository address, so
+// it is short, lowercase and URL-safe.
 export const HANDLE = /^[a-z0-9][a-z0-9-]{0,38}$/;
 // Handles that would shadow the app's own top-level routes.
 const RESERVED = new Set([
@@ -46,7 +46,31 @@ const RESERVED = new Set([
   'node_modules',
 ]);
 
+// An organization: its tenant ID, which never changes, and its current
+// handle.
+export interface Org {
+  readonly id: string;
+  readonly handle: string;
+  readonly name: string;
+}
+
+/** The organization whose current handle this is, or null. */
+export async function findOrg(handle: string): Promise<Org | null> {
+  const [row] = await db()
+    .select({
+      id: organizations.id,
+      handle: organizations.handle,
+      name: organizations.name,
+    })
+    .from(organizations)
+    .where(eq(organizations.handle, handle));
+  return row ?? null;
+}
+
+// A user's place in one organization. `id` is the tenant ID; `org` is the
+// current handle, the one to show.
 export interface Membership {
+  readonly id: string;
   readonly org: string;
   readonly name: string;
   readonly admin: boolean;
@@ -54,22 +78,23 @@ export interface Membership {
 }
 
 /**
- * The organizations a user belongs to, with the repositories they may see:
- * every one for an admin, and for anyone else only those they hold a grant
- * on, so a repository they cannot read is not named to them.
+ * The organizations a user belongs to, by handle, with the repositories they
+ * may see: every one for an admin, and for anyone else only those they hold
+ * a grant on, so a repository they cannot read is not named to them.
  */
 export async function myOrganizations(userId: string) {
   const rows = await db()
     .select({
-      org: members.org,
+      id: organizations.id,
+      org: organizations.handle,
       admin: members.admin,
       grants: members.grants,
       name: organizations.name,
     })
     .from(members)
-    .innerJoin(organizations, eq(organizations.handle, members.org))
+    .innerJoin(organizations, eq(organizations.id, members.orgId))
     .where(eq(members.userId, userId))
-    .orderBy(members.org);
+    .orderBy(organizations.handle);
   const repos =
     rows.length === 0
       ? []
@@ -78,17 +103,19 @@ export async function myOrganizations(userId: string) {
           .from(repositories)
           .where(
             inArray(
-              repositories.org,
-              rows.map((r) => r.org)
+              repositories.orgId,
+              rows.map((r) => r.id)
             )
           )
           .orderBy(repositories.name);
-  return rows.map((r) => ({
+  // The tenant ID stays on the server; the page names organizations by
+  // handle.
+  return rows.map(({ id, ...r }) => ({
     ...r,
     repositories: repos
       .filter(
         (x) =>
-          x.org === r.org &&
+          x.orgId === id &&
           x.cutoverAt !== null &&
           x.withdrawnAt === null &&
           (r.admin || r.grants.some((g) => g.repo === x.name))
@@ -97,32 +124,37 @@ export async function myOrganizations(userId: string) {
   }));
 }
 
-/** The user's membership in an organization, or null. */
+/** The user's membership in the organization with this handle, or null. */
 export async function membership(
-  org: string,
+  handle: string,
   userId: string
 ): Promise<Membership | null> {
   const [row] = await db()
     .select({
-      org: members.org,
+      id: organizations.id,
+      org: organizations.handle,
       admin: members.admin,
       grants: members.grants,
       name: organizations.name,
     })
     .from(members)
-    .innerJoin(organizations, eq(organizations.handle, members.org))
-    .where(and(eq(members.org, org), eq(members.userId, userId)));
+    .innerJoin(organizations, eq(organizations.id, members.orgId))
+    .where(and(eq(organizations.handle, handle), eq(members.userId, userId)));
   return row ?? null;
 }
 
-// The 404 for anyone outside the organization, 403 for a member who is not
-// an admin.
-async function requireAdmin(org: string, userId: string): Promise<void> {
-  const mine = await membership(org, userId);
+// The admin's membership. The 404 for anyone outside the organization, 403
+// for a member who is not an admin.
+async function requireAdmin(
+  handle: string,
+  userId: string
+): Promise<Membership> {
+  const mine = await membership(handle, userId);
   if (mine === null) throw notFound();
   if (!mine.admin) {
     throw new HubError(403, 'not_an_admin', 'only an admin may do this');
   }
+  return mine;
 }
 
 /**
@@ -143,16 +175,21 @@ export async function createOrg(
     );
   }
   const did = await webDidOf(userId);
+  // The tenant ID equals the handle for now, as it does for every
+  // organization made before tenant IDs. Task 3 of the tenant ID plan
+  // replaces this with a random ID.
+  const id = handle;
   try {
     await db().transaction(async (tx) => {
       await tx.insert(organizations).values({
+        id,
         handle,
         name: name.trim() === '' ? handle : name.trim(),
         createdBy: userId,
       });
       await tx
         .insert(members)
-        .values({ org: handle, userId, admin: true, grants: [] });
+        .values({ orgId: id, userId, admin: true, grants: [] });
     });
   } catch (error) {
     if (pgCode(error) === '23505') {
@@ -164,21 +201,21 @@ export async function createOrg(
   // handle is free to try once more.
   let outcome: Awaited<ReturnType<ReturnType<typeof tenantOf>['createTenant']>>;
   try {
-    outcome = await tenantOf(hubEnv(), handle).createTenant(
+    outcome = await tenantOf(hubEnv(), id).createTenant(
       derivePolicy([{ admin: true, grants: [], dids: [did] }])
     );
   } catch (error) {
-    await db().delete(organizations).where(eq(organizations.handle, handle));
+    await db().delete(organizations).where(eq(organizations.id, id));
     throw error;
   }
   if (!outcome.ok) {
     // An earlier try may have created this tenant and lost the answer on the
     // way back. If the tenant holds that try's first policy, naming this
     // creator as the only admin, the organization is theirs and stays.
-    if (outcome.code === 'tenant_exists' && (await createdBy(handle, did))) {
+    if (outcome.code === 'tenant_exists' && (await createdBy(id, did))) {
       return;
     }
-    await db().delete(organizations).where(eq(organizations.handle, handle));
+    await db().delete(organizations).where(eq(organizations.id, id));
     if (outcome.code === 'tenant_exists') {
       throw new HubError(409, 'handle_taken', `${handle} is taken`);
     }
@@ -188,8 +225,8 @@ export async function createOrg(
 
 // Whether a tenant still holds the first policy createOrg gives it, with
 // `did` as its only admin and no change since.
-async function createdBy(handle: string, did: string): Promise<boolean> {
-  const current = await tenantOf(hubEnv(), handle).policy();
+async function createdBy(orgId: string, did: string): Promise<boolean> {
+  const current = await tenantOf(hubEnv(), orgId).policy();
   if (!current.ok || current.value === null) return false;
   const policy = current.value;
   return (
@@ -212,10 +249,10 @@ export interface MemberInput {
  */
 export async function setMember(
   actorId: string,
-  org: string,
+  handle: string,
   input: MemberInput
 ): Promise<void> {
-  await requireAdmin(org, actorId);
+  const { id: orgId } = await requireAdmin(handle, actorId);
   let grants: Grant[];
   try {
     grants = canonicalGrants(input.grants);
@@ -249,9 +286,9 @@ export async function setMember(
     throw new Error(`could not create a user for ${email}`);
   const targetId = target.id;
   await webDidOf(targetId);
-  const isTarget = and(eq(members.org, org), eq(members.userId, targetId));
+  const isTarget = and(eq(members.orgId, orgId), eq(members.userId, targetId));
   const before = await keepingAnAdmin(
-    org,
+    orgId,
     actorId,
     targetId,
     !input.admin,
@@ -259,16 +296,16 @@ export async function setMember(
       const [previous] = await tx.select().from(members).where(isTarget);
       await tx
         .insert(members)
-        .values({ org, userId: targetId, admin: input.admin, grants })
+        .values({ orgId, userId: targetId, admin: input.admin, grants })
         .onConflictDoUpdate({
-          target: [members.org, members.userId],
+          target: [members.orgId, members.userId],
           set: { admin: input.admin, grants },
         });
       return previous;
     }
   );
   try {
-    await syncPolicy(org, actorId);
+    await syncPolicy(orgId, actorId);
   } catch (error) {
     // The tenant still enforces the old settings, so the row goes back to
     // them: the page shows what is in force, and saving again retries. Only
@@ -290,7 +327,7 @@ export async function setMember(
   // Their next request gets a credential with the new grants. A narrowed
   // grant already binds the old one, since every use is checked against the
   // current policy.
-  await forgetOrgCredentials(org, await sessionIdsOf(target.id));
+  await forgetOrgCredentials(orgId, await sessionIdsOf(target.id));
 }
 
 /**
@@ -300,47 +337,50 @@ export async function setMember(
  */
 export async function removeMember(
   actorId: string,
-  org: string,
+  handle: string,
   userId: string
 ): Promise<void> {
-  await requireAdmin(org, actorId);
-  const target = await membership(org, userId);
-  if (target === null) throw notFound();
-  if (target.admin) await assertAnotherAdmin(db(), org, userId);
+  const { id: orgId } = await requireAdmin(handle, actorId);
+  const [target] = await db()
+    .select({ admin: members.admin })
+    .from(members)
+    .where(and(eq(members.orgId, orgId), eq(members.userId, userId)));
+  if (target === undefined) throw notFound();
+  if (target.admin) await assertAnotherAdmin(db(), orgId, userId);
   // Revoke first: if a tenant call fails, the member is still in Postgres and
   // the admin can simply try again.
   const actor = await webKeyOf(actorId);
-  const tenant = tenantOf(hubEnv(), org);
+  const tenant = tenantOf(hubEnv(), orgId);
   const service = await tenant.did();
   for (const did of await keysOf(userId)) {
     const request = {
       service,
-      tenant: org,
+      tenant: orgId,
       actor: actor.did,
       target: { did },
     };
     unwrap(await tenant.revoke(request, proveRevoke(actor, request)));
   }
   const [row] = await keepingAnAdmin(
-    org,
+    orgId,
     actorId,
     userId,
     target.admin,
     async (tx) =>
       tx
         .delete(members)
-        .where(and(eq(members.org, org), eq(members.userId, userId)))
+        .where(and(eq(members.orgId, orgId), eq(members.userId, userId)))
         .returning()
   );
   try {
-    await syncPolicy(org, actorId);
+    await syncPolicy(orgId, actorId);
   } catch (error) {
     // The tenant still lists the member's keys, so keep them a member in
     // Postgres too, and the removal stays retryable.
     if (row !== undefined) await db().insert(members).values(row);
     throw error;
   }
-  await forgetOrgCredentials(org, await sessionIdsOf(userId));
+  await forgetOrgCredentials(orgId, await sessionIdsOf(userId));
 }
 
 // Postgres's error code, which Drizzle keeps on the error or its cause.
@@ -359,13 +399,13 @@ type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
 
 async function assertAnotherAdmin(
   q: Pick<Db, 'select'>,
-  org: string,
+  orgId: string,
   userId: string
 ): Promise<void> {
   const admins = await q
     .select({ userId: members.userId })
     .from(members)
-    .where(and(eq(members.org, org), eq(members.admin, true)));
+    .where(and(eq(members.orgId, orgId), eq(members.admin, true)));
   if (!admins.some((a) => a.userId !== userId)) {
     throw new HubError(409, 'last_admin', 'an organization needs an admin');
   }
@@ -379,7 +419,7 @@ async function assertAnotherAdmin(
  * other at once leave one of them an admin.
  */
 async function keepingAnAdmin<T>(
-  org: string,
+  orgId: string,
   actorId: string,
   userId: string,
   losesAdmin: boolean,
@@ -387,20 +427,20 @@ async function keepingAnAdmin<T>(
 ): Promise<T> {
   return db().transaction(async (tx) => {
     await tx
-      .select({ handle: organizations.handle })
+      .select({ id: organizations.id })
       .from(organizations)
-      .where(eq(organizations.handle, org))
+      .where(eq(organizations.id, orgId))
       .for('update');
     // The actor was an admin when the request began; another admin may have
     // demoted them since. Under the lock, that is settled.
     const [actor] = await tx
       .select({ admin: members.admin })
       .from(members)
-      .where(and(eq(members.org, org), eq(members.userId, actorId)));
+      .where(and(eq(members.orgId, orgId), eq(members.userId, actorId)));
     if (actor?.admin !== true) {
       throw new HubError(403, 'not_an_admin', 'only an admin may do this');
     }
-    if (losesAdmin) await assertAnotherAdmin(tx, org, userId);
+    if (losesAdmin) await assertAnotherAdmin(tx, orgId, userId);
     return change(tx);
   });
 }
@@ -410,10 +450,10 @@ async function keepingAnAdmin<T>(
  * after their grants changed.
  */
 export async function refreshCredentials(
-  org: string,
+  orgId: string,
   userId: string
 ): Promise<void> {
-  await forgetOrgCredentials(org, await sessionIdsOf(userId));
+  await forgetOrgCredentials(orgId, await sessionIdsOf(userId));
 }
 
 /** The ids of a user's live web sessions. */
@@ -439,8 +479,11 @@ export async function keysOf(userId: string): Promise<string[]> {
 }
 
 /** The policy an organization's members in Postgres call for. */
-export async function memberPolicy(org: string) {
-  const rows = await db().select().from(members).where(eq(members.org, org));
+export async function memberPolicy(orgId: string) {
+  const rows = await db()
+    .select()
+    .from(members)
+    .where(eq(members.orgId, orgId));
   const withKeys: MemberKeys[] = [];
   for (const row of rows) {
     withKeys.push({
@@ -459,20 +502,20 @@ export async function memberPolicy(org: string) {
  * up to five times.
  */
 export async function syncPolicy(
-  org: string,
+  orgId: string,
   actingUserId: string
 ): Promise<TenantPolicy> {
-  const tenant = tenantOf(hubEnv(), org);
+  const tenant = tenantOf(hubEnv(), orgId);
   const actor = await webKeyOf(actingUserId);
   const service = await tenant.did();
   for (let attempt = 0; attempt < 5; attempt++) {
-    const body = await memberPolicy(org);
+    const body = await memberPolicy(orgId);
     const current = unwrap(await tenant.policy());
-    if (current === null) throw new Error(`${org} has no tenant`);
+    if (current === null) throw new Error(`${orgId} has no tenant`);
     if (samePolicy(current, body)) return current;
     const change = {
       service,
-      tenant: org,
+      tenant: orgId,
       admin: actor.did,
       expectedVersion: current.version,
       policy: body,
@@ -496,25 +539,28 @@ export async function syncPolicy(
  */
 export async function syncUserOrgs(userId: string): Promise<void> {
   const mine = await db()
-    .select({ org: members.org, admin: members.admin })
+    .select({ orgId: members.orgId, admin: members.admin })
     .from(members)
     .where(eq(members.userId, userId));
-  for (const { org, admin } of mine) {
+  for (const { orgId, admin } of mine) {
     let acting = admin ? userId : undefined;
     if (acting === undefined) {
       const [other] = await db()
         .select({ userId: members.userId })
         .from(members)
-        .where(and(eq(members.org, org), eq(members.admin, true)));
+        .where(and(eq(members.orgId, orgId), eq(members.admin, true)));
       acting = other?.userId;
     }
-    if (acting !== undefined) await syncPolicy(org, acting);
+    if (acting !== undefined) await syncPolicy(orgId, acting);
   }
 }
 
-/** An organization's members with their emails, for its admins. */
-export async function listMembers(actorId: string, org: string) {
-  const mine = await membership(org, actorId);
+/**
+ * An organization's members with their emails, for its admins. `org` in the
+ * answer is the handle.
+ */
+export async function listMembers(actorId: string, handle: string) {
+  const mine = await membership(handle, actorId);
   // A member who is not an admin sees the same 404 as a stranger.
   if (mine === null || !mine.admin) throw notFound();
   const rows = await db()
@@ -527,12 +573,16 @@ export async function listMembers(actorId: string, org: string) {
     })
     .from(members)
     .innerJoin(user, eq(user.id, members.userId))
-    .where(eq(members.org, org))
+    .where(eq(members.orgId, mine.id))
     .orderBy(user.email);
   const repos = await db()
     .select({ name: repositories.name })
     .from(repositories)
-    .where(eq(repositories.org, org))
+    .where(eq(repositories.orgId, mine.id))
     .orderBy(repositories.name);
-  return { org, members: rows, repositories: repos.map((r) => r.name) };
+  return {
+    org: mine.org,
+    members: rows,
+    repositories: repos.map((r) => r.name),
+  };
 }
