@@ -79,24 +79,25 @@ thaddeus hub migrate http://localhost:4000 acme/web --to myorg/web
 
 Alchemy reads these when it starts and binds them to the Worker.
 
-| Variable                   | Meaning                                                                        |
-| -------------------------- | ------------------------------------------------------------------------------ |
-| `HUB_SERVICE_SEED`         | 32 bytes as 64 hex characters. The trusted service's signing key, without KMS. |
-| `HUB_ROOT_KEY`             | 32 bytes as 64 hex characters. Wraps data keys and web keys, without KMS.      |
-| `HUB_SERVICE_KMS_KEY_ARN`  | An Ed25519 AWS KMS key that signs instead of `HUB_SERVICE_SEED`.               |
-| `HUB_ROOT_KMS_KEY_ARN`     | A symmetric AWS KMS key that wraps instead of `HUB_ROOT_KEY`.                  |
-| `HUB_AWS_ACCESS_KEY_ID`    | With `HUB_AWS_SECRET_ACCESS_KEY`: the access key that may use those two keys.  |
-| `HUB_AUTH_SECRET`          | Better Auth's secret for signing cookies and tokens. Required.                 |
-| `HUB_ORIGIN`               | The site's origin, such as `http://localhost:1337`. Writes must come from it.  |
-| `HUB_ALLOWED_EMAILS`       | Comma-separated emails that may sign in at all.                                |
-| `HUB_GITHUB_CLIENT_ID`     | GitHub OAuth app. Without it the GitHub button reports it is unavailable.      |
-| `HUB_GITHUB_CLIENT_SECRET` | GitHub OAuth app secret.                                                       |
-| `HUB_RESEND_API_KEY`       | Sends sign-in email through Resend. Without it the email is only logged.       |
-| `HUB_EMAIL_FROM`           | Sender for that email. Defaults to `ThadHub <hub@thaddeus.run>`.               |
-| `HUB_LINK_START_LIMIT`     | Link starts per address per minute. Defaults to 10.                            |
-| `HUB_DB_HOST`              | With `HUB_DB_PORT`, `HUB_DB_NAME`, `HUB_DB_USER`, `HUB_DB_PASSWORD`: Postgres. |
-| `HUB_DEV_PORT`             | The local port. Defaults to 1337.                                              |
-| `HUB_STATE`                | `cloudflare` keeps Alchemy state on the account. `hub:deploy` sets it.         |
+| Variable                   | Meaning                                                                                             |
+| -------------------------- | --------------------------------------------------------------------------------------------------- |
+| `HUB_SERVICE_SEED`         | 32 bytes as 64 hex characters. The trusted service's signing key, without KMS.                      |
+| `HUB_ROOT_KEY`             | 32 bytes as 64 hex characters. Wraps data keys and web keys, without KMS.                           |
+| `HUB_SERVICE_KMS_KEY_ARN`  | An Ed25519 AWS KMS key that signs instead of `HUB_SERVICE_SEED`.                                    |
+| `HUB_ROOT_KMS_KEY_ARN`     | A symmetric AWS KMS key that wraps instead of `HUB_ROOT_KEY`.                                       |
+| `HUB_AWS_ACCESS_KEY_ID`    | With `HUB_AWS_SECRET_ACCESS_KEY`: the access key that may use those two keys.                       |
+| `HUB_AUTH_SECRET`          | Better Auth's secret for signing cookies and tokens. Required.                                      |
+| `HUB_ORIGIN`               | The site's origin, such as `http://localhost:1337`. Writes must come from it.                       |
+| `HUB_ALLOWED_EMAILS`       | Comma-separated emails that may sign in at all.                                                     |
+| `HUB_GITHUB_CLIENT_ID`     | GitHub OAuth app. Without it the GitHub button reports it is unavailable.                           |
+| `HUB_GITHUB_CLIENT_SECRET` | GitHub OAuth app secret.                                                                            |
+| `HUB_RESEND_API_KEY`       | Sends sign-in email through Resend. Without it the email is only logged.                            |
+| `HUB_EMAIL_FROM`           | Sender for that email. Defaults to `ThadHub <hub@thaddeus.run>`.                                    |
+| `HUB_RATE_LIMIT`           | `1` limits sign-in requests to 3 per 10 s per address, across isolates. On every stage but `test*`. |
+| `HUB_LINK_START_LIMIT`     | Link starts per address per minute. Defaults to 10.                                                 |
+| `HUB_DB_HOST`              | With `HUB_DB_PORT`, `HUB_DB_NAME`, `HUB_DB_USER`, `HUB_DB_PASSWORD`: Postgres.                      |
+| `HUB_DEV_PORT`             | The local port. Defaults to 1337.                                                                   |
+| `HUB_STATE`                | `cloudflare` keeps Alchemy state on the account. `hub:deploy` sets it.                              |
 
 The database variables default to what `hub:db-up` starts. Either key may come
 from KMS or from hex; a KMS ARN wins when both are set.
@@ -175,6 +176,8 @@ so it needs a hub that has that route.
   request.
 - **Rate limits.** Link starts are limited per address and approvals per user,
   across isolates, by Cloudflare rate-limit bindings on the prod stage only.
+  Sign-in requests are limited to 3 per 10 s per address by one `RateLimiter`
+  Durable Object per key; if it cannot be reached the request fails.
 
 ## Tests
 
@@ -200,6 +203,7 @@ routes under `/__test/`. On any other stage those paths are a plain 404, and
 | `/__test/email?to=`                  | The last email sent to an address                  |
 | `/__test/oauth/authorize`            | The fake GitHub's sign-in page (`github-fake`)     |
 | `/__test/tenant/:id/{put,get,evict}` | Raw storage in a tenant object; eviction           |
+| `/__test/ratelimit/evict?k=`         | Evicts the limiter object for one key              |
 | `/__test/trusted/:id/:method`        | One tenant object method                           |
 | `/__test/backend/:id`                | One storage backend operation                      |
 | `/__test/authorize/:org`             | Signs an action for the browser's session          |

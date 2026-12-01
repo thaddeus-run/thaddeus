@@ -8,6 +8,7 @@ import type { HubEnv } from '../env';
 import { db, hubEnv } from './context';
 import { account, session, user, verification } from './db/schema';
 import { sendEmail } from './email';
+import { sharedRateLimitStorage } from './rate-limit-storage';
 
 // A web session lasts eight hours from sign-in and is never extended.
 export const SESSION_SECONDS = 8 * 60 * 60;
@@ -52,9 +53,18 @@ export function auth() {
     socialProviders: github,
     // Better Auth limits its own routes per address, sign-in links among
     // them. It turns that on only when NODE_ENV is production, which a Worker
-    // never sets, so it is on here except on test stages, whose tests sign in
-    // many times a minute from one address. The counts live in each isolate.
-    rateLimit: { enabled: env.HUB_TEST_HOOKS !== '1' },
+    // never sets, so HUB_RATE_LIMIT switches it on: every stage except test
+    // stages, whose tests sign in many times a minute from one address. The
+    // counts live in one RateLimiter object per key, so every isolate shares
+    // them.
+    rateLimit: {
+      enabled: env.HUB_RATE_LIMIT === '1',
+      customStorage: sharedRateLimitStorage(env),
+      // The magic-link plugin brings its own rule for this path, 5 per
+      // minute, which beats the 3 per 10 s that every other sign-in path
+      // gets. Asking for a link follows the sign-in rule too.
+      customRules: { '/sign-in/magic-link': { window: 10, max: 3 } },
+    },
     session: {
       expiresIn: SESSION_SECONDS,
       // The expiry never moves, so every web session ends eight hours after

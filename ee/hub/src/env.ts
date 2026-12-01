@@ -1,4 +1,5 @@
 import type { KeyEnv } from './trusted/keys';
+import type { RateLimiter } from './trusted/rate-limiter';
 import type { TenantObject } from './trusted/tenant-object';
 
 // The bindings alchemy.run.ts gives the Worker. Server code reads them through
@@ -9,6 +10,10 @@ export interface HubEnv extends KeyEnv {
   DB: Hyperdrive;
   // '1' only on stages whose name starts with `test`.
   HUB_TEST_HOOKS: string;
+  // '1' turns on Better Auth's sign-in limit, counted in RateLimiter objects.
+  // On for every stage except test stages, which turn it on per test.
+  HUB_RATE_LIMIT?: string;
+  RATE_LIMITER: DurableObjectNamespace<RateLimiter>;
   // The site's own origin, such as http://localhost:1337 under alchemy dev.
   HUB_ORIGIN?: string;
   // Comma-separated emails that may sign in.

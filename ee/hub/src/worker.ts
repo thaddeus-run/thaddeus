@@ -12,6 +12,7 @@ import { inRequest } from './server/context';
 import { assertSameOrigin, needsSameOrigin } from './server/origin';
 import { testHook } from './server/test-hooks';
 
+export { RateLimiter } from './trusted/rate-limiter';
 export { TenantObject } from './trusted/tenant-object';
 
 export default {

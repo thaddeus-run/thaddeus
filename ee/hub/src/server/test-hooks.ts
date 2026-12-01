@@ -131,6 +131,14 @@ export async function testHook(
     useTenantIdNext(tenant);
     return new Response('ok');
   }
+  // Throws away the limiter object for one key (`k`), as an idle eviction
+  // would; its count must survive in storage.
+  if (area === 'ratelimit' && tenant === 'evict' && request.method === 'POST') {
+    await env.RATE_LIMITER.getByName(url.searchParams.get('k') ?? '')
+      .testEvict()
+      .catch(() => undefined);
+    return new Response('ok');
+  }
   if (tenant === undefined) return unknown();
   const object = env.TENANT.getByName(tenant);
 
