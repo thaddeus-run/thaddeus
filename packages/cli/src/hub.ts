@@ -51,6 +51,7 @@ const USAGE = [
 
 // How `hub status` words each migration state, followed by its time.
 const PHASE: Record<MigrationPhase, string> = {
+  receiving: 'receiving evidence since',
   importing: 'importing since',
   verified: 'verified at',
   cutover: 'cut over at',

@@ -10,6 +10,7 @@ import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { and, eq, isNotNull, isNull, or } from 'drizzle-orm';
 
 import { type Outcome, type Signed, tenantOf } from '../trusted/client';
+import type { ReadProof } from '../trusted/tenant-object';
 import { db, hubEnv } from './context';
 import { linkedKeys, members, repositories } from './db/schema';
 import { errorResponse, HubError, logUnexpected } from './errors';
@@ -40,25 +41,37 @@ import {
 const ALL_SCOPES: Scope[] = ['edit', 'execute', 'integrate', 'read', 'review'];
 // A repository name inside an organization.
 const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
-// One file of a migration, as sealed content, is at most this large.
-export const PUT_LIMIT = 16 * 1024 * 1024;
-// Evidence and the other step bodies.
-const BODY_LIMIT = 64 * 1024 * 1024;
+// Every step body: an evidence part, a batch of files, or less. The tenant
+// object refuses a single file over PUT_LIMIT inside a batch.
+const BODY_LIMIT = 32 * 1024 * 1024;
 // How far the clock of a resolve or prepare request may be from ours.
 const SIGNED_BODY_SKEW_MS = 5 * 60 * 1000;
 
 const STEPS: Record<string, Scope> = {
-  begin: 'edit',
+  open: 'edit',
+  evidence: 'edit',
+  finish: 'edit',
   missing: 'edit',
-  put: 'edit',
+  upload: 'edit',
+  patches: 'edit',
   verify: 'read',
   cutover: 'integrate',
   rollback: 'integrate',
   status: 'read',
 };
 
+// The steps of thaddeus 0.1.12-alpha and older: the whole evidence in one
+// begin, and one file per put. This hub answers them with 410.
+const RETIRED_STEPS = new Set(['begin', 'put']);
+// The most a retired step's body is read before its answer; 0.1.12-alpha
+// sent up to 64 MiB.
+const RETIRED_BODY_LIMIT = 64 * 1024 * 1024;
+export const CLI_TOO_OLD =
+  'This hub needs thaddeus 0.1.13-alpha or newer to migrate. Update thaddeus and run the command again.';
+
 // How a refusal from the tenant answers a machine.
 function statusFor(code: string): number {
+  if (code === 'too_large') return 413;
   if (['not_in_evidence', 'unknown_tenant'].includes(code)) return 404;
   if (['wrong_state', 'conflict', 'stale_head', 'exists'].includes(code))
     return 409;
@@ -283,6 +296,104 @@ export async function issueForMachine(
   );
 }
 
+// Answers a step from thaddeus 0.1.12-alpha or older with 410 and the
+// version it needs. The body is read and dropped first, so a CLI still
+// sending a large begin gets this answer, not a closed connection. The
+// answer carries the code as `code` and, for HubRefusal in those CLIs,
+// as `error`.
+async function cliTooOld(request: Request): Promise<Response> {
+  const reader = request.body?.getReader();
+  if (reader !== undefined) {
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > RETIRED_BODY_LIMIT) {
+        await reader.cancel();
+        break;
+      }
+    }
+  }
+  return new Response(
+    JSON.stringify({
+      error: 'cli_too_old',
+      code: 'cli_too_old',
+      message: CLI_TOO_OLD,
+    }),
+    { status: 410, headers: { 'content-type': 'application/json' } }
+  );
+}
+
+// The `limit` query a sliced step takes: a positive whole number. Undefined
+// when it is absent and the step does not need one.
+function limitOf(url: URL, required: boolean): number | undefined {
+  const text = url.searchParams.get('limit');
+  if (text === null) {
+    if (!required) return undefined;
+    throw new HubError(400, 'malformed', 'this step needs a limit');
+  }
+  if (!/^[1-9][0-9]{0,8}$/.test(text)) {
+    throw new HubError(400, 'malformed', 'a limit is a positive whole number');
+  }
+  return Number(text);
+}
+
+/**
+ * The read proof a patches request carries in its body as `{ read: {
+ * action, proof } }`. Its action must be read over the whole repository of
+ * the organization with tenant ID `orgId`, with the digest of this
+ * request's method, path and query over an empty body, since the body holds
+ * the proof. The tenant object checks it against the request's own
+ * credential and spends its nonce.
+ */
+async function readProofOf(
+  orgId: string,
+  repo: string,
+  request: Request,
+  url: URL,
+  body: Uint8Array
+): Promise<ReadProof> {
+  const { read } = decodeBody<{
+    read: { action?: Partial<Action>; proof?: Proof };
+  }>(body);
+  if (!isObject(read) || !isObject(read.action) || !isObject(read.proof)) {
+    throw new HubError(
+      400,
+      'malformed',
+      'patches needs { read: { action, proof } } in its body'
+    );
+  }
+  const action: Action = {
+    scope: 'read',
+    tenant: orgId,
+    repo,
+    paths: ['**'],
+    digest: await requestDigest(
+      request.method,
+      url.pathname + url.search,
+      new Uint8Array()
+    ),
+  };
+  const sent = read.action;
+  if (
+    sent.scope !== action.scope ||
+    sent.tenant !== action.tenant ||
+    sent.repo !== action.repo ||
+    !Array.isArray(sent.paths) ||
+    sent.paths.length !== 1 ||
+    sent.paths[0] !== '**' ||
+    sent.digest !== action.digest
+  ) {
+    throw new HubError(
+      403,
+      'scope_denied',
+      'the read proof must be for read over the whole repository, on this request'
+    );
+  }
+  return { action, proof: read.proof };
+}
+
 /** POST /api/trusted/:org/:repo/migrate/:step. */
 export async function migrateStep(
   handle: string,
@@ -294,12 +405,10 @@ export async function migrateStep(
   const orgId = org.id;
   if (!REPO.test(repo)) throw new HubError(404, 'not_found', 'not found');
   if (step === 'prepare') return prepare(handle, orgId, repo, request);
+  if (RETIRED_STEPS.has(step)) return cliTooOld(request);
   const scope = STEPS[step];
   if (scope === undefined) throw new HubError(404, 'not_found', 'not found');
-  const body = await boundedBody(
-    request,
-    step === 'put' ? PUT_LIMIT : BODY_LIMIT
-  );
+  const body = await boundedBody(request, BODY_LIMIT);
   const url = new URL(request.url);
   const { token, proof } = signedHeaders(request);
   const action: Action = {
@@ -316,27 +425,42 @@ export async function migrateStep(
   const signed: Signed = { token, action, proof };
   const tenant = tenantOf(hubEnv(), orgId);
   switch (step) {
-    case 'begin':
-      // As a stream: the evidence covers every file of every version, and
-      // for a large repository it is over the 32 MiB Workers RPC allows for
-      // a value passed whole.
+    case 'open': {
+      const { consent } = decodeBody<{ consent: unknown }>(body);
+      if (typeof consent !== 'string') {
+        throw new HubError(400, 'malformed', 'open needs { consent }');
+      }
+      return answer(await tenant.migrateOpen(signed, consent), org);
+    }
+    // As streams: a part or a batch can be up to 32 MiB, as large as the
+    // most Workers RPC passes as one value.
+    case 'evidence':
       return answer(
-        await tenant.migrateBegin(signed, new Blob([body]).stream()),
+        await tenant.migrateEvidence(signed, new Blob([body]).stream()),
         org
       );
+    case 'upload':
+      return answer(
+        await tenant.migrateUpload(signed, new Blob([body]).stream()),
+        org
+      );
+    case 'finish':
+      return answer(await tenant.migrateFinish(signed), org);
     case 'missing':
-      return answer(await tenant.migrateMissing(signed), org);
-    case 'put':
       return answer(
-        await tenant.migratePut(signed, {
-          path: url.searchParams.get('path') ?? '',
-          contentId: url.searchParams.get('content') ?? '',
-          bytes: body,
-        }),
+        await tenant.migrateMissing(signed, limitOf(url, false)),
         org
       );
+    case 'patches': {
+      const limit = limitOf(url, true) as number;
+      const read = await readProofOf(orgId, repo, request, url, body);
+      return answer(await tenant.migratePatches(signed, read, limit), org);
+    }
     case 'verify':
-      return answer(await tenant.migrateVerify(signed), org);
+      return answer(
+        await tenant.migrateVerify(signed, limitOf(url, true) as number),
+        org
+      );
     case 'cutover': {
       const { latest } = decodeBody<{ latest: HeadRecord[] }>(body);
       if (!Array.isArray(latest)) {

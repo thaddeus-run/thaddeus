@@ -1,4 +1,5 @@
 import {
+  type Action,
   Authority,
   AuthorityError,
   type Authorization,
@@ -17,20 +18,24 @@ import type { HeadRecord } from '@thaddeus.run/log';
 import {
   type Cutover,
   type Entry,
-  type Evidence,
+  type EvidenceProgress,
+  type EvidenceRecord,
   type FileRef,
+  type FileUpload,
   type MigratedVersion,
   type MigrationState,
   Migrator,
+  type PatchProgress,
   type Progress,
-  type Report,
+  type StoredFilePatch,
+  type VerifyProgress,
   type VersionChanges,
 } from '@thaddeus.run/migrate';
 import { decodeRecord } from '@thaddeus.run/store';
 import { DurableObject } from 'cloudflare:workers';
 
 import type { HubEnv } from '../env';
-import type { Outcome, Signed } from './client';
+import { type Outcome, type Signed, TrustedError } from './client';
 import { DurableBackend } from './durable-backend';
 import { rootKey, serviceSigner } from './keys';
 
@@ -71,16 +76,34 @@ interface Service {
   readonly migrator: Migrator;
 }
 
-// The scope each migration step needs, over the whole repository.
+// The scope each migration step needs, over the whole repository. The
+// patches step also needs a read authorization, which its request carries
+// beside this one.
 const STEP_SCOPE: Record<string, Scope> = {
-  begin: 'edit',
+  open: 'edit',
+  evidence: 'edit',
+  finish: 'edit',
   missing: 'edit',
-  put: 'edit',
+  upload: 'edit',
+  patches: 'edit',
   verify: 'read',
   cutover: 'integrate',
   rollback: 'integrate',
   status: 'read',
 };
+
+/** The most bytes one uploaded file may hold. */
+export const PUT_LIMIT = 16 * 1024 * 1024;
+
+/**
+ * The second proof a patches request carries: a read action over the whole
+ * repository, for the same request and the same credential as its edit
+ * proof, signed by the same key.
+ */
+export interface ReadProof {
+  readonly action: Action;
+  readonly proof: Proof;
+}
 
 /**
  * One trusted-service tenant: the authority, key custody and storage for one
@@ -211,36 +234,99 @@ export class TenantObject extends DurableObject<HubEnv> {
   // repository; the authority checks the signature, the credential and the
   // current policy; the migrator checks the consent and the evidence.
 
-  // The begin body arrives as a byte stream and is decoded here, since its
-  // evidence can be over the 32 MiB Workers RPC allows for a value passed
-  // whole.
-  async migrateBegin(
+  async migrateOpen(
+    signed: Signed,
+    consent: string
+  ): Promise<Outcome<EvidenceProgress>> {
+    return this.#step(signed, 'open', (m, a) => m.openEvidence(a, consent));
+  }
+
+  // The evidence and upload bodies arrive as byte streams and are decoded
+  // here: a part can be up to 32 MiB, as large as the most Workers RPC passes
+  // as one value.
+  async migrateEvidence(
     signed: Signed,
     body: ReadableStream<Uint8Array>
-  ): Promise<Outcome<Progress>> {
-    return this.#step(signed, 'begin', async (m, a) => {
-      const bytes = new Uint8Array(await new Response(body).arrayBuffer());
-      const { consent, evidence } = decodeRecord(bytes) as {
-        consent: string;
-        evidence: Evidence;
-      };
-      return m.begin(a, consent, evidence);
+  ): Promise<Outcome<EvidenceProgress>> {
+    return this.#step(signed, 'evidence', async (m, a) =>
+      m.addEvidence(a, (await decodeBody(body)) as EvidenceRecord[])
+    );
+  }
+
+  async migrateFinish(signed: Signed): Promise<Outcome<Progress>> {
+    return this.#step(signed, 'finish', (m, a) => m.finishEvidence(a));
+  }
+
+  async migrateMissing(
+    signed: Signed,
+    limit?: number
+  ): Promise<Outcome<FileRef[]>> {
+    return this.#step(signed, 'missing', (m, a) => m.missing(a, limit));
+  }
+
+  // The body is a record list of { path, contentId, bytes }. A file over
+  // PUT_LIMIT is refused before the migrator sees the batch.
+  async migrateUpload(
+    signed: Signed,
+    body: ReadableStream<Uint8Array>
+  ): Promise<Outcome<{ stored: number; present: number }>> {
+    return this.#step(signed, 'upload', async (m, a) => {
+      const files = await decodeBody(body);
+      if (!Array.isArray(files)) {
+        throw new TrustedError('malformed', 'an upload is a list of files');
+      }
+      for (const file of files as Partial<FileUpload>[]) {
+        if (
+          file?.bytes instanceof Uint8Array &&
+          file.bytes.byteLength > PUT_LIMIT
+        ) {
+          throw new TrustedError(
+            'too_large',
+            `${String(file.path)} is over ${PUT_LIMIT} bytes`
+          );
+        }
+      }
+      return m.putMany(a, files as FileUpload[]);
     });
   }
 
-  async migrateMissing(signed: Signed): Promise<Outcome<FileRef[]>> {
-    return this.#step(signed, 'missing', (m, a) => m.missing(a));
-  }
-
-  async migratePut(
+  // Builds patches under two authorizations from one credential: the
+  // request's edit proof, and `read`, whose proof the holder's key signed
+  // for the same token. Both are checked and their nonces spent before the
+  // migrator opens anything.
+  async migratePatches(
     signed: Signed,
-    file: { path: string; contentId: string; bytes: Uint8Array }
-  ): Promise<Outcome<'stored' | 'present'>> {
-    return this.#step(signed, 'put', (m, a) => m.put(a, file));
+    read: ReadProof,
+    limit: number
+  ): Promise<Outcome<PatchProgress>> {
+    return this.#step(signed, 'patches', async (m, edit) => {
+      const action = read?.action;
+      if (
+        action?.scope !== 'read' ||
+        action.tenant !== signed.action.tenant ||
+        action.repo !== signed.action.repo ||
+        action.paths.length !== 1 ||
+        action.paths[0] !== '**'
+      ) {
+        throw new AuthorityError(
+          'scope_denied',
+          'patches needs a read proof over the whole repository'
+        );
+      }
+      const reader = await this.#authorize({
+        token: signed.token,
+        action,
+        proof: read.proof,
+      });
+      return m.patches(reader, edit, limit);
+    });
   }
 
-  async migrateVerify(signed: Signed): Promise<Outcome<Report>> {
-    return this.#step(signed, 'verify', (m, a) => m.verify(a));
+  async migrateVerify(
+    signed: Signed,
+    limit: number
+  ): Promise<Outcome<VerifyProgress>> {
+    return this.#step(signed, 'verify', (m, a) => m.verifyNext(a, limit));
   }
 
   async migrateCutover(
@@ -336,6 +422,17 @@ export class TenantObject extends DurableObject<HubEnv> {
     version: number
   ): Promise<Outcome<VersionChanges>> {
     return this.#read(signed, (m, a) => m.changes(a, view, version));
+  }
+
+  // The stored patches of `paths` in one version, in order; null where none
+  // is stored. A whole patch has no text and is built from both versions.
+  async patchesAt(
+    signed: Signed,
+    view: string,
+    version: number,
+    paths: string[]
+  ): Promise<Outcome<(StoredFilePatch | null)[]>> {
+    return this.#read(signed, (m, a) => m.patchesAt(a, view, version, paths));
   }
 
   async #step<T>(
@@ -586,6 +683,17 @@ export function contains(haystack: Uint8Array, needle: Uint8Array): boolean {
     return true;
   }
   return false;
+}
+
+// Reads a step body the route passed as a stream and decodes it as a store
+// record. A body that is not one is refused as malformed.
+async function decodeBody(body: ReadableStream<Uint8Array>): Promise<unknown> {
+  const bytes = new Uint8Array(await new Response(body).arrayBuffer());
+  try {
+    return decodeRecord(bytes);
+  } catch {
+    throw new TrustedError('malformed', 'the body is not a store record');
+  }
 }
 
 // Deterministic test bytes, so the test can hash the same content itself.

@@ -14,7 +14,11 @@ import { createServer } from '../../../../packages/server/src';
 
 export { readSource };
 // From the same source files as readSource, so its Source type matches.
-export { transferTo } from '../../../../packages/migrate/src';
+export {
+  evidenceRecords,
+  type Source,
+  transferTo,
+} from '../../../../packages/migrate/src';
 export type { Keyless };
 
 /**

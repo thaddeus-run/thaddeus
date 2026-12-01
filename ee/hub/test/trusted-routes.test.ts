@@ -1,6 +1,7 @@
 import { proveAction } from '@thaddeus.run/authority';
 import { Identity, ready } from '@thaddeus.run/identity';
-import { decodeRecord } from '@thaddeus.run/store';
+import type { EvidenceRecord } from '@thaddeus.run/migrate';
+import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import postgres from 'postgres';
 
@@ -23,7 +24,9 @@ import {
   tenantIdOf,
   userIdOf,
 } from './support/hub';
+import { evidenceParts } from './support/migrate';
 import {
+  evidenceRecords,
   type Keyless,
   readSource,
   sourceRepo,
@@ -143,7 +146,7 @@ afterAll(async () => {
 }, 30_000);
 
 describe('signed migration routes', () => {
-  test('a linked admin key moves a repository in, step by step', async () => {
+  test('a migration through open, evidence parts, finish, upload, patches, verify and cutover reaches cutover', async () => {
     const hub = new HubClient(dev.base, aliceKey);
     const service = await hub.prepare(at('web'), {
       server: source.url,
@@ -158,13 +161,50 @@ describe('signed migration routes', () => {
       tenant: orgId,
       repo: 'web',
     });
-    const progress = await migration.begin(consent, read.evidence);
-    expect(progress.missing).toBeGreaterThan(0);
+    const opened = await migration.open(consent);
+    expect(opened.received).toBe(0);
+    // Parts of about 1 KiB, so the evidence goes up in several requests.
+    const records = evidenceRecords(read.evidence);
+    const parts = evidenceParts(records, 1024);
+    expect(parts.length).toBeGreaterThan(2);
+    let received = 0;
+    for (const part of parts) {
+      const progress = await migration.evidence(part);
+      expect(progress.consent).toBe(opened.consent);
+      expect(progress.received).toBeGreaterThan(received);
+      received = progress.received;
+    }
+    expect(received).toBe(records.length);
+    const finished = await migration.finish();
+    expect(finished.files).toBe(4);
+    expect(finished.missing).toBe(4);
+    expect(await migration.missing(1)).toHaveLength(1);
     const sent = await transferTo(read, aliceKey, migration, consent);
-    expect(sent.remaining).toBe(0);
+    expect(sent).toEqual({ stored: 4, present: 0, remaining: 0 });
     expect(await migration.missing()).toEqual([]);
-    const report = await migration.verify();
-    expect(report.target).toEqual({ service, tenant: orgId, repo: 'web' });
+    // Two versions, each changing two paths: four patches, one a request.
+    const built: number[] = [];
+    for (;;) {
+      const progress = await migration.patches(1);
+      built.push(progress.built);
+      expect(progress.total).toBe(4);
+      if (progress.done) break;
+    }
+    expect(built).toEqual([1, 2, 3, 4]);
+    // Four files, one a request; the request that checks the last answers
+    // with the report.
+    const checked: number[] = [];
+    let progress = await migration.verifyNext(1);
+    while (!progress.done) {
+      checked.push(progress.checked);
+      progress = await migration.verifyNext(1);
+    }
+    expect(checked).toEqual([1, 2, 3]);
+    expect(progress.report.target).toEqual({
+      service,
+      tenant: orgId,
+      repo: 'web',
+    });
     await migration.cutover(await read.latest());
     expect((await migration.status())?.state).toBe('cutover');
     const sql = postgres(dev.postgres.url, { max: 1 });
@@ -189,9 +229,51 @@ describe('signed migration routes', () => {
     ).toEqual(['web']);
   });
 
-  test('a begin body over 32 MiB is accepted', async () => {
-    // Real evidence padded past what Workers RPC passes as one value; the
-    // migrator ignores the extra field. Passed whole, it fails with a 500.
+  test('the old begin step answers 410 cli_too_old', async () => {
+    // What thaddeus 0.1.12-alpha sends: the whole evidence in one begin,
+    // then one file per put.
+    const message =
+      'This hub needs thaddeus 0.1.13-alpha or newer to migrate. Update thaddeus and run the command again.';
+    const hub = new HubClient(dev.base, aliceKey);
+    const service = await hub.prepare(at('old'), {
+      server: source.url,
+      repo: 'acme/web',
+    });
+    const token = await hub.issue(at('old'), service);
+    const migration = hub.migration(at('old'), token, service);
+    const read = await readSource(source, aliceKey, 'acme/web');
+    const consent = read.consent(aliceKey, {
+      service,
+      tenant: orgId,
+      repo: 'old',
+    });
+    const begun = await migration.begin(consent, read.evidence).then(
+      () => null,
+      (error: unknown) => error
+    );
+    expect(begun).toBeInstanceOf(HubRefusal);
+    expect((begun as HubRefusal).status).toBe(410);
+    expect((begun as HubRefusal).code).toBe('cli_too_old');
+    expect((begun as HubRefusal).message).toBe(message);
+    for (const step of ['begin', 'put?path=a&content=b']) {
+      const res = await fetch(
+        `${dev.base}/api/trusted/${org}/old/migrate/${step}`,
+        {
+          method: 'POST',
+          body: new Uint8Array([1, 2, 3]),
+        }
+      );
+      expect(res.status).toBe(410);
+      expect(await res.json()).toMatchObject({ code: 'cli_too_old', message });
+    }
+    // Nothing reached the tenant: the repository has no migration yet.
+    expect(await migration.status()).toBeNull();
+  });
+
+  test('an evidence part over 32 MiB is refused with 413', async () => {
+    // The hub answers before reading the whole body and the connection
+    // closes, so this client keeps its own connections out of the pool the
+    // later tests reuse.
     const hub = new HubClient(dev.base, aliceKey, (request) =>
       fetch(request, { keepalive: false })
     );
@@ -200,21 +282,78 @@ describe('signed migration routes', () => {
       repo: 'acme/web',
     });
     const token = await hub.issue(at('huge'), service);
+    const migration = hub.migration(at('huge'), token, service);
+    const read = await readSource(source, aliceKey, 'acme/web');
+    await migration.open(
+      read.consent(aliceKey, { service, tenant: orgId, repo: 'huge' })
+    );
+    const padded = (size: number): EvidenceRecord[] => [
+      { kind: 'op', key: 'padding', record: 'x'.repeat(size) },
+    ];
+    // Just under the bound, a part reaches the migrator, which refuses the
+    // record itself. Passed to the tenant object whole instead of as a
+    // stream, it would fail with a 500.
+    expect(
+      await refusedWith(migration.evidence(padded(31 * 1024 * 1024)))
+    ).toBe('400 invalid_evidence');
+    expect(
+      await refusedWith(migration.evidence(padded(33 * 1024 * 1024)))
+    ).toBe('413 too_large');
+  });
+
+  test('patches without a read proof is refused', async () => {
+    const hub = new HubClient(dev.base, aliceKey);
+    const service = await hub.prepare(at('proofs'), {
+      server: source.url,
+      repo: 'acme/web',
+    });
+    const token = await hub.issue(at('proofs'), service);
+    const migration = hub.migration(at('proofs'), token, service);
     const read = await readSource(source, aliceKey, 'acme/web');
     const consent = read.consent(aliceKey, {
       service,
       tenant: orgId,
-      repo: 'huge',
+      repo: 'proofs',
     });
-    const padded = {
-      ...read.evidence,
-      padding: 'x'.repeat(33 * 1024 * 1024),
-    } as typeof read.evidence;
+    await migration.open(consent);
+    await migration.evidence(evidenceRecords(read.evidence));
+    await migration.finish();
+    await transferTo(read, aliceKey, migration, consent);
+    const query = { limit: '1' };
+    const patches = (body: Uint8Array) =>
+      refusedWith(
+        hub.step(at('proofs'), token, 'patches', 'edit', body, query)
+      );
+    const readProof = (
+      client: HubClient,
+      step = 'patches',
+      scope: 'read' | 'edit' = 'read'
+    ) =>
+      client.prove(at('proofs'), token, step, scope, new Uint8Array(), query);
+    // No read proof at all, or a body that is no record.
+    expect(await patches(new Uint8Array())).toBe('400 malformed');
+    expect(await patches(encodeRecord({}))).toBe('400 malformed');
+    // A read proof from a key the credential was not issued to.
+    const stranger = new HubClient(dev.base, Identity.create());
     expect(
-      await refusedWith(
-        hub.migration(at('huge'), token, service).begin(consent, padded)
+      await patches(encodeRecord({ read: await readProof(stranger) }))
+    ).toBe('403 bad_proof');
+    // An edit proof where the read proof belongs, and a read proof made for
+    // another request.
+    expect(
+      await patches(
+        encodeRecord({ read: await readProof(hub, 'patches', 'edit') })
       )
-    ).toBe('ok');
+    ).toBe('403 scope_denied');
+    expect(
+      await patches(encodeRecord({ read: await readProof(hub, 'verify') }))
+    ).toBe('403 scope_denied');
+    // The step builds one patch with a fresh read proof, and refuses the
+    // same proof a second time.
+    const once = await readProof(hub);
+    expect(await patches(encodeRecord({ read: once }))).toBe('ok');
+    expect(await patches(encodeRecord({ read: once }))).toBe('403 replayed');
+    expect((await migration.patches(1)).built).toBe(2);
   });
 
   test('a key that is not linked gets nothing', async () => {
@@ -309,7 +448,7 @@ describe('signed migration routes', () => {
     ).toBe('403 not_an_admin');
   });
 
-  test("another admin's key cannot begin with a consent the owner signed", async () => {
+  test("another admin's key cannot open a consent the owner signed", async () => {
     expect(
       (await setMember(alice, org, 'carol@hub.test', [], true)).status
     ).toBe(204);
@@ -329,20 +468,16 @@ describe('signed migration routes', () => {
     });
     expect(
       await refusedWith(
-        carol
-          .migration(at('web3'), token, service)
-          .begin(consent, read.evidence)
+        carol.migration(at('web3'), token, service).open(consent)
       )
     ).toBe('403 not_owner');
   });
 
-  test('a file over 16 MiB is refused with 413', async () => {
-    // The hub answers before reading the whole body and the connection
-    // closes, so this client keeps its own connections out of the pool the
-    // later tests reuse.
-    const hub = new HubClient(dev.base, aliceKey, (request) =>
-      fetch(request, { keepalive: false })
-    );
+  test('an upload of a file over 16 MiB is refused with 413', async () => {
+    // One file may be up to 16 MiB; its upload body, about 21 MiB with the
+    // bytes in base64, is under the 32 MiB bound, so the tenant object
+    // refuses it.
+    const hub = new HubClient(dev.base, aliceKey);
     const service = await hub.prepare(at('web2'), {
       server: source.url,
       repo: 'acme/web',
@@ -351,11 +486,13 @@ describe('signed migration routes', () => {
     const migration = hub.migration(at('web2'), token, service);
     expect(
       await refusedWith(
-        migration.put({
-          path: 'big.bin',
-          contentId: 'x',
-          bytes: new Uint8Array(16 * 1024 * 1024 + 1),
-        })
+        migration.putMany([
+          {
+            path: 'big.bin',
+            contentId: 'x',
+            bytes: new Uint8Array(16 * 1024 * 1024 + 1),
+          },
+        ])
       )
     ).toBe('413 too_large');
   });
@@ -536,10 +673,14 @@ describe('an organization whose tenant ID is not its handle', () => {
     const migration = hub.migration(target, token, service);
     const read = await readSource(source, aliceKey, 'acme/web');
     const consent = read.consent(aliceKey, { service, tenant, repo: 'web' });
-    await migration.begin(consent, read.evidence);
+    await migration.open(consent);
+    await migration.evidence(evidenceRecords(read.evidence));
+    await migration.finish();
     expect(
       (await transferTo(read, aliceKey, migration, consent)).remaining
     ).toBe(0);
+    // The patches step's read proof names the tenant ID too.
+    while (!(await migration.patches(1)).done);
     expect((await migration.verify()).target).toEqual({
       service,
       tenant: betaId,
@@ -699,7 +840,7 @@ test('one admin preparing two repositories at once keeps both grants', async () 
 
 test('a body over the limit is cut off while it streams in', async () => {
   // Up to 200 MiB with no Content-Length. The hub must stop reading at the
-  // 16 MiB limit and answer, not read everything first.
+  // 32 MiB limit and answer, not read everything first.
   const chunk = new Uint8Array(1024 * 1024);
   let sent = 0;
   const body = new ReadableStream<Uint8Array>({
@@ -712,14 +853,11 @@ test('a body over the limit is cut off while it streams in', async () => {
       controller.enqueue(chunk);
     },
   });
-  const res = await fetch(
-    `${dev.base}/api/trusted/${org}/web/migrate/put?path=a&content=b`,
-    {
-      method: 'POST',
-      body,
-      keepalive: false,
-    }
-  );
+  const res = await fetch(`${dev.base}/api/trusted/${org}/web/migrate/upload`, {
+    method: 'POST',
+    body,
+    keepalive: false,
+  });
   // The hub answers 413 and closes the upload. Alchemy's dev proxy is still
   // writing the body then, and sometimes answers 502 itself ("Worker request
   // failed: write EPIPE"), so either status passes here; what matters is

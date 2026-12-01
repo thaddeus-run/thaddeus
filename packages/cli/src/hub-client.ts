@@ -2,19 +2,25 @@ import {
   type Action,
   type Grant,
   type IssueRequest,
+  type Proof,
   proveAction,
   proveIssue,
   type Scope,
 } from '@thaddeus.run/authority';
 import type { Identity } from '@thaddeus.run/identity';
-import type {
-  Cutover,
-  FileRef,
-  FileUpload,
-  MigrationState,
-  MigrationTarget,
-  Progress,
-  Report,
+import {
+  type Cutover,
+  type EvidenceProgress,
+  type EvidenceRecord,
+  type FileRef,
+  type FileUpload,
+  type MigrationState,
+  type MigrationTarget,
+  type PatchProgress,
+  type Progress,
+  type Report,
+  VERIFY_FILES,
+  type VerifyProgress,
 } from '@thaddeus.run/migrate';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 
@@ -316,6 +322,43 @@ export class HubClient {
     ).token;
   }
 
+  // The path of one migration step, with its query. The path names the
+  // organization by handle.
+  #stepPath(
+    target: HubTarget,
+    step: string,
+    query: Record<string, string>
+  ): string {
+    const search = new URLSearchParams(query).toString();
+    return `/api/trusted/${target.org}/${target.repo}/migrate/${step}${search === '' ? '' : `?${search}`}`;
+  }
+
+  /**
+   * A single-use proof for `scope` over the whole repository, bound to one
+   * migration step request with `body` and `query`. The action names the
+   * organization by tenant ID.
+   */
+  async prove(
+    target: HubTarget,
+    token: string,
+    step: string,
+    scope: Scope,
+    body: Uint8Array = new Uint8Array(),
+    query: Record<string, string> = {}
+  ): Promise<{ action: Action; proof: Proof }> {
+    const { tenant, repo } = target;
+    // The hub hashes the path and query exactly as it receives them.
+    const url = new URL(`${this.url}${this.#stepPath(target, step, query)}`);
+    const action: Action = {
+      scope,
+      tenant,
+      repo,
+      paths: ['**'],
+      digest: await requestDigest('POST', url.pathname + url.search, body),
+    };
+    return { action, proof: proveAction(this.key, token, action) };
+  }
+
   /** One signed migration step. */
   async step<T>(
     target: HubTarget,
@@ -325,20 +368,8 @@ export class HubClient {
     body: Uint8Array = new Uint8Array(),
     query: Record<string, string> = {}
   ): Promise<T> {
-    const { org, tenant, repo } = target;
-    const search = new URLSearchParams(query).toString();
-    const path = `/api/trusted/${org}/${repo}/migrate/${step}${search === '' ? '' : `?${search}`}`;
-    // The hub hashes the path and query exactly as it receives them.
-    const url = new URL(`${this.url}${path}`);
-    const action: Action = {
-      scope,
-      tenant,
-      repo,
-      paths: ['**'],
-      digest: await requestDigest('POST', url.pathname + url.search, body),
-    };
-    const proof = proveAction(this.key, token, action);
-    const res = await this.#post(path, body, {
+    const { proof } = await this.prove(target, token, step, scope, body, query);
+    const res = await this.#post(this.#stepPath(target, step, query), body, {
       'x-thaddeus-token': token,
       'x-thaddeus-proof': base64url(encoder.encode(JSON.stringify(proof))),
     });
@@ -387,12 +418,11 @@ export class HubMigration implements MigrationTarget {
     );
   }
 
+  // The steps of thaddeus 0.1.12-alpha and older, which a current hub
+  // answers with 410 cli_too_old. They stay until the migrate command
+  // drives the steps below.
   begin(consent: string, evidence: unknown): Promise<Progress> {
     return this.#step('begin', 'edit', encodeRecord({ consent, evidence }));
-  }
-
-  missing(): Promise<FileRef[]> {
-    return this.#step('missing', 'edit');
   }
 
   put(file: FileUpload): Promise<'stored' | 'present'> {
@@ -402,8 +432,78 @@ export class HubMigration implements MigrationTarget {
     });
   }
 
-  verify(): Promise<Report> {
-    return this.#step('verify', 'read');
+  /** Accepts the owner's consent and starts receiving its evidence. */
+  open(consent: string): Promise<EvidenceProgress> {
+    return this.#step('open', 'edit', encodeRecord({ consent }));
+  }
+
+  /** Sends one part of the evidence, as a record list. */
+  evidence(records: readonly EvidenceRecord[]): Promise<EvidenceProgress> {
+    return this.#step('evidence', 'edit', encodeRecord(records));
+  }
+
+  /** Checks the evidence as a whole once every part is in. */
+  finish(): Promise<Progress> {
+    return this.#step('finish', 'edit');
+  }
+
+  /** Files the hub still lacks, sorted; at most `limit` when given. */
+  missing(limit?: number): Promise<FileRef[]> {
+    return this.#step(
+      'missing',
+      'edit',
+      undefined,
+      limit === undefined ? {} : { limit: String(limit) }
+    );
+  }
+
+  /** Uploads a batch of decrypted files, as a record list. */
+  putMany(
+    files: readonly FileUpload[]
+  ): Promise<{ stored: number; present: number }> {
+    return this.#step(
+      'upload',
+      'edit',
+      encodeRecord(
+        files.map((f) => ({
+          path: f.path,
+          contentId: f.contentId,
+          bytes: f.bytes,
+        }))
+      )
+    );
+  }
+
+  /**
+   * Builds up to `limit` more patches. The hub opens files with read and
+   * seals patches with edit, so beside the request's edit proof the body
+   * carries a read proof for the same request. Its digest covers the method,
+   * path and query over an empty body, since the body holds the proof.
+   */
+  async patches(limit: number): Promise<PatchProgress> {
+    const query = { limit: String(limit) };
+    const read = await this.#client.prove(
+      this.#target,
+      this.#token,
+      'patches',
+      'read',
+      new Uint8Array(),
+      query
+    );
+    return this.#step('patches', 'edit', encodeRecord({ read }), query);
+  }
+
+  /** Verifies up to `limit` more files; the last slice answers the report. */
+  verifyNext(limit: number): Promise<VerifyProgress> {
+    return this.#step('verify', 'read', undefined, { limit: String(limit) });
+  }
+
+  /** Runs verifyNext to the end and returns the report. */
+  async verify(): Promise<Report> {
+    for (;;) {
+      const progress = await this.verifyNext(VERIFY_FILES);
+      if (progress.done) return progress.report;
+    }
   }
 
   cutover(latest: unknown): Promise<Cutover> {

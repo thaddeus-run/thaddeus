@@ -15,11 +15,20 @@ import {
 import { type CookieJar, signInByMagicLink } from './support/browser';
 import { type Dev, startDev } from './support/dev';
 import { createOrg, linkKeyByHook, tenantIdOf } from './support/hub';
-import { readSource, transferTo } from './support/source';
+import {
+  evidenceParts,
+  migrateSteps,
+  type StepOptions,
+  type StepRun,
+  type Stop,
+} from './support/migrate';
+import { evidenceRecords, readSource } from './support/source';
+import { evict } from './support/trusted';
 
-// Getting out of the states a migration can be left in: a repository that
-// changed at its source after it moved in, a cutover whose own Postgres
-// write failed, and a reservation that no migration ever used.
+// Getting out of the states a migration can be left in: a run killed in any
+// step, a repository that changed at its source after it moved in, a cutover
+// whose own Postgres write failed, and a reservation that no migration ever
+// used.
 
 let dev: Dev;
 let alice: CookieJar;
@@ -44,13 +53,15 @@ afterAll(async () => {
   await dev?.stop();
 }, 30_000);
 
-// Runs every step `thaddeus hub migrate` runs, and answers the version main
-// reached at cutover.
-async function migrate(
+// One run of `thaddeus hub migrate`: it reads the source, prepares, gets a
+// credential and signs a new consent, then runs the steps, up to `stop` when
+// it is given.
+async function run(
   source: Keyless,
   name: string,
-  repo = 'web'
-): Promise<number> {
+  repo: string,
+  options: StepOptions = {}
+): Promise<StepRun> {
   const hub = new HubClient(dev.base, owner);
   const service = await hub.prepare(at(repo), {
     server: source.url,
@@ -60,11 +71,24 @@ async function migrate(
   const migration = hub.migration(at(repo), token, service);
   const read = await readSource(source, owner, name);
   const consent = read.consent(owner, { service, tenant: orgId, repo });
-  await migration.begin(consent, read.evidence);
-  await transferTo(read, owner, migration, consent);
-  await migration.verify();
-  const cutover = await migration.cutover(await read.latest());
-  return cutover.views.find((v) => v.view === 'main')?.head.version ?? -1;
+  return migrateSteps(migration, read, owner, consent, options);
+}
+
+// The version main reached at cutover, or -1 when the run stopped first.
+function mainVersion(result: StepRun): number {
+  return (
+    result.cutover?.views.find((v) => v.view === 'main')?.head.version ?? -1
+  );
+}
+
+// Runs every step `thaddeus hub migrate` runs, and answers the version main
+// reached at cutover.
+async function migrate(
+  source: Keyless,
+  name: string,
+  repo = 'web'
+): Promise<number> {
+  return mainVersion(await run(source, name, repo));
 }
 
 async function refusedWith(work: Promise<unknown>): Promise<string> {
@@ -76,6 +100,59 @@ async function refusedWith(work: Promise<unknown>): Promise<string> {
     throw error;
   }
 }
+
+// Where a run is killed, and how many of the five files the next run still
+// has to upload: the first run uploads three of them in the upload step.
+const STOPS: [Stop, number][] = [
+  ['open', 5],
+  ['evidence', 5],
+  ['finish', 5],
+  ['upload', 2],
+  ['patches', 0],
+  ['verify', 0],
+];
+
+test.each(STOPS)(
+  'a migration killed in %s finishes on the next run, %d files left',
+  async (stop, missing) => {
+    const name = `acme/kill-${stop}`;
+    const repo = `kill-${stop}`;
+    const source = keyless(
+      `http://keyless-${crypto.randomUUID().slice(0, 6)}.test`
+    );
+    const author = await Author.create(source, owner, name);
+    await author.publish({
+      'a.txt': 'one\n',
+      'b.txt': 'bee\n',
+      'c.txt': 'c\n',
+    });
+    await author.publish({ 'a.txt': 'two\n', 'd.txt': 'dee\n' });
+    // Small evidence parts, so stopping in that step leaves some unsent.
+    const read = await readSource(source, owner, name);
+    expect(
+      evidenceParts(evidenceRecords(read.evidence), 1024).length
+    ).toBeGreaterThan(2);
+    const first = await run(source, name, repo, { stop, partBytes: 1024 });
+    expect(first.cutover).toBeNull();
+    // The tenant object starts again from storage, as after a crash.
+    await evict(dev, orgId);
+    const second = await run(source, name, repo, { partBytes: 1024 });
+    expect(mainVersion(second)).toBe(2);
+    // Files the first run sealed are not sent again.
+    expect(second.finished?.files).toBe(5);
+    expect(second.finished?.missing).toBe(missing);
+    for (const [path, text] of [
+      ['a.txt', 'two\n'],
+      ['b.txt', 'bee\n'],
+      ['d.txt', 'dee\n'],
+    ] as const) {
+      const raw = await alice.fetch(`/api/raw/${org}/${repo}/${path}`);
+      expect(raw.status).toBe(200);
+      expect(await raw.text()).toBe(text);
+    }
+  },
+  240_000
+);
 
 test('a repository changed after its migration comes over again after a rollback', async () => {
   const source = keyless(
