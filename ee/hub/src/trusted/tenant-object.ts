@@ -18,6 +18,7 @@ import type { HeadRecord } from '@thaddeus.run/log';
 import {
   type Cutover,
   type Entry,
+  EVIDENCE_PART_BYTES,
   type EvidenceProgress,
   type EvidenceRecord,
   type FileRef,
@@ -249,13 +250,14 @@ export class TenantObject extends DurableObject<HubEnv> {
   }
 
   // The evidence and upload bodies arrive as byte streams and are read here,
-  // so the route never passes one as a single RPC value.
+  // so the route never passes one as a single RPC value. Both are framed
+  // (see unframe).
   async migrateEvidence(
     signed: Signed,
     body: ReadableStream<Uint8Array>
   ): Promise<Outcome<EvidenceProgress>> {
     return this.#step(signed, 'evidence', async (m, a) =>
-      m.addEvidence(a, (await decodeBody(body)) as EvidenceRecord[])
+      m.addEvidence(a, evidenceOf(await readStream(body)))
     );
   }
 
@@ -283,10 +285,7 @@ export class TenantObject extends DurableObject<HubEnv> {
     body: ReadableStream<Uint8Array>
   ): Promise<Outcome<{ stored: number; present: number }>> {
     return this.#step(signed, 'upload', async (m, a) =>
-      m.putMany(
-        a,
-        uploadFiles(new Uint8Array(await new Response(body).arrayBuffer()))
-      )
+      m.putMany(a, uploadFiles(await readStream(body)))
     );
   }
 
@@ -685,28 +684,32 @@ export function contains(haystack: Uint8Array, needle: Uint8Array): boolean {
   return false;
 }
 
-// Reads a step body the route passed as a stream and decodes it as a store
-// record. A body that is not one is refused as malformed.
-async function decodeBody(body: ReadableStream<Uint8Array>): Promise<unknown> {
-  const bytes = new Uint8Array(await new Response(body).arrayBuffer());
-  try {
-    return decodeRecord(bytes);
-  } catch {
-    throw new TrustedError('malformed', 'the body is not a store record');
-  }
+// Reads a step body the route passed as a stream into one buffer.
+async function readStream(
+  body: ReadableStream<Uint8Array>
+): Promise<Uint8Array> {
+  return new Uint8Array(await new Response(body).arrayBuffer());
 }
 
+// The most bytes an upload body's header may hold: it lists at most
+// BATCH_FILES files.
+const UPLOAD_HEADER_LIMIT = 1024 * 1024;
+
 /**
- * Splits an upload body into its files. The body is a 4-byte big-endian
- * header length, the header, a store record listing `{ path, contentId,
- * length }` for each file, then the files' bytes back to back in that
- * order. Each file's bytes are a view into the body, not a copy, so a
- * 16 MiB file costs its 16 MiB once. packages/cli/src/hub-client.ts frames
- * it; change both together.
+ * Reads a framed body: a 4-byte big-endian header length, the header as a
+ * store record, then byte segments back to back. `take` hands out the next
+ * segment as a view into the body, not a copy, and `end` refuses bytes left
+ * over. A header over `maxHeader` bytes is refused as too large before it
+ * is decoded. packages/cli/src/hub-client.ts frames it; change both
+ * together.
  */
-function uploadFiles(body: Uint8Array): FileUpload[] {
+function unframe(
+  body: Uint8Array,
+  what: string,
+  maxHeader: number
+): { header: unknown; take(length: unknown): Uint8Array; end(): void } {
   function malformed(why: string): never {
-    throw new TrustedError('malformed', `the upload body ${why}`);
+    throw new TrustedError('malformed', `the ${what} ${why}`);
   }
   if (body.byteLength < 4) malformed('has no header length');
   const headerLength = new DataView(
@@ -714,6 +717,12 @@ function uploadFiles(body: Uint8Array): FileUpload[] {
     body.byteOffset,
     body.byteLength
   ).getUint32(0);
+  if (headerLength > maxHeader) {
+    throw new TrustedError(
+      'too_large',
+      `the ${what} has a header over ${maxHeader} bytes`
+    );
+  }
   let offset = 4 + headerLength;
   if (offset > body.byteLength) malformed('ends inside its header');
   let header: unknown;
@@ -722,36 +731,98 @@ function uploadFiles(body: Uint8Array): FileUpload[] {
   } catch {
     malformed('has a header that is not a store record');
   }
-  if (!Array.isArray(header)) malformed('header is not a list');
-  const files: FileUpload[] = [];
-  for (const entry of header as Partial<{
-    path: unknown;
-    contentId: unknown;
-    length: unknown;
-  }>[]) {
-    const { path, contentId, length } = entry ?? {};
-    if (
-      typeof path !== 'string' ||
-      typeof contentId !== 'string' ||
-      typeof length !== 'number' ||
-      !Number.isSafeInteger(length) ||
-      length < 0
-    ) {
-      malformed('header lists a file without path, contentId and length');
+  return {
+    header,
+    take(length) {
+      if (
+        typeof length !== 'number' ||
+        !Number.isSafeInteger(length) ||
+        length < 0
+      ) {
+        malformed('lists a length that is not a whole number');
+      }
+      if (offset + length > body.byteLength) malformed('ends inside a segment');
+      const segment = body.subarray(offset, offset + length);
+      offset += length;
+      return segment;
+    },
+    end() {
+      if (offset !== body.byteLength) malformed('has bytes after its end');
+    },
+  };
+}
+
+/**
+ * The files of an upload body. Its header lists `{ path, contentId, length
+ * }` for each file and the files' bytes follow in that order, so a 16 MiB
+ * file costs its 16 MiB once. A file over PUT_LIMIT is refused as too
+ * large before the migrator sees the batch.
+ */
+function uploadFiles(body: Uint8Array): FileUpload[] {
+  const { header, take, end } = unframe(
+    body,
+    'upload body',
+    UPLOAD_HEADER_LIMIT
+  );
+  if (!Array.isArray(header)) {
+    throw new TrustedError('malformed', 'the upload body header is not a list');
+  }
+  const files = header.map((entry: unknown): FileUpload => {
+    const { path, contentId, length } = (entry ?? {}) as Partial<
+      Record<'path' | 'contentId' | 'length', unknown>
+    >;
+    if (typeof path !== 'string' || typeof contentId !== 'string') {
+      throw new TrustedError(
+        'malformed',
+        'the upload body lists a file without path and contentId'
+      );
     }
-    if (length > PUT_LIMIT) {
+    if (typeof length === 'number' && length > PUT_LIMIT) {
       throw new TrustedError('too_large', `${path} is over ${PUT_LIMIT} bytes`);
     }
-    if (offset + length > body.byteLength) malformed('ends inside a file');
-    files.push({
-      path,
-      contentId,
-      bytes: body.subarray(offset, offset + length),
-    });
-    offset += length;
-  }
-  if (offset !== body.byteLength) malformed('has bytes after its last file');
+    return { path, contentId, bytes: take(length) };
+  });
+  end();
   return files;
+}
+
+/**
+ * The records of an evidence part. Its header lists them with each
+ * encrypted object's ciphertext replaced by its length, and the ciphertexts
+ * follow in that order. Each is put back as a view into the body, so the
+ * migrator checks the object's address over the real bytes. A part over
+ * EVIDENCE_PART_BYTES must hold exactly one record, or it is refused as too
+ * large; a header is never larger than that.
+ */
+function evidenceOf(body: Uint8Array): EvidenceRecord[] {
+  const { header, take, end } = unframe(
+    body,
+    'evidence part',
+    EVIDENCE_PART_BYTES
+  );
+  if (!Array.isArray(header)) {
+    throw new TrustedError(
+      'malformed',
+      'the evidence part header is not a list'
+    );
+  }
+  if (body.byteLength > EVIDENCE_PART_BYTES && header.length !== 1) {
+    throw new TrustedError(
+      'too_large',
+      `an evidence part over ${EVIDENCE_PART_BYTES} bytes holds one record`
+    );
+  }
+  const records = header.map((entry: unknown) => {
+    const record = entry as { kind?: unknown; record?: unknown } | null;
+    if (record?.kind !== 'object') return entry;
+    const object = record.record as { ciphertext?: unknown } | null;
+    return {
+      ...record,
+      record: { ...object, ciphertext: take(object?.ciphertext) },
+    };
+  });
+  end();
+  return records as EvidenceRecord[];
 }
 
 // Deterministic test bytes, so the test can hash the same content itself.

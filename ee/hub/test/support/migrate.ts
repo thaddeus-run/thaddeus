@@ -7,9 +7,9 @@ import {
   type Progress,
   VERIFY_FILES,
 } from '@thaddeus.run/migrate';
-import { encodeRecord } from '@thaddeus.run/store';
 
 import {
+  evidenceSize,
   HubClient,
   type HubMigration,
 } from '../../../../packages/cli/src/hub-client';
@@ -51,21 +51,23 @@ export interface StepRun {
 
 /**
  * Splits evidence records into parts of at most `partBytes` bytes once
- * encoded as one record list, in order. A record larger than that goes in a
- * part of its own.
+ * framed as HubMigration.evidence frames them, in order. A record larger
+ * than that, such as a large file's encrypted object, goes in a part of its
+ * own.
  */
 export function evidenceParts(
   records: readonly EvidenceRecord[],
   partBytes: number
 ): EvidenceRecord[][] {
-  // Each record encoded alone carries the record wrapper, which is more
-  // than the comma it costs in a list; the list's own wrapper fits in 64.
+  // Each header entry encoded alone carries the record wrapper, which is
+  // more than the comma it costs in a list; the frame's length and the
+  // list's own wrapper fit in 64.
   const budget = partBytes - 64;
   const parts: EvidenceRecord[][] = [];
   let part: EvidenceRecord[] = [];
   let bytes = 0;
   for (const record of records) {
-    const size = encodeRecord(record).byteLength;
+    const size = evidenceSize(record);
     if (part.length > 0 && bytes + size > budget) {
       parts.push(part);
       part = [];

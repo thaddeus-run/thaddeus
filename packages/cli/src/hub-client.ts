@@ -135,31 +135,83 @@ async function refusal(res: Response): Promise<HubRefusal> {
 }
 
 /**
- * Frames a batch of files as one upload body: a 4-byte big-endian header
- * length, the header, a store record listing `{ path, contentId, length }`
- * for each file, then the files' bytes back to back in that order. The hub
- * reads it in ee/hub/src/trusted/tenant-object.ts (uploadFiles); change both
- * together.
+ * Frames a header and the byte segments that follow it as one request body:
+ * a 4-byte big-endian header length, the header as a store record, then the
+ * segments back to back. Upload and evidence bodies use it, so file and
+ * ciphertext bytes travel raw instead of as base64 inside JSON. The hub reads
+ * it in ee/hub/src/trusted/tenant-object.ts (unframe); change both together.
+ */
+function frame(header: unknown, segments: readonly Uint8Array[]): Uint8Array {
+  const head = encodeRecord(header);
+  let size = 4 + head.byteLength;
+  for (const segment of segments) size += segment.byteLength;
+  const body = new Uint8Array(size);
+  new DataView(body.buffer).setUint32(0, head.byteLength);
+  body.set(head, 4);
+  let offset = 4 + head.byteLength;
+  for (const segment of segments) {
+    body.set(segment, offset);
+    offset += segment.byteLength;
+  }
+  return body;
+}
+
+/**
+ * An upload body: the header lists `{ path, contentId, length }` for each
+ * file, and the files' bytes follow in that order.
  */
 export function uploadBody(files: readonly FileUpload[]): Uint8Array {
-  const header = encodeRecord(
+  return frame(
     files.map((f) => ({
       path: f.path,
       contentId: f.contentId,
       length: f.bytes.byteLength,
-    }))
+    })),
+    files.map((f) => f.bytes)
   );
-  let size = 4 + header.byteLength;
-  for (const f of files) size += f.bytes.byteLength;
-  const body = new Uint8Array(size);
-  new DataView(body.buffer).setUint32(0, header.byteLength);
-  body.set(header, 4);
-  let offset = 4 + header.byteLength;
-  for (const f of files) {
-    body.set(f.bytes, offset);
-    offset += f.bytes.byteLength;
+}
+
+// An evidence record as an evidence part's header lists it, with an
+// encrypted object's ciphertext replaced by its length, and the ciphertext
+// that follows the header for it; null for any other record.
+function framedRecord(record: EvidenceRecord): {
+  entry: EvidenceRecord;
+  bytes: Uint8Array | null;
+} {
+  const object = record.record as { ciphertext?: unknown } | null;
+  if (record.kind !== 'object' || !(object?.ciphertext instanceof Uint8Array)) {
+    return { entry: record, bytes: null };
   }
-  return body;
+  return {
+    entry: {
+      ...record,
+      record: { ...object, ciphertext: object.ciphertext.byteLength },
+    },
+    bytes: object.ciphertext,
+  };
+}
+
+/**
+ * The bytes `record` adds to an evidence part: its header entry and its
+ * ciphertext. A part holds at most EVIDENCE_PART_BYTES unless it holds one
+ * record, so a record larger than that goes in a part of its own.
+ */
+export function evidenceSize(record: EvidenceRecord): number {
+  const { entry, bytes } = framedRecord(record);
+  return encodeRecord(entry).byteLength + (bytes?.byteLength ?? 0);
+}
+
+/**
+ * An evidence part body: the header lists the records, each encrypted
+ * object's ciphertext replaced by its length, and the ciphertexts follow in
+ * that order.
+ */
+export function evidenceBody(records: readonly EvidenceRecord[]): Uint8Array {
+  const framed = records.map(framedRecord);
+  return frame(
+    framed.map((f) => f.entry),
+    framed.flatMap((f) => (f.bytes === null ? [] : [f.bytes]))
+  );
 }
 
 export interface LinkStart {
@@ -466,11 +518,11 @@ export class HubMigration implements MigrationTarget {
   }
 
   /**
-   * Sends one part of the evidence, as a record list. The hub refuses a
-   * part over EVIDENCE_PART_BYTES encoded.
+   * Sends one part of the evidence, framed by `evidenceBody`. The hub
+   * refuses a part over EVIDENCE_PART_BYTES unless it holds one record.
    */
   evidence(records: readonly EvidenceRecord[]): Promise<EvidenceProgress> {
-    return this.#step('evidence', 'edit', encodeRecord(records));
+    return this.#step('evidence', 'edit', evidenceBody(records));
   }
 
   /** Checks the evidence as a whole once every part is in. */

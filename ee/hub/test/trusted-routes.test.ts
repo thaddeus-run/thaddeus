@@ -33,6 +33,7 @@ import {
   evidenceRecords,
   type Keyless,
   readSource,
+  type Source,
   sourceRepo,
   transferTo,
 } from './support/source';
@@ -42,6 +43,10 @@ let dev: Dev;
 let alice: CookieJar;
 let aliceKey: Identity;
 let source: Keyless;
+// A source holding one 16 MiB file, and its owner's read of it.
+const SIXTEEN = 16 * 1024 * 1024;
+let sixteen: Keyless;
+let sixteenRead: Source;
 const org = `acme-${crypto.randomUUID().slice(0, 6)}`;
 let orgId: string;
 
@@ -123,11 +128,22 @@ async function repositoryRows(id: string, name: string): Promise<number> {
 
 beforeAll(async () => {
   await ready();
+  aliceKey = Identity.create();
+  // Built and read before the hub starts: doing that in this process takes
+  // close to 1 GB at its peak, which beside the hub's dev server on a small
+  // host gets the server killed.
+  sixteen = await sourceRepo(
+    aliceKey,
+    'acme/sixteen',
+    [{ 'small.txt': 's\n', 'big.txt': 'S'.repeat(SIXTEEN) }],
+    { maxRequestBodyBytes: 64 * 1024 * 1024 }
+  );
+  sixteenRead = await readSource(sixteen, aliceKey, 'acme/sixteen');
+  Bun.gc(true);
   dev = await startDev();
   alice = await signInByMagicLink(dev.base, 'alice@hub.test');
   expect((await createOrg(alice, org)).status).toBe(201);
   orgId = await tenantIdOf(dev, org);
-  aliceKey = Identity.create();
   await link('alice@hub.test', aliceKey);
   await seedOrg(dev, {
     id: betaId,
@@ -274,7 +290,7 @@ describe('signed migration routes', () => {
     expect(await migration.status()).toBeNull();
   });
 
-  test('an evidence part over 8 MiB is refused with 413', async () => {
+  test('an evidence part over 8 MiB is refused with 413 unless it holds one record', async () => {
     // The hub answers before reading the whole body and the connection
     // closes, so this client keeps its own connections out of the pool the
     // later tests reuse.
@@ -291,16 +307,35 @@ describe('signed migration routes', () => {
     await migration.open(
       read.consent(aliceKey, { service, tenant: orgId, repo: 'huge' })
     );
-    const padded = (size: number): EvidenceRecord[] => [
-      { kind: 'op', key: 'padding', record: 'x'.repeat(size) },
+    const padded = (...sizes: number[]): EvidenceRecord[] =>
+      sizes.map((size, i) => ({
+        kind: 'op',
+        key: `padding-${i}`,
+        record: 'x'.repeat(size),
+      }));
+    // An object whose ciphertext does not hash to its id.
+    const object = (size: number): EvidenceRecord[] => [
+      {
+        kind: 'object',
+        key: 'forged',
+        record: { id: 'forged', ciphertext: new Uint8Array(size) },
+      },
     ];
-    // Just under the bound, a part reaches the migrator, which refuses the
-    // record itself.
+    // Under the bound, or over it with one record, a part reaches the
+    // migrator, which refuses the record itself.
     expect(
       await refusedWith(migration.evidence(padded(EVIDENCE_PART_BYTES - 4096)))
     ).toBe('400 invalid_evidence');
     expect(
-      await refusedWith(migration.evidence(padded(EVIDENCE_PART_BYTES)))
+      await refusedWith(migration.evidence(object(EVIDENCE_PART_BYTES + 1)))
+    ).toBe('400 invalid_evidence');
+    // Over it with two records, or over 17 MiB with one, it is refused.
+    const half = EVIDENCE_PART_BYTES / 2;
+    expect(await refusedWith(migration.evidence(padded(half, half)))).toBe(
+      '413 too_large'
+    );
+    expect(
+      await refusedWith(migration.evidence(object(17 * 1024 * 1024 + 1)))
     ).toBe('413 too_large');
   });
 
@@ -943,3 +978,59 @@ test('a body over the limit is cut off while it streams in', async () => {
   expect([413, 502]).toContain(res.status);
   expect(sent).toBeLessThan(100);
 });
+
+// Last in the file: it holds the most memory in this process and in the hub's
+// dev server, and on a small host the server may not outlive it.
+test('a 16 MiB file migrates end to end, its evidence and its upload each alone', async () => {
+  const size = SIXTEEN;
+  const hub = new HubClient(dev.base, aliceKey);
+  const service = await hub.prepare(at('sixteen'), {
+    server: sixteen.url,
+    repo: 'acme/sixteen',
+  });
+  const token = await hub.issue(at('sixteen'), service);
+  const migration = hub.migration(at('sixteen'), token, service);
+  // Record what each evidence part and upload batch held.
+  const parts: EvidenceRecord[][] = [];
+  const sendPart = migration.evidence.bind(migration);
+  migration.evidence = (records) => {
+    parts.push([...records]);
+    return sendPart(records);
+  };
+  const batches: number[][] = [];
+  const sendBatch = migration.putMany.bind(migration);
+  migration.putMany = (files) => {
+    batches.push(files.map((f) => f.bytes.byteLength));
+    return sendBatch(files);
+  };
+  const read = sixteenRead;
+  const consent = read.consent(aliceKey, {
+    service,
+    tenant: orgId,
+    repo: 'sixteen',
+  });
+  const run = await migrateSteps(migration, read, aliceKey, consent);
+  expect(run.finished).toMatchObject({ files: 2, missing: 2 });
+  expect(run.cutover?.views.find((v) => v.view === 'main')?.head.version).toBe(
+    1
+  );
+  // The big file's encrypted object went up in a part of its own, and
+  // the file in a batch of its own.
+  const objects = parts.flat().filter((r) => r.kind === 'object');
+  expect(objects).toHaveLength(2);
+  expect(
+    parts.filter(
+      (part) =>
+        part.length === 1 &&
+        part[0]?.kind === 'object' &&
+        ((part[0].record as { ciphertext: Uint8Array }).ciphertext.byteLength ??
+          0) > size
+    )
+  ).toHaveLength(1);
+  expect(batches).toContainEqual([size]);
+  const raw = await alice.fetch(`/api/raw/${org}/sixteen/big.txt`);
+  expect(raw.status).toBe(200);
+  const bytes = new Uint8Array(await raw.arrayBuffer());
+  expect(bytes.byteLength).toBe(size);
+  expect(bytes.every((b) => b === 0x53)).toBe(true);
+}, 240_000);

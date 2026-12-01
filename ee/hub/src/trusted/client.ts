@@ -6,8 +6,9 @@ import type { HubEnv } from '../env';
 export const PUT_LIMIT = 16 * 1024 * 1024;
 
 /**
- * The most bytes of one upload body: one file of PUT_LIMIT, or a batch the
- * migrator bounds at BATCH_BYTES, with room for the header that lists them.
+ * The most bytes of one upload body, or of an evidence part that holds one
+ * record: a file of PUT_LIMIT or its encrypted object, or a batch the
+ * migrator bounds at BATCH_BYTES, with room for the header.
  */
 export const UPLOAD_LIMIT = PUT_LIMIT + 1024 * 1024;
 

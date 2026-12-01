@@ -6,7 +6,6 @@ import type {
   Scope,
 } from '@thaddeus.run/authority';
 import type { HeadRecord } from '@thaddeus.run/log';
-import { EVIDENCE_PART_BYTES } from '@thaddeus.run/migrate';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { and, eq, isNotNull, isNull, or } from 'drizzle-orm';
 
@@ -47,8 +46,9 @@ import {
 const ALL_SCOPES: Scope[] = ['edit', 'execute', 'integrate', 'read', 'review'];
 // A repository name inside an organization.
 const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
-// The body of any other step. An evidence part is at most
-// EVIDENCE_PART_BYTES and an upload at most UPLOAD_LIMIT.
+// The body of any other step. An upload or evidence part is at most
+// UPLOAD_LIMIT; the tenant object holds an evidence part of several records
+// to EVIDENCE_PART_BYTES.
 const BODY_LIMIT = 32 * 1024 * 1024;
 // How far the clock of a resolve or prepare request may be from ours.
 const SIGNED_BODY_SKEW_MS = 5 * 60 * 1000;
@@ -333,8 +333,7 @@ async function cliTooOld(request: Request): Promise<Response> {
 
 // The most bytes a step's body may hold before it is refused with 413.
 function bodyLimit(step: string): number {
-  if (step === 'evidence') return EVIDENCE_PART_BYTES;
-  if (step === 'upload') return UPLOAD_LIMIT;
+  if (step === 'evidence' || step === 'upload') return UPLOAD_LIMIT;
   return BODY_LIMIT;
 }
 
