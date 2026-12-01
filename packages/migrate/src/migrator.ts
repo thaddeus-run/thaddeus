@@ -167,6 +167,9 @@ export interface MigratorOptions {
   // The service's durable state, usually the backend the authority uses.
   readonly backend: Backend;
   readonly now?: () => number;
+  // The plaintext bytes after which a verify slice ends; VERIFY_BYTES
+  // unless a test sets a smaller budget.
+  readonly verifyBytes?: number;
 }
 
 interface StoredContent {
@@ -241,8 +244,23 @@ interface Checked {
 // How many keys a scan of stored records reads at a time.
 const SCAN_PAGE = 1_000;
 
-// How many files `verify` opens per slice.
-const VERIFY_SLICE = 500;
+/** The most files one `putMany` batch holds. */
+export const BATCH_FILES = 200;
+
+/**
+ * The most plaintext bytes a `putMany` batch of several files holds. One
+ * larger file goes in a batch of its own, and the host bounds its size.
+ */
+export const BATCH_BYTES: number = 8 * 1024 * 1024;
+
+/** The most files one `verifyNext` slice opens; a larger limit is cut to it. */
+export const VERIFY_FILES = 500;
+
+/**
+ * The plaintext bytes after which a `verifyNext` slice ends. A slice opens
+ * at least one file, so it holds at most this plus one file.
+ */
+export const VERIFY_BYTES: number = 64 * 1024 * 1024;
 
 const repoKey = (repo: string): string => digest('thaddeus.migrate.name', repo);
 const fileKey = (f: FileRef): string => `${f.path}\0${f.contentId}`;
@@ -327,6 +345,7 @@ export class Migrator {
   readonly #custody: KeyCustody;
   readonly #backend: Backend;
   readonly #now: () => number;
+  readonly #verifyBytes: number;
   readonly #locks = new Map<string, Promise<unknown>>();
 
   constructor(options: MigratorOptions) {
@@ -337,6 +356,7 @@ export class Migrator {
     this.#custody = options.custody;
     this.#backend = options.backend;
     this.#now = options.now ?? Date.now;
+    this.#verifyBytes = options.verifyBytes ?? VERIFY_BYTES;
   }
 
   /** The DID of the service this migrator writes for. */
@@ -508,11 +528,13 @@ export class Migrator {
 
   /**
    * Seals a batch of files the owner decrypted, under one authorization.
-   * Each file's bytes must hash to the content id the owner's signed
-   * operations name, at a path some migrated version holds. Every file is
-   * checked before any is sealed, so a batch with one bad file seals
-   * nothing. A file already sealed, or sent twice in the batch, counts as
-   * present.
+   * A batch holds at most BATCH_FILES files and, when it holds more than
+   * one, at most BATCH_BYTES of plaintext; a larger batch is refused as
+   * `malformed`. Each file's bytes must hash to the content id the owner's
+   * signed operations name, at a path some migrated version holds. Every
+   * file is checked before any is sealed, so a batch with one bad file
+   * seals nothing. A file already sealed, or sent twice in the batch,
+   * counts as present.
    */
   async putMany(
     authorization: Authorization,
@@ -521,6 +543,22 @@ export class Migrator {
     const { tenant, repo } = this.#target(authorization, 'edit', true);
     if (!Array.isArray(files) || files.some((file) => !isRecord(file))) {
       throw new MigrationError('malformed', 'a batch is a list of files');
+    }
+    if (files.length > BATCH_FILES) {
+      throw new MigrationError(
+        'malformed',
+        `a batch holds at most ${BATCH_FILES} files`
+      );
+    }
+    let bytes = 0;
+    for (const file of files) {
+      if (file.bytes instanceof Uint8Array) bytes += file.bytes.length;
+    }
+    if (files.length > 1 && bytes > BATCH_BYTES) {
+      throw new MigrationError(
+        'malformed',
+        `a batch of several files holds at most ${BATCH_BYTES} bytes`
+      );
     }
     return this.#lock(tenant, repo, async () => {
       const { state, consent } = await this.#owned(
@@ -573,9 +611,10 @@ export class Migrator {
   }
 
   /**
-   * Compares the trusted copy with the source before cutover, `limit` files
-   * at a time. Each call opens the next `limit` sealed files after a stored
-   * cursor through key custody, checks each hash and stores its size. The
+   * Compares the trusted copy with the source before cutover, a slice at a
+   * time. Each call opens sealed files after a stored cursor through key
+   * custody, checks each hash and stores its size, until it has opened
+   * `limit` files (at most VERIFY_FILES) or VERIFY_BYTES of plaintext. The
    * call that checks the last file also checks every evidence record the
    * consent received is still stored, builds the report from the stored
    * summary and sizes, and moves the migration to `verified`. Refuses with
@@ -589,6 +628,7 @@ export class Migrator {
   ): Promise<VerifyProgress> {
     const { tenant, repo } = this.#target(authorization, 'read', true);
     checkLimit(limit);
+    const most = Math.min(limit, VERIFY_FILES);
     return this.#lock(tenant, repo, async () => {
       const { state, consent } = await this.#owned(
         tenant,
@@ -606,7 +646,7 @@ export class Migrator {
         prefix,
         meta,
         state.consent,
-        limit
+        most
       );
       if (checked < meta.files) {
         return { done: false, checked, total: meta.files };
@@ -643,7 +683,7 @@ export class Migrator {
    */
   async verify(authorization: Authorization): Promise<Report> {
     while (true) {
-      const progress = await this.verifyNext(authorization, VERIFY_SLICE);
+      const progress = await this.verifyNext(authorization, VERIFY_FILES);
       if (progress.done) return progress.report;
     }
   }
@@ -1395,10 +1435,11 @@ export class Migrator {
     for (const name of wanted) invalid(`evidence ${name} is missing`);
   }
 
-  // Opens and checks up to `limit` files after the stored cursor, in summary
-  // order, then stores their sizes and the cursor after them. A file that is
-  // not sealed yet ends the slice with `incomplete` once what came before it
-  // is stored. Returns the cursor it ends on.
+  // Opens and checks files after the stored cursor, in summary order, until
+  // it has opened `limit` files or the byte budget of plaintext, then stores
+  // their sizes and the cursor after them. It opens at least one file. A
+  // file that is not sealed yet ends the slice with `incomplete` once what
+  // came before it is stored. Returns the cursor it ends on.
   async #verifySlice(
     tenant: string,
     repo: string,
@@ -1411,7 +1452,12 @@ export class Migrator {
     const base = migratePrefix(tenant, repo);
     let cursor = await this.#cursor(base, consentId);
     let opened = 0;
-    while (opened < limit && cursor.chunk < meta.chunks.length) {
+    let bytesOpened = 0;
+    while (
+      opened < limit &&
+      bytesOpened < this.#verifyBytes &&
+      cursor.chunk < meta.chunks.length
+    ) {
       const entries = await readChunk(this.#backend, prefix, cursor.chunk);
       const sizes = await this.#sizes(base, consentId, cursor);
       if (cursor.offset >= entries.length) {
@@ -1431,6 +1477,8 @@ export class Migrator {
           break;
         }
         sizes.push(bytes.length);
+        bytesOpened += bytes.length;
+        if (bytesOpened >= this.#verifyBytes) break;
       }
       const done = sizes.length - cursor.offset;
       if (done > 0) {

@@ -19,7 +19,13 @@ import { decodeConsent, type PinnedView, signConsent } from './consent';
 import { MigrationError } from './errors';
 import type { Evidence } from './evidence';
 import { type Entry, historyOf, sortEntries, type Version } from './history';
-import type { FileRef, FileUpload, Migrator } from './migrator';
+import {
+  BATCH_BYTES,
+  BATCH_FILES,
+  type FileRef,
+  type FileUpload,
+  type Migrator,
+} from './migrator';
 
 export interface ReadSourceOptions {
   // The server URL the consent names as the source. The client already
@@ -302,11 +308,6 @@ function collect(
   };
 }
 
-// The most files, and plaintext bytes, `transferTo` sends in one batch. A
-// file larger than the byte bound goes in a batch of its own.
-const BATCH_FILES = 200;
-const BATCH_BYTES = 8 * 1024 * 1024;
-
 /**
  * Where an import sends files: the migration steps an owner's client calls
  * while it uploads, without the `Migrator` or `Authorization` behind them.
@@ -370,10 +371,12 @@ export async function transfer(
 
 /**
  * `transfer` to any migration target. It asks the target what is missing
- * once, then decrypts those files and sends them in batches of at most 200
- * files or 8 MiB of plaintext, so running it again after an interruption
- * sends only what the target still reports missing. The consent checks run
- * before the target is asked anything.
+ * once, then decrypts those files and sends them in batches within the
+ * bounds `putMany` enforces: at most 200 files (BATCH_FILES) or 8 MiB of
+ * plaintext (BATCH_BYTES), with a larger file in a batch of its own. So
+ * running it again after an interruption sends only what the target still
+ * reports missing. The consent checks run before the target is asked
+ * anything.
  */
 export async function transferTo(
   source: Source,

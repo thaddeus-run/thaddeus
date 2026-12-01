@@ -7,6 +7,8 @@ import type { EncryptedObject } from '@thaddeus.run/store';
 import { describe, expect, test } from 'bun:test';
 
 import {
+  BATCH_BYTES,
+  BATCH_FILES,
   boundTarget,
   decodeConsent,
   type EvidenceRecord,
@@ -14,11 +16,13 @@ import {
   type FileRef,
   type FileUpload,
   type MigrationTarget,
-  type Migrator,
+  Migrator,
   signConsent,
   Source,
   transfer,
   transferTo,
+  VERIFY_BYTES,
+  VERIFY_FILES,
   verifyArchive,
 } from '../src';
 import { chunkOf, holds, readMeta, writeSummary } from '../src/summary';
@@ -763,6 +767,111 @@ describe('batched uploads and verify in slices', () => {
     expect((await s.migrator.verify(st.read)).files).toBe(total);
     // The ten files checked before the refusal were not opened again.
     expect(await audited(s, 'plaintext.read')).toBe(total);
+  });
+
+  test('the step limits are the numbers the hub bounds requests with', () => {
+    expect(BATCH_FILES).toBe(200);
+    expect(BATCH_BYTES).toBe(8 * 1024 * 1024);
+    expect(VERIFY_FILES).toBe(500);
+    expect(VERIFY_BYTES).toBe(64 * 1024 * 1024);
+  });
+
+  test('putMany refuses more than 200 files or several files over 8 MiB', async () => {
+    const { s, token, st, records } = await sizable();
+    await inParts(s.migrator, st.edit, token, records);
+    const MiB = 1024 * 1024;
+    // Files no migrated version holds: a batch within the bounds gets as
+    // far as the summary lookup and is refused there.
+    const fake = (i: number, size: number): FileUpload => ({
+      path: `f/${i}`,
+      contentId: 'a'.repeat(64),
+      bytes: new Uint8Array(size),
+    });
+    const many = Array.from({ length: 201 }, (_, i) => fake(i, 1));
+
+    const tooMany = await refused(
+      s.migrator.putMany(st.edit, many),
+      'malformed'
+    );
+    expect(tooMany.message).toBe('a batch holds at most 200 files');
+    const tooBig = await refused(
+      s.migrator.putMany(st.edit, [fake(0, 4 * MiB), fake(1, 4 * MiB + 1)]),
+      'malformed'
+    );
+    expect(tooBig.message).toBe(
+      'a batch of several files holds at most 8388608 bytes'
+    );
+    // At the bounds a batch is let through to the file checks.
+    await refused(
+      s.migrator.putMany(st.edit, many.slice(0, 200)),
+      'not_in_evidence'
+    );
+    await refused(
+      s.migrator.putMany(st.edit, [fake(0, 4 * MiB), fake(1, 4 * MiB)]),
+      'not_in_evidence'
+    );
+    // One file larger than the byte bound goes alone, as transferTo sends
+    // it; the host bounds its size.
+    await refused(
+      s.migrator.putMany(st.edit, [fake(0, 9 * MiB)]),
+      'not_in_evidence'
+    );
+    expect(await audited(s, 'plaintext.write')).toBe(0);
+  });
+
+  test('a verify slice stops after its byte budget even when its limit allows more files', async () => {
+    const { owner, s, source, token, st, records } = await sizable();
+    await inParts(s.migrator, st.edit, token, records);
+    // Summary order, which verification follows, and each file's size.
+    const order = await s.migrator.missing(st.edit);
+    const sizes = (await uploads(source, owner, order)).map(
+      (f) => f.bytes.length
+    );
+    await transfer(source, owner, s.migrator, st.edit, token);
+    const budgeted = (verifyBytes: number) =>
+      new Migrator({
+        authority: s.authority,
+        custody: s.custody,
+        backend: s.backend,
+        now: s.clock.now,
+        verifyBytes,
+      });
+
+    // A one-byte budget still opens one file a slice.
+    const tiny = budgeted(1);
+    for (const checked of [1, 2, 3]) {
+      const before = await audited(s, 'plaintext.read');
+      expect(await tiny.verifyNext(st.read, 7)).toEqual({
+        done: false,
+        checked,
+        total: order.length,
+      });
+      expect((await audited(s, 'plaintext.read')) - before).toBe(1);
+    }
+
+    // With 50 bytes, each slice goes on while it is under the budget and
+    // stops at the file that reaches it, well before 7 files.
+    const budget = 50;
+    const small = budgeted(budget);
+    const lengths: number[] = [];
+    let at = 3;
+    let report;
+    while (report === undefined) {
+      const step = await small.verifyNext(st.read, 7);
+      const end = step.done ? order.length : step.checked;
+      const slice = sizes.slice(at, end);
+      const bytes = slice.reduce((a, b) => a + b, 0);
+      lengths.push(slice.length);
+      expect(slice.length).toBeGreaterThan(0);
+      expect(bytes - (slice.at(-1) ?? 0)).toBeLessThan(budget);
+      expect(bytes >= budget || end === order.length).toBe(true);
+      if (step.done) report = step.report;
+      at = end;
+    }
+    expect(Math.max(...lengths)).toBeLessThan(7);
+    expect(report.files).toBe(order.length);
+    expect(report.bytes).toBe(sizes.reduce((a, b) => a + b, 0));
+    expect(await audited(s, 'plaintext.read')).toBe(order.length);
   });
 
   test('verify starts over after a rollback under the same consent', async () => {

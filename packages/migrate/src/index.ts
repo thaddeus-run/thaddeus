@@ -42,7 +42,15 @@ export {
   revisionId,
 } from './history';
 export type { Entry, Version } from './history';
-export { ARCHIVE_FORMAT, Migrator, TRUSTED_FORMAT } from './migrator';
+export {
+  ARCHIVE_FORMAT,
+  BATCH_BYTES,
+  BATCH_FILES,
+  Migrator,
+  TRUSTED_FORMAT,
+  VERIFY_BYTES,
+  VERIFY_FILES,
+} from './migrator';
 export type {
   Cutover,
   EvidenceProgress,
