@@ -1222,10 +1222,15 @@ describe('after a runtime restart and an eviction', () => {
         codeOf(await readAs(holder, token, 'src/app.ts')),
       ]).toEqual([label, 'revoked']);
     }
-    const reader = (await policyOf(dev, acme)).members.find(
-      (m) => m.kind === 'worker'
-    );
-    expect(reader).toBeDefined();
+    // The revoked worker is still a member, so revocation, not removal, is
+    // what refuses it.
+    const worker = revokedHolders.find((h) => h.label === 'worker');
+    const members = (await policyOf(dev, acme)).members;
+    expect(
+      members.some(
+        (m) => m.kind === 'worker' && m.subject === worker?.holder.did
+      )
+    ).toBe(true);
     const page = await alice.fetch(`/api/raw/${acme}/web/src/app.ts`);
     expect(await page.text()).toContain(MARK.src);
     expect((await bob.fetch(`/api/raw/${acme}/web/src/app.ts`)).status).toBe(
