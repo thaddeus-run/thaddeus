@@ -89,9 +89,10 @@ export interface Org {
  * it puts each organization's handle where that organization's ID stands.
  * Any other tenant ID, such as the one a foreign credential names, becomes
  * "another organization": its handle could tell the reader more than they
- * may know. Only a whole name is replaced, so the ID of an organization made
- * before tenant IDs, which can be a short word, leaves the same letters
- * inside a DID or another name alone.
+ * may know. The ID of an organization made before tenant IDs is left as it
+ * is. It is a handle that organization used to have, so it shows nothing
+ * new, and it can be a short word such as `key` or `in` that also occurs
+ * elsewhere in a message.
  */
 export function withHandles(
   message: string,
@@ -99,7 +100,7 @@ export function withHandles(
 ): string {
   let shown = message;
   for (const { id, handle } of orgs) {
-    if (id === handle) continue;
+    if (!TENANT_ID.test(id)) continue;
     shown = shown.replace(
       new RegExp(`(?<![a-z0-9-])${id}(?![a-z0-9-])`, 'g'),
       handle
@@ -327,6 +328,14 @@ export async function createOrg(
   }
   if (!outcome.ok) {
     await db().delete(organizations).where(eq(organizations.id, id));
+    // A tenant already under this ID means the random ID collided with
+    // one in use. The handle is free, and the next try draws a new ID.
+    if (outcome.code === 'tenant_exists') {
+      throw new TrustedError(
+        outcome.code,
+        `${handle} could not be created; try again`
+      );
+    }
     // The rows are gone, so the browser's route cannot look this
     // organization up to name it by handle; name it here.
     throw new TrustedError(

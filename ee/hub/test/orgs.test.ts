@@ -200,10 +200,11 @@ describe('organizations', () => {
     await nextTenantId(dev, taken);
     const refused = await createOrg(alice, handle);
     expect(refused.status).toBe(500);
-    // The refusal names the organization by handle, not by tenant ID.
+    // The refusal names the organization by handle, not by tenant ID, and
+    // says to try again, since the handle itself is free.
     expect(JSON.parse(await refused.text())).toEqual({
       error: 'tenant_exists',
-      message: `${handle} already exists`,
+      message: `${handle} could not be created; try again`,
     });
     const sql = postgres(dev.postgres.url, { max: 1 });
     try {
