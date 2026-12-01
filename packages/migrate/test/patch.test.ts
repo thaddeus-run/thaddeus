@@ -1,4 +1,6 @@
+import type { KeyCustody } from '@thaddeus.run/authority';
 import { Identity } from '@thaddeus.run/identity';
+import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { describe, expect, test } from 'bun:test';
 import { applyPatch } from 'diff';
 
@@ -7,12 +9,18 @@ import {
   type FilePatch,
   Migrator,
   PATCH_BYTES,
+  PATCH_EDIT_BUDGET,
   PATCH_FILES,
   PATCH_MAX_EDIT_LENGTH,
+  PATCH_SLICE_MS,
   patchFor,
+  type Source,
+  type StoredFilePatch,
   transfer,
+  wholeFilePatch,
 } from '../src';
-import { utf8 } from '../src/codec';
+import { digest, pad, utf8 } from '../src/codec';
+import { storedPatchFor } from '../src/patch';
 import {
   audited,
   Author,
@@ -23,7 +31,9 @@ import {
   readOnly,
   readSource,
   refused,
+  type Service,
   service,
+  type Steps,
   steps,
   storedBytes,
   tenant,
@@ -158,10 +168,84 @@ describe('patchFor', () => {
     expect(patchFor('late.txt', null, late).binary).toBe(false);
   });
 
+  test('the edit cap shrinks as files grow, so a large file with many scattered edits is whole', () => {
+    // 100,000 lines a side: the cap is 200,000,000 / 200,000 = 1,000 edits.
+    // A replaced line is one deletion and one addition.
+    const before = lines(100_000);
+    const replaced = (every: number): string =>
+      before.replaceAll(/^line (\d+)$/gm, (line, n: string) =>
+        Number(n) % every === 0 ? `edit ${n}` : line
+      );
+    const within = replaced(250); // 400 lines, 800 edits
+    const past = replaced(160); // 625 lines, 1,250 edits
+    const small = storedPatchFor('f.txt', utf8(before), utf8(within));
+    expect(small.whole).toBe(false);
+    expect(small.text?.match(/^@@ /gm)).toHaveLength(400);
+    const large = storedPatchFor('f.txt', utf8(before), utf8(past));
+    expect(large).toEqual({
+      path: 'f.txt',
+      kind: 'modified',
+      binary: false,
+      whole: true,
+      text: null,
+    });
+    const patch = patchFor('f.txt', utf8(before), utf8(past));
+    expect(patch.text).toBe(
+      wholeFilePatch('f.txt', 'modified', utf8(before), utf8(past))
+    );
+    expect(applied(before, patch)).toBe(past);
+  });
+
+  test('a 1,300,000-line file with 2,000 scattered edits produces its patch within 2 s', () => {
+    const rows: string[] = [];
+    for (let i = 0; i < 1_300_000; i++) rows.push(`line ${i}\n`);
+    const before = utf8(rows.join(''));
+    for (let i = 0; i < rows.length; i += 650) rows[i] = `edit ${i}\n`;
+    const after = utf8(rows.join(''));
+    rows.length = 0;
+    expect(before.length).toBeGreaterThan(15 * 1024 * 1024);
+
+    const started = performance.now();
+    const patch = patchFor('big.log', before, after);
+    const elapsed = performance.now() - started;
+    expect(elapsed).toBeLessThan(2_000);
+    // Past the cap of 200,000,000 / 2,600,000 = 76 edits.
+    const head =
+      'diff --git a/big.log b/big.log\n--- a/big.log\n+++ b/big.log\n@@ -1,1300000 +1,1300000 @@\n-line 0\n';
+    expect(patch.text?.slice(0, head.length)).toBe(head);
+  });
+
+  test('wholeFilePatch is the patch patchFor gives an added, deleted or rewritten file', () => {
+    const one = utf8('a\nb\n');
+    const two = utf8('c\nd');
+    expect(wholeFilePatch('x', 'added', null, one)).toBe(
+      patchFor('x', null, one).text as string
+    );
+    expect(wholeFilePatch('x', 'deleted', two, null)).toBe(
+      patchFor('x', two, null).text as string
+    );
+    expect(wholeFilePatch('x', 'modified', one, two)).toBe(
+      'diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-a\n-b\n+c\n+d\n\\ No newline at end of file\n'
+    );
+    expect(wholeFilePatch('empty', 'added', null, new Uint8Array())).toBe(
+      'diff --git a/empty b/empty\n'
+    );
+    // The kind must agree with the sides given.
+    for (const [kind, before, after] of [
+      ['added', one, two],
+      ['deleted', null, two],
+      ['modified', one, null],
+    ] as const) {
+      expect(() => wholeFilePatch('x', kind, before, after)).toThrow();
+    }
+  });
+
   test('the patch limits are the numbers the hub bounds requests with', () => {
     expect(PATCH_MAX_EDIT_LENGTH).toBe(4_000);
+    expect(PATCH_EDIT_BUDGET).toBe(200_000_000);
     expect(PATCH_FILES).toBe(200);
     expect(PATCH_BYTES).toBe(64 * 1024 * 1024);
+    expect(PATCH_SLICE_MS).toBe(1_000);
   });
 });
 
@@ -172,11 +256,12 @@ describe('patchFor', () => {
 //   main 2     changes docs/guide.md and img/logo.png, adds src/lib.rs
 //   main 3     deletes README.md, changes src/main.rs
 //   release 0  main 3's four files, added
-// 13 pairs, three of them img/logo.png, which is binary. Building them all
-// opens 16 sides and seals 10 patches.
+// 13 pairs: three of them img/logo.png, which is binary; docs/guide.md in
+// main 2 and src/main.rs in main 3 are changes with stored text; the other
+// eight are added or deleted files, stored as whole. Building them all
+// opens 16 sides and seals 13 records.
 const PAIRS = 13;
 const OPENS = 16;
-const SEALS = 10;
 
 async function begun() {
   const owner = Identity.create();
@@ -229,6 +314,55 @@ async function migrated() {
   return world;
 }
 
+// Checks every patch a cut-over migration stored against storedPatchFor of
+// the owner's own files, and that each whole one, built with
+// wholeFilePatch, is the patch patchFor makes. Returns how many of each
+// form there are.
+async function expectStoredPatches(
+  s: Service,
+  st: Steps,
+  source: Source,
+  owner: Identity
+): Promise<{ text: number; whole: number; binary: number }> {
+  const forms = { text: 0, whole: 0, binary: 0 };
+  for (const view of source.views) {
+    let before: (typeof view.history)[number]['entries'] = [];
+    for (const version of view.history) {
+      const paths = changedPaths(before, version.entries);
+      const side = async (
+        entries: typeof before,
+        path: string
+      ): Promise<Uint8Array | null> => {
+        const entry = entries.find((e) => e.path === path);
+        return entry === undefined ? null : source.plaintext(owner, entry);
+      };
+      const stored = await s.migrator.patchesAt(
+        st.read,
+        view.view,
+        version.version,
+        paths
+      );
+      for (const [i, path] of paths.entries()) {
+        const old = await side(before, path);
+        const now = await side(version.entries, path);
+        const patch = stored[i] as StoredFilePatch;
+        expect(patch).toEqual(storedPatchFor(path, old, now));
+        const served = patch.whole
+          ? wholeFilePatch(path, patch.kind, old, now)
+          : patch.text;
+        expect(served).toBe(patchFor(path, old, now).text);
+        forms[patch.binary ? 'binary' : patch.whole ? 'whole' : 'text'] += 1;
+      }
+      before = version.entries;
+    }
+  }
+  return forms;
+}
+
+// Where `patches` stores the patch of `path` at one version of a view.
+const patchKey = (view: string, version: number, path: string): string =>
+  `trusted/acme/${digest('thaddeus.migrate.name', 'web')}/patch/${digest('thaddeus.migrate.view', view)}/${pad(version)}/${digest('thaddeus.migrate.path', path)}`;
+
 describe('patches built during migration', () => {
   test('patches builds one sealed patch per changed file per version', async () => {
     const { owner, s, source, token, st, files } = await begun();
@@ -243,7 +377,7 @@ describe('patches built during migration', () => {
     });
     // Custody recorded every side it opened and every patch it sealed.
     expect(await audited(s, 'plaintext.read')).toBe(OPENS);
-    expect(await audited(s, 'plaintext.write')).toBe(files + SEALS);
+    expect(await audited(s, 'plaintext.write')).toBe(files + PAIRS);
     const keys = (await s.backend.list('trusted/acme/')).filter((k) =>
       k.includes('/patch/')
     );
@@ -267,47 +401,33 @@ describe('patches built during migration', () => {
         path: 'docs/guide.md',
         kind: 'modified',
         binary: false,
+        whole: false,
         text: 'diff --git a/docs/guide.md b/docs/guide.md\n--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -2,7 +2,7 @@\n line 2\n line 3\n line 4\n-line 5\n+five\n line 6\n line 7\n line 8\n',
       },
-      { path: 'img/logo.png', kind: 'modified', binary: true, text: null },
+      {
+        path: 'img/logo.png',
+        kind: 'modified',
+        binary: true,
+        whole: false,
+        text: null,
+      },
+      // An added file is whole: the hub builds it from the file itself.
       {
         path: 'src/lib.rs',
         kind: 'added',
         binary: false,
-        text: 'diff --git a/src/lib.rs b/src/lib.rs\n--- /dev/null\n+++ b/src/lib.rs\n@@ -0,0 +1 @@\n+pub fn run() {}\n\\ No newline at end of file\n',
+        whole: true,
+        text: null,
       },
       // src/main.rs did not change in version 2.
       null,
     ]);
-
-    // Every stored patch is the one patchFor makes from the owner's files.
-    for (const view of source.views) {
-      let before: (typeof view.history)[number]['entries'] = [];
-      for (const version of view.history) {
-        const paths = changedPaths(before, version.entries);
-        const side = async (
-          entries: typeof before,
-          path: string
-        ): Promise<Uint8Array | null> => {
-          const entry = entries.find((e) => e.path === path);
-          return entry === undefined ? null : source.plaintext(owner, entry);
-        };
-        const expected: FilePatch[] = [];
-        for (const path of paths) {
-          expected.push(
-            patchFor(
-              path,
-              await side(before, path),
-              await side(version.entries, path)
-            )
-          );
-        }
-        expect(
-          await s.migrator.patchesAt(st.read, view.view, version.version, paths)
-        ).toEqual(expected);
-        before = version.entries;
-      }
-    }
+    // Only the two changes within the cap stored patch text.
+    expect(await expectStoredPatches(s, st, source, owner)).toEqual({
+      text: 2,
+      whole: 8,
+      binary: 3,
+    });
   });
 
   test('patches resumes from its cursor', async () => {
@@ -339,7 +459,7 @@ describe('patches built during migration', () => {
     });
     // Each pair was built once.
     expect(await audited(after, 'plaintext.read')).toBe(OPENS);
-    expect(await audited(after, 'plaintext.write')).toBe(files + SEALS);
+    expect(await audited(after, 'plaintext.write')).toBe(files + PAIRS);
 
     // Once done, a call builds nothing more.
     expect(await after.migrator.patches(st2.read, st2.edit, 200)).toEqual({
@@ -350,29 +470,81 @@ describe('patches built during migration', () => {
     expect(await audited(after, 'plaintext.read')).toBe(OPENS);
   });
 
-  test('a patches slice stops after its byte budget and builds at least one pair', async () => {
+  test('a patches slice ends after its byte or time budget, builds at least one pair, and changes no patch', async () => {
     const { owner, s, source, token, st } = await begun();
     await transfer(source, owner, s.migrator, st.edit, token);
-    const tiny = new Migrator({
-      authority: s.authority,
-      custody: s.custody,
-      backend: s.backend,
-      now: s.clock.now,
-      patchBytes: 1,
-    });
+    const budgeted = (budget: { patchBytes?: number; patchSliceMs?: number }) =>
+      new Migrator({
+        authority: s.authority,
+        custody: s.custody,
+        backend: s.backend,
+        now: s.clock.now,
+        ...budget,
+      });
+    // A one-byte budget, then a zero-millisecond one: one pair a slice.
+    const bytes = budgeted({ patchBytes: 1 });
+    const time = budgeted({ patchSliceMs: 0 });
     for (let built = 1; built < PAIRS; built++) {
-      expect(await tiny.patches(st.read, st.edit, 200)).toEqual({
+      const slice = built <= 6 ? bytes : time;
+      expect(await slice.patches(st.read, st.edit, 200)).toEqual({
         done: false,
         built,
         total: PAIRS,
       });
     }
-    expect(await tiny.patches(st.read, st.edit, 200)).toEqual({
+    expect(await time.patches(st.read, st.edit, 200)).toEqual({
       done: true,
       built: PAIRS,
       total: PAIRS,
     });
     expect(await audited(s, 'plaintext.read')).toBe(OPENS);
+
+    // The patches are the ones one slice builds.
+    await s.migrator.verify(st.read);
+    await s.migrator.cutover(st.integrate, await source.latest());
+    expect(await expectStoredPatches(s, st, source, owner)).toEqual({
+      text: 2,
+      whole: 8,
+      binary: 3,
+    });
+  });
+
+  test('a slice stopped part way keeps every pair it finished', async () => {
+    const { owner, s, source, token, st, files } = await begun();
+    await transfer(source, owner, s.migrator, st.edit, token);
+    // Custody that stops working at the fourth seal, as a request killed
+    // for its CPU time stops.
+    let seals = 0;
+    const stopping = {
+      seal: (...args: Parameters<KeyCustody['seal']>) => {
+        seals += 1;
+        if (seals > 3) throw new Error('stopped');
+        return s.custody.seal(...args);
+      },
+      open: (...args: Parameters<KeyCustody['open']>) =>
+        s.custody.open(...args),
+    } as unknown as KeyCustody;
+    const stopped = new Migrator({
+      authority: s.authority,
+      custody: stopping,
+      backend: s.backend,
+      now: s.clock.now,
+    });
+    let caught: unknown;
+    try {
+      await stopped.patches(st.read, st.edit, 200);
+    } catch (error) {
+      caught = error;
+    }
+    expect((caught as Error).message).toBe('stopped');
+
+    // The next request starts at the fourth pair: each pair is sealed once.
+    expect(await s.migrator.patches(st.read, st.edit, 200)).toEqual({
+      done: true,
+      built: PAIRS,
+      total: PAIRS,
+    });
+    expect(await audited(s, 'plaintext.write')).toBe(files + PAIRS);
   });
 
   test("patches needs the owner's read and edit authorizations for one repository", async () => {
@@ -412,7 +584,7 @@ describe('patches built during migration', () => {
     expect(await s.migrator.patches(st.read, st.edit, 200)).toMatchObject({
       done: true,
     });
-    expect(await audited(s, 'plaintext.write')).toBe(files + SEALS);
+    expect(await audited(s, 'plaintext.write')).toBe(files + PAIRS);
 
     // A rollback withdraws the patches, so the same consent builds them again.
     await s.migrator.rollback(st.integrate);
@@ -464,6 +636,42 @@ describe('reading stored patches', () => {
       s.migrator.patchesAt(narrow, 'main', 9, []),
       'not_in_evidence'
     );
+  });
+
+  test('a patch moved to another version or view, or with changed sizes, is refused', async () => {
+    const { s, st } = await migrated();
+    const guide = await s.backend.get(patchKey('main', 2, 'docs/guide.md'));
+    const main = await s.backend.get(patchKey('release', 0, 'src/main.rs'));
+    const lib = await s.backend.get(patchKey('main', 2, 'src/lib.rs'));
+    if (guide === undefined || main === undefined || lib === undefined) {
+      throw new Error('patches missing');
+    }
+    // docs/guide.md did not change in main 3; its main 2 patch moved there
+    // decrypts, since it is sealed under the same path, but says main 2.
+    await s.backend.put(patchKey('main', 3, 'docs/guide.md'), guide);
+    // release 0 added src/main.rs; that record put in main 3's place.
+    await s.backend.put(patchKey('main', 3, 'src/main.rs'), main);
+    for (const path of ['docs/guide.md', 'src/main.rs']) {
+      await refused(
+        s.migrator.patchesAt(st.read, 'main', 3, [path]),
+        'invalid_evidence'
+      );
+    }
+    // The sizes in the record must be the ones sealed with it.
+    const record = decodeRecord(lib) as Record<string, unknown>;
+    await s.backend.put(
+      patchKey('main', 2, 'src/lib.rs'),
+      encodeRecord({ ...record, after: 1 })
+    );
+    await refused(
+      s.migrator.patchesAt(st.read, 'main', 2, ['src/lib.rs']),
+      'invalid_evidence'
+    );
+    // The untouched patches still read.
+    expect(
+      (await s.migrator.patchesAt(st.read, 'main', 2, ['docs/guide.md']))[0]
+        ?.text
+    ).toContain('+five\n');
   });
 
   test('patchesAt answers null for a version migrated without patches', async () => {

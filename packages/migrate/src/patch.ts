@@ -3,11 +3,20 @@ import { structuredPatch } from 'diff';
 import { MigrationError } from './errors';
 
 /**
- * The most line insertions and deletions a patch looks for. A file that
- * needs more is shown as one hunk that deletes every old line and adds every
- * new one, so one pathological file cannot stall a migration step.
+ * The most line insertions and deletions a patch looks for in a small file.
+ * A file that needs more is shown as one hunk that deletes every old line
+ * and adds every new one.
  */
 export const PATCH_MAX_EDIT_LENGTH = 4_000;
+
+/**
+ * Lines times edits a patch may cost. jsdiff's work grows with the lines of
+ * both sides times the edits it tries, so a larger file gets a lower cap:
+ * `min(PATCH_MAX_EDIT_LENGTH, floor(PATCH_EDIT_BUDGET / lines))`. The cap
+ * depends on the file alone, never on the clock, so every machine builds
+ * the same patch. On the KVM host no file took more than about 1.6 s.
+ */
+export const PATCH_EDIT_BUDGET = 200_000_000;
 
 // Lines of context around each change, as git writes by default.
 const CONTEXT = 3;
@@ -16,6 +25,10 @@ const CONTEXT = 3;
 const BINARY_PREFIX = 8 * 1024;
 
 const NO_NEWLINE = '\\ No newline at end of file';
+
+// 32-bit FNV-1a, to hash lines for the edit lower bound.
+const FNV_OFFSET = 0x81_1c_9d_c5;
+const FNV_PRIME = 0x01_00_01_93;
 
 // Keeps a byte order mark as text, so a change to it shows in the patch.
 const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
@@ -29,6 +42,17 @@ export interface FilePatch {
   readonly kind: 'added' | 'deleted' | 'modified';
   readonly binary: boolean;
   readonly text: string | null;
+}
+
+/**
+ * A patch as the migration stores it and `patchesAt` reads it back. A
+ * `whole` patch deletes every old line and adds every new one: an added or
+ * deleted file, or a change past the edit cap. Its text is not stored, since
+ * it is as large as both versions; `wholeFilePatch` builds it from them.
+ * `text` is set only for a modified text file within the cap.
+ */
+export interface StoredFilePatch extends FilePatch {
+  readonly whole: boolean;
 }
 
 // One hunk as `structuredPatch` gives it: each line with its +, - or space
@@ -46,110 +70,196 @@ interface Hunk {
  * The patch of one file between two versions: `before` is null for an added
  * file and `after` for a deleted one. Text gets `diff --git a/p b/p`, `---`
  * and `+++` lines with /dev/null for the absent side, and hunks with three
- * lines of context. A file whose change needs more than
- * PATCH_MAX_EDIT_LENGTH edits gets one hunk that deletes every old line and
- * adds every new one. A binary file on either side has no text.
+ * lines of context. An added or deleted file, or a change past the edit cap,
+ * gets one hunk that deletes every old line and adds every new one. A binary
+ * file on either side has no text.
  */
 export function patchFor(
   path: string,
   before: Uint8Array | null,
   after: Uint8Array | null
 ): FilePatch {
+  const { kind, binary, whole, text } = storedPatchFor(path, before, after);
+  return {
+    path,
+    kind,
+    binary,
+    text: whole ? wholeFilePatch(path, kind, before, after) : text,
+  };
+}
+
+/**
+ * What the migration stores for one file's change: `patchFor`, except that
+ * a whole patch is only marked, not written out. Only a modified text file
+ * within the edit cap runs jsdiff.
+ */
+export function storedPatchFor(
+  path: string,
+  before: Uint8Array | null,
+  after: Uint8Array | null
+): StoredFilePatch {
   if (before === null && after === null) {
     throw new MigrationError(
       'malformed',
       `a patch of ${path} needs the file on at least one side`
     );
   }
-  const kind =
+  const kind: FilePatch['kind'] =
     before === null ? 'added' : after === null ? 'deleted' : 'modified';
   if (isBinary(before) || isBinary(after)) {
-    return { path, kind, binary: true, text: null };
+    return { path, kind, binary: true, whole: false, text: null };
   }
-  const old = splitLines(before === null ? '' : decoder.decode(before));
-  const now = splitLines(after === null ? '' : decoder.decode(after));
-  const hunks = kind === 'modified' ? diffHunks(old, now) : wholeFile(old, now);
+  const whole: StoredFilePatch = {
+    path,
+    kind,
+    binary: false,
+    whole: true,
+    text: null,
+  };
+  if (before === null || after === null) return whole;
+  const oldLines = countLines(before);
+  const newLines = countLines(after);
+  const cap = Math.min(
+    PATCH_MAX_EDIT_LENGTH,
+    Math.floor(PATCH_EDIT_BUDGET / Math.max(1, oldLines + newLines))
+  );
+  const old = decoder.decode(before);
+  const now = decoder.decode(after);
+  if (leastEdits(old, oldLines, now, newLines) > cap) return whole;
+  const patch = structuredPatch('', '', old, now, undefined, undefined, {
+    context: CONTEXT,
+    maxEditLength: cap,
+  });
+  if (patch === undefined) return whole;
   return {
     path,
     kind,
     binary: false,
+    whole: false,
     text:
-      fileHeader(path, before !== null, after !== null, hunks.length > 0) +
-      hunks.map(formatHunk).join(''),
+      fileHeader(path, true, true, patch.hunks.length > 0) +
+      hunksText(patch.hunks),
   };
+}
+
+/**
+ * The patch that deletes every line of `before` and adds every line of
+ * `after`, in the same format as `patchFor`: what it gives an added or
+ * deleted file and a change past the edit cap. The hub builds a stored
+ * whole patch with it from both versions of the file. For text files only.
+ */
+export function wholeFilePatch(
+  path: string,
+  kind: FilePatch['kind'],
+  before: Uint8Array | null,
+  after: Uint8Array | null
+): string {
+  if (
+    (kind === 'added') !== (before === null) ||
+    (kind === 'deleted') !== (after === null)
+  ) {
+    throw new MigrationError(
+      'malformed',
+      `a ${kind} file has ${before === null ? 'no' : 'a'} version before and ${after === null ? 'no' : 'a'} version after`
+    );
+  }
+  const old = before === null ? '' : decoder.decode(before);
+  const now = after === null ? '' : decoder.decode(after);
+  const out: string[] = [''];
+  const oldLines = appendLines(out, '-', old);
+  const newLines = appendLines(out, '+', now);
+  if (oldLines === 0 && newLines === 0) {
+    return fileHeader(path, before !== null, after !== null, false);
+  }
+  out[0] =
+    fileHeader(path, before !== null, after !== null, true) +
+    hunkHeader(1, oldLines, 1, newLines);
+  return out.join('');
 }
 
 function isBinary(bytes: Uint8Array | null): boolean {
   return bytes !== null && bytes.subarray(0, BINARY_PREFIX).includes(0);
 }
 
-// Splits text into the lines jsdiff compares: each with its newline, the
-// last without one when the text does not end in a newline.
-function splitLines(text: string): string[] {
-  const out: string[] = [];
+// The lines jsdiff splits a file into: one per newline, and one more for
+// text after the last newline. Counted on the bytes, since UTF-8 decoding
+// never adds or removes a newline.
+function countLines(bytes: Uint8Array): number {
+  let lines = 0;
+  for (let at = bytes.indexOf(10); at >= 0; at = bytes.indexOf(10, at + 1)) {
+    lines += 1;
+  }
+  const last = bytes.at(-1);
+  return last !== undefined && last !== 10 ? lines + 1 : lines;
+}
+
+// A lower bound on the line insertions and deletions any diff of the two
+// sides needs: every copy of a line that one side has more of must be
+// inserted or deleted. Lines are compared by 32-bit hash, so two lines that
+// collide count as equal and the bound only gets lower. A full rewrite is
+// past the cap here at once, without jsdiff's token arrays.
+function leastEdits(
+  old: string,
+  oldLines: number,
+  now: string,
+  newLines: number
+): number {
+  const a = lineHashes(old, oldLines);
+  const b = lineHashes(now, newLines);
+  let i = 0;
+  let j = 0;
+  let edits = 0;
+  while (i < a.length && j < b.length) {
+    const x = a[i] ?? 0;
+    const y = b[j] ?? 0;
+    if (x === y) {
+      i += 1;
+      j += 1;
+    } else if (x < y) {
+      i += 1;
+      edits += 1;
+    } else {
+      j += 1;
+      edits += 1;
+    }
+  }
+  return edits + (a.length - i) + (b.length - j);
+}
+
+// The sorted hashes of each line of `text`, newline included.
+function lineHashes(text: string, lines: number): Uint32Array {
+  const out = new Uint32Array(lines);
+  let at = 0;
+  let hash = FNV_OFFSET;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    hash = Math.imul(hash ^ code, FNV_PRIME);
+    if (code === 10) {
+      out[at] = hash;
+      at += 1;
+      hash = FNV_OFFSET;
+    }
+  }
+  if (at < lines) out[at] = hash;
+  return out.sort();
+}
+
+// Pushes every line of `text` with `sign` in front, and git's marker after a
+// last line with no newline. Returns how many lines it pushed.
+function appendLines(out: string[], sign: '-' | '+', text: string): number {
+  let lines = 0;
   let start = 0;
   while (start < text.length) {
     const end = text.indexOf('\n', start);
+    lines += 1;
     if (end < 0) {
-      out.push(text.slice(start));
+      out.push(`${sign}${text.slice(start)}\n${NO_NEWLINE}\n`);
       break;
     }
-    out.push(text.slice(start, end + 1));
+    out.push(sign + text.slice(start, end + 1));
     start = end + 1;
   }
-  return out;
-}
-
-// The hunks of a changed file. `structuredPatch` tries every edit length up
-// to the cap before it gives up, which takes seconds for a large file, so a
-// file that certainly needs more edits skips it: every copy of a line that
-// one side has more of than the other must be inserted or deleted.
-function diffHunks(old: readonly string[], now: readonly string[]): Hunk[] {
-  const surplus = new Map<string, number>();
-  for (const line of old) surplus.set(line, (surplus.get(line) ?? 0) + 1);
-  for (const line of now) surplus.set(line, (surplus.get(line) ?? 0) - 1);
-  let edits = 0;
-  for (const count of surplus.values()) edits += Math.abs(count);
-  if (edits <= PATCH_MAX_EDIT_LENGTH) {
-    const patch = structuredPatch(
-      '',
-      '',
-      old.join(''),
-      now.join(''),
-      undefined,
-      undefined,
-      { context: CONTEXT, maxEditLength: PATCH_MAX_EDIT_LENGTH }
-    );
-    if (patch !== undefined) return patch.hunks;
-  }
-  return wholeFile(old, now);
-}
-
-// One hunk that deletes every old line and adds every new one; none when
-// both sides are empty.
-function wholeFile(old: readonly string[], now: readonly string[]): Hunk[] {
-  if (old.length === 0 && now.length === 0) return [];
-  return [
-    {
-      oldStart: 1,
-      oldLines: old.length,
-      newStart: 1,
-      newLines: now.length,
-      lines: [...marked('-', old), ...marked('+', now)],
-    },
-  ];
-}
-
-function marked(sign: '-' | '+', lines: readonly string[]): string[] {
-  const out: string[] = [];
-  for (const line of lines) {
-    if (line.endsWith('\n')) {
-      out.push(sign + line.slice(0, -1));
-    } else {
-      out.push(sign + line, NO_NEWLINE);
-    }
-  }
-  return out;
+  return lines;
 }
 
 // git's file header. With no hunks, as for an empty file, git writes no
@@ -172,8 +282,23 @@ function fileHeader(
 
 // A hunk header as git writes it: a side with no lines starts at the line
 // before, and a count of one is left out.
-function formatHunk(hunk: Hunk): string {
+function hunkHeader(
+  oldStart: number,
+  oldLines: number,
+  newStart: number,
+  newLines: number
+): string {
   const range = (start: number, count: number): string =>
     `${count === 0 ? start - 1 : start}${count === 1 ? '' : `,${count}`}`;
-  return `@@ -${range(hunk.oldStart, hunk.oldLines)} +${range(hunk.newStart, hunk.newLines)} @@\n${hunk.lines.join('\n')}\n`;
+  return `@@ -${range(oldStart, oldLines)} +${range(newStart, newLines)} @@\n`;
+}
+
+function hunksText(hunks: readonly Hunk[]): string {
+  return hunks
+    .map(
+      (h) =>
+        hunkHeader(h.oldStart, h.oldLines, h.newStart, h.newLines) +
+        `${h.lines.join('\n')}\n`
+    )
+    .join('');
 }

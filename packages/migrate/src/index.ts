@@ -49,6 +49,7 @@ export {
   Migrator,
   PATCH_BYTES,
   PATCH_FILES,
+  PATCH_SLICE_MS,
   TRUSTED_FORMAT,
   VERIFY_BYTES,
   VERIFY_FILES,
@@ -68,8 +69,13 @@ export type {
   VerifyProgress,
   VersionChanges,
 } from './migrator';
-export { PATCH_MAX_EDIT_LENGTH, patchFor } from './patch';
-export type { FilePatch } from './patch';
+export {
+  PATCH_EDIT_BUDGET,
+  PATCH_MAX_EDIT_LENGTH,
+  patchFor,
+  wholeFilePatch,
+} from './patch';
+export type { FilePatch, StoredFilePatch } from './patch';
 export { buildReport, evidenceDigest, REPORT_FORMAT } from './report';
 export type { Report, ReportVersion } from './report';
 export { boundTarget, Source, transfer, transferTo } from './source';

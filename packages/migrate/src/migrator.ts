@@ -41,7 +41,7 @@ import {
   verifyEvidence,
 } from './evidence';
 import { changedPaths, type Entry } from './history';
-import { type FilePatch, patchFor } from './patch';
+import { type StoredFilePatch, storedPatchFor } from './patch';
 import {
   buildReport,
   evidenceDigest,
@@ -184,6 +184,9 @@ export interface MigratorOptions {
   // The plaintext bytes after which a patches slice ends; PATCH_BYTES
   // unless a test sets a smaller budget.
   readonly patchBytes?: number;
+  // The milliseconds of `now` after which a patches slice ends;
+  // PATCH_SLICE_MS unless a test sets another.
+  readonly patchSliceMs?: number;
 }
 
 interface StoredContent {
@@ -253,18 +256,39 @@ interface PatchCursor {
   readonly total: number;
 }
 
-// One file's patch in one version of a view. The text is sealed under the
-// file's path; a binary file has none and `size` 0.
-interface StoredPatch {
+// One file's patch in one version of a view. `before` and `after` are the
+// bytes of the file on each side, null where it is absent, and `size` the
+// bytes of the stored patch text, 0 when there is none, so a part can be
+// sized without opening anything. `sealed` holds, sealed under the file's
+// path, a PatchHeader line and then the patch text.
+interface PatchRecord {
+  readonly v: 1;
+  readonly before: number | null;
+  readonly after: number | null;
+  readonly size: number;
+  readonly sealed: SealedContent;
+}
+
+// What a sealed patch says it is. Sealing it with the text binds the patch
+// to its view, version and kind as custody binds it to its path, so a record
+// moved to another key is refused. `form` is `text` for stored patch text,
+// `whole` for a patch built from both versions when served, and `binary`.
+interface PatchHeader {
   readonly v: 1;
   readonly view: string;
   readonly version: number;
-  readonly path: string;
-  readonly kind: FilePatch['kind'];
-  readonly binary: boolean;
-  // The UTF-8 bytes of the patch text.
+  readonly kind: StoredFilePatch['kind'];
+  readonly form: 'text' | 'whole' | 'binary';
+  readonly before: number | null;
+  readonly after: number | null;
   readonly size: number;
-  readonly sealed: SealedContent | null;
+}
+
+// One pair's patch and the bytes of each side it was built from.
+interface BuiltPatch {
+  readonly patch: StoredFilePatch;
+  readonly before: number | null;
+  readonly after: number | null;
 }
 
 // A consent with its evidence loaded and checked, for `export`.
@@ -314,6 +338,13 @@ export const PATCH_FILES = 200;
  * least one pair, so it opens at most this plus one pair's two files.
  */
 export const PATCH_BYTES: number = 64 * 1024 * 1024;
+
+/**
+ * The milliseconds after which a `patches` slice ends. A slice builds at
+ * least one pair, so it runs for at most this plus one pair, which
+ * PATCH_EDIT_BUDGET bounds.
+ */
+export const PATCH_SLICE_MS = 1_000;
 
 const repoKey = (repo: string): string => digest('thaddeus.migrate.name', repo);
 const fileKey = (f: FileRef): string => `${f.path}\0${f.contentId}`;
@@ -438,6 +469,7 @@ export class Migrator {
   readonly #now: () => number;
   readonly #verifyBytes: number;
   readonly #patchBytes: number;
+  readonly #patchSliceMs: number;
   readonly #locks = new Map<string, Promise<unknown>>();
 
   constructor(options: MigratorOptions) {
@@ -450,6 +482,7 @@ export class Migrator {
     this.#now = options.now ?? Date.now;
     this.#verifyBytes = options.verifyBytes ?? VERIFY_BYTES;
     this.#patchBytes = options.patchBytes ?? PATCH_BYTES;
+    this.#patchSliceMs = options.patchSliceMs ?? PATCH_SLICE_MS;
   }
 
   /** The DID of the service this migrator writes for. */
@@ -707,14 +740,16 @@ export class Migrator {
    * Builds the patch of every file each migrated version changed, a slice at
    * a time, after the uploads and before `verifyNext`. Each call takes the
    * (version, changed path) pairs after a stored cursor, in summary order:
-   * it opens both sides through key custody with `read`, seals `patchFor`'s
-   * text under the file's path with `edit` and stores it with the file's
-   * kind. A binary file's kind is stored with no text. A slice ends after
-   * `limit` pairs (at most PATCH_FILES) or once it has opened PATCH_BYTES of
-   * plaintext, and builds at least one. Refuses with `incomplete` at the
-   * first file that is not sealed yet, keeping the patches built before it.
-   * Both authorizations must cover the whole repository and be the
-   * migrating owner's.
+   * it opens both sides through key custody with `read`, and seals what
+   * `storedPatchFor` gives under the file's path with `edit`. Only a
+   * modified text file within the edit cap stores patch text; an added or
+   * deleted file, a change past the cap and a binary file store a sealed
+   * header that says so. The cursor is stored after every pair. A slice
+   * ends after `limit` pairs (at most PATCH_FILES), once it has opened
+   * PATCH_BYTES of plaintext or once PATCH_SLICE_MS have passed, and builds
+   * at least one. Refuses with `incomplete` at the first file that is not
+   * sealed yet, keeping the patches built before it. Both authorizations
+   * must cover the whole repository and be the migrating owner's.
    */
   async patches(
     read: Authorization,
@@ -1155,18 +1190,21 @@ export class Migrator {
 
   /**
    * The stored patches of `paths` at one version of a cut-over view, in the
-   * order asked, each opened through key custody. Null where that version
-   * stored no patch for a path: the path did not change, or the repository
-   * was migrated before patches were built. Every path must be one
-   * `authorization` may read: a call that names another is refused with
-   * `scope_denied` before anything is opened, never answered without it.
+   * order asked, each opened through key custody. A `whole` patch has no
+   * text: build it with `wholeFilePatch` from both versions of the file.
+   * Null where that version stored no patch for a path: the path did not
+   * change, or the repository was migrated before patches were built. Every
+   * path must be one `authorization` may read: a call that names another is
+   * refused with `scope_denied` before anything is opened, never answered
+   * without it. A patch whose sealed header names another view, version or
+   * size than where it is stored is refused with `invalid_evidence`.
    */
   async patchesAt(
     authorization: Authorization,
     view: string,
     version: number,
     paths: readonly string[]
-  ): Promise<(FilePatch | null)[]> {
+  ): Promise<(StoredFilePatch | null)[]> {
     const { tenant, repo, head } = await this.#served(authorization, view);
     this.#has(view, head, version);
     if (!Array.isArray(paths) || paths.some((p) => typeof p !== 'string')) {
@@ -1180,7 +1218,7 @@ export class Migrator {
         );
       }
     }
-    const out: (FilePatch | null)[] = [];
+    const out: (StoredFilePatch | null)[] = [];
     for (const path of paths) {
       out.push(
         await this.#openPatch(tenant, repo, authorization, view, version, path)
@@ -1771,12 +1809,12 @@ export class Migrator {
   }
 
   // Builds patches after the stored cursor, in summary order (each view,
-  // each version oldest first, each changed path sorted), until it has
-  // built `limit` or opened the byte budget of plaintext, then stores the
-  // cursor after them. It builds at least one. A side that is not sealed
-  // yet ends the slice with `incomplete` once the cursor is stored. A pair
-  // built again after a crash before the cursor moved replaces its patch.
-  // Returns the cursor it ends on.
+  // each version oldest first, each changed path sorted), and stores the
+  // cursor after every pair, so a slice that is stopped part way keeps what
+  // it built. It ends once it has built `limit`, opened the byte budget of
+  // plaintext or run the time budget, and builds at least one. A side that
+  // is not sealed yet ends the slice with `incomplete`. Where a slice ends
+  // changes no patch. Returns the cursor it ends on.
   async #patchSlice(
     tenant: string,
     repo: string,
@@ -1787,23 +1825,14 @@ export class Migrator {
     limit: number
   ): Promise<PatchCursor> {
     const base = migratePrefix(tenant, repo);
+    const save = (next: PatchCursor): Promise<void> =>
+      this.#backend.put(patchCursorKey(base, consentId), encodeRecord(next));
     let cursor = await this.#patchCursor(base, prefix, meta, consentId);
+    const started = this.#now();
     let built = 0;
     let opened = 0;
-    let unsealed: string | undefined;
-    const side = async (
-      path: string,
-      contentId: string | null
-    ): Promise<Uint8Array | null | undefined> =>
-      contentId === null
-        ? null
-        : this.#openFile(tenant, repo, auth.read, { path, contentId });
-    while (
-      cursor.built < cursor.total &&
-      built < limit &&
-      opened < this.#patchBytes &&
-      unsealed === undefined
-    ) {
+    let ended = false;
+    while (!ended && cursor.built < cursor.total) {
       const view = meta.views[cursor.view];
       if (view === undefined) {
         throw new MigrationError(
@@ -1816,56 +1845,86 @@ export class Migrator {
         continue;
       }
       const changes = await this.#changed(prefix, view.view, cursor.version);
-      if (cursor.offset > changes.length) {
+      if (changes.length === 0) {
+        cursor = { ...cursor, version: cursor.version + 1, offset: 0 };
+        continue;
+      }
+      if (cursor.offset >= changes.length) {
         throw new MigrationError(
           'malformed',
           `the patches cursor is past the changes of ${view.view} version ${cursor.version}`
         );
       }
       for (const change of changes.slice(cursor.offset)) {
-        const before = await side(change.path, change.before);
-        const after = await side(change.path, change.after);
-        if (before === undefined || after === undefined) {
-          unsealed = change.path;
-          break;
+        const pair = await this.#buildPatch(tenant, repo, auth.read, change);
+        if (pair === undefined) {
+          await save(cursor);
+          throw new MigrationError(
+            'incomplete',
+            `${change.path} is not sealed yet; patches are built once every file is uploaded`
+          );
         }
-        opened += (before?.length ?? 0) + (after?.length ?? 0);
         await this.#storePatch(
           tenant,
           repo,
           auth.edit,
           view.view,
           cursor.version,
-          patchFor(change.path, before, after)
+          pair
         );
+        const last = cursor.offset + 1 >= changes.length;
         cursor = {
           ...cursor,
-          offset: cursor.offset + 1,
+          version: last ? cursor.version + 1 : cursor.version,
+          offset: last ? 0 : cursor.offset + 1,
           built: cursor.built + 1,
         };
+        await save(cursor);
         built += 1;
-        if (built >= limit || opened >= this.#patchBytes) break;
-      }
-      if (cursor.offset >= changes.length) {
-        cursor = { ...cursor, version: cursor.version + 1, offset: 0 };
+        opened += (pair.before ?? 0) + (pair.after ?? 0);
+        if (
+          built >= limit ||
+          opened >= this.#patchBytes ||
+          this.#now() - started >= this.#patchSliceMs
+        ) {
+          ended = true;
+          break;
+        }
       }
     }
-    await this.#backend.put(
-      patchCursorKey(base, consentId),
-      encodeRecord(cursor)
-    );
-    if (unsealed !== undefined) {
-      throw new MigrationError(
-        'incomplete',
-        `${unsealed} is not sealed yet; patches are built once every file is uploaded`
-      );
-    }
+    // Views and versions with nothing left to build, skipped after the last
+    // pair, are not built again.
+    await save(cursor);
     return cursor;
+  }
+
+  // Opens both sides of one change and works out what to store for it.
+  // Undefined when a side is not sealed yet. The sides are dropped when it
+  // returns, so sealing the patch never holds them too.
+  async #buildPatch(
+    tenant: string,
+    repo: string,
+    read: Authorization,
+    change: FileChange
+  ): Promise<BuiltPatch | undefined> {
+    const side = (contentId: string | null) =>
+      contentId === null
+        ? Promise.resolve(null)
+        : this.#openFile(tenant, repo, read, { path: change.path, contentId });
+    const before = await side(change.before);
+    const after = await side(change.after);
+    if (before === undefined || after === undefined) return undefined;
+    return {
+      patch: storedPatchFor(change.path, before, after),
+      before: before?.length ?? null,
+      after: after?.length ?? null,
+    };
   }
 
   // The stored patches cursor of a consent. The first slice has none: it
   // counts every (version, changed path) pair in the stored history, two
-  // versions' histories in memory at a time, and starts at the first.
+  // versions' histories in memory at a time, and stores a cursor at the
+  // first, so a slice stopped during its first pair does not count again.
   async #patchCursor(
     base: string,
     prefix: string,
@@ -1893,7 +1952,19 @@ export class Migrator {
         before = entries;
       }
     }
-    return { v: 1, view: 0, version: 0, offset: 0, built: 0, total };
+    const first: PatchCursor = {
+      v: 1,
+      view: 0,
+      version: 0,
+      offset: 0,
+      built: 0,
+      total,
+    };
+    await this.#backend.put(
+      patchCursorKey(base, consentId),
+      encodeRecord(first)
+    );
+    return first;
   }
 
   // True once `patches` has built every pair of the consent's history.
@@ -1921,28 +1992,41 @@ export class Migrator {
     return fileChanges(before, after.entries);
   }
 
-  // Seals one patch's text under its file's path and stores it with its
-  // kind, replacing any earlier copy. A binary file's patch has no text and
-  // reaches no custody.
+  // Seals one patch under its file's path: a PatchHeader line, then the
+  // patch text when it is stored. It replaces any earlier copy, so a pair
+  // built again after a crash leaves one patch.
   async #storePatch(
     tenant: string,
     repo: string,
     edit: Authorization,
     view: string,
     version: number,
-    patch: FilePatch
+    built: BuiltPatch
   ): Promise<void> {
-    const text = patch.text === null ? null : utf8(patch.text);
-    const record: StoredPatch = {
+    const { patch } = built;
+    const text = patch.text ?? '';
+    const size = Buffer.byteLength(text, 'utf8');
+    const header: PatchHeader = {
       v: 1,
       view,
       version,
-      path: patch.path,
       kind: patch.kind,
-      binary: patch.binary,
-      size: text?.length ?? 0,
-      sealed:
-        text === null ? null : await this.#custody.seal(edit, patch.path, text),
+      form: patch.binary ? 'binary' : patch.whole ? 'whole' : 'text',
+      before: built.before,
+      after: built.after,
+      size,
+    };
+    const head = utf8(`${JSON.stringify(header)}\n`);
+    // The text is encoded once, straight after the header.
+    const plaintext = new Uint8Array(head.length + size);
+    plaintext.set(head);
+    new TextEncoder().encodeInto(text, plaintext.subarray(head.length));
+    const record: PatchRecord = {
+      v: 1,
+      before: built.before,
+      after: built.after,
+      size,
+      sealed: await this.#custody.seal(edit, patch.path, plaintext),
     };
     await this.#backend.put(
       patchKey(tenant, repo, view, version, patch.path),
@@ -1950,8 +2034,9 @@ export class Migrator {
     );
   }
 
-  // One stored patch, opened through key custody and checked to be the
-  // patch of `path` at this version; null when none is stored.
+  // One stored patch, opened through key custody; null when none is stored.
+  // Its sealed header must name this view and version and agree with the
+  // record's sizes, or the record was moved or changed in storage.
   async #openPatch(
     tenant: string,
     repo: string,
@@ -1959,33 +2044,56 @@ export class Migrator {
     view: string,
     version: number,
     path: string
-  ): Promise<FilePatch | null> {
-    const record = await this.#read<StoredPatch>(
+  ): Promise<StoredFilePatch | null> {
+    const record = await this.#read<PatchRecord>(
       patchKey(tenant, repo, view, version, path)
     );
     if (record === undefined) return null;
     if (record.v !== 1) unsupported('patch version', record.v);
+    const plaintext = await this.#custody.open(
+      authorization,
+      path,
+      record.sealed
+    );
+    const newline = plaintext.indexOf(10);
+    let header: Partial<PatchHeader> = {};
+    try {
+      header = JSON.parse(
+        decodeUtf8(plaintext.subarray(0, Math.max(0, newline)))
+      ) as Partial<PatchHeader>;
+    } catch {
+      // Refused below as a header that names nothing.
+    }
+    const textBytes = plaintext.length - newline - 1;
     if (
-      record.path !== path ||
-      record.view !== view ||
-      record.version !== version ||
-      record.binary !== (record.sealed === null)
+      newline < 0 ||
+      header.v !== 1 ||
+      header.view !== view ||
+      header.version !== version ||
+      header.before !== record.before ||
+      header.after !== record.after ||
+      header.size !== record.size ||
+      textBytes !== record.size ||
+      (header.form !== 'text' && record.size !== 0) ||
+      !['added', 'deleted', 'modified'].includes(header.kind ?? '') ||
+      !['text', 'whole', 'binary'].includes(header.form ?? '')
     ) {
       throw new MigrationError(
-        'content_mismatch',
-        `the patch stored for ${path} at ${view} version ${version} names another patch`
+        'invalid_evidence',
+        `the patch stored for ${path} at ${view} version ${version} was sealed for another`
       );
     }
-    const { kind, binary } = record;
-    if (record.sealed === null) return { path, kind, binary, text: null };
-    const bytes = await this.#custody.open(authorization, path, record.sealed);
-    if (bytes.length !== record.size) {
-      throw new MigrationError(
-        'content_mismatch',
-        `the patch of ${path} at ${view} version ${version} does not decrypt to its size`
-      );
-    }
-    return { path, kind, binary, text: decodeUtf8(bytes) };
+    const kind = header.kind as StoredFilePatch['kind'];
+    return {
+      path,
+      kind,
+      binary: header.form === 'binary',
+      whole: header.form === 'whole',
+      text:
+        header.form === 'text'
+          ? decodeUtf8(plaintext.subarray(newline + 1))
+          : null,
+    };
   }
 
   // Every sealed content key of a repository.
