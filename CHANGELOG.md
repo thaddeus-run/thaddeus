@@ -5,6 +5,8 @@ All notable changes to Thaddeus. Format follows
 
 ## [Unreleased]
 
+## [0.1.12-alpha] - 2026-12-01
+
 ### Added
 
 - ThadHub runs at <https://hub.thaddeus.run> (THA-47). Its signing key and root
