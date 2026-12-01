@@ -71,19 +71,19 @@ export interface StoredFilePatch extends FilePatch {
 }
 
 /**
- * What the migration knows of one side of a change without opening it: its
- * size, and, for a file uploaded since they were recorded, whether it is
- * binary and how many lines it has. A file is binary when a NUL byte is in
- * its first 8 KiB. Lines are counted as jsdiff splits them.
+ * What decides a file's side of a patch without reading its text: its
+ * size, whether it is binary (a NUL byte in its first 8 KiB) and how many
+ * lines it has, counted as jsdiff splits them. `putMany` stores them for
+ * each file it seals, so the patches step can decide without opening it.
  */
 export interface FileFacts {
   readonly size: number;
-  readonly binary?: boolean;
-  readonly lines?: number;
+  readonly binary: boolean;
+  readonly lines: number;
 }
 
 /** The facts of a file's bytes, as `putMany` records them. */
-export function fileFacts(bytes: Uint8Array): Required<FileFacts> {
+export function fileFacts(bytes: Uint8Array): FileFacts {
   return {
     size: bytes.length,
     binary: isBinary(bytes),
@@ -95,8 +95,7 @@ export function fileFacts(bytes: Uint8Array): Required<FileFacts> {
  * The patch a change gets when the facts of its sides settle it without
  * opening either: binary when a side is binary, and whole for an added or
  * deleted file or a change over PATCH_TEXT_BYTES or PATCH_TEXT_LINES. Null
- * when a side must be opened: to learn whether it is binary, or to diff a
- * change within both bounds.
+ * for a change of two text sides within both bounds, which needs the diff.
  */
 export function patchFromFacts(
   path: string,
@@ -114,8 +113,6 @@ export function patchFromFacts(
   if (before?.binary === true || after?.binary === true) {
     return { path, kind, binary: true, whole: false, text: null };
   }
-  if (before?.binary === undefined && before !== null) return null;
-  if (after?.binary === undefined && after !== null) return null;
   const whole: StoredFilePatch = {
     path,
     kind,
@@ -125,13 +122,7 @@ export function patchFromFacts(
   };
   if (before === null || after === null) return whole;
   if (before.size + after.size > PATCH_TEXT_BYTES) return whole;
-  if (
-    before.lines !== undefined &&
-    after.lines !== undefined &&
-    before.lines + after.lines > PATCH_TEXT_LINES
-  ) {
-    return whole;
-  }
+  if (before.lines + after.lines > PATCH_TEXT_LINES) return whole;
   return null;
 }
 

@@ -1,5 +1,6 @@
 import type { KeyCustody } from '@thaddeus.run/authority';
 import { Identity } from '@thaddeus.run/identity';
+import { MemoryBackend } from '@thaddeus.run/persist';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { describe, expect, test } from 'bun:test';
 import { applyPatch } from 'diff';
@@ -218,7 +219,7 @@ describe('patchFor', () => {
   });
 
   test('a change of more than PATCH_TEXT_BYTES, both sides together, is whole', () => {
-    // One line of 4 MiB a side, differing in one character: 8 MiB in all
+    // One line of 2 MiB a side, differing in one character: 4 MiB in all
     // gets a diff, one byte more does not.
     const side = PATCH_TEXT_BYTES / 2;
     const old = new Uint8Array(side).fill(0x61);
@@ -257,7 +258,7 @@ describe('patchFor', () => {
     expect(utf8(before).length * 2).toBeLessThan(PATCH_TEXT_BYTES);
   });
 
-  test('patchFromFacts settles what the facts settle and asks to open the rest', () => {
+  test('patchFromFacts settles binary and whole changes and leaves the diff', () => {
     const text = (size: number, lines: number) => ({
       size,
       binary: false,
@@ -266,9 +267,12 @@ describe('patchFor', () => {
     const whole = { binary: false, whole: true, text: null };
     // A binary side settles it, whatever the other side.
     expect(
-      patchFromFacts('a', { size: 9, binary: true }, { size: 9 })
+      patchFromFacts('a', { size: 9, binary: true, lines: 1 }, text(9, 1))
     ).toMatchObject({ kind: 'modified', binary: true, whole: false });
-    // Added and deleted files are whole.
+    expect(
+      patchFromFacts('a', null, { size: 9, binary: true, lines: 1 })
+    ).toMatchObject({ kind: 'added', binary: true, whole: false });
+    // Added and deleted text files are whole.
     expect(patchFromFacts('a', null, text(9, 1))).toMatchObject({
       kind: 'added',
       ...whole,
@@ -285,19 +289,10 @@ describe('patchFor', () => {
     expect(
       patchFromFacts('a', text(10, 100_000), text(10, 100_001))
     ).toMatchObject(whole);
-    // Within both bounds it needs the diff; with no binary flag, a look.
+    // Within both bounds it needs the diff.
     expect(patchFromFacts('a', text(half, 10), text(half, 10))).toBeNull();
-    expect(patchFromFacts('a', { size: 9 }, null)).toBeNull();
     expect(
-      patchFromFacts('a', { size: half, binary: false }, { size: half + 1 })
-    ).toBeNull();
-    // Unknown lines within the byte bound need the diff to count them.
-    expect(
-      patchFromFacts(
-        'a',
-        { size: 9, binary: false },
-        { size: 9, binary: false }
-      )
+      patchFromFacts('a', text(10, 100_000), text(10, 100_000))
     ).toBeNull();
   });
 
@@ -404,6 +399,17 @@ async function migrated() {
   return world;
 }
 
+// A MemoryBackend that remembers every key read, so a test can say whether
+// a step read a content record.
+class Counting extends MemoryBackend {
+  readonly gets: string[] = [];
+
+  override async get(key: string): Promise<Uint8Array | undefined> {
+    this.gets.push(key);
+    return super.get(key);
+  }
+}
+
 // big.log's side: 5,000 lines of 500 bytes, about 2.4 MiB.
 const WIDE = 5_000 * 500;
 
@@ -413,7 +419,7 @@ const WIDE = 5_000 * 500;
 //   many.log   two sides over PATCH_TEXT_LINES, few bytes
 //   small.txt  within both bounds
 // Main 1 adds all three, so there are 6 pairs.
-async function bounded() {
+async function bounded(backend?: MemoryBackend) {
   const owner = Identity.create();
   const server = keyless();
   const web = await Author.create(server, owner, 'acme/web');
@@ -433,7 +439,7 @@ async function bounded() {
     'many.log': `y\n${many.slice(2)}`,
     'small.txt': lines(10).replace('line 5\n', 'five\n'),
   });
-  const s = await service();
+  const s = await service({ backend });
   await tenant(s, 'acme', [{ who: owner, repos: ['web'] }]);
   const source = await readSource(server, owner, 'acme/web');
   const token = source.consent(owner, {
@@ -681,11 +687,22 @@ describe('patches built during migration', () => {
   });
 
   test('a pair over the text bounds is stored whole without opening either side', async () => {
-    const { s, st, source, owner, files } = await bounded();
-    // Only the two sides of small.txt's change are opened.
+    const backend = new Counting();
+    const { s, st, source, owner, files } = await bounded(backend);
+    // Only the two sides of small.txt's change are opened, and no other
+    // content record is read: the facts come from their own records.
     expect(await audited(s, 'plaintext.read')).toBe(0);
+    backend.gets.length = 0;
     await buildPatches(s.migrator, st);
     expect(await audited(s, 'plaintext.read')).toBe(2);
+    const content = backend.gets.filter((k) => k.includes('/content/'));
+    expect(content).toHaveLength(2);
+    expect(new Set(content).size).toBe(2);
+    // Every side looked up: three added files, then both sides of three
+    // changes.
+    expect(
+      backend.gets.filter((k) => k.includes('/content-facts/'))
+    ).toHaveLength(9);
     expect(await audited(s, 'plaintext.write')).toBe(files + 6);
     await s.migrator.verify(st.read);
     await s.migrator.cutover(st.integrate, await source.latest());
@@ -716,23 +733,18 @@ describe('patches built during migration', () => {
     });
   });
 
-  test('a pair whose content records predate the facts is opened to decide it', async () => {
+  test('a file uploaded before facts were recorded is opened alone to learn them', async () => {
     const { s, st, source, owner } = await bounded();
-    // A file uploaded before the facts were recorded has neither field.
+    // A file uploaded before facts were recorded has no facts record.
     for (const key of await s.backend.list('trusted/acme/')) {
-      if (!key.includes('/content/')) continue;
-      const record = decodeRecord(
-        (await s.backend.get(key)) as Uint8Array
-      ) as Record<string, unknown>;
-      const { binary: _binary, lines: _lines, ...older } = record;
-      await s.backend.put(key, encodeRecord(older));
+      if (key.includes('/content-facts/')) await s.backend.delete(key);
     }
     await buildPatches(s.migrator, st);
-    // Each added file is opened alone to learn it is text (3); big.log's
-    // change, over PATCH_TEXT_BYTES, has each side opened alone (2);
-    // many.log's change is within the byte bound, so both sides are opened
-    // and their lines counted (2); small.txt is diffed (2).
-    expect(await audited(s, 'plaintext.read')).toBe(9);
+    // Every side is opened alone to learn its facts: the three added files
+    // (3) and both sides of the three changes (6). Only small.txt's change
+    // is within both bounds, so its sides are opened again, together, for
+    // the diff (2).
+    expect(await audited(s, 'plaintext.read')).toBe(11);
     await s.migrator.verify(st.read);
     await s.migrator.cutover(st.integrate, await source.latest());
     // The patches are the ones the facts give.

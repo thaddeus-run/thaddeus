@@ -44,7 +44,6 @@ import { changedPaths, type Entry } from './history';
 import {
   type FileFacts,
   fileFacts,
-  PATCH_TEXT_BYTES,
   patchFromFacts,
   type StoredFilePatch,
   storedPatchFor,
@@ -196,17 +195,22 @@ export interface MigratorOptions {
   readonly patchSliceMs?: number;
 }
 
-// A sealed file. `binary` and `lines` are its FileFacts, recorded at upload
-// so the patches step can decide a binary or whole patch without opening
-// it; a file uploaded before they were recorded has neither.
 interface StoredContent {
   readonly v: 1;
   readonly path: string;
   readonly contentId: string;
   readonly size: number;
-  readonly binary?: boolean;
-  readonly lines?: number;
   readonly sealed: SealedContent;
+}
+
+// A sealed file's FileFacts, in a small record of its own so the patches
+// step can read them without decoding the content record. `putMany` writes
+// it before the content record; a file uploaded before facts were recorded
+// has none. Verify checks it against the file's bytes.
+interface StoredFacts extends FileFacts {
+  readonly v: 1;
+  readonly path: string;
+  readonly contentId: string;
 }
 
 // Every record a consent received, by `kind/key`, sorted, and their digest.
@@ -381,6 +385,7 @@ const fileKey = (f: FileRef): string => `${f.path}\0${f.contentId}`;
 //
 // Under `trusted/<tenant>/<repo digest>/`:
 //   content/<path digest>/<content id>                 a sealed file
+//   content-facts/<path digest>/<content id>           its FileFacts
 //   revision/<revision>                                a revision's entries
 //   patch/<view digest>/<version>/<path digest>        a file's patch
 //
@@ -403,6 +408,8 @@ const migratePrefix = (tenant: string, repo: string): string =>
   `migrate/${tenant}/${repoKey(repo)}/`;
 const contentKey = (tenant: string, repo: string, f: FileRef): string =>
   `${trustedPrefix(tenant, repo)}content/${digest('thaddeus.migrate.path', f.path)}/${f.contentId}`;
+const factsKey = (tenant: string, repo: string, f: FileRef): string =>
+  `${trustedPrefix(tenant, repo)}content-facts/${digest('thaddeus.migrate.path', f.path)}/${f.contentId}`;
 const consentKey = (base: string, consent: string): string =>
   `${base}consent/${consent}`;
 const evidenceKey = (base: string, name: string): string =>
@@ -743,19 +750,29 @@ export class Migrator {
       for (const file of files) {
         const key = contentKey(tenant, repo, file);
         if ((await this.#backend.get(key)) !== undefined) continue;
+        // The facts go first, so no content is sealed without them; a
+        // batch stopped between the two writes leaves the file missing,
+        // and sending it again writes both.
+        const facts: StoredFacts = {
+          v: 1,
+          path: file.path,
+          contentId: file.contentId,
+          ...fileFacts(file.bytes),
+        };
+        await this.#backend.put(
+          factsKey(tenant, repo, file),
+          encodeRecord(facts)
+        );
         const sealed = await this.#custody.seal(
           authorization,
           file.path,
           file.bytes
         );
-        const { size, binary, lines } = fileFacts(file.bytes);
         const record: StoredContent = {
           v: 1,
           path: file.path,
           contentId: file.contentId,
-          size,
-          binary,
-          lines,
+          size: file.bytes.length,
           sealed,
         };
         if (await this.#create(key, encodeRecord(record))) stored += 1;
@@ -1724,6 +1741,7 @@ export class Migrator {
           absent = true;
           break;
         }
+        await this.#checkFacts(tenant, repo, file, bytes);
         sizes.push(bytes.length);
         bytesOpened += bytes.length;
         if (bytesOpened >= this.#verifyBytes) break;
@@ -2000,62 +2018,37 @@ export class Migrator {
     return { header, plaintext };
   }
 
-  // Works out one change's patch, opening as little as it can. The facts
-  // stored with each side settle a binary or whole patch without opening
-  // either. Otherwise a change within the text bounds is opened, both sides
-  // at once, for the diff; and a larger or added or deleted file whose
-  // content record predates the facts has each such side opened alone, to
-  // learn whether it is binary. Undefined when a side is not sealed yet.
+  // Works out one change's patch, opening as little as it can. Each side's
+  // facts come from its facts record, without reading the content record;
+  // a file uploaded before facts were recorded is opened alone to learn
+  // them and released before the other side is opened. When the facts
+  // settle a binary or whole patch, that is all. A change of two text
+  // sides within both bounds is then opened, both sides at once, for the
+  // diff. Undefined when a side is not sealed yet.
   async #buildPatch(
     tenant: string,
     repo: string,
     read: Authorization,
     change: FileChange
   ): Promise<BuiltPatch | undefined> {
-    const ref = (contentId: string): FileRef => ({
-      path: change.path,
-      contentId,
-    });
-    const look = (contentId: string | null) =>
-      contentId === null
-        ? Promise.resolve(null)
-        : this.#facts(tenant, repo, ref(contentId));
-    const before = await look(change.before);
-    const after = await look(change.after);
+    const factsOf = async (
+      contentId: string | null
+    ): Promise<FileFacts | null | undefined> => {
+      if (contentId === null) return null;
+      const file = { path: change.path, contentId };
+      const stored = await this.#facts(tenant, repo, file);
+      if (stored !== undefined) return stored;
+      const bytes = await this.#openFile(tenant, repo, read, file);
+      return bytes === undefined ? undefined : fileFacts(bytes);
+    };
+    const before = await factsOf(change.before);
+    const after = await factsOf(change.after);
     if (before === undefined || after === undefined) return undefined;
     const sizes = { before: before?.size ?? null, after: after?.size ?? null };
     const known = patchFromFacts(change.path, before, after);
     if (known !== null) return { patch: known, ...sizes };
-    if (
-      before !== null &&
-      after !== null &&
-      before.size + after.size <= PATCH_TEXT_BYTES
-    ) {
-      const patch = await this.#diffSides(tenant, repo, read, change);
-      return patch === undefined ? undefined : { patch, ...sizes };
-    }
-    // Only whether a side is binary is missing. Each side whose record does
-    // not say is opened alone, and only its facts are kept.
-    const learn = async (
-      facts: FileFacts | null,
-      contentId: string | null
-    ): Promise<FileFacts | null | undefined> => {
-      if (facts === null || contentId === null || facts.binary !== undefined) {
-        return facts;
-      }
-      const bytes = await this.#openFile(tenant, repo, read, ref(contentId));
-      return bytes === undefined ? undefined : fileFacts(bytes);
-    };
-    const learnedBefore = await learn(before, change.before);
-    const learnedAfter = await learn(after, change.after);
-    if (learnedBefore === undefined || learnedAfter === undefined) {
-      return undefined;
-    }
-    const patch = patchFromFacts(change.path, learnedBefore, learnedAfter);
-    if (patch === null) {
-      throw new Error(`${change.path} is over the text bounds but undecided`);
-    }
-    return { patch, ...sizes };
+    const patch = await this.#diffSides(tenant, repo, read, change);
+    return patch === undefined ? undefined : { patch, ...sizes };
   }
 
   // Opens both sides of a change within the text bounds and works out its
@@ -2077,41 +2070,58 @@ export class Migrator {
     return storedPatchFor(change.path, before, after);
   }
 
-  // What a file's stored content record says of it without opening it: its
-  // size, and whether it is binary and how many lines it has when it was
-  // uploaded since those were recorded. Undefined when it is not sealed.
+  // The facts `putMany` stored for a file, read from their own record and
+  // never from the content record. Undefined when there is none: the file
+  // was uploaded before facts were recorded, or is not uploaded yet. A
+  // record that names another file or holds facts of the wrong types is
+  // refused as `invalid_evidence`.
   async #facts(
     tenant: string,
     repo: string,
     file: FileRef
   ): Promise<FileFacts | undefined> {
-    const record = await this.#read<StoredContent>(
-      contentKey(tenant, repo, file)
-    );
+    const record = await this.#read<StoredFacts>(factsKey(tenant, repo, file));
     if (record === undefined) return undefined;
-    if (record.v !== 1) unsupported('content version', record.v);
-    if (record.path !== file.path || record.contentId !== file.contentId) {
-      throw new MigrationError(
-        'content_mismatch',
-        `the record stored for ${file.path} names other content`
-      );
-    }
+    if (record.v !== 1) unsupported('content facts version', record.v);
     const { size, binary, lines } = record;
     if (
+      record.path !== file.path ||
+      record.contentId !== file.contentId ||
       !Number.isSafeInteger(size) ||
-      (binary !== undefined && typeof binary !== 'boolean') ||
-      (lines !== undefined && !Number.isSafeInteger(lines))
+      typeof binary !== 'boolean' ||
+      !Number.isSafeInteger(lines)
     ) {
       throw new MigrationError(
-        'malformed',
-        `the record stored for ${file.path} has malformed facts`
+        'invalid_evidence',
+        `the facts stored for ${file.path} are not facts of ${file.contentId}`
       );
     }
-    return {
-      size,
-      ...(binary === undefined ? {} : { binary }),
-      ...(lines === undefined ? {} : { lines }),
-    };
+    return { size, binary, lines };
+  }
+
+  // Refuses a facts record that does not describe the bytes of the file it
+  // was stored for. Verify runs it on every file it opens, so the facts
+  // that patch headers and part sizes rely on are checked before cutover.
+  // A file uploaded before facts were recorded has none to check.
+  async #checkFacts(
+    tenant: string,
+    repo: string,
+    file: FileRef,
+    bytes: Uint8Array
+  ): Promise<void> {
+    const stored = await this.#facts(tenant, repo, file);
+    if (stored === undefined) return;
+    const actual = fileFacts(bytes);
+    if (
+      stored.size !== actual.size ||
+      stored.binary !== actual.binary ||
+      stored.lines !== actual.lines
+    ) {
+      throw new MigrationError(
+        'invalid_evidence',
+        `the facts stored for ${file.path} do not match its content`
+      );
+    }
   }
 
   // The stored patches cursor of a consent. The first slice has none: it

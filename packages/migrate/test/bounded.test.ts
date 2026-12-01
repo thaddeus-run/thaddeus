@@ -3,7 +3,11 @@ import { Client } from '@thaddeus.run/client';
 import { Identity } from '@thaddeus.run/identity';
 import type { Op } from '@thaddeus.run/log';
 import { MemoryBackend } from '@thaddeus.run/persist';
-import { decodeRecord, type EncryptedObject } from '@thaddeus.run/store';
+import {
+  decodeRecord,
+  encodeRecord,
+  type EncryptedObject,
+} from '@thaddeus.run/store';
 import { describe, expect, test } from 'bun:test';
 
 import {
@@ -42,15 +46,27 @@ import {
 const OLDER_HUB =
   'This migration began on an older hub. Roll it back and start again.';
 
-// A MemoryBackend that remembers every key read and every prefix scanned
-// (`list` scans too), so a test can say which stored records a step touched.
+// A MemoryBackend that remembers every key read and written and every
+// prefix scanned (`list` scans too), so a test can say which stored records
+// a step touched and in what order it wrote them.
 class Counting extends MemoryBackend {
   readonly gets: string[] = [];
   readonly scans: string[] = [];
+  readonly writes: string[] = [];
 
   override async get(key: string): Promise<Uint8Array | undefined> {
     this.gets.push(key);
     return super.get(key);
+  }
+
+  override async put(key: string, value: Uint8Array): Promise<void> {
+    this.writes.push(key);
+    return super.put(key, value);
+  }
+
+  override async putIfAbsent(key: string, value: Uint8Array): Promise<boolean> {
+    this.writes.push(key);
+    return super.putIfAbsent(key, value);
   }
 
   override async openScan(prefix: string) {
@@ -603,7 +619,7 @@ describe('batched uploads and verify in slices', () => {
     expect(await audited(s, 'plaintext.write')).toBe(6);
   });
 
-  test('putMany records whether each file is binary and how many lines it has', async () => {
+  test("putMany writes each file's facts record before its content record", async () => {
     const owner = Identity.create();
     const server = keyless();
     const web = await Author.create(server, owner, 'acme/web');
@@ -613,7 +629,8 @@ describe('batched uploads and verify in slices', () => {
       'two.txt': 'one\ntwo\n',
       'blank.txt': '\n\n\n',
     });
-    const s = await service();
+    const backend = new Counting();
+    const s = await service({ backend });
     await tenant(s, 'acme', [{ who: owner, repos: ['web'] }]);
     const source = await readSource(server, owner, 'acme/web');
     const token = source.consent(owner, {
@@ -623,29 +640,125 @@ describe('batched uploads and verify in slices', () => {
     });
     const st = await steps(s, owner, 'acme', 'web');
     await s.migrator.begin(st.edit, token, source.evidence);
+    backend.writes.length = 0;
     await transfer(source, owner, s.migrator, st.edit, token);
 
+    const read = async (key: string) =>
+      decodeRecord((await s.backend.get(key)) as Uint8Array) as Record<
+        string,
+        unknown
+      >;
     const facts: Record<string, unknown> = {};
     for (const key of await s.backend.list('trusted/acme/')) {
-      if (!key.includes('/content/')) continue;
-      const record = decodeRecord((await s.backend.get(key)) as Uint8Array) as {
-        path: string;
-        size: number;
-        binary: boolean;
-        lines: number;
-      };
-      facts[record.path] = {
-        size: record.size,
-        binary: record.binary,
-        lines: record.lines,
-      };
+      if (key.includes('/content-facts/')) {
+        const { path, ...rest } = await read(key);
+        facts[path as string] = rest;
+        // The facts record of a file is written before its content record.
+        const content = key.replace('/content-facts/', '/content/');
+        expect(backend.writes.indexOf(key)).toBeLessThan(
+          backend.writes.indexOf(content)
+        );
+        expect(backend.writes.indexOf(key)).toBeGreaterThanOrEqual(0);
+      }
+      if (key.includes('/content/')) {
+        // The content record carries no facts.
+        const record = await read(key);
+        expect('binary' in record || 'lines' in record).toBe(false);
+      }
     }
+    const id = (path: string) =>
+      source.files().find((f) => f.path === path)?.contentId;
     expect(facts).toEqual({
-      'logo.png': { size: 9, binary: true, lines: 1 },
-      'no-newline.txt': { size: 3, binary: false, lines: 2 },
-      'two.txt': { size: 8, binary: false, lines: 2 },
-      'blank.txt': { size: 3, binary: false, lines: 3 },
+      'logo.png': {
+        v: 1,
+        contentId: id('logo.png'),
+        size: 9,
+        binary: true,
+        lines: 1,
+      },
+      'no-newline.txt': {
+        v: 1,
+        contentId: id('no-newline.txt'),
+        size: 3,
+        binary: false,
+        lines: 2,
+      },
+      'two.txt': {
+        v: 1,
+        contentId: id('two.txt'),
+        size: 8,
+        binary: false,
+        lines: 2,
+      },
+      'blank.txt': {
+        v: 1,
+        contentId: id('blank.txt'),
+        size: 3,
+        binary: false,
+        lines: 3,
+      },
     });
+  });
+
+  test("patches reads each file's facts record and no content record it need not open", async () => {
+    const backend = new Counting();
+    const { owner, s, source, token, st, records } = await sizable({
+      backend,
+    });
+    await inParts(s.migrator, st.edit, token, records);
+    await transfer(source, owner, s.migrator, st.edit, token);
+    backend.forget();
+    await buildPatches(s.migrator, st);
+    // 40 files added, then src/file-00.ts changed, src/file-01.ts deleted
+    // and docs/readme.md added: 44 sides looked up. Only file-00's change
+    // is diffed, which reads its two content records.
+    expect(
+      backend.gets.filter((k) => k.includes('/content-facts/'))
+    ).toHaveLength(44);
+    expect(backend.gets.filter((k) => k.includes('/content/'))).toHaveLength(2);
+    expect(await audited(s, 'plaintext.read')).toBe(2);
+  });
+
+  test('verify refuses a facts record that does not match its file', async () => {
+    const { owner, s, source, token, st, records } = await sizable();
+    await inParts(s.migrator, st.edit, token, records);
+    // Summary order, which verification follows.
+    const order = await s.migrator.missing(st.edit);
+    await transfer(source, owner, s.migrator, st.edit, token);
+    await buildPatches(s.migrator, st);
+    const factsKey = async (n: number) => {
+      const file = order[n];
+      if (file === undefined) throw new Error(`need file ${n}`);
+      const key = (await s.backend.list('trusted/acme/')).find(
+        (k) => k.includes('/content-facts/') && k.endsWith(`/${file.contentId}`)
+      );
+      if (key === undefined) throw new Error(`no facts for file ${n}`);
+      return key;
+    };
+    // Each kind of change to a later file's facts is refused when verify
+    // reaches it, and verify carries on once the facts are right again.
+    const changes: [number, (f: Record<string, unknown>) => unknown][] = [
+      [5, (f) => ({ ...f, lines: (f.lines as number) + 1 })],
+      [10, (f) => ({ ...f, binary: !(f.binary as boolean) })],
+      [20, (f) => ({ ...f, size: (f.size as number) + 1 })],
+    ];
+    for (const [n, change] of changes) {
+      const key = await factsKey(n);
+      const original = (await s.backend.get(key)) as Uint8Array;
+      await s.backend.put(
+        key,
+        encodeRecord(change(decodeRecord(original) as Record<string, unknown>))
+      );
+      const error = await refused(
+        s.migrator.verify(st.read),
+        'invalid_evidence'
+      );
+      expect(error.message).toBe(
+        `the facts stored for ${order[n]?.path} do not match its content`
+      );
+      await s.backend.put(key, original);
+    }
+    expect((await s.migrator.verify(st.read)).files).toBe(order.length);
   });
 
   test('putMany refuses the whole batch when one file does not hash to its content id', async () => {
