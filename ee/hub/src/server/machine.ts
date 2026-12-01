@@ -13,19 +13,21 @@ import { type Outcome, type Signed, tenantOf } from '../trusted/client';
 import { db, hubEnv } from './context';
 import { linkedKeys, members, repositories } from './db/schema';
 import { errorResponse, HubError, logUnexpected } from './errors';
-import { findOrg, refreshCredentials, syncPolicy } from './orgs';
+import { findOrg, membership, refreshCredentials, syncPolicy } from './orgs';
 import {
   boundedBody,
   PREPARE_DOMAIN,
   requestDigest,
+  RESOLVE_DOMAIN,
   SIGNATURE_HEADER,
   signedHeaders,
   verifyBodySignature,
 } from './signed-request';
 
-// The routes a linked machine calls with its own key: getting a credential,
-// and every step of moving a repository in. No cookie and no Origin rule
-// apply here; every request is signed.
+// The routes a linked machine calls with its own key: learning an
+// organization's tenant ID, getting a credential, and every step of moving a
+// repository in. No cookie and no Origin rule apply here; every request is
+// signed.
 
 const ALL_SCOPES: Scope[] = ['edit', 'execute', 'integrate', 'read', 'review'];
 // A repository name inside an organization.
@@ -34,8 +36,8 @@ const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 export const PUT_LIMIT = 16 * 1024 * 1024;
 // Evidence and the other step bodies.
 const BODY_LIMIT = 64 * 1024 * 1024;
-// How far a prepare request's clock may be from ours.
-const PREPARE_SKEW_MS = 5 * 60 * 1000;
+// How far the clock of a resolve or prepare request may be from ours.
+const SIGNED_BODY_SKEW_MS = 5 * 60 * 1000;
 
 const STEPS: Record<string, Scope> = {
   begin: 'edit',
@@ -107,6 +109,117 @@ async function requireOrg(handle: string): Promise<string> {
   return found.id;
 }
 
+// The refusal for a CLI from before tenant IDs, which signs an
+// organization's handle as its tenant. That works only where the two are
+// the same; elsewhere the tenant object would answer wrong_tenant, which
+// tells the user nothing.
+function updateCli(): HubError {
+  return new HubError(
+    426,
+    'update_cli',
+    'this organization needs a newer thaddeus CLI; update the CLI and run the command again'
+  );
+}
+
+// What a machine signs over a request body before it holds a credential: its
+// key, the organization's handle as in the path, and when it made the
+// request.
+interface SignedBody {
+  readonly did: string;
+  readonly org: string;
+  readonly at: number;
+}
+
+/**
+ * The checks resolve and prepare share, in this order: the body is JSON
+ * that `fits` and names `handle`, it was made within five minutes of our
+ * clock, it is signed under `domain` by the key it names, and that key is
+ * linked to a ThadHub user. Answers the body and that user's id. Whether the
+ * user belongs to the organization is the caller's to check.
+ */
+async function fromLinkedKey<T extends SignedBody>(
+  handle: string,
+  request: Request,
+  domain: string,
+  fits: (body: T) => boolean,
+  malformed: string
+): Promise<{ body: T; userId: string }> {
+  const bytes = await boundedBody(request, 64 * 1024);
+  let body: T;
+  try {
+    body = JSON.parse(new TextDecoder().decode(bytes)) as T;
+  } catch {
+    throw new HubError(400, 'malformed', 'the body must be JSON');
+  }
+  if (
+    !isObject(body) ||
+    body.org !== handle ||
+    typeof body.did !== 'string' ||
+    !fits(body)
+  ) {
+    throw new HubError(400, 'malformed', malformed);
+  }
+  if (
+    typeof body.at !== 'number' ||
+    Math.abs(Date.now() - body.at) > SIGNED_BODY_SKEW_MS
+  ) {
+    throw new HubError(
+      403,
+      'stale_proof',
+      'the request is too old or from the future'
+    );
+  }
+  if (
+    !(await verifyBodySignature(
+      domain,
+      body.did,
+      bytes,
+      request.headers.get(SIGNATURE_HEADER)
+    ))
+  ) {
+    throw new HubError(
+      403,
+      'bad_proof',
+      'the signature does not match the key'
+    );
+  }
+  const [linked] = await db()
+    .select()
+    .from(linkedKeys)
+    .where(eq(linkedKeys.did, body.did));
+  if (linked === undefined) {
+    throw new HubError(
+      403,
+      'not_linked',
+      'this key is not linked to a ThadHub user'
+    );
+  }
+  return { body, userId: linked.userId };
+}
+
+/**
+ * POST /api/trusted/:org/resolve: the tenant ID and current handle of the
+ * organization with this handle, for a linked key whose user belongs to it.
+ * The CLI signs the ID everywhere it names a tenant and puts the handle in
+ * its URLs. A linked key whose user is not a member gets the 404 a handle
+ * that never existed gets.
+ */
+export async function resolveForMachine(
+  handle: string,
+  request: Request
+): Promise<Response> {
+  const { userId } = await fromLinkedKey<SignedBody>(
+    handle,
+    request,
+    RESOLVE_DOMAIN,
+    () => true,
+    'the body must name this organization'
+  );
+  const mine = await membership(handle, userId);
+  if (mine === null) throw new HubError(404, 'not_found', 'not found');
+  return record({ tenant: mine.id, handle: mine.org });
+}
+
 /** Runs one machine route and turns a HubError into its response. */
 export async function machineRoute(
   run: () => Promise<Response>
@@ -132,6 +245,7 @@ export async function issueForMachine(
   if (!isObject(body.request) || !isObject(body.proof)) {
     throw new HubError(400, 'malformed', 'the body needs request and proof');
   }
+  if (body.request.tenant === handle && orgId !== handle) throw updateCli();
   const outcome = await tenantOf(hubEnv(), orgId).issue(
     body.request,
     body.proof
@@ -241,12 +355,11 @@ export async function migrateStep(
   }
 }
 
-interface PrepareBody {
-  readonly did: string;
-  readonly org: string;
+interface PrepareBody extends SignedBody {
+  // The tenant ID. A CLI from before tenant IDs sends none.
+  readonly tenant?: unknown;
   readonly repo: string;
   readonly source: { readonly server: string; readonly repo: string };
-  readonly at: number;
 }
 
 /**
@@ -255,7 +368,7 @@ interface PrepareBody {
  * all five scopes over every path, so the credential the machine asks for
  * next fits the tenant policy, and the repository is recorded with its
  * source. Answers with the service DID the consent must name. The body names
- * the organization by `handle`; `orgId` is its tenant ID.
+ * the organization by `handle`, and by `orgId`, its tenant ID, in `tenant`.
  */
 async function prepare(
   handle: string,
@@ -263,72 +376,37 @@ async function prepare(
   repo: string,
   request: Request
 ): Promise<Response> {
-  const bytes = await boundedBody(request, 64 * 1024);
-  let body: PrepareBody;
-  try {
-    body = JSON.parse(new TextDecoder().decode(bytes)) as PrepareBody;
-  } catch {
-    throw new HubError(400, 'malformed', 'the body must be JSON');
-  }
-  if (
-    !isObject(body) ||
-    body.org !== handle ||
-    body.repo !== repo ||
-    typeof body.did !== 'string' ||
-    typeof body.source?.server !== 'string' ||
-    typeof body.source.repo !== 'string'
-  ) {
-    throw new HubError(
-      400,
-      'malformed',
-      'the body must name this organization and repository'
-    );
-  }
-  if (
-    typeof body.at !== 'number' ||
-    Math.abs(Date.now() - body.at) > PREPARE_SKEW_MS
-  ) {
-    throw new HubError(
-      403,
-      'stale_proof',
-      'the request is too old or from the future'
-    );
-  }
-  if (
-    !(await verifyBodySignature(
-      PREPARE_DOMAIN,
-      body.did,
-      bytes,
-      request.headers.get(SIGNATURE_HEADER)
-    ))
-  ) {
-    throw new HubError(
-      403,
-      'bad_proof',
-      'the signature does not match the key'
-    );
-  }
-  const [linked] = await db()
-    .select()
-    .from(linkedKeys)
-    .where(eq(linkedKeys.did, body.did));
-  if (linked === undefined) {
-    throw new HubError(
-      403,
-      'not_linked',
-      'this key is not linked to a ThadHub user'
-    );
-  }
+  const { body, userId } = await fromLinkedKey<PrepareBody>(
+    handle,
+    request,
+    PREPARE_DOMAIN,
+    (b) =>
+      b.repo === repo &&
+      typeof b.source?.server === 'string' &&
+      typeof b.source.repo === 'string',
+    'the body must name this organization and repository'
+  );
   const [member] = await db()
     .select()
     .from(members)
-    .where(and(eq(members.orgId, orgId), eq(members.userId, linked.userId)));
+    .where(and(eq(members.orgId, orgId), eq(members.userId, userId)));
   if (member === undefined) throw new HubError(404, 'not_found', 'not found');
   if (!member.admin) {
     throw new HubError(
       403,
       'not_an_admin',
       'only an admin of the organization moves a repository in'
+    );
+  }
+  // Before anything is written: a CLI that sends no tenant signs the handle
+  // as the tenant, which works only where the ID is the handle.
+  if (body.tenant === undefined) {
+    if (orgId !== handle) throw updateCli();
+  } else if (body.tenant !== orgId) {
+    throw new HubError(
+      400,
+      'malformed',
+      "the body must name this organization's tenant ID"
     );
   }
   // A cutover whose own Postgres write failed leaves the row pending while
@@ -366,7 +444,7 @@ async function prepare(
       name: repo,
       sourceServer: body.source.server,
       sourceRepo: body.source.repo,
-      createdBy: linked.userId,
+      createdBy: userId,
     })
     .onConflictDoUpdate({
       target: [repositories.orgId, repositories.name],
@@ -417,10 +495,7 @@ async function prepare(
   // The grants are read again under a row lock, so two prepares by one
   // admin at once each add their repository to what the other wrote.
   const full: Grant = { repo, scopes: ALL_SCOPES, paths: ['**'] };
-  const isMember = and(
-    eq(members.orgId, orgId),
-    eq(members.userId, linked.userId)
-  );
+  const isMember = and(eq(members.orgId, orgId), eq(members.userId, userId));
   await db().transaction(async (tx) => {
     const [current] = await tx
       .select({ grants: members.grants, admin: members.admin })
@@ -441,8 +516,8 @@ async function prepare(
     ];
     await tx.update(members).set({ grants }).where(isMember);
   });
-  await syncPolicy(orgId, linked.userId);
+  await syncPolicy(orgId, userId);
   // The admin's browsers hold credentials without the new repository.
-  await refreshCredentials(orgId, linked.userId);
+  await refreshCredentials(orgId, userId);
   return record({ service: await tenantOf(hubEnv(), orgId).did() });
 }

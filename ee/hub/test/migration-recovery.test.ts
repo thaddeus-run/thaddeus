@@ -2,7 +2,11 @@ import { Identity, ready } from '@thaddeus.run/identity';
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import postgres from 'postgres';
 
-import { HubClient, HubRefusal } from '../../../packages/cli/src/hub-client';
+import {
+  HubClient,
+  HubRefusal,
+  type HubTarget,
+} from '../../../packages/cli/src/hub-client';
 import {
   Author,
   keyless,
@@ -10,7 +14,7 @@ import {
 } from '../../../packages/migrate/test/helpers';
 import { type CookieJar, signInByMagicLink } from './support/browser';
 import { type Dev, startDev } from './support/dev';
-import { createOrg, linkKeyByHook } from './support/hub';
+import { createOrg, linkKeyByHook, tenantIdOf } from './support/hub';
 import { readSource, transferTo } from './support/source';
 
 // Getting out of the states a migration can be left in: a repository that
@@ -21,12 +25,17 @@ let dev: Dev;
 let alice: CookieJar;
 let owner: Identity;
 const org = `acme-${crypto.randomUUID().slice(0, 6)}`;
+let orgId: string;
+
+// A repository of `org`, as HubClient names it.
+const at = (repo: string): HubTarget => ({ org, tenant: orgId, repo });
 
 beforeAll(async () => {
   await ready();
   dev = await startDev();
   alice = await signInByMagicLink(dev.base, 'alice@hub.test');
   expect((await createOrg(alice, org)).status).toBe(201);
+  orgId = await tenantIdOf(dev, org);
   owner = Identity.create();
   await linkKeyByHook(dev, 'alice@hub.test', owner.did);
 }, 300_000);
@@ -43,12 +52,12 @@ async function migrate(
   repo = 'web'
 ): Promise<number> {
   const hub = new HubClient(dev.base, owner);
-  const service = await hub.prepare(org, repo, {
+  const service = await hub.prepare(at(repo), {
     server: source.url,
     repo: name,
   });
-  const token = await hub.issue(org, repo, service);
-  const migration = hub.migration(org, repo, token, service);
+  const token = await hub.issue(at(repo), service);
+  const migration = hub.migration(at(repo), token, service);
   const read = await readSource(source, owner, name);
   const consent = read.consent(owner, { service, tenant: org, repo });
   await migration.begin(consent, read.evidence);
@@ -81,18 +90,18 @@ test('a repository changed after its migration comes over again after a rollback
   const hub = new HubClient(dev.base, owner);
   expect(
     await refusedWith(
-      hub.prepare(org, 'web', { server: source.url, repo: 'acme/web' })
+      hub.prepare(at('web'), { server: source.url, repo: 'acme/web' })
     )
   ).toBe('409 exists');
   expect((await alice.fetch(`/api/raw/${org}/web/b.txt`)).status).toBe(404);
 
   // Rolling back and migrating the same source again brings version 2 over.
-  const service = await hub.prepare(org, 'other', {
+  const service = await hub.prepare(at('other'), {
     server: source.url,
     repo: 'acme/web',
   });
-  const token = await hub.issue(org, 'web', service);
-  await hub.migration(org, 'web', token, service).rollback();
+  const token = await hub.issue(at('web'), service);
+  await hub.migration(at('web'), token, service).rollback();
   expect(await migrate(source, 'acme/web')).toBe(2);
   const raw = await alice.fetch(`/api/raw/${org}/web/b.txt`);
   expect(raw.status).toBe(200);
@@ -131,7 +140,7 @@ test('a cutover whose Postgres write failed is recorded by the next prepare', as
   const hub = new HubClient(dev.base, owner);
   expect(
     await refusedWith(
-      hub.prepare(org, 'docs', { server: source.url, repo: 'acme/docs' })
+      hub.prepare(at('docs'), { server: source.url, repo: 'acme/docs' })
     )
   ).toBe('409 exists');
   const [row] = await sql(
@@ -145,19 +154,19 @@ test('rolling back a reservation no migration used frees the name for any source
   const first = await newSource('acme/one', { 'a.txt': 'one\n' });
   const second = await newSource('acme/two', { 'b.txt': 'two\n' });
   const hub = new HubClient(dev.base, owner);
-  const service = await hub.prepare(org, 'spare', {
+  const service = await hub.prepare(at('spare'), {
     server: first.url,
     repo: 'acme/one',
   });
   // Another source cannot take the name while it is reserved.
   expect(
     await refusedWith(
-      hub.prepare(org, 'spare', { server: second.url, repo: 'acme/two' })
+      hub.prepare(at('spare'), { server: second.url, repo: 'acme/two' })
     )
   ).toBe('409 pending');
-  const token = await hub.issue(org, 'spare', service);
+  const token = await hub.issue(at('spare'), service);
   expect(
-    await refusedWith(hub.migration(org, 'spare', token, service).rollback())
+    await refusedWith(hub.migration(at('spare'), token, service).rollback())
   ).toBe('ok');
   const rows = await sql(
     (db) => db`

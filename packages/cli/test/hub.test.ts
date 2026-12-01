@@ -157,6 +157,13 @@ async function login(home: string, hub: FakeHub): Promise<void> {
 const uploads = (lines: string[]): string[] =>
   lines.filter((l) => l.startsWith('uploaded '));
 
+// The trusted-route paths the hub was sent since it had seen `from` paths.
+const trustedPaths = (hub: FakeHub, from: number): string[] =>
+  hub.paths.slice(from).filter((p) => p.startsWith('/api/trusted/'));
+
+const UPDATE_CLI =
+  'refused: this organization needs a newer thaddeus CLI; update the CLI and run the command again (update_cli)';
+
 describe('thaddeus hub login', () => {
   test('prints the code and URL, polls every interval, and writes hub.json', async () => {
     const home = await newHome('login');
@@ -267,7 +274,7 @@ describe('thaddeus hub migrate', () => {
       'uploaded 100 of 150 files',
       'uploaded 150 of 150 files',
     ]);
-    const head = await hub.authority.head('acme', 'web', 'main');
+    const head = await hub.authority.head(hub.tenantOf('acme'), 'web', 'main');
     expect(head?.version).toBe(2);
     expect(result.out.at(-1)).toBe('migrated 150 files, cut over at version 2');
     expect(hub.puts).toBe(150);
@@ -461,6 +468,107 @@ describe('thaddeus hub status and rollback', () => {
     expect(result.err).toEqual([]);
     expect(result.code).toBe(0);
     expect((await hub.status('acme', 'small'))?.state).toBe('rolled_back');
+  });
+});
+
+describe("an organization's tenant ID", () => {
+  test('migrate, status and rollback resolve the handle first and sign the tenant ID', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    const tenant = hub.tenantOf('acme');
+    expect(tenant).not.toBe('acme');
+
+    for (const argv of [
+      ['migrate', KEYLESS, 'me/small', '--to', 'acme/small'],
+      ['status', 'acme/small'],
+      ['rollback', 'acme/small', '--yes'],
+    ]) {
+      const from = hub.paths.length;
+      const result = await cli(ownerHome, hub, argv);
+      expect(result.err).toEqual([]);
+      expect(result.code).toBe(0);
+      const paths = trustedPaths(hub, from);
+      expect(paths[0]).toBe('/api/trusted/acme/resolve');
+      expect(paths.length).toBeGreaterThan(1);
+      for (const path of paths) expect(path).toStartWith('/api/trusted/acme/');
+    }
+
+    // The prepare body, the issue requests, the consent and every step name
+    // the tenant resolve answered, never the handle.
+    expect(hub.named.map((n) => n.where)).toEqual(
+      expect.arrayContaining([
+        'prepare',
+        'issue',
+        'consent',
+        'begin',
+        'put',
+        'verify',
+        'cutover',
+        'status',
+        'rollback',
+      ])
+    );
+    expect(new Set(hub.named.map((n) => n.tenant))).toEqual(new Set([tenant]));
+  });
+
+  test('a handle that moved prints the new one, and every request uses it', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    const tenant = hub.tenantOf('acme');
+    hub.rename('acme', 'acme-two');
+
+    const migrated = await cli(ownerHome, hub, [
+      'migrate',
+      KEYLESS,
+      'me/small',
+      '--to',
+      'acme/small',
+    ]);
+    expect(migrated.err).toEqual([]);
+    expect(migrated.code).toBe(0);
+    expect(migrated.out[0]).toBe('acme is now acme-two');
+    expect(migrated.out.at(-1)).toBe('migrated 1 files, cut over at version 1');
+    expect(hub.prepared.map((p) => p.org)).toEqual(['acme-two']);
+
+    const from = hub.paths.length;
+    const status = await cli(ownerHome, hub, ['status', 'acme/small']);
+    expect(status.err).toEqual([]);
+    expect(status.code).toBe(0);
+    expect(status.out).toHaveLength(2);
+    expect(status.out[0]).toBe('acme is now acme-two');
+    expect(status.out[1]).toMatch(/^acme-two\/small: cut over at /);
+    const paths = trustedPaths(hub, from);
+    expect(paths[0]).toBe('/api/trusted/acme/resolve');
+    expect(paths.length).toBeGreaterThan(1);
+    for (const path of paths.slice(1)) {
+      expect(path).toStartWith('/api/trusted/acme-two/');
+    }
+
+    const rolledBack = await cli(ownerHome, hub, ['rollback', 'acme/small'], {
+      ask: 'y',
+    });
+    expect(rolledBack.err).toEqual([]);
+    expect(rolledBack.code).toBe(0);
+    expect(rolledBack.out[0]).toBe('acme is now acme-two');
+    expect(rolledBack.asked[0]).toContain('Withdraw acme-two/small');
+    expect(rolledBack.out.at(-1)).toContain('withdrew acme-two/small');
+    expect((await hub.status('acme-two', 'small'))?.state).toBe('rolled_back');
+    expect(new Set(hub.named.map((n) => n.tenant))).toEqual(new Set([tenant]));
+  });
+
+  test('a hub that needs a newer CLI says so', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    hub.updateCli = true;
+
+    for (const argv of [
+      ['migrate', KEYLESS, 'me/small', '--to', 'acme/small'],
+      ['status', 'acme/small'],
+    ]) {
+      const result = await cli(ownerHome, hub, argv);
+      expect(result.code).toBe(1);
+      expect(result.err).toEqual([UPDATE_CLI]);
+    }
   });
 });
 

@@ -26,6 +26,7 @@ import postgres from 'postgres';
 import {
   base64url,
   HubClient,
+  type HubTarget,
   requestDigest,
 } from '../../../packages/cli/src/hub-client';
 import { logUnexpected } from '../src/server/errors';
@@ -36,6 +37,7 @@ import {
   linkKeyByHook,
   policyOf,
   setMember,
+  tenantIdOf,
   userIdOf,
 } from './support/hub';
 import { migrateRepo } from './support/migrate';
@@ -450,7 +452,17 @@ describe('another tenant', () => {
 
   test("one tenant's credential does nothing at another", async () => {
     const carolHub = new HubClient(dev.base, carolKey);
-    const token = await carolHub.issue(globex, 'api', service);
+    const globexApi: HubTarget = {
+      org: globex,
+      tenant: await tenantIdOf(dev, globex),
+      repo: 'api',
+    };
+    const acmeWeb: HubTarget = {
+      org: acme,
+      tenant: await tenantIdOf(dev, acme),
+      repo: 'web',
+    };
+    const token = await carolHub.issue(globexApi, service);
     keep('machine credential (globex)', token);
     // Naming acme, at acme's object: the token belongs to globex.
     const foreign: Action = {
@@ -485,7 +497,7 @@ describe('another tenant', () => {
     ).toBe('wrong_tenant');
     // Over HTTP, a signed step on acme's repository.
     const refusal = await carolHub
-      .step(acme, 'web', token, 'status', 'read')
+      .step(acmeWeb, token, 'status', 'read')
       .then(() => null)
       .catch((error: unknown) => error as { status: number; code: string });
     expect([refusal?.status, refusal?.code]).toEqual([403, 'wrong_tenant']);
@@ -581,6 +593,13 @@ describe('every route checks access', () => {
     ],
     'trusted/$org/issue.ts': [
       { method: 'POST', path: () => `/api/trusted/${acme}/issue`, status: 400 },
+    ],
+    'trusted/$org/resolve.ts': [
+      {
+        method: 'POST',
+        path: () => `/api/trusted/${acme}/resolve`,
+        status: 400,
+      },
     ],
     'versions/$org/$repo.ts': [
       { method: 'GET', path: () => `/api/versions/${acme}/web`, status: 401 },
@@ -753,6 +772,11 @@ describe('a worker, and a worker that was compromised', () => {
     // The machine routes: verify opens every file, put writes one, cutover
     // and rollback move the repository.
     const hub = new HubClient(dev.base, reader);
+    const acmeWeb: HubTarget = {
+      org: acme,
+      tenant: await tenantIdOf(dev, acme),
+      repo: 'web',
+    };
     const answers: string[] = [];
     for (const [step, scope, body] of [
       ['status', 'read', undefined],
@@ -762,7 +786,7 @@ describe('a worker, and a worker that was compromised', () => {
       ['rollback', 'integrate', undefined],
     ] as const) {
       const refusal = await hub
-        .step(acme, 'web', readerToken, step, scope, body)
+        .step(acmeWeb, readerToken, step, scope, body)
         .then(() => null)
         .catch((error: unknown) => error as { status: number; code: string });
       answers.push(`${step} ${refusal?.status} ${refusal?.code}`);
@@ -773,7 +797,7 @@ describe('a worker, and a worker that was compromised', () => {
     // object sees it, with 400 rather than a crash.
     for (const body of [new Uint8Array(), encodeRecord({ latest: null })]) {
       const malformed = await hub
-        .step(acme, 'web', readerToken, 'cutover', 'integrate', body)
+        .step(acmeWeb, readerToken, 'cutover', 'integrate', body)
         .then(() => null)
         .catch((error: unknown) => error as { status: number; code: string });
       expect([malformed?.status, malformed?.code]).toEqual([400, 'malformed']);
@@ -1114,7 +1138,10 @@ describe('HTTP caches', () => {
 describe('errors', () => {
   test('a refusal names a code and never repeats the credential it refused', async () => {
     const hub = new HubClient(dev.base, aliceKey);
-    const token = await hub.issue(acme, 'web', service);
+    const token = await hub.issue(
+      { org: acme, tenant: await tenantIdOf(dev, acme), repo: 'web' },
+      service
+    );
     keep('machine credential (acme)', token);
     const send = async (holder: Identity, useToken: string) => {
       const path = `/api/trusted/${acme}/web/migrate/status`;

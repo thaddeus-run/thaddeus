@@ -1,5 +1,6 @@
 import postgres from 'postgres';
 
+import { derivePolicy } from '../../src/server/policy';
 import type { CookieJar } from './browser';
 import type { Dev } from './dev';
 import { call, type Outcome, value } from './trusted';
@@ -43,6 +44,52 @@ export async function webDid(dev: Dev, userId: string): Promise<string> {
     method: 'POST',
   });
   return (JSON.parse(await res.text()) as { did: string }).did;
+}
+
+/** The tenant ID of the organization with this handle, from Postgres. */
+export async function tenantIdOf(dev: Dev, handle: string): Promise<string> {
+  const sql = postgres(dev.postgres.url, { max: 1 });
+  try {
+    const [row] = await sql<
+      { id: string }[]
+    >`select id from organization where handle = ${handle}`;
+    if (row === undefined) throw new Error(`no organization ${handle}`);
+    return row.id;
+  } finally {
+    await sql.end();
+  }
+}
+
+/**
+ * Puts an organization straight into Postgres with the user behind
+ * `adminEmail` as its only admin, and creates its tenant at the object named
+ * `id` with the policy createOrg gives a new organization. A test uses it to
+ * pick the tenant ID: one that differs from the handle, or a legacy one that
+ * equals it.
+ */
+export async function seedOrg(
+  dev: Dev,
+  org: { id: string; handle: string; adminEmail: string }
+): Promise<void> {
+  const userId = await userIdOf(dev, org.adminEmail);
+  const sql = postgres(dev.postgres.url, { max: 1 });
+  try {
+    await sql`insert into organization (id, handle, name, created_by)
+      values (${org.id}, ${org.handle}, ${org.handle}, ${userId})`;
+    await sql`insert into member (org, user_id, admin)
+      values (${org.id}, ${userId}, true)`;
+  } finally {
+    await sql.end();
+  }
+  const did = await webDid(dev, userId);
+  value(
+    await call<Outcome>(
+      dev,
+      org.id,
+      'createTenant',
+      derivePolicy([{ admin: true, grants: [], dids: [did] }])
+    )
+  );
 }
 
 export async function createOrg(

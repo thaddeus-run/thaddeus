@@ -27,7 +27,7 @@ import {
   signInByMagicLink,
 } from '../support/browser';
 import { type Dev, startDev } from '../support/dev';
-import { createOrg, setMember, userIdOf } from '../support/hub';
+import { createOrg, setMember, tenantIdOf, userIdOf } from '../support/hub';
 import { freePort } from '../support/ports';
 import { ageSession, HOUR, MINUTE } from '../support/time';
 
@@ -414,7 +414,10 @@ describe('THA-54 verification matrix', () => {
     const service = JSON.parse(
       readFileSync(join(aliceHome, '.config', 'thaddeus', 'hub.json'), 'utf8')
     ).service as string;
-    const token = await hub.issue(orgA, 'web', service);
+    const token = await hub.issue(
+      { org: orgA, tenant: await tenantIdOf(dev, orgA), repo: 'web' },
+      service
+    );
     const path = `/api/trusted/${orgA}/web/migrate/status`;
     const action = {
       scope: 'read' as const,
@@ -483,7 +486,9 @@ describe('THA-54 verification matrix', () => {
     ).toBe(204);
     const first = await cli(aliceHome, ['hub', 'status', `${orgA}/web`]);
     expect(first.code).toBe(1);
-    expect(first.err).toContain('not_a_member');
+    // The CLI resolves the handle first, and resolve refuses a key that is
+    // no longer linked before it looks at any organization.
+    expect(first.err).toContain('not_linked');
     const second = await cli(alice2Home, ['hub', 'status', `${orgA}/web`]);
     expect(second.code, second.err).toBe(0);
     show('case 10 first machine', first.err);

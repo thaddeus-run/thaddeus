@@ -17,6 +17,7 @@ import {
 import { Identity, PublicIdentity } from '@thaddeus.run/identity';
 import type { HeadRecord } from '@thaddeus.run/log';
 import {
+  decodeConsent,
   type Evidence,
   MigrationError,
   type MigrationState,
@@ -29,7 +30,8 @@ import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 // Migrator over a MemoryBackend behind the same machine routes ThadHub
 // serves, so no ThadHub code enters this Apache-2.0 package. Its `fetch`
 // takes a Request, so it runs in-process as the CLI's injected fetch or
-// behind Bun.serve.
+// behind Bun.serve. As on ThadHub, an organization's tenant ID is not its
+// handle, so a CLI that names one where the other belongs fails here.
 
 /** The account email every link approves into. */
 export const EMAIL = 'alice@example.com';
@@ -96,6 +98,16 @@ class Refusal extends Error {
   }
 }
 
+// ThadHub's answer to a CLI that signs an organization's handle as its
+// tenant.
+function updateCli(): Refusal {
+  return new Refusal(
+    426,
+    'update_cli',
+    'this organization needs a newer thaddeus CLI; update the CLI and run the command again'
+  );
+}
+
 function refuse(status: number, code: string, message: string): Response {
   return Response.json({ error: code, message }, { status });
 }
@@ -130,6 +142,18 @@ export class FakeHub {
   puts = 0;
   // After this many puts, every put fails as if the hub went away.
   dieAfterPuts: number | undefined;
+  // When set, prepare and issue answer 426 update_cli, as ThadHub does for a
+  // CLI older than an organization needs.
+  updateCli = false;
+  // The path of every request, in order.
+  readonly paths: string[] = [];
+  // Each tenant the CLI named and where: `prepare`, `issue`, `consent`, or a
+  // step such as `put`. A step's tenant is the one its proof verified for.
+  readonly named: { where: string; tenant: string }[] = [];
+  // Each organization's tenant ID by its current handle.
+  readonly #tenants = new Map<string, string>();
+  // Each old handle and the handle it is now.
+  readonly #moved = new Map<string, string>();
 
   static async open(): Promise<FakeHub> {
     const hub = new FakeHub();
@@ -155,8 +179,37 @@ export class FakeHub {
     });
   }
 
+  /**
+   * The tenant ID of the organization with this handle, drawn on first use as
+   * ThadHub draws one for a new organization: `org-` and 36 hex characters,
+   * never equal to a handle.
+   */
+  tenantOf(handle: string): string {
+    let tenant = this.#tenants.get(handle);
+    if (tenant === undefined) {
+      tenant = `org-${hex(crypto.getRandomValues(new Uint8Array(18)).buffer)}`;
+      this.#tenants.set(handle, tenant);
+    }
+    return tenant;
+  }
+
+  /** Gives an organization a new handle. The old one resolves to it. */
+  rename(from: string, to: string): void {
+    this.#tenants.set(to, this.tenantOf(from));
+    this.#tenants.delete(from);
+    this.#moved.set(from, to);
+  }
+
+  // The tenant ID behind a handle in a request path. A handle that is not
+  // current, such as one that moved, names nothing.
+  #current(handle: string): string {
+    const tenant = this.#tenants.get(handle);
+    if (tenant === undefined) throw new Refusal(404, 'not_found', 'not found');
+    return tenant;
+  }
+
   status(org: string, repo: string): Promise<MigrationState | null> {
-    return this.migrator.status(org, repo);
+    return this.migrator.status(this.tenantOf(org), repo);
   }
 
   // Reads one file of a cut-over repository the way the owner could.
@@ -166,9 +219,10 @@ export class FakeHub {
     repo: string,
     path: string
   ): Promise<string> {
+    const tenant = this.tenantOf(org);
     const request: IssueRequest = {
       service: this.authority.did,
-      tenant: org,
+      tenant,
       principal: who.did,
       subject: who.did,
       kind: 'human',
@@ -178,7 +232,7 @@ export class FakeHub {
       request,
       proveIssue(who, request)
     );
-    const action: Action = { scope: 'read', tenant: org, repo, paths: ['**'] };
+    const action: Action = { scope: 'read', tenant, repo, paths: ['**'] };
     const authorization = await this.authority.authorize(
       token,
       action,
@@ -192,6 +246,7 @@ export class FakeHub {
   fetch: (request: Request) => Promise<Response> = async (request) => {
     this.requests += 1;
     const url = new URL(request.url);
+    this.paths.push(url.pathname);
     const parts = url.pathname.split('/').filter((p) => p !== '');
     if (
       parts[4] === 'migrate' &&
@@ -215,8 +270,11 @@ export class FakeHub {
       }
       const [api, trusted, org = '', repo = '', migrate, step = ''] = parts;
       if (api === 'api' && trusted === 'trusted') {
+        if (parts.length === 4 && repo === 'resolve') {
+          return record(this.#resolve(org, body, request));
+        }
         if (parts.length === 4 && repo === 'issue') {
-          return record(await this.#issue(body));
+          return record(await this.#issue(org, body));
         }
         if (parts.length === 6 && migrate === 'migrate') {
           if (step === 'prepare') {
@@ -273,12 +331,42 @@ export class FakeHub {
     return { email: EMAIL, did: body.did, service: this.authority.did };
   }
 
-  // Gives the linked key an admin seat and every scope over the repository,
-  // creating the organization's tenant on first use.
-  async #prepare(org: string, repo: string, body: Uint8Array, req: Request) {
+  // The tenant ID and current handle behind a handle, for a linked key. An
+  // old handle answers with the handle it moved to.
+  #resolve(org: string, body: Uint8Array, req: Request) {
     const parsed = JSON.parse(decoder.decode(body)) as {
       did: string;
       org: string;
+    };
+    if (parsed.org !== org) {
+      throw new Refusal(400, 'malformed', 'the body names another handle');
+    }
+    const signed = new Uint8Array([
+      ...encoder.encode('thaddeus.hub.resolve.v1\0'),
+      ...body,
+    ]);
+    if (
+      !verifies(parsed.did, signed, req.headers.get('x-thaddeus-signature'))
+    ) {
+      throw new Refusal(403, 'bad_proof', 'the signature does not match');
+    }
+    if (!this.linked.has(parsed.did)) {
+      throw new Refusal(403, 'not_linked', 'this key is not linked to a user');
+    }
+    const handle = this.#moved.get(org) ?? org;
+    return { tenant: this.tenantOf(handle), handle };
+  }
+
+  // Gives the linked key an admin seat and every scope over the repository,
+  // creating the organization's tenant on first use. The body must name the
+  // organization's tenant ID; a CLI too old to send one is told to update.
+  async #prepare(org: string, repo: string, body: Uint8Array, req: Request) {
+    if (this.updateCli) throw updateCli();
+    const tenant = this.#current(org);
+    const parsed = JSON.parse(decoder.decode(body)) as {
+      did: string;
+      org: string;
+      tenant?: string;
       repo: string;
       source: unknown;
     };
@@ -297,6 +385,11 @@ export class FakeHub {
     if (!this.linked.has(parsed.did)) {
       throw new Refusal(403, 'not_linked', 'this key is not linked to a user');
     }
+    if (parsed.tenant === undefined) throw updateCli();
+    if (parsed.tenant !== tenant) {
+      throw new Refusal(400, 'malformed', 'the body names another tenant');
+    }
+    this.named.push({ where: 'prepare', tenant: parsed.tenant });
     this.prepared.push({ org, repo, source: parsed.source });
     await this.grant(org, repo, parsed.did);
     return { service: this.authority.did };
@@ -308,12 +401,13 @@ export class FakeHub {
    * that asks.
    */
   async grant(org: string, repo: string, did: string): Promise<void> {
+    const tenant = this.tenantOf(org);
     const full: Grant = { repo, scopes: ALL_SCOPES, paths: ['**'] };
     let current;
     try {
-      current = this.authority.policy(org);
+      current = this.authority.policy(tenant);
     } catch {
-      await this.authority.createTenant(org, {
+      await this.authority.createTenant(tenant, {
         admins: [this.admin.did, did],
         members: [{ subject: did, kind: 'human', grants: [full] }],
       });
@@ -327,7 +421,7 @@ export class FakeHub {
     };
     const change: PolicyChange = {
       service: this.authority.did,
-      tenant: org,
+      tenant,
       admin: this.admin.did,
       expectedVersion: current.version,
       policy: {
@@ -341,11 +435,17 @@ export class FakeHub {
     );
   }
 
-  async #issue(body: Uint8Array) {
+  // A credential for a signed issue request. A request that names the
+  // handle as the tenant comes from a CLI too old for tenant IDs.
+  async #issue(org: string, body: Uint8Array) {
+    if (this.updateCli) throw updateCli();
+    this.#current(org);
     const { request, proof } = decodeRecord(body) as {
       request: IssueRequest;
       proof: Proof;
     };
+    if (request.tenant === org) throw updateCli();
+    this.named.push({ where: 'issue', tenant: request.tenant });
     const issued = await this.authority.issue(request, proof);
     return { token: issued.token, expiresAt: issued.claims.expiresAt };
   }
@@ -362,6 +462,7 @@ export class FakeHub {
   ): Promise<unknown> {
     const scope = STEPS[step];
     if (scope === undefined) throw new Refusal(404, 'not_found', 'not found');
+    const tenant = this.#current(org);
     const token = req.headers.get('x-thaddeus-token');
     const proofText = req.headers.get('x-thaddeus-proof');
     if (token === null || proofText === null) {
@@ -370,12 +471,13 @@ export class FakeHub {
     const proof = JSON.parse(decoder.decode(fromBase64url(proofText))) as Proof;
     const action: Action = {
       scope,
-      tenant: org,
+      tenant,
       repo,
       paths: ['**'],
       digest: await requestDigest('POST', url.pathname + url.search, body),
     };
     const authorization = await this.authority.authorize(token, action, proof);
+    this.named.push({ where: step, tenant });
     const m = this.migrator;
     switch (step) {
       case 'begin': {
@@ -383,6 +485,10 @@ export class FakeHub {
           consent: string;
           evidence: Evidence;
         };
+        this.named.push({
+          where: 'consent',
+          tenant: decodeConsent(consent).tenant,
+        });
         return m.begin(authorization, consent, evidence);
       }
       case 'missing':
@@ -405,7 +511,7 @@ export class FakeHub {
       case 'rollback':
         return m.rollback(authorization);
       default:
-        return m.status(org, repo);
+        return m.status(tenant, repo);
     }
   }
 }

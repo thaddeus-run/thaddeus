@@ -8,10 +8,14 @@ import { HubError } from './errors';
 // the machine's own key, and the proof's action carries a digest of the exact
 // request, so a proof made for one request cannot be replayed on another.
 //
-// packages/cli/src/hub.ts computes the same bytes; change both together.
+// packages/cli/src/hub-client.ts computes the same bytes; change both
+// together.
 export const REQUEST_DOMAIN = 'thaddeus.hub.request.v1';
 // The signature over a prepare request, which comes before any credential.
 export const PREPARE_DOMAIN = 'thaddeus.hub.prepare.v1';
+// The signature over a resolve request, which also comes before any
+// credential.
+export const RESOLVE_DOMAIN = 'thaddeus.hub.resolve.v1';
 export const TOKEN_HEADER = 'x-thaddeus-token';
 export const PROOF_HEADER = 'x-thaddeus-proof';
 export const SIGNATURE_HEADER = 'x-thaddeus-signature';

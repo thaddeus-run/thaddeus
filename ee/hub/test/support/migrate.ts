@@ -20,12 +20,14 @@ export async function migrateRepo(
   const name = `src/${repo}`;
   const source = await sourceRepo(owner, name, versions, options);
   const hub = new HubClient(dev.base, owner);
-  const service = await hub.prepare(org, repo, {
+  const { tenant, handle } = await hub.resolve(org);
+  const target = { org: handle, tenant, repo };
+  const service = await hub.prepare(target, {
     server: source.url,
     repo: name,
   });
-  const token = await hub.issue(org, repo, service);
-  const migration = hub.migration(org, repo, token, service);
+  const token = await hub.issue(target, service);
+  const migration = hub.migration(target, token, service);
   const read = await readSource(source, owner, name);
   const consent = read.consent(owner, { service, tenant: org, repo });
   await migration.begin(consent, read.evidence);
