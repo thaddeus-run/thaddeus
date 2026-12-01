@@ -7,7 +7,7 @@ import { authorizeWeb } from './authorize';
 import { db, hubEnv } from './context';
 import { repositories } from './db/schema';
 import { HubError, notFound } from './errors';
-import { membership } from './orgs';
+import { membershipOrMoved } from './orgs';
 import type { User, WebSession } from './session';
 
 // Reading a migrated repository through the tenant object, for the file and
@@ -32,13 +32,14 @@ function value<T>(outcome: Outcome<T>): T {
 }
 
 // The member's read patterns in one repository of a cut-over, not withdrawn
-// repository, with the organization's tenant ID, or the shared 404.
+// repository, with the organization's tenant ID, or the shared 404. Under a
+// handle the organization has left, a member gets OrgMoved.
 async function readPatterns(
   signedIn: SignedIn,
   handle: string,
   repo: string
 ): Promise<{ orgId: string; patterns: string[] }> {
-  const mine = await membership(handle, signedIn.user.id);
+  const mine = await membershipOrMoved(handle, signedIn.user.id);
   if (mine === null) throw notFound();
   const [row] = await db()
     .select()
@@ -253,7 +254,7 @@ export async function repoSettings(
   handle: string,
   repo: string
 ) {
-  const mine = await membership(handle, signedIn.user.id);
+  const mine = await membershipOrMoved(handle, signedIn.user.id);
   if (mine === null || !mine.admin) throw notFound();
   const [row] = await db()
     .select()

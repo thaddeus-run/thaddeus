@@ -31,6 +31,7 @@ import { Route as ApiHubLinkCompleteRouteImport } from './routes/api/hub/link/co
 import { Route as ApiHubLinkStartRouteImport } from './routes/api/hub/link/start'
 import { Route as ApiKeysDidRemoveRouteImport } from './routes/api/keys/$did.remove'
 import { Route as ApiOrgsOrgMembersRouteImport } from './routes/api/orgs/$org/members'
+import { Route as ApiOrgsOrgRenameRouteImport } from './routes/api/orgs/$org/rename'
 import { Route as ApiSessionsIdRevokeRouteImport } from './routes/api/sessions/$id.revoke'
 import { Route as ApiTreeOrgRepoRouteImport } from './routes/api/tree/$org/$repo'
 import { Route as ApiTrustedOrgIssueRouteImport } from './routes/api/trusted/$org/issue'
@@ -153,6 +154,11 @@ const ApiOrgsOrgMembersRoute = ApiOrgsOrgMembersRouteImport.update({
   path: '/api/orgs/$org/members',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiOrgsOrgRenameRoute = ApiOrgsOrgRenameRouteImport.update({
+  id: '/api/orgs/$org/rename',
+  path: '/api/orgs/$org/rename',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiSessionsIdRevokeRoute = ApiSessionsIdRevokeRouteImport.update({
   id: '/api/sessions/$id/revoke',
   path: '/api/sessions/$id/revoke',
@@ -239,6 +245,7 @@ export interface FileRoutesByFullPath {
   '/api/hub/link/start': typeof ApiHubLinkStartRoute
   '/api/keys/$did/remove': typeof ApiKeysDidRemoveRoute
   '/api/orgs/$org/members': typeof ApiOrgsOrgMembersRouteWithChildren
+  '/api/orgs/$org/rename': typeof ApiOrgsOrgRenameRoute
   '/api/sessions/$id/revoke': typeof ApiSessionsIdRevokeRoute
   '/api/tree/$org/$repo': typeof ApiTreeOrgRepoRoute
   '/api/trusted/$org/issue': typeof ApiTrustedOrgIssueRoute
@@ -274,6 +281,7 @@ export interface FileRoutesByTo {
   '/api/hub/link/start': typeof ApiHubLinkStartRoute
   '/api/keys/$did/remove': typeof ApiKeysDidRemoveRoute
   '/api/orgs/$org/members': typeof ApiOrgsOrgMembersRouteWithChildren
+  '/api/orgs/$org/rename': typeof ApiOrgsOrgRenameRoute
   '/api/sessions/$id/revoke': typeof ApiSessionsIdRevokeRoute
   '/api/tree/$org/$repo': typeof ApiTreeOrgRepoRoute
   '/api/trusted/$org/issue': typeof ApiTrustedOrgIssueRoute
@@ -311,6 +319,7 @@ export interface FileRoutesById {
   '/api/hub/link/start': typeof ApiHubLinkStartRoute
   '/api/keys/$did/remove': typeof ApiKeysDidRemoveRoute
   '/api/orgs/$org/members': typeof ApiOrgsOrgMembersRouteWithChildren
+  '/api/orgs/$org/rename': typeof ApiOrgsOrgRenameRoute
   '/api/sessions/$id/revoke': typeof ApiSessionsIdRevokeRoute
   '/api/tree/$org/$repo': typeof ApiTreeOrgRepoRoute
   '/api/trusted/$org/issue': typeof ApiTrustedOrgIssueRoute
@@ -348,6 +357,7 @@ export interface FileRouteTypes {
     | '/api/hub/link/start'
     | '/api/keys/$did/remove'
     | '/api/orgs/$org/members'
+    | '/api/orgs/$org/rename'
     | '/api/sessions/$id/revoke'
     | '/api/tree/$org/$repo'
     | '/api/trusted/$org/issue'
@@ -383,6 +393,7 @@ export interface FileRouteTypes {
     | '/api/hub/link/start'
     | '/api/keys/$did/remove'
     | '/api/orgs/$org/members'
+    | '/api/orgs/$org/rename'
     | '/api/sessions/$id/revoke'
     | '/api/tree/$org/$repo'
     | '/api/trusted/$org/issue'
@@ -419,6 +430,7 @@ export interface FileRouteTypes {
     | '/api/hub/link/start'
     | '/api/keys/$did/remove'
     | '/api/orgs/$org/members'
+    | '/api/orgs/$org/rename'
     | '/api/sessions/$id/revoke'
     | '/api/tree/$org/$repo'
     | '/api/trusted/$org/issue'
@@ -449,6 +461,7 @@ export interface RootRouteChildren {
   ApiHubLinkStartRoute: typeof ApiHubLinkStartRoute
   ApiKeysDidRemoveRoute: typeof ApiKeysDidRemoveRoute
   ApiOrgsOrgMembersRoute: typeof ApiOrgsOrgMembersRouteWithChildren
+  ApiOrgsOrgRenameRoute: typeof ApiOrgsOrgRenameRoute
   ApiSessionsIdRevokeRoute: typeof ApiSessionsIdRevokeRoute
   ApiTreeOrgRepoRoute: typeof ApiTreeOrgRepoRoute
   ApiTrustedOrgIssueRoute: typeof ApiTrustedOrgIssueRoute
@@ -615,6 +628,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiOrgsOrgMembersRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/orgs/$org/rename': {
+      id: '/api/orgs/$org/rename'
+      path: '/api/orgs/$org/rename'
+      fullPath: '/api/orgs/$org/rename'
+      preLoaderRoute: typeof ApiOrgsOrgRenameRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/sessions/$id/revoke': {
       id: '/api/sessions/$id/revoke'
       path: '/api/sessions/$id/revoke'
@@ -758,6 +778,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiHubLinkStartRoute: ApiHubLinkStartRoute,
   ApiKeysDidRemoveRoute: ApiKeysDidRemoveRoute,
   ApiOrgsOrgMembersRoute: ApiOrgsOrgMembersRouteWithChildren,
+  ApiOrgsOrgRenameRoute: ApiOrgsOrgRenameRoute,
   ApiSessionsIdRevokeRoute: ApiSessionsIdRevokeRoute,
   ApiTreeOrgRepoRoute: ApiTreeOrgRepoRoute,
   ApiTrustedOrgIssueRoute: ApiTrustedOrgIssueRoute,

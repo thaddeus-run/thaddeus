@@ -17,11 +17,12 @@ import {
   members,
   organizations,
   repositories,
+  retiredHandles,
   session as sessions,
   user,
   webKeys,
 } from './db/schema';
-import { HubError, notFound } from './errors';
+import { HubError, notFound, OrgMoved } from './errors';
 import { derivePolicy, type MemberKeys, samePolicy } from './policy';
 import { webDidOf, webKeyOf } from './web-key';
 
@@ -45,6 +46,22 @@ const RESERVED = new Set([
   'src',
   'node_modules',
 ]);
+
+// Refuses a handle an organization may not take, whether new or renamed.
+function assertHandle(handle: string): void {
+  if (!HANDLE.test(handle) || RESERVED.has(handle)) {
+    throw new HubError(
+      400,
+      'bad_handle',
+      'a handle is 1 to 39 lowercase letters, digits or dashes, starting with a letter or digit'
+    );
+  }
+}
+
+// The refusal for a handle another organization has now or used to have.
+function handleTaken(handle: string): HubError {
+  return new HubError(409, 'handle_taken', `${handle} is taken`);
+}
 
 // A tenant ID: `org-` and 36 lowercase hex characters from 18 random bytes.
 // At 40 characters it is longer than any handle, so it never equals a handle
@@ -194,13 +211,51 @@ export async function membership(
   return row ?? null;
 }
 
+/**
+ * The current handle of the organization that used to have `handle`, if the
+ * user is a member of it, otherwise null. Only a member learns where an
+ * organization went: to anyone else an old handle is one that never existed.
+ */
+export async function movedTo(
+  handle: string,
+  userId: string
+): Promise<string | null> {
+  const [row] = await db()
+    .select({ handle: organizations.handle })
+    .from(retiredHandles)
+    .innerJoin(organizations, eq(organizations.id, retiredHandles.orgId))
+    .innerJoin(
+      members,
+      and(eq(members.orgId, retiredHandles.orgId), eq(members.userId, userId))
+    )
+    .where(eq(retiredHandles.handle, handle));
+  return row?.handle ?? null;
+}
+
+/**
+ * The user's membership by the handle in a browser's URL. When no
+ * organization has that handle now but one of the user's used to, this
+ * throws OrgMoved with the current handle, so the request can be sent
+ * there. A current handle costs one query, as with membership.
+ */
+export async function membershipOrMoved(
+  handle: string,
+  userId: string
+): Promise<Membership | null> {
+  const mine = await membership(handle, userId);
+  if (mine !== null) return mine;
+  const moved = await movedTo(handle, userId);
+  if (moved !== null) throw new OrgMoved(moved);
+  return null;
+}
+
 // The admin's membership. The 404 for anyone outside the organization, 403
 // for a member who is not an admin.
 async function requireAdmin(
   handle: string,
   userId: string
 ): Promise<Membership> {
-  const mine = await membership(handle, userId);
+  const mine = await membershipOrMoved(handle, userId);
   if (mine === null) throw notFound();
   if (!mine.admin) {
     throw new HubError(403, 'not_an_admin', 'only an admin may do this');
@@ -228,13 +283,7 @@ export async function createOrg(
   handle: string,
   name: string
 ): Promise<void> {
-  if (!HANDLE.test(handle) || RESERVED.has(handle)) {
-    throw new HubError(
-      400,
-      'bad_handle',
-      'a handle is 1 to 39 lowercase letters, digits or dashes, starting with a letter or digit'
-    );
-  }
+  assertHandle(handle);
   const did = await webDidOf(userId);
   // Every try draws a fresh ID, so a retry never meets the tenant of the try
   // before it.
@@ -248,14 +297,18 @@ export async function createOrg(
         name: name.trim() === '' ? handle : name.trim(),
         createdBy: userId,
       });
+      // A handle another organization used to have stays with it. Read
+      // after the insert: an organization renaming away from this handle
+      // right now still holds it in the unique index, so the insert waits
+      // until that rename commits, and this read then sees the handle it
+      // retired.
+      if (await isRetired(tx, handle)) throw handleTaken(handle);
       await tx
         .insert(members)
         .values({ orgId: id, userId, admin: true, grants: [] });
     });
   } catch (error) {
-    if (pgCode(error) === '23505') {
-      throw new HubError(409, 'handle_taken', `${handle} is taken`);
-    }
+    if (pgCode(error) === '23505') throw handleTaken(handle);
     throw error;
   }
   // Any failure here, refused or thrown, removes the rows again, so the
@@ -281,6 +334,63 @@ export async function createOrg(
       withHandles(outcome.message, [{ id, handle }])
     );
   }
+}
+
+/**
+ * Gives an organization a new handle, for one of its admins, and answers the
+ * handle now in force. The tenant ID stays, so nothing in the tenant object
+ * changes and it is not called. The old handle is retired: it stays with
+ * this organization, which may take it back, and sends its members to the
+ * new one.
+ */
+export async function renameOrg(
+  actorId: string,
+  handle: string,
+  next: string
+): Promise<string> {
+  const { id: orgId, org: now } = await requireAdmin(handle, actorId);
+  assertHandle(next);
+  if (next === now) return next;
+  try {
+    await db().transaction(async (tx) => {
+      // The lock orders this after any other change to the organization,
+      // and the handle read under it is the one this rename retires, even
+      // if another admin renamed it since the request began.
+      const [locked] = await tx
+        .select({ handle: organizations.handle })
+        .from(organizations)
+        .where(eq(organizations.id, orgId))
+        .for('update');
+      if (locked === undefined) throw notFound();
+      const [actor] = await tx
+        .select({ admin: members.admin })
+        .from(members)
+        .where(and(eq(members.orgId, orgId), eq(members.userId, actorId)));
+      if (actor?.admin !== true) {
+        throw new HubError(403, 'not_an_admin', 'only an admin may do this');
+      }
+      if (locked.handle === next) return;
+      // The write comes before the read of retired handles. The unique index
+      // makes two transactions that touch one handle wait for each other,
+      // so the read below sees what the other one committed.
+      await tx
+        .update(organizations)
+        .set({ handle: next })
+        .where(eq(organizations.id, orgId));
+      // Taking back one of its own old handles.
+      await tx
+        .delete(retiredHandles)
+        .where(
+          and(eq(retiredHandles.handle, next), eq(retiredHandles.orgId, orgId))
+        );
+      if (await isRetired(tx, next)) throw handleTaken(next);
+      await tx.insert(retiredHandles).values({ handle: locked.handle, orgId });
+    });
+  } catch (error) {
+    if (pgCode(error) === '23505') throw handleTaken(next);
+    throw error;
+  }
+  return next;
 }
 
 export interface MemberInput {
@@ -443,6 +553,18 @@ function pgCode(error: unknown): string | undefined {
 
 // A transaction on the hub's database.
 type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
+
+// Whether `handle` is one an organization used to have.
+async function isRetired(
+  q: Pick<Db, 'select'>,
+  handle: string
+): Promise<boolean> {
+  const rows = await q
+    .select({ handle: retiredHandles.handle })
+    .from(retiredHandles)
+    .where(eq(retiredHandles.handle, handle));
+  return rows.length > 0;
+}
 
 async function assertAnotherAdmin(
   q: Pick<Db, 'select'>,
@@ -607,7 +729,7 @@ export async function syncUserOrgs(userId: string): Promise<void> {
  * answer is the handle.
  */
 export async function listMembers(actorId: string, handle: string) {
-  const mine = await membership(handle, actorId);
+  const mine = await membershipOrMoved(handle, actorId);
   // A member who is not an admin sees the same 404 as a stranger.
   if (mine === null || !mine.admin) throw notFound();
   const rows = await db()

@@ -5,7 +5,13 @@ import { auth, emailAllowed, SESSION_COOKIE } from './auth';
 import { revokeSessionCredentials } from './authorize';
 import { currentRequest, db, hubEnv } from './context';
 import { session as sessions } from './db/schema';
-import { errorResponse, HubError, logUnexpected, notFound } from './errors';
+import {
+  errorResponse,
+  HubError,
+  logUnexpected,
+  notFound,
+  OrgMoved,
+} from './errors';
 import { orgsOf, withHandles } from './orgs';
 import { boundedBody } from './signed-request';
 
@@ -137,7 +143,9 @@ export async function listWebSessions(userId: string) {
  * Runs an API handler for a signed-in user, answering 401 when nobody is
  * signed in. A HubError becomes its status, and a trusted-service refusal
  * that means "not yours" becomes the shared 404. Any other refusal keeps its
- * message, with the user's organizations named by handle.
+ * message, with the user's organizations named by handle. A member's GET
+ * under a handle their organization has left goes to the same address under
+ * the current one; any other request there gets the shared 404.
  */
 export async function withWebSession(
   handler: (signedIn: { user: User; session: WebSession }) => Promise<Response>
@@ -149,6 +157,7 @@ export async function withWebSession(
     return await handler(signedIn);
   } catch (error) {
     if (error instanceof Response) return error;
+    if (error instanceof OrgMoved) return movedResponse(error.handle);
     if (error instanceof HubError) return errorResponse(error);
     if (error instanceof TrustedError) {
       if (NOT_YOURS.has(error.code)) return errorResponse(notFound());
@@ -160,6 +169,28 @@ export async function withWebSession(
     logUnexpected('a signed-in route', error);
     throw error;
   }
+}
+
+// The answer to a member who asked under a handle their organization has
+// left: on GET or HEAD a permanent redirect to the same path and query with
+// `handle` in place of the old one, which is the second segment after
+// /api/. The redirect depends on who asked, so no cache may keep it. A write
+// is not redirected; it gets the shared 404.
+function movedResponse(handle: string): Response {
+  const request = currentRequest();
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return errorResponse(notFound());
+  }
+  const url = new URL(request.url);
+  const segments = url.pathname.split('/');
+  segments[3] = handle;
+  return new Response(null, {
+    status: 308,
+    headers: {
+      location: `${segments.join('/')}${url.search}`,
+      'cache-control': 'private, no-store',
+    },
+  });
 }
 
 // Refusals that only mean the viewer has no business here.

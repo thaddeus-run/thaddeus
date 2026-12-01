@@ -556,6 +556,9 @@ describe('every route checks access', () => {
       { method: 'GET', path: () => `/api/orgs/${acme}/members`, status: 401 },
       { method: 'POST', path: () => `/api/orgs/${acme}/members`, status: 401 },
     ],
+    'orgs/$org/rename.ts': [
+      { method: 'POST', path: () => `/api/orgs/${acme}/rename`, status: 401 },
+    ],
     'orgs/index.ts': [
       { method: 'GET', path: () => '/api/orgs', status: 401 },
       { method: 'POST', path: () => '/api/orgs', status: 401 },

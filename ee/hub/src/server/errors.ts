@@ -11,6 +11,21 @@ export class HubError extends Error {
   }
 }
 
+/**
+ * A member asked for their organization under a handle it has since left.
+ * `handle` is the one it has now. A browser's GET goes to the same address
+ * under that handle; anything else gets the shared 404.
+ */
+export class OrgMoved extends HubError {
+  readonly handle: string;
+
+  constructor(handle: string) {
+    super(308, 'moved', `the organization is now ${handle}`);
+    this.name = 'OrgMoved';
+    this.handle = handle;
+  }
+}
+
 // One answer for everything a viewer may not see: a path outside their grant,
 // a repository or organization they do not belong to, and one that does not
 // exist. The body is the same bytes every time, so a refusal never tells them

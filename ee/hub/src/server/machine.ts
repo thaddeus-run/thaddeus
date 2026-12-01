@@ -16,6 +16,7 @@ import { errorResponse, HubError, logUnexpected } from './errors';
 import {
   findOrg,
   membership,
+  movedTo,
   type Org,
   refreshCredentials,
   syncPolicy,
@@ -214,8 +215,10 @@ async function fromLinkedKey<T extends SignedBody>(
  * POST /api/trusted/:org/resolve: the tenant ID and current handle of the
  * organization with this handle, for a linked key whose user belongs to it.
  * The CLI signs the ID everywhere it names a tenant and puts the handle in
- * its URLs. A linked key whose user is not a member gets the 404 a handle
- * that never existed gets.
+ * its URLs. A handle the organization has left still finds it, so a member
+ * who typed the old one learns the new one; this is the only machine route
+ * that follows an old handle. A linked key whose user is not a member gets
+ * the 404 a handle that never existed gets.
  */
 export async function resolveForMachine(
   handle: string,
@@ -229,8 +232,11 @@ export async function resolveForMachine(
     'the body must name this organization'
   );
   const mine = await membership(handle, userId);
-  if (mine === null) throw new HubError(404, 'not_found', 'not found');
-  return record({ tenant: mine.id, handle: mine.org });
+  if (mine !== null) return record({ tenant: mine.id, handle: mine.org });
+  const moved = await movedTo(handle, userId);
+  const now = moved === null ? null : await findOrg(moved);
+  if (now === null) throw new HubError(404, 'not_found', 'not found');
+  return record({ tenant: now.id, handle: now.handle });
 }
 
 /** Runs one machine route and turns a HubError into its response. */
