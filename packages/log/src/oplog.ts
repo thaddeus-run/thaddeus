@@ -212,8 +212,10 @@ export class OpLog {
   // NOTE: append (peer ingest) is in-memory only; durably persisting
   // peer-delivered ops lands with the federation wire (deferred). Local writes
   // (write/remove) and re-points (repoint) are the persisted paths.
-  append(op: Op): void {
-    if (!verifyOp(op)) {
+  // `verified` is for a caller that already ran verifyOp on this exact op, so
+  // rebuilding a log from many checked ops does not verify each one again.
+  append(op: Op, options: { readonly verified?: boolean } = {}): void {
+    if (options.verified !== true && !verifyOp(op)) {
       throw new Error(`refusing unverifiable op ${op.id}`);
     }
     if (!this.#ops.has(op.id)) {

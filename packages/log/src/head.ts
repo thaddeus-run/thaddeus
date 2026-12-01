@@ -376,10 +376,13 @@ export function verifyHeadChain(
 
 // A pull bundle is accepted only when its operations are exactly the current
 // signed frontier's ancestor closure: no omission, forgery, duplicate, or
-// unrelated injection survives this check.
+// unrelated injection survives this check. `opsVerified` is for a caller that
+// already ran verifyOp on every operation one at a time: the check then skips
+// op signatures and still checks the head, each op's shape and the closure.
 export function verifyHeadSnapshot(
   head: HeadRecord,
-  operations: readonly Op[]
+  operations: readonly Op[],
+  options: { readonly opsVerified?: boolean } = {}
 ): HeadVerification {
   const verifiedHead = verifyHead(head);
   if (!verifiedHead.ok) {
@@ -388,13 +391,14 @@ export function verifyHeadSnapshot(
   if (!Array.isArray(operations)) {
     return invalid('invalid_operation', 'snapshot operations must be an array');
   }
+  const opsVerified = options.opsVerified === true;
   const byId = new Map<string, Op>();
   for (const [index, op] of operations.entries()) {
     if (
       op === null ||
       typeof op !== 'object' ||
       typeof op.id !== 'string' ||
-      !verifyOp(op)
+      (!opsVerified && !verifyOp(op))
     ) {
       return invalid(
         'invalid_operation',

@@ -132,6 +132,16 @@ describe('OpLog append (convergence)', () => {
     const op = await new OpLog(store).write('main', 'a.ts', enc('x'), author);
     expect(() => log.append({ ...op, path: 'tampered.ts' })).toThrow();
   });
+
+  test('append skips the signature check for an op the caller already verified', async () => {
+    const log = new OpLog(store);
+    const author = Identity.create();
+    const op = await new OpLog(store).write('main', 'a.ts', enc('x'), author);
+    const unsigned = { ...op, sig: new Uint8Array(64) };
+    expect(() => log.append(unsigned)).toThrow();
+    log.append(unsigned, { verified: true });
+    expect(log.ops().map((o) => o.id)).toEqual([op.id]);
+  });
 });
 
 describe('OpLog conflicts + tombstones', () => {

@@ -17,16 +17,21 @@ export type {
 export { MigrationError } from './errors';
 export type { MigrationErrorCode } from './errors';
 export {
+  checkGraph,
+  checkRecord,
   EVIDENCE_KINDS,
   evidenceRecords,
   fromRecords,
+  graphOf,
   isServicePath,
   verifyEvidence,
 } from './evidence';
 export type {
   Evidence,
+  EvidenceGraph,
   EvidenceKind,
   EvidenceRecord,
+  ObjectRef,
   VerifiedEvidence,
   VerifiedView,
 } from './evidence';

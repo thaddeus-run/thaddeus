@@ -43,14 +43,17 @@ export function revisionId(entries: readonly Entry[]): string {
 /**
  * Reconstructs the tree at every version of one owner-signed head chain. It
  * uses the shipped `OpLog.materialize`, so a migrated revision is exactly the
- * file set a keyless client checks out for that version.
+ * file set a keyless client checks out for that version. `opsVerified` is
+ * for a caller that already checked every op's signature.
  */
 export function historyOf(
   ops: readonly Op[],
-  chain: readonly HeadRecord[]
+  chain: readonly HeadRecord[],
+  options: { readonly opsVerified?: boolean } = {}
 ): Version[] {
   const log = new OpLog(new MemoryStore());
-  for (const op of ops) log.append(op);
+  const verified = options.opsVerified === true;
+  for (const op of ops) log.append(op, { verified });
   return chain.map((record) => {
     const name = `migrate/${record.view}/${record.version}`;
     log.view(name, record.heads);
