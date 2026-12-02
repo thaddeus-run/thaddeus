@@ -811,3 +811,68 @@ files with the renderer at 2,511 MiB before the host ran out of memory.
 - Where the renderer's memory sits: the main thread's JS heap stayed at or under
   126 MiB, and the workers were not measured apart.
 - Cloudflare itself, as before.
+
+## After merging #267
+
+#267 moved the file and change pages from the `_app` layout to `_open`, so the
+worker pool moved with them: each of the two pages now starts it, and no other
+page does. The raw route's version parameter became `?at=`, and the file page
+reads its large file and its stored facts at the version it shows. These runs
+check that the pages did not slow down.
+
+Machine: the KVM host, as above. Code: `def0128` (the merge is `d0b69c1`),
+committed, nothing under `ee/hub` edited during the runs. 2026-12-02, from
+`ee/hub`:
+
+```bash
+PERF_FILES=1000 PERF_BUILD=prod bun test/perf/measure.ts
+PERF_FILES=1000 PERF_BUILD=prod PERF_ONLY=change PERF_CHANGE_LINES=1000000 \
+  bun test/perf/measure.ts
+```
+
+The first file run, at 19:04 UTC with 2,915 MB available, was killed by the
+kernel after the tree check (exit 137; 447 MB available and workerd gone in the
+last sample). It was run again once at 19:06 with 2,976 MB available. The 1M run
+started at 19:08 with 3,050 MB available.
+
+| Page                                      | Before (median / worst) | After (median / worst) |
+| ----------------------------------------- | ----------------------- | ---------------------- |
+| File, first lines highlighted (`f6e92ee`) | 800 / 1,517 ms          | 813 / 953 ms           |
+| File, lines after the scroll (`f6e92ee`)  | 74 / 115 ms             | 93 / 480 ms            |
+| File, whole file in place (`f6e92ee`)     | 1,942 / 2,677 ms        | 1,962 / 2,233 ms       |
+| Tree of 1,000 files (`f6e92ee`)           | 224 / 246 ms            | 221 / 258 ms           |
+| 1M change, first changed line (`ac30be8`) | 683 / 875 ms            | 630 / 816 ms           |
+| 1M change, next part (`ac30be8`)          | 253 / 326 ms            | 272 / 307 ms           |
+| 1M change, to the last file (`ac30be8`)   | 3,450 ms, 12 wheels     | 2,946 ms, 12 wheels    |
+
+Five timed loads each, after one warm-up. Raw runs:
+
+```
+file.firstLines {"warm":758,"runs":[831,741,745,813,953],"median":813,"worst":953}
+file.fullView   {"warm":2231,"runs":[1981,1756,1962,1943,2233],"median":1962,"worst":2233}
+file.scroll     {"warm":67,"runs":[96,62,93,61,480],"median":93,"worst":480}
+tree            {"warm":263,"runs":[202,221,242,207,258],"median":221,"worst":258}
+1M firstLine    {"warm":529,"runs":[754,816,504,630,557],"median":630,"worst":816}
+1M nextPart     {"warm":432,"runs":[225,276,244,307,272],"median":272,"worst":307}
+1M walk         {"reached":true,"parts":4,"files":400,"ms":2946,"wheels":12,"mostHeld":119,"crashed":false}
+```
+
+- No regression shows at the medians. The one slow scroll, 480 ms, was the fifth
+  load; the main thread dispatched its wheel 285 ms after the whole file was in
+  place, against 34 to 101 ms in the other loads. The run's least available
+  memory, 334 MB, came at 19:07:51, during the page loads; I did not tie the two
+  together.
+- The file run also timed the 200-file change: first line 634 / 835 ms, next
+  part 167 / 204 ms. Its last record is from before the windowed view
+  (`a259bc4`, medians 475 and 480 ms for the first line), so the two are not a
+  like-for-like comparison.
+- Memory: the renderer's VmHWM at the end of the file run was 1,517 MiB. That
+  run ends with a walk to the last file of the 200-file change, which the run at
+  `f6e92ee` (renderer 1,169 MB) did not have, so the two do not compare. At the
+  end of the 1M run it was 981 MiB (931 at `ac30be8`). workerd peaked at 551 and
+  485 MiB. measure.ts reached 2,626 MiB building the 1M repository, and the
+  least available memory with the browser up was 334 MB (file run) and 1,375 MB
+  (1M run).
+- Not shown: the pages for a visitor. Both runs read as a signed-in member; a
+  visitor's reads go through the public reader and the visitor limits, which add
+  a rate-limiter call per request.
