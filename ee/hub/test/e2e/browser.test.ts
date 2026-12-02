@@ -199,7 +199,9 @@ describe('in a browser', () => {
   }, 120_000);
 
   test('a file that failed to load does not hide the next one', async () => {
-    const big = '**/api/raw/**/src/big.txt';
+    // The page reads the file at the version it shows, so the address ends
+    // in `?at=`.
+    const big = '**/api/raw/**/src/big.txt?at=*';
     await alice.route(big, (route) => route.abort());
     try {
       await open(alice, `/${org}/app/tree/src/big.txt`);
@@ -235,6 +237,177 @@ describe('in a browser', () => {
       await alice.getByRole('button', { name: /Show the next/ }).count()
     ).toBe(0);
     await alice.screenshot({ path: join(shots, 'browser-change-more.png') });
+  }, 240_000);
+
+  test('the file tree starts with its folders closed, except the ones that lead to the open file', async () => {
+    await open(alice, `/${org}/app/tree/`);
+    const src = alice.locator('button[data-item-path="src/"]');
+    await src.waitFor({ timeout: 60_000 });
+    expect(await src.getAttribute('aria-expanded')).toBe('false');
+    expect(
+      await alice.locator('button[data-item-path="secret/"]').count()
+    ).toBe(1);
+    expect(
+      await alice.locator('button[data-item-path="src/a.ts"]').count()
+    ).toBe(0);
+    await alice.screenshot({ path: join(shots, 'browser-tree-closed.png') });
+    await src.click();
+    await alice.locator('button[data-item-path="src/a.ts"]').click();
+    await alice
+      .getByText('export const a = 2;')
+      .first()
+      .waitFor({ timeout: 30_000 });
+    // Opened by its address, the file's own folder is open and the others
+    // are not.
+    await open(alice, `/${org}/app/tree/src/a.ts`);
+    await alice
+      .locator('button[data-item-path="src/"][aria-expanded="true"]')
+      .waitFor({ timeout: 60_000 });
+    expect(
+      await alice.locator('button[data-item-path="src/a.ts"]').count()
+    ).toBe(1);
+    expect(
+      await alice.locator('button[data-item-path="secret/key.txt"]').count()
+    ).toBe(0);
+    // A folder's address opens that folder.
+    await open(alice, `/${org}/app/tree/secret`);
+    await alice
+      .locator('button[data-item-path="secret/key.txt"]')
+      .waitFor({ timeout: 60_000 });
+    expect(
+      await alice.locator('button[data-item-path="src/a.ts"]').count()
+    ).toBe(0);
+  }, 180_000);
+
+  test('the file page names its version, and a version link keeps showing that version', async () => {
+    await open(alice, `/${org}/app/tree/src/a.ts`);
+    const bar = alice.getByTestId('version');
+    await bar.getByText('version 2', { exact: true }).waitFor();
+    await bar.getByRole('link', { name: 'Link to this version' }).click();
+    await alice.waitForURL(`**/${org}/app/tree/src/a.ts?at=2`);
+    await alice
+      .getByText('export const a = 2;')
+      .first()
+      .waitFor({ timeout: 30_000 });
+    // Version 1 has the older text, says a newer one exists, and stays
+    // pinned when another file is opened from the tree.
+    await open(alice, `/${org}/app/tree/src/a.ts?at=1`);
+    await alice
+      .getByText('export const a = 1;')
+      .first()
+      .waitFor({ timeout: 60_000 });
+    await bar.getByText('the latest is version 2').waitFor();
+    expect(
+      await alice.locator('button[data-item-path="src/c.ts"]').count()
+    ).toBe(0);
+    await alice.screenshot({ path: join(shots, 'browser-version.png') });
+    await alice.locator('button[data-item-path="src/big.txt"]').click();
+    await alice.waitForURL(`**/${org}/app/tree/src/big.txt?at=1`);
+    // The address changes before the page shows the new file, and the link
+    // below is built from the file shown.
+    await alice
+      .getByTestId('file')
+      .getByText('src/big.txt', { exact: true })
+      .waitFor({ timeout: 30_000 });
+    await bar.getByRole('link', { name: 'Open the latest' }).click();
+    await alice.waitForURL(`**/${org}/app/tree/src/big.txt`);
+    await bar.getByText('version 2', { exact: true }).waitFor();
+  }, 180_000);
+
+  test('an admin leaves a path out of a grant, and the member loses it at once', async () => {
+    const setExcept = async (text: string) => {
+      await open(alice, `/${org}/settings/members`);
+      const row = alice.locator('li', { hasText: 'bob@hub.test' });
+      const except = row.getByLabel('paths left out in app');
+      await except.fill(text);
+      await except.blur();
+      const saved = alice.waitForResponse(
+        (r) =>
+          r.url().endsWith(`/api/orgs/${org}/members`) &&
+          r.request().method() === 'POST'
+      );
+      await row.getByRole('button', { name: 'Save' }).click();
+      expect((await saved).status()).toBe(204);
+    };
+    const bobStatus = async () =>
+      (await bob.goto(`${dev.base}/${org}/app/tree/src/a.ts`))?.status();
+    expect(await bobStatus()).toBe(200);
+    await setExcept('src/a.ts');
+    await alice.screenshot({ path: join(shots, 'browser-except.png') });
+    expect(await bobStatus()).toBe(404);
+    await bob.getByRole('heading', { name: 'Not found' }).waitFor();
+    // The rest of the grant still opens, and the tree does not name the file.
+    await open(bob, `/${org}/app/tree/src/c.ts`);
+    await bob
+      .getByText('export const c = 2;')
+      .first()
+      .waitFor({ timeout: 60_000 });
+    expect(await bob.locator('button[data-item-path="src/c.ts"]').count()).toBe(
+      1
+    );
+    expect(await bob.locator('button[data-item-path="src/a.ts"]').count()).toBe(
+      0
+    );
+    // The field shows what was saved, and clearing it gives the file back.
+    await open(alice, `/${org}/settings/members`);
+    expect(
+      await alice
+        .locator('li', { hasText: 'bob@hub.test' })
+        .getByLabel('paths left out in app')
+        .inputValue()
+    ).toBe('src/a.ts');
+    await setExcept('');
+    expect(await bobStatus()).toBe(200);
+  }, 240_000);
+
+  test('an admin makes a repository public, a visitor reads it without signing in, and private again shuts them out', async () => {
+    const visitor = await (await browser.newContext()).newPage();
+    const before = await visitor.goto(`${dev.base}/${org}/app/tree/src/a.ts`);
+    expect(new URL(before?.url() ?? dev.base).pathname).toBe('/sign-in');
+
+    await open(alice, `/${org}/app/settings`);
+    await alice
+      .getByTestId('visibility')
+      .getByText(/^Private\./)
+      .waitFor();
+    await alice.getByRole('button', { name: 'Make public' }).click();
+    await alice
+      .getByTestId('visibility')
+      .getByText(/^Public\./)
+      .waitFor();
+    await alice.getByTestId('public').waitFor();
+    await alice.screenshot({ path: join(shots, 'browser-public-setting.png') });
+
+    await open(visitor, `/${org}/app/tree/src/a.ts`);
+    await visitor
+      .getByText('export const a = 2;')
+      .first()
+      .waitFor({ timeout: 60_000 });
+    await visitor.getByRole('link', { name: 'Sign in' }).waitFor();
+    await visitor.getByTestId('public').waitFor();
+    expect(await visitor.getByRole('link', { name: 'Settings' }).count()).toBe(
+      0
+    );
+    // A path outside any member's grant is public too.
+    await visitor.locator('button[data-item-path="secret/"]').click();
+    await visitor.locator('button[data-item-path="secret/key.txt"]').click();
+    await visitor.getByText('k1').first().waitFor({ timeout: 30_000 });
+    await visitor.screenshot({ path: join(shots, 'browser-visitor.png') });
+    await visitor.getByRole('link', { name: 'Changes' }).click();
+    await visitor.getByRole('link', { name: 'version 2' }).click();
+    await visitor
+      .getByText('export const c = 2;')
+      .first()
+      .waitFor({ timeout: 60_000 });
+
+    await alice.getByRole('button', { name: 'Make private' }).click();
+    await alice
+      .getByTestId('visibility')
+      .getByText(/^Private\./)
+      .waitFor();
+    const after = await visitor.goto(`${dev.base}/${org}/app/tree/src/a.ts`);
+    expect(new URL(after?.url() ?? dev.base).pathname).toBe('/sign-in');
+    await visitor.context().close();
   }, 240_000);
 
   // The rename comes last: every case above opens the organization under the
@@ -297,6 +470,10 @@ describe('in a browser', () => {
     // shows.
     const stale = await alice.context().newPage();
     await open(stale, `/${org}/app/tree/`);
+    // Folders start closed, so open the one the file is in.
+    await stale
+      .locator('button[data-item-path="src/"]')
+      .click({ timeout: 60_000 });
     await stale
       .locator('button[data-item-path="src/c.ts"]')
       .waitFor({ timeout: 60_000 });

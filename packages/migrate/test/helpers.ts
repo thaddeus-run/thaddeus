@@ -280,25 +280,34 @@ export async function buildPatches(
   }
 }
 
-// A read authorization for `who` in acme/web that covers only `paths`.
+// A read authorization for `who` in acme/web that covers only `paths`, less
+// the patterns in `except`.
 export async function readOnly(
   s: Service,
   who: Identity,
-  paths: string[]
+  paths: string[],
+  except: string[] = []
 ): Promise<Authorization> {
+  const left = except.length === 0 ? {} : { except };
   const request = {
     service: s.authority.did,
     tenant: 'acme',
     principal: who.did,
     subject: who.did,
     kind: 'human' as const,
-    grants: [{ repo: 'web', scopes: ['read' as const], paths }],
+    grants: [{ repo: 'web', scopes: ['read' as const], paths, ...left }],
   };
   const { token } = await s.authority.issue(
     request,
     proveIssue(who, request, { now: s.clock.now() })
   );
-  const action = { scope: 'read' as const, tenant: 'acme', repo: 'web', paths };
+  const action = {
+    scope: 'read' as const,
+    tenant: 'acme',
+    repo: 'web',
+    paths,
+    ...left,
+  };
   return s.authority.authorize(
     token,
     action,

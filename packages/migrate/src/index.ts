@@ -68,6 +68,7 @@ export type {
   MigratorOptions,
   PatchProgress,
   Progress,
+  Snapshot,
   VerifyProgress,
   VersionChanges,
 } from './migrator';

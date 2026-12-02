@@ -502,9 +502,13 @@ export async function migrateStep(
           .delete(repositories)
           .where(and(isRepo, isNull(repositories.cutoverAt)));
       } else if (outcome.ok) {
+        // A withdrawn repository is public to nobody, and stays private if
+        // its source moves it in again. The policy drops the public reader's
+        // grant the next time it is derived; until then the grant opens
+        // nothing, since the tenant serves no withdrawn repository.
         await db()
           .update(repositories)
-          .set({ withdrawnAt: new Date() })
+          .set({ withdrawnAt: new Date(), publicAt: null })
           .where(isRepo);
       }
       return answer(outcome, org);

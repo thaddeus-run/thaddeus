@@ -79,6 +79,24 @@ test('its members, repositories and credentials still join to it', async () => {
   ).toEqual([{ token: 'kept' }]);
 });
 
+// 0003_public_repository runs in the same upgrade. It adds the column that
+// makes a repository public and the table of public reader keys.
+test('a repository that existed before the upgrade stays private, and no organization has a public reader', async () => {
+  expect(await rows(sql`select name, public_at from repository`)).toEqual([
+    { name: 'web', public_at: null },
+  ]);
+  expect(await rows(sql`select org from public_reader`)).toEqual([]);
+});
+
+test('a public reader key belongs to an organization that exists', async () => {
+  const insert = (org: string) =>
+    codeOf(sql`insert into public_reader (org, did, wrapped, root_key_id)
+      values (${org}, ${`did:key:${org}`}, ''::bytea, 'local')`);
+  expect(await insert('nobody')).toBe('23503');
+  expect(await insert('acme')).toBe('ok');
+  await sql`delete from public_reader`;
+});
+
 test('a credential for an organization that does not exist is gone', async () => {
   expect(await rows(sql`select token from session_credential`)).toEqual([
     { token: 'kept' },

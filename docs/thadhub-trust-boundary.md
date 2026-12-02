@@ -39,7 +39,43 @@ custody and writes an audit record. That holds for:
 
 - a signed-in member, inside their grant, through the pages and the API;
 - a linked machine, inside its user's grant, through the signed routes;
-- a worker or agent credential, inside its grant and its organization.
+- a worker or agent credential, inside its grant and its organization;
+- anyone at all, for a repository an admin made public (see below).
+
+A grant names path patterns and may leave some out. A member reads a file only
+when a read grant names it and no read grant on that repository excludes it. The
+tree, a file, an earlier version, a raw download and a change page are all
+filtered the same way, and a change page only counts the files it hides.
+
+## Public repositories
+
+Every repository is private until an admin of its organization makes it public
+on its settings page. A public repository is readable in full by anyone with its
+address, without signing in: every file, every earlier version and every change,
+including paths a member's grant excludes.
+
+The trusted service still authorizes each of those reads. Each organization has
+a public reader key, which ThadHub holds wrapped by the root key, like a web
+key. While a repository is public, the tenant policy names that key as a worker
+with read over that repository and nothing else. ThadHub signs a visitor's read
+with it, and the tenant object checks the credential, the proof and the current
+policy, decrypts through key custody and writes an audit record that names the
+public reader. Making the repository private removes the grant from the policy,
+so the next read is refused, whatever credential an isolate still holds. A
+rollback makes a repository private as well.
+
+A visitor without a session gets 401 from the web API and is sent to sign in by
+the pages for every repository that is not public, so a private one and a
+missing one look the same. Inside a public repository, a path or a version it
+does not have is the shared 404 for the visitor as for anyone. A signed-in user
+outside the organization gets the shared 404 for a private or missing
+repository. Nobody outside an organization learns where it went after a rename,
+whether it has public repositories or not.
+
+Visitors without a session are counted: 120 requests a minute per address, and
+600 a minute for all visitors of one organization together. Each such read
+spends a nonce and writes an audit record in the organization's tenant object,
+and the second limit keeps that well inside what the object holds.
 
 On the pages and the web API, everyone else gets the same 404,
 `{"error":"not_found"}`, for a path outside their grant, a repository in another
@@ -77,11 +113,11 @@ reasons.
 
 | Store                          | Holds                                                                                                                                                                                                                                                                                                                                                        | Holds no                  |
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------- |
-| Postgres (PlanetScale)         | Users and emails, Better Auth sessions with their tokens, session credential tokens, web keys wrapped by the root key, linked key DIDs, hashed link codes, organizations with their tenant IDs, handles and past handles, members and grants, repository names and sources                                                                                   | File text, unwrapped keys |
+| Postgres (PlanetScale)         | Users and emails, Better Auth sessions with their tokens, session credential tokens, web keys and public reader keys wrapped by the root key, linked key DIDs, hashed link codes, organizations with their tenant IDs, handles and past handles, members and grants, repository names, sources and which are public                                          | File text, unwrapped keys |
 | Tenant object storage (SQLite) | Policy versions, revocations, nonces, audit records, head records, the owner-signed migration evidence and a marker for each record a consent received, the summary the migration steps read, the repository's wrapped data key, sealed file contents and sealed patches up to 32 KiB, each file's facts, and every path, size and content hash in the clear | File text, unwrapped keys |
 | R2                             | Every stored record over 32 KiB, named `<tenant ID>/<random UUID>`, with no metadata. A file record holds its file's path, size and content hash in the clear beside the sealed text. A patch record holds the byte sizes of both sides and of its text beside the sealed patch.                                                                             | File text                 |
 | AWS KMS                        | The service signing key and the root key. Neither leaves KMS.                                                                                                                                                                                                                                                                                                | Anything else             |
-| Worker memory                  | A user's unwrapped web key for up to 5 minutes, a repository's data key while its tenant object runs                                                                                                                                                                                                                                                         | Nothing durable           |
+| Worker memory                  | A user's unwrapped web key and an organization's unwrapped public reader key for up to 5 minutes, the public reader's credential for a repository for up to 15 minutes, a repository's data key while its tenant object runs                                                                                                                                 | Nothing durable           |
 
 Paths, sizes and content hashes are not secret from someone who reads tenant
 object storage or R2. Content hashes let that reader confirm a guess about a
@@ -140,9 +176,11 @@ nothing here vouches for them:
   `Authorization.allows` and `Authority.check` are where they will filter and
   re-check (THA-148, THA-152).
 - Execution workers and their isolation from other tenants and from service
-  credentials. ThadHub derives every policy from its people, so no worker can
-  join one through ThadHub yet. The checks add workers to a tenant policy
-  directly, which the next membership change in ThadHub removes again.
+  credentials. ThadHub derives every policy from its people and its public
+  repositories. The only worker it adds itself is the public reader, so no
+  execution worker can join a policy through ThadHub yet. The checks add workers
+  to a tenant policy directly, which the next policy update in ThadHub removes
+  again.
 - Changing repository files from the browser (THA-89).
 - Revocation that holds across more than one instance of a tenant object.
   Cloudflare runs one instance per organization, which the authority needs

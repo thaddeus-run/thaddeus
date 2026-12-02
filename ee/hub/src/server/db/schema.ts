@@ -161,9 +161,26 @@ export const repositories = pgTable(
     // being moved in and is not shown.
     cutoverAt: time('cutover_at'),
     withdrawnAt: time('withdrawn_at'),
+    // Set while an admin has the repository public: anyone may read all of
+    // it without signing in. Null, the default, keeps it to its members.
+    publicAt: time('public_at'),
   },
   (t) => [primaryKey({ columns: [t.orgId, t.name] })]
 );
+
+// The key ThadHub signs with when it reads a public repository of one
+// organization for someone who holds no grant on it. Its seed is wrapped by
+// the root key provider, like a web key. The tenant policy names its DID
+// with a read grant on each public repository, and on nothing else.
+export const publicReaders = pgTable('public_reader', {
+  orgId: text('org')
+    .primaryKey()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  did: text('did').notNull().unique(),
+  wrapped: bytea('wrapped').notNull(),
+  rootKeyId: text('root_key_id').notNull(),
+  createdAt: time('created_at').notNull().defaultNow(),
+});
 
 // The session credential a web session holds for one organization's tenant.
 // A credential is bound to one tenant, so a session has one per organization.

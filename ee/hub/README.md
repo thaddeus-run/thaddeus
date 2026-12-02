@@ -45,6 +45,44 @@ read code and what each store holds;
   user, wrapped by the root key, that signs the authority requests a browser
   makes. The browser holds only the session cookie.
 
+## Reading a repository
+
+[`src/server/repo.ts`](./src/server/repo.ts) opens a repository for whoever asks
+and reads it through the tenant object. The pages are `/:org/:repo/tree/…` for
+files and `/:org/:repo/changes` for versions, and the web API is `/api/tree`,
+`/api/raw`, `/api/versions` and `/api/changes`.
+
+- **Versions.** The file page names the version it shows and its revision.
+  `?at=<version>` on the page, on `/api/tree` and on `/api/raw` reads that
+  version: its tree, a file as it was, a file deleted since. Without it they
+  read the newest version. A version the repository does not have is the
+  shared 404. The tree starts with every folder closed, except the ones that
+  lead to the open file.
+- **Grants and exclusions.** A member reads what their read grants on the
+  repository name. On the members page, `/:org/settings/members`, an admin gives
+  each grant its paths (`**`, `dir/**` or one file) and, under "except", the
+  paths it leaves out (`dir/**` or one file). An exclusion wins over every read
+  grant on that repository. The tree, files, earlier versions, raw downloads and
+  change pages all leave excluded paths out, and a change page counts them as
+  hidden. A change to a grant applies to the member's next request.
+- **Public repositories.** Every repository is private until an admin makes it
+  public on its settings page, `/:org/:repo/settings`, which posts
+  `{ "public": true }` to `/api/orgs/:org/repos/:repo/visibility`. Anyone with
+  the address then reads all of it without signing in, including paths a
+  member's grant leaves out. The organization's policy names its public reader
+  key ([`src/server/public-reader.ts`](./src/server/public-reader.ts)) as a
+  worker with read on that repository, and each read by someone without a grant
+  is signed with that key and checked by the tenant object like any other.
+  Making it private takes the grant out of the policy, so the next read is
+  refused. A rollback makes a repository private too.
+- **Visitors.** Someone who is not signed in gets 401 from the web API and is
+  sent to sign in by the pages, unless the repository is public. They are
+  limited to 120 requests a minute per address and, together, to 600 a minute
+  per organization
+  ([`src/server/public-limit.ts`](./src/server/public-limit.ts)), counted in
+  `RateLimiter` objects. Over a limit the web API answers 429 and the pages send
+  the visitor to sign in.
+
 ## Run it locally
 
 You need the repository set up as in [`CONTRIBUTING.md`](../../CONTRIBUTING.md).
@@ -202,6 +240,14 @@ organization created or renamed under the new Worker: their members get a 404.
 Creating an organization stays broken until the new Worker is back. No data is
 lost, and deploying the new Worker again brings those organizations back.
 
+`0003_public_repository` adds a nullable column and a table, so the Worker from
+before it keeps working. Rolling the Worker back to one from before exclusions
+and public repositories is not safe while either is in use. That Worker ignores
+`except` on a grant, so a member reads the paths it leaves out. It also serves
+no public repository to visitors, and drops the public reader from an
+organization's policy the next time that policy is saved. Before such a
+rollback, clear every "except" field on the members pages.
+
 Release the hub before the CLI. A CLI built before tenant IDs keeps working on
 an organization whose tenant ID is its handle. On a new or renamed organization
 it gets `426 update_cli` until the user installs a CLI built after tenant IDs. A
@@ -249,6 +295,7 @@ routes under `/__test/`. On any other stage those paths are a plain 404, and
 | `/__test/oauth/authorize`            | The fake GitHub's sign-in page (`github-fake`)     |
 | `/__test/tenant/:id/{put,get,evict}` | Raw storage in a tenant object; eviction           |
 | `/__test/ratelimit/evict?k=`         | Evicts the limiter object for one key              |
+| `/__test/ratelimit/reset?k=`         | Forgets the limiter's count for one key            |
 | `/__test/trusted/:id/:method`        | One tenant object method                           |
 | `/__test/backend/:id`                | One storage backend operation                      |
 | `/__test/authorize/:org`             | Signs an action for the browser's session          |
