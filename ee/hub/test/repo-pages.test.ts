@@ -440,7 +440,7 @@ describe('the change page', () => {
   interface Change {
     files: { path: string; kind: string }[];
     hidden: number;
-    parts: number;
+    parts: { start: number; count: number }[];
   }
   interface Line {
     path: string;
@@ -493,7 +493,7 @@ describe('the change page', () => {
   test("version 3 shows each changed file's patch", async () => {
     const { json } = await change(alice, '3');
     expect(json?.hidden).toBe(0);
-    expect(json?.parts).toBe(1);
+    expect(json?.parts).toEqual([{ start: 0, count: 5 }]);
     const { lines } = await part(alice, '3', 0);
     const byPath = new Map(lines.map((l) => [l.path, l]));
     expect(byPath.get('src/a.ts')).toEqual({
@@ -574,7 +574,7 @@ describe('the change page', () => {
     const { json } = await change(alice, '2', 'many');
     expect(json?.files).toHaveLength(120);
     // 120 small patches fit in the first part's 256 KiB.
-    expect(json?.parts).toBe(1);
+    expect(json?.parts).toEqual([{ start: 0, count: 120 }]);
     const { lines } = await part(alice, '2', 0, 'many');
     expect(lines.map((l) => l.path)).toEqual(
       json?.files.map((f) => f.path) ?? []

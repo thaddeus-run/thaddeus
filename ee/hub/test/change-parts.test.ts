@@ -1,10 +1,17 @@
 import { processFile } from '@pierre/diffs';
 import { Identity, ready } from '@thaddeus.run/identity';
 import { patchFor } from '@thaddeus.run/migrate';
+import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { chromium } from 'playwright';
 
+import { digest, pad } from '../../../packages/migrate/src/codec';
 import { PUT_LIMIT } from '../src/trusted/client';
-import { type CookieJar, signInByMagicLink } from './support/browser';
+import {
+  CookieJar,
+  requestMagicLink,
+  signInByMagicLink,
+} from './support/browser';
 import type { Dev } from './support/dev';
 import { createOrg, linkKeyByHook, setMember, tenantIdOf } from './support/hub';
 import { migrateRepo } from './support/migrate';
@@ -57,7 +64,7 @@ interface ChangePage {
   version: number;
   files: { path: string; kind: string }[];
   hidden: number;
-  parts: number;
+  parts: { start: number; count: number }[];
 }
 
 interface PartLine {
@@ -136,32 +143,97 @@ function sides(
   return [at(version - 1), at(version)];
 }
 
-// Deletes every stored patch and patch size of the organization `handle`,
-// as a repository migrated before patches were built has none.
-async function forgetPatches(handle: string): Promise<number> {
+// Every part of a change, read the way the change page reads them: each
+// part must hold exactly the files the page data gives it, from `start`,
+// `count` of them, in order.
+async function allParts(
+  jar: CookieJar,
+  repo: string,
+  version: number,
+  o = org
+): Promise<PartLine[][]> {
+  const data = await page(jar, repo, version, o);
+  const out: PartLine[][] = [];
+  let next = 0;
+  for (const [n, { start, count }] of data.parts.entries()) {
+    expect(start).toBe(next);
+    const { status, lines } = await part(jar, repo, version, n, o);
+    expect(status).toBe(200);
+    expect(lines.map((l) => l.path)).toEqual(
+      data.files.slice(start, start + count).map((f) => f.path)
+    );
+    out.push(lines);
+    next = start + count;
+  }
+  expect(next).toBe(data.files.length);
+  return out;
+}
+
+// One backend operation inside the tenant object of organization `handle`.
+async function probe(
+  handle: string,
+  body: Record<string, unknown>
+): Promise<unknown> {
   const tenant = await tenantIdOf(dev, handle);
-  const probe = async (body: Record<string, unknown>) => {
-    const res = await fetch(`${dev.base}/__test/backend/${tenant}`, {
-      method: 'POST',
-      body: JSON.stringify(body),
-    });
-    const out = await res.json<{
-      ok: boolean;
-      result?: unknown;
-      error?: string;
-    }>();
-    if (!out.ok) throw new Error(`probe ${String(body.op)}: ${out.error}`);
-    return out.result;
-  };
-  const keys = (await probe({
+  const res = await fetch(`${dev.base}/__test/backend/${tenant}`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+  const out = await res.json<{
+    ok: boolean;
+    result?: unknown;
+    error?: string;
+  }>();
+  if (!out.ok) throw new Error(`probe ${String(body.op)}: ${out.error}`);
+  return out.result;
+}
+
+// The stored keys of organization `handle` that hold `kind`, such as
+// `/patch/` or `/patch-size/`.
+async function storedKeys(handle: string, kind: string): Promise<string[]> {
+  const tenant = await tenantIdOf(dev, handle);
+  const keys = (await probe(handle, {
     op: 'list',
     prefix: `trusted/${tenant}/`,
   })) as string[];
-  const patches = keys.filter(
-    (k) => k.includes('/patch/') || k.includes('/patch-size/')
-  );
-  for (const key of patches) await probe({ op: 'delete', key });
+  return keys.filter((k) => k.includes(kind));
+}
+
+// Deletes every stored patch and patch size of the organization `handle`,
+// as a repository migrated before patches were built has none.
+async function forgetPatches(handle: string): Promise<number> {
+  const patches = [
+    ...(await storedKeys(handle, '/patch/')),
+    ...(await storedKeys(handle, '/patch-size/')),
+  ];
+  for (const key of patches) await probe(handle, { op: 'delete', key });
   return patches.length;
+}
+
+// Changes the clear size of one file's stored patch at main `version` in
+// `handle`/`repo`, so opening it is refused as a record changed in storage.
+async function corruptPatch(
+  handle: string,
+  repo: string,
+  version: number,
+  path: string
+): Promise<void> {
+  const tenant = await tenantIdOf(dev, handle);
+  const key = `trusted/${tenant}/${digest('thaddeus.migrate.name', repo)}/patch/${digest('thaddeus.migrate.view', 'main')}/${pad(version)}/${digest('thaddeus.migrate.path', path)}`;
+  const found = (await probe(handle, { op: 'get', key })) as {
+    value?: string;
+  } | null;
+  if (found?.value === undefined) throw new Error(`no small patch at ${key}`);
+  const record = decodeRecord(Buffer.from(found.value, 'base64')) as {
+    after: number;
+  };
+  await probe(handle, {
+    op: 'put',
+    key,
+    value: Buffer.from(
+      encodeRecord({ ...record, after: record.after + 1 })
+    ).toString('base64'),
+  });
 }
 
 beforeAll(async () => {
@@ -209,7 +281,7 @@ describe('the parts of a change', () => {
         { path: 'src/c.ts', kind: 'added' },
       ],
       hidden: 0,
-      parts: 1,
+      parts: [{ start: 0, count: 6 }],
     });
     const first = await part(alice, 'app', 2, 0);
     expect(first.status).toBe(200);
@@ -266,7 +338,7 @@ describe('the parts of a change', () => {
         { path: 'src/c.ts', kind: 'added' },
       ],
       hidden: 3,
-      parts: 1,
+      parts: [{ start: 0, count: 3 }],
     });
     const only = await part(bob, 'app', 2, 0);
     expect(only.status).toBe(200);
@@ -284,6 +356,151 @@ describe('the parts of a change', () => {
     expect(html).toContain('3 files hidden');
     expect(html).not.toContain('secret/');
   });
+
+  test('page data lists start and count per part matching the lines each part streams', async () => {
+    // One rewrite of about 280 KB, past the first part's 256 KiB alone, then
+    // four small edits that share the next part.
+    const wide = (n: number) =>
+      Array.from(
+        { length: 2_000 },
+        (_, j) => `export const value${j} = ${n}; // ${'x'.repeat(40)}\n`
+      ).join('');
+    const history: Record<string, string>[] = [
+      {
+        'a.ts': wide(1),
+        'b.ts': code(10),
+        'c.ts': code(10),
+        'd.ts': code(10),
+        'e.ts': code(10),
+      },
+      {
+        'a.ts': wide(2),
+        'b.ts': code(10, 1),
+        'c.ts': code(10, 2),
+        'd.ts': code(10, 3),
+        'e.ts': code(10, 4),
+      },
+    ];
+    await migrateRepo(dev, aliceKey, org, 'split', history);
+    const data = await page(alice, 'split', 2);
+    expect(data.parts).toEqual([
+      { start: 0, count: 1 },
+      { start: 1, count: 4 },
+    ]);
+    const parts = await allParts(alice, 'split', 2);
+    expect(parts.flat()).toEqual(
+      ['a.ts', 'b.ts', 'c.ts', 'd.ts', 'e.ts'].map((path) =>
+        expected(path, ...sides(history, 2, path))
+      )
+    );
+  }, 300_000);
+
+  test('a part whose stored patch is corrupted fails where the page can see it', async () => {
+    const torn = `torn-${crypto.randomUUID().slice(0, 6)}`;
+    expect((await createOrg(alice, torn)).status).toBe(201);
+    const names = ['t0.txt', 't1.txt', 't2.txt', 't3.txt'];
+    await migrateRepo(dev, aliceKey, torn, 'web', [
+      Object.fromEntries(names.map((n) => [n, code(10)])),
+      Object.fromEntries(names.map((n, i) => [n, code(10, i + 1)])),
+    ]);
+    // Without size records, as for patches built before sizes were stored,
+    // each file is opened in a batch of its own. t2.txt's patch is refused
+    // when opened, after t0.txt and t1.txt have gone out.
+    for (const key of await storedKeys(torn, '/patch-size/')) {
+      await probe(torn, { op: 'delete', key });
+    }
+    await corruptPatch(torn, 'web', 2, 't2.txt');
+    const data = await page(alice, 'web', 2, torn);
+    expect(data.parts).toEqual([{ start: 0, count: 4 }]);
+
+    const res = await alice.fetch(`/api/changes/${torn}/web/2?part=0`);
+    expect(res.status).toBe(200);
+    const read = await res.text().then(
+      (text) => ({ ok: true as const, text }),
+      (error: unknown) => ({ ok: false as const, error: String(error) })
+    );
+    const whole = read.ok
+      ? read.text.split('\n').filter((line) => line !== '')
+      : [];
+    console.log(
+      `[torn part] ${read.ok ? `ended after ${whole.length} of 4 lines` : `read failed: ${read.error}`}`
+    );
+    // Either the read fails, or it ends short of the page data's count with
+    // only whole lines for the files before t2.txt.
+    if (read.ok) {
+      expect(whole.length).toBeLessThan(4);
+      expect(whole.map((line) => (JSON.parse(line) as PartLine).path)).toEqual(
+        names.slice(0, whole.length)
+      );
+    }
+
+    // The page says the part did not load and offers to try again.
+    const browser = await chromium.launch();
+    try {
+      const context = await browser.newContext();
+      const tab = await context.newPage();
+      await tab.goto(
+        await requestMagicLink(new CookieJar(dev.base), 'alice@hub.test')
+      );
+      await tab.getByRole('heading', { name: 'Organizations' }).waitFor();
+      await tab.goto(`${dev.base}/${torn}/web/changes/2`);
+      await tab
+        .getByTestId('part-failed')
+        .getByText('This part of the change did not load in full.')
+        .waitFor({ timeout: 60_000 });
+      await tab.getByRole('button', { name: 'Retry' }).waitFor();
+      expect(await tab.getByText('showing 0 of 4').count()).toBe(1);
+
+      // A part that ends cleanly but short, or that holds other files than
+      // the page data gives it, fails the same way; a retry that gets the
+      // whole part shows it.
+      const appPart = `/api/changes/${org}/app/2`;
+      const serve = async (edit: (lines: string[]) => string[]) => {
+        await tab.unroute('**/api/changes/**');
+        await tab.route('**/api/changes/**', async (route) => {
+          const url = new URL(route.request().url());
+          if (url.pathname !== appPart || url.search !== '?part=0') {
+            await route.continue();
+            return;
+          }
+          const real = await route.fetch();
+          const lines = (await real.text()).split('\n').filter((l) => l !== '');
+          await route.fulfill({
+            response: real,
+            body: edit(lines)
+              .map((l) => `${l}\n`)
+              .join(''),
+          });
+        });
+      };
+      await serve((lines) => lines.slice(0, 2));
+      await tab.goto(`${dev.base}/${org}/app/changes/2`);
+      await tab
+        .getByText('This part of the change did not load in full.')
+        .waitFor({ timeout: 60_000 });
+      await serve((lines) => [
+        lines[1] ?? '',
+        lines[0] ?? '',
+        ...lines.slice(2),
+      ]);
+      await tab.getByRole('button', { name: 'Retry' }).click();
+      await tab
+        .getByText('This change no longer matches the page.', { exact: false })
+        .waitFor({ timeout: 60_000 });
+      await tab.unroute('**/api/changes/**');
+      await tab.getByRole('button', { name: 'Retry' }).click();
+      await tab.getByText('showing 0 of 6').waitFor({ state: 'detached' });
+      expect(await tab.getByTestId('part-failed').count()).toBe(0);
+    } finally {
+      await browser.close();
+    }
+
+    // With the first file's patch refused too, the part is refused before
+    // any of it is sent.
+    await corruptPatch(torn, 'web', 2, 't0.txt');
+    const refused = await alice.fetch(`/api/changes/${torn}/web/2?part=0`);
+    expect([refused.status, await refused.text()]).toEqual([404, NOT_FOUND]);
+  }, 300_000);
 
   test('a version migrated without patches still serves parts', async () => {
     // Three files of 2.8 MiB, rewritten, and one small edit. With stored
@@ -316,18 +533,18 @@ describe('the parts of a change', () => {
     const stored = await page(alice, 'web', 2, old);
     // a.txt's 5.6 MiB patch is past the first part's 256 KiB, so it is
     // alone there; the rest fit in 16 MiB.
-    expect(stored.parts).toBe(2);
-    const served: PartLine[] = [];
-    for (let n = 0; n < stored.parts; n++) {
-      served.push(...(await part(alice, 'web', 2, n, old)).lines);
-    }
+    expect(stored.parts).toEqual([
+      { start: 0, count: 1 },
+      { start: 1, count: 3 },
+    ]);
+    const served = (await allParts(alice, 'web', 2, old)).flat();
     expect(served.map((l) => l.path)).toEqual(all);
     expect(served).toEqual(want);
 
     expect(await forgetPatches(old)).toBe(16);
     const computed = await page(alice, 'web', 2, old);
-    expect(computed).toEqual({ ...stored, parts: 1 });
-    const { lines } = await part(alice, 'web', 2, 0, old);
+    expect(computed).toEqual({ ...stored, parts: [{ start: 0, count: 4 }] });
+    const [lines] = await allParts(alice, 'web', 2, old);
     expect(lines).toEqual([
       want[0],
       want[1],
@@ -349,11 +566,12 @@ describe('the parts of a change', () => {
       maxRequestBodyBytes: 64 * MiB,
     });
     const { parts } = await page(alice, 'huge', 2);
-    expect(parts).toBe(3);
-    const got = [];
-    for (let n = 0; n < parts; n++) {
-      got.push((await part(alice, 'huge', 2, n)).lines);
-    }
+    expect(parts).toEqual([
+      { start: 0, count: 1 },
+      { start: 1, count: 1 },
+      { start: 2, count: 1 },
+    ]);
+    const got = await allParts(alice, 'huge', 2);
     expect(got.map((lines) => lines.map((l) => l.path))).toEqual([
       ['a.txt'],
       ['big.txt'],

@@ -148,15 +148,26 @@ export interface ChangedPath {
 }
 
 /**
+ * One part of a change: the index in `files` of its first file and how many
+ * files it holds. The browser checks a part it reads against it, so a part
+ * cut short or a change that moved on since the page loaded shows as an
+ * error, never as files silently missing or doubled.
+ */
+export interface PartRange {
+  readonly start: number;
+  readonly count: number;
+}
+
+/**
  * What the change page carries: every changed path the viewer may read with
- * its kind, a count of the ones they may not, and how many parts the
- * patches come in. No file text.
+ * its kind, a count of the ones they may not, and the parts the patches
+ * come in. No file text.
  */
 export interface ChangePage {
   readonly version: number;
   readonly files: ChangedPath[];
   readonly hidden: number;
-  readonly parts: number;
+  readonly parts: PartRange[];
 }
 
 /** The most bytes of patch text the first part holds, so it arrives fast. */
@@ -174,13 +185,13 @@ export const PART_FILES = 1_000;
 const FALLBACK_SHARE = 50;
 
 /**
- * Where each part of a change starts, as indexes into its files, from the
- * bytes of patch text each file serves (null where no patch is stored).
- * Parts hold whole files in order: the first up to FIRST_PART_BYTES, each
- * later one up to PART_BYTES, and at most PART_FILES files. A file larger
- * than its part's bound goes in a part by itself.
+ * The parts of a change, from the bytes of patch text each file serves
+ * (null where no patch is stored). Parts hold whole files in order: the
+ * first up to FIRST_PART_BYTES, each later one up to PART_BYTES, and at most
+ * PART_FILES files. A file larger than its part's bound goes in a part by
+ * itself.
  */
-export function partStarts(sizes: readonly (number | null)[]): number[] {
+export function cutParts(sizes: readonly (number | null)[]): PartRange[] {
   const starts: number[] = [];
   // How full the open part is, in units of its bound over FALLBACK_SHARE,
   // so a stored size and a fallback file add up in whole numbers.
@@ -204,11 +215,14 @@ export function partStarts(sizes: readonly (number | null)[]): number[] {
     used += cost(size, starts.length - 1);
     files += 1;
   }
-  return starts;
+  return starts.map((start, i) => ({
+    start,
+    count: (starts[i + 1] ?? sizes.length) - start,
+  }));
 }
 
-// A version's readable changed paths, the count of hidden ones, and where
-// each part starts, from the stored patch sizes. The changes and the sizes
+// A version's readable changed paths, the count of hidden ones, and its
+// parts, cut from the stored patch sizes. The changes and the sizes
 // are each signed for the viewer's read patterns.
 async function changeParts(
   signedIn: SignedIn,
@@ -248,14 +262,14 @@ async function changeParts(
     version,
     files,
     hidden: changes.hidden,
-    starts: partStarts(sizes),
+    parts: cutParts(sizes),
   };
 }
 
 /**
  * What one version changed against the version before it: every changed path
  * the viewer may read with its kind, a count of the ones they may not, and
- * how many parts its patches come in (`changePart`).
+ * the parts its patches come in (`changePart`).
  */
 export async function loadChange(
   signedIn: SignedIn,
@@ -263,13 +277,13 @@ export async function loadChange(
   repo: string,
   versionText: string
 ): Promise<ChangePage> {
-  const { version, files, hidden, starts } = await changeParts(
+  const { version, files, hidden, parts } = await changeParts(
     signedIn,
     handle,
     repo,
     versionText
   );
-  return { version, files, hidden, parts: starts.length };
+  return { version, files, hidden, parts };
 }
 
 /**
@@ -278,6 +292,9 @@ export async function loadChange(
  * `patch` is the file's patch text, or null for a binary file or, on a
  * version without stored patches, a file past the read budget. The part is
  * signed for exactly its own paths. A part past the last is the shared 404.
+ * A part whose first file the tenant object cannot read is refused with the
+ * same 404 before any byte is sent; a failure after that ends the stream
+ * with an error, and the page finds the part short of its count.
  */
 export async function changePart(
   signedIn: SignedIn,
@@ -286,16 +303,16 @@ export async function changePart(
   versionText: string,
   part: number
 ): Promise<ReadableStream<Uint8Array>> {
-  const { tenant, version, files, starts } = await changeParts(
+  const { tenant, version, files, parts } = await changeParts(
     signedIn,
     handle,
     repo,
     versionText
   );
-  const start = starts[part];
-  if (start === undefined) throw notFound();
+  const range = parts[part];
+  if (range === undefined) throw notFound();
   const paths = files
-    .slice(start, starts[part + 1] ?? files.length)
+    .slice(range.start, range.start + range.count)
     .map((f) => f.path);
   return value(
     await tenant.changePart(

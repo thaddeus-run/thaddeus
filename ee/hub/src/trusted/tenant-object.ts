@@ -430,7 +430,9 @@ export class TenantObject extends DurableObject<HubEnv> {
   // One part of a change: the files of `version` that changed, limited to
   // exactly the paths the signed action names, each as one NDJSON line (see
   // changeLines). The lines are streamed as they are built, never returned
-  // as one value, since Workers RPC carries at most 32 MiB in one.
+  // as one value, since Workers RPC carries at most 32 MiB in one. The
+  // first chunk is built before answering, so a part whose first batch
+  // cannot be read is refused instead of starting a stream.
   async changePart(
     signed: Signed,
     view: string,
@@ -442,7 +444,8 @@ export class TenantObject extends DurableObject<HubEnv> {
       const files = changed
         .filter((c) => named.has(c.path))
         .map((c) => ({ path: c.path, kind: kindOf(c) }));
-      return streamOf(changeLines(m, a, view, version, files));
+      const chunks = changeLines(m, a, view, version, files);
+      return streamOf(await chunks.next(), chunks);
     });
   }
 
@@ -705,9 +708,12 @@ interface PartFile {
   readonly kind: Kind;
 }
 
-// The stored patches one patchesAt call opens at a time, so a part holds at
-// most this many files' stored text at once.
+// The most files one patchesAt call opens.
 const PATCH_BATCH = 50;
+
+// The most bytes of stored patch text one patchesAt call opens, going by
+// the sizes stored with the patches.
+const BATCH_TEXT_BYTES = 16 * 1024 * 1024;
 
 // The most characters of patch text in one streamed chunk.
 const CHUNK_CHARS = 1024 * 1024;
@@ -740,8 +746,13 @@ async function* changeLines(
   files: readonly PartFile[]
 ): AsyncGenerator<Uint8Array> {
   const budget = { before: 0, after: 0 };
-  for (let i = 0; i < files.length; i += PATCH_BATCH) {
-    const batch = files.slice(i, i + PATCH_BATCH);
+  const sizes = await m.patchSizes(
+    a,
+    view,
+    version,
+    files.map((f) => f.path)
+  );
+  for (const batch of batches(files, sizes)) {
     const stored = await m.patchesAt(
       a,
       view,
@@ -770,6 +781,39 @@ async function* changeLines(
       }
     }
   }
+}
+
+// The files of a part in groups for patchesAt, in order: at most
+// PATCH_BATCH files and BATCH_TEXT_BYTES of stored size. A file with no
+// stored size, such as one whose patch was built before sizes were stored,
+// is opened alone, since its text may be as large as a patch gets.
+function batches(
+  files: readonly PartFile[],
+  sizes: readonly (number | null)[]
+): PartFile[][] {
+  const out: PartFile[][] = [];
+  let batch: PartFile[] = [];
+  let bytes = 0;
+  const close = () => {
+    if (batch.length > 0) out.push(batch);
+    batch = [];
+    bytes = 0;
+  };
+  for (const [i, file] of files.entries()) {
+    const size = sizes[i] ?? null;
+    if (
+      size === null ||
+      batch.length >= PATCH_BATCH ||
+      bytes + size > BATCH_TEXT_BYTES
+    ) {
+      close();
+    }
+    batch.push(file);
+    bytes += size ?? 0;
+    if (size === null) close();
+  }
+  close();
+  return out;
 }
 
 // A stored whole patch's text, built from both versions of the file. The
@@ -849,17 +893,21 @@ function* lineOf(
   yield encoder.encode('"}\n');
 }
 
-// A byte stream that takes one chunk from `chunks` each time its reader
-// wants more, so a part is built only as fast as it is read. A failure part
-// way ends the stream with an error, so the reader sees a part cut short,
-// never a wrong line; it is logged by its code alone, which names no path.
+// A byte stream that starts with `first`, already taken from `chunks`, and
+// then takes one chunk each time its reader wants more, so a part is built
+// only as fast as it is read. A failure part way ends the stream with an
+// error, so the reader gets a part short of its count, never a wrong line;
+// it is logged by its code alone, which names no path.
 function streamOf(
+  first: IteratorResult<Uint8Array>,
   chunks: AsyncGenerator<Uint8Array>
 ): ReadableStream<Uint8Array> {
+  let pending: IteratorResult<Uint8Array> | undefined = first;
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
-        const next = await chunks.next();
+        const next = pending ?? (await chunks.next());
+        pending = undefined;
         if (next.done === true) controller.close();
         else controller.enqueue(next.value);
       } catch (error) {

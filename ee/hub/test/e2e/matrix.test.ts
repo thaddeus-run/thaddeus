@@ -277,10 +277,13 @@ describe('THA-54 verification matrix', () => {
     expect(page.status).toBe(200);
     const change = JSON.parse(
       await (await alice.fetch(`/api/changes/${orgA}/web/3`)).text()
-    ) as { files: { path: string; kind: string }[]; parts: number };
+    ) as {
+      files: { path: string; kind: string }[];
+      parts: { start: number; count: number }[];
+    };
     expect(change).toMatchObject({
       files: [{ path: 'docs/guide.md', kind: 'modified' }],
-      parts: 1,
+      parts: [{ start: 0, count: 1 }],
     });
     // The part holds the patch the migration built and stored.
     const part = await (

@@ -25,14 +25,40 @@ export const Route = createFileRoute('/_app/$org/$repo/changes/$version')({
   component: Change,
 });
 
-// The files of one part, from its NDJSON lines.
-async function readPart(url: string): Promise<ChangedFile[] | null> {
-  const res = await fetch(url);
-  if (!res.ok) return null;
-  return (await res.text())
-    .split('\n')
-    .filter((line) => line !== '')
-    .map((line) => JSON.parse(line) as ChangedFile);
+// The files of one part, from its NDJSON lines, checked against what the
+// page data says the part holds: `count` lines, for the files from `start`
+// in order. A failed request, a stream cut short or a line that does not
+// parse throws, and so does a part that holds other files, as when the
+// change or the viewer's grant moved on since the page loaded.
+async function readPart(
+  url: string,
+  expected: readonly string[]
+): Promise<ChangedFile[]> {
+  const short = new Error('This part of the change did not load in full.');
+  let text: string;
+  try {
+    const res = await fetch(url);
+    if (!res.ok) throw short;
+    text = await res.text();
+  } catch {
+    throw short;
+  }
+  let lines: ChangedFile[];
+  try {
+    lines = text
+      .split('\n')
+      .filter((line) => line !== '')
+      .map((line) => JSON.parse(line) as ChangedFile);
+  } catch {
+    throw short;
+  }
+  if (lines.some((line, i) => line.path !== expected[i])) {
+    throw new Error(
+      'This change no longer matches the page. Reload the page to see it.'
+    );
+  }
+  if (lines.length !== expected.length) throw short;
+  return lines;
 }
 
 function Change(): ReactNode {
@@ -40,6 +66,8 @@ function Change(): ReactNode {
   const { org, repo, version } = Route.useParams();
   const [files, setFiles] = useState<ChangedFile[]>([]);
   const [loading, setLoading] = useState(false);
+  // Why the last part did not load, until the viewer retries.
+  const [failed, setFailed] = useState<string | null>(null);
   // What is loaded, kept outside React's state so a load in progress sees
   // the parts before it.
   const loaded = useRef<{ files: ChangedFile[]; next: number; busy: boolean }>({
@@ -49,6 +77,7 @@ function Change(): ReactNode {
   });
 
   // Reads parts in order until `count` files are loaded or none are left.
+  // A part that fails stops the load and says why; the files before it stay.
   // A load for a change the page has since left stops without showing it.
   const loadUntil = useCallback(
     async (count: number): Promise<void> => {
@@ -56,15 +85,27 @@ function Change(): ReactNode {
       if (state.busy) return;
       state.busy = true;
       setLoading(true);
+      setFailed(null);
       try {
-        while (state.files.length < count && state.next < first.parts) {
+        while (state.files.length < count && state.next < first.parts.length) {
+          const range = first.parts[state.next];
+          if (range === undefined) return;
           const part = await readPart(
-            `/api/changes/${org}/${repo}/${version}?part=${state.next}`
+            `/api/changes/${org}/${repo}/${version}?part=${state.next}`,
+            first.files
+              .slice(range.start, range.start + range.count)
+              .map((f) => f.path)
           );
-          if (part === null || loaded.current !== state) return;
+          if (loaded.current !== state) return;
           state.files = [...state.files, ...part];
           state.next += 1;
           setFiles(state.files);
+        }
+      } catch (error) {
+        if (loaded.current === state) {
+          setFailed(
+            error instanceof Error ? error.message : 'A part did not load.'
+          );
         }
       } finally {
         state.busy = false;
@@ -78,6 +119,7 @@ function Change(): ReactNode {
   useEffect(() => {
     loaded.current = { files: [], next: 0, busy: false };
     setFiles([]);
+    setFailed(null);
     void loadUntil(1);
   }, [loadUntil]);
 
@@ -111,13 +153,22 @@ function Change(): ReactNode {
             <span className="text-muted">
               {`showing ${files.length} of ${first.files.length}`}
             </span>
+            {failed !== null && (
+              <span role="alert" data-testid="part-failed">
+                {failed}
+              </span>
+            )}
             <button
               type="button"
               disabled={loading}
               onClick={() => void loadUntil(files.length + 1)}
               className="border-rule hover:border-ink border px-3 py-1 disabled:opacity-50"
             >
-              {loading ? 'Loading…' : 'Show the next part'}
+              {loading
+                ? 'Loading…'
+                : failed !== null
+                  ? 'Retry'
+                  : 'Show the next part'}
             </button>
           </>
         )}
