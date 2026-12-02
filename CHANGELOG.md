@@ -5,6 +5,26 @@ All notable changes to Thaddeus. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- ThadHub's change page says how much a version changed, under its tree of
+  changed files: the files, the lines added, the lines deleted, and the lines of
+  every patch with the context around each edit. The migration stores each
+  patch's line counts beside its size, `Migrator.patchStats` in
+  `@thaddeus.run/migrate` reads them, and `/api/changes/:org/:repo/:version`
+  answers them added up as `lines`, over the files the viewer may read. A change
+  with a patch stored before the counts were answers `lines: null`, and the page
+  shows a dash in their place.
+
+- ThadHub's change page shows one loading screen from the click that opens it
+  until its first files are drawn. The bars, the tree and the first diff then
+  show together. The next files show as the reader scrolls, so the status line
+  has no button for them; `Retry` stays for a part that failed.
+
+- ThadHub's file page shows a spinner over the open file, with the path that is
+  on its way, while the page data of the file a reader clicked in the tree
+  loads.
+
 ## [0.1.13-alpha] - 2026-12-02
 
 ### Added

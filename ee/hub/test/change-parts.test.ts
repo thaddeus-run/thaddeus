@@ -67,6 +67,7 @@ interface ChangePage {
   files: { path: string; kind: string }[];
   hidden: number;
   parts: { start: number; count: number }[];
+  lines: { additions: number; deletions: number; lines: number } | null;
 }
 
 interface PartLine {
@@ -284,6 +285,9 @@ describe('the parts of a change', () => {
       ],
       hidden: 0,
       parts: [{ start: 0, count: 6 }],
+      // One line of 20 changed with its context, a one-line edit, two
+      // one-line files added and one deleted; the binary file has no lines.
+      lines: { additions: 4, deletions: 3, lines: 13 },
     });
     const first = await part(alice, 'app', 2, 0);
     expect(first.status).toBe(200);
@@ -341,6 +345,8 @@ describe('the parts of a change', () => {
       ],
       hidden: 3,
       parts: [{ start: 0, count: 3 }],
+      // The lines of his three files; the hidden three add nothing.
+      lines: { additions: 2, deletions: 2, lines: 10 },
     });
     const only = await part(bob, 'app', 2, 0);
     expect(only.status).toBe(200);
@@ -389,6 +395,14 @@ describe('the parts of a change', () => {
       { start: 0, count: 1 },
       { start: 1, count: 4 },
     ]);
+    // The lines of all five patches, from the records the parts are cut
+    // from: a.ts rewrites 2,000 lines; each small edit changes one line,
+    // with the three lines after it, and up to three before it, as context.
+    expect(data.lines).toEqual({
+      additions: 2_004,
+      deletions: 2_004,
+      lines: 4_000 + 5 + 6 + 7 + 8,
+    });
     const parts = await allParts(alice, 'split', 2);
     expect(parts.flat()).toEqual(
       ['a.ts', 'b.ts', 'c.ts', 'd.ts', 'e.ts'].map((path) =>
@@ -447,10 +461,18 @@ describe('the parts of a change', () => {
 
     // Each seeded patch is about 77 KB, so the first part's 256 KiB holds
     // three of them, and the sizes stored with them cut the change anew.
-    expect((await page(alice, 'seeded', 2)).parts).toEqual([
+    const seeded = await page(alice, 'seeded', 2);
+    expect(seeded.parts).toEqual([
       { start: 0, count: 3 },
       { start: 3, count: 1 },
     ]);
+    // The lines stored with them are the seeded text's: four files, each
+    // 1,000 lines rewritten.
+    expect(seeded.lines).toEqual({
+      additions: 4_000,
+      deletions: 4_000,
+      lines: 8_000,
+    });
     const served = (await allParts(alice, 'seeded', 2)).flat();
     expect(served).toEqual(
       paths.map((path) => {
@@ -635,7 +657,20 @@ describe('the parts of a change', () => {
 
     expect(await forgetPatches(old)).toBe(16);
     const computed = await page(alice, 'web', 2, old);
-    expect(computed).toEqual({ ...stored, parts: [{ start: 0, count: 4 }] });
+    // Three whole patches of one long line a side, and one line of ten
+    // changed.
+    expect(stored.lines).toEqual({ additions: 4, deletions: 4, lines: 14 });
+    // Without the records, the page has no lines to add up and says so
+    // rather than count some of the files.
+    expect(computed).toEqual({
+      ...stored,
+      parts: [{ start: 0, count: 4 }],
+      lines: null,
+    });
+    const html = await (await alice.fetch(`/${old}/web/changes/2`)).text();
+    expect(html).toContain(
+      'This repository was migrated before line counts were stored.'
+    );
     const [lines] = await allParts(alice, 'web', 2, old);
     expect(lines).toEqual([
       want[0],

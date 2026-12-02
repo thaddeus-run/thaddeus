@@ -295,15 +295,29 @@ export interface PartRange {
 }
 
 /**
+ * How much a version changed, over the files the viewer may read: the lines
+ * their patches add and delete, and the lines the patches hold in all, with
+ * the context around each edit.
+ */
+export interface ChangeLines {
+  readonly additions: number;
+  readonly deletions: number;
+  readonly lines: number;
+}
+
+/**
  * What the change page carries: every changed path the viewer may read with
- * its kind, a count of the ones they may not, and the parts the patches
- * come in. No file text.
+ * its kind, a count of the ones they may not, the parts the patches come
+ * in, and the lines of those patches added up. `lines` is null when any
+ * readable file's patch was stored without its lines, as in a repository
+ * migrated before they were recorded. No file text.
  */
 export interface ChangePage {
   readonly version: number;
   readonly files: ChangedPath[];
   readonly hidden: number;
   readonly parts: PartRange[];
+  readonly lines: ChangeLines | null;
 }
 
 /** The most bytes of patch text the first part holds, so it arrives fast. */
@@ -357,11 +371,11 @@ export function cutParts(sizes: readonly (number | null)[]): PartRange[] {
   }));
 }
 
-// A version's readable changed paths, the count of hidden ones, and its
-// parts, cut from the stored patch sizes. The changes and the sizes are
-// each signed over everything the viewer may read, less what their grant
-// leaves out, so a path it leaves out is only counted in `hidden` and never
-// named or sized.
+// A version's readable changed paths, the count of hidden ones, its parts,
+// cut from the stored patch sizes, and its lines, added up from the same
+// records. The changes and the records are each signed over everything the
+// viewer may read, less what their grant leaves out, so a path it leaves
+// out is only counted in `hidden` and never named, sized or counted.
 async function changeParts(open: OpenRepo, versionText: string) {
   if (!/^[1-9][0-9]{0,8}$/.test(versionText)) throw notFound();
   const version = Number(versionText);
@@ -375,12 +389,12 @@ async function changeParts(open: OpenRepo, versionText: string) {
     kind:
       c.before === null ? 'added' : c.after === null ? 'deleted' : 'modified',
   }));
-  const sizes =
+  const stats =
     files.length === 0
       ? []
       : value(
           open,
-          await tenant.patchSizes(
+          await tenant.patchStats(
             await overAll(open),
             VIEW,
             version,
@@ -392,24 +406,40 @@ async function changeParts(open: OpenRepo, versionText: string) {
     version,
     files,
     hidden: changes.hidden,
-    parts: cutParts(sizes),
+    parts: cutParts(stats.map((s) => s?.bytes ?? null)),
+    lines: sumLines(stats.map((s) => s?.lines ?? null)),
   };
 }
 
 /**
+ * The lines of a change's patches added up, or null when any of them has
+ * none stored: a total that left files out would read as the whole change.
+ */
+function sumLines(each: readonly (ChangeLines | null)[]): ChangeLines | null {
+  const total = { additions: 0, deletions: 0, lines: 0 };
+  for (const lines of each) {
+    if (lines === null) return null;
+    total.additions += lines.additions;
+    total.deletions += lines.deletions;
+    total.lines += lines.lines;
+  }
+  return total;
+}
+
+/**
  * What one version changed against the version before it: every changed path
- * the viewer may read with its kind, a count of the ones they may not, and
- * the parts its patches come in (`changePart`).
+ * the viewer may read with its kind, a count of the ones they may not, the
+ * parts its patches come in (`changePart`), and their lines added up.
  */
 export async function loadChange(
   open: OpenRepo,
   versionText: string
 ): Promise<ChangePage> {
-  const { version, files, hidden, parts } = await changeParts(
+  const { version, files, hidden, parts, lines } = await changeParts(
     open,
     versionText
   );
-  return { version, files, hidden, parts };
+  return { version, files, hidden, parts, lines };
 }
 
 /**

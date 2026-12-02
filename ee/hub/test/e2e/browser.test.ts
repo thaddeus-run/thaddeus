@@ -218,7 +218,7 @@ describe('in a browser', () => {
     }
   }, 120_000);
 
-  test('a large change shows its first part first and the rest on request', async () => {
+  test('a large change shows its first part first and the rest as the reader scrolls', async () => {
     const key = Identity.create();
     await linkKeyByHook(dev, 'alice@hub.test', key.did);
     // Three files rewritten whole, each a patch of about 280 KB: the first
@@ -237,11 +237,27 @@ describe('in a browser', () => {
     await migrateRepo(dev, key, org, 'many', [files(1), files(2)]);
     await open(alice, `/${org}/many/changes/2`);
     await alice.getByText('file 1 of 3').waitFor({ timeout: 60_000 });
-    await alice.getByRole('button', { name: 'Show the next part' }).click();
-    await alice.getByText('file 1 of 3').waitFor({ state: 'detached' });
-    expect(
-      await alice.getByRole('button', { name: /Show the next/ }).count()
-    ).toBe(0);
+    // No button asks for the rest: a wheel to the end of the first file
+    // brings the other two.
+    expect(await alice.getByRole('button', { name: /next/i }).count()).toBe(0);
+    const scroller = alice.getByTestId('change-scroller');
+    const box = await scroller.boundingBox();
+    await alice.mouse.move(
+      (box?.x ?? 0) + (box?.width ?? 0) / 2,
+      (box?.y ?? 0) + 200
+    );
+    // The first file's 4,000 lines are laid out a moment after its name is
+    // in the status line; until then there is nowhere to scroll to.
+    const toEnd = () =>
+      scroller.evaluate(
+        (el) => el.scrollHeight - el.scrollTop - el.clientHeight
+      );
+    for (let i = 0; i < 300 && (await toEnd()) < 20_000; i++)
+      await Bun.sleep(100);
+    await alice.mouse.wheel(0, await toEnd());
+    await alice
+      .getByText('file 1 of 3')
+      .waitFor({ state: 'detached', timeout: 60_000 });
     await alice.screenshot({ path: join(shots, 'browser-change-more.png') });
   }, 240_000);
 

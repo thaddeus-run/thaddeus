@@ -67,6 +67,7 @@ export type {
   MigrationState,
   MigratorOptions,
   PatchProgress,
+  PatchStats,
   Progress,
   Snapshot,
   VerifyProgress,
@@ -80,7 +81,12 @@ export {
   patchFor,
   wholeFilePatch,
 } from './patch';
-export type { FileFacts, FilePatch, StoredFilePatch } from './patch';
+export type {
+  FileFacts,
+  FilePatch,
+  PatchLines,
+  StoredFilePatch,
+} from './patch';
 export { buildReport, evidenceDigest, REPORT_FORMAT } from './report';
 export type { Report, ReportVersion } from './report';
 export { boundTarget, Source, transfer, transferTo } from './source';
