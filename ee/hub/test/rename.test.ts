@@ -473,6 +473,99 @@ describe('after the rename', () => {
     }
   });
 
+  test('change parts and versioned raw reads follow the rename and show no tenant ID', async () => {
+    const tenantId = /org-[0-9a-f]{36}/;
+    const partPath = (handle: string) => `/api/changes/${handle}/web/2?part=0`;
+    const pagePath = (handle: string) => `/api/changes/${handle}/web/2`;
+    const rawPath = (handle: string) =>
+      `/api/raw/${handle}/web/src/a.ts?version=1`;
+    expect(orgId).toMatch(/^org-[0-9a-f]{36}$/);
+    expect(current).toBe(second);
+
+    // The member: the old handle is a 308 to the same path under the new
+    // one with the query string kept, and the new handle answers.
+    for (const path of [partPath(first), rawPath(first)]) {
+      const res = await alice.fetch(path);
+      await res.arrayBuffer();
+      expect([path, res.status, res.headers.get('location')]).toEqual([
+        path,
+        308,
+        under(path, first, second),
+      ]);
+      expect(res.headers.get('cache-control')).toBe('private, no-store');
+    }
+
+    const part = await alice.fetch(partPath(second));
+    const partText = await part.text();
+    expect(part.status).toBe(200);
+    expect(part.headers.get('content-type')).toContain('application/x-ndjson');
+    const lines = partText
+      .split('\n')
+      .filter((line) => line !== '')
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            path: string;
+            kind: string;
+            binary: boolean;
+            patch: string | null;
+          }
+      );
+    expect(lines.map((l) => [l.path, l.kind, l.binary])).toEqual([
+      ['src/a.ts', 'modified', false],
+    ]);
+    expect(lines[0]?.patch).toContain("'one'");
+    expect(lines[0]?.patch).toContain("'two'");
+
+    const raw = await alice.fetch(rawPath(second));
+    expect([raw.status, await raw.text()]).toEqual([
+      200,
+      "export const a = 'one';\n",
+    ]);
+    const head = await alice.fetch(`/api/raw/${second}/web/src/a.ts?version=2`);
+    expect([head.status, await head.text()]).toEqual([
+      200,
+      "export const a = 'two';\n",
+    ]);
+
+    // The page data carries the part ranges, and neither it nor a part
+    // names the tenant.
+    const page = await alice.fetch(pagePath(second));
+    const pageText = await page.text();
+    expect(page.status).toBe(200);
+    expect(JSON.parse(pageText)).toEqual({
+      version: 2,
+      files: [{ path: 'src/a.ts', kind: 'modified' }],
+      hidden: 0,
+      parts: [{ start: 0, count: 1 }],
+    });
+    for (const body of [pageText, partText]) {
+      expect(body).not.toMatch(tenantId);
+      expect(body).not.toContain(orgId);
+    }
+
+    // A signed-in non-member: the old handle, the new one and a handle
+    // that never existed are one answer.
+    for (const [who, jar] of [
+      ['bob', bob],
+      ['dave', dave],
+    ] as const) {
+      for (const urlOf of [partPath, pagePath, rawPath]) {
+        const old = await seen(await jar.fetch(urlOf(first)));
+        const now = await seen(await jar.fetch(urlOf(second)));
+        const none = await seen(await jar.fetch(urlOf(never)));
+        expect([who, urlOf(first), old.status, old.body]).toEqual([
+          who,
+          urlOf(first),
+          404,
+          text(NOT_FOUND),
+        ]);
+        expect([who, urlOf(first), now]).toEqual([who, urlOf(first), old]);
+        expect([who, urlOf(first), none]).toEqual([who, urlOf(first), old]);
+      }
+    }
+  });
+
   test('a write to the old handle gets the shared 404', async () => {
     const before = await stateOfA();
     let res = await setMember(alice, first, 'erin@hub.test', readAll);
