@@ -82,22 +82,96 @@ export interface Org {
   readonly name: string;
 }
 
+// A tenant name as the authority takes it: a handle-shaped legacy ID or an
+// `org-` ID. A slot that only ever holds the object's own tenant is matched
+// with this, so text a caller sent elsewhere in the message cannot move it.
+const TENANT_NAME = '[a-z0-9][a-z0-9-]*';
+
+// Every refusal a tenant object can return that names a tenant, as a
+// pattern for the whole message and a function that writes the message
+// again with each tenant slot passed through `name`. They come from
+// `packages/authority/src/authority.ts`, `ee/hub/src/trusted/tenant-object.ts`
+// and `packages/migrate/src/migrator.ts`; a change to one of those messages
+// belongs here too.
+const TENANT_REFUSALS: readonly {
+  readonly pattern: RegExp;
+  readonly show: (
+    name: (tenant: string) => string,
+    ...parts: string[]
+  ) => string;
+}[] = [
+  {
+    pattern: new RegExp(`^this object serves (${TENANT_NAME}), not (.*)$`, 's'),
+    show: (name, own, sent) =>
+      `this object serves ${name(own)}, not ${name(sent)}`,
+  },
+  {
+    pattern: new RegExp(
+      `^the credential is for (.*), not (${TENANT_NAME})$`,
+      's'
+    ),
+    show: (name, held, own) =>
+      `the credential is for ${name(held)}, not ${name(own)}`,
+  },
+  {
+    pattern: new RegExp(`^(.*) holds nothing in (${TENANT_NAME})$`, 's'),
+    show: (name, did, own) => `${did} holds nothing in ${name(own)}`,
+  },
+  {
+    pattern: new RegExp(`^(.*) does not administer (${TENANT_NAME})$`, 's'),
+    show: (name, did, own) => `${did} does not administer ${name(own)}`,
+  },
+  {
+    pattern: /^no tenant named (.*)$/s,
+    show: (name, tenant) => `no tenant named ${name(tenant)}`,
+  },
+  {
+    pattern: new RegExp(
+      `^the consent is for ([^/]*)/(.*), not (${TENANT_NAME})/([^/]*)$`,
+      's'
+    ),
+    show: (name, theirs, repo, own, ownRepo) =>
+      `the consent is for ${name(theirs)}/${repo}, not ${name(own)}/${ownRepo}`,
+  },
+  {
+    pattern: new RegExp(
+      `^the record at (migrate|trusted)/(${TENANT_NAME})/(.*) does not decode$`,
+      's'
+    ),
+    show: (name, area, own, rest) =>
+      `the record at ${area}/${name(own)}/${rest} does not decode`,
+  },
+  {
+    pattern: new RegExp(`^(${TENANT_NAME}) already exists$`, 's'),
+    show: (name, own) => `${name(own)} already exists`,
+  },
+];
+
 /**
  * A tenant object names its tenant in some refusal messages, and an
  * organization's tenant is its tenant ID, which nothing shows a person. The
- * hub calls this before it passes such a message to a browser or a machine:
- * it puts each organization's handle where that organization's ID stands.
- * Any other tenant ID, such as the one a foreign credential names, becomes
- * "another organization": its handle could tell the reader more than they
- * may know. The ID of an organization made before tenant IDs is left as it
- * is. It is a handle that organization used to have, so it shows nothing
- * new, and it can be a short word such as `key` or `in` that also occurs
- * elsewhere in a message.
+ * hub calls this before it passes such a message to a browser or a machine.
+ * When the whole message is one of the refusals above, each tenant slot
+ * shows the handle of the organization in `orgs` whose ID it holds, whatever
+ * the ID's shape, and "another organization" for anything else, including
+ * text the caller sent. The ID of an organization made before tenant IDs is
+ * a handle it once had, so it must never reach a reader who does not know
+ * it. A message that matches none of them keeps every word but `org-` IDs:
+ * one of an organization in `orgs` becomes its handle and any other becomes
+ * "another organization". A legacy ID is never looked for as a word there,
+ * because it can be `key` or `in`, which also occur inside a DID or a
+ * sentence.
  */
 export function withHandles(
   message: string,
   orgs: readonly Pick<Org, 'id' | 'handle'>[]
 ): string {
+  const name = (tenant: string): string =>
+    orgs.find((o) => o.id === tenant)?.handle ?? 'another organization';
+  for (const { pattern, show } of TENANT_REFUSALS) {
+    const match = pattern.exec(message);
+    if (match !== null) return show(name, ...match.slice(1));
+  }
   let shown = message;
   for (const { id, handle } of orgs) {
     if (!TENANT_ID.test(id)) continue;

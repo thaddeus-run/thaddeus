@@ -1,4 +1,5 @@
 import { Identity, ready } from '@thaddeus.run/identity';
+import { encodeRecord } from '@thaddeus.run/store';
 import {
   afterAll,
   beforeAll,
@@ -11,6 +12,7 @@ import postgres from 'postgres';
 
 import {
   HubClient,
+  HubRefusal,
   PREPARE_DOMAIN,
   RESOLVE_DOMAIN,
   signBody,
@@ -608,9 +610,11 @@ describe('machine routes', () => {
 });
 
 describe('an organization made before tenant IDs', () => {
+  // Its tenant ID is the handle it had then, which it leaves behind.
+  const legacy = `old-${randomHex(6)}`;
+  const renamed = `new-${randomHex(6)}`;
+
   test('renames, keeps its tenant object, and tells an old CLI to update', async () => {
-    const legacy = `old-${randomHex(6)}`;
-    const renamed = `new-${randomHex(6)}`;
     await seedOrg(dev, {
       id: legacy,
       handle: legacy,
@@ -660,6 +664,59 @@ describe('an organization made before tenant IDs', () => {
       prepared.status,
       JSON.parse(Buffer.from(prepared.body, 'base64').toString()),
     ]).toEqual([426, { error: 'update_cli', message: UPDATE_CLI }]);
+  });
+
+  test('a refusal never shows anyone else its old handle', async () => {
+    // Anyone, with no key: the tenant object checks the tenant before any
+    // proof, and its refusal names the tenant it serves.
+    const anonymous = await fetch(`${dev.base}/api/trusted/${renamed}/issue`, {
+      method: 'POST',
+      body: new Uint8Array(
+        encodeRecord({ request: { tenant: 'x' }, proof: {} })
+      ),
+      keepalive: false,
+    });
+    const anonymousBody = await anonymous.text();
+    expect([anonymous.status, JSON.parse(anonymousBody)]).toEqual([
+      403,
+      {
+        error: 'wrong_tenant',
+        message: `this object serves ${renamed}, not another organization`,
+      },
+    ]);
+    expect(anonymousBody).not.toContain(legacy);
+
+    // Bob's linked key, asking with the tenant the organization has.
+    const service = await call<string>(dev, legacy, 'did');
+    const refused = await new HubClient(dev.base, bobKey)
+      .issue({ org: renamed, tenant: legacy, repo: 'web' }, service)
+      .then(
+        () => null,
+        (error: unknown) => error
+      );
+    if (!(refused instanceof HubRefusal)) throw refused;
+    expect([refused.status, refused.code, refused.message]).toEqual([
+      403,
+      'not_a_member',
+      `${bobKey.did} holds nothing in ${renamed}`,
+    ]);
+    expect(refused.message).not.toContain(legacy);
+
+    // Bob's CLI from before tenant IDs: he is no member, so the shared 404
+    // comes before the 426 that would tell him the organization exists.
+    const prepared = await signedPost(
+      `/api/trusted/${renamed}/bobs/migrate/prepare`,
+      PREPARE_DOMAIN,
+      {
+        did: bobKey.did,
+        org: renamed,
+        repo: 'bobs',
+        source: { server: dev.base, repo: 'src/bobs' },
+        at: Date.now(),
+      },
+      bobKey
+    );
+    expect([prepared.status, prepared.body]).toEqual([404, text(NOT_FOUND)]);
   });
 });
 
