@@ -368,11 +368,94 @@ once.
 | Warm-up, tree then file | 292 ms and 1,651 ms                                            |                         |
 
 The design's 1.5 s targets time the first screen alone, so these times compare
-with #253's and not with the targets.
+with #253's and not with the targets. Neither check waited for colours, and
+Pierre showed the 100,000-line file as plain text the whole time (see the next
+section).
 
 The migration on the production build took 30.0 s, 12.3 s of it in `patches`. In
 the 10 s samples, workerd held at most 577 MB and Chromium's renderer 832 MB,
 and the least memory available was 844 MB.
+
+### Highlighting in a worker pool, `b1c9ac0`
+
+Same machine and command (`PERF_FILES=1000 PERF_BUILD=prod`), at 06:18 UTC on
+2026-12-02, with `ps` and `free` sampled every 10 s and 2,775 MB available at
+the start. Code: `feature/thadhub-viewer` at `b1c9ac0`, committed. The check of
+what the hub serves passed as before (`/assets/index-DMLif557.js`, React
+`bundleType` 0).
+
+What changed in the page: Pierre highlights in a pool of three workers (one
+fewer than the host's four cores, at most four), which the browser creates as
+the `_app` layout hydrates. A text file over 256 KiB starts downloading from an
+inline script in the page's head, and FileView shows that download. FileView
+highlights files of up to 200,000 lines.
+
+The time above measured no highlighting at all. Pierre shows a file of more than
+100,000 lines as plain text (its `tokenizeMaxLength` default), and it counts the
+empty line after the final newline, so `big.ts` counted 100,001 lines and was
+never highlighted, on the main thread or in a worker. A first run of the new
+check, on the same code without the raised limit, waited 180 s for the first
+line's colours and stopped there; its screenshot shows the file in plain text.
+
+The file check now takes two times from each load, one for each target. The
+first runs from navigation start until the first line is on screen with at least
+two text colours. The second runs from a 400,000 px wheel scroll, taken from the
+wheel event's own timestamp, until a line past `f1000` is on screen with
+colours. The check also notes when the first line is on screen in any colour,
+and when the scroll's lines are highlighted counted from navigation start. One
+warm-up load, then five.
+
+| File of 100,000 lines             | Median   | Worst    | Loads                                | Target                    |
+| --------------------------------- | -------- | -------- | ------------------------------------ | ------------------------- |
+| First lines highlighted           | 2,458 ms | 7,041 ms | 2,458, 2,427, 2,346, 2,657 and 7,041 | 1.5 s, not met            |
+| Lines highlighted after a scroll  | 88 ms    | 677 ms   | 88, 40, 103, 677 and 59              | 200 ms, met at the median |
+| First line on screen, any colour  | 1,415 ms | 5,968 ms | 1,349, 1,415, 1,316, 1,441 and 5,968 |                           |
+| From navigation to scroll's lines | 2,559 ms | 7,126 ms | 2,559, 2,494, 2,502, 3,975 and 7,126 |                           |
+
+The warm-up load took 2,548 ms to the first highlighted lines and 64 ms for the
+scroll.
+
+In the same run the tree took a median of 251 ms (loads 251, 251, 257, 253 and
+228 ms) and the change of 200 files 4,087 ms in one load, against 5,180 ms at
+`251eb2f`. The change page's diffs also highlight in the pool now. The migration
+took 29.9 s, 12.4 s of it in `patches`.
+
+Memory was tighter than in the run before. Available memory fell to 239 MB at
+06:19:28, during the file loads, when Chromium's renderer, which also runs the
+dedicated workers, held 1,294 MB; workerd held at most 564 MB. In the run at
+`251eb2f` the renderer peaked at 832 MB. The slow fifth load fell in that
+minute. In the fourth, 641 ms passed between the first highlighted lines and the
+wheel event, and the scroll took 677 ms.
+
+Where the time goes comes from a diagnostic run on the same commit, outside
+`measure.ts`: a fresh hub with the same 1,000 files and `big.ts`, four loads of
+the file page, and timestamps taken in the page. The second load, typical of the
+four (2,349 to 2,551 ms to colours):
+
+| Step                                     | ms from navigation start |
+| ---------------------------------------- | ------------------------ |
+| Page HTML arrives                        | 548                      |
+| Head script starts the raw fetch         | 565                      |
+| React hydrates the page                  | 615                      |
+| Raw route's first byte, then its last    | 1,135 and 1,149          |
+| The pool creates its three workers       | 1,176                    |
+| All three workers ready                  | 1,239                    |
+| File sent to a worker                    | 1,260                    |
+| First line on screen, plain              | 1,276                    |
+| Worker answers with the highlighted file | 2,337                    |
+| First line on screen, highlighted        | 2,467                    |
+
+- The HTML takes about 550 ms. The page's loader reads the whole 6.8 MB file to
+  learn its size and whether it is binary, and the tree page, which reads no
+  file, finishes in about 250 ms, so the read is likely most of it. The raw
+  route then takes about 570 ms to read the file again.
+- The raw request starts before hydration, as intended, but the pool creates its
+  workers only at 1,176 ms, just after the download ends, though React creates
+  the pool at hydration. The likely cause is that the chunks the pool loads
+  first (the themes, the worker script) come from the same local workerd while
+  the raw route keeps it busy. This was not confirmed.
+- The worker takes about 1,080 ms, because Pierre's worker highlights the whole
+  file in one request, not the lines on screen first.
 
 ### The development build in the same session
 
@@ -403,3 +486,12 @@ after the other, just before the full-size runs.
   assets from disk.
 - Where the change page's 5.2 s goes. No profile was taken.
 - Spread across sessions. Each number above comes from one run.
+- The 1.5 s for the first highlighted lines of the 100,000-line file. At
+  `b1c9ac0` the median is 2,458 ms. Two changes would be needed, neither tried:
+  taking the file's size and type in the loader from the facts record stored at
+  upload instead of reading the file, and highlighting the lines on screen
+  before the rest of the file. Pierre 1.6.4's worker highlights a file only
+  whole.
+- Whether the workers start late on Cloudflare too. Locally the pool's chunks
+  wait for workerd while the raw route runs; Cloudflare serves assets apart from
+  the Worker.
