@@ -212,9 +212,10 @@ const verified = (lines: string[]): string[] =>
   lines.filter((l) => l.startsWith('verified '));
 
 // The consent the owner's machine saved for a migration into `org/repo` on
-// the test hub, or null when none is saved.
-function savedConsent(org: string, repo: string) {
-  const path = consentPath(ownerHome, HUB, org, repo);
+// the test hub, or null when none is saved. It is filed under the
+// organization's tenant ID, not its handle.
+function savedConsent(hub: FakeHub, org: string, repo: string) {
+  const path = consentPath(ownerHome, HUB, hub.tenantOf(org), repo);
   if (!existsSync(path)) return null;
   return decodeConsent(
     (JSON.parse(readFileSync(path, 'utf8')) as { token: string }).token
@@ -222,8 +223,8 @@ function savedConsent(org: string, repo: string) {
 }
 
 // When the hub's consent with this id was signed, as the CLI prints it.
-function issuedAt(id: string | undefined): string {
-  const saved = savedConsent('acme', 'web');
+function issuedAt(hub: FakeHub, id: string | undefined): string {
+  const saved = savedConsent(hub, 'acme', 'web');
   expect(saved?.id).toBe(id);
   return new Date(saved?.issuedAt ?? 0).toISOString();
 }
@@ -413,7 +414,7 @@ describe('thaddeus hub migrate', () => {
     expect((await hub.status('acme', 'web'))?.state).toBe('importing');
 
     const consent = (await hub.status('acme', 'web'))?.consent;
-    const signed = issuedAt(consent);
+    const signed = issuedAt(hub, consent);
     await hub.restart();
     hub.dieAt = undefined;
     hub.uploaded = 0;
@@ -590,7 +591,7 @@ describe('thaddeus hub migrate', () => {
     const argv = ['migrate', KEYLESS, 'me/moving', '--to', 'acme/moving'];
 
     expect((await cli(ownerHome, hub, argv)).code).toBe(1);
-    const saved = savedConsent('acme', 'moving');
+    const saved = savedConsent(hub, 'acme', 'moving');
     expect(saved).not.toBeNull();
     expect((await hub.status('acme', 'moving'))?.consent).toBe(saved?.id);
 
@@ -606,7 +607,7 @@ describe('thaddeus hub migrate', () => {
     expect(state?.consent).not.toBe(saved?.id);
     expect(second.out.at(-1)).toBe('migrated 2 files, cut over at version 2');
     // Done, so nothing is kept for a rerun.
-    expect(savedConsent('acme', 'moving')).toBeNull();
+    expect(savedConsent(hub, 'acme', 'moving')).toBeNull();
   });
 
   test('a saved consent with less than an hour left is replaced', async () => {
@@ -616,7 +617,7 @@ describe('thaddeus hub migrate', () => {
     const argv = ['migrate', KEYLESS, 'me/small', '--to', 'acme/small'];
     expect((await cli(ownerHome, hub, argv)).code).toBe(1);
     // The same consent, signed 23.5 hours ago for 24 hours.
-    const path = consentPath(ownerHome, HUB, 'acme', 'small');
+    const path = consentPath(ownerHome, HUB, hub.tenantOf('acme'), 'small');
     const file = JSON.parse(readFileSync(path, 'utf8')) as { token: string };
     const old = decodeConsent(file.token);
     const HOUR = 60 * 60 * 1000;
@@ -649,10 +650,10 @@ describe('thaddeus hub migrate', () => {
     const argv = ['migrate', KEYLESS, 'me/small', '--to', 'acme/small'];
 
     expect((await cli(ownerHome, hub, argv)).code).toBe(1);
-    const path = consentPath(ownerHome, HUB, 'acme', 'small');
+    const path = consentPath(ownerHome, HUB, hub.tenantOf('acme'), 'small');
     expect(statSync(path).mode & 0o777).toBe(0o600);
     expect(statSync(join(path, '..')).mode & 0o777).toBe(0o700);
-    expect(savedConsent('acme', 'small')?.id).toBe(
+    expect(savedConsent(hub, 'acme', 'small')?.id).toBe(
       (await hub.status('acme', 'small'))?.consent
     );
 
@@ -1018,6 +1019,35 @@ describe("an organization's tenant ID", () => {
     expect(rolledBack.out.at(-1)).toContain('withdrew acme-two/small');
     expect((await hub.status('acme-two', 'small'))?.state).toBe('rolled_back');
     expect(new Set(hub.named.map((n) => n.tenant))).toEqual(new Set([tenant]));
+  });
+
+  test('a migration stopped before a handle change goes on under its saved consent after it', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    hub.dieAt = { step: 'verify', after: 0 };
+    const argv = ['migrate', KEYLESS, 'me/small', '--to', 'acme/small'];
+
+    expect((await cli(ownerHome, hub, argv)).code).toBe(1);
+    const consent = (await hub.status('acme', 'small'))?.consent;
+    const saved = savedConsent(hub, 'acme', 'small');
+    expect(saved?.id).toBe(consent);
+
+    hub.rename('acme', 'acme-two');
+    hub.dieAt = undefined;
+    const before = hub.steps.length;
+    const second = await cli(ownerHome, hub, argv);
+
+    expect(second.err).toEqual([]);
+    expect(second.code).toBe(0);
+    expect(second.out[0]).toBe('acme is now acme-two');
+    // The consent is filed under the tenant ID, which the rename kept.
+    expect(second.out).toContain(
+      `continuing under the consent signed at ${new Date(saved?.issuedAt ?? 0).toISOString()}`
+    );
+    expect(hub.steps.slice(before)).not.toContain('evidence');
+    expect((await hub.status('acme-two', 'small'))?.consent).toBe(consent);
+    expect(second.out.at(-1)).toBe('migrated 1 files, cut over at version 1');
+    expect(savedConsent(hub, 'acme-two', 'small')).toBeNull();
   });
 
   test('a hub that needs a newer CLI says so', async () => {

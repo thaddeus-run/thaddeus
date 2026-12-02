@@ -111,16 +111,18 @@ export function hubPath(home: string): string {
 
 /**
  * Where `thaddeus hub migrate` keeps the consent of an unfinished migration
- * into `org/repo` on the hub at `url`, beside hub.json.
+ * into `repo` of the organization with tenant ID `tenant` on the hub at
+ * `url`, beside hub.json. Keyed by the tenant ID the consent names, not the
+ * handle, so a rerun after the organization's handle changed still finds it.
  */
 export function consentPath(
   home: string,
   url: string,
-  org: string,
+  tenant: string,
   repo: string
 ): string {
   const key = createHash('sha256')
-    .update(`${url}\0${org}\0${repo}`)
+    .update(`${url}\0${tenant}\0${repo}`)
     .digest('hex')
     .slice(0, 32);
   return join(cliConfigDir(home), 'hub-consents', `${key}.json`);
@@ -133,7 +135,8 @@ export function consentPath(
  */
 interface SavedConsent {
   readonly url: string;
-  readonly org: string;
+  // The organization's tenant ID, as the consent names it.
+  readonly tenant: string;
   readonly repo: string;
   readonly source: { readonly server: string; readonly repo: string };
   // The source heads the consent pins.
@@ -152,17 +155,17 @@ const PENDING: readonly MigrationPhase[] = [
   'verified',
 ];
 
-// The saved consent for `org/repo` on the hub at `url`, or null when there
-// is none or it cannot be read.
+// The saved consent for `repo` of the organization with tenant ID `tenant`
+// on the hub at `url`, or null when there is none or it cannot be read.
 function loadConsent(
   home: string,
   url: string,
-  org: string,
+  tenant: string,
   repo: string
 ): SavedConsent | null {
   try {
     return JSON.parse(
-      readFileSync(consentPath(home, url, org, repo), 'utf8')
+      readFileSync(consentPath(home, url, tenant, repo), 'utf8')
     ) as SavedConsent;
   } catch {
     return null;
@@ -171,7 +174,7 @@ function loadConsent(
 
 // Writes a saved consent readable by this user only, like hub.json.
 function saveConsent(home: string, saved: SavedConsent): void {
-  const path = consentPath(home, saved.url, saved.org, saved.repo);
+  const path = consentPath(home, saved.url, saved.tenant, saved.repo);
   mkdirSync(join(path, '..'), { recursive: true, mode: 0o700 });
   writeFileSync(path, `${JSON.stringify(saved, null, 2)}\n`, { mode: 0o600 });
   chmodSync(path, 0o600);
@@ -180,10 +183,10 @@ function saveConsent(home: string, saved: SavedConsent): void {
 function forgetConsent(
   home: string,
   url: string,
-  org: string,
+  tenant: string,
   repo: string
 ): void {
-  rmSync(consentPath(home, url, org, repo), { force: true });
+  rmSync(consentPath(home, url, tenant, repo), { force: true });
 }
 
 /** The saved hub link, or null when this machine is not logged in. */
@@ -530,9 +533,8 @@ async function migrate(
   const migration = hub.migration(resolved, token, service);
   const consent = await consentFor(env, migration, {
     url: hub.url,
-    org,
-    repo,
     tenant: resolved.tenant,
+    repo,
     source: { server, repo: sourceRepo },
     views: source.pinned(),
     service,
@@ -556,7 +558,7 @@ async function migrate(
     consent.receiving ? opened.received : Number.POSITIVE_INFINITY,
     env.out
   );
-  forgetConsent(env.home, hub.url, org, repo);
+  forgetConsent(env.home, hub.url, resolved.tenant, repo);
   env.out(
     `migrated ${files} files, cut over at version ${mainVersion(cutover)}`
   );
@@ -576,13 +578,12 @@ async function consentFor(
   env: HubEnv,
   migration: HubMigration,
   want: Omit<SavedConsent, 'token'> & {
-    readonly tenant: string;
     readonly service: string;
     readonly identity: Identity;
     readonly sign: () => string;
   }
 ): Promise<{ token: string; receiving: boolean; reused: Consent | null }> {
-  const saved = loadConsent(env.home, want.url, want.org, want.repo);
+  const saved = loadConsent(env.home, want.url, want.tenant, want.repo);
   const fits = saved === null ? null : fitting(saved, want);
   if (saved !== null && fits !== null) {
     const state = await migration.status();
@@ -598,13 +599,7 @@ async function consentFor(
       };
     }
   }
-  const {
-    tenant: _tenant,
-    service: _service,
-    identity: _identity,
-    sign,
-    ...where
-  } = want;
+  const { service: _service, identity: _identity, sign, ...where } = want;
   const token = sign();
   saveConsent(env.home, { ...where, token });
   return { token, receiving: true, reused: null };
@@ -615,7 +610,6 @@ async function consentFor(
 function fitting(
   saved: SavedConsent,
   want: Omit<SavedConsent, 'token'> & {
-    readonly tenant: string;
     readonly service: string;
     readonly identity: Identity;
   }
@@ -818,7 +812,7 @@ async function rollback(args: readonly string[], env: HubEnv): Promise<number> {
   }
   const token = await session.hub.issue(resolved, service);
   await session.hub.migration(resolved, token, service).rollback();
-  forgetConsent(env.home, session.hub.url, org, repo);
+  forgetConsent(env.home, session.hub.url, resolved.tenant, repo);
   env.out(
     `withdrew ${org}/${repo} from ${session.login.url}; the keyless source is the only copy again`
   );
