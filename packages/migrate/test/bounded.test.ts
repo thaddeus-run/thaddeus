@@ -29,6 +29,8 @@ import {
   VERIFY_FILES,
   verifyArchive,
 } from '../src';
+import { digest } from '../src/codec';
+import { Inventory } from '../src/report';
 import { chunkOf, holds, readMeta, writeSummary } from '../src/summary';
 import {
   audited,
@@ -458,6 +460,29 @@ describe('evidence in parts', () => {
     await transfer(source, owner, after.migrator, st2.edit, token);
     await buildPatches(after.migrator, st2);
     expect((await after.migrator.verify(st2.read)).files).toBe(progress.files);
+  });
+});
+
+describe('the report inventory', () => {
+  test('an inventory built file by file digests as the whole list did', () => {
+    // Reports stored before verify ran in slices hold this digest of the
+    // whole [path, content id, size] list; a report built now must match.
+    const list: [string, string, number][] = [
+      ['README.md', 'b3-one', 12],
+      ['docs/a "quoted", name.md', 'b3-two', 0],
+      ['src/ünïcode.ts', 'b3-three', 4096],
+    ];
+    const inventory = new Inventory();
+    for (const [path, contentId, size] of list) {
+      inventory.add(path, contentId, size);
+    }
+    expect([inventory.files, inventory.bytes]).toEqual([3, 4108]);
+    expect(inventory.digest()).toBe(
+      digest('thaddeus.migrate.inventory.v1', JSON.stringify(list))
+    );
+    expect(new Inventory().digest()).toBe(
+      digest('thaddeus.migrate.inventory.v1', JSON.stringify([]))
+    );
   });
 });
 
