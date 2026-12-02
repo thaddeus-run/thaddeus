@@ -148,29 +148,35 @@ cache; during run 3's it was 480 to 503 MB. I think memory pressure slowed run
 
 ### Request bodies
 
-What the code allows:
+What the code allows, as of the final fix wave (the line numbers are from that
+commit; runs 1 to 3 used earlier ones):
 
 - Any step's body is at most 32 MiB (`BODY_LIMIT`,
-  `ee/hub/src/server/machine.ts:42`). The route reads `evidence` and `upload`
+  `ee/hub/src/server/machine.ts:52`). The route reads `evidence` and `upload`
   bodies to at most `UPLOAD_LIMIT`, `PUT_LIMIT` plus 1 MiB, which is 17 MiB
-  (`ee/hub/src/trusted/client.ts:6` and `:13`, `bodyLimit` at `machine.ts:180`).
+  (`ee/hub/src/trusted/client.ts:6` and `:13`, `bodyLimit` at `machine.ts:335`).
 - An evidence part of several records is at most 8 MiB (`EVIDENCE_PART_BYTES`,
-  `packages/migrate/src/migrator.ts:359`) and 4,000 records
-  (`EVIDENCE_PART_RECORDS`, `migrator.ts:366`, refused above that at
-  `ee/hub/src/trusted/tenant-object.ts:730`). Only a part of one record may go
+  `packages/migrate/src/migrator.ts:376`) and 4,000 records
+  (`EVIDENCE_PART_RECORDS`, `migrator.ts:383`, refused above that at
+  `ee/hub/src/trusted/tenant-object.ts:818`). Only a part of one record may go
   up to 17 MiB.
 - An upload of several files holds at most 200 files (`BATCH_FILES`,
-  `migrator.ts:341`) and 8 MiB of plaintext (`BATCH_BYTES`, `migrator.ts:347`),
+  `migrator.ts:356`) and 8 MiB of plaintext (`BATCH_BYTES`, `migrator.ts:362`),
   with a header of at most 1 MiB (`UPLOAD_HEADER_LIMIT`,
-  `tenant-object.ts:609`). One file alone may be up to 16 MiB (`PUT_LIMIT`).
+  `tenant-object.ts:697`). One file alone may be up to 16 MiB (`PUT_LIMIT`).
 - A `missing` answer lists at most 5,000 files (`MISSING_LIMIT`,
-  `migrator.ts:353`). A `patches` slice builds at most 200 pairs, reads at most
-  64 MiB and starts no new pair after 1,000 ms (`PATCH_FILES`, `PATCH_BYTES`,
-  `PATCH_SLICE_MS`, `migrator.ts:381` to `:395`), always building at least one.
-  A `verify` slice opens at most 500 files or 64 MiB (`VERIFY_FILES`,
-  `VERIFY_BYTES`, `migrator.ts:369` and `:375`).
+  `migrator.ts:368`). A `patches` slice builds at most 200 pairs, reads at most
+  64 MiB, and diffs no further pair once the pairs it diffed reach 200,000,000
+  units of work, each pair's lines times its edit cap (`PATCH_FILES`,
+  `PATCH_BYTES`, `migrator.ts:398` and `:405`; `PATCH_EDIT_BUDGET` and
+  `patchWork` in `packages/migrate/src/patch.ts`). It always builds at least one
+  pair. Runs 1 to 3 ran under an earlier rule that started no new pair after
+  1,000 ms. The fix wave replaced it, because a Worker's clock moves only on I/O
+  and diffing does none.
+- A `verify` slice opens at most 500 files or 64 MiB (`VERIFY_FILES`,
+  `VERIFY_BYTES`, `migrator.ts:386` and `:392`).
 - `begin` and `put` from older CLIs are read to at most 64 MiB and dropped, then
-  answered with 410 (`RETIRED_BODY_LIMIT`, `machine.ts:64`).
+  answered with 410 (`RETIRED_BODY_LIMIT`, `machine.ts:74`).
 
 Observed in run 3: the 45,007 evidence records went in 12 parts, and the largest
 request body was 2,660,729 bytes (2.5 MiB), an evidence part. In run 2, before
@@ -242,3 +248,75 @@ kill after `built 400 of 600 patches`.
 - `PERF_FILES=15000 PERF_ONLY=migrate bun test/perf/measure.ts`. It builds the
   source in process, which was killed at 15,000 files on this host before, so I
   did not run it.
+
+## Rollback at 15,000 files
+
+Machine: the KVM host, with 2,928 MB available at the start. Code:
+`feature/thadhub-scale` at `aecc1f0`, after the final fix wave, with the CLI
+compiled from it by `CI= moon run cli:compile`. Source: the same `acme/perf`,
+15,000 files over 6 versions, from `.agents/ignore/task8/disk15k`.
+
+Command, from the repository root, with `ps` and `free` sampled every 10 s:
+
+```bash
+bun --smol .agents/ignore/task9/run-rollback.ts <out-dir> rollback
+```
+
+`run-rollback.ts` is the task 9 script with one more mode, gitignored like it.
+It migrates `acme/perf` into `perf/perf` through the compiled CLI and the
+logging proxy, reads two files back, then runs
+`thaddeus hub rollback perf/perf --yes` through the same proxy.
+
+What it showed on 2026-12-02, from 04:05:25 UTC:
+
+- The migration finished without a restart:
+  `migrated 15000 files, cut over at version 6` after 133.8 s, 74.1 s of it
+  reading the source. The 75 `patches` requests took at most 275 ms each under
+  the work budget, and Alice read `src/pkg000/file0.ts` and
+  `src/pkg149/file99.ts` back with the source's contents.
+- The rollback ran as one request. The proxy logged
+  `POST /api/trusted/perf/perf/migrate/rollback` answered 200 in 1,697 ms. The
+  CLI, with its resolve and issue requests, exited 0 after 2,051 ms and printed
+  `withdrew perf/perf from …; the keyless source is the only copy again`. A read
+  of `src/pkg000/file0.ts` afterwards answered 404.
+- The request deleted every key under the repository's `trusted/` prefix: one
+  sealed record and one facts record per file and one patch per changed pair,
+  15,000 each here, plus the revisions, so about 45,000 keys.
+
+Not shown: workerd's memory during the rollback, which ended between two
+samples; workerd peaked at 514 MB during verify. CPU time against Cloudflare's
+limit, since local workerd reports none. A repository whose files are larger
+than 32 KiB, whose records live in R2 and would each need an R2 delete.
+
+## Sign-in limit
+
+Machine: the KVM host. Code: `feature/thadhub-scale` at `b5da772`, rebased on
+`main` with #257. Command, from `ee/hub`:
+
+```bash
+bun --smol test test/sign-in-limit.test.ts
+```
+
+The test starts `alchemy dev` with `HUB_RATE_LIMIT=1`, which turns the limit on
+for that test stage; other test stages keep it off. Every request names its
+address in `cf-connecting-ip`. On 2026-12-02 its three tests passed:
+
+- 10 concurrent requests for a magic link from one address: 5 answered 200 and 5
+  answered 429, the magic-link plugin's 5 per 60 s. A request from another
+  address right after answered 200.
+- From a third address, 5 requests answered 200. The test then evicted the
+  limiter object for that address and path through `/__test/ratelimit/evict`,
+  and the next request answered 429: the count survived the eviction in the
+  object's storage.
+- 6 concurrent requests to `/sign-in/social` from one address: 3 answered 429,
+  Better Auth's 3 per 10 s on the other sign-in paths. The test counts the 429s
+  and does not check what the other three answered.
+
+Not shown:
+
+- More than one isolate or location. Local workerd runs one isolate. What the
+  test shows is that the count lives in one Durable Object per address and path,
+  which is what every isolate would share.
+- Production. #253's probe, 40 quick sign-in-link requests for an address
+  outside the allowlist, runs against hub.thaddeus.run after this merges and
+  deploys. It has not run yet.
