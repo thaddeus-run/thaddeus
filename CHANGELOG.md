@@ -35,6 +35,12 @@ All notable changes to Thaddeus. Format follows
   CLI sends the read again, up to 30 times. Before the cutover it reads only the
   source's view heads, not the whole source again.
 
+### Removed
+
+- Nightlies no longer report to the status page's Releases heartbeat. The job
+  failed every nightly with a 404 from the heartbeat URL and marked healthy runs
+  as failed.
+
 ### Fixed
 
 - ThadHub's sign-in limit counts across every Worker isolate and location. One
