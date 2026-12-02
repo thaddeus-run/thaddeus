@@ -19,7 +19,7 @@ test('the Worker reaches Postgres through its Hyperdrive binding', async () => {
   });
   expect(res.status).toBe(200);
   const rows = JSON.parse(await res.text()) as {
-    org: string;
+    orgId: string;
     admin: boolean;
     grants: unknown;
   }[];
@@ -32,7 +32,7 @@ test('the Worker reaches Postgres through its Hyperdrive binding', async () => {
   const sql = postgres(dev.postgres.url, { max: 1 });
   try {
     const [row] =
-      await sql`select org, admin from member where org = ${rows[0]?.org ?? ''}`;
+      await sql`select org, admin from member where org = ${rows[0]?.orgId ?? ''}`;
     expect(row).toMatchObject({ admin: true });
   } finally {
     await sql.end();

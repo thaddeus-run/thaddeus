@@ -1,5 +1,6 @@
 import { proveAction } from '@thaddeus.run/authority';
 import { Identity, ready } from '@thaddeus.run/identity';
+import { decodeRecord } from '@thaddeus.run/store';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import postgres from 'postgres';
 
@@ -7,23 +8,56 @@ import {
   base64url,
   HubClient,
   HubRefusal,
+  type HubTarget,
+  PREPARE_DOMAIN,
   requestDigest,
+  RESOLVE_DOMAIN,
+  signBody,
 } from '../../../packages/cli/src/hub-client';
 import { type CookieJar, signInByMagicLink } from './support/browser';
 import { type Dev, startDev } from './support/dev';
-import { createOrg, setMember, userIdOf } from './support/hub';
+import {
+  createOrg,
+  seedOrg,
+  setMember,
+  tenantIdOf,
+  userIdOf,
+} from './support/hub';
 import {
   type Keyless,
   readSource,
   sourceRepo,
   transferTo,
 } from './support/source';
+import { call } from './support/trusted';
 
 let dev: Dev;
 let alice: CookieJar;
 let aliceKey: Identity;
 let source: Keyless;
 const org = `acme-${crypto.randomUUID().slice(0, 6)}`;
+let orgId: string;
+
+// A repository of `org`, as HubClient names it.
+const at = (repo: string): HubTarget => ({ org, tenant: orgId, repo });
+
+const NOT_FOUND = '{"error":"not_found"}';
+const UPDATE_CLI =
+  'this organization needs a newer thaddeus CLI; update the CLI and run the command again';
+
+function hex(length: number): string {
+  return [...crypto.getRandomValues(new Uint8Array(length / 2))]
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+// An organization whose tenant ID is not its handle, as every organization
+// made from now on is. Seeded straight into Postgres, so the test picks the
+// ID.
+const beta = `beta-${crypto.randomUUID().slice(0, 6)}`;
+const betaId = `org-${hex(36)}`;
+// An organization made before tenant IDs: its ID is its handle.
+const legacy = `old-${crypto.randomUUID().slice(0, 6)}`;
 
 async function link(email: string, key: Identity): Promise<void> {
   const res = await fetch(`${dev.base}/__test/link-key`, {
@@ -43,13 +77,61 @@ async function refusedWith(work: Promise<unknown>): Promise<string> {
   }
 }
 
+// Posts `body` as JSON signed by `signer` under `domain`, as a CLI signs a
+// resolve or prepare request, and answers the status and the body text.
+async function signedPost(
+  path: string,
+  domain: string,
+  body: unknown,
+  signer: Identity
+): Promise<{ status: number; text: string }> {
+  const bytes = new TextEncoder().encode(JSON.stringify(body));
+  const res = await fetch(`${dev.base}${path}`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-thaddeus-signature': signBody(signer, domain, bytes),
+    },
+    body: bytes,
+  });
+  return { status: res.status, text: await res.text() };
+}
+
+// A refusal as `<status> <code>`, or `200` for an answer.
+function codeOf(res: { status: number; text: string }): string {
+  if (res.status === 200) return '200';
+  return `${res.status} ${(JSON.parse(res.text) as { error: string }).error}`;
+}
+
+async function repositoryRows(id: string, name: string): Promise<number> {
+  const sql = postgres(dev.postgres.url, { max: 1 });
+  try {
+    const rows = await sql`
+      select 1 from repository where org = ${id} and name = ${name}`;
+    return rows.length;
+  } finally {
+    await sql.end();
+  }
+}
+
 beforeAll(async () => {
   await ready();
   dev = await startDev();
   alice = await signInByMagicLink(dev.base, 'alice@hub.test');
   expect((await createOrg(alice, org)).status).toBe(201);
+  orgId = await tenantIdOf(dev, org);
   aliceKey = Identity.create();
   await link('alice@hub.test', aliceKey);
+  await seedOrg(dev, {
+    id: betaId,
+    handle: beta,
+    adminEmail: 'alice@hub.test',
+  });
+  await seedOrg(dev, {
+    id: legacy,
+    handle: legacy,
+    adminEmail: 'alice@hub.test',
+  });
   source = await sourceRepo(aliceKey, 'acme/web', [
     { 'src/a.ts': 'export const a = 1;\n', 'README.md': '# web\n' },
     { 'src/a.ts': 'export const a = 2;\n', 'secret/key.txt': 'hunter2\n' },
@@ -63,17 +145,17 @@ afterAll(async () => {
 describe('signed migration routes', () => {
   test('a linked admin key moves a repository in, step by step', async () => {
     const hub = new HubClient(dev.base, aliceKey);
-    const service = await hub.prepare(org, 'web', {
+    const service = await hub.prepare(at('web'), {
       server: source.url,
       repo: 'acme/web',
     });
     expect(service.startsWith('did:key:z')).toBe(true);
-    const token = await hub.issue(org, 'web', service);
-    const migration = hub.migration(org, 'web', token, service);
+    const token = await hub.issue(at('web'), service);
+    const migration = hub.migration(at('web'), token, service);
     const read = await readSource(source, aliceKey, 'acme/web');
     const consent = read.consent(aliceKey, {
       service,
-      tenant: org,
+      tenant: orgId,
       repo: 'web',
     });
     const progress = await migration.begin(consent, read.evidence);
@@ -82,7 +164,7 @@ describe('signed migration routes', () => {
     expect(sent.remaining).toBe(0);
     expect(await migration.missing()).toEqual([]);
     const report = await migration.verify();
-    expect(report.target).toEqual({ service, tenant: org, repo: 'web' });
+    expect(report.target).toEqual({ service, tenant: orgId, repo: 'web' });
     await migration.cutover(await read.latest());
     expect((await migration.status())?.state).toBe('cutover');
     const sql = postgres(dev.postgres.url, { max: 1 });
@@ -90,7 +172,7 @@ describe('signed migration routes', () => {
       const [row] = await sql<
         { source_server: string; cutover_at: Date | null }[]
       >`
-        select source_server, cutover_at from repository where org = ${org} and name = 'web'`;
+        select source_server, cutover_at from repository where org = ${orgId} and name = 'web'`;
       expect(row?.source_server).toBe(source.url);
       expect(row?.cutover_at).not.toBeNull();
     } finally {
@@ -113,15 +195,15 @@ describe('signed migration routes', () => {
     const hub = new HubClient(dev.base, aliceKey, (request) =>
       fetch(request, { keepalive: false })
     );
-    const service = await hub.prepare(org, 'huge', {
+    const service = await hub.prepare(at('huge'), {
       server: source.url,
       repo: 'acme/web',
     });
-    const token = await hub.issue(org, 'huge', service);
+    const token = await hub.issue(at('huge'), service);
     const read = await readSource(source, aliceKey, 'acme/web');
     const consent = read.consent(aliceKey, {
       service,
-      tenant: org,
+      tenant: orgId,
       repo: 'huge',
     });
     const padded = {
@@ -130,7 +212,7 @@ describe('signed migration routes', () => {
     } as typeof read.evidence;
     expect(
       await refusedWith(
-        hub.migration(org, 'huge', token, service).begin(consent, padded)
+        hub.migration(at('huge'), token, service).begin(consent, padded)
       )
     ).toBe('ok');
   });
@@ -139,18 +221,17 @@ describe('signed migration routes', () => {
     const hub = new HubClient(dev.base, Identity.create());
     expect(
       await refusedWith(
-        hub.prepare(org, 'other', { server: source.url, repo: 'acme/web' })
+        hub.prepare(at('other'), { server: source.url, repo: 'acme/web' })
       )
     ).toBe('403 not_linked');
     const service = await new HubClient(dev.base, aliceKey).prepare(
-      org,
-      'web2',
+      at('web2'),
       {
         server: source.url,
         repo: 'acme/web',
       }
     );
-    expect(await refusedWith(hub.issue(org, 'web2', service))).toBe(
+    expect(await refusedWith(hub.issue(at('web2'), service))).toBe(
       '403 not_a_member'
     );
   });
@@ -158,17 +239,17 @@ describe('signed migration routes', () => {
   test('a proof made for another request, or used twice, is refused', async () => {
     const hub = new HubClient(dev.base, aliceKey);
     const service = await hub
-      .prepare(org, 'web', { server: source.url, repo: 'acme/web' })
+      .prepare(at('web'), { server: source.url, repo: 'acme/web' })
       .catch(() => '');
     // web is cut over, so prepare refuses; take the service DID from web2.
     const did =
       service !== ''
         ? service
-        : await hub.prepare(org, 'web2', {
+        : await hub.prepare(at('web2'), {
             server: source.url,
             repo: 'acme/web',
           });
-    const token = await hub.issue(org, 'web', did);
+    const token = await hub.issue(at('web'), did);
     const path = `/api/trusted/${org}/web/migrate/status`;
     const send = async (
       digestPath: string,
@@ -177,7 +258,7 @@ describe('signed migration routes', () => {
     ) => {
       const action = {
         scope: 'read' as const,
-        tenant: org,
+        tenant: orgId,
         repo: 'web',
         paths: ['**'],
         digest: await requestDigest('POST', digestPath, body),
@@ -220,7 +301,7 @@ describe('signed migration routes', () => {
     await link('bob@hub.test', bobKey);
     expect(
       await refusedWith(
-        new HubClient(dev.base, bobKey).prepare(org, 'mine', {
+        new HubClient(dev.base, bobKey).prepare(at('mine'), {
           server: source.url,
           repo: 'acme/web',
         })
@@ -235,21 +316,21 @@ describe('signed migration routes', () => {
     const carolKey = Identity.create();
     await link('carol@hub.test', carolKey);
     const carol = new HubClient(dev.base, carolKey);
-    const service = await carol.prepare(org, 'web3', {
+    const service = await carol.prepare(at('web3'), {
       server: source.url,
       repo: 'acme/web',
     });
-    const token = await carol.issue(org, 'web3', service);
+    const token = await carol.issue(at('web3'), service);
     const read = await readSource(source, aliceKey, 'acme/web');
     const consent = read.consent(aliceKey, {
       service,
-      tenant: org,
+      tenant: orgId,
       repo: 'web3',
     });
     expect(
       await refusedWith(
         carol
-          .migration(org, 'web3', token, service)
+          .migration(at('web3'), token, service)
           .begin(consent, read.evidence)
       )
     ).toBe('403 not_owner');
@@ -262,12 +343,12 @@ describe('signed migration routes', () => {
     const hub = new HubClient(dev.base, aliceKey, (request) =>
       fetch(request, { keepalive: false })
     );
-    const service = await hub.prepare(org, 'web2', {
+    const service = await hub.prepare(at('web2'), {
       server: source.url,
       repo: 'acme/web',
     });
-    const token = await hub.issue(org, 'web2', service);
-    const migration = hub.migration(org, 'web2', token, service);
+    const token = await hub.issue(at('web2'), service);
+    const migration = hub.migration(at('web2'), token, service);
     expect(
       await refusedWith(
         migration.put({
@@ -281,12 +362,12 @@ describe('signed migration routes', () => {
 
   test('rollback withdraws the repository from the dashboard', async () => {
     const hub = new HubClient(dev.base, aliceKey);
-    const service = await hub.prepare(org, 'web2', {
+    const service = await hub.prepare(at('web2'), {
       server: source.url,
       repo: 'acme/web',
     });
-    const token = await hub.issue(org, 'web', service);
-    await hub.migration(org, 'web', token, service).rollback();
+    const token = await hub.issue(at('web'), service);
+    await hub.migration(at('web'), token, service).rollback();
     const listed = JSON.parse(
       await (await alice.fetch('/api/orgs')).text()
     ) as {
@@ -297,7 +378,7 @@ describe('signed migration routes', () => {
     const sql = postgres(dev.postgres.url, { max: 1 });
     try {
       const [row] = await sql<{ withdrawn_at: Date | null }[]>`
-        select withdrawn_at from repository where org = ${org} and name = 'web'`;
+        select withdrawn_at from repository where org = ${orgId} and name = 'web'`;
       expect(row?.withdrawn_at).not.toBeNull();
     } finally {
       await sql.end();
@@ -308,18 +389,18 @@ describe('signed migration routes', () => {
     // As if the tenant rolled back but the hub's own write failed after.
     const sql = postgres(dev.postgres.url, { max: 1 });
     try {
-      await sql`update repository set withdrawn_at = null where org = ${org} and name = 'web'`;
+      await sql`update repository set withdrawn_at = null where org = ${orgId} and name = 'web'`;
       const hub = new HubClient(dev.base, aliceKey);
-      const service = await hub.prepare(org, 'web2', {
+      const service = await hub.prepare(at('web2'), {
         server: source.url,
         repo: 'acme/web',
       });
-      const token = await hub.issue(org, 'web', service);
+      const token = await hub.issue(at('web'), service);
       expect(
-        await refusedWith(hub.migration(org, 'web', token, service).rollback())
+        await refusedWith(hub.migration(at('web'), token, service).rollback())
       ).toBe('ok');
       const [row] = await sql<{ withdrawn_at: Date | null }[]>`
-        select withdrawn_at from repository where org = ${org} and name = 'web'`;
+        select withdrawn_at from repository where org = ${orgId} and name = 'web'`;
       expect(row?.withdrawn_at).not.toBeNull();
     } finally {
       await sql.end();
@@ -332,40 +413,229 @@ describe('signed migration routes', () => {
     const hub = new HubClient(dev.base, aliceKey);
     expect(
       await refusedWith(
-        hub.prepare(org, 'web', { server: 'http://other.test', repo: 'x/y' })
+        hub.prepare(at('web'), { server: 'http://other.test', repo: 'x/y' })
       )
     ).toBe('409 withdrawn');
     expect(
       await refusedWith(
-        hub.prepare(org, 'web', { server: source.url, repo: 'acme/web' })
+        hub.prepare(at('web'), { server: source.url, repo: 'acme/web' })
       )
     ).toBe('ok');
   });
 });
 
+describe('resolve', () => {
+  test('a linked admin learns the tenant ID behind a handle', async () => {
+    expect(await new HubClient(dev.base, aliceKey).resolve(beta)).toEqual({
+      tenant: betaId,
+      handle: beta,
+    });
+  });
+
+  test('a key outside the organization gets what a handle that never existed gets', async () => {
+    await signInByMagicLink(dev.base, 'erin@hub.test');
+    const erinKey = Identity.create();
+    await link('erin@hub.test', erinKey);
+    const ask = (handle: string, key: Identity) =>
+      signedPost(
+        `/api/trusted/${handle}/resolve`,
+        RESOLVE_DOMAIN,
+        { did: key.did, org: handle, at: Date.now() },
+        key
+      );
+    expect(await ask(beta, erinKey)).toEqual({ status: 404, text: NOT_FOUND });
+    expect(await ask('no-such-org', aliceKey)).toEqual({
+      status: 404,
+      text: NOT_FOUND,
+    });
+  });
+
+  test('the key, the signature, the clock and the body are checked', async () => {
+    const path = `/api/trusted/${beta}/resolve`;
+    const body = (changes: Record<string, unknown> = {}) => ({
+      did: aliceKey.did,
+      org: beta,
+      at: Date.now(),
+      ...changes,
+    });
+    expect(
+      await refusedWith(
+        new HubClient(dev.base, Identity.create()).resolve(beta)
+      )
+    ).toBe('403 not_linked');
+    // Signed by another key than the one it names, and by the right key
+    // under the prepare domain.
+    expect(
+      codeOf(await signedPost(path, RESOLVE_DOMAIN, body(), Identity.create()))
+    ).toBe('403 bad_proof');
+    expect(
+      codeOf(await signedPost(path, PREPARE_DOMAIN, body(), aliceKey))
+    ).toBe('403 bad_proof');
+    expect(
+      codeOf(
+        await signedPost(
+          path,
+          RESOLVE_DOMAIN,
+          body({ at: Date.now() - 10 * 60 * 1000 }),
+          aliceKey
+        )
+      )
+    ).toBe('403 stale_proof');
+    expect(
+      codeOf(await signedPost(path, RESOLVE_DOMAIN, body({ org }), aliceKey))
+    ).toBe('400 malformed');
+    // The same request, made right, is answered.
+    expect(
+      codeOf(await signedPost(path, RESOLVE_DOMAIN, body(), aliceKey))
+    ).toBe('200');
+  });
+});
+
+describe('an organization whose tenant ID is not its handle', () => {
+  test('a CLI that signs the handle as the tenant is told to update', async () => {
+    // The prepare body of a CLI from before tenant IDs: no tenant.
+    const prepared = await signedPost(
+      `/api/trusted/${beta}/old/migrate/prepare`,
+      PREPARE_DOMAIN,
+      {
+        did: aliceKey.did,
+        org: beta,
+        repo: 'old',
+        source: { server: source.url, repo: 'acme/web' },
+        at: Date.now(),
+      },
+      aliceKey
+    );
+    expect(prepared.status).toBe(426);
+    expect(JSON.parse(prepared.text)).toEqual({
+      error: 'update_cli',
+      message: UPDATE_CLI,
+    });
+    expect(await repositoryRows(betaId, 'old')).toBe(0);
+    // Its issue request names the handle as the tenant.
+    const service = await call<string>(dev, betaId, 'did');
+    expect(
+      await refusedWith(
+        new HubClient(dev.base, aliceKey).issue(
+          { org: beta, tenant: beta, repo: 'old' },
+          service
+        )
+      )
+    ).toBe('426 update_cli');
+  });
+
+  test('a CLI that signs the tenant ID moves a repository in, and it reads back', async () => {
+    const hub = new HubClient(dev.base, aliceKey);
+    const { tenant, handle } = await hub.resolve(beta);
+    const target: HubTarget = { org: handle, tenant, repo: 'web' };
+    const service = await hub.prepare(target, {
+      server: source.url,
+      repo: 'acme/web',
+    });
+    const token = await hub.issue(target, service);
+    const migration = hub.migration(target, token, service);
+    const read = await readSource(source, aliceKey, 'acme/web');
+    const consent = read.consent(aliceKey, { service, tenant, repo: 'web' });
+    await migration.begin(consent, read.evidence);
+    expect(
+      (await transferTo(read, aliceKey, migration, consent)).remaining
+    ).toBe(0);
+    expect((await migration.verify()).target).toEqual({
+      service,
+      tenant: betaId,
+      repo: 'web',
+    });
+    await migration.cutover(await read.latest());
+    expect((await migration.status())?.state).toBe('cutover');
+
+    const raw = await alice.fetch(`/api/raw/${beta}/web/src/a.ts`);
+    expect(raw.status).toBe(200);
+    expect(await raw.text()).toBe('export const a = 2;\n');
+    const tree = await alice.fetch(`/api/tree/${beta}/web`);
+    expect(tree.status).toBe(200);
+    const { entries } = JSON.parse(await tree.text()) as {
+      entries: { path: string }[];
+    };
+    expect(entries.map((e) => e.path).sort()).toEqual([
+      'README.md',
+      'secret/key.txt',
+      'src/a.ts',
+    ]);
+  });
+
+  test('prepare naming another tenant ID is malformed', async () => {
+    expect(
+      await refusedWith(
+        new HubClient(dev.base, aliceKey).prepare(
+          { org: beta, tenant: `org-${hex(36)}`, repo: 'wrong' },
+          { server: source.url, repo: 'acme/web' }
+        )
+      )
+    ).toBe('400 malformed');
+    expect(await repositoryRows(betaId, 'wrong')).toBe(0);
+  });
+});
+
+describe('an organization whose tenant ID is its handle', () => {
+  test('a CLI that signs the handle as the tenant still runs prepare, issue and status', async () => {
+    const prepared = await signedPost(
+      `/api/trusted/${legacy}/web/migrate/prepare`,
+      PREPARE_DOMAIN,
+      {
+        did: aliceKey.did,
+        org: legacy,
+        repo: 'web',
+        source: { server: source.url, repo: 'acme/web' },
+        at: Date.now(),
+      },
+      aliceKey
+    );
+    expect(prepared.status).toBe(200);
+    const { service } = decodeRecord(
+      new TextEncoder().encode(prepared.text)
+    ) as { service: string };
+    // That CLI names the handle wherever it names a tenant.
+    const old: HubTarget = { org: legacy, tenant: legacy, repo: 'web' };
+    const hub = new HubClient(dev.base, aliceKey);
+    const token = await hub.issue(old, service);
+    expect(await hub.migration(old, token, service).status()).toBeNull();
+  });
+});
+
 test('a name that is no organization is a 404 before any tenant object', async () => {
   const hub = new HubClient(dev.base, aliceKey);
-  expect(await refusedWith(hub.issue('no-such-org', 'web', 'did:key:zX'))).toBe(
-    '404 not_found'
-  );
   expect(
     await refusedWith(
-      hub.migration('no-such-org', 'web', 'thc1.x', 'did:key:zX').status()
+      hub.issue(
+        { org: 'no-such-org', tenant: 'no-such-org', repo: 'web' },
+        'did:key:zX'
+      )
+    )
+  ).toBe('404 not_found');
+  expect(
+    await refusedWith(
+      hub
+        .migration(
+          { org: 'no-such-org', tenant: 'no-such-org', repo: 'web' },
+          'thc1.x',
+          'did:key:zX'
+        )
+        .status()
     )
   ).toBe('404 not_found');
 });
 
 test('an import in progress keeps its source until it is rolled back', async () => {
   const hub = new HubClient(dev.base, aliceKey);
-  await hub.prepare(org, 'pend', { server: source.url, repo: 'acme/web' });
+  await hub.prepare(at('pend'), { server: source.url, repo: 'acme/web' });
   expect(
     await refusedWith(
-      hub.prepare(org, 'pend', { server: 'http://other.test', repo: 'x/y' })
+      hub.prepare(at('pend'), { server: 'http://other.test', repo: 'x/y' })
     )
   ).toBe('409 pending');
   expect(
     await refusedWith(
-      hub.prepare(org, 'pend', { server: source.url, repo: 'acme/web' })
+      hub.prepare(at('pend'), { server: source.url, repo: 'acme/web' })
     )
   ).toBe('ok');
 });
@@ -378,13 +648,13 @@ test('of two machines naming different sources at once, one gets the repository'
     for (const name of ['race1', 'race2', 'race3']) {
       const [mine, theirs] = await Promise.all([
         refusedWith(
-          new HubClient(dev.base, aliceKey).prepare(org, name, {
+          new HubClient(dev.base, aliceKey).prepare(at(name), {
             server: source.url,
             repo: 'acme/web',
           })
         ),
         refusedWith(
-          new HubClient(dev.base, other).prepare(org, name, {
+          new HubClient(dev.base, other).prepare(at(name), {
             server: 'http://other.test',
             repo: 'x/y',
           })
@@ -392,7 +662,7 @@ test('of two machines naming different sources at once, one gets the repository'
       ]);
       expect([mine, theirs].sort()).toEqual(['409 pending', 'ok']);
       const [row] = await sql<{ source_server: string }[]>`
-        select source_server from repository where org = ${org} and name = ${name}`;
+        select source_server from repository where org = ${orgId} and name = ${name}`;
       expect(row?.source_server).toBe(
         mine === 'ok' ? source.url : 'http://other.test'
       );
@@ -409,7 +679,7 @@ test('one admin preparing two repositories at once keeps both grants', async () 
       const names = [`pair${round}a`, `pair${round}b`];
       await Promise.all(
         names.map((name) =>
-          new HubClient(dev.base, aliceKey).prepare(org, name, {
+          new HubClient(dev.base, aliceKey).prepare(at(name), {
             server: source.url,
             repo: 'acme/web',
           })
@@ -417,7 +687,7 @@ test('one admin preparing two repositories at once keeps both grants', async () 
       );
       const [row] = await sql<{ grants: { repo: string }[] }[]>`
         select m.grants from member m join "user" u on u.id = m.user_id
-        where m.org = ${org} and u.email = 'alice@hub.test'`;
+        where m.org = ${orgId} and u.email = 'alice@hub.test'`;
       expect(row?.grants.map((g) => g.repo)).toEqual(
         expect.arrayContaining(names)
       );

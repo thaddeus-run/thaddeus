@@ -32,13 +32,22 @@ function Home(): ReactNode {
               <span className="text-muted">{o.org}</span>
               <span className="flex-1" />
               {o.admin && (
-                <Link
-                  to="/$org/settings/members"
-                  params={{ org: o.org }}
-                  className="text-muted hover:text-ink"
-                >
-                  Members
-                </Link>
+                <>
+                  <Link
+                    to="/$org/settings/members"
+                    params={{ org: o.org }}
+                    className="text-muted hover:text-ink"
+                  >
+                    Members
+                  </Link>
+                  <Link
+                    to="/$org/settings/general"
+                    params={{ org: o.org }}
+                    className="text-muted hover:text-ink"
+                  >
+                    Settings
+                  </Link>
+                </>
               )}
             </div>
             {o.repositories.length === 0 ? (

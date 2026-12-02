@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 
 import { CookieJar, signInByMagicLink } from './support/browser';
 import { type Dev, startDev } from './support/dev';
-import { createOrg, linkKeyByHook, setMember } from './support/hub';
+import { createOrg, linkKeyByHook, setMember, tenantIdOf } from './support/hub';
 import { migrateRepo } from './support/migrate';
 
 let dev: Dev;
@@ -322,8 +322,9 @@ describe('the change page', () => {
 
 describe('after rollback', () => {
   test("every one of the admin's URLs is the standard 404", async () => {
-    const token = await hub.issue(org, 'app', service);
-    await hub.migration(org, 'app', token, service).rollback();
+    const app = { org, tenant: await tenantIdOf(dev, org), repo: 'app' };
+    const token = await hub.issue(app, service);
+    await hub.migration(app, token, service).rollback();
     for (const path of [
       `/api/tree/${org}/app`,
       `/api/raw/${org}/app/src/a.ts`,

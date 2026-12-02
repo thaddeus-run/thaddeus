@@ -19,17 +19,32 @@ import type {
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 
 // The client side of a hub's trusted routes: linking a machine key to a user,
-// and moving a repository into an organization step by step. A hub is any
-// service that speaks this protocol, such as ThadHub; nothing here is
-// specific to one. Every request is signed by the machine's own key. There is
-// no bearer secret: a credential token only works with a fresh proof from the
-// key it was issued to, and each proof is bound to one exact request.
+// learning the tenant ID behind an organization's handle, and moving a
+// repository into an organization step by step. A hub is any service that
+// speaks this protocol, such as ThadHub; nothing here is specific to one.
+// Every request is signed by the machine's own key. There is no bearer
+// secret: a credential token only works with a fresh proof from the key it
+// was issued to, and each proof is bound to one exact request.
+//
+// An organization has two names. Its handle is in every URL and can change.
+// Its tenant ID never changes, and it is what the CLI signs: in the issue
+// request, in every step's action and in the owner's consent. Resolve turns
+// the handle the user typed into both.
+//
+// The routes, all POST:
+//   /api/hub/link/start and /api/hub/link/complete   link this machine's key
+//   /api/trusted/:org/resolve                        the tenant ID and handle
+//   /api/trusted/:org/:repo/migrate/prepare          ready a migration
+//   /api/trusted/:org/issue                          a credential
+//   /api/trusted/:org/:repo/migrate/:step            one signed step
+// where :org is the organization's current handle.
 //
 // The hub computes the same bytes in ee/hub/src/server/signed-request.ts and
 // ee/hub/src/server/link.ts; change them together.
 
 export const REQUEST_DOMAIN = 'thaddeus.hub.request.v1';
 export const PREPARE_DOMAIN = 'thaddeus.hub.prepare.v1';
+export const RESOLVE_DOMAIN = 'thaddeus.hub.resolve.v1';
 export const LINK_DOMAIN = 'thaddeus.hub.link.v1';
 
 const encoder = new TextEncoder();
@@ -84,7 +99,7 @@ export function linkChallenge(deviceCode: string, origin: string): Uint8Array {
   return encoder.encode(`${LINK_DOMAIN}\0${origin}\0${deviceCode}`);
 }
 
-/** Signs a domain-tagged body, as the prepare and link routes expect. */
+/** Signs a domain-tagged body, as the resolve and prepare routes expect. */
 export function signBody(
   key: Identity,
   domain: string,
@@ -127,6 +142,17 @@ export interface Linked {
   // The DID of the hub's trusted service, which every credential request
   // names.
   readonly service?: string;
+}
+
+/**
+ * One repository of an organization on a hub. `org` is the organization's
+ * current handle, which goes in URL paths. `tenant` is its tenant ID, which
+ * goes in everything signed. Both come from `HubClient.resolve`.
+ */
+export interface HubTarget {
+  readonly org: string;
+  readonly tenant: string;
+  readonly repo: string;
 }
 
 const ALL_SCOPES: Scope[] = ['edit', 'execute', 'integrate', 'read', 'review'];
@@ -201,16 +227,51 @@ export class HubClient {
   }
 
   /**
-   * Readies a migration into `org/repo`: the key must be linked to an admin of
-   * the organization. Returns the DID of the service the consent must name.
+   * The tenant ID of the organization with the handle `org`, and the handle
+   * it has now, which differs when `org` is one it used to have. The key must
+   * be linked to a member of the organization.
+   */
+  async resolve(org: string): Promise<{ tenant: string; handle: string }> {
+    const body = encoder.encode(
+      JSON.stringify({ did: this.key.did, org, at: Date.now() })
+    );
+    const res = await this.#post(`/api/trusted/${org}/resolve`, body, {
+      'content-type': 'application/json',
+      'x-thaddeus-signature': signBody(this.key, RESOLVE_DOMAIN, body),
+    });
+    if (!res.ok) throw await refusal(res);
+    const answer = decodeRecord(new Uint8Array(await res.arrayBuffer())) as {
+      tenant?: unknown;
+      handle?: unknown;
+    } | null;
+    if (
+      typeof answer?.tenant !== 'string' ||
+      typeof answer.handle !== 'string'
+    ) {
+      throw new Error('the hub answered resolve without a tenant and handle');
+    }
+    return { tenant: answer.tenant, handle: answer.handle };
+  }
+
+  /**
+   * Readies a migration into the target: the key must be linked to an admin
+   * of the organization. Returns the DID of the service the consent must
+   * name.
    */
   async prepare(
-    org: string,
-    repo: string,
+    target: HubTarget,
     source: { server: string; repo: string }
   ): Promise<string> {
+    const { org, tenant, repo } = target;
     const body = encoder.encode(
-      JSON.stringify({ did: this.key.did, org, repo, source, at: Date.now() })
+      JSON.stringify({
+        did: this.key.did,
+        org,
+        tenant,
+        repo,
+        source,
+        at: Date.now(),
+      })
     );
     const res = await this.#post(
       `/api/trusted/${org}/${repo}/migrate/prepare`,
@@ -230,15 +291,15 @@ export class HubClient {
 
   /** A credential for this key with every scope over the repository. */
   async issue(
-    org: string,
-    repo: string,
+    target: HubTarget,
     service: string,
     ttlMs?: number
   ): Promise<string> {
+    const { org, tenant, repo } = target;
     const grants: Grant[] = [{ repo, scopes: ALL_SCOPES, paths: ['**'] }];
     const request: IssueRequest = {
       service,
-      tenant: org,
+      tenant,
       principal: this.key.did,
       subject: this.key.did,
       kind: 'human',
@@ -257,21 +318,21 @@ export class HubClient {
 
   /** One signed migration step. */
   async step<T>(
-    org: string,
-    repo: string,
+    target: HubTarget,
     token: string,
     step: string,
     scope: Scope,
     body: Uint8Array = new Uint8Array(),
     query: Record<string, string> = {}
   ): Promise<T> {
+    const { org, tenant, repo } = target;
     const search = new URLSearchParams(query).toString();
     const path = `/api/trusted/${org}/${repo}/migrate/${step}${search === '' ? '' : `?${search}`}`;
     // The hub hashes the path and query exactly as it receives them.
     const url = new URL(`${this.url}${path}`);
     const action: Action = {
       scope,
-      tenant: org,
+      tenant,
       repo,
       paths: ['**'],
       digest: await requestDigest('POST', url.pathname + url.search, body),
@@ -285,14 +346,9 @@ export class HubClient {
     return decodeRecord(new Uint8Array(await res.arrayBuffer())) as T;
   }
 
-  /** The steps of one migration into `org/repo` under one credential. */
-  migration(
-    org: string,
-    repo: string,
-    token: string,
-    service: string
-  ): HubMigration {
-    return new HubMigration(this, org, repo, token, service);
+  /** The steps of one migration into the target under one credential. */
+  migration(target: HubTarget, token: string, service: string): HubMigration {
+    return new HubMigration(this, target, token, service);
   }
 }
 
@@ -300,20 +356,17 @@ export class HubClient {
 export class HubMigration implements MigrationTarget {
   readonly service: string;
   readonly #client: HubClient;
-  readonly #org: string;
-  readonly #repo: string;
+  readonly #target: HubTarget;
   readonly #token: string;
 
   constructor(
     client: HubClient,
-    org: string,
-    repo: string,
+    target: HubTarget,
     token: string,
     service: string
   ) {
     this.#client = client;
-    this.#org = org;
-    this.#repo = repo;
+    this.#target = target;
     this.#token = token;
     this.service = service;
   }
@@ -325,8 +378,7 @@ export class HubMigration implements MigrationTarget {
     query?: Record<string, string>
   ): Promise<T> {
     return this.#client.step<T>(
-      this.#org,
-      this.#repo,
+      this.#target,
       this.#token,
       step,
       scope,

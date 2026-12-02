@@ -7,7 +7,7 @@ import { authorizeWeb } from './authorize';
 import { db, hubEnv } from './context';
 import { repositories } from './db/schema';
 import { HubError, notFound } from './errors';
-import { membership } from './orgs';
+import { membershipOrMoved } from './orgs';
 import type { User, WebSession } from './session';
 
 // Reading a migrated repository through the tenant object, for the file and
@@ -32,36 +32,40 @@ function value<T>(outcome: Outcome<T>): T {
 }
 
 // The member's read patterns in one repository of a cut-over, not withdrawn
-// repository, or the shared 404.
+// repository, with the organization's tenant ID, or the shared 404. Under a
+// handle the organization has left, a member gets OrgMoved.
 async function readPatterns(
   signedIn: SignedIn,
-  org: string,
+  handle: string,
   repo: string
-): Promise<string[]> {
+): Promise<{ orgId: string; patterns: string[] }> {
+  const mine = await membershipOrMoved(handle, signedIn.user.id);
+  if (mine === null) throw notFound();
   const [row] = await db()
     .select()
     .from(repositories)
-    .where(and(eq(repositories.org, org), eq(repositories.name, repo)));
+    .where(and(eq(repositories.orgId, mine.id), eq(repositories.name, repo)));
   if (row === undefined || row.cutoverAt === null || row.withdrawnAt !== null)
     throw notFound();
-  const mine = await membership(org, signedIn.user.id);
-  if (mine === null) throw notFound();
   const patterns = mine.grants
     .filter((g: Grant) => g.repo === repo && g.scopes.includes('read'))
     .flatMap((g) => g.paths);
   if (patterns.length === 0) throw notFound();
-  return patterns.includes('**') ? ['**'] : [...new Set(patterns)].sort();
+  return {
+    orgId: mine.id,
+    patterns: patterns.includes('**') ? ['**'] : [...new Set(patterns)].sort(),
+  };
 }
 
 async function signedRead(
   signedIn: SignedIn,
-  org: string,
+  handle: string,
   repo: string,
   paths: string[]
 ) {
   const action: Omit<Action, 'tenant'> = { scope: 'read', repo, paths };
   try {
-    return await authorizeWeb(signedIn, org, action);
+    return await authorizeWeb(signedIn, handle, action);
   } catch (error) {
     if (error instanceof HubError) throw error;
     throw notFound();
@@ -71,26 +75,26 @@ async function signedRead(
 /** The files the viewer may read at the repository's current head. */
 export async function listTree(
   signedIn: SignedIn,
-  org: string,
+  handle: string,
   repo: string
 ): Promise<Entry[]> {
-  const patterns = await readPatterns(signedIn, org, repo);
-  const signed = await signedRead(signedIn, org, repo, patterns);
-  return value(await tenantOf(hubEnv(), org).tree(signed, VIEW));
+  const { orgId, patterns } = await readPatterns(signedIn, handle, repo);
+  const signed = await signedRead(signedIn, handle, repo, patterns);
+  return value(await tenantOf(hubEnv(), orgId).tree(signed, VIEW));
 }
 
 /** One file at the current head, if the viewer may read it. */
 export async function readFile(
   signedIn: SignedIn,
-  org: string,
+  handle: string,
   repo: string,
   path: string
 ): Promise<Uint8Array> {
-  await readPatterns(signedIn, org, repo);
+  const { orgId } = await readPatterns(signedIn, handle, repo);
   if (!isPath(path)) throw notFound();
-  const signed = await signedRead(signedIn, org, repo, [path]);
+  const signed = await signedRead(signedIn, handle, repo, [path]);
   return new Uint8Array(
-    value(await tenantOf(hubEnv(), org).read(signed, VIEW, path))
+    value(await tenantOf(hubEnv(), orgId).read(signed, VIEW, path))
   );
 }
 
@@ -116,12 +120,12 @@ export interface VersionSummary {
  */
 export async function listVersions(
   signedIn: SignedIn,
-  org: string,
+  handle: string,
   repo: string
 ): Promise<VersionSummary[]> {
-  const patterns = await readPatterns(signedIn, org, repo);
-  const signed = await signedRead(signedIn, org, repo, patterns);
-  const all = value(await tenantOf(hubEnv(), org).versions(signed, VIEW));
+  const { orgId, patterns } = await readPatterns(signedIn, handle, repo);
+  const signed = await signedRead(signedIn, handle, repo, patterns);
+  const all = value(await tenantOf(hubEnv(), orgId).versions(signed, VIEW));
   return all
     .filter((v) => v.version > 0)
     .map((v) => ({ version: v.version, at: v.at }))
@@ -158,18 +162,18 @@ export interface ChangePage {
  */
 export async function loadChange(
   signedIn: SignedIn,
-  org: string,
+  handle: string,
   repo: string,
   versionText: string,
   page = 0
 ): Promise<ChangePage> {
   if (!/^[1-9][0-9]{0,8}$/.test(versionText)) throw notFound();
   const version = Number(versionText);
-  const patterns = await readPatterns(signedIn, org, repo);
-  const tenant = tenantOf(hubEnv(), org);
+  const { orgId, patterns } = await readPatterns(signedIn, handle, repo);
+  const tenant = tenantOf(hubEnv(), orgId);
   const changes = value(
     await tenant.changes(
-      await signedRead(signedIn, org, repo, patterns),
+      await signedRead(signedIn, handle, repo, patterns),
       VIEW,
       version
     )
@@ -197,7 +201,7 @@ export async function loadChange(
       if (wanted.length === 0) return found;
       const files = value(
         await tenant.readAt(
-          await signedRead(signedIn, org, repo, wanted),
+          await signedRead(signedIn, handle, repo, wanted),
           VIEW,
           at,
           wanted
@@ -247,18 +251,18 @@ export async function loadChange(
 /** The repository's settings for its admins: where it came from and its state. */
 export async function repoSettings(
   signedIn: SignedIn,
-  org: string,
+  handle: string,
   repo: string
 ) {
-  const mine = await membership(org, signedIn.user.id);
+  const mine = await membershipOrMoved(handle, signedIn.user.id);
   if (mine === null || !mine.admin) throw notFound();
   const [row] = await db()
     .select()
     .from(repositories)
-    .where(and(eq(repositories.org, org), eq(repositories.name, repo)));
+    .where(and(eq(repositories.orgId, mine.id), eq(repositories.name, repo)));
   if (row === undefined) throw notFound();
   return {
-    org,
+    org: mine.org,
     repo,
     sourceServer: row.sourceServer,
     sourceRepo: row.sourceRepo,

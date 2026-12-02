@@ -37,7 +37,7 @@ function NewOrg(): ReactNode {
         <input
           id="handle"
           required
-          pattern="[a-z0-9][a-z0-9-]{0,38}"
+          pattern="[a-z0-9][a-z0-9\-]{0,38}"
           value={handle}
           onChange={(e) => setHandle(e.target.value)}
           className="border-rule bg-surface focus:border-accent border px-3 py-2 outline-none"

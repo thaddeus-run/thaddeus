@@ -29,11 +29,12 @@ const RENEW_MS = 30 * 1000;
  */
 export async function authorizeWeb(
   signedIn: { readonly user: User; readonly session: WebSession },
-  org: string,
+  handle: string,
   action: Omit<Action, 'tenant'>
 ): Promise<Signed> {
-  const mine = await membership(org, signedIn.user.id);
+  const mine = await membership(handle, signedIn.user.id);
   if (mine === null || mine.grants.length === 0) throw notFound();
+  const orgId = mine.id;
   const key = await webKeyOf(signedIn.user.id);
   const now = Date.now();
   const [held] = await db()
@@ -42,7 +43,7 @@ export async function authorizeWeb(
     .where(
       and(
         eq(sessionCredentials.sessionId, signedIn.session.id),
-        eq(sessionCredentials.org, org)
+        eq(sessionCredentials.orgId, orgId)
       )
     );
   let token = held?.token;
@@ -51,12 +52,12 @@ export async function authorizeWeb(
     held === undefined ||
     held.expiresAt.getTime() - RENEW_MS <= now
   ) {
-    const tenant = tenantOf(hubEnv(), org);
+    const tenant = tenantOf(hubEnv(), orgId);
     const ttlMs = signedIn.session.expiresAt.getTime() - now;
     if (ttlMs <= RENEW_MS) throw notFound();
     const request: IssueRequest = {
       service: await tenant.did(),
-      tenant: org,
+      tenant: orgId,
       principal: key.did,
       subject: key.did,
       kind: 'human',
@@ -77,13 +78,13 @@ export async function authorizeWeb(
     const expiresAt = new Date(outcome.value.claims.expiresAt);
     await db()
       .insert(sessionCredentials)
-      .values({ sessionId: signedIn.session.id, org, token, expiresAt })
+      .values({ sessionId: signedIn.session.id, orgId, token, expiresAt })
       .onConflictDoUpdate({
-        target: [sessionCredentials.sessionId, sessionCredentials.org],
+        target: [sessionCredentials.sessionId, sessionCredentials.orgId],
         set: { token, expiresAt },
       });
   }
-  const full: Action = { ...action, tenant: org };
+  const full: Action = { ...action, tenant: orgId };
   return { token, action: full, proof: proveAction(key, token, full) };
 }
 
@@ -104,10 +105,10 @@ export async function revokeSessionCredentials(
   if (held.length === 0) return;
   const key = await webKeyOf(userId);
   for (const row of held) {
-    const tenant = tenantOf(hubEnv(), row.org);
+    const tenant = tenantOf(hubEnv(), row.orgId);
     const request = {
       service: await tenant.did(),
-      tenant: row.org,
+      tenant: row.orgId,
       actor: key.did,
       target: { credential: row.token },
     };
@@ -130,7 +131,7 @@ export async function revokeSessionCredentials(
  * next request issues one with the member's current grants.
  */
 export async function forgetOrgCredentials(
-  org: string,
+  orgId: string,
   sessionIds: readonly string[]
 ): Promise<void> {
   for (const sessionId of sessionIds) {
@@ -139,7 +140,7 @@ export async function forgetOrgCredentials(
       .where(
         and(
           eq(sessionCredentials.sessionId, sessionId),
-          eq(sessionCredentials.org, org)
+          eq(sessionCredentials.orgId, orgId)
         )
       );
   }

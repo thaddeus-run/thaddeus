@@ -19,7 +19,12 @@ import { join } from 'node:path';
 import { parseArgs, type ParseArgsConfig } from 'node:util';
 
 import { cliConfigDir, isServerUrl } from './config';
-import { HubClient, HubRefusal, type Linked } from './hub-client';
+import {
+  HubClient,
+  HubRefusal,
+  type HubTarget,
+  type Linked,
+} from './hub-client';
 import { loadIdentity } from './identity';
 import { abortableSleep, type WatchSleep } from './watch';
 
@@ -213,6 +218,20 @@ function knownService(env: HubEnv, login: HubLogin): string | null {
   return null;
 }
 
+// The organization behind the handle the user typed, as the hub knows it
+// now: its tenant ID, which every signed request names, and its current
+// handle, which every URL uses. A handle the organization no longer has is
+// named once, before anything else the command prints.
+async function resolveTarget(
+  env: HubEnv,
+  hub: HubClient,
+  typed: { org: string; repo: string }
+): Promise<HubTarget> {
+  const { tenant, handle } = await hub.resolve(typed.org);
+  if (handle !== typed.org) env.out(`${typed.org} is now ${handle}`);
+  return { org: handle, tenant, repo: typed.repo };
+}
+
 /** Runs `thaddeus hub <action> ...` and returns the exit code. */
 export async function runHub(
   args: readonly string[],
@@ -387,7 +406,7 @@ async function migrate(
   const session = signedIn(env);
   if (session === null) return 1;
   const { login: saved, identity, hub } = session;
-  const { org, repo } = target;
+  const resolved = await resolveTarget(env, hub, target);
 
   const source = await Source.read(
     new Client(server, identity, env.fetchImpl),
@@ -401,14 +420,18 @@ async function migrate(
     );
     return 1;
   }
-  const service = await hub.prepare(org, repo, {
+  const service = await hub.prepare(resolved, {
     server,
     repo: sourceRepo,
   });
   if (service !== saved.service) saveHubLogin(env.home, { ...saved, service });
-  const token = await hub.issue(org, repo, service);
-  const migration = hub.migration(org, repo, token, service);
-  const consent = source.consent(identity, { service, tenant: org, repo });
+  const token = await hub.issue(resolved, service);
+  const migration = hub.migration(resolved, token, service);
+  const consent = source.consent(identity, {
+    service,
+    tenant: resolved.tenant,
+    repo: resolved.repo,
+  });
   const begun = await migration.begin(consent, source.evidence);
   progress.resumable = true;
   if (begun.missing < begun.files) {
@@ -463,9 +486,10 @@ async function status(args: readonly string[], env: HubEnv): Promise<number> {
   if (session === null) return 1;
   const service = knownService(env, session.login);
   if (service === null) return 1;
-  const { org, repo } = target;
-  const token = await session.hub.issue(org, repo, service);
-  const state = await session.hub.migration(org, repo, token, service).status();
+  const resolved = await resolveTarget(env, session.hub, target);
+  const { org, repo } = resolved;
+  const token = await session.hub.issue(resolved, service);
+  const state = await session.hub.migration(resolved, token, service).status();
   env.out(
     state === null
       ? `${org}/${repo}: no migration`
@@ -487,7 +511,8 @@ async function rollback(args: readonly string[], env: HubEnv): Promise<number> {
   if (session === null) return 1;
   const service = knownService(env, session.login);
   if (service === null) return 1;
-  const { org, repo } = target;
+  const resolved = await resolveTarget(env, session.hub, target);
+  const { org, repo } = resolved;
   if (parsed.values.yes !== true) {
     const question = `Withdraw ${org}/${repo} from ${session.login.url}? The keyless source stays as it is. [y/N] `;
     let answer: string;
@@ -502,8 +527,8 @@ async function rollback(args: readonly string[], env: HubEnv): Promise<number> {
       return 1;
     }
   }
-  const token = await session.hub.issue(org, repo, service);
-  await session.hub.migration(org, repo, token, service).rollback();
+  const token = await session.hub.issue(resolved, service);
+  await session.hub.migration(resolved, token, service).rollback();
   env.out(
     `withdrew ${org}/${repo} from ${session.login.url}; the keyless source is the only copy again`
   );

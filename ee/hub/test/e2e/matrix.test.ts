@@ -27,7 +27,7 @@ import {
   signInByMagicLink,
 } from '../support/browser';
 import { type Dev, startDev } from '../support/dev';
-import { createOrg, setMember, userIdOf } from '../support/hub';
+import { createOrg, setMember, tenantIdOf, userIdOf } from '../support/hub';
 import { freePort } from '../support/ports';
 import { ageSession, HOUR, MINUTE } from '../support/time';
 
@@ -414,11 +414,15 @@ describe('THA-54 verification matrix', () => {
     const service = JSON.parse(
       readFileSync(join(aliceHome, '.config', 'thaddeus', 'hub.json'), 'utf8')
     ).service as string;
-    const token = await hub.issue(orgA, 'web', service);
+    const orgAId = await tenantIdOf(dev, orgA);
+    const token = await hub.issue(
+      { org: orgA, tenant: orgAId, repo: 'web' },
+      service
+    );
     const path = `/api/trusted/${orgA}/web/migrate/status`;
     const action = {
       scope: 'read' as const,
-      tenant: orgA,
+      tenant: orgAId,
       repo: 'web',
       paths: ['**'],
       digest: await requestDigest('POST', path, new Uint8Array()),
@@ -436,7 +440,9 @@ describe('THA-54 verification matrix', () => {
     ).toBe(200);
 
     await dev.restart();
-    await fetch(`${dev.base}/__test/tenant/${orgA}/evict`, { method: 'POST' });
+    await fetch(`${dev.base}/__test/tenant/${orgAId}/evict`, {
+      method: 'POST',
+    });
 
     expect((await alice.fetch('/api/me')).status).toBe(200);
     expect((await raw(alice, orgA, 'src/main.ts')).status).toBe(200);
@@ -483,7 +489,9 @@ describe('THA-54 verification matrix', () => {
     ).toBe(204);
     const first = await cli(aliceHome, ['hub', 'status', `${orgA}/web`]);
     expect(first.code).toBe(1);
-    expect(first.err).toContain('not_a_member');
+    // The CLI resolves the handle first, and resolve refuses a key that is
+    // no longer linked before it looks at any organization.
+    expect(first.err).toContain('not_linked');
     const second = await cli(alice2Home, ['hub', 'status', `${orgA}/web`]);
     expect(second.code, second.err).toBe(0);
     show('case 10 first machine', first.err);

@@ -1,9 +1,9 @@
-import { notFound } from '@tanstack/react-router';
+import { type AnyRedirect, notFound, redirect } from '@tanstack/react-router';
 import { createServerFn } from '@tanstack/react-start';
 
-import { HubError } from './errors';
+import { HubError, OrgMoved } from './errors';
 import { listLinkedKeys, pendingLink } from './link';
-import { listMembers, myOrganizations } from './orgs';
+import { listMembers, myOrganizations, orgSettings } from './orgs';
 import {
   INLINE_TEXT,
   isBinary,
@@ -17,6 +17,13 @@ import { listWebSessions, webSession } from './session';
 
 // Server functions the pages call. Each runs in the Worker, inside the
 // request that asked, so it sees that request's cookie.
+
+// How a page redirects from an old handle: permanently, like the API's 308,
+// and never kept by a cache, since only a member is sent on.
+const MOVED = {
+  statusCode: 308,
+  headers: { 'cache-control': 'private, no-store' },
+};
 
 /** The signed-in user, or null. */
 export const getMe = createServerFn({ method: 'GET' }).handler(async () => {
@@ -43,16 +50,32 @@ export const getOrgs = createServerFn({ method: 'GET' }).handler(async () => {
 /** An organization's members, for its admins; anyone else gets a 404. */
 export const getMembers = createServerFn({ method: 'GET' })
   .validator((org: string) => org)
-  .handler(async ({ data: org }) => {
-    const found = await webSession();
-    if (found === null) throw notFound();
-    try {
-      return await listMembers(found.user.id, org);
-    } catch (error) {
-      if (error instanceof HubError && error.status === 404) throw notFound();
-      throw error;
-    }
-  });
+  .handler(async ({ data: org }) =>
+    asPage(
+      (signedIn) => listMembers(signedIn.user.id, org),
+      (handle) =>
+        redirect({
+          to: '/$org/settings/members',
+          params: { org: handle },
+          ...MOVED,
+        })
+    )
+  );
+
+/** An organization's handle and name, for its admins; anyone else gets a 404. */
+export const getOrgSettings = createServerFn({ method: 'GET' })
+  .validator((org: string) => org)
+  .handler(async ({ data: org }) =>
+    asPage(
+      (signedIn) => orgSettings(signedIn.user.id, org),
+      (handle) =>
+        redirect({
+          to: '/$org/settings/general',
+          params: { org: handle },
+          ...MOVED,
+        })
+    )
+  );
 
 /** The live link request behind a user code, for the approve page. */
 export const getPendingLink = createServerFn({ method: 'GET' })
@@ -72,17 +95,21 @@ export const getLinkedKeys = createServerFn({ method: 'GET' }).handler(
 );
 
 // Runs a page loader for a signed-in viewer and turns the shared 404 into the
-// router's not-found page.
+// router's not-found page. A member who opened the page under a handle their
+// organization has left is sent to the redirect `moved` builds from the
+// current handle: the same page under it.
 async function asPage<T>(
   run: (
     signedIn: NonNullable<Awaited<ReturnType<typeof webSession>>>
-  ) => Promise<T>
+  ) => Promise<T>,
+  moved: (handle: string) => AnyRedirect
 ): Promise<T> {
   const found = await webSession();
   if (found === null) throw notFound();
   try {
     return await run(found);
   } catch (error) {
+    if (error instanceof OrgMoved) throw moved(error.handle);
     if (error instanceof HubError && error.status === 404) throw notFound();
     throw error;
   }
@@ -96,46 +123,68 @@ async function asPage<T>(
 export const getTreePage = createServerFn({ method: 'GET' })
   .validator((input: { org: string; repo: string; path: string }) => input)
   .handler(async ({ data }) =>
-    asPage(async (signedIn) => {
-      const entries = await listTree(signedIn, data.org, data.repo);
-      const paths = entries.map((e) => e.path);
-      if (data.path === '') return { paths, file: null };
-      if (!paths.includes(data.path)) {
-        // A directory shows the tree; anything else is the shared 404.
-        if (paths.some((p) => p.startsWith(`${data.path}/`)))
-          return { paths, file: null };
-        throw new HubError(404, 'not_found', 'not found');
-      }
-      const bytes = await readFile(signedIn, data.org, data.repo, data.path);
-      const binary = isBinary(bytes);
-      return {
-        paths,
-        file: {
-          path: data.path,
-          size: bytes.byteLength,
-          binary,
-          text:
-            binary || bytes.byteLength > INLINE_TEXT
-              ? null
-              : new TextDecoder().decode(bytes),
-        },
-      };
-    })
+    asPage(
+      async (signedIn) => {
+        const entries = await listTree(signedIn, data.org, data.repo);
+        const paths = entries.map((e) => e.path);
+        if (data.path === '') return { paths, file: null };
+        if (!paths.includes(data.path)) {
+          // A directory shows the tree; anything else is the shared 404.
+          if (paths.some((p) => p.startsWith(`${data.path}/`)))
+            return { paths, file: null };
+          throw new HubError(404, 'not_found', 'not found');
+        }
+        const bytes = await readFile(signedIn, data.org, data.repo, data.path);
+        const binary = isBinary(bytes);
+        return {
+          paths,
+          file: {
+            path: data.path,
+            size: bytes.byteLength,
+            binary,
+            text:
+              binary || bytes.byteLength > INLINE_TEXT
+                ? null
+                : new TextDecoder().decode(bytes),
+          },
+        };
+      },
+      (handle) =>
+        redirect({
+          to: '/$org/$repo/tree/$',
+          params: { org: handle, repo: data.repo, _splat: data.path },
+          ...MOVED,
+        })
+    )
   );
 
 /** The repository's versions, newest first. */
 export const getVersions = createServerFn({ method: 'GET' })
   .validator((input: { org: string; repo: string }) => input)
   .handler(async ({ data }) =>
-    asPage((signedIn) => listVersions(signedIn, data.org, data.repo))
+    asPage(
+      (signedIn) => listVersions(signedIn, data.org, data.repo),
+      (handle) =>
+        redirect({
+          to: '/$org/$repo/changes',
+          params: { org: handle, repo: data.repo },
+          ...MOVED,
+        })
+    )
   );
 
 /** One version's changes and the first page of their text. */
 export const getChange = createServerFn({ method: 'GET' })
   .validator((input: { org: string; repo: string; version: string }) => input)
   .handler(async ({ data }) =>
-    asPage((signedIn) =>
-      loadChange(signedIn, data.org, data.repo, data.version, 0)
+    asPage(
+      (signedIn) => loadChange(signedIn, data.org, data.repo, data.version, 0),
+      (handle) =>
+        redirect({
+          to: '/$org/$repo/changes/$version',
+          params: { org: handle, repo: data.repo, version: data.version },
+          ...MOVED,
+        })
     )
   );
 
@@ -143,5 +192,13 @@ export const getChange = createServerFn({ method: 'GET' })
 export const getRepoSettings = createServerFn({ method: 'GET' })
   .validator((input: { org: string; repo: string }) => input)
   .handler(async ({ data }) =>
-    asPage((signedIn) => repoSettings(signedIn, data.org, data.repo))
+    asPage(
+      (signedIn) => repoSettings(signedIn, data.org, data.repo),
+      (handle) =>
+        redirect({
+          to: '/$org/$repo/settings',
+          params: { org: handle, repo: data.repo },
+          ...MOVED,
+        })
+    )
   );

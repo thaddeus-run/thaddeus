@@ -25,15 +25,18 @@ import { Route as ApiOrgsIndexRouteImport } from './routes/api/orgs/index'
 import { Route as ApiSessionsIndexRouteImport } from './routes/api/sessions/index'
 import { Route as AppOrgRepoIndexRouteImport } from './routes/_app/$org/$repo/index'
 import { Route as AppOrgRepoSettingsRouteImport } from './routes/_app/$org/$repo/settings'
+import { Route as AppOrgSettingsGeneralRouteImport } from './routes/_app/$org/settings/general'
 import { Route as AppOrgSettingsMembersRouteImport } from './routes/_app/$org/settings/members'
 import { Route as ApiHubLinkApproveRouteImport } from './routes/api/hub/link/approve'
 import { Route as ApiHubLinkCompleteRouteImport } from './routes/api/hub/link/complete'
 import { Route as ApiHubLinkStartRouteImport } from './routes/api/hub/link/start'
 import { Route as ApiKeysDidRemoveRouteImport } from './routes/api/keys/$did.remove'
 import { Route as ApiOrgsOrgMembersRouteImport } from './routes/api/orgs/$org/members'
+import { Route as ApiOrgsOrgRenameRouteImport } from './routes/api/orgs/$org/rename'
 import { Route as ApiSessionsIdRevokeRouteImport } from './routes/api/sessions/$id.revoke'
 import { Route as ApiTreeOrgRepoRouteImport } from './routes/api/tree/$org/$repo'
 import { Route as ApiTrustedOrgIssueRouteImport } from './routes/api/trusted/$org/issue'
+import { Route as ApiTrustedOrgResolveRouteImport } from './routes/api/trusted/$org/resolve'
 import { Route as ApiVersionsOrgRepoRouteImport } from './routes/api/versions/$org/$repo'
 import { Route as AppOrgRepoChangesIndexRouteImport } from './routes/_app/$org/$repo/changes.index'
 import { Route as AppOrgRepoChangesVersionRouteImport } from './routes/_app/$org/$repo/changes.$version'
@@ -122,6 +125,11 @@ const AppOrgRepoSettingsRoute = AppOrgRepoSettingsRouteImport.update({
   path: '/$org/$repo/settings',
   getParentRoute: () => AppRoute,
 } as any)
+const AppOrgSettingsGeneralRoute = AppOrgSettingsGeneralRouteImport.update({
+  id: '/$org/settings/general',
+  path: '/$org/settings/general',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppOrgSettingsMembersRoute = AppOrgSettingsMembersRouteImport.update({
   id: '/$org/settings/members',
   path: '/$org/settings/members',
@@ -152,6 +160,11 @@ const ApiOrgsOrgMembersRoute = ApiOrgsOrgMembersRouteImport.update({
   path: '/api/orgs/$org/members',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiOrgsOrgRenameRoute = ApiOrgsOrgRenameRouteImport.update({
+  id: '/api/orgs/$org/rename',
+  path: '/api/orgs/$org/rename',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiSessionsIdRevokeRoute = ApiSessionsIdRevokeRouteImport.update({
   id: '/api/sessions/$id/revoke',
   path: '/api/sessions/$id/revoke',
@@ -165,6 +178,11 @@ const ApiTreeOrgRepoRoute = ApiTreeOrgRepoRouteImport.update({
 const ApiTrustedOrgIssueRoute = ApiTrustedOrgIssueRouteImport.update({
   id: '/api/trusted/$org/issue',
   path: '/api/trusted/$org/issue',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiTrustedOrgResolveRoute = ApiTrustedOrgResolveRouteImport.update({
+  id: '/api/trusted/$org/resolve',
+  path: '/api/trusted/$org/resolve',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiVersionsOrgRepoRoute = ApiVersionsOrgRepoRouteImport.update({
@@ -227,15 +245,18 @@ export interface FileRoutesByFullPath {
   '/api/orgs/': typeof ApiOrgsIndexRoute
   '/api/sessions/': typeof ApiSessionsIndexRoute
   '/$org/$repo/settings': typeof AppOrgRepoSettingsRoute
+  '/$org/settings/general': typeof AppOrgSettingsGeneralRoute
   '/$org/settings/members': typeof AppOrgSettingsMembersRoute
   '/api/hub/link/approve': typeof ApiHubLinkApproveRoute
   '/api/hub/link/complete': typeof ApiHubLinkCompleteRoute
   '/api/hub/link/start': typeof ApiHubLinkStartRoute
   '/api/keys/$did/remove': typeof ApiKeysDidRemoveRoute
   '/api/orgs/$org/members': typeof ApiOrgsOrgMembersRouteWithChildren
+  '/api/orgs/$org/rename': typeof ApiOrgsOrgRenameRoute
   '/api/sessions/$id/revoke': typeof ApiSessionsIdRevokeRoute
   '/api/tree/$org/$repo': typeof ApiTreeOrgRepoRoute
   '/api/trusted/$org/issue': typeof ApiTrustedOrgIssueRoute
+  '/api/trusted/$org/resolve': typeof ApiTrustedOrgResolveRoute
   '/api/versions/$org/$repo': typeof ApiVersionsOrgRepoRoute
   '/$org/$repo/': typeof AppOrgRepoIndexRoute
   '/$org/$repo/changes/$version': typeof AppOrgRepoChangesVersionRoute
@@ -261,15 +282,18 @@ export interface FileRoutesByTo {
   '/api/orgs': typeof ApiOrgsIndexRoute
   '/api/sessions': typeof ApiSessionsIndexRoute
   '/$org/$repo/settings': typeof AppOrgRepoSettingsRoute
+  '/$org/settings/general': typeof AppOrgSettingsGeneralRoute
   '/$org/settings/members': typeof AppOrgSettingsMembersRoute
   '/api/hub/link/approve': typeof ApiHubLinkApproveRoute
   '/api/hub/link/complete': typeof ApiHubLinkCompleteRoute
   '/api/hub/link/start': typeof ApiHubLinkStartRoute
   '/api/keys/$did/remove': typeof ApiKeysDidRemoveRoute
   '/api/orgs/$org/members': typeof ApiOrgsOrgMembersRouteWithChildren
+  '/api/orgs/$org/rename': typeof ApiOrgsOrgRenameRoute
   '/api/sessions/$id/revoke': typeof ApiSessionsIdRevokeRoute
   '/api/tree/$org/$repo': typeof ApiTreeOrgRepoRoute
   '/api/trusted/$org/issue': typeof ApiTrustedOrgIssueRoute
+  '/api/trusted/$org/resolve': typeof ApiTrustedOrgResolveRoute
   '/api/versions/$org/$repo': typeof ApiVersionsOrgRepoRoute
   '/$org/$repo': typeof AppOrgRepoIndexRoute
   '/$org/$repo/changes/$version': typeof AppOrgRepoChangesVersionRoute
@@ -297,15 +321,18 @@ export interface FileRoutesById {
   '/api/orgs/': typeof ApiOrgsIndexRoute
   '/api/sessions/': typeof ApiSessionsIndexRoute
   '/_app/$org/$repo/settings': typeof AppOrgRepoSettingsRoute
+  '/_app/$org/settings/general': typeof AppOrgSettingsGeneralRoute
   '/_app/$org/settings/members': typeof AppOrgSettingsMembersRoute
   '/api/hub/link/approve': typeof ApiHubLinkApproveRoute
   '/api/hub/link/complete': typeof ApiHubLinkCompleteRoute
   '/api/hub/link/start': typeof ApiHubLinkStartRoute
   '/api/keys/$did/remove': typeof ApiKeysDidRemoveRoute
   '/api/orgs/$org/members': typeof ApiOrgsOrgMembersRouteWithChildren
+  '/api/orgs/$org/rename': typeof ApiOrgsOrgRenameRoute
   '/api/sessions/$id/revoke': typeof ApiSessionsIdRevokeRoute
   '/api/tree/$org/$repo': typeof ApiTreeOrgRepoRoute
   '/api/trusted/$org/issue': typeof ApiTrustedOrgIssueRoute
+  '/api/trusted/$org/resolve': typeof ApiTrustedOrgResolveRoute
   '/api/versions/$org/$repo': typeof ApiVersionsOrgRepoRoute
   '/_app/$org/$repo/': typeof AppOrgRepoIndexRoute
   '/_app/$org/$repo/changes/$version': typeof AppOrgRepoChangesVersionRoute
@@ -333,15 +360,18 @@ export interface FileRouteTypes {
     | '/api/orgs/'
     | '/api/sessions/'
     | '/$org/$repo/settings'
+    | '/$org/settings/general'
     | '/$org/settings/members'
     | '/api/hub/link/approve'
     | '/api/hub/link/complete'
     | '/api/hub/link/start'
     | '/api/keys/$did/remove'
     | '/api/orgs/$org/members'
+    | '/api/orgs/$org/rename'
     | '/api/sessions/$id/revoke'
     | '/api/tree/$org/$repo'
     | '/api/trusted/$org/issue'
+    | '/api/trusted/$org/resolve'
     | '/api/versions/$org/$repo'
     | '/$org/$repo/'
     | '/$org/$repo/changes/$version'
@@ -367,15 +397,18 @@ export interface FileRouteTypes {
     | '/api/orgs'
     | '/api/sessions'
     | '/$org/$repo/settings'
+    | '/$org/settings/general'
     | '/$org/settings/members'
     | '/api/hub/link/approve'
     | '/api/hub/link/complete'
     | '/api/hub/link/start'
     | '/api/keys/$did/remove'
     | '/api/orgs/$org/members'
+    | '/api/orgs/$org/rename'
     | '/api/sessions/$id/revoke'
     | '/api/tree/$org/$repo'
     | '/api/trusted/$org/issue'
+    | '/api/trusted/$org/resolve'
     | '/api/versions/$org/$repo'
     | '/$org/$repo'
     | '/$org/$repo/changes/$version'
@@ -402,15 +435,18 @@ export interface FileRouteTypes {
     | '/api/orgs/'
     | '/api/sessions/'
     | '/_app/$org/$repo/settings'
+    | '/_app/$org/settings/general'
     | '/_app/$org/settings/members'
     | '/api/hub/link/approve'
     | '/api/hub/link/complete'
     | '/api/hub/link/start'
     | '/api/keys/$did/remove'
     | '/api/orgs/$org/members'
+    | '/api/orgs/$org/rename'
     | '/api/sessions/$id/revoke'
     | '/api/tree/$org/$repo'
     | '/api/trusted/$org/issue'
+    | '/api/trusted/$org/resolve'
     | '/api/versions/$org/$repo'
     | '/_app/$org/$repo/'
     | '/_app/$org/$repo/changes/$version'
@@ -437,9 +473,11 @@ export interface RootRouteChildren {
   ApiHubLinkStartRoute: typeof ApiHubLinkStartRoute
   ApiKeysDidRemoveRoute: typeof ApiKeysDidRemoveRoute
   ApiOrgsOrgMembersRoute: typeof ApiOrgsOrgMembersRouteWithChildren
+  ApiOrgsOrgRenameRoute: typeof ApiOrgsOrgRenameRoute
   ApiSessionsIdRevokeRoute: typeof ApiSessionsIdRevokeRoute
   ApiTreeOrgRepoRoute: typeof ApiTreeOrgRepoRoute
   ApiTrustedOrgIssueRoute: typeof ApiTrustedOrgIssueRoute
+  ApiTrustedOrgResolveRoute: typeof ApiTrustedOrgResolveRoute
   ApiVersionsOrgRepoRoute: typeof ApiVersionsOrgRepoRoute
   ApiChangesOrgRepoVersionRoute: typeof ApiChangesOrgRepoVersionRoute
   ApiRawOrgRepoSplatRoute: typeof ApiRawOrgRepoSplatRoute
@@ -560,6 +598,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppOrgRepoSettingsRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/$org/settings/general': {
+      id: '/_app/$org/settings/general'
+      path: '/$org/settings/general'
+      fullPath: '/$org/settings/general'
+      preLoaderRoute: typeof AppOrgSettingsGeneralRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/$org/settings/members': {
       id: '/_app/$org/settings/members'
       path: '/$org/settings/members'
@@ -602,6 +647,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiOrgsOrgMembersRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/orgs/$org/rename': {
+      id: '/api/orgs/$org/rename'
+      path: '/api/orgs/$org/rename'
+      fullPath: '/api/orgs/$org/rename'
+      preLoaderRoute: typeof ApiOrgsOrgRenameRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/sessions/$id/revoke': {
       id: '/api/sessions/$id/revoke'
       path: '/api/sessions/$id/revoke'
@@ -621,6 +673,13 @@ declare module '@tanstack/react-router' {
       path: '/api/trusted/$org/issue'
       fullPath: '/api/trusted/$org/issue'
       preLoaderRoute: typeof ApiTrustedOrgIssueRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/trusted/$org/resolve': {
+      id: '/api/trusted/$org/resolve'
+      path: '/api/trusted/$org/resolve'
+      fullPath: '/api/trusted/$org/resolve'
+      preLoaderRoute: typeof ApiTrustedOrgResolveRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/versions/$org/$repo': {
@@ -689,6 +748,7 @@ interface AppRouteChildren {
   AppSettingsKeysRoute: typeof AppSettingsKeysRoute
   AppSettingsSessionsRoute: typeof AppSettingsSessionsRoute
   AppOrgRepoSettingsRoute: typeof AppOrgRepoSettingsRoute
+  AppOrgSettingsGeneralRoute: typeof AppOrgSettingsGeneralRoute
   AppOrgSettingsMembersRoute: typeof AppOrgSettingsMembersRoute
   AppOrgRepoIndexRoute: typeof AppOrgRepoIndexRoute
   AppOrgRepoChangesVersionRoute: typeof AppOrgRepoChangesVersionRoute
@@ -703,6 +763,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppSettingsKeysRoute: AppSettingsKeysRoute,
   AppSettingsSessionsRoute: AppSettingsSessionsRoute,
   AppOrgRepoSettingsRoute: AppOrgRepoSettingsRoute,
+  AppOrgSettingsGeneralRoute: AppOrgSettingsGeneralRoute,
   AppOrgSettingsMembersRoute: AppOrgSettingsMembersRoute,
   AppOrgRepoIndexRoute: AppOrgRepoIndexRoute,
   AppOrgRepoChangesVersionRoute: AppOrgRepoChangesVersionRoute,
@@ -738,9 +799,11 @@ const rootRouteChildren: RootRouteChildren = {
   ApiHubLinkStartRoute: ApiHubLinkStartRoute,
   ApiKeysDidRemoveRoute: ApiKeysDidRemoveRoute,
   ApiOrgsOrgMembersRoute: ApiOrgsOrgMembersRouteWithChildren,
+  ApiOrgsOrgRenameRoute: ApiOrgsOrgRenameRoute,
   ApiSessionsIdRevokeRoute: ApiSessionsIdRevokeRoute,
   ApiTreeOrgRepoRoute: ApiTreeOrgRepoRoute,
   ApiTrustedOrgIssueRoute: ApiTrustedOrgIssueRoute,
+  ApiTrustedOrgResolveRoute: ApiTrustedOrgResolveRoute,
   ApiVersionsOrgRepoRoute: ApiVersionsOrgRepoRoute,
   ApiChangesOrgRepoVersionRoute: ApiChangesOrgRepoVersionRoute,
   ApiRawOrgRepoSplatRoute: ApiRawOrgRepoSplatRoute,

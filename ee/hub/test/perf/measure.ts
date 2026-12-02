@@ -25,7 +25,7 @@ import { Author } from '../../../../packages/migrate/test/helpers';
 import { createServer } from '../../../../packages/server/src';
 import { lastEmail, signInByMagicLink } from '../support/browser';
 import { startDev } from '../support/dev';
-import { createOrg, linkKeyByHook } from '../support/hub';
+import { createOrg, linkKeyByHook, tenantIdOf } from '../support/hub';
 import { readSource, transferTo } from '../support/source';
 
 await ready();
@@ -123,15 +123,17 @@ try {
   await linkKeyByHook(dev, 'alice@hub.test', owner.did);
   const [, migrateMs] = await timed(async () => {
     const hub = new HubClient(dev.base, owner);
+    const tenant = await tenantIdOf(dev, org);
+    const target = { org, tenant, repo: 'perf' };
     const service = await step('prepare', () =>
-      hub.prepare(org, 'perf', { server: source.url, repo: name })
+      hub.prepare(target, { server: source.url, repo: name })
     );
-    const token = await step('issue', () => hub.issue(org, 'perf', service));
-    const migration = hub.migration(org, 'perf', token, service);
+    const token = await step('issue', () => hub.issue(target, service));
+    const migration = hub.migration(target, token, service);
     const read = await step('read the source', () =>
       readSource(source, owner, name)
     );
-    const consent = read.consent(owner, { service, tenant: org, repo: 'perf' });
+    const consent = read.consent(owner, { service, tenant, repo: 'perf' });
     const begun = await step('begin', () =>
       migration.begin(consent, read.evidence)
     );

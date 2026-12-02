@@ -1,4 +1,4 @@
-import { createFileRoute, useRouter } from '@tanstack/react-router';
+import { createFileRoute, Link, useRouter } from '@tanstack/react-router';
 import type { Grant, Scope } from '@thaddeus.run/authority';
 import { type FormEvent, type ReactNode, useState } from 'react';
 
@@ -68,7 +68,16 @@ function Members(): ReactNode {
 
   return (
     <main className="mx-auto max-w-4xl px-6 py-10">
-      <h1 className="mb-6 text-lg">Members of {org}</h1>
+      <div className="mb-6 flex items-baseline justify-between">
+        <h1 className="text-lg">Members of {org}</h1>
+        <Link
+          to="/$org/settings/general"
+          params={{ org }}
+          className="text-muted hover:text-ink"
+        >
+          Settings
+        </Link>
+      </div>
       {error !== null && <p className="text-refuse mb-4">{error}</p>}
       <ul className="mb-10 flex flex-col gap-4">
         {members.map((m) => (

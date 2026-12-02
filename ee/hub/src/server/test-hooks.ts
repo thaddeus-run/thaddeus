@@ -8,7 +8,8 @@ import { authorizeWeb } from './authorize';
 import { db } from './context';
 import { linkedKeys, members, organizations, user, webKeys } from './db/schema';
 import { MAILBOX } from './email';
-import { syncUserOrgs } from './orgs';
+import { notFound } from './errors';
+import { findOrg, syncUserOrgs, TENANT_ID, useTenantIdNext } from './orgs';
 import { webSession } from './session';
 import { cachedWebKeys, forgetWebKeys, webKeyOf } from './web-key';
 
@@ -55,7 +56,8 @@ export async function testHook(
     return Response.json(await dbRoundtrip());
   }
   // Signs an action for the browser's session and asks the tenant whether
-  // it may, as a page would before reading.
+  // it may, as a page would before reading. The path names the organization
+  // by handle, like a page's URL.
   if (
     area === 'authorize' &&
     tenant !== undefined &&
@@ -67,7 +69,9 @@ export async function testHook(
     const action = await request.json<Omit<Action, 'tenant'>>();
     try {
       const signed = await authorizeWeb(signedIn, tenant, action);
-      const outcome = await env.TENANT.getByName(tenant).whoCan(signed);
+      const found = await findOrg(tenant);
+      if (found === null) throw notFound();
+      const outcome = await env.TENANT.getByName(found.id).whoCan(signed);
       return Response.json({ token: signed.token, outcome });
     } catch (error) {
       const status = (error as { status?: unknown }).status;
@@ -115,6 +119,17 @@ export async function testHook(
   }
   if (area === 'webkey' && tenant !== undefined && request.method === 'POST') {
     return Response.json(await webKeyHook(env, tenant, url.searchParams));
+  }
+  // Gives the next organization created the tenant ID in the path, so a
+  // test can arm a failure on its tenant object before it exists.
+  if (
+    area === 'next-tenant-id' &&
+    tenant !== undefined &&
+    request.method === 'POST'
+  ) {
+    if (!TENANT_ID.test(tenant)) return unknown();
+    useTenantIdNext(tenant);
+    return new Response('ok');
   }
   if (tenant === undefined) return unknown();
   const object = env.TENANT.getByName(tenant);
@@ -216,16 +231,16 @@ async function dbRoundtrip(): Promise<unknown> {
     .values({ id, name: 'Probe', email: `${id}@probe.test` });
   await db()
     .insert(organizations)
-    .values({ handle, name: 'Probe', createdBy: id });
+    .values({ id: handle, handle, name: 'Probe', createdBy: id });
   await db()
     .insert(members)
     .values({
-      org: handle,
+      orgId: handle,
       userId: id,
       admin: true,
       grants: [{ repo: 'app', scopes: ['read'], paths: ['src/**'] }],
     });
-  return db().select().from(members).where(eq(members.org, handle));
+  return db().select().from(members).where(eq(members.orgId, handle));
 }
 
 // Web key checks that have to run inside the Worker, next to the root key.
