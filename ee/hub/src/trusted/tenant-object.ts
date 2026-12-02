@@ -45,6 +45,7 @@ import type { HubEnv } from '../env';
 import { type Outcome, PUT_LIMIT, type Signed, TrustedError } from './client';
 import { DurableBackend } from './durable-backend';
 import { rootKey, serviceSigner } from './keys';
+import { SEED_FILES, SEED_LINES, seededSides } from './seeded';
 
 // One request to the backend, sent by the /__test/backend hook. Values travel
 // as base64, or as `fill` to have the object generate `size` bytes itself so
@@ -508,6 +509,46 @@ export class TenantObject extends DurableObject<HubEnv> {
   // result as JSON text.
   async testBackend(probe: BackendProbe): Promise<string> {
     return JSON.stringify((await this.#probe(probe)) ?? null);
+  }
+
+  // Test hook, for the change page measurements: replaces the stored
+  // patches of the changed paths `offset` to `offset + limit` of one version
+  // with patches of `seededSides`, `lines` lines on each side, through the
+  // migrator and key custody (Migrator.seedPatches). `signed` is an edit
+  // over the whole repository.
+  async testSeedPatches(
+    signed: Signed,
+    view: string,
+    version: number,
+    lines: number,
+    slice: { readonly offset: number; readonly limit: number }
+  ): Promise<Outcome<{ seeded: number; total: number }>> {
+    return this.#run(async () => {
+      const { action } = signed;
+      if (
+        action.scope !== 'edit' ||
+        action.paths.length !== 1 ||
+        action.paths[0] !== '**'
+      ) {
+        throw new AuthorityError(
+          'scope_denied',
+          'seeding patches needs edit over the whole repository'
+        );
+      }
+      if (!Number.isSafeInteger(lines) || lines < 1 || lines > SEED_LINES) {
+        throw new AuthorityError(
+          'malformed',
+          `a seeded side holds 1 to ${SEED_LINES} lines`
+        );
+      }
+      return this.#svc().migrator.seedPatches(
+        await this.#authorize(signed),
+        view,
+        version,
+        { offset: slice.offset, limit: Math.min(slice.limit, SEED_FILES) },
+        (change) => seededSides(change, lines)
+      );
+    });
   }
 
   // Test hook: makes the next call to `method` throw, as a failing tenant

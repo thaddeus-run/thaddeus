@@ -7,6 +7,7 @@ import { chromium } from 'playwright';
 
 import { digest, pad } from '../../../packages/migrate/src/codec';
 import { PUT_LIMIT } from '../src/trusted/client';
+import { seededFirstLine, seededSides } from '../src/trusted/seeded';
 import {
   CookieJar,
   requestMagicLink,
@@ -393,6 +394,70 @@ describe('the parts of a change', () => {
       ['a.ts', 'b.ts', 'c.ts', 'd.ts', 'e.ts'].map((path) =>
         expected(path, ...sides(history, 2, path))
       )
+    );
+  }, 300_000);
+
+  test("the seed-patches hook replaces a version's patches with seeded text that the page data and parts serve", async () => {
+    const history: Record<string, string>[] = [
+      { 'a.ts': code(10), 'b.ts': code(10), 'c.ts': code(10) },
+      {
+        'a.ts': code(10, 1),
+        'b.ts': code(10, 2),
+        'c.ts': code(10, 3),
+        'd.ts': code(5),
+      },
+    ];
+    await migrateRepo(dev, aliceKey, org, 'seeded', history);
+    expect((await page(alice, 'seeded', 2)).parts).toEqual([
+      { start: 0, count: 4 },
+    ]);
+    const lines = 4_000;
+    const seed = async (jar: CookieJar, offset: number, limit: number) => {
+      const res = await jar.fetch(
+        `/__test/seed-patches/${org}?repo=seeded&version=2&lines=${lines}&offset=${offset}&limit=${limit}`,
+        { method: 'POST' }
+      );
+      return { status: res.status, body: await res.json<unknown>() };
+    };
+    // Bob may read src/** of app only, so his session cannot edit this
+    // repository.
+    expect(await seed(bob, 0, 4)).toMatchObject({
+      status: 400,
+      body: { ok: false },
+    });
+    expect(await seed(alice, 0, 2)).toEqual({
+      status: 200,
+      body: { ok: true, value: { seeded: 2, total: 4 } },
+    });
+    expect(await seed(alice, 2, 50)).toEqual({
+      status: 200,
+      body: { ok: true, value: { seeded: 2, total: 4 } },
+    });
+
+    // Each seeded patch is past the first part's 256 KiB, so the sizes
+    // stored with them cut the change anew.
+    expect((await page(alice, 'seeded', 2)).parts).toEqual([
+      { start: 0, count: 1 },
+      { start: 1, count: 3 },
+    ]);
+    const served = (await allParts(alice, 'seeded', 2)).flat();
+    expect(served).toEqual(
+      ['a.ts', 'b.ts', 'c.ts', 'd.ts'].map((path) => {
+        const { before, after } = seededSides(
+          { path, before: path === 'd.ts' ? null : 'x', after: 'x' },
+          lines
+        );
+        const patch = patchFor(path, before, after);
+        return {
+          path,
+          kind: patch.kind,
+          binary: false,
+          patch: patch.text,
+        };
+      })
+    );
+    expect(served[0]?.patch).toContain(
+      `\n+${seededFirstLine('a.ts', lines)}\n`
     );
   }, 300_000);
 

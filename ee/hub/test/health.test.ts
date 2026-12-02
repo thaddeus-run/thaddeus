@@ -32,6 +32,12 @@ test('test hooks are absent without HUB_TEST_HOOKS', async () => {
   try {
     const res = await fetch(`${plain.base}/__test/tenant/acme/get?k=a`);
     expect(res.status).toBe(404);
+    // Seeding patches is a test hook too, refused before it reads anything.
+    const seed = await fetch(
+      `${plain.base}/__test/seed-patches/acme?repo=app&version=1&lines=10`,
+      { method: 'POST' }
+    );
+    expect(seed.status).toBe(404);
   } finally {
     await plain.stop();
   }

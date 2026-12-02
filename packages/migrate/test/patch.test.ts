@@ -7,6 +7,7 @@ import { applyPatch } from 'diff';
 
 import {
   changedPaths,
+  type FileChange,
   type FilePatch,
   Migrator,
   PATCH_BYTES,
@@ -992,6 +993,61 @@ describe('reading stored patches', () => {
       (await s.migrator.patchesAt(st.read, 'main', 2, ['docs/guide.md']))[0]
         ?.text
     ).toContain('+five\n');
+  });
+
+  test('seedPatches replaces a slice of stored patches with patchFor of the given sides, sealed through custody', async () => {
+    const { s, st } = await migrated();
+    // Main 2 changed docs/guide.md, img/logo.png and src/lib.rs (added).
+    const paths = ['docs/guide.md', 'img/logo.png', 'src/lib.rs'];
+    const sides = (change: FileChange) => ({
+      before: change.before === null ? null : utf8(lines(3)),
+      after: change.after === null ? null : utf8(lines(4).replaceAll('l', 'L')),
+    });
+    await refused(
+      s.migrator.seedPatches(
+        st.read,
+        'main',
+        2,
+        { offset: 0, limit: 1 },
+        sides
+      ),
+      'scope_denied'
+    );
+    const writes = await audited(s, 'plaintext.write');
+
+    expect(
+      await s.migrator.seedPatches(
+        st.edit,
+        'main',
+        2,
+        { offset: 1, limit: 5 },
+        sides
+      )
+    ).toEqual({ seeded: 2, total: 3 });
+    expect(await audited(s, 'plaintext.write')).toBe(writes + 2);
+
+    const stored = await s.migrator.patchesAt(st.read, 'main', 2, paths);
+    const sizes = await s.migrator.patchSizes(st.read, 'main', 2, paths);
+    // Before the slice, the patch the migration built stays.
+    expect(stored[0]?.text).toContain('+five\n');
+    const logo = patchFor(
+      'img/logo.png',
+      utf8(lines(3)),
+      utf8(lines(4).replaceAll('l', 'L'))
+    );
+    const lib = patchFor(
+      'src/lib.rs',
+      null,
+      utf8(lines(4).replaceAll('l', 'L'))
+    );
+    expect(stored.slice(1)).toEqual([
+      { ...logo, whole: false },
+      { ...lib, whole: false },
+    ]);
+    expect(sizes.slice(1)).toEqual([
+      Buffer.byteLength(logo.text ?? '', 'utf8'),
+      Buffer.byteLength(lib.text ?? '', 'utf8'),
+    ]);
   });
 
   test('a patch sealed for another revision of the version is not served', async () => {

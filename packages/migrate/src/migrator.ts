@@ -45,6 +45,7 @@ import {
   type FileFacts,
   fileFacts,
   PATCH_EDIT_BUDGET,
+  patchFor,
   patchFromFacts,
   patchWork,
   type StoredFilePatch,
@@ -510,6 +511,32 @@ function checkLimit(limit: number): void {
   if (!Number.isSafeInteger(limit) || limit <= 0) {
     throw new MigrationError('malformed', 'a limit is a positive whole number');
   }
+}
+
+// One pair's PatchHeader and what is sealed for it: the header line, then
+// the patch text when it is stored, encoded once. The patches step and
+// `seedPatches` both seal what it returns.
+function patchPlaintext(at: PatchAt, built: BuiltPatch): PlainPatch {
+  const { patch } = built;
+  const text = patch.text ?? '';
+  const size = Buffer.byteLength(text, 'utf8');
+  const header: PatchHeader = {
+    v: 1,
+    view: at.view,
+    version: at.version,
+    revision: at.revision,
+    previous: at.previous,
+    kind: patch.kind,
+    form: patch.binary ? 'binary' : patch.whole ? 'whole' : 'text',
+    before: built.before,
+    after: built.after,
+    size,
+  };
+  const head = utf8(`${JSON.stringify(header)}\n`);
+  const plaintext = new Uint8Array(head.length + size);
+  plaintext.set(head);
+  new TextEncoder().encodeInto(text, plaintext.subarray(head.length));
+  return { header, plaintext, work: built.work, bytes: built.bytes };
 }
 
 // Every path whose content differs between two trees, sorted, with its
@@ -1460,6 +1487,20 @@ export class Migrator {
         );
       }
     }
+    const { at } = await this.#versionAt(tenant, repo, view, head, version);
+    return { tenant, repo, at };
+  }
+
+  // Where one version of a view stands in its service history: the
+  // revisions it and the version before it hold, which a patch of it is
+  // sealed for, and the head records back to the version before it.
+  async #versionAt(
+    tenant: string,
+    repo: string,
+    view: string,
+    head: ServiceHeadRecord,
+    version: number
+  ): Promise<{ at: PatchAt; records: ServiceHeadRecord[] }> {
     const records = await this.#chain(
       tenant,
       repo,
@@ -1478,8 +1519,7 @@ export class Migrator {
       return revision;
     };
     return {
-      tenant,
-      repo,
+      records,
       at: {
         view,
         version,
@@ -1487,6 +1527,77 @@ export class Migrator {
         previous: version === 0 ? null : revisionAt(version - 1),
       },
     };
+  }
+
+  /**
+   * For measurements only, through the hub's test hook: replaces the stored
+   * patch of the changed paths `offset` to `offset + limit` of one version
+   * of a cut-over view with `patchFor` of the two sides `sides` makes for
+   * each, sealed under the file's path with `edit` as the patches step seals
+   * it, with the record of the bytes it serves beside it. The sides need not
+   * be the file's versions, so a page that serves these patches shows text
+   * the repository never held; nothing else is changed. `edit` must cover
+   * the whole repository. Returns how many paths it replaced and how many
+   * the version changed.
+   */
+  async seedPatches(
+    edit: Authorization,
+    view: string,
+    version: number,
+    slice: { readonly offset: number; readonly limit: number },
+    sides: (change: FileChange) => {
+      readonly before: Uint8Array | null;
+      readonly after: Uint8Array | null;
+    }
+  ): Promise<{ seeded: number; total: number }> {
+    const { tenant, repo } = this.#target(edit, 'edit', true);
+    checkLimit(slice.limit);
+    if (!Number.isSafeInteger(slice.offset) || slice.offset < 0) {
+      throw new MigrationError('malformed', 'an offset is a whole number');
+    }
+    await this.#require(tenant, repo, ['cutover']);
+    const head = await this.#authority.head(tenant, repo, view);
+    if (head === null) {
+      throw new MigrationError('wrong_state', `${view} has no trusted history`);
+    }
+    this.#has(view, head, version);
+    const { at, records } = await this.#versionAt(
+      tenant,
+      repo,
+      view,
+      head,
+      version
+    );
+    const entriesAt = (v: number) =>
+      this.#entries(
+        tenant,
+        repo,
+        records.find((r) => r.version === v)
+      );
+    const all = fileChanges(
+      version === 0 ? [] : await entriesAt(version - 1),
+      await entriesAt(version)
+    );
+    const changes = all.slice(slice.offset, slice.offset + slice.limit);
+    for (const change of changes) {
+      const { before, after } = sides(change);
+      const patch = patchFor(change.path, before, after);
+      const text = patch.text ?? '';
+      const plain = patchPlaintext(at, {
+        patch: { ...patch, whole: false },
+        before: before?.length ?? null,
+        after: after?.length ?? null,
+        work: 0,
+        bytes: Buffer.byteLength(text, 'utf8'),
+      });
+      await this.#storePatch(tenant, repo, at, change.path, {
+        header: plain.header,
+        sealed: await this.#custody.seal(edit, change.path, plain.plaintext),
+        work: 0,
+        bytes: plain.bytes,
+      });
+    }
+    return { seeded: changes.length, total: all.length };
   }
 
   // Checks the authorization is genuine and live for this step's scope. Steps
@@ -2142,29 +2253,7 @@ export class Migrator {
           );
         }
         const { header } = made;
-        const record: PatchRecord = {
-          v: 1,
-          before: header.before,
-          after: header.after,
-          size: header.size,
-          sealed: made.sealed,
-        };
-        // Replaces any earlier copy, so a pair built again after a crash
-        // leaves one patch.
-        await this.#backend.put(
-          patchKey(tenant, repo, view.view, cursor.version, change.path),
-          encodeRecord(record)
-        );
-        const size: PatchSizeRecord = {
-          v: 1,
-          revision: at.revision,
-          previous: at.previous,
-          bytes: made.bytes,
-        };
-        await this.#backend.put(
-          patchSizeKey(tenant, repo, view.view, cursor.version, change.path),
-          encodeRecord(size)
-        );
+        await this.#storePatch(tenant, repo, at, change.path, made);
         const last = cursor.offset + 1 >= changes.length;
         cursor = {
           ...cursor,
@@ -2190,6 +2279,40 @@ export class Migrator {
     // pair, are not built again.
     await save(cursor);
     return cursor;
+  }
+
+  // Stores one sealed patch under its version and path, and beside it the
+  // record of the bytes it serves. Replaces any earlier copy, so a pair
+  // built again after a crash leaves one patch.
+  async #storePatch(
+    tenant: string,
+    repo: string,
+    at: PatchAt,
+    path: string,
+    made: SealedPatch
+  ): Promise<void> {
+    const { header } = made;
+    const record: PatchRecord = {
+      v: 1,
+      before: header.before,
+      after: header.after,
+      size: header.size,
+      sealed: made.sealed,
+    };
+    await this.#backend.put(
+      patchKey(tenant, repo, at.view, at.version, path),
+      encodeRecord(record)
+    );
+    const size: PatchSizeRecord = {
+      v: 1,
+      revision: at.revision,
+      previous: at.previous,
+      bytes: made.bytes,
+    };
+    await this.#backend.put(
+      patchSizeKey(tenant, repo, at.view, at.version, path),
+      encodeRecord(size)
+    );
   }
 
   // Builds one pair's patch and seals it under the file's path. Each stage
@@ -2224,26 +2347,7 @@ export class Migrator {
   ): Promise<PlainPatch | undefined> {
     const built = await this.#buildPatch(tenant, repo, read, change);
     if (built === undefined) return undefined;
-    const { patch } = built;
-    const text = patch.text ?? '';
-    const size = Buffer.byteLength(text, 'utf8');
-    const header: PatchHeader = {
-      v: 1,
-      view: at.view,
-      version: at.version,
-      revision: at.revision,
-      previous: at.previous,
-      kind: patch.kind,
-      form: patch.binary ? 'binary' : patch.whole ? 'whole' : 'text',
-      before: built.before,
-      after: built.after,
-      size,
-    };
-    const head = utf8(`${JSON.stringify(header)}\n`);
-    const plaintext = new Uint8Array(head.length + size);
-    plaintext.set(head);
-    new TextEncoder().encodeInto(text, plaintext.subarray(head.length));
-    return { header, plaintext, work: built.work, bytes: built.bytes };
+    return patchPlaintext(at, built);
   }
 
   // Works out one change's patch, opening as little as it can. Each side's

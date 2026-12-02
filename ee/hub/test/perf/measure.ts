@@ -21,12 +21,16 @@
 // asset from dist/client and React runs in production mode. PERF_BUILD=dev
 // serves `alchemy dev`'s development build, for comparison only.
 // PERF_CHANGE_LINES sets how many lines the change's patch holds (see
-// CHANGED below). PERF_ONLY=migrate stops after the migration, with each
+// CHANGED below). PERF_SEED_LINES, with PERF_CHANGE_LINES, migrates small
+// changed files and then replaces each one's stored patch, through the
+// /__test/seed-patches hook, with a rewrite of that many lines on each side
+// (see SEED below). PERF_ONLY=migrate stops after the migration, with each
 // step's time in the report's `migrateSteps`. PERF_ONLY=change times only
 // the change page.
 import { Identity, ready } from '@thaddeus.run/identity';
 import { PATCH_FILES, VERIFY_FILES } from '@thaddeus.run/migrate';
 import { MemoryBackend } from '@thaddeus.run/persist';
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { type Browser, chromium, type Page } from 'playwright';
@@ -37,6 +41,7 @@ import {
 } from '../../../../packages/cli/src/hub-client';
 import { Author } from '../../../../packages/migrate/test/helpers';
 import { createServer } from '../../../../packages/server/src';
+import { seededFirstLine } from '../../src/trusted/seeded';
 import { lastEmail, signInByMagicLink } from '../support/browser';
 import { lineOnScreen } from '../support/code-lines';
 import { type Dev, startDev } from '../support/dev';
@@ -73,12 +78,35 @@ const changeLines =
 if (changeLines !== undefined && !(changeLines > 0)) {
   throw new Error('PERF_CHANGE_LINES must be a positive number of lines');
 }
-const LINES_PER_CHANGED = small ? 50 : changeLines === undefined ? 500 : 1_250;
+// PERF_SEED_LINES: the change is migrated with SEED_REAL_LINES lines per
+// changed file, and then each file's stored patch is replaced through the
+// test hook with one that rewrites SEED lines on each side, the hook's
+// generated text. The patch then holds 2 * SEED lines per file, in as many
+// files as it takes to hold PERF_CHANGE_LINES: 10,000,000 at 2,500 is 2,000
+// files. The migration stays small; the page reads the seeded patches.
+const SEED =
+  process.env.PERF_SEED_LINES === undefined
+    ? undefined
+    : Number(process.env.PERF_SEED_LINES);
+if (SEED !== undefined && !(Number.isSafeInteger(SEED) && SEED > 0)) {
+  throw new Error('PERF_SEED_LINES must be a positive whole number of lines');
+}
+if (SEED !== undefined && changeLines === undefined) {
+  throw new Error('PERF_SEED_LINES needs PERF_CHANGE_LINES');
+}
+const SEED_REAL_LINES = 10;
+const LINES_PER_CHANGED = small
+  ? 50
+  : changeLines === undefined
+    ? 500
+    : SEED === undefined
+      ? 1_250
+      : SEED_REAL_LINES;
 const CHANGED = small
   ? 20
   : changeLines === undefined
     ? 200
-    : Math.ceil(changeLines / (2 * LINES_PER_CHANGED));
+    : Math.ceil(changeLines / (2 * (SEED ?? LINES_PER_CHANGED)));
 const BIG_LINES = small ? 2_000 : 100_000;
 if (FILES <= CHANGED + 1) {
   throw new Error(
@@ -123,8 +151,14 @@ const source = {
 const owner = Identity.create();
 const name = 'acme/perf';
 const author = await Author.create(source, owner, name);
+// A changed line ends with a 23-byte comment in #253's change. Set,
+// PERF_CHANGE_LINES leaves it out: the keyless server takes a push of at
+// most 64 MiB, and the rewrite's push carries the first version's files as
+// well, so 400 files of 1,250 lines with the comment (29.4 MB a version)
+// were refused as quota_batch_too_large and without it (17.4 MB) are not.
+const lineTail = changeLines === undefined ? ` // ${'x'.repeat(20)}` : '';
 const changedLine = (file: number, line: number, version: number) =>
-  `export const value_${file}_${line} = ${version * 1000 + line}; // ${'x'.repeat(20)}\n`;
+  `export const value_${file}_${line} = ${version * 1000 + line};${lineTail}\n`;
 const changing = (version: number): Record<string, string> => {
   const files: Record<string, string> = {};
   for (let c = 0; c < CHANGED; c++) {
@@ -169,8 +203,14 @@ const report: Record<string, unknown> = {
   files: FILES,
   bigLines: BIG_LINES,
   changedFiles: CHANGED,
-  changedLinesPerFile: LINES_PER_CHANGED,
-  changePatchLines: 2 * CHANGED * LINES_PER_CHANGED,
+  changedLinesPerFile: SEED ?? LINES_PER_CHANGED,
+  changePatchLines: 2 * CHANGED * (SEED ?? LINES_PER_CHANGED),
+  // Whether the change's patches were seeded through the test hook, and
+  // how many lines the migration itself rewrote per file.
+  seeded:
+    SEED === undefined
+      ? false
+      : { linesPerSide: SEED, migratedLinesPerFile: LINES_PER_CHANGED },
   buildMs,
   changeVersion,
 };
@@ -219,6 +259,33 @@ try {
   });
   report.migrateMs = migrateMs;
   report.migrateSteps = migrateSteps;
+  if (SEED !== undefined) {
+    // Replaces the rewrite's stored patches, 50 files a call, signed as
+    // Alice, who holds every scope on the repository since she moved it in.
+    const [seeded, seedMs] = await timed(async () => {
+      let offset = 0;
+      for (;;) {
+        const res = await alice.fetch(
+          `/__test/seed-patches/${org}?repo=perf&version=${changeVersion}&lines=${SEED}&offset=${offset}&limit=50`,
+          { method: 'POST' }
+        );
+        const body = await res.json<{
+          ok: boolean;
+          value?: { seeded: number; total: number };
+        }>();
+        if (!body.ok || body.value === undefined) {
+          throw new Error(`seeding patches stopped: ${JSON.stringify(body)}`);
+        }
+        offset += body.value.seeded;
+        if (body.value.seeded === 0 || offset >= body.value.total) {
+          return offset;
+        }
+      }
+    });
+    console.error(`[perf] seeded ${seeded} patches: ${seedMs} ms`);
+    report.seedFiles = seeded;
+    report.seedMs = seedMs;
+  }
   if (migrateOnly) {
     // process.exit skips the finally below, so stop the hub here.
     await dev.stop();
@@ -439,12 +506,24 @@ try {
     return res.json();
   }, `/api/changes/${org}/perf/${changeVersion}`);
   const [firstPart, nextPart] = changeData.parts;
-  // The first rewritten line of changing/c<n>.ts in the new version.
-  const firstLineOf = (path: string | undefined) => {
+  // The first and the last rewritten line of changing/c<n>.ts in the new
+  // version, as the migration wrote them or as the hook seeded them.
+  const lineOf = (path: string | undefined, which: 'first' | 'last') => {
     const n = /^changing\/c([0-9]+)\.ts$/.exec(path ?? '')?.[1];
-    if (n === undefined) throw new Error(`no changed file at ${path}`);
-    return new RegExp(`^export const value_${n}_0 = 2000;`);
+    if (path === undefined || n === undefined) {
+      throw new Error(`no changed file at ${path}`);
+    }
+    if (SEED !== undefined) {
+      const line =
+        which === 'first'
+          ? seededFirstLine(path, SEED)
+          : `export const seed_${SEED - 1} = ${2 * SEED - 1}; // ${path}`;
+      return new RegExp(`^${line.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&')}`);
+    }
+    const l = which === 'first' ? 0 : LINES_PER_CHANGED - 1;
+    return new RegExp(`^export const value_${n}_${l} = ${2000 + l};`);
   };
+  const firstLineOf = (path: string | undefined) => lineOf(path, 'first');
   const firstPattern = firstLineOf(changeData.files[0]?.path);
   const nextPattern =
     nextPart === undefined
@@ -455,6 +534,62 @@ try {
     first: firstPart,
     next: nextPart,
   };
+  // A next part not on screen with its colours within 60 s of the wheel,
+  // sixty times the target, is recorded as not shown and the loads go on.
+  // This notes what the page held then: how many files CodeView holds, its
+  // own scroll position and height, the status line, and where the next
+  // part's first line is (`nextLineTop`, px from the top of the window, or
+  // null when no such line is drawn), with a screenshot. Then a 300 px wheel
+  // down, a few notches of a reader's wheel, and `afterNudge`: ms from it
+  // until that line is on screen with its colours, or null after 10 s.
+  async function notShown(pattern: RegExp) {
+    type Viewer = {
+      items?: unknown[];
+      getScrollHeight(): number;
+      getScrollTop(): number;
+      getHeight(): number;
+    };
+    const state = await page.evaluate((source) => {
+      const v = (window as unknown as { __INSTANCE?: Viewer }).__INSTANCE;
+      const re = new RegExp(source);
+      let nextLineTop: number | null = null;
+      for (const host of document.querySelectorAll('diffs-container')) {
+        for (const line of host.shadowRoot?.querySelectorAll('[data-line]') ??
+          []) {
+          if (re.test(line.textContent ?? ''))
+            nextLineTop = Math.round(line.getBoundingClientRect().top);
+        }
+      }
+      return {
+        items: v?.items?.length ?? null,
+        scrollTop: v === undefined ? null : Math.round(v.getScrollTop()),
+        scrollHeight: v === undefined ? null : Math.round(v.getScrollHeight()),
+        height: v === undefined ? null : Math.round(v.getHeight()),
+        status:
+          [...document.querySelectorAll('span')]
+            .map((el) => el.textContent ?? '')
+            .find((t) => t.startsWith('showing ')) ?? null,
+        nextLineTop,
+        windowHeight: innerHeight,
+      };
+    }, pattern.source);
+    const screenshot = join(
+      import.meta.dir,
+      `../../.alchemy/test-logs/perf-next-part-${Date.now()}.png`
+    );
+    await page.screenshot({ path: screenshot });
+    const nudgeAt = await page.evaluate(() => performance.now());
+    await page.mouse.wheel(0, 300);
+    const after = await lineOnScreen(page, pattern, {
+      highlighted: true,
+      timeout: 10_000,
+    }).catch(() => undefined);
+    return {
+      stuck: state,
+      screenshot,
+      afterNudge: after === undefined ? null : Math.round(after - nudgeAt),
+    };
+  }
   const changeLoad = () =>
     shot(async () => {
       await page.goto(`${dev.base}${changePath}`, { waitUntil: 'commit' });
@@ -486,13 +621,21 @@ try {
       await page.mouse.wheel(0, left + 1_000);
       const nextAt = await lineOnScreen(page, nextPattern, {
         highlighted: true,
-        timeout: 600_000,
-      });
+        timeout: 60_000,
+      }).catch(() => undefined);
       const wheelAt = await page.evaluate(
         () => (window as unknown as { __perfWheelAt?: number }).__perfWheelAt
       );
       if (wheelAt === undefined)
         throw new Error('the wheel event was not seen');
+      if (nextAt === undefined) {
+        return {
+          firstLine,
+          wheelAt: Math.round(wheelAt),
+          nextPart: null,
+          ...(await notShown(nextPattern)),
+        };
+      }
       const readAhead = await page.evaluate(
         (at) =>
           performance
@@ -542,11 +685,280 @@ try {
     readAhead: changeRuns.map((r) => ('readAhead' in r ? r.readAhead : null)),
   };
   console.error(`[perf] change: ${JSON.stringify(report.change)}`);
+
+  // The whole change, in one more load: the first changed line, then a
+  // wheel to the end of what is shown whenever no file has shown for 2 s,
+  // until every file is shown, then a wheel to the end and the last file's
+  // last line on screen with its colours. `ms` runs from just before the
+  // first wheel. `steps` notes each time more files showed: how many, ms
+  // since the first wheel, the main thread's JS heap in MiB (CDP
+  // Performance.getMetrics, JSHeapUsedSize) and the renderer's resident
+  // memory, workers included (`rendererMemory`). `renderers` is each
+  // renderer's most resident memory since it started, read at the end. A
+  // crash of the tab ends the walk with what had shown by then, and
+  // `reached` says whether the last line was seen.
+  //
+  // When no file has shown for 2 minutes of wheels, `stalled` notes where
+  // CodeView and its scroller stood, with a screenshot, and the walk goes on
+  // the other way a reader has: the last file chosen in the tree, which
+  // shows every part up to it and scrolls to it. `tree` times that from the
+  // click until the last file's first line is on screen with its colours,
+  // with the same memory every 2 s.
+  async function toLastFile() {
+    const total = changeData.files.length;
+    const lastPattern = lineOf(changeData.files.at(-1)?.path, 'last');
+    let crashed = false;
+    page.once('crash', () => {
+      crashed = true;
+    });
+    const steps: {
+      shown: number;
+      ms: number;
+      heapMiB: number;
+      rssMiB: number;
+    }[] = [];
+    const out = {
+      reached: false,
+      parts: changeData.parts.length,
+      files: total,
+      firstLine: undefined as number | undefined,
+      ms: undefined as number | undefined,
+      wheels: 0,
+      peakHeapMiB: 0,
+      shown: 0,
+      crashed: false,
+      error: undefined as string | undefined,
+      renderers: [] as ReturnType<typeof rendererMemory>,
+      steps,
+      stalled: undefined as unknown,
+      tree: undefined as
+        | {
+            reached: boolean;
+            ms?: number;
+            shown: number;
+            steps: (typeof steps)[number][];
+          }
+        | undefined,
+    };
+    type Viewer = {
+      items?: unknown[];
+      scrollPageOffset?: number;
+      getScrollHeight(): number;
+      getScrollTop(): number;
+      getHeight(): number;
+    };
+    // Pierre's CodeView leaves itself on window.__INSTANCE.
+    const shownNow = () =>
+      page.evaluate(
+        () =>
+          (window as unknown as { __INSTANCE?: Viewer }).__INSTANCE?.items
+            ?.length ?? 0
+      );
+    // A wheel past the end of what is shown, by CodeView's own measure of
+    // the change's height, which is larger than the scroller's.
+    const wheelToEnd = async () => {
+      const left = await page.evaluate(() => {
+        const v = (window as unknown as { __INSTANCE?: Viewer }).__INSTANCE;
+        return v === undefined
+          ? 0
+          : v.getScrollHeight() - v.getScrollTop() - v.getHeight();
+      });
+      await page.mouse.wheel(0, Math.max(0, left) + 1_000);
+      out.wheels += 1;
+    };
+    try {
+      await page.goto(`${dev.base}${changePath}`, { waitUntil: 'commit' });
+      out.firstLine = await lineOnScreen(page, firstPattern, {
+        highlighted: true,
+        timeout: 600_000,
+      });
+      const cdp = await context.newCDPSession(page);
+      await cdp.send('Performance.enable');
+      const heapMiB = async () => {
+        const { metrics } = await cdp.send('Performance.getMetrics');
+        const used =
+          metrics.find((m) => m.name === 'JSHeapUsedSize')?.value ?? 0;
+        const mib = Math.round(used / (1024 * 1024));
+        out.peakHeapMiB = Math.max(out.peakHeapMiB, mib);
+        return mib;
+      };
+      const box = await page.getByTestId('change-scroller').boundingBox();
+      if (box === null) throw new Error('the change has no scroller');
+      await page.mouse.move(box.x + box.width / 2, box.y + 200);
+      const started = await page.evaluate(() => performance.now());
+      const since = async () =>
+        Math.round((await page.evaluate(() => performance.now())) - started);
+      out.shown = await shownNow();
+      let still = 0;
+      while (out.shown < total) {
+        await wheelToEnd();
+        const before = out.shown;
+        const next = await page
+          .waitForFunction(
+            (prev) => {
+              const n =
+                (window as unknown as { __INSTANCE?: Viewer }).__INSTANCE?.items
+                  ?.length ?? 0;
+              return n > prev ? n : 0;
+            },
+            before,
+            { timeout: 2_000, polling: 100 }
+          )
+          .then(
+            (h) => h.jsonValue(),
+            () => before
+          );
+        if (next > before) {
+          out.shown = next;
+          still = 0;
+          steps.push({
+            shown: next,
+            ms: await since(),
+            heapMiB: await heapMiB(),
+            rssMiB: Math.max(0, ...rendererMemory().map((r) => r.nowMiB)),
+          });
+          console.error(
+            `[perf] to the last file: ${JSON.stringify(steps.at(-1))} of ${total}`
+          );
+        } else if (++still >= 60) {
+          out.stalled = {
+            ...(await page.evaluate(() => {
+              const v = (window as unknown as { __INSTANCE?: Viewer })
+                .__INSTANCE;
+              const el = document.querySelector(
+                '[data-testid="change-scroller"]'
+              );
+              return {
+                scrollTop:
+                  v === undefined ? null : Math.round(v.getScrollTop()),
+                scrollHeight:
+                  v === undefined ? null : Math.round(v.getScrollHeight()),
+                height: v === undefined ? null : Math.round(v.getHeight()),
+                pageOffset: v?.scrollPageOffset ?? null,
+                domScrollTop: el === null ? null : Math.round(el.scrollTop),
+                domScrollHeight: el?.scrollHeight ?? null,
+                domClientHeight: el?.clientHeight ?? null,
+              };
+            })),
+            ms: await since(),
+            screenshot: join(
+              import.meta.dir,
+              `../../.alchemy/test-logs/perf-stalled-${Date.now()}.png`
+            ),
+          };
+          await page.screenshot({
+            path: (out.stalled as { screenshot: string }).screenshot,
+          });
+          console.error(
+            `[perf] to the last file stalled: ${JSON.stringify(out.stalled)}`
+          );
+          break;
+        }
+      }
+      if (out.shown >= total) {
+        await wheelToEnd();
+        const lastAt = await lineOnScreen(page, lastPattern, {
+          highlighted: true,
+          timeout: 600_000,
+        });
+        out.ms = Math.round(lastAt - started);
+        out.reached = true;
+      } else {
+        const lastPath = changeData.files.at(-1)?.path ?? '';
+        const lastFirst = lineOf(lastPath, 'first');
+        const tree = {
+          reached: false,
+          ms: undefined as number | undefined,
+          shown: out.shown,
+          steps: [] as (typeof steps)[number][],
+        };
+        out.tree = tree;
+        await page
+          .getByPlaceholder('Search')
+          .fill(lastPath.split('/').at(-1) ?? '');
+        const clicked = await page.evaluate(() => performance.now());
+        await page.locator(`button[data-item-path="${lastPath}"]`).click();
+        for (let tries = 0; tries < 300 && !tree.reached; tries++) {
+          const seen = await lineOnScreen(page, lastFirst, {
+            highlighted: true,
+            timeout: 2_000,
+          }).catch(() => undefined);
+          tree.shown = await shownNow();
+          tree.steps.push({
+            shown: tree.shown,
+            ms: Math.round(
+              (await page.evaluate(() => performance.now())) - clicked
+            ),
+            heapMiB: await heapMiB(),
+            rssMiB: Math.max(0, ...rendererMemory().map((r) => r.nowMiB)),
+          });
+          console.error(
+            `[perf] the last file from the tree: ${JSON.stringify(tree.steps.at(-1))} of ${total}`
+          );
+          if (seen !== undefined) {
+            tree.reached = true;
+            tree.ms = Math.round(seen - clicked);
+          }
+        }
+      }
+      await heapMiB();
+      await cdp.detach();
+    } catch (error) {
+      out.error = String(error).slice(0, 1_000);
+    }
+    out.crashed = crashed;
+    out.renderers = rendererMemory();
+    return out;
+  }
+  report.toLastFile = await toLastFile();
+  console.error(
+    `[perf] to the last file: ${JSON.stringify(report.toLastFile)}`
+  );
   await browser.close();
 } finally {
   await dev.stop();
 }
 console.log(JSON.stringify(report, null, 2));
+
+// The memory of each Chromium renderer under this process, in MiB, from
+// /proc: VmHWM, the most it has held resident since it started, and VmRSS,
+// what it holds now. Pierre's highlighting workers run in the renderer, so
+// this is the tab's whole memory. A renderer serves every load of a context,
+// so its peak covers them all. Empty where /proc is missing.
+function rendererMemory(): { pid: number; peakMiB: number; nowMiB: number }[] {
+  const table = spawnSync('ps', ['-eo', 'pid=,ppid=,args='], {
+    encoding: 'utf8',
+  }).stdout;
+  const parent = new Map<number, number>();
+  const renderers: number[] = [];
+  for (const line of table.split('\n')) {
+    const [pid, ppid, ...args] = line.trim().split(/\s+/);
+    parent.set(Number(pid), Number(ppid));
+    if (args.includes('--type=renderer')) renderers.push(Number(pid));
+  }
+  const mine = (pid: number) => {
+    for (let p = parent.get(pid); p !== undefined && p > 1; p = parent.get(p))
+      if (p === process.pid) return true;
+    return false;
+  };
+  const out: { pid: number; peakMiB: number; nowMiB: number }[] = [];
+  for (const pid of renderers.filter(mine)) {
+    let status = '';
+    try {
+      status = readFileSync(`/proc/${pid}/status`, 'utf8');
+    } catch {
+      continue;
+    }
+    const kib = (field: string) =>
+      Number(new RegExp(`^${field}:\\s+(\\d+) kB`, 'm').exec(status)?.[1] ?? 0);
+    out.push({
+      pid,
+      peakMiB: Math.round(kib('VmHWM') / 1024),
+      nowMiB: Math.round(kib('VmRSS') / 1024),
+    });
+  }
+  return out;
+}
 
 // The src of each module script on the page, such as /assets/index-R9sU3vcz.js
 // in a production build or /@vite/client under `alchemy dev`.
