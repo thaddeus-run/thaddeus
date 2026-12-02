@@ -26,7 +26,8 @@
 // /__test/seed-patches hook, with a rewrite of that many lines on each side
 // (see SEED below). PERF_ONLY=migrate stops after the migration, with each
 // step's time in the report's `migrateSteps`. PERF_ONLY=change times only
-// the change page.
+// the change page. PERF_ADDED times only the change page of a version that
+// adds that many one-line files (see ADDED below).
 import { Identity, ready } from '@thaddeus.run/identity';
 import { PATCH_FILES, VERIFY_FILES } from '@thaddeus.run/migrate';
 import { MemoryBackend } from '@thaddeus.run/persist';
@@ -59,14 +60,34 @@ if (build !== 'prod' && build !== 'dev') {
 }
 // PERF_SCALE=small rehearses the whole script on a small repository.
 const small = process.env.PERF_SCALE === 'small';
+// PERF_ADDED: the repository's first version adds that many one-line files
+// and nothing else, and a second version adds one more file. The change
+// timed is version 1, so every file in it is added and its patch is a whole
+// patch, which the change route builds from the file when it serves it.
+// Only the change page is timed. At most 3,000 files (BATCH), one publish.
+const ADDED =
+  process.env.PERF_ADDED === undefined
+    ? undefined
+    : Number(process.env.PERF_ADDED);
+if (
+  ADDED !== undefined &&
+  !(Number.isSafeInteger(ADDED) && ADDED > 1 && ADDED <= 3_000)
+) {
+  throw new Error('PERF_ADDED must be a whole number of files from 2 to 3,000');
+}
+if (ADDED !== undefined && (small || process.env.PERF_CHANGE_LINES)) {
+  throw new Error('PERF_ADDED goes without PERF_SCALE and PERF_CHANGE_LINES');
+}
 // PERF_ONLY=migrate measures the migration and skips the pages;
 // PERF_ONLY=change skips the tree and the file.
 const migrateOnly = process.env.PERF_ONLY === 'migrate';
-const changeOnly = process.env.PERF_ONLY === 'change';
+const changeOnly = process.env.PERF_ONLY === 'change' || ADDED !== undefined;
 // PERF_FILES sets the repository's file count. A keyless server refuses a
 // push into a repository past about 20,000 files (quota_batch_too_large, a
 // fixed 64 MiB limit), so 50,000 files cannot be built through one today.
-const FILES = small ? 1_000 : Number(process.env.PERF_FILES ?? 50_000);
+const FILES = small
+  ? 1_000
+  : (ADDED ?? Number(process.env.PERF_FILES ?? 50_000));
 // The change rewrites every line of CHANGED files, so its patch holds one
 // deleted and one added line per rewritten line. Unset, PERF_CHANGE_LINES
 // keeps #253's change: 200 files of 500 lines, a 200,000-line patch. Set, the
@@ -105,9 +126,11 @@ const LINES_PER_CHANGED = small
       : SEED_REAL_LINES;
 const CHANGED = small
   ? 20
-  : changeLines === undefined
-    ? 200
-    : Math.ceil(changeLines / (2 * (SEED ?? LINES_PER_CHANGED)));
+  : ADDED !== undefined
+    ? 0
+    : changeLines === undefined
+      ? 200
+      : Math.ceil(changeLines / (2 * (SEED ?? LINES_PER_CHANGED)));
 const BIG_LINES = small ? 2_000 : 100_000;
 if (FILES <= CHANGED + 1) {
   throw new Error(
@@ -171,18 +194,32 @@ const changing = (version: number): Record<string, string> => {
   return files;
 };
 let big = '';
-for (let l = 0; l < BIG_LINES; l++)
+for (let l = 0; l < BIG_LINES && ADDED === undefined; l++)
   big += `export function f${l}(x: number): number { return x * ${l} + ${l % 7}; }\n`;
+// The small files: file `n` is `src/pkg<n / 100>/file<n % 100>.ts`, and its
+// one line names `n`.
+const smallPath = (n: number) =>
+  `src/pkg${String(Math.floor(n / 100)).padStart(3, '0')}/file${n % 100}.ts`;
+const smallLine = (n: number) => `export const id = ${n};`;
 const total = FILES - CHANGED - 1;
 let written = 0;
 let versions = 0;
 const [, buildMs] = await timed(async () => {
+  if (ADDED !== undefined) {
+    const batch: Record<string, string> = {};
+    for (; written < ADDED; written++)
+      batch[smallPath(written)] = `${smallLine(written)}\n`;
+    await step(`publish ${ADDED} added files`, () => author.publish(batch));
+    await step('publish one more file', () =>
+      author.publish({ 'README.md': '# perf\n' })
+    );
+    versions = 2;
+    return;
+  }
   let batch: Record<string, string> = { ...changing(1), 'big.ts': big };
   while (written < total) {
     for (let n = 0; n < BATCH && written < total; n++, written++) {
-      const dir = `src/pkg${String(Math.floor(written / 100)).padStart(3, '0')}`;
-      batch[`${dir}/file${written % 100}.ts`] =
-        `export const id = ${written};\n`;
+      batch[smallPath(written)] = `${smallLine(written)}\n`;
     }
     await step(`publish up to ${written}`, () => author.publish(batch));
     versions += 1;
@@ -191,8 +228,9 @@ const [, buildMs] = await timed(async () => {
   await step('publish the rewrite', () => author.publish(changing(2)));
   versions += 1;
 });
-// Versions count from 1, so the last publish made version `versions`.
-const changeVersion = versions;
+// Versions count from 1, so the last publish made version `versions`. With
+// PERF_ADDED the change timed is version 1, the added files.
+const changeVersion = ADDED === undefined ? versions : 1;
 
 // 2. ThadHub, a signed-in admin, the owner's key linked to her, and the
 // migration.
@@ -202,7 +240,7 @@ const report: Record<string, unknown> = {
   date: new Date().toISOString(),
   build,
   files: FILES,
-  bigLines: BIG_LINES,
+  bigLines: ADDED === undefined ? BIG_LINES : 0,
   changedFiles: CHANGED,
   changedLinesPerFile: SEED ?? LINES_PER_CHANGED,
   changePatchLines: 2 * CHANGED * (SEED ?? LINES_PER_CHANGED),
@@ -212,6 +250,8 @@ const report: Record<string, unknown> = {
     SEED === undefined
       ? false
       : { linesPerSide: SEED, migratedLinesPerFile: LINES_PER_CHANGED },
+  // With PERF_ADDED, how many one-line files version 1 added.
+  added: ADDED ?? false,
   buildMs,
   changeVersion,
 };
@@ -508,8 +548,19 @@ try {
   }, `/api/changes/${org}/perf/${changeVersion}`);
   const [firstPart, nextPart] = changeData.parts;
   // The first and the last rewritten line of changing/c<n>.ts in the new
-  // version, as the migration wrote them or as the hook seeded them.
+  // version, as the migration wrote them or as the hook seeded them. With
+  // PERF_ADDED, the one line of an added file, which is both.
   const lineOf = (path: string | undefined, which: 'first' | 'last') => {
+    if (ADDED !== undefined) {
+      const at = /^src\/pkg([0-9]+)\/file([0-9]+)\.ts$/.exec(path ?? '');
+      if (at === null) throw new Error(`no added file at ${path}`);
+      return new RegExp(
+        `^${smallLine(Number(at[1]) * 100 + Number(at[2]))}`.replaceAll(
+          /[.*+?${}()|[\]\\]/g,
+          '\\$&'
+        )
+      );
+    }
     const n = /^changing\/c([0-9]+)\.ts$/.exec(path ?? '')?.[1];
     if (path === undefined || n === undefined) {
       throw new Error(`no changed file at ${path}`);
