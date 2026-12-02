@@ -4,6 +4,7 @@ import { localState } from 'alchemy/State';
 import * as Effect from 'effect/Effect';
 import * as Redacted from 'effect/Redacted';
 
+import type { RateLimiter } from './src/trusted/rate-limiter';
 import type { TenantObject } from './src/trusted/tenant-object';
 
 // The ThadHub stack: one Worker that serves the TanStack Start app and hosts
@@ -101,10 +102,16 @@ export default Alchemy.Stack(
       domain: prod ? { name: PROD_DOMAIN } : undefined,
       env: {
         TENANT: Cloudflare.DurableObject<TenantObject>('TenantObject'),
+        RATE_LIMITER: Cloudflare.DurableObject<RateLimiter>('RateLimiter'),
         CONTENT: content,
         DB: database,
         // Test hook routes exist only on stages whose name starts with test.
         HUB_TEST_HOOKS: stage.startsWith('test') ? '1' : '0',
+        // The sign-in limit is on everywhere but test stages, whose tests
+        // sign in many times from one address and opt in with HUB_RATE_LIMIT.
+        HUB_RATE_LIMIT: stage.startsWith('test')
+          ? (env.HUB_RATE_LIMIT ?? '0')
+          : '1',
         ...(prod
           ? { HUB_ORIGIN: `https://${PROD_DOMAIN}` }
           : plain('HUB_ORIGIN')),

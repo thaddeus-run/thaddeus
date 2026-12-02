@@ -51,7 +51,8 @@
     "@thaddeus.run/platform": "workspace:*",
     "@thaddeus.run/provenance": "workspace:*",
     "@thaddeus.run/review": "workspace:*",
-    "@thaddeus.run/store": "workspace:*"
+    "@thaddeus.run/store": "workspace:*",
+    "diff": "catalog:"
   },
   "devDependencies": {
     "@thaddeus.run/agent": "workspace:*",

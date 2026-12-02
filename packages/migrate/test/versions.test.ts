@@ -1,8 +1,3 @@
-import {
-  type Authorization,
-  proveAction,
-  proveIssue,
-} from '@thaddeus.run/authority';
 import { Identity } from '@thaddeus.run/identity';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { describe, expect, test } from 'bun:test';
@@ -17,11 +12,12 @@ import {
 } from '../src';
 import {
   Author,
+  buildPatches,
   keyless,
+  readOnly,
   readSource,
   refused,
   service,
-  type Service,
   steps,
   tenant,
   text,
@@ -64,37 +60,12 @@ async function migrated() {
   const st = await steps(s, owner, 'acme', 'web');
   await s.migrator.begin(st.edit, token, source.evidence);
   await transfer(source, owner, s.migrator, st.edit, token);
+  await buildPatches(s.migrator, st);
   await s.migrator.verify(st.read);
   await s.migrator.cutover(st.integrate, await source.latest());
   const main = source.views.find((v) => v.view === 'main');
   if (main === undefined) throw new Error('the source has no main view');
   return { owner, s, source, st, main };
-}
-
-// A read authorization for `who` that covers only `paths`.
-async function readOnly(
-  s: Service,
-  who: Identity,
-  paths: string[]
-): Promise<Authorization> {
-  const request = {
-    service: s.authority.did,
-    tenant: 'acme',
-    principal: who.did,
-    subject: who.did,
-    kind: 'human' as const,
-    grants: [{ repo: 'web', scopes: ['read' as const], paths }],
-  };
-  const { token } = await s.authority.issue(
-    request,
-    proveIssue(who, request, { now: s.clock.now() })
-  );
-  const action = { scope: 'read' as const, tenant: 'acme', repo: 'web', paths };
-  return s.authority.authorize(
-    token,
-    action,
-    proveAction(who, token, action, { now: s.clock.now() })
-  );
 }
 
 describe('reading earlier versions of a migrated repository', () => {
@@ -314,21 +285,30 @@ describe('sending files to a migration target', () => {
     return { owner, s, source, token, st, files };
   }
 
-  // Wraps `inner` the way a remote client would, counting what it uploads
-  // and failing like a dropped connection after `failAfter` uploads.
-  function remote(inner: MigrationTarget, failAfter = Infinity) {
+  // Wraps `inner` the way a remote client would, counting what it uploads.
+  // `page` lists at most that many missing files per answer, as a hub
+  // does; `batches` fail like a dropped connection after that many uploads.
+  function remote(
+    inner: MigrationTarget,
+    options: { page?: number; batches?: number } = {}
+  ) {
     const sent: FileUpload[] = [];
     let asked = 0;
+    let uploads = 0;
     const target: MigrationTarget = {
       service: inner.service,
-      missing: () => {
+      missing: async (limit) => {
         asked += 1;
-        return inner.missing();
+        const files = await inner.missing(limit);
+        return files.slice(0, options.page ?? files.length);
       },
-      put: async (file) => {
-        if (sent.length >= failAfter) throw new Error('connection dropped');
-        sent.push(file);
-        return inner.put(file);
+      putMany: async (files) => {
+        if (uploads >= (options.batches ?? Infinity)) {
+          throw new Error('connection dropped');
+        }
+        uploads += 1;
+        sent.push(...files);
+        return inner.putMany(files);
       },
     };
     return { target, sent, asked: () => asked };
@@ -338,7 +318,12 @@ describe('sending files to a migration target', () => {
     const { owner, s, source, token, st, files } = await begun();
     expect(files).toBe(6);
 
-    const first = remote(boundTarget(s.migrator, st.edit), 3);
+    // Three files a page, so the first batch holds three, then the
+    // connection drops.
+    const first = remote(boundTarget(s.migrator, st.edit), {
+      page: 3,
+      batches: 1,
+    });
     let caught: unknown;
     try {
       await transferTo(source, owner, first.target, token);
@@ -362,7 +347,60 @@ describe('sending files to a migration target', () => {
       second.sent.some((f) => firstSent.has(`${f.path}\0${f.contentId}`))
     ).toBe(false);
     expect(await s.migrator.missing(st.edit)).toEqual([]);
+    await buildPatches(s.migrator, st);
     expect((await s.migrator.verify(st.read)).files).toBe(files);
+  });
+
+  test('transferTo asks again until nothing is missing, as a hub lists a page at a time', async () => {
+    const { owner, s, source, token, st, files } = await begun();
+    const paged = remote(boundTarget(s.migrator, st.edit), { page: 4 });
+    const batches: number[] = [];
+
+    expect(
+      await transferTo(source, owner, paged.target, token, {
+        onBatch: (sent) => batches.push(sent.stored + sent.present),
+      })
+    ).toEqual({ stored: files, present: 0, remaining: 0 });
+    // Four, then the two left, then an empty list.
+    expect(paged.asked()).toBe(3);
+    expect(batches).toEqual([4, 2]);
+    expect(await s.migrator.missing(st.edit)).toEqual([]);
+  });
+
+  test('transferTo with a limit counts what the last page left', async () => {
+    const { owner, s, source, token, st, files } = await begun();
+    expect(files).toBe(6);
+
+    // A limit at the end of a page asks once more to count what is left.
+    const first = remote(boundTarget(s.migrator, st.edit), { page: 4 });
+    expect(
+      await transferTo(source, owner, first.target, token, { limit: 4 })
+    ).toEqual({ stored: 4, present: 0, remaining: 2 });
+    expect(first.asked()).toBe(2);
+    // A limit inside a page counts the rest of that page.
+    const second = remote(boundTarget(s.migrator, st.edit), { page: 4 });
+    expect(
+      await transferTo(source, owner, second.target, token, { limit: 1 })
+    ).toEqual({ stored: 1, present: 0, remaining: 1 });
+    expect(second.asked()).toBe(1);
+  });
+
+  test('transferTo refuses a target that lists a file again after accepting it', async () => {
+    const { owner, s, source, token, st } = await begun();
+    const inner = boundTarget(s.migrator, st.edit);
+    let uploads = 0;
+    // Accepts every batch and records nothing.
+    const forgetful: MigrationTarget = {
+      service: inner.service,
+      missing: (limit) => inner.missing(limit),
+      putMany: (files) => {
+        uploads += 1;
+        return Promise.resolve({ stored: files.length, present: 0 });
+      },
+    };
+
+    await refused(transferTo(source, owner, forgetful, token), 'incomplete');
+    expect(uploads).toBe(1);
   });
 
   test('transferTo keeps the limit option of transfer', async () => {

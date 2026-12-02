@@ -14,13 +14,18 @@ import { createServer } from '../../../../packages/server/src';
 
 export { readSource };
 // From the same source files as readSource, so its Source type matches.
-export { transferTo } from '../../../../packages/migrate/src';
+export {
+  evidenceRecords,
+  type Source,
+  transferTo,
+} from '../../../../packages/migrate/src';
 export type { Keyless };
 
 /**
  * Creates `name` on a fresh keyless server, owned by `owner`, with one
  * published version per entry of `versions`. `maxRequestBodyBytes` raises
- * the server's 16 MiB limit on one push, for versions with large files.
+ * the server's 16 MiB limits on one push and on one page it answers, for
+ * versions with large files.
  */
 export async function sourceRepo(
   owner: Identity,
@@ -36,6 +41,7 @@ export async function sourceRepo(
           const s = createServer({
             backend: new MemoryBackend(),
             maxRequestBodyBytes: options.maxRequestBodyBytes,
+            maxPageResponseBytes: options.maxRequestBodyBytes,
           });
           return { url, fetch: s.fetch.bind(s) };
         })();

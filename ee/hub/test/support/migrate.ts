@@ -1,8 +1,108 @@
 import type { Identity } from '@thaddeus.run/identity';
+import {
+  type Cutover,
+  EVIDENCE_PART_BYTES,
+  PATCH_FILES,
+  type Progress,
+  VERIFY_FILES,
+} from '@thaddeus.run/migrate';
 
-import { HubClient } from '../../../../packages/cli/src/hub-client';
+import {
+  evidenceParts,
+  HubClient,
+  type HubMigration,
+} from '../../../../packages/cli/src/hub-client';
 import type { Dev } from './dev';
-import { type Keyless, readSource, sourceRepo, transferTo } from './source';
+import {
+  evidenceRecords,
+  type Keyless,
+  readSource,
+  type Source,
+  sourceRepo,
+  transferTo,
+} from './source';
+
+/** A step a run can stop in, as a CLI killed partway through it would. */
+export type Stop =
+  | 'open'
+  | 'evidence'
+  | 'finish'
+  | 'upload'
+  | 'patches'
+  | 'verify';
+
+export interface StepOptions {
+  // Ends the run in this step: after open or finish, after half the
+  // evidence parts or half the uploads, or after one patch or one verified
+  // file.
+  readonly stop?: Stop;
+  // The most encoded bytes one evidence part holds; EVIDENCE_PART_BYTES
+  // unless a test wants several small parts.
+  readonly partBytes?: number;
+}
+
+export interface StepRun {
+  // What finish answered, or null when the run stopped before it.
+  readonly finished: Progress | null;
+  // What cutover answered, or null when the run stopped before it.
+  readonly cutover: Cutover | null;
+}
+
+// The CLI's own split, re-exported for the tests that size parts.
+export { evidenceParts };
+
+/**
+ * Runs the steps `thaddeus hub migrate` runs against a hub, in order: open
+ * the consent, send the evidence in parts, finish it, upload what is
+ * missing, build patches and verify a slice at a time, then cut over.
+ * `stop` ends the run partway through one step and leaves the rest undone.
+ */
+export async function migrateSteps(
+  migration: HubMigration,
+  read: Source,
+  owner: Identity,
+  consent: string,
+  options: StepOptions = {}
+): Promise<StepRun> {
+  const { stop } = options;
+  const stopped = (finished: Progress | null = null): StepRun => ({
+    finished,
+    cutover: null,
+  });
+  await migration.open(consent);
+  if (stop === 'open') return stopped();
+  const parts = evidenceParts(
+    evidenceRecords(read.evidence),
+    options.partBytes ?? EVIDENCE_PART_BYTES
+  );
+  const sent =
+    stop === 'evidence' ? parts.slice(0, Math.ceil(parts.length / 2)) : parts;
+  for (const part of sent) await migration.evidence(part);
+  if (stop === 'evidence') return stopped();
+  const finished = await migration.finish();
+  if (stop === 'finish') return stopped(finished);
+  await transferTo(
+    read,
+    owner,
+    migration,
+    consent,
+    stop === 'upload' ? { limit: Math.ceil(finished.missing / 2) } : {}
+  );
+  if (stop === 'upload') return stopped(finished);
+  for (;;) {
+    const built = await migration.patches(stop === 'patches' ? 1 : PATCH_FILES);
+    if (built.done || stop === 'patches') break;
+  }
+  if (stop === 'patches') return stopped(finished);
+  for (;;) {
+    const checked = await migration.verifyNext(
+      stop === 'verify' ? 1 : VERIFY_FILES
+    );
+    if (checked.done || stop === 'verify') break;
+  }
+  if (stop === 'verify') return stopped(finished);
+  return { finished, cutover: await migration.cutover(await read.latest()) };
+}
 
 /**
  * Publishes `versions` to a fresh keyless repository owned by `owner` and
@@ -30,9 +130,6 @@ export async function migrateRepo(
   const migration = hub.migration(target, token, service);
   const read = await readSource(source, owner, name);
   const consent = read.consent(owner, { service, tenant, repo });
-  await migration.begin(consent, read.evidence);
-  await transferTo(read, owner, migration, consent);
-  await migration.verify();
-  await migration.cutover(await read.latest());
+  await migrateSteps(migration, read, owner, consent);
   return { source, hub, service };
 }

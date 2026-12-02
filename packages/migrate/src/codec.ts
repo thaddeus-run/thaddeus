@@ -11,6 +11,11 @@ export function byCodeUnit(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/** A number as twelve digits, so stored keys sort in numeric order. */
+export function pad(n: number): string {
+  return String(n).padStart(12, '0');
+}
+
 export function utf8(text: string): Uint8Array {
   return encoder.encode(text);
 }

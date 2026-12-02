@@ -1,11 +1,20 @@
 import { Client } from '@thaddeus.run/client';
 import type { Identity } from '@thaddeus.run/identity';
 import {
+  type Consent,
   type Cutover,
+  decodeConsent,
+  evidenceRecords,
   type MigrationPhase,
+  type MigrationState,
+  PATCH_FILES,
+  type PinnedView,
+  type Report,
   Source,
   transferTo,
+  VERIFY_FILES,
 } from '@thaddeus.run/migrate';
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
@@ -20,7 +29,10 @@ import { parseArgs, type ParseArgsConfig } from 'node:util';
 
 import { cliConfigDir, isServerUrl } from './config';
 import {
+  evidenceParts,
+  type FetchLike,
   HubClient,
+  type HubMigration,
   HubRefusal,
   type HubTarget,
   type Linked,
@@ -36,10 +48,15 @@ import { abortableSleep, type WatchSleep } from './watch';
 /** The hub `thaddeus hub login` links to when no URL is given. */
 export const DEFAULT_HUB = 'https://hub.thaddeus.run';
 
-// Files sent per transferTo call, and so per progress line.
-const BATCH = 100;
-
 const NOT_LOGGED_IN = 'not logged in to a hub, run thaddeus hub login';
+
+/**
+ * How many times in all `thaddeus hub migrate` sends one read to the
+ * keyless source when the server closes it before answering, and the pause
+ * between two sends.
+ */
+const SOURCE_ATTEMPTS = 30;
+const SOURCE_PAUSE_MS = 1_000;
 
 const USAGE = [
   'usage: thaddeus hub login [url]',
@@ -51,6 +68,7 @@ const USAGE = [
 
 // How `hub status` words each migration state, followed by its time.
 const PHASE: Record<MigrationPhase, string> = {
+  receiving: 'receiving evidence since',
   importing: 'importing since',
   verified: 'verified at',
   cutover: 'cut over at',
@@ -90,6 +108,96 @@ export interface HubLogin {
 /** Where the hub link lives under a config home. */
 export function hubPath(home: string): string {
   return join(cliConfigDir(home), 'hub.json');
+}
+
+/**
+ * Where `thaddeus hub migrate` keeps the consent of an unfinished migration
+ * into `repo` of the organization with tenant ID `tenant` on the hub at
+ * `url`, beside hub.json. Keyed by the tenant ID the consent names, not the
+ * handle, so a rerun after the organization's handle changed still finds it.
+ */
+export function consentPath(
+  home: string,
+  url: string,
+  tenant: string,
+  repo: string
+): string {
+  const key = createHash('sha256')
+    .update(`${url}\0${tenant}\0${repo}`)
+    .digest('hex')
+    .slice(0, 32);
+  return join(cliConfigDir(home), 'hub-consents', `${key}.json`);
+}
+
+/**
+ * The consent of an unfinished migration, saved so a rerun goes on under
+ * it: the hub keeps the evidence received, the patches cursor and the
+ * verify cursor per consent, so a new consent would start them over.
+ */
+interface SavedConsent {
+  readonly url: string;
+  // The organization's tenant ID, as the consent names it.
+  readonly tenant: string;
+  readonly repo: string;
+  readonly source: { readonly server: string; readonly repo: string };
+  // The source heads the consent pins.
+  readonly views: readonly PinnedView[];
+  readonly token: string;
+}
+
+// A saved consent with less time than this left is not used again, so it
+// cannot expire during the rest of the migration.
+const CONSENT_MARGIN_MS = 60 * 60 * 1000;
+
+// The states of a migration that has not been cut over or rolled back.
+const PENDING: readonly MigrationPhase[] = [
+  'receiving',
+  'importing',
+  'verified',
+];
+
+// The saved consent for `repo` of the organization with tenant ID `tenant`
+// on the hub at `url`, or null when there is none or it cannot be read.
+function loadConsent(
+  home: string,
+  url: string,
+  tenant: string,
+  repo: string
+): SavedConsent | null {
+  try {
+    return JSON.parse(
+      readFileSync(consentPath(home, url, tenant, repo), 'utf8')
+    ) as SavedConsent;
+  } catch {
+    return null;
+  }
+}
+
+// Writes a saved consent readable by this user only, like hub.json.
+function saveConsent(home: string, saved: SavedConsent): void {
+  const path = consentPath(home, saved.url, saved.tenant, saved.repo);
+  mkdirSync(join(path, '..'), { recursive: true, mode: 0o700 });
+  writeFileSync(path, `${JSON.stringify(saved, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(path, 0o600);
+}
+
+// Removes a saved consent once the hub confirmed the cutover or rollback.
+// The hub step already happened, so a file that cannot be removed only
+// gets a warning and the command still succeeds.
+function forgetConsent(
+  env: HubEnv,
+  url: string,
+  tenant: string,
+  repo: string
+): void {
+  const path = consentPath(env.home, url, tenant, repo);
+  try {
+    rmSync(path, { force: true });
+  } catch (error) {
+    env.err(
+      `warning: could not remove the saved consent ${path}: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
 }
 
 /** The saved hub link, or null when this machine is not logged in. */
@@ -382,8 +490,11 @@ function logout(args: readonly string[], env: HubEnv): number {
 /**
  * Moves a keyless repository into `<org>/<repo>` on the linked hub: read and
  * verify the source, have the hub prepare the repository, sign the owner's
- * consent for the hub's service, upload every file in batches, then verify
- * and cut over. A rerun after a failure uploads only what the hub lacks.
+ * consent for the hub's service, then run the hub's bounded steps in order
+ * (see `runSteps`). The consent is saved until the cutover, so a rerun after
+ * a failure goes on under it from the step that stopped (see `consentFor`),
+ * and a rerun after a cutover whose answer was lost reports the migration
+ * done (see `cutOverEarlier`).
  */
 async function migrate(
   args: readonly string[],
@@ -407,9 +518,25 @@ async function migrate(
   if (session === null) return 1;
   const { login: saved, identity, hub } = session;
   const resolved = await resolveTarget(env, hub, target);
+  const { org, repo } = resolved;
+  const earlier = await cutOverEarlier(env, hub, resolved, identity, {
+    server,
+    repo: sourceRepo,
+  });
+  if (earlier !== null) {
+    env.out(
+      `${org}/${repo} was already cut over at ${new Date(earlier.at).toISOString()}, under the consent this machine signed for it`
+    );
+    return 0;
+  }
 
+  env.out(`reading ${sourceRepo} from ${server}`);
   const source = await Source.read(
-    new Client(server, identity, env.fetchImpl),
+    new Client(
+      server,
+      identity,
+      sourceFetch(env.fetchImpl ?? ((request) => fetch(request)), env)
+    ),
     sourceRepo,
     { server }
   );
@@ -427,43 +554,269 @@ async function migrate(
   if (service !== saved.service) saveHubLogin(env.home, { ...saved, service });
   const token = await hub.issue(resolved, service);
   const migration = hub.migration(resolved, token, service);
-  const consent = source.consent(identity, {
-    service,
+  const consent = await consentFor(env, migration, {
+    url: hub.url,
     tenant: resolved.tenant,
-    repo: resolved.repo,
+    repo,
+    source: { server, repo: sourceRepo },
+    views: source.pinned(),
+    service,
+    identity,
+    sign: () =>
+      source.consent(identity, { service, tenant: resolved.tenant, repo }),
   });
-  const begun = await migration.begin(consent, source.evidence);
+  const opened = await migration.open(consent.token);
   progress.resumable = true;
-  if (begun.missing < begun.files) {
+  env.out(`opened the migration into ${org}/${repo}`);
+  if (consent.reused !== null) {
     env.out(
-      `resuming: ${begun.files - begun.missing} of ${begun.files} files are already on the hub`
+      `continuing under the consent signed at ${new Date(consent.reused.issuedAt).toISOString()}`
+    );
+  }
+  const { files, cutover } = await runSteps(
+    migration,
+    source,
+    identity,
+    consent.token,
+    consent.receiving ? opened.received : Number.POSITIVE_INFINITY,
+    env.out
+  );
+  forgetConsent(env, hub.url, resolved.tenant, repo);
+  env.out(
+    `migrated ${files} files, cut over at version ${mainVersion(cutover)}`
+  );
+  return 0;
+}
+
+/**
+ * The hub's state of a migration that an earlier run cut over, or null. A
+ * run whose cutover answer was lost keeps its saved consent, and a rerun
+ * would sign a new one only to hear that the repository is already in the
+ * hub. So before anything else, when this machine saved a consent for the
+ * same source and the hub reports the migration cut over under that very
+ * consent, the migration is done: the saved consent is forgotten and the
+ * state returned. This asks the hub only when a consent is saved, and a
+ * refusal here leaves the answer to the steps that follow.
+ */
+async function cutOverEarlier(
+  env: HubEnv,
+  hub: HubClient,
+  target: HubTarget,
+  identity: Identity,
+  source: { readonly server: string; readonly repo: string }
+): Promise<MigrationState | null> {
+  const saved = loadConsent(env.home, hub.url, target.tenant, target.repo);
+  if (saved === null) return null;
+  let consent: Consent;
+  try {
+    consent = decodeConsent(saved.token);
+  } catch {
+    return null;
+  }
+  if (
+    consent.source.owner !== identity.did ||
+    consent.tenant !== target.tenant ||
+    consent.repo !== target.repo ||
+    consent.source.server !== source.server ||
+    consent.source.repo !== source.repo
+  ) {
+    return null;
+  }
+  let state: MigrationState | null;
+  try {
+    const token = await hub.issue(target, consent.service);
+    state = await hub.migration(target, token, consent.service).status();
+  } catch (error) {
+    if (error instanceof HubRefusal) return null;
+    throw error;
+  }
+  if (state?.state !== 'cutover' || state.consent !== consent.id) return null;
+  forgetConsent(env, hub.url, target.tenant, target.repo);
+  return state;
+}
+
+/**
+ * The consent this run migrates under. The one saved for this hub,
+ * organization and repository is used again while it still fits: this key
+ * signed it for the same service, source server and repository, it pins
+ * the heads the source has now, it has at least CONSENT_MARGIN_MS left, and
+ * the hub's pending migration is under it. Otherwise a new one is signed
+ * and saved before the hub sees it, so a run stopped from then on goes on
+ * under it. `receiving` says whether the hub still takes evidence under it.
+ */
+async function consentFor(
+  env: HubEnv,
+  migration: HubMigration,
+  want: Omit<SavedConsent, 'token'> & {
+    readonly service: string;
+    readonly identity: Identity;
+    readonly sign: () => string;
+  }
+): Promise<{ token: string; receiving: boolean; reused: Consent | null }> {
+  const saved = loadConsent(env.home, want.url, want.tenant, want.repo);
+  const fits = saved === null ? null : fitting(saved, want);
+  if (saved !== null && fits !== null) {
+    const state = await migration.status();
+    if (
+      state !== null &&
+      PENDING.includes(state.state) &&
+      state.consent === fits.id
+    ) {
+      return {
+        token: saved.token,
+        receiving: state.state === 'receiving',
+        reused: fits,
+      };
+    }
+  }
+  const { service: _service, identity: _identity, sign, ...where } = want;
+  const token = sign();
+  saveConsent(env.home, { ...where, token });
+  return { token, receiving: true, reused: null };
+}
+
+// The saved consent decoded, when it is the one `want` would sign now apart
+// from its time; null otherwise.
+function fitting(
+  saved: SavedConsent,
+  want: Omit<SavedConsent, 'token'> & {
+    readonly service: string;
+    readonly identity: Identity;
+  }
+): Consent | null {
+  let consent: Consent;
+  try {
+    consent = decodeConsent(saved.token);
+  } catch {
+    return null;
+  }
+  const views = JSON.stringify(want.views);
+  const fits =
+    consent.source.owner === want.identity.did &&
+    consent.service === want.service &&
+    consent.tenant === want.tenant &&
+    consent.repo === want.repo &&
+    consent.source.server === want.source.server &&
+    consent.source.repo === want.source.repo &&
+    JSON.stringify(consent.views) === views &&
+    JSON.stringify(saved.views) === views &&
+    consent.expiresAt - Date.now() >= CONSENT_MARGIN_MS;
+  return fits ? consent : null;
+}
+
+/**
+ * The steps after `open`, each repeated until the hub says it is done and
+ * each printing a line of progress: the evidence in parts of at most
+ * EVIDENCE_PART_BYTES, finish, uploads of what the hub still lacks, patches
+ * PATCH_FILES pairs at a time, verify VERIFY_FILES files at a time, then
+ * cutover against the source's current heads. Under a consent used again,
+ * each step goes on from where the hub's progress for it stands. `received`
+ * is how many evidence records the hub has, in the order they are sent
+ * here; a count short of the truth only sends some again, which the hub
+ * keeps once.
+ */
+async function runSteps(
+  migration: HubMigration,
+  source: Source,
+  identity: Identity,
+  consent: string,
+  received: number,
+  out: (line: string) => void
+): Promise<{ files: number; cutover: Cutover }> {
+  const records = evidenceRecords(source.evidence);
+  const has = Math.min(received, records.length);
+  if (has > 0) {
+    out(`the hub already has ${has} of ${records.length} evidence records`);
+  }
+  const parts = evidenceParts(records.slice(has));
+  for (const [i, part] of parts.entries()) {
+    await migration.evidence(part);
+    out(`sent evidence part ${i + 1} of ${parts.length}`);
+  }
+  const finished = await migration.finish();
+  out(`checked the evidence of ${finished.files} files`);
+  if (finished.missing < finished.files) {
+    out(
+      `resuming: ${finished.files - finished.missing} of ${finished.files} files are already on the hub`
     );
   }
 
   let sent = 0;
-  let remaining = begun.missing;
-  while (remaining > 0) {
-    const batch = await transferTo(source, identity, migration, consent, {
-      limit: BATCH,
-    });
-    sent += batch.stored + batch.present;
-    remaining = batch.remaining;
-    env.out(`uploaded ${sent} of ${begun.missing} files`);
-    // Every missing file has gone once; a hub that still lacks some is not
-    // recording them, and another pass would loop.
-    if (remaining > 0 && sent >= begun.missing) {
-      throw new Error(
-        `the hub still lacks ${remaining} files after ${sent} uploads`
-      );
-    }
+  await transferTo(source, identity, migration, consent, {
+    onBatch: (batch) => {
+      sent += batch.stored + batch.present;
+      out(`uploaded ${sent} of ${finished.missing} files`);
+    },
+  });
+
+  for (;;) {
+    const built = await migration.patches(PATCH_FILES);
+    out(`built ${built.built} of ${built.total} patches`);
+    if (built.done) break;
   }
 
-  await migration.verify();
+  let report: Report;
+  for (;;) {
+    const checked = await migration.verifyNext(VERIFY_FILES);
+    if (checked.done) {
+      report = checked.report;
+      break;
+    }
+    out(`verified ${checked.checked} of ${checked.total} files`);
+  }
+  out(`verified ${report.files} of ${report.files} files`);
+
   const cutover = await migration.cutover(await source.latest());
-  env.out(
-    `migrated ${begun.files} files, cut over at version ${mainVersion(cutover)}`
-  );
-  return 0;
+  return { files: finished.files, cutover };
+}
+
+/**
+ * The fetch `thaddeus hub migrate` reads the keyless source with.
+ * `thaddeus serve` closes a request after 10 s without traffic, and the
+ * first request after the server starts loads the whole repository before
+ * it answers. A 15,000-file repository on a disk the page cache did not
+ * hold took longer than that, so the read failed with "The socket
+ * connection was closed unexpectedly". The server goes on loading after it
+ * closes the connection and keeps the repository in memory, so the same
+ * read sent again gets its answer once the load is done. Only reads (GET
+ * and HEAD) are sent again, only when the connection closed before an
+ * answer, and at most SOURCE_ATTEMPTS times in all.
+ */
+export function sourceFetch(
+  fetchImpl: FetchLike,
+  env: Pick<HubEnv, 'out' | 'sleep' | 'signal'>
+): FetchLike {
+  const sleep = env.sleep ?? abortableSleep;
+  const signal = env.signal ?? new AbortController().signal;
+  return async (request) => {
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      return fetchImpl(request);
+    }
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        // A copy each time, as a Request may be used once.
+        return await fetchImpl(new Request(request));
+      } catch (error) {
+        if (!closedEarly(error) || attempt >= SOURCE_ATTEMPTS) throw error;
+        env.out(
+          `the keyless server closed a read before answering; sending it again (attempt ${attempt + 1} of ${SOURCE_ATTEMPTS})`
+        );
+        await sleep(SOURCE_PAUSE_MS, signal);
+        if (signal.aborted) throw error;
+      }
+    }
+  };
+}
+
+// Whether `error` is a connection the server closed before it answered:
+// ECONNRESET as Bun's fetch reports it, UND_ERR_SOCKET as Node's does.
+function closedEarly(error: unknown): boolean {
+  const { code, cause } = (error ?? {}) as {
+    code?: unknown;
+    cause?: { code?: unknown };
+  };
+  const reported = code ?? cause?.code;
+  return reported === 'ECONNRESET' || reported === 'UND_ERR_SOCKET';
 }
 
 // The version main reached at cutover, or the newest of any view without one.
@@ -529,6 +882,7 @@ async function rollback(args: readonly string[], env: HubEnv): Promise<number> {
   }
   const token = await session.hub.issue(resolved, service);
   await session.hub.migration(resolved, token, service).rollback();
+  forgetConsent(env, session.hub.url, resolved.tenant, repo);
   env.out(
     `withdrew ${org}/${repo} from ${session.login.url}; the keyless source is the only copy again`
   );

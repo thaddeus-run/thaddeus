@@ -18,10 +18,14 @@ import { Identity, PublicIdentity } from '@thaddeus.run/identity';
 import type { HeadRecord } from '@thaddeus.run/log';
 import {
   decodeConsent,
-  type Evidence,
+  EVIDENCE_PART_BYTES,
+  EVIDENCE_PART_RECORDS,
+  type EvidenceRecord,
+  type FileUpload,
   MigrationError,
   type MigrationState,
   Migrator,
+  MISSING_LIMIT,
 } from '@thaddeus.run/migrate';
 import { MemoryBackend } from '@thaddeus.run/persist';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
@@ -37,14 +41,22 @@ import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 export const EMAIL = 'alice@example.com';
 const ALL_SCOPES: Scope[] = ['edit', 'execute', 'integrate', 'read', 'review'];
 const STEPS: Record<string, Scope> = {
-  begin: 'edit',
+  open: 'edit',
+  evidence: 'edit',
+  finish: 'edit',
   missing: 'edit',
-  put: 'edit',
+  upload: 'edit',
+  patches: 'edit',
   verify: 'read',
   cutover: 'integrate',
   rollback: 'integrate',
   status: 'read',
 };
+// The steps of thaddeus 0.1.12-alpha and older, which ThadHub answers with
+// 410.
+const RETIRED_STEPS = new Set(['begin', 'put']);
+const CLI_TOO_OLD =
+  'This hub needs thaddeus 0.1.13-alpha or newer to migrate. Update thaddeus and run the command again.';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -112,6 +124,88 @@ function refuse(status: number, code: string, message: string): Response {
   return Response.json({ error: code, message }, { status });
 }
 
+/**
+ * Reads a framed step body as ThadHub does: a 4-byte big-endian header
+ * length, the header as a store record, then byte segments back to back.
+ * `take` hands out the next segment and `end` refuses bytes left over.
+ */
+function unframe(body: Uint8Array): {
+  header: unknown;
+  take(length: unknown): Uint8Array;
+  end(): void;
+} {
+  const malformed = (why: string): never => {
+    throw new Refusal(400, 'malformed', `the body ${why}`);
+  };
+  if (body.byteLength < 4) malformed('has no header length');
+  const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  let offset = 4 + view.getUint32(0);
+  if (offset > body.byteLength) malformed('ends inside its header');
+  const header = decodeRecord(body.subarray(4, offset));
+  return {
+    header,
+    take(length) {
+      if (typeof length !== 'number' || !Number.isSafeInteger(length)) {
+        return malformed('lists a length that is not a whole number');
+      }
+      if (offset + length > body.byteLength) malformed('ends inside a segment');
+      const segment = body.subarray(offset, offset + length);
+      offset += length;
+      return segment;
+    },
+    end() {
+      if (offset !== body.byteLength) malformed('has bytes after its end');
+    },
+  };
+}
+
+// An upload body: `{ path, contentId, length }` per file, then the bytes.
+function uploadFiles(body: Uint8Array): FileUpload[] {
+  const { header, take, end } = unframe(body);
+  const files = (
+    header as { path: string; contentId: string; length: number }[]
+  ).map((f) => ({
+    path: f.path,
+    contentId: f.contentId,
+    bytes: take(f.length),
+  }));
+  end();
+  return files;
+}
+
+// An evidence part: the records, each encrypted object's ciphertext
+// replaced by its length, then the ciphertexts. A part over
+// EVIDENCE_PART_BYTES must hold one record, and no part holds more than
+// EVIDENCE_PART_RECORDS, as ThadHub requires.
+function evidenceOf(body: Uint8Array): EvidenceRecord[] {
+  const { header, take, end } = unframe(body);
+  const entries = header as EvidenceRecord[];
+  if (body.byteLength > EVIDENCE_PART_BYTES && entries.length !== 1) {
+    throw new Refusal(
+      413,
+      'too_large',
+      `an evidence part over ${EVIDENCE_PART_BYTES} bytes holds one record`
+    );
+  }
+  if (entries.length > EVIDENCE_PART_RECORDS) {
+    throw new Refusal(
+      413,
+      'too_large',
+      `an evidence part holds at most ${EVIDENCE_PART_RECORDS} records`
+    );
+  }
+  const records = entries.map((entry) => {
+    if (entry.kind !== 'object') return entry;
+    const object = entry.record as { ciphertext: unknown };
+    return {
+      ...entry,
+      record: { ...object, ciphertext: take(object.ciphertext) },
+    };
+  });
+  end();
+  return records;
+}
+
 // Trusted routes answer in store records: JSON that keeps byte arrays.
 function record(value: unknown): Response {
   return new Response(new Uint8Array(encodeRecord(value ?? null)), {
@@ -139,21 +233,40 @@ export class FakeHub {
   interval = 2;
   polls = 0;
   requests = 0;
-  puts = 0;
-  // After this many puts, every put fails as if the hub went away.
-  dieAfterPuts: number | undefined;
+  // Every migration step asked for, in order.
+  readonly steps: string[] = [];
+  // Files received in upload batches.
+  uploaded = 0;
+  // How many records each evidence request carried, in order.
+  readonly evidenceRecords: number[] = [];
+  // The most files one answer to missing lists; ThadHub's is MISSING_LIMIT.
+  missingLimit: number = MISSING_LIMIT;
+  // The most pairs one patches slice builds and files one verify slice
+  // checks, below the migrator's own caps, so a test can stop a step
+  // between slices.
+  patchLimit: number = Number.POSITIVE_INFINITY;
+  verifyLimit: number = Number.POSITIVE_INFINITY;
+  // After `after` requests to `step`, every request to it fails as if the
+  // hub went away.
+  dieAt: { step: string; after: number } | undefined;
+  // A step the hub carries out and whose answer is then lost, as when the
+  // connection drops after the hub acted.
+  loseAnswerTo: string | undefined;
   // When set, prepare and issue answer 426 update_cli, as ThadHub does for a
   // CLI older than an organization needs.
   updateCli = false;
   // The path of every request, in order.
   readonly paths: string[] = [];
   // Each tenant the CLI named and where: `prepare`, `issue`, `consent`, or a
-  // step such as `put`. A step's tenant is the one its proof verified for.
+  // step such as `upload`. A step's tenant is the one its proof verified for.
   readonly named: { where: string; tenant: string }[] = [];
   // Each organization's tenant ID by its current handle.
   readonly #tenants = new Map<string, string>();
   // Each old handle and the handle it is now.
   readonly #moved = new Map<string, string>();
+  // When set, every trusted route answers this instead, as a proxy in
+  // front of the hub might.
+  answerWith: { status: number; body: string } | undefined;
 
   static async open(): Promise<FakeHub> {
     const hub = new FakeHub();
@@ -248,13 +361,13 @@ export class FakeHub {
     const url = new URL(request.url);
     this.paths.push(url.pathname);
     const parts = url.pathname.split('/').filter((p) => p !== '');
-    if (
-      parts[4] === 'migrate' &&
-      parts[5] === 'put' &&
-      this.dieAfterPuts !== undefined &&
-      this.puts >= this.dieAfterPuts
-    ) {
-      throw new TypeError('the hub went away');
+    if (parts[4] === 'migrate' && parts[5] !== undefined) {
+      const step = parts[5];
+      const done = this.steps.filter((s) => s === step).length;
+      if (this.dieAt?.step === step && done >= this.dieAt.after) {
+        throw new TypeError('the hub went away');
+      }
+      if (step !== 'prepare') this.steps.push(step);
     }
     const body = new Uint8Array(await request.arrayBuffer());
     try {
@@ -269,6 +382,15 @@ export class FakeHub {
         );
       }
       const [api, trusted, org = '', repo = '', migrate, step = ''] = parts;
+      if (
+        api === 'api' &&
+        trusted === 'trusted' &&
+        this.answerWith !== undefined
+      ) {
+        return new Response(this.answerWith.body, {
+          status: this.answerWith.status,
+        });
+      }
       if (api === 'api' && trusted === 'trusted') {
         if (parts.length === 4 && repo === 'resolve') {
           return record(this.#resolve(org, body, request));
@@ -280,7 +402,11 @@ export class FakeHub {
           if (step === 'prepare') {
             return record(await this.#prepare(org, repo, body, request));
           }
-          return record(await this.#step(org, repo, step, url, body, request));
+          const answer = await this.#step(org, repo, step, url, body, request);
+          if (this.loseAnswerTo === step) {
+            throw new TypeError('the hub went away');
+          }
+          return record(answer);
         }
       }
       return refuse(404, 'not_found', 'not found');
@@ -389,6 +515,9 @@ export class FakeHub {
     if (parsed.tenant !== tenant) {
       throw new Refusal(400, 'malformed', 'the body names another tenant');
     }
+    if ((await this.migrator.status(tenant, repo))?.state === 'cutover') {
+      throw new Refusal(409, 'exists', `${org}/${repo} is already in ThadHub`);
+    }
     this.named.push({ where: 'prepare', tenant: parsed.tenant });
     this.prepared.push({ org, repo, source: parsed.source });
     await this.grant(org, repo, parsed.did);
@@ -460,6 +589,8 @@ export class FakeHub {
     body: Uint8Array,
     req: Request
   ): Promise<unknown> {
+    if (RETIRED_STEPS.has(step))
+      throw new Refusal(410, 'cli_too_old', CLI_TOO_OLD);
     const scope = STEPS[step];
     if (scope === undefined) throw new Refusal(404, 'not_found', 'not found');
     const tenant = this.#current(org);
@@ -469,41 +600,83 @@ export class FakeHub {
       throw new Refusal(401, 'unsigned', 'this route needs a signed request');
     }
     const proof = JSON.parse(decoder.decode(fromBase64url(proofText))) as Proof;
+    const path = url.pathname + url.search;
     const action: Action = {
       scope,
       tenant,
       repo,
       paths: ['**'],
-      digest: await requestDigest('POST', url.pathname + url.search, body),
+      digest: await requestDigest('POST', path, body),
     };
     const authorization = await this.authority.authorize(token, action, proof);
     this.named.push({ where: step, tenant });
+    const limit = url.searchParams.get('limit');
     const m = this.migrator;
     switch (step) {
-      case 'begin': {
-        const { consent, evidence } = decodeRecord(body) as {
-          consent: string;
-          evidence: Evidence;
-        };
+      case 'open': {
+        const { consent } = decodeRecord(body) as { consent: string };
         this.named.push({
           where: 'consent',
           tenant: decodeConsent(consent).tenant,
         });
-        return m.begin(authorization, consent, evidence);
+        return m.openEvidence(authorization, consent);
       }
-      case 'missing':
-        return m.missing(authorization);
-      case 'put': {
-        const outcome = await m.put(authorization, {
-          path: url.searchParams.get('path') ?? '',
-          contentId: url.searchParams.get('content') ?? '',
-          bytes: body,
-        });
-        this.puts += 1;
+      case 'evidence': {
+        const records = evidenceOf(body);
+        this.evidenceRecords.push(records.length);
+        return m.addEvidence(authorization, records);
+      }
+      case 'finish':
+        return m.finishEvidence(authorization);
+      case 'missing': {
+        const most = Math.min(
+          limit === null ? MISSING_LIMIT : Number(limit),
+          this.missingLimit
+        );
+        const files = await m.missing(authorization, most + 1);
+        return { files: files.slice(0, most), more: files.length > most };
+      }
+      case 'upload': {
+        const files = uploadFiles(body);
+        const outcome = await m.putMany(authorization, files);
+        this.uploaded += files.length;
         return outcome;
       }
+      case 'patches': {
+        // The read proof in the body covers this request over an empty body.
+        const { read } = decodeRecord(body) as {
+          read: { action: Action; proof: Proof };
+        };
+        const readAction: Action = {
+          scope: 'read',
+          tenant,
+          repo,
+          paths: ['**'],
+          digest: await requestDigest('POST', path, new Uint8Array()),
+        };
+        if (read.action.digest !== readAction.digest) {
+          throw new Refusal(
+            403,
+            'scope_denied',
+            'the read proof is for another request'
+          );
+        }
+        const reader = await this.authority.authorize(
+          token,
+          readAction,
+          read.proof
+        );
+        return m.patches(
+          reader,
+          authorization,
+          Math.min(Number(limit), this.patchLimit)
+        );
+      }
       case 'verify':
-        return m.verify(authorization);
+        return m.verifyNext(
+          authorization,
+          Math.min(Number(limit), this.verifyLimit)
+        );
       case 'cutover': {
         const { latest } = decodeRecord(body) as { latest: HeadRecord[] };
         return m.cutover(authorization, latest);

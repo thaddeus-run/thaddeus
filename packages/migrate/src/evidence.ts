@@ -5,8 +5,10 @@ import {
   type HeadRecord,
   type HeadRecordWire,
   type Op,
+  verifyHead,
   verifyHeadChain,
   verifyHeadSnapshot,
+  verifyOp,
 } from '@thaddeus.run/log';
 import { type Provenance, verifyProvenance } from '@thaddeus.run/provenance';
 import {
@@ -44,6 +46,21 @@ export interface Evidence {
   readonly vetoes: readonly Veto[];
   readonly reviews: readonly ReviewEvent[];
   readonly symbolOps: readonly SymbolOp[];
+}
+
+/** An encrypted object without its ciphertext: its address and its plaintext id. */
+export interface ObjectRef {
+  readonly id: string;
+  readonly plaintext_id: string;
+}
+
+/**
+ * Evidence with every encrypted object reduced to its `ObjectRef`: all that
+ * `checkGraph` reads. It holds no ciphertext, so the graph of a large
+ * repository stays small enough to check in one piece.
+ */
+export interface EvidenceGraph extends Omit<Evidence, 'objects'> {
+  readonly objects: readonly ObjectRef[];
 }
 
 export const EVIDENCE_KINDS = [
@@ -106,24 +123,63 @@ function invalid(message: string): never {
   throw new MigrationError('invalid_evidence', message);
 }
 
+// The key a record is filed under: its id for heads, operations, objects and
+// symbol operations, and a hash of its content for the rest. A record with
+// no string id gets the empty key, which no valid record has, so
+// `checkRecord` refuses it as malformed rather than this throwing on it.
+function keyOf(kind: EvidenceKind, record: unknown): string {
+  switch (kind) {
+    case 'head':
+    case 'op':
+    case 'object':
+    case 'symop':
+      return isRecord(record) && typeof record.id === 'string' ? record.id : '';
+    default:
+      return recordKey(kind, record);
+  }
+}
+
+// A head record in its stored wire form. A head that does not verify is
+// refused with the view, code and message the chain check gave it before
+// records were checked one at a time, instead of the TypeError
+// `encodeHeadRecord` throws.
+function headWire(head: HeadRecord): HeadRecordWire {
+  const checked = verifyHead(head);
+  if (!checked.ok) {
+    const view =
+      isRecord(head) && typeof head.view === 'string'
+        ? head.view
+        : 'a head record';
+    invalid(`${view}: ${checked.code}: ${checked.message}`);
+  }
+  return encodeHeadRecord(head);
+}
+
+// Every item of `evidence` as a keyed record, in input order and with
+// duplicates kept, so `verifyEvidence` checks each copy and not only the
+// one `evidenceRecords` keeps.
+function keyedRecords(evidence: Evidence): EvidenceRecord[] {
+  const out: EvidenceRecord[] = [];
+  const add = (kind: EvidenceKind, record: unknown) => {
+    out.push({ kind, key: keyOf(kind, record), record });
+  };
+  for (const head of evidence.heads) add('head', headWire(head));
+  for (const op of evidence.ops) add('op', op);
+  for (const object of evidence.objects) add('object', object);
+  for (const cap of evidence.caps) add('cap', cap);
+  for (const p of evidence.provenance) add('provenance', p);
+  for (const v of evidence.vetoes) add('veto', v);
+  for (const r of evidence.reviews) add('review', r);
+  for (const s of evidence.symbolOps) add('symop', s);
+  return out;
+}
+
 /** Splits evidence into keyed records, sorted by kind and key, without duplicates. */
 export function evidenceRecords(evidence: Evidence): EvidenceRecord[] {
   const out = new Map<string, EvidenceRecord>();
-  const add = (kind: EvidenceKind, key: string, record: unknown) => {
-    out.set(`${kind}/${key}`, { kind, key, record });
-  };
-  for (const head of evidence.heads) {
-    add('head', head.id, encodeHeadRecord(head));
+  for (const record of keyedRecords(evidence)) {
+    out.set(`${record.kind}/${record.key}`, record);
   }
-  for (const op of evidence.ops) add('op', op.id, op);
-  for (const object of evidence.objects) add('object', object.id, object);
-  for (const cap of evidence.caps) add('cap', recordKey('cap', cap), cap);
-  for (const p of evidence.provenance) {
-    add('provenance', recordKey('provenance', p), p);
-  }
-  for (const v of evidence.vetoes) add('veto', recordKey('veto', v), v);
-  for (const r of evidence.reviews) add('review', recordKey('review', r), r);
-  for (const s of evidence.symbolOps) add('symop', s.id, s);
   return [...out.entries()]
     .sort(([a], [b]) => byCodeUnit(a, b))
     .map(([, record]) => record);
@@ -235,23 +291,101 @@ function closure(
 }
 
 /**
- * Checks every record against the consent and against each other, then
- * reconstructs each pinned view's history. Refuses evidence that is not
- * exactly the source the owner pinned: a record that fails its signature, a
- * chain the consent's owner did not sign, a missing or extra operation,
- * ciphertext or a capability nothing references, or a history whose
- * revisions differ from the ones the owner signed in the consent.
+ * Checks one evidence record on its own: every signature and address it
+ * carries, and that it is filed under its own key. It needs no other record,
+ * so records can be checked as they arrive, in any order and in parts.
+ * `checkGraph` then checks how they fit together.
  */
-export function verifyEvidence(
-  evidence: Evidence,
+export function checkRecord(record: EvidenceRecord): void {
+  const { kind, record: value } = record;
+  switch (kind) {
+    case 'head':
+      try {
+        decodeHeadRecord(value);
+      } catch (error) {
+        invalid(
+          `a head record does not verify: ${error instanceof Error ? error.message : 'malformed'}`
+        );
+      }
+      break;
+    case 'op':
+      if (!isRecord(value) || typeof value.id !== 'string') {
+        invalid('an operation is malformed');
+      }
+      if (!verifyOp(value as unknown as Op)) {
+        invalid(`operation ${value.id} does not verify`);
+      }
+      break;
+    case 'object':
+      if (
+        !isRecord(value) ||
+        !(value.ciphertext instanceof Uint8Array) ||
+        address(value.ciphertext) !== value.id
+      ) {
+        invalid('an encrypted object is not addressed by its ciphertext');
+      }
+      break;
+    case 'cap':
+      if (!verifyCapability(value as Capability)) {
+        invalid('a capability does not verify');
+      }
+      break;
+    case 'provenance':
+      if (!verifyProvenance(value as Provenance)) {
+        invalid('a provenance claim does not verify');
+      }
+      break;
+    case 'veto':
+      if (!verifyVeto(value as Veto)) invalid('a veto does not verify');
+      break;
+    case 'review':
+      if (!verifyReview(value as ReviewEvent)) {
+        invalid('a review event does not verify');
+      }
+      break;
+    case 'symop':
+      if (!verifySymbolOp(value as SymbolOp)) {
+        invalid('a symbol operation does not verify');
+      }
+      break;
+    default:
+      invalid(`unknown evidence kind ${String(kind)}`);
+  }
+  if (record.key !== keyOf(kind, value)) {
+    invalid(`evidence ${kind}/${record.key} is not filed under its own key`);
+  }
+}
+
+/** The graph `checkGraph` reads from evidence: every record, objects without ciphertext. */
+export function graphOf(evidence: Evidence): EvidenceGraph {
+  return {
+    ...evidence,
+    objects: evidence.objects.map((object) => ({
+      id: object.id,
+      plaintext_id: object.plaintext_id,
+    })),
+  };
+}
+
+/**
+ * Checks how already-checked records fit together and against the consent,
+ * then reconstructs each pinned view's history. Refuses a chain the
+ * consent's owner did not sign, a missing or extra operation, ciphertext or
+ * a capability nothing references, one address that names two plaintext
+ * ids, or a history whose revisions differ from the ones the owner signed
+ * in the consent. It assumes `checkRecord` passed on every record and does
+ * not check an operation's signature again.
+ */
+export function checkGraph(
+  graph: EvidenceGraph,
   consent: Consent
 ): VerifiedEvidence {
   const owner = consent.source.owner;
   const repo = consent.source.repo;
   const heads = new Map<string, HeadRecord>();
-  for (const head of evidence.heads) heads.set(head.id, head);
+  for (const head of graph.heads) heads.set(head.id, head);
   const ops = new Map<string, Op>();
-  for (const op of evidence.ops) {
+  for (const op of graph.ops) {
     if (!isRecord(op) || typeof op.id !== 'string') {
       invalid('an operation is malformed');
     }
@@ -284,7 +418,8 @@ export function verifyEvidence(
     const reach = closure(tip.heads, ops);
     const snapshot = verifyHeadSnapshot(
       tip,
-      [...reach].map((id) => ops.get(id) as Op)
+      [...reach].map((id) => ops.get(id) as Op),
+      { opsVerified: true }
     );
     if (!snapshot.ok) {
       invalid(`${pinned.view}: ${snapshot.code}: ${snapshot.message}`);
@@ -310,8 +445,7 @@ export function verifyEvidence(
     if (op.payload !== null) payloads.add(op.payload.plaintext_id);
   }
   const prompts = new Set<string>();
-  for (const p of evidence.provenance) {
-    if (!verifyProvenance(p)) invalid('a provenance claim does not verify');
+  for (const p of graph.provenance) {
     if (!ops.has(p.op)) {
       invalid(
         `a provenance claim names operation ${p.op}, which is not migrated`
@@ -320,14 +454,15 @@ export function verifyEvidence(
     if (p.prompt !== null) prompts.add(p.prompt.plaintext_id);
   }
   const ciphertext = new Set<string>();
-  for (const object of evidence.objects) {
-    if (
-      !isRecord(object) ||
-      !(object.ciphertext instanceof Uint8Array) ||
-      address(object.ciphertext) !== object.id
-    ) {
-      invalid('an encrypted object is not addressed by its ciphertext');
+  // Each object's plaintext id by its address. Records are kept one per
+  // address, so a second claim on one address would be dropped unchecked.
+  const claims = new Map<string, string>();
+  for (const object of graph.objects) {
+    const claim = claims.get(object.id);
+    if (claim !== undefined && claim !== object.plaintext_id) {
+      invalid(`encrypted object ${object.id} names two plaintext ids`);
     }
+    claims.set(object.id, object.plaintext_id);
     if (
       !payloads.has(object.plaintext_id) &&
       !prompts.has(object.plaintext_id)
@@ -342,26 +477,16 @@ export function verifyEvidence(
   for (const pid of payloads) {
     if (!ciphertext.has(pid)) invalid(`the ciphertext for ${pid} is missing`);
   }
-  for (const cap of evidence.caps) {
-    if (!verifyCapability(cap)) invalid('a capability does not verify');
+  for (const cap of graph.caps) {
     if (!ciphertext.has(cap.object)) {
       invalid(`a capability names ${cap.object}, which is not migrated`);
     }
-  }
-  for (const veto of evidence.vetoes) {
-    if (!verifyVeto(veto)) invalid('a veto does not verify');
-  }
-  for (const event of evidence.reviews) {
-    if (!verifyReview(event)) invalid('a review event does not verify');
-  }
-  for (const symop of evidence.symbolOps) {
-    if (!verifySymbolOp(symop)) invalid('a symbol operation does not verify');
   }
 
   const allOps = [...ops.values()];
   const files = new Map<string, Entry>();
   const verified: VerifiedView[] = views.map(({ view, chain }) => {
-    const history = historyOf(allOps, chain);
+    const history = historyOf(allOps, chain, { opsVerified: true });
     const pinned = consent.views.find((v) => v.view === view);
     const revisions = history.map((v) => v.revision);
     if (
@@ -392,4 +517,21 @@ export function verifyEvidence(
     views: verified,
     files: sortEntries([...files.values()]),
   };
+}
+
+/**
+ * Checks every record against the consent and against each other, then
+ * reconstructs each pinned view's history. Refuses evidence that is not
+ * exactly the source the owner pinned: a record that fails its signature, a
+ * chain the consent's owner did not sign, a missing or extra operation,
+ * ciphertext or a capability nothing references, or a history whose
+ * revisions differ from the ones the owner signed in the consent. It is
+ * `checkRecord` on every record, then `checkGraph` once.
+ */
+export function verifyEvidence(
+  evidence: Evidence,
+  consent: Consent
+): VerifiedEvidence {
+  for (const record of keyedRecords(evidence)) checkRecord(record);
+  return checkGraph(graphOf(evidence), consent);
 }

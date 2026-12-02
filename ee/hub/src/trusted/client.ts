@@ -2,6 +2,16 @@ import type { Action, Proof } from '@thaddeus.run/authority';
 
 import type { HubEnv } from '../env';
 
+/** The most bytes one uploaded file may hold. */
+export const PUT_LIMIT = 16 * 1024 * 1024;
+
+/**
+ * The most bytes of one upload body, or of an evidence part that holds one
+ * record: a file of PUT_LIMIT or its encrypted object, or a batch the
+ * migrator bounds at BATCH_BYTES, with room for the header.
+ */
+export const UPLOAD_LIMIT = PUT_LIMIT + 1024 * 1024;
+
 // What every read or write on a tenant object carries: a credential, the one
 // action it is used for, and the holder's single-use signature over both.
 export interface Signed {

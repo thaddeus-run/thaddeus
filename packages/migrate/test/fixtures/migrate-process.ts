@@ -4,7 +4,7 @@
 // keeps its state in a FileBackend directory and nothing else.
 //
 //   import-crash  <dir> <url> <ownerHome> <guestHome>  begin, send two files, SIGKILL
-//   cutover-crash <dir> <url> <ownerHome> <guestHome>  resume, verify, SIGKILL mid-cutover
+//   cutover-crash <dir> <url> <ownerHome> <guestHome>  resume, build patches, verify, SIGKILL mid-cutover
 //   finish        <dir> <url> <ownerHome> <guestHome>  finish cutover, read, export, report
 import {
   Authority,
@@ -25,6 +25,7 @@ import { join } from 'node:path';
 import {
   MigrationError,
   Migrator,
+  PATCH_FILES,
   signConsent,
   Source,
   transfer,
@@ -155,7 +156,14 @@ if (mode === 'cutover-crash') {
   const token = readFileSync(consentFile, 'utf8');
   const resumed = await migrator.begin(edit, token, source.evidence);
   const sent = await transfer(source, owner, migrator, edit, token);
-  const report = await migrator.verify(await use('read'));
+  const read = await use('read');
+  // Verify refuses until every patch is built, so build them first, as the
+  // CLI does.
+  let patched = false;
+  while (!patched) {
+    patched = (await migrator.patches(read, edit, PATCH_FILES)).done;
+  }
+  const report = await migrator.verify(read);
   writeFileSync(
     join(dir, 'resume.json'),
     JSON.stringify({ missingAtResume: resumed.missing, ...sent, report })

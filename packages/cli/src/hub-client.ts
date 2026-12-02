@@ -2,19 +2,27 @@ import {
   type Action,
   type Grant,
   type IssueRequest,
+  type Proof,
   proveAction,
   proveIssue,
   type Scope,
 } from '@thaddeus.run/authority';
 import type { Identity } from '@thaddeus.run/identity';
-import type {
-  Cutover,
-  FileRef,
-  FileUpload,
-  MigrationState,
-  MigrationTarget,
-  Progress,
-  Report,
+import {
+  type Cutover,
+  EVIDENCE_PART_BYTES,
+  EVIDENCE_PART_RECORDS,
+  type EvidenceProgress,
+  type EvidenceRecord,
+  type FileRef,
+  type FileUpload,
+  type MigrationState,
+  type MigrationTarget,
+  type PatchProgress,
+  type Progress,
+  type Report,
+  VERIFY_FILES,
+  type VerifyProgress,
 } from '@thaddeus.run/migrate';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 
@@ -110,22 +118,160 @@ export function signBody(
   );
 }
 
+// A non-empty string, or undefined for anything else.
+function text(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined;
+}
+
+// The fields of a JSON object, or none for anything else.
+function fields(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+/**
+ * A refusal from an error response of any shape. The hub answers
+ * `{ error, message }` with string fields; a proxy in front of it may nest
+ * an object under `error`, such as `{ _tag, message }`. The code and
+ * message come from whichever string fields there are, and otherwise the
+ * code is `refused` and the message the raw body.
+ */
 async function refusal(res: Response): Promise<HubRefusal> {
-  const text = await res.text();
+  const raw = await res.text();
+  let parsed: unknown;
   try {
-    const body = JSON.parse(text) as { error?: string; message?: string };
-    return new HubRefusal(
-      res.status,
-      body.error ?? 'refused',
-      body.message ?? body.error ?? text
-    );
+    parsed = JSON.parse(raw);
   } catch {
-    return new HubRefusal(
-      res.status,
-      'refused',
-      text !== '' ? text : res.statusText
-    );
+    parsed = undefined;
   }
+  const body = fields(parsed);
+  const inner = fields(body.error);
+  const code =
+    text(body.error) ?? text(inner._tag) ?? text(inner.code) ?? text(body._tag);
+  const message =
+    text(body.message) ??
+    text(inner.message) ??
+    text(body.error) ??
+    text(raw) ??
+    res.statusText;
+  return new HubRefusal(res.status, code ?? 'refused', message);
+}
+
+/**
+ * Frames a header and the byte segments that follow it as one request body:
+ * a 4-byte big-endian header length, the header as a store record, then the
+ * segments back to back. Upload and evidence bodies use it, so file and
+ * ciphertext bytes travel raw instead of as base64 inside JSON. The hub reads
+ * it in ee/hub/src/trusted/tenant-object.ts (unframe); change both together.
+ */
+function frame(header: unknown, segments: readonly Uint8Array[]): Uint8Array {
+  const head = encodeRecord(header);
+  let size = 4 + head.byteLength;
+  for (const segment of segments) size += segment.byteLength;
+  const body = new Uint8Array(size);
+  new DataView(body.buffer).setUint32(0, head.byteLength);
+  body.set(head, 4);
+  let offset = 4 + head.byteLength;
+  for (const segment of segments) {
+    body.set(segment, offset);
+    offset += segment.byteLength;
+  }
+  return body;
+}
+
+/**
+ * An upload body: the header lists `{ path, contentId, length }` for each
+ * file, and the files' bytes follow in that order.
+ */
+export function uploadBody(files: readonly FileUpload[]): Uint8Array {
+  return frame(
+    files.map((f) => ({
+      path: f.path,
+      contentId: f.contentId,
+      length: f.bytes.byteLength,
+    })),
+    files.map((f) => f.bytes)
+  );
+}
+
+// An evidence record as an evidence part's header lists it, with an
+// encrypted object's ciphertext replaced by its length, and the ciphertext
+// that follows the header for it; null for any other record.
+function framedRecord(record: EvidenceRecord): {
+  entry: EvidenceRecord;
+  bytes: Uint8Array | null;
+} {
+  const object = record.record as { ciphertext?: unknown } | null;
+  if (record.kind !== 'object' || !(object?.ciphertext instanceof Uint8Array)) {
+    return { entry: record, bytes: null };
+  }
+  return {
+    entry: {
+      ...record,
+      record: { ...object, ciphertext: object.ciphertext.byteLength },
+    },
+    bytes: object.ciphertext,
+  };
+}
+
+/**
+ * The bytes `record` adds to an evidence part: its header entry and its
+ * ciphertext. A part holds at most EVIDENCE_PART_BYTES unless it holds one
+ * record, so a record larger than that goes in a part of its own.
+ */
+export function evidenceSize(record: EvidenceRecord): number {
+  const { entry, bytes } = framedRecord(record);
+  return encodeRecord(entry).byteLength + (bytes?.byteLength ?? 0);
+}
+
+/**
+ * Splits evidence records into parts, in order, of at most `partBytes`
+ * bytes once framed by `evidenceBody` and at most `partRecords` records,
+ * since the hub checks every record of a part in one request. A record
+ * larger than `partBytes`, such as a large file's encrypted object, goes
+ * in a part of its own, which the hub takes up to its upload limit.
+ */
+export function evidenceParts(
+  records: readonly EvidenceRecord[],
+  partBytes: number = EVIDENCE_PART_BYTES,
+  partRecords: number = EVIDENCE_PART_RECORDS
+): EvidenceRecord[][] {
+  // Each header entry encoded alone carries the record wrapper, which is
+  // more than the comma it costs in a list; the frame's length and the
+  // list's own wrapper fit in 64.
+  const budget = partBytes - 64;
+  const parts: EvidenceRecord[][] = [];
+  let part: EvidenceRecord[] = [];
+  let bytes = 0;
+  for (const record of records) {
+    const size = evidenceSize(record);
+    if (
+      part.length > 0 &&
+      (bytes + size > budget || part.length >= partRecords)
+    ) {
+      parts.push(part);
+      part = [];
+      bytes = 0;
+    }
+    part.push(record);
+    bytes += size;
+  }
+  if (part.length > 0) parts.push(part);
+  return parts;
+}
+
+/**
+ * An evidence part body: the header lists the records, each encrypted
+ * object's ciphertext replaced by its length, and the ciphertexts follow in
+ * that order.
+ */
+export function evidenceBody(records: readonly EvidenceRecord[]): Uint8Array {
+  const framed = records.map(framedRecord);
+  return frame(
+    framed.map((f) => f.entry),
+    framed.flatMap((f) => (f.bytes === null ? [] : [f.bytes]))
+  );
 }
 
 export interface LinkStart {
@@ -316,6 +462,43 @@ export class HubClient {
     ).token;
   }
 
+  // The path of one migration step, with its query. The path names the
+  // organization by handle.
+  #stepPath(
+    target: HubTarget,
+    step: string,
+    query: Record<string, string>
+  ): string {
+    const search = new URLSearchParams(query).toString();
+    return `/api/trusted/${target.org}/${target.repo}/migrate/${step}${search === '' ? '' : `?${search}`}`;
+  }
+
+  /**
+   * A single-use proof for `scope` over the whole repository, bound to one
+   * migration step request with `body` and `query`. The action names the
+   * organization by tenant ID.
+   */
+  async prove(
+    target: HubTarget,
+    token: string,
+    step: string,
+    scope: Scope,
+    body: Uint8Array = new Uint8Array(),
+    query: Record<string, string> = {}
+  ): Promise<{ action: Action; proof: Proof }> {
+    const { tenant, repo } = target;
+    // The hub hashes the path and query exactly as it receives them.
+    const url = new URL(`${this.url}${this.#stepPath(target, step, query)}`);
+    const action: Action = {
+      scope,
+      tenant,
+      repo,
+      paths: ['**'],
+      digest: await requestDigest('POST', url.pathname + url.search, body),
+    };
+    return { action, proof: proveAction(this.key, token, action) };
+  }
+
   /** One signed migration step. */
   async step<T>(
     target: HubTarget,
@@ -325,20 +508,8 @@ export class HubClient {
     body: Uint8Array = new Uint8Array(),
     query: Record<string, string> = {}
   ): Promise<T> {
-    const { org, tenant, repo } = target;
-    const search = new URLSearchParams(query).toString();
-    const path = `/api/trusted/${org}/${repo}/migrate/${step}${search === '' ? '' : `?${search}`}`;
-    // The hub hashes the path and query exactly as it receives them.
-    const url = new URL(`${this.url}${path}`);
-    const action: Action = {
-      scope,
-      tenant,
-      repo,
-      paths: ['**'],
-      digest: await requestDigest('POST', url.pathname + url.search, body),
-    };
-    const proof = proveAction(this.key, token, action);
-    const res = await this.#post(path, body, {
+    const { proof } = await this.prove(target, token, step, scope, body, query);
+    const res = await this.#post(this.#stepPath(target, step, query), body, {
       'x-thaddeus-token': token,
       'x-thaddeus-proof': base64url(encoder.encode(JSON.stringify(proof))),
     });
@@ -387,23 +558,80 @@ export class HubMigration implements MigrationTarget {
     );
   }
 
-  begin(consent: string, evidence: unknown): Promise<Progress> {
-    return this.#step('begin', 'edit', encodeRecord({ consent, evidence }));
+  /** Accepts the owner's consent and starts receiving its evidence. */
+  open(consent: string): Promise<EvidenceProgress> {
+    return this.#step('open', 'edit', encodeRecord({ consent }));
   }
 
-  missing(): Promise<FileRef[]> {
-    return this.#step('missing', 'edit');
+  /**
+   * Sends one part of the evidence, framed by `evidenceBody`. The hub
+   * refuses a part over EVIDENCE_PART_BYTES unless it holds one record, and
+   * a part of more than EVIDENCE_PART_RECORDS records.
+   */
+  evidence(records: readonly EvidenceRecord[]): Promise<EvidenceProgress> {
+    return this.#step('evidence', 'edit', evidenceBody(records));
   }
 
-  put(file: FileUpload): Promise<'stored' | 'present'> {
-    return this.#step('put', 'edit', file.bytes, {
-      path: file.path,
-      content: file.contentId,
-    });
+  /** Checks the evidence as a whole once every part is in. */
+  finish(): Promise<Progress> {
+    return this.#step('finish', 'edit');
   }
 
-  verify(): Promise<Report> {
-    return this.#step('verify', 'read');
+  /**
+   * Files the hub still lacks, sorted: at most MISSING_LIMIT, or `limit`
+   * when it is lower, and whether more remain after them.
+   */
+  missingPage(limit?: number): Promise<{ files: FileRef[]; more: boolean }> {
+    return this.#step(
+      'missing',
+      'edit',
+      undefined,
+      limit === undefined ? {} : { limit: String(limit) }
+    );
+  }
+
+  /** The files of `missingPage`. */
+  async missing(limit?: number): Promise<FileRef[]> {
+    return (await this.missingPage(limit)).files;
+  }
+
+  /** Uploads a batch of decrypted files, framed by `uploadBody`. */
+  putMany(
+    files: readonly FileUpload[]
+  ): Promise<{ stored: number; present: number }> {
+    return this.#step('upload', 'edit', uploadBody(files));
+  }
+
+  /**
+   * Builds up to `limit` more patches. The hub opens files with read and
+   * seals patches with edit, so beside the request's edit proof the body
+   * carries a read proof for the same request. Its digest covers the method,
+   * path and query over an empty body, since the body holds the proof.
+   */
+  async patches(limit: number): Promise<PatchProgress> {
+    const query = { limit: String(limit) };
+    const read = await this.#client.prove(
+      this.#target,
+      this.#token,
+      'patches',
+      'read',
+      new Uint8Array(),
+      query
+    );
+    return this.#step('patches', 'edit', encodeRecord({ read }), query);
+  }
+
+  /** Verifies up to `limit` more files; the last slice answers the report. */
+  verifyNext(limit: number): Promise<VerifyProgress> {
+    return this.#step('verify', 'read', undefined, { limit: String(limit) });
+  }
+
+  /** Runs verifyNext to the end and returns the report. */
+  async verify(): Promise<Report> {
+    for (;;) {
+      const progress = await this.verifyNext(VERIFY_FILES);
+      if (progress.done) return progress.report;
+    }
   }
 
   cutover(latest: unknown): Promise<Cutover> {

@@ -29,3 +29,11 @@ export class MigrationError extends Error {
     this.code = code;
   }
 }
+
+// Refuses a stored record from a format version this code does not read.
+export function unsupported(what: string, value: unknown): never {
+  throw new MigrationError(
+    'unsupported_format',
+    `${what} ${JSON.stringify(value)} is not a format this migrator reads`
+  );
+}

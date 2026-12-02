@@ -259,4 +259,62 @@ describe('signed view head protocol', () => {
       code: 'invalid_operation',
     });
   });
+
+  test('verifyHeadSnapshot skips op signatures when told they were verified', () => {
+    const owner = Identity.create();
+    const author = Identity.create();
+    const root = signOp(
+      {
+        path: 'a',
+        parents: [],
+        lamport: 0,
+        at: '2026-07-13T00:00:00.000Z',
+        payload: null,
+      },
+      author
+    );
+    const child = signOp(
+      {
+        path: 'b',
+        parents: [root.id],
+        lamport: 1,
+        at: '2026-07-13T00:00:01.000Z',
+        payload: null,
+      },
+      author
+    );
+    const head = signHead(
+      {
+        repo: 'r',
+        view: 'main',
+        version: 0,
+        previous: null,
+        heads: [child.id],
+      },
+      owner
+    );
+    const tampered = { ...child, sig: new Uint8Array(64) };
+    expect(verifyHeadSnapshot(head, [root, tampered])).toMatchObject({
+      ok: false,
+      code: 'invalid_operation',
+    });
+    expect(
+      verifyHeadSnapshot(head, [root, tampered], { opsVerified: true })
+    ).toEqual({ ok: true });
+
+    // The flag skips signatures only: the closure and the head still count.
+    expect(
+      verifyHeadSnapshot(head, [tampered], { opsVerified: true })
+    ).toMatchObject({ ok: false, code: 'missing_operation' });
+    expect(
+      verifyHeadSnapshot(head, [root, tampered, tampered], {
+        opsVerified: true,
+      })
+    ).toMatchObject({ ok: false, code: 'duplicate_operation' });
+    expect(
+      verifyHeadSnapshot({ ...head, sig: new Uint8Array(64) }, [root, child], {
+        opsVerified: true,
+      })
+    ).toMatchObject({ ok: false, code: 'bad_signature' });
+  });
 });

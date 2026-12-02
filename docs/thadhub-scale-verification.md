@@ -1,0 +1,322 @@
+# ThadHub at scale: verification record
+
+What was run and observed for the
+[design](superpowers/specs/2026-12-01-thadhub-scale-design.md) and the
+[plan](plans/2026-12-01-thadhub-scale.html). Each section names the machine, the
+commit and the command, and says what the run showed and what it did not.
+
+## Stall at 15,000 files
+
+Machine: the KVM host, 7.7 GB of RAM and no swap, 4 cores. Other sessions held
+about 4 GB during these runs (a ClickHouse server, two Hermes processes, the T3
+server and another project's Playwright tests). Code: `main` at `34168db`, in a
+separate checkout, with no changes.
+
+Command, from `ee/hub`, with workerd, `alchemy dev` and the perf script sampled
+every 10 s by `ps` and `free`:
+
+```bash
+PERF_FILES=<n> timeout 2700 bun test/perf/measure.ts
+```
+
+| Run | Files  | What happened                                                                                                                                                                                                                     |
+| --- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | 15,000 | The source built in 77 s. `alchemy dev` did not answer its health check within 240 s: the checkout's Vite cache was cold. `test/health.test.ts` then warmed it in 49 s.                                                           |
+| 2   | 15,000 | The perf script was killed with exit 137 while building the source, at 1.7 GB of resident memory with 754 MB available on the host.                                                                                               |
+| 3   | 10,000 | The source built and was read in 38 s. `begin` then answered 502, "Failed to reach the worker". workerd was at about 230 MB ten seconds before and was gone at the next sample; available memory had dropped to 265 MB meanwhile. |
+
+Not shown: the upload stall itself, and why workerd went away in run 3. This
+account cannot read the kernel log, so an out-of-memory kill is likely but not
+confirmed. No profiler was attached: Alchemy's local runtime has no inspector
+option that I found.
+
+What the runs do show is that on this host, today, memory decides whether a
+migration of this size runs at all. That matches the design's reasoning: `begin`
+decodes and checks the whole evidence in one request, and the tenant object
+keeps all of it afterwards.
+
+In process, without workerd (`packages/migrate` with a `MemoryBackend`, a recon
+script not committed), uploads did not slow down: 1.15 s per 500 files at 2,000
+files, and 1.6 to 1.7 s per 500 at 8,000. An uncached load of the stored
+evidence at 2,000 files took 3.5 s and kept about 7 MB.
+
+## Bounded migration at 15,000 files
+
+Machine: the same KVM host (AMD EPYC-Rome, 4 cores, 7.7 GB of RAM, no swap).
+Other sessions held about 4 GB, and through most of this work one of them ran
+the hub's test files one at a time, each with its own `alchemy dev`.
+
+Code: `feature/thadhub-scale`, committed, with the CLI compiled from the same
+tree by `CI= moon run cli:compile`. Runs 1 and 2 used `f618171`. Run 3 used
+`4f0a923`, which adds three fixes after them: `Source.latest()` reads only the
+source's view heads before the cutover instead of pulling the source again, an
+evidence part holds at most 4,000 records, and the CLI prints a refusal whose
+error is an object.
+
+Source: the repository task 8 built, `acme/perf`, 15,000 files over 6 versions,
+on disk under `.agents/ignore/task8/disk15k` and served by the compiled
+`thaddeus serve`. Every file is about 25 bytes. The page cache was not evicted
+first.
+
+Command, from the repository root, with `ps` and `free` sampled every 10 s:
+
+```bash
+bun --smol .agents/ignore/task9/run.ts <out-dir> both
+```
+
+The script is gitignored and not committed. It starts `thaddeus serve` on that
+data and a hub under `alchemy dev` with `startDev` from
+`ee/hub/test/support/dev.ts`. It signs Alice in, creates the organization
+`perf`, links the source owner's key with `/__test/link-key`, and gives the
+compiled CLI a HOME whose identity is that key. Then it runs
+`thaddeus hub migrate <keyless> acme/perf --to perf/perf` and stamps each line
+the CLI prints with the time. The CLI reaches the hub through a proxy in the
+script that logs each request's body size, status and time. With `both`, the
+script then migrates the same source into `perf/perf2`, kills the CLI halfway
+through patches or verify, whichever took longer, and runs it again. For run 3
+it also handles a hub that dies. When a `hub migrate` run fails and
+`/api/health` does not answer, it restarts the hub with `dev.restart()`, which
+keeps the stage and its Durable Object storage, and runs the same command again,
+at most twice.
+
+This is the dev server, not the production build section 5 of the design asks
+for. No harness runs the production build in workerd on this branch yet.
+
+### Runs
+
+Before each run I waited until `free -m` showed at least 2,500 MB available,
+which took 18 minutes before run 1 and 17 before run 3. Available memory moved
+between 230 and 2,821 MB as the other session's hub tests started and stopped.
+
+| Run | Code      | Started (UTC) | Available at start | What happened                                                                                                                                                                                                                                                                 |
+| --- | --------- | ------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | `f618171` | 00:54:49      | 2,677 MB           | The hub never started. At 00:55:11, 16 s after `alchemy dev` began creating the app, its Vite process got SIGKILL. The other session's test processes held 1.1 to 1.3 GB then, and available memory was 909 MB at the last sample before the kill.                            |
+| 2   | `f618171` | 01:01:37      | 2,704 MB           | Every step through verify finished. The cutover request got 502 in 28 ms. Vite had gone between the samples at 01:07:29 and 01:07:42, when 237 and 234 MB were available, and workerd stayed up. No other hub was running. The CLI exited 1, so the resume run did not start. |
+| 3   | `4f0a923` | 02:29:31      | 2,768 MB           | Finished, with one restart of the hub. The interrupted migration finished too. Details below.                                                                                                                                                                                 |
+
+Run 3, in order:
+
+1. 02:29:48. The CLI started reading the source. About 14 s after the run
+   started, the other session started a hub test of its own, whose processes
+   grew to 1.6 GB. Available memory stayed between 221 and 264 MB until
+   02:32:34. The keyless server closed the CLI's first read 8 times while it
+   loaded the repository, and the CLI sent it again each time.
+2. Between 02:32:34 and 02:32:47, my hub's Vite process (1,005 MB) was gone.
+3. 02:33:40. The CLI had read the source. Its first hub request, `prepare`, got
+   `refused: Failed to reach the worker (upstream address: http://127.0.0.1:44657/) (ProxyError)`,
+   and it exited 1 after 231.4 s. It had not signed a consent yet.
+4. The hub did not answer `/api/health`. `dev.restart()` on the same stage took
+   15.6 s, until 02:33:55.
+5. 02:33:55 to 02:35:45. The same command ran from the start, since the first
+   run had stopped before `open`. It printed
+   `migrated 15000 files, cut over at version 6` after 109.9 s and exited 0.
+6. Alice read `src/pkg000/file0.ts` and `src/pkg149/file99.ts` from `perf/perf`
+   through `/api/raw`. Both matched the source.
+
+### Steps
+
+Times come from the lines the CLI printed, and request counts and times from the
+proxy. The source reads go to the keyless server and are not in the proxy log.
+Run 3 is the completed run after the restart. Run 2 is the earlier run on
+`f618171`.
+
+| Step                    | Run 3   | Run 2       | Run 3 requests       | Run 3 slowest | Notes for run 3                                                                                       |
+| ----------------------- | ------- | ----------- | -------------------- | ------------- | ----------------------------------------------------------------------------------------------------- |
+| Read the source         | 49.5 s  | 75.3 s      |                      |               | The keyless server already held the repository from the failed first run; in run 2 it loaded it first |
+| prepare, issue, open    | 0.4 s   | 0.6 s       | 3                    | 230 ms        |                                                                                                       |
+| evidence                | 17.6 s  | 26.1 s      | 12                   | 2.0 s         | 24,732,069 bytes, parts of 670,307 to 2,660,729 bytes, each 457 ms to 2.0 s, median 1.7 s             |
+| finish                  | 3.8 s   | 87.9 s      | 1                    | 3.8 s         | The final check over every operation, in one request                                                  |
+| missing and upload      | 22.2 s  | 40.0 s      | 4 missing, 75 upload | 375 ms        | Uploads median 115 ms, slowest 204 ms                                                                 |
+| patches                 | 9.3 s   | 54.6 s      | 75                   | 228 ms        | Median 120 ms                                                                                         |
+| verify                  | 6.3 s   | 17.5 s      | 30                   | 1.3 s         | Median 173 ms. The slowest is the last, which checks the history                                      |
+| Read the source's heads | 19 ms   | 69.1 s      |                      |               | `Source.latest()`: from the last verify answer to the cutover request                                 |
+| cutover                 | 0.7 s   | 502         | 1                    | 699 ms        |                                                                                                       |
+| Start to cutover        | 109.9 s | not reached | 201 to the hub       |               | 1 min 50 s                                                                                            |
+
+Against the 10-minute target: the completed run took 1 min 50 s from start to
+cutover. Counted from the first run's start, with its failure, the health check
+and the restart, the migration took 5 min 57 s, from 02:29:48.7 to 02:35:45.5.
+Both are under 10 minutes on this host, under `alchemy dev`.
+
+Every step was faster in run 3 than in run 2. Two of the fixes explain part of
+that: smaller evidence parts, and reading only the heads before the cutover.
+Nothing changed in `finish`, the uploads, the patches or verify, yet they were
+1.8 to 23 times faster; `finish` took 3.8 s against 87.9 s. During run 2's
+`finish`, available memory was 236 to 256 MB, so the host had almost no page
+cache; during run 3's it was 480 to 503 MB. I think memory pressure slowed run
+2, but these runs do not prove it.
+
+### Request bodies
+
+What the code allows, as of the final fix wave (the line numbers are from that
+commit; runs 1 to 3 used earlier ones):
+
+- Any step's body is at most 32 MiB (`BODY_LIMIT`,
+  `ee/hub/src/server/machine.ts:52`). The route reads `evidence` and `upload`
+  bodies to at most `UPLOAD_LIMIT`, `PUT_LIMIT` plus 1 MiB, which is 17 MiB
+  (`ee/hub/src/trusted/client.ts:6` and `:13`, `bodyLimit` at `machine.ts:335`).
+- An evidence part of several records is at most 8 MiB (`EVIDENCE_PART_BYTES`,
+  `packages/migrate/src/migrator.ts:376`) and 4,000 records
+  (`EVIDENCE_PART_RECORDS`, `migrator.ts:383`, refused above that at
+  `ee/hub/src/trusted/tenant-object.ts:818`). Only a part of one record may go
+  up to 17 MiB.
+- An upload of several files holds at most 200 files (`BATCH_FILES`,
+  `migrator.ts:356`) and 8 MiB of plaintext (`BATCH_BYTES`, `migrator.ts:362`),
+  with a header of at most 1 MiB (`UPLOAD_HEADER_LIMIT`,
+  `tenant-object.ts:697`). One file alone may be up to 16 MiB (`PUT_LIMIT`).
+- A `missing` answer lists at most 5,000 files (`MISSING_LIMIT`,
+  `migrator.ts:368`). A `patches` slice builds at most 200 pairs, reads at most
+  64 MiB, and diffs no further pair once the pairs it diffed reach 200,000,000
+  units of work, each pair's lines times its edit cap (`PATCH_FILES`,
+  `PATCH_BYTES`, `migrator.ts:398` and `:405`; `PATCH_EDIT_BUDGET` and
+  `patchWork` in `packages/migrate/src/patch.ts`). It always builds at least one
+  pair. Runs 1 to 3 ran under an earlier rule that started no new pair after
+  1,000 ms. The fix wave replaced it, because a Worker's clock moves only on I/O
+  and diffing does none.
+- A `verify` slice opens at most 500 files or 64 MiB (`VERIFY_FILES`,
+  `VERIFY_BYTES`, `migrator.ts:386` and `:392`).
+- `begin` and `put` from older CLIs are read to at most 64 MiB and dropped, then
+  answered with 410 (`RETIRED_BODY_LIMIT`, `machine.ts:74`).
+
+Observed in run 3: the 45,007 evidence records went in 12 parts, and the largest
+request body was 2,660,729 bytes (2.5 MiB), an evidence part. In run 2, before
+the record cap, the same records went in 4 parts of up to 8,179,105 bytes.
+Upload bodies were at most 29,603 bytes, because this repository's files are
+tiny, so neither run came near the 8 MiB batch bound. `patches` bodies were 338
+bytes and the cutover's 811. The largest answer was 554,542 bytes, a `missing`
+list of 5,000 files, and the cutover answered with 58,047 bytes.
+
+### Memory
+
+workerd's resident memory in run 3 was 213 to 221 MB during the first CLI run.
+After the restart it was 228 to 442 MB during the full migration, highest at
+02:35:38 during patches and verify, then 478 to 518 MB during the interrupted
+migration, with both repositories stored. Its peak was 518 MB at 02:38:18. That
+is the whole workerd process: the Worker, every Durable Object and the local
+storage, not the tenant object's heap alone. In run 2 workerd peaked at 550 MB
+during the patches.
+
+The other processes of run 3 at their peaks: Vite under `alchemy dev` 1,127 MB
+after the restart (about 550 to 600 MB from 02:36:28), alchemy's bun processes
+360 to 470 MB together, the CLI 346 MB, and the keyless server 212 MB. In run 2
+the CLI peaked at 529 MB, while it pulled the source a second time. After the
+restart, available memory was at least 378 MB.
+
+### Interrupted and resumed
+
+In run 3, after the full migration, the script migrated the same source into
+`perf/perf2` and sent SIGKILL during the patches:
+
+- The killed run read the source in 49.5 s, sent 12 evidence parts, finished the
+  evidence, uploaded all 15,000 files and made 38 `patches` requests. It got
+  SIGKILL right after `built 7600 of 15000 patches`, 95.0 s after it started.
+- The rerun printed
+  `continuing under the consent signed at 2026-12-02T02:36:35.694Z`, which is
+  the killed run's consent, then
+  `the hub already has 45007 of 45007 evidence records` and
+  `resuming: 15000 of 15000 files are already on the hub`. It printed no
+  `sent evidence part` line.
+- The proxy log shows what the rerun sent: `prepare`, `issue`, `status`, `open`,
+  `finish` (374 ms), one `missing`, no evidence and no uploads, 37 `patches`
+  requests, 30 `verify` requests and the cutover. 38 and 37 `patches` requests
+  make the 75 of the full run, so the patches went on from the stored cursor.
+- The rerun took 60.9 s, 49.1 s of it reading the source. It cut over at version
+  6, and Alice read both files from `perf/perf2` with the source's contents.
+
+The 600-file rehearsal of the same script on `f618171` showed the same, with a
+kill after `built 400 of 600 patches`.
+
+### Not shown
+
+- A run of 15,000 files from start to cutover without a restart. Every attempt
+  on this host lost the hub's Vite process to memory pressure at some point. In
+  run 3 the hub died before the first hub request, so the rerun started over. No
+  migration was resumed across a hub restart.
+- The interruption during verify. Only the patches were interrupted.
+- The production build. These are `alchemy dev` numbers.
+- The tenant object's heap against 64 MiB. Local workerd does not enforce the
+  128 MB isolate limit and reports no heap per object. The resident memory above
+  covers the whole process.
+- CPU per request against 5 s. Local workerd does not enforce CPU limits, and
+  the times above are wall times through the dev server, not CPU time. In run 3
+  every request took under 4 s, the slowest being `finish` at 3.8 s. In run 2
+  `finish` took 87.9 s and one `patches` request 5.3 s, and I cannot say how
+  much of that was CPU.
+- Upload batches near their byte bound. Every file here is about 25 bytes.
+- Why Vite died. An out-of-memory kill is likely, but this account cannot read
+  the kernel log (`dmesg` is not permitted).
+- `PERF_FILES=15000 PERF_ONLY=migrate bun test/perf/measure.ts`. It builds the
+  source in process, which was killed at 15,000 files on this host before, so I
+  did not run it.
+
+## Rollback at 15,000 files
+
+Machine: the KVM host, with 2,928 MB available at the start. Code:
+`feature/thadhub-scale` at `aecc1f0`, after the final fix wave, with the CLI
+compiled from it by `CI= moon run cli:compile`. Source: the same `acme/perf`,
+15,000 files over 6 versions, from `.agents/ignore/task8/disk15k`.
+
+Command, from the repository root, with `ps` and `free` sampled every 10 s:
+
+```bash
+bun --smol .agents/ignore/task9/run-rollback.ts <out-dir> rollback
+```
+
+`run-rollback.ts` is the task 9 script with one more mode, gitignored like it.
+It migrates `acme/perf` into `perf/perf` through the compiled CLI and the
+logging proxy, reads two files back, then runs
+`thaddeus hub rollback perf/perf --yes` through the same proxy.
+
+What it showed on 2026-12-02, from 04:05:25 UTC:
+
+- The migration finished without a restart:
+  `migrated 15000 files, cut over at version 6` after 133.8 s, 74.1 s of it
+  reading the source. The 75 `patches` requests took at most 275 ms each under
+  the work budget, and Alice read `src/pkg000/file0.ts` and
+  `src/pkg149/file99.ts` back with the source's contents.
+- The rollback ran as one request. The proxy logged
+  `POST /api/trusted/perf/perf/migrate/rollback` answered 200 in 1,697 ms. The
+  CLI, with its resolve and issue requests, exited 0 after 2,051 ms and printed
+  `withdrew perf/perf from …; the keyless source is the only copy again`. A read
+  of `src/pkg000/file0.ts` afterwards answered 404.
+- The request deleted every key under the repository's `trusted/` prefix: one
+  sealed record and one facts record per file and one patch per changed pair,
+  15,000 each here, plus the revisions, so about 45,000 keys.
+
+Not shown: workerd's memory during the rollback, which ended between two
+samples; workerd peaked at 514 MB during verify. CPU time against Cloudflare's
+limit, since local workerd reports none. A repository whose files are larger
+than 32 KiB, whose records live in R2 and would each need an R2 delete.
+
+## Sign-in limit
+
+Machine: the KVM host. Code: `feature/thadhub-scale` at `b5da772`, rebased on
+`main` with #257. Command, from `ee/hub`:
+
+```bash
+bun --smol test test/sign-in-limit.test.ts
+```
+
+The test starts `alchemy dev` with `HUB_RATE_LIMIT=1`, which turns the limit on
+for that test stage; other test stages keep it off. Every request names its
+address in `cf-connecting-ip`. On 2026-12-02 its three tests passed:
+
+- 10 concurrent requests for a magic link from one address: 5 answered 200 and 5
+  answered 429, the magic-link plugin's 5 per 60 s. A request from another
+  address right after answered 200.
+- From a third address, 5 requests answered 200. The test then evicted the
+  limiter object for that address and path through `/__test/ratelimit/evict`,
+  and the next request answered 429: the count survived the eviction in the
+  object's storage.
+- 6 concurrent requests to `/sign-in/social` from one address: 3 answered 429,
+  Better Auth's 3 per 10 s on the other sign-in paths. The test counts the 429s
+  and does not check what the other three answered.
+
+Not shown:
+
+- More than one isolate or location. Local workerd runs one isolate. What the
+  test shows is that the count lives in one Durable Object per address and path,
+  which is what every isolate would share.
+- Production. #253's probe, 40 quick sign-in-link requests for an address
+  outside the allowlist, runs against hub.thaddeus.run after this merges and
+  deploys. It has not run yet.

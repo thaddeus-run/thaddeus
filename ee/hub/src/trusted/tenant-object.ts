@@ -1,4 +1,5 @@
 import {
+  type Action,
   Authority,
   AuthorityError,
   type Authorization,
@@ -17,20 +18,27 @@ import type { HeadRecord } from '@thaddeus.run/log';
 import {
   type Cutover,
   type Entry,
-  type Evidence,
+  EVIDENCE_PART_BYTES,
+  EVIDENCE_PART_RECORDS,
+  type EvidenceProgress,
+  type EvidenceRecord,
   type FileRef,
+  type FileUpload,
   type MigratedVersion,
   type MigrationState,
   Migrator,
+  MISSING_LIMIT,
+  type PatchProgress,
   type Progress,
-  type Report,
+  type StoredFilePatch,
+  type VerifyProgress,
   type VersionChanges,
 } from '@thaddeus.run/migrate';
 import { decodeRecord } from '@thaddeus.run/store';
 import { DurableObject } from 'cloudflare:workers';
 
 import type { HubEnv } from '../env';
-import type { Outcome, Signed } from './client';
+import { type Outcome, PUT_LIMIT, type Signed, TrustedError } from './client';
 import { DurableBackend } from './durable-backend';
 import { rootKey, serviceSigner } from './keys';
 
@@ -71,16 +79,40 @@ interface Service {
   readonly migrator: Migrator;
 }
 
-// The scope each migration step needs, over the whole repository.
+// The scope each migration step needs, over the whole repository. The
+// patches step also needs a read authorization, which its request carries
+// beside this one.
 const STEP_SCOPE: Record<string, Scope> = {
-  begin: 'edit',
+  open: 'edit',
+  evidence: 'edit',
+  finish: 'edit',
   missing: 'edit',
-  put: 'edit',
+  upload: 'edit',
+  patches: 'edit',
   verify: 'read',
   cutover: 'integrate',
   rollback: 'integrate',
   status: 'read',
 };
+
+/**
+ * The second proof a patches request carries: a read action over the whole
+ * repository, for the same request and the same credential as its edit
+ * proof, signed by the same key.
+ */
+export interface ReadProof {
+  readonly action: Action;
+  readonly proof: Proof;
+}
+
+/**
+ * One answer to `missing`: at most MISSING_LIMIT files, and whether more
+ * are missing after them.
+ */
+export interface MissingPage {
+  readonly files: FileRef[];
+  readonly more: boolean;
+}
 
 /**
  * One trusted-service tenant: the authority, key custody and storage for one
@@ -211,36 +243,90 @@ export class TenantObject extends DurableObject<HubEnv> {
   // repository; the authority checks the signature, the credential and the
   // current policy; the migrator checks the consent and the evidence.
 
-  // The begin body arrives as a byte stream and is decoded here, since its
-  // evidence can be over the 32 MiB Workers RPC allows for a value passed
-  // whole.
-  async migrateBegin(
+  async migrateOpen(
+    signed: Signed,
+    consent: string
+  ): Promise<Outcome<EvidenceProgress>> {
+    return this.#step(signed, 'open', (m, a) => m.openEvidence(a, consent));
+  }
+
+  // The evidence and upload bodies arrive as byte streams and are read here,
+  // so the route never passes one as a single RPC value. Both are framed
+  // (see unframe).
+  async migrateEvidence(
     signed: Signed,
     body: ReadableStream<Uint8Array>
-  ): Promise<Outcome<Progress>> {
-    return this.#step(signed, 'begin', async (m, a) => {
-      const bytes = new Uint8Array(await new Response(body).arrayBuffer());
-      const { consent, evidence } = decodeRecord(bytes) as {
-        consent: string;
-        evidence: Evidence;
-      };
-      return m.begin(a, consent, evidence);
+  ): Promise<Outcome<EvidenceProgress>> {
+    return this.#step(signed, 'evidence', async (m, a) =>
+      m.addEvidence(a, evidenceOf(await readStream(body)))
+    );
+  }
+
+  async migrateFinish(signed: Signed): Promise<Outcome<Progress>> {
+    return this.#step(signed, 'finish', (m, a) => m.finishEvidence(a));
+  }
+
+  // At most MISSING_LIMIT files, or `limit` when it is lower. Asking the
+  // migrator for one more says whether more remain.
+  async migrateMissing(
+    signed: Signed,
+    limit?: number
+  ): Promise<Outcome<MissingPage>> {
+    return this.#step(signed, 'missing', async (m, a) => {
+      const most = Math.min(limit ?? MISSING_LIMIT, MISSING_LIMIT);
+      const files = await m.missing(a, most + 1);
+      return { files: files.slice(0, most), more: files.length > most };
     });
   }
 
-  async migrateMissing(signed: Signed): Promise<Outcome<FileRef[]>> {
-    return this.#step(signed, 'missing', (m, a) => m.missing(a));
-  }
-
-  async migratePut(
+  // The body is framed by uploadFiles. A file over PUT_LIMIT is refused
+  // before the migrator sees the batch.
+  async migrateUpload(
     signed: Signed,
-    file: { path: string; contentId: string; bytes: Uint8Array }
-  ): Promise<Outcome<'stored' | 'present'>> {
-    return this.#step(signed, 'put', (m, a) => m.put(a, file));
+    body: ReadableStream<Uint8Array>
+  ): Promise<Outcome<{ stored: number; present: number }>> {
+    return this.#step(signed, 'upload', async (m, a) =>
+      m.putMany(a, uploadFiles(await readStream(body)))
+    );
   }
 
-  async migrateVerify(signed: Signed): Promise<Outcome<Report>> {
-    return this.#step(signed, 'verify', (m, a) => m.verify(a));
+  // Builds patches under two authorizations from one credential: the
+  // request's edit proof, and `read`, whose proof the holder's key signed
+  // for the same token. Both are checked and their nonces spent before the
+  // migrator opens anything.
+  async migratePatches(
+    signed: Signed,
+    read: ReadProof,
+    limit: number
+  ): Promise<Outcome<PatchProgress>> {
+    return this.#step(signed, 'patches', async (m, edit) => {
+      const action = read?.action;
+      if (
+        action?.scope !== 'read' ||
+        action.tenant !== signed.action.tenant ||
+        action.repo !== signed.action.repo ||
+        action.paths.length !== 1 ||
+        action.paths[0] !== '**'
+      ) {
+        throw new AuthorityError(
+          'scope_denied',
+          'patches needs a read proof over the whole repository'
+        );
+      }
+      const reader = await this.#authorize({
+        token: signed.token,
+        action,
+        proof: read.proof,
+      });
+      return m.patches(reader, edit, limit);
+    });
+  }
+
+  async migrateVerify(
+    signed: Signed,
+    limit: number
+  ): Promise<Outcome<VerifyProgress>> {
+    return this.#step(signed, 'verify', (m, a) => m.verifyNext(a, limit));
   }
 
   async migrateCutover(
@@ -336,6 +422,17 @@ export class TenantObject extends DurableObject<HubEnv> {
     version: number
   ): Promise<Outcome<VersionChanges>> {
     return this.#read(signed, (m, a) => m.changes(a, view, version));
+  }
+
+  // The stored patches of `paths` in one version, in order; null where none
+  // is stored. A whole patch has no text and is built from both versions.
+  async patchesAt(
+    signed: Signed,
+    view: string,
+    version: number,
+    paths: string[]
+  ): Promise<Outcome<(StoredFilePatch | null)[]>> {
+    return this.#read(signed, (m, a) => m.patchesAt(a, view, version, paths));
   }
 
   async #step<T>(
@@ -586,6 +683,155 @@ export function contains(haystack: Uint8Array, needle: Uint8Array): boolean {
     return true;
   }
   return false;
+}
+
+// Reads a step body the route passed as a stream into one buffer.
+async function readStream(
+  body: ReadableStream<Uint8Array>
+): Promise<Uint8Array> {
+  return new Uint8Array(await new Response(body).arrayBuffer());
+}
+
+// The most bytes an upload body's header may hold: it lists at most
+// BATCH_FILES files.
+const UPLOAD_HEADER_LIMIT = 1024 * 1024;
+
+/**
+ * Reads a framed body: a 4-byte big-endian header length, the header as a
+ * store record, then byte segments back to back. `take` hands out the next
+ * segment as a view into the body, not a copy, and `end` refuses bytes left
+ * over. A header over `maxHeader` bytes is refused as too large before it
+ * is decoded. packages/cli/src/hub-client.ts frames it; change both
+ * together.
+ */
+function unframe(
+  body: Uint8Array,
+  what: string,
+  maxHeader: number
+): { header: unknown; take(length: unknown): Uint8Array; end(): void } {
+  function malformed(why: string): never {
+    throw new TrustedError('malformed', `the ${what} ${why}`);
+  }
+  if (body.byteLength < 4) malformed('has no header length');
+  const headerLength = new DataView(
+    body.buffer,
+    body.byteOffset,
+    body.byteLength
+  ).getUint32(0);
+  if (headerLength > maxHeader) {
+    throw new TrustedError(
+      'too_large',
+      `the ${what} has a header over ${maxHeader} bytes`
+    );
+  }
+  let offset = 4 + headerLength;
+  if (offset > body.byteLength) malformed('ends inside its header');
+  let header: unknown;
+  try {
+    header = decodeRecord(body.subarray(4, offset));
+  } catch {
+    malformed('has a header that is not a store record');
+  }
+  return {
+    header,
+    take(length) {
+      if (
+        typeof length !== 'number' ||
+        !Number.isSafeInteger(length) ||
+        length < 0
+      ) {
+        malformed('lists a length that is not a whole number');
+      }
+      if (offset + length > body.byteLength) malformed('ends inside a segment');
+      const segment = body.subarray(offset, offset + length);
+      offset += length;
+      return segment;
+    },
+    end() {
+      if (offset !== body.byteLength) malformed('has bytes after its end');
+    },
+  };
+}
+
+/**
+ * The files of an upload body. Its header lists `{ path, contentId, length
+ * }` for each file and the files' bytes follow in that order, so a 16 MiB
+ * file costs its 16 MiB once. A file over PUT_LIMIT is refused as too
+ * large before the migrator sees the batch.
+ */
+function uploadFiles(body: Uint8Array): FileUpload[] {
+  const { header, take, end } = unframe(
+    body,
+    'upload body',
+    UPLOAD_HEADER_LIMIT
+  );
+  if (!Array.isArray(header)) {
+    throw new TrustedError('malformed', 'the upload body header is not a list');
+  }
+  const files = header.map((entry: unknown): FileUpload => {
+    const { path, contentId, length } = (entry ?? {}) as Partial<
+      Record<'path' | 'contentId' | 'length', unknown>
+    >;
+    if (typeof path !== 'string' || typeof contentId !== 'string') {
+      throw new TrustedError(
+        'malformed',
+        'the upload body lists a file without path and contentId'
+      );
+    }
+    if (typeof length === 'number' && length > PUT_LIMIT) {
+      throw new TrustedError('too_large', `${path} is over ${PUT_LIMIT} bytes`);
+    }
+    return { path, contentId, bytes: take(length) };
+  });
+  end();
+  return files;
+}
+
+/**
+ * The records of an evidence part. Its header lists them with each
+ * encrypted object's ciphertext replaced by its length, and the ciphertexts
+ * follow in that order. Each is put back as a view into the body, so the
+ * migrator checks the object's address over the real bytes. A part over
+ * EVIDENCE_PART_BYTES must hold exactly one record, and no part may hold
+ * more than EVIDENCE_PART_RECORDS, since addEvidence checks each record's
+ * signatures in this one request; either is refused as too large. A header
+ * is never larger than EVIDENCE_PART_BYTES.
+ */
+function evidenceOf(body: Uint8Array): EvidenceRecord[] {
+  const { header, take, end } = unframe(
+    body,
+    'evidence part',
+    EVIDENCE_PART_BYTES
+  );
+  if (!Array.isArray(header)) {
+    throw new TrustedError(
+      'malformed',
+      'the evidence part header is not a list'
+    );
+  }
+  if (body.byteLength > EVIDENCE_PART_BYTES && header.length !== 1) {
+    throw new TrustedError(
+      'too_large',
+      `an evidence part over ${EVIDENCE_PART_BYTES} bytes holds one record`
+    );
+  }
+  if (header.length > EVIDENCE_PART_RECORDS) {
+    throw new TrustedError(
+      'too_large',
+      `an evidence part holds at most ${EVIDENCE_PART_RECORDS} records`
+    );
+  }
+  const records = header.map((entry: unknown) => {
+    const record = entry as { kind?: unknown; record?: unknown } | null;
+    if (record?.kind !== 'object') return entry;
+    const object = record.record as { ciphertext?: unknown } | null;
+    return {
+      ...record,
+      record: { ...object, ciphertext: take(object?.ciphertext) },
+    };
+  });
+  end();
+  return records as EvidenceRecord[];
 }
 
 // Deterministic test bytes, so the test can hash the same content itself.

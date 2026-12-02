@@ -17,16 +17,21 @@ export type {
 export { MigrationError } from './errors';
 export type { MigrationErrorCode } from './errors';
 export {
+  checkGraph,
+  checkRecord,
   EVIDENCE_KINDS,
   evidenceRecords,
   fromRecords,
+  graphOf,
   isServicePath,
   verifyEvidence,
 } from './evidence';
 export type {
   Evidence,
+  EvidenceGraph,
   EvidenceKind,
   EvidenceRecord,
+  ObjectRef,
   VerifiedEvidence,
   VerifiedView,
 } from './evidence';
@@ -37,9 +42,23 @@ export {
   revisionId,
 } from './history';
 export type { Entry, Version } from './history';
-export { ARCHIVE_FORMAT, Migrator, TRUSTED_FORMAT } from './migrator';
+export {
+  ARCHIVE_FORMAT,
+  BATCH_BYTES,
+  BATCH_FILES,
+  EVIDENCE_PART_BYTES,
+  EVIDENCE_PART_RECORDS,
+  Migrator,
+  MISSING_LIMIT,
+  PATCH_BYTES,
+  PATCH_FILES,
+  TRUSTED_FORMAT,
+  VERIFY_BYTES,
+  VERIFY_FILES,
+} from './migrator';
 export type {
   Cutover,
+  EvidenceProgress,
   FileChange,
   FileRef,
   FileUpload,
@@ -47,10 +66,26 @@ export type {
   MigrationPhase,
   MigrationState,
   MigratorOptions,
+  PatchProgress,
   Progress,
+  VerifyProgress,
   VersionChanges,
 } from './migrator';
+export {
+  PATCH_EDIT_BUDGET,
+  PATCH_MAX_EDIT_LENGTH,
+  PATCH_TEXT_BYTES,
+  PATCH_TEXT_LINES,
+  patchFor,
+  wholeFilePatch,
+} from './patch';
+export type { FileFacts, FilePatch, StoredFilePatch } from './patch';
 export { buildReport, evidenceDigest, REPORT_FORMAT } from './report';
 export type { Report, ReportVersion } from './report';
 export { boundTarget, Source, transfer, transferTo } from './source';
-export type { MigrationTarget, ReadSourceOptions, SourceView } from './source';
+export type {
+  MigrationTarget,
+  ReadSourceOptions,
+  SourceView,
+  TransferOptions,
+} from './source';

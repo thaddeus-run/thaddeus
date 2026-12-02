@@ -8,6 +8,7 @@ import {
   proveChangePolicy,
   proveIssue,
   proveRevoke,
+  type Scope,
 } from '@thaddeus.run/authority';
 import { Identity, ready } from '@thaddeus.run/identity';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
@@ -25,9 +26,11 @@ import postgres from 'postgres';
 
 import {
   base64url,
+  evidenceBody,
   HubClient,
   type HubTarget,
   requestDigest,
+  uploadBody,
 } from '../../../packages/cli/src/hub-client';
 import { logUnexpected } from '../src/server/errors';
 import { CookieJar, sessionOf, signInByMagicLink } from './support/browser';
@@ -40,7 +43,8 @@ import {
   tenantIdOf,
   userIdOf,
 } from './support/hub';
-import { migrateRepo } from './support/migrate';
+import { migrateRepo, migrateSteps } from './support/migrate';
+import { readSource, sourceRepo } from './support/source';
 import { call, codeOf, evict, type Outcome, value } from './support/trusted';
 
 // THA-91: the trusted-host boundary, checked against a running ThadHub. The
@@ -364,6 +368,115 @@ function textOf(outcome: Outcome<{ $u8: string }>): string {
   return new TextDecoder().decode(bytes);
 }
 
+// The migration steps the hub serves, each with the scope it needs, and the
+// retired steps of thaddeus 0.1.12-alpha, as STEPS and RETIRED_STEPS in
+// src/server/machine.ts declare them. Read from the source, so a step added
+// there is checked here without being listed by hand.
+function migrationSteps(): { live: Record<string, Scope>; retired: string[] } {
+  const source = readFileSync(
+    join(import.meta.dir, '../src/server/machine.ts'),
+    'utf8'
+  );
+  const live = /const STEPS: Record<string, Scope> = \{([^}]*)\}/.exec(
+    source
+  )?.[1];
+  const retired = /const RETIRED_STEPS = new Set\(\[([^\]]*)\]\)/.exec(
+    source
+  )?.[1];
+  if (live === undefined || retired === undefined) {
+    throw new Error(
+      'src/server/machine.ts no longer declares STEPS and RETIRED_STEPS as this suite reads them'
+    );
+  }
+  return {
+    live: Object.fromEntries(
+      [...live.matchAll(/(\w+): '(\w+)'/g)].map((m) => [m[1], m[2] as Scope])
+    ),
+    retired: [...retired.matchAll(/'(\w+)'/g)].map((m) => m[1] ?? ''),
+  };
+}
+const STEPS = migrationSteps();
+
+// A body framed as upload and evidence bodies are: a 4-byte big-endian
+// header length, the header as a store record, then `tail`.
+function framed(header: unknown, tail = new Uint8Array()): Uint8Array {
+  const head = encodeRecord(header);
+  const out = new Uint8Array(4 + head.byteLength + tail.byteLength);
+  new DataView(out.buffer).setUint32(0, head.byteLength);
+  out.set(head, 4);
+  out.set(tail, 4 + head.byteLength);
+  return out;
+}
+
+interface StepRequest {
+  readonly body?: Uint8Array;
+  readonly query?: Record<string, string>;
+}
+
+// A repository of acme or globex as HubClient names it: the handle goes in
+// the URL, the tenant ID in everything signed.
+function targetOf(org: string, repo: string): HubTarget {
+  const tenant = org === acme ? acmeId : org === globex ? globexId : '';
+  if (tenant === '') throw new Error(`no tenant ID for ${org}`);
+  return { org, tenant, repo };
+}
+
+// A body and query each step of acme/web takes as well formed, so a refusal
+// is about who sent it, not what it holds. Patches carries, in its body, a
+// read proof for the same request.
+async function wellFormed(
+  hub: HubClient,
+  token: string,
+  step: string
+): Promise<StepRequest> {
+  switch (step) {
+    case 'open':
+      return { body: encodeRecord({ consent: 'never read' }) };
+    case 'evidence':
+      return { body: evidenceBody([]) };
+    case 'upload':
+      return { body: uploadBody([]) };
+    case 'patches': {
+      const query = { limit: '1' };
+      const read = await hub.prove(
+        targetOf(acme, 'web'),
+        token,
+        'patches',
+        'read',
+        new Uint8Array(),
+        query
+      );
+      return { body: encodeRecord({ read }), query };
+    }
+    case 'missing':
+    case 'verify':
+      return { query: { limit: '1' } };
+    case 'cutover':
+      return { body: encodeRecord({ latest: [] }) };
+    default:
+      return {};
+  }
+}
+
+// Sends one signed migration step and answers "<status> <code>" for a
+// refusal, or "ok".
+async function stepAnswer(
+  hub: HubClient,
+  [org, repo]: readonly [string, string],
+  token: string,
+  step: string,
+  scope: Scope,
+  { body, query }: StepRequest = {}
+): Promise<string> {
+  return hub.step(targetOf(org, repo), token, step, scope, body, query).then(
+    () => 'ok',
+    (error: unknown) => {
+      const refusal = error as { status: number; code: string };
+      return `${refusal.status} ${refusal.code}`;
+    }
+  );
+}
+
 // --- the checks ------------------------------------------------------------
 
 describe('the application processes code for whoever it authorized', () => {
@@ -580,22 +693,14 @@ describe('every route checks access', () => {
     'tree/$org/$repo.ts': [
       { method: 'GET', path: () => `/api/tree/${acme}/web`, status: 401 },
     ],
+    // Every step the hub serves. The retired steps answer 410 to everyone,
+    // which the next tests check.
     'trusted/$org/$repo/migrate/$step.ts': [
-      {
+      ...Object.keys(STEPS.live).map((step) => ({
         method: 'POST',
-        path: () => `/api/trusted/${acme}/web/migrate/status`,
+        path: () => `/api/trusted/${acme}/web/migrate/${step}`,
         status: 401,
-      },
-      {
-        method: 'POST',
-        path: () => `/api/trusted/${acme}/web/migrate/verify`,
-        status: 401,
-      },
-      {
-        method: 'POST',
-        path: () => `/api/trusted/${acme}/web/migrate/rollback`,
-        status: 401,
-      },
+      })),
       {
         method: 'POST',
         path: () => `/api/trusted/${acme}/web/migrate/prepare`,
@@ -630,6 +735,13 @@ describe('every route checks access', () => {
       .map((f) => relative(apiDir, f))
       .sort();
     expect(files).toEqual(Object.keys(ROUTES).sort());
+    // The step list was read from machine.ts; an empty or odd one means it
+    // was read wrongly, not that there are no steps.
+    expect(Object.keys(STEPS.live)).toContain('status');
+    for (const scope of Object.values(STEPS.live))
+      expect(['edit', 'execute', 'integrate', 'read', 'review']).toContain(
+        scope
+      );
     const anonymous = new CookieJar(dev.base);
     const wrong: string[] = [];
     for (const [file, calls] of Object.entries(ROUTES)) {
@@ -676,6 +788,136 @@ describe('every route checks access', () => {
     }
     console.log(`[empty bodies] ${answers.join(' | ')}`);
     for (const answer of answers) expect(answer).toMatch(/ 400 \{"error"/);
+  });
+
+  test('the retired steps begin and put answer 410 cli_too_old to everyone', async () => {
+    expect(STEPS.retired).toEqual(['begin', 'put']);
+    const hub = new HubClient(dev.base, aliceKey);
+    const token = await hub.issue(targetOf(acme, 'web'), service);
+    keep('machine credential (acme, retired steps)', token);
+    const answers: string[] = [];
+    for (const step of STEPS.retired) {
+      const unsigned = await fetch(
+        `${dev.base}/api/trusted/${acme}/web/migrate/${step}`,
+        {
+          method: 'POST',
+          keepalive: false,
+          body: new Uint8Array(encodeRecord({ step })),
+        }
+      );
+      const { code } = await unsigned.json<{ code: string }>();
+      answers.push(
+        `${step} unsigned ${unsigned.status} ${code} ${unsigned.headers.get('cache-control')}`,
+        `${step} signed ${await stepAnswer(hub, [acme, 'web'], token, step, 'edit')}`
+      );
+    }
+    console.log(`[retired steps] ${answers.join(' | ')}`);
+    expect(answers).toEqual([
+      'begin unsigned 410 cli_too_old private, no-store',
+      'begin signed 410 cli_too_old',
+      'put unsigned 410 cli_too_old private, no-store',
+      'put signed 410 cli_too_old',
+    ]);
+  });
+
+  test('a migration step body that is no valid frame or record is refused with 400, not a crash', async () => {
+    // Signed by an admin's machine with every scope, so each body gets past
+    // the signature to where it is read: open, patches and cutover read it
+    // in the route, evidence and upload inside the tenant object.
+    const hub = new HubClient(dev.base, aliceKey);
+    const token = await hub.issue(targetOf(acme, 'web'), service);
+    keep('machine credential (acme, malformed bodies)', token);
+    const trailing = utf8('bytes after the end');
+    const limit = { limit: '1' };
+    const cases: [string, Uint8Array, Record<string, string>?][] = [
+      ['open', new Uint8Array()],
+      ['open', utf8('not a store record')],
+      ['open', encodeRecord(null)],
+      ['open', encodeRecord({ consent: 5 })],
+      ['evidence', new Uint8Array()],
+      ['evidence', new Uint8Array([0, 0, 0, 0])],
+      ['evidence', new Uint8Array([0, 0, 1, 0, 1, 2])],
+      ['evidence', framed({ records: [] })],
+      ['evidence', framed([{ kind: 'object', record: null }])],
+      ['evidence', framed([{ kind: 'object', record: { ciphertext: 64 } }])],
+      ['evidence', framed([], trailing)],
+      ['upload', new Uint8Array()],
+      ['upload', framed(null)],
+      ['upload', framed([null])],
+      ['upload', framed([{ path: 'a', contentId: 'b', length: 'ten' }])],
+      ['upload', framed([{ path: 'a', contentId: 'b', length: 64 }])],
+      ['upload', framed([], trailing)],
+      ['patches', new Uint8Array(), limit],
+      ['patches', encodeRecord(null), limit],
+      ['patches', encodeRecord({ read: null }), limit],
+      ['patches', encodeRecord({ read: { action: null, proof: {} } }), limit],
+      ['cutover', new Uint8Array()],
+      ['cutover', encodeRecord(null)],
+      ['cutover', encodeRecord({ latest: 'main' })],
+    ];
+    const answers: string[] = [];
+    for (const [step, body, query] of cases) {
+      const scope = STEPS.live[step];
+      if (scope === undefined) throw new Error(`no step ${step}`);
+      const answer = await stepAnswer(hub, [acme, 'web'], token, step, scope, {
+        body,
+        query,
+      });
+      answers.push(`${step} ${answer}`);
+    }
+    console.log(`[malformed step bodies] ${answers.join(' | ')}`);
+    expect(answers.filter((a) => !a.endsWith(' 400 malformed'))).toEqual([]);
+    // The repository is still served.
+    expect((await alice.fetch(`/api/raw/${acme}/web/src/app.ts`)).status).toBe(
+      200
+    );
+  });
+
+  test('a migration receiving evidence refuses records it cannot use with 400 and stores none', async () => {
+    // A repository of globex left after open, so evidence records reach the
+    // checks that run only while a migration is receiving.
+    const name = 'src/half';
+    const source = await sourceRepo(carolKey, name, [{ 'notes.txt': 'n\n' }]);
+    const hub = new HubClient(dev.base, carolKey);
+    const half = await hub.prepare(targetOf(globex, 'half'), {
+      server: source.url,
+      repo: name,
+    });
+    const token = await hub.issue(targetOf(globex, 'half'), half);
+    keep('machine credential (globex/half)', token);
+    const migration = hub.migration(targetOf(globex, 'half'), token, half);
+    const read = await readSource(source, carolKey, name);
+    const consent = read.consent(carolKey, {
+      service: half,
+      tenant: globexId,
+      repo: 'half',
+    });
+    await migrateSteps(migration, read, carolKey, consent, { stop: 'open' });
+    const parts: unknown[][] = [
+      [null],
+      [5],
+      [{ kind: 'op', key: 'k' }],
+      [{ kind: 'op', key: 'k', record: null }],
+      [{ kind: 'nonsense', key: 'k', record: {} }],
+      [{ kind: 'object', key: 'k', record: { ciphertext: 0 } }],
+    ];
+    const answers: string[] = [];
+    for (const part of parts) {
+      const answer = await stepAnswer(
+        hub,
+        [globex, 'half'],
+        token,
+        'evidence',
+        'edit',
+        { body: framed(part) }
+      );
+      answers.push(`${JSON.stringify(part)} ${answer}`);
+    }
+    console.log(`[evidence records] ${answers.join(' | ')}`);
+    for (const answer of answers) expect(answer).toMatch(/ 400 [a-z_]+$/);
+    // Opening again with the same consent reports what was received.
+    expect((await migration.open(consent)).received).toBe(0);
+    expect((await migration.rollback()).state).toBe('rolled_back');
   });
 });
 
@@ -780,35 +1022,30 @@ describe('a worker, and a worker that was compromised', () => {
         )
       )
     ).toBe('scope_denied');
-    // The machine routes: verify opens every file, put writes one, cutover
-    // and rollback move the repository.
+    // Every migration step, each with a body it takes as well formed: open
+    // and evidence write, upload seals files, patches opens and seals them,
+    // verify opens every file, cutover and rollback move the repository.
     const hub = new HubClient(dev.base, reader);
-    const acmeWeb: HubTarget = {
-      org: acme,
-      tenant: await tenantIdOf(dev, acme),
-      repo: 'web',
-    };
     const answers: string[] = [];
-    for (const [step, scope, body] of [
-      ['status', 'read', undefined],
-      ['verify', 'read', undefined],
-      ['put', 'edit', undefined],
-      ['cutover', 'integrate', encodeRecord({ latest: [] })],
-      ['rollback', 'integrate', undefined],
-    ] as const) {
-      const refusal = await hub
-        .step(acmeWeb, readerToken, step, scope, body)
-        .then(() => null)
-        .catch((error: unknown) => error as { status: number; code: string });
-      answers.push(`${step} ${refusal?.status} ${refusal?.code}`);
+    for (const [step, scope] of Object.entries(STEPS.live)) {
+      const request = await wellFormed(hub, readerToken, step);
+      answers.push(
+        `${step} ${await stepAnswer(hub, [acme, 'web'], readerToken, step, scope, request)}`
+      );
     }
     console.log(`[read worker on machine routes] ${answers.join(' | ')}`);
     for (const answer of answers) expect(answer).toMatch(/ 403 scope_denied$/);
+    // The retired steps answer 410 whoever asks.
+    for (const step of STEPS.retired) {
+      expect(
+        await stepAnswer(hub, [acme, 'web'], readerToken, step, 'edit')
+      ).toBe('410 cli_too_old');
+    }
     // A cutover body that is no store record is refused before any tenant
     // object sees it, with 400 rather than a crash.
     for (const body of [new Uint8Array(), encodeRecord({ latest: null })]) {
       const malformed = await hub
-        .step(acmeWeb, readerToken, 'cutover', 'integrate', body)
+        .step(targetOf(acme, 'web'), readerToken, 'cutover', 'integrate', body)
         .then(() => null)
         .catch((error: unknown) => error as { status: number; code: string });
       expect([malformed?.status, malformed?.code]).toEqual([400, 'malformed']);
@@ -985,6 +1222,76 @@ describe('what the service stores', () => {
       expect(found.hits).toEqual([]);
       // Paths are stored in the clear, so a scan that works finds this one.
       expect((await find(orgId, [utf8(path)])).hits.length).toBeGreaterThan(0);
+    }
+  });
+
+  test('the scan covers every record a bounded migration stores, and a patch holds its text only sealed', async () => {
+    const keys = [
+      ...(await probe<string[]>(acmeId, {
+        op: 'list',
+        prefix: `trusted/${acmeId}/`,
+      })),
+      ...(await probe<string[]>(acmeId, {
+        op: 'list',
+        prefix: `migrate/${acmeId}/`,
+      })),
+    ];
+    // Sealed files and their facts, sealed patches, the owner's evidence
+    // with what each consent received, and the summary later steps read.
+    // The scan above reads every row and object, so it read all of these.
+    const kinds = [
+      '/content/',
+      '/content-facts/',
+      '/patch/',
+      '/evidence/',
+      '/received/',
+      '/summary/',
+    ];
+    expect(kinds.filter((kind) => !keys.some((k) => k.includes(kind)))).toEqual(
+      []
+    );
+    const stored = async (key: string): Promise<Record<string, unknown>> => {
+      const { value } = await probe<{ value?: string }>(acmeId, {
+        op: 'get',
+        key,
+      });
+      if (value === undefined) throw new Error(`${key} is over 4 KiB`);
+      return decodeRecord(Buffer.from(value, 'base64')) as Record<
+        string,
+        unknown
+      >;
+    };
+    // A patch record carries the sizes of both sides and of its text in the
+    // clear; the text, its view, version, revision and kind are sealed under
+    // the file's path. src/app.ts changed between the versions, so its patch
+    // holds text, which the scan above did not find.
+    const sizes: number[] = [];
+    for (const key of keys.filter((k) => k.includes('/patch/'))) {
+      const record = await stored(key);
+      expect(Object.keys(record).sort()).toEqual([
+        'after',
+        'before',
+        'sealed',
+        'size',
+        'v',
+      ]);
+      sizes.push(record.size as number);
+    }
+    console.log(`[patches] text bytes of each: ${sizes.join(', ')}`);
+    expect(sizes.some((size) => size > 0)).toBe(true);
+    // Content facts carry a file's path, content id, size, line count and
+    // whether it is binary, in the clear.
+    const facts = keys.filter((k) => k.includes('/content-facts/'));
+    expect(facts.length).toBeGreaterThan(0);
+    for (const key of facts) {
+      expect(Object.keys(await stored(key)).sort()).toEqual([
+        'binary',
+        'contentId',
+        'lines',
+        'path',
+        'size',
+        'v',
+      ]);
     }
   });
 

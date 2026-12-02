@@ -19,7 +19,13 @@ import { decodeConsent, type PinnedView, signConsent } from './consent';
 import { MigrationError } from './errors';
 import type { Evidence } from './evidence';
 import { type Entry, historyOf, sortEntries, type Version } from './history';
-import type { FileRef, FileUpload, Migrator } from './migrator';
+import {
+  BATCH_BYTES,
+  BATCH_FILES,
+  type FileRef,
+  type FileUpload,
+  type Migrator,
+} from './migrator';
 
 export interface ReadSourceOptions {
   // The server URL the consent names as the source. The client already
@@ -58,7 +64,6 @@ export class Source {
   readonly evidence: Evidence;
   readonly #client: Client;
   readonly #repo: Repo;
-  readonly #backend: MemoryBackend;
   readonly #files: ReadonlySet<string>;
 
   private constructor(fields: {
@@ -69,7 +74,6 @@ export class Source {
     evidence: Evidence;
     client: Client;
     repo: Repo;
-    backend: MemoryBackend;
   }) {
     this.server = fields.server;
     this.name = fields.name;
@@ -78,7 +82,6 @@ export class Source {
     this.evidence = fields.evidence;
     this.#client = fields.client;
     this.#repo = fields.repo;
-    this.#backend = fields.backend;
     this.#files = new Set(
       fields.views.flatMap((v) =>
         v.history.flatMap((h) =>
@@ -155,7 +158,6 @@ export class Source {
       evidence,
       client,
       repo,
-      backend,
     });
   }
 
@@ -230,22 +232,36 @@ export class Source {
   }
 
   /**
-   * Reads the source's current signed head for every pinned view again, for
-   * `Migrator.cutover`. The client refuses a chain that rolled back or forked
-   * against what was read before.
+   * The source's current signed head record of every pinned view, for
+   * `Migrator.cutover`, which checks each one's signature and owner and
+   * refuses a view whose head is not the one migrated. It reads only the
+   * server's list of view heads, a page of head records at a time, and not
+   * the repository again: pulling a 15,000-file source took 69 s and over
+   * 500 MB.
    */
   async latest(): Promise<HeadRecord[]> {
-    const heads: HeadRecord[] = [];
-    for (const { view } of this.views) {
-      const pulled = await this.#client.pull(
+    const listed = new Map<string, HeadRecord>();
+    let cursor: string | null = null;
+    do {
+      const page = await this.#client.listViewsPage(
         this.name,
-        this.#repo,
-        this.#backend,
-        view
+        cursor === null ? {} : { cursor }
       );
-      heads.push(pulled.head);
-    }
-    return heads;
+      for (const [view, head] of Object.entries(page.views)) {
+        listed.set(view, head);
+      }
+      cursor = page.nextCursor;
+    } while (cursor !== null);
+    return this.views.map(({ view }) => {
+      const head = listed.get(view);
+      if (head === undefined) {
+        throw new MigrationError(
+          'source_moved',
+          `${this.name} no longer has a signed view ${view}`
+        );
+      }
+      return head;
+    });
   }
 }
 
@@ -303,19 +319,28 @@ function collect(
 }
 
 /**
- * Where an import sends files: the two migration steps an owner's client
- * calls while it uploads, without the `Migrator` or `Authorization` behind
- * them. A host process wraps a migrator with `boundTarget`; a client talking
- * to a hosted service over HTTP implements the same three members itself.
+ * Where an import sends files: the migration steps an owner's client calls
+ * while it uploads, without the `Migrator` or `Authorization` behind them.
+ * A host process wraps a migrator with `boundTarget`; a client talking to a
+ * hosted service over HTTP implements the same members itself.
  */
 export interface MigrationTarget {
   // The DID of the service that receives the files. `transferTo` sends
   // nothing unless the owner's consent names this service.
   readonly service: string;
-  // Files the current consent needs that the service has not sealed yet.
-  missing(): Promise<FileRef[]>;
-  // Seals one decrypted file; 'present' when it was already sealed.
-  put(file: FileUpload): Promise<'stored' | 'present'>;
+  // Files the current consent needs that the service has not sealed yet,
+  // sorted; at most `limit` of them when it is given. A target may answer
+  // fewer than all of them, as a hub answers at most MISSING_LIMIT, so
+  // `transferTo` asks again after sending them until none are left.
+  missing(limit?: number): Promise<FileRef[]>;
+  // Seals a batch of decrypted files: how many were sealed now and how many
+  // were already. Every file is checked before any is sealed, so a batch
+  // that fails a check seals nothing. A seal that fails part way can leave
+  // earlier files of the batch sealed; sending the batch again is harmless,
+  // since those come back as already sealed.
+  putMany(
+    files: readonly FileUpload[]
+  ): Promise<{ stored: number; present: number }>;
 }
 
 /** A migration target that calls `migrator` with one edit authorization. */
@@ -325,8 +350,8 @@ export function boundTarget(
 ): MigrationTarget {
   return {
     service: migrator.service,
-    missing: () => migrator.missing(authorization),
-    put: (file) => migrator.put(authorization, file),
+    missing: (limit) => migrator.missing(authorization, limit),
+    putMany: (files) => migrator.putMany(authorization, files),
   };
 }
 
@@ -343,7 +368,7 @@ export async function transfer(
   migrator: Migrator,
   authorization: Authorization,
   token: string,
-  options: { readonly limit?: number } = {}
+  options: TransferOptions = {}
 ): Promise<{ stored: number; present: number; remaining: number }> {
   return transferTo(
     source,
@@ -354,18 +379,37 @@ export async function transfer(
   );
 }
 
+export interface TransferOptions {
+  // Stops after this many files, which the restart tests use to interrupt
+  // an import.
+  readonly limit?: number;
+  // Called after each batch the target accepted, with what that batch
+  // sealed, so a caller can report progress.
+  readonly onBatch?: (sent: { stored: number; present: number }) => void;
+}
+
 /**
- * `transfer` to any migration target. It asks the target what is missing
- * once, then decrypts and sends those files one at a time, so running it
- * again after an interruption sends only what the target still reports
- * missing. The consent checks run before the target is asked anything.
+ * `transfer` to any migration target. It asks the target what is missing,
+ * decrypts those files and sends them in batches within the bounds
+ * `putMany` enforces: at most 200 files (BATCH_FILES) or 8 MiB of plaintext
+ * (BATCH_BYTES), with a larger file in a batch of its own. Then it asks
+ * again, since a target lists at most a page of missing files at a time,
+ * until nothing is missing. So running it again after an interruption sends
+ * only what the target still reports missing. A target that lists a file
+ * again after accepting it is refused, so a service that does not record
+ * uploads cannot loop it. The consent checks run before the target is asked
+ * anything.
+ *
+ * `remaining` is 0 once nothing is missing. When `limit` stops it first,
+ * it counts the files of the last list not sent, or the next list when all
+ * of the last were sent.
  */
 export async function transferTo(
   source: Source,
   owner: Identity,
   target: MigrationTarget,
   token: string,
-  options: { readonly limit?: number } = {}
+  options: TransferOptions = {}
 ): Promise<{ stored: number; present: number; remaining: number }> {
   const consent = decodeConsent(token);
   if (consent.source.owner !== owner.did || owner.did !== source.owner) {
@@ -380,15 +424,57 @@ export async function transferTo(
       `the consent names ${consent.service}, not the service being sent to`
     );
   }
-  const missing = await target.missing();
+  const limit = options.limit ?? Number.POSITIVE_INFINITY;
+  // Every file sent in this call, so a list that names one again stops it.
+  const sent = new Set<string>();
   let stored = 0;
   let present = 0;
-  const limit = options.limit ?? missing.length;
-  for (const file of missing.slice(0, limit)) {
-    const bytes = await source.plaintext(owner, file);
-    const outcome = await target.put({ ...file, bytes });
-    if (outcome === 'stored') stored += 1;
-    else present += 1;
+  let batch: FileUpload[] = [];
+  let bytes = 0;
+  const send = async (): Promise<void> => {
+    if (batch.length === 0) return;
+    const outcome = await target.putMany(batch);
+    stored += outcome.stored;
+    present += outcome.present;
+    options.onBatch?.(outcome);
+    batch = [];
+    bytes = 0;
+  };
+  let page = await target.missing();
+  while (page.length > 0) {
+    let taken = 0;
+    for (const file of page) {
+      if (sent.size >= limit) break;
+      const key = `${file.path}\0${file.contentId}`;
+      if (sent.has(key)) {
+        throw new MigrationError(
+          'incomplete',
+          `the service still lists ${file.path} as missing after it accepted it`
+        );
+      }
+      sent.add(key);
+      taken += 1;
+      const plaintext = await source.plaintext(owner, file);
+      if (
+        batch.length >= BATCH_FILES ||
+        (batch.length > 0 && bytes + plaintext.length > BATCH_BYTES)
+      ) {
+        await send();
+      }
+      batch.push({ ...file, bytes: plaintext });
+      bytes += plaintext.length;
+    }
+    // The target lists only what it has not sealed, so every batch goes
+    // before it is asked again.
+    await send();
+    if (sent.size >= limit) {
+      const remaining =
+        taken < page.length
+          ? page.length - taken
+          : (await target.missing()).length;
+      return { stored, present, remaining };
+    }
+    page = await target.missing();
   }
-  return { stored, present, remaining: Math.max(0, missing.length - limit) };
+  return { stored, present, remaining: 0 };
 }
