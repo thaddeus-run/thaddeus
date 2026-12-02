@@ -5,8 +5,9 @@ admin may want to change it. The handle also named the organization's tenant
 object, its authority tenant, its data keys, its head records and its R2
 objects. None of those can be renamed, so neither could the handle. Now every
 organization has a tenant ID that never changes, and ThadHub names the tenant by
-it everywhere. A rename changes one row in Postgres and never calls the tenant
-object.
+it everywhere. A rename updates the organization's row in Postgres, adds a
+`retired_handle` row for the old handle, and deletes one when the organization
+takes an old handle back. It never calls the tenant object.
 
 A new tenant ID is `org-` and 36 lowercase hex characters from 18 random bytes.
 At 40 characters it fits the authority's tenant pattern, which allows 63, and it
@@ -26,22 +27,28 @@ take it back, and no other organization may claim it. Releasing it would hand a
 stranger the redirects and the trust that went with the name. Loosening this
 later is a policy change, and tightening it later would not undo a takeover.
 
-Nobody is shown the tenant ID. The CLI and the pages show handles. The ID is not
-a secret, but nobody needs to type it, and every place that showed it would have
-to keep working. When the hub passes on a refusal from a tenant object, it
-replaces every tenant ID of the `org-` form in its message. The ID of an
-organization the reader belongs to becomes that organization's handle, and any
-other becomes "another organization". The hub leaves an older organization's ID
-alone. That ID is a handle the organization once had, so it shows nothing new,
-and it can be a short word such as `key` that also appears elsewhere in the
-message.
+Nobody is shown a tenant ID. The CLI and the pages show handles. The ID is not a
+secret, but nobody needs to type it, and every place that showed it would have
+to keep working. An older organization's ID is a handle it once had, so after a
+rename its ID would tell a stranger the old handle.
 
-A signed-in member who reads under an old handle is sent to the same address
-under the new one, with a 308 and `cache-control: private, no-store`. Everyone
-else gets the answer for a handle that never existed. A redirect tells its
-reader that the organization exists and what it is called now, and the shared
-404 must not tell anyone that. A write under an old handle gets the shared 404,
-from a member too.
+Some refusals from a tenant object name a tenant, and the hub passes them on. In
+each one it shows an organization's handle where the tenant object named that
+organization's tenant, and "another organization" for any other tenant,
+including one the caller sent. On the web routes, the organizations it names
+this way are the reader's. On the signed machine routes, it is the organization
+in the address. The hub knows every refusal that names a tenant and rewrites
+only the tenant in it. In a message it does not know, it rewrites only tenant
+IDs of the `org-` form. It never searches a message for an older organization's
+ID as a word, because that ID can be a word such as `key`, which also appears
+inside a DID.
+
+ThadHub sends a signed-in member who reads under an old handle to the same
+address under the new one, with a 308 and `cache-control: private, no-store`.
+Everyone else gets the answer for a handle that never existed. A redirect tells
+its reader that the organization exists and what it is called now, and the
+shared 404 must not tell anyone that. A write under an old handle gets the
+shared 404, from a member too.
 
 The CLI learns the tenant ID from a signed `POST /api/trusted/:org/resolve`,
 which answers `{ tenant, handle }` to a linked key whose user is a member.
@@ -60,4 +67,5 @@ accept that CLI's requests as before.
 Every try to create an organization draws a fresh ID, so a retry never meets the
 tenant object of the try before it, and `createOrg` no longer recovers from
 `tenant_exists`. If the answer to a create is lost on its way back, the tenant
-object it made stays behind, empty and unreachable. That costs a few bytes.
+object it made stays behind. It holds the creator's first policy, and nothing
+points at it. That costs a few bytes.

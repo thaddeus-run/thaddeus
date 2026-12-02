@@ -48,17 +48,23 @@ caller who has already proved its key with the refusal's code instead, such as
 403 `wrong_tenant` for a credential from another organization.
 
 An organization's tenant ID names its tenant object, its authority tenant, its
-data keys, its head records and its R2 objects. It never changes, and nothing
-shows it to a person. The handle in an address only finds the organization in
-Postgres, so an admin can rename it with `POST /api/orgs/:org/rename` and
-nothing the tenant object holds changes. An old handle stays with its
-organization for good. It sends a signed-in member's reads to the same address
-under the new handle, and to everyone else it is a handle that never existed,
-with the same 404. A linked machine learns the tenant ID from the signed
-`POST /api/trusted/:org/resolve`, which answers a key whose user is a member and
-gives any other linked key the same 404.
-[ADR 0008](adr/0008-an-organization-has-a-permanent-tenant-id.md) has the
-reasons.
+data keys, its head records and its R2 objects. It never changes, and no page or
+CLI output shows it. An older organization's tenant ID is a handle it once had,
+so after a rename it would tell a stranger the old handle. A refusal from a
+tenant object can name a tenant. The hub shows a handle there only for the
+reader's own organizations on the pages and the web API, and for the
+organization in the address on the signed machine routes. Any other tenant,
+including one the caller sent, becomes "another organization".
+
+The handle in an address only finds the organization in Postgres, so an admin
+can rename it with `POST /api/orgs/:org/rename` and nothing the tenant object
+holds changes. An old handle stays with its organization for good. It sends a
+signed-in member's reads to the same address under the new handle, and to
+everyone else it is a handle that never existed, with the same 404. A linked
+machine learns the tenant ID from the signed `POST /api/trusted/:org/resolve`,
+which answers a key whose user is a member and gives any other linked key the
+same 404. [ADR 0008](adr/0008-an-organization-has-a-permanent-tenant-id.md) has
+the reasons.
 
 ## What each store holds
 

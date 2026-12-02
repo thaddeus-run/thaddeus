@@ -31,13 +31,16 @@ read code and what each store holds;
   grants, repositories. The tenant policy is derived from it after every change.
 - **Organizations** ([`src/server/orgs.ts`](./src/server/orgs.ts)): each has a
   tenant ID that never changes and a handle, the first part of every address.
-  The tenant ID names the tenant object and everything it stores, and nothing
-  shows it to a person. An admin renames the handle on the organization's
-  settings page, which posts to `/api/orgs/:org/rename`. The old handle stays
-  with the organization for good and sends its signed-in members to the new one.
-  A linked machine learns the tenant ID from the signed
-  `POST /api/trusted/:org/resolve` and names it in everything it signs after
-  that.
+  The tenant ID names the tenant object and everything it stores, and no page or
+  CLI output shows it. When the hub passes on a refusal from the tenant object,
+  it puts the handle where the message names the tenant of one of the reader's
+  organizations on the web, or of the organization in the address on a machine
+  route. Any other tenant becomes "another organization". An admin renames the
+  handle on the organization's settings page, `/:org/settings/general`, which
+  posts to `/api/orgs/:org/rename`. The old handle stays with the organization
+  for good and sends its signed-in members to the new one. A linked machine
+  learns the tenant ID from the signed `POST /api/trusted/:org/resolve` and
+  names it in everything it signs after that.
 - **Web keys** ([`src/server/web-key.ts`](./src/server/web-key.ts)): one key per
   user, wrapped by the root key, that signs the authority requests a browser
   makes. The browser holds only the session cookie.
@@ -140,11 +143,27 @@ bun ee/hub/scripts/smoke.ts https://hub.thaddeus.run
 
 The Cloudflare token needs the Workers template's permissions plus Hyperdrive,
 Secrets Store and DNS edit on the account and the `thaddeus.run` zone. A prod
-deploy stops before it touches Cloudflare when a required value is missing.
-Database migrations run first and may already have applied, so each one has to
-leave the Worker still running able to work. `0002_tenant_id` gives every
-existing organization its handle as its tenant ID, so the old Worker's reads
-still match. Creating an organization fails until the new Worker is live.
+deploy stops before it touches Cloudflare when a required value is missing. The
+deploy applies database migrations before it updates the Worker, and a migration
+stays applied if the Worker update then fails. So each migration must keep the
+running Worker working. `0002_tenant_id` gives every existing organization its
+handle as its tenant ID, so the old Worker's reads still match. Creating an
+organization fails until the new Worker is live. `0002_tenant_id` sets a five
+second lock timeout. If it cannot get its locks in that time, it fails and rolls
+back, the deploy stops before it touches Cloudflare, and running the deploy
+again is safe.
+
+Rolling the Worker back to one from before tenant IDs leaves `0002_tenant_id` in
+place, because it has no down migration. The old Worker then hides every
+organization created or renamed under the new Worker: their members get a 404.
+Creating an organization stays broken until the new Worker is back. No data is
+lost, and deploying the new Worker again brings those organizations back.
+
+Release the hub before the CLI. A CLI built before tenant IDs keeps working on
+an organization whose tenant ID is its handle. On a new or renamed organization
+it gets `426 update_cli` until the user installs a CLI built after tenant IDs. A
+CLI built after tenant IDs asks the hub's resolve route for the tenant ID first,
+so it needs a hub that has that route.
 
 ### Operating it
 
