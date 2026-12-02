@@ -135,16 +135,19 @@ test('a message that matches no template names only tenant IDs of the `org-` for
 });
 
 // withHandles knows each refusal by its exact words. If the authority, the
-// migrator or the tenant object rewords one, its pattern stops matching and a
-// legacy tenant ID passes through the fallback unchanged. This reads the
-// sources for the words each pattern expects, so a reworded message fails
-// here and whoever changes it updates withHandles too.
+// migrator, its record reader or the tenant object rewords one, its pattern
+// stops matching and a legacy tenant ID passes through the fallback
+// unchanged. This reads the sources for the words each pattern expects, so a
+// reworded message fails here and whoever changes it updates withHandles
+// too.
 test('the sources still word each refusal as withHandles expects', () => {
   const repo = join(import.meta.dir, '../../..');
   const source = (path: string): string =>
     readFileSync(join(repo, path), 'utf8');
   const authority = source('packages/authority/src/authority.ts');
   const migrator = source('packages/migrate/src/migrator.ts');
+  // The migrator reads every stored record through summary.ts's readRecord.
+  const records = source('packages/migrate/src/summary.ts');
   const tenantObject = source('ee/hub/src/trusted/tenant-object.ts');
   for (const words of [
     '`no tenant named ${tenant}`',
@@ -156,12 +159,10 @@ test('the sources still word each refusal as withHandles expects', () => {
   ]) {
     expect(authority).toContain(words);
   }
-  for (const words of [
-    '`the consent is for ${consent.tenant}/${consent.repo}, not ${tenant}/${repo}`',
-    '`the record at ${key} does not decode`',
-  ]) {
-    expect(migrator).toContain(words);
-  }
+  expect(migrator).toContain(
+    '`the consent is for ${consent.tenant}/${consent.repo}, not ${tenant}/${repo}`'
+  );
+  expect(records).toContain('`the record at ${key} does not decode`');
   expect(tenantObject).toContain(
     '`this object serves ${this.#tenant}, not ${tenant}`'
   );
