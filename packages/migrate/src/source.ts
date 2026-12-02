@@ -333,8 +333,11 @@ export interface MigrationTarget {
   // fewer than all of them, as a hub answers at most MISSING_LIMIT, so
   // `transferTo` asks again after sending them until none are left.
   missing(limit?: number): Promise<FileRef[]>;
-  // Seals a batch of decrypted files, all or none: how many were sealed
-  // now and how many were already.
+  // Seals a batch of decrypted files: how many were sealed now and how many
+  // were already. Every file is checked before any is sealed, so a batch
+  // that fails a check seals nothing. A seal that fails part way can leave
+  // earlier files of the batch sealed; sending the batch again is harmless,
+  // since those come back as already sealed.
   putMany(
     files: readonly FileUpload[]
   ): Promise<{ stored: number; present: number }>;

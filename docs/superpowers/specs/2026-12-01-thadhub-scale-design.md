@@ -40,7 +40,7 @@ millions of lines loading quickly as they scroll to the end.
 
 | Case                                        | Target                                                                               |
 | ------------------------------------------- | ------------------------------------------------------------------------------------ |
-| Sign-in requests from one address           | Exactly Better Auth's rule (3 per 10 s on sign-in paths) across all isolates         |
+| Sign-in requests from one address           | Exactly Better Auth's rules (section 1) across all isolates                          |
 | Migration of 15,000 files over 6 versions   | Finishes start to cutover through `thaddeus hub migrate` in under 10 minutes         |
 | Any migration request                       | Under 32 MiB of body, under 64 MiB of Durable Object heap, and bounded CPU (see 2.4) |
 | File of 100,000 lines                       | First lines highlighted on screen within 1.5 s of navigation                         |
@@ -116,7 +116,8 @@ part of `@pierre/diffs` 1.6.4 built for that shape. Chosen: (b).
   key, which decides and records in one step with the same fixed-window rule as
   Better Auth's memory store (`decideConsume`). The count lives in the object's
   storage, so an eviction does not reset it.
-- Better Auth's rules stay as they are, including 3 per 10 s on `/sign-in*`.
+- Better Auth's rules stay as they are: its magic-link plugin's 5 per 60 s on
+  `/sign-in/magic-link`, and 3 per 10 s on the other `/sign-in*` paths.
 - The address comes from `cf-connecting-ip`, as today.
 - If the object cannot be reached, the request fails and the error is logged.
   There is no silent fallback to per-isolate counts.

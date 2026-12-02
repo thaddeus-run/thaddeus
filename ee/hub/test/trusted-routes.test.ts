@@ -378,8 +378,8 @@ describe('signed migration routes', () => {
   });
 
   test('an upload of several files, and of one large file alone, stores them', async () => {
-    // 5 MiB is about the largest file whose evidence fits one 8 MiB part:
-    // the encrypted object travels in base64.
+    // A 5 MiB file, uploaded in a batch of its own below. Its bytes, and
+    // its encrypted object in the evidence, travel raw after a small header.
     const large = 'L'.repeat(5 * 1024 * 1024);
     const bulk = await sourceRepo(
       aliceKey,

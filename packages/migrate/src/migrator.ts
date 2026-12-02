@@ -368,8 +368,10 @@ export const BATCH_BYTES: number = 8 * 1024 * 1024;
 export const MISSING_LIMIT = 5_000;
 
 /**
- * The most bytes of one evidence part as a host receives it: the part's
- * records encoded as one store record list.
+ * The most bytes of one evidence part of several records as a host
+ * receives it: a header record that lists the records, with each encrypted
+ * object's ciphertext replaced by its length, then the raw ciphertexts. A
+ * part of one record may be larger, up to the host's own bound.
  */
 export const EVIDENCE_PART_BYTES: number = 8 * 1024 * 1024;
 
@@ -816,12 +818,13 @@ export class Migrator {
    * PATCH_TEXT_LINES is opened through key custody with `read` and diffed.
    * Only a modified text file within those bounds and the edit cap stores
    * patch text; every other change stores a sealed header that says what
-   * it is. The cursor is stored after every pair. A slice
-   * ends after `limit` pairs (at most PATCH_FILES), once it has opened
-   * PATCH_BYTES of plaintext or once the pairs it diffed add up to
-   * PATCH_EDIT_BUDGET of work (`patchWork`), and builds at least one. Refuses with `incomplete` at the first file that is not
-   * sealed yet, keeping the patches built before it. Both authorizations
-   * must cover the whole repository and be the migrating owner's.
+   * it is. The cursor is stored after every pair. A slice ends after
+   * `limit` pairs (at most PATCH_FILES), once it has opened PATCH_BYTES of
+   * plaintext or once the pairs it diffed add up to PATCH_EDIT_BUDGET of
+   * work (`patchWork`), and builds at least one. Refuses with `incomplete`
+   * at the first file that is not sealed yet, keeping the patches built
+   * before it. Both authorizations must cover the whole repository and be
+   * the migrating owner's.
    */
   async patches(
     read: Authorization,
