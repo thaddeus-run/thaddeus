@@ -398,21 +398,21 @@ describe('the parts of a change', () => {
   }, 300_000);
 
   test("the seed-patches hook replaces a version's patches with seeded text that the page data and parts serve", async () => {
+    const paths = ['a.ts', 'b.ts', 'c.ts', 'd.ts'];
     const history: Record<string, string>[] = [
-      { 'a.ts': code(10), 'b.ts': code(10), 'c.ts': code(10) },
-      {
-        'a.ts': code(10, 1),
-        'b.ts': code(10, 2),
-        'c.ts': code(10, 3),
-        'd.ts': code(5),
-      },
+      Object.fromEntries(paths.map((p) => [p, code(10)])),
+      Object.fromEntries(paths.map((p, i) => [p, code(10, i + 1)])),
     ];
     await migrateRepo(dev, aliceKey, org, 'seeded', history);
     expect((await page(alice, 'seeded', 2)).parts).toEqual([
       { start: 0, count: 4 },
     ]);
-    const lines = 4_000;
-    const seed = async (jar: CookieJar, offset: number, limit: number) => {
+    const seed = async (
+      jar: CookieJar,
+      offset: number,
+      limit: number,
+      lines: number
+    ) => {
       const res = await jar.fetch(
         `/__test/seed-patches/${org}?repo=seeded&version=2&lines=${lines}&offset=${offset}&limit=${limit}`,
         { method: 'POST' }
@@ -421,43 +421,49 @@ describe('the parts of a change', () => {
     };
     // Bob may read src/** of app only, so his session cannot edit this
     // repository.
-    expect(await seed(bob, 0, 4)).toMatchObject({
+    expect(await seed(bob, 0, 4, 1_000)).toMatchObject({
       status: 400,
       body: { ok: false },
     });
-    expect(await seed(alice, 0, 2)).toEqual({
+    // One call generates at most 125,000 lines a side.
+    expect(await seed(alice, 0, 1, 125_001)).toMatchObject({
+      status: 400,
+      body: { ok: false, code: 'malformed' },
+    });
+    // A rewrite of 2,100 lines needs 4,200 edits, past the cap, so the
+    // patches step would store it whole; seeding refuses it.
+    expect(await seed(alice, 0, 1, 2_100)).toMatchObject({
+      status: 400,
+      body: { ok: false, code: 'malformed' },
+    });
+    expect(await seed(alice, 0, 2, 1_000)).toEqual({
       status: 200,
       body: { ok: true, value: { seeded: 2, total: 4 } },
     });
-    expect(await seed(alice, 2, 50)).toEqual({
+    expect(await seed(alice, 2, 50, 1_000)).toEqual({
       status: 200,
       body: { ok: true, value: { seeded: 2, total: 4 } },
     });
 
-    // Each seeded patch is past the first part's 256 KiB, so the sizes
-    // stored with them cut the change anew.
+    // Each seeded patch is about 77 KB, so the first part's 256 KiB holds
+    // three of them, and the sizes stored with them cut the change anew.
     expect((await page(alice, 'seeded', 2)).parts).toEqual([
-      { start: 0, count: 1 },
-      { start: 1, count: 3 },
+      { start: 0, count: 3 },
+      { start: 3, count: 1 },
     ]);
     const served = (await allParts(alice, 'seeded', 2)).flat();
     expect(served).toEqual(
-      ['a.ts', 'b.ts', 'c.ts', 'd.ts'].map((path) => {
+      paths.map((path) => {
         const { before, after } = seededSides(
-          { path, before: path === 'd.ts' ? null : 'x', after: 'x' },
-          lines
+          { path, before: 'x', after: 'x' },
+          1_000
         );
         const patch = patchFor(path, before, after);
-        return {
-          path,
-          kind: patch.kind,
-          binary: false,
-          patch: patch.text,
-        };
+        return { path, kind: 'modified', binary: false, patch: patch.text };
       })
     );
     expect(served[0]?.patch).toContain(
-      `\n+${seededFirstLine('a.ts', lines)}\n`
+      `\n+${seededFirstLine('a.ts', 1_000)}\n`
     );
   }, 300_000);
 

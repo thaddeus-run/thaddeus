@@ -45,7 +45,7 @@ import type { HubEnv } from '../env';
 import { type Outcome, PUT_LIMIT, type Signed, TrustedError } from './client';
 import { DurableBackend } from './durable-backend';
 import { rootKey, serviceSigner } from './keys';
-import { SEED_FILES, SEED_LINES, seededSides } from './seeded';
+import { SEED_SIDE_LINES, seededSides, seedFiles } from './seeded';
 
 // One request to the backend, sent by the /__test/backend hook. Values travel
 // as base64, or as `fill` to have the object generate `size` bytes itself so
@@ -167,7 +167,14 @@ export class TenantObject extends DurableObject<HubEnv> {
         backend,
         root: rootKey(env),
       });
-      const migrator = new Migrator({ authority, custody, backend });
+      // Seeding patches (Migrator.seedPatches) only where the hub serves
+      // its test hooks.
+      const migrator = new Migrator({
+        authority,
+        custody,
+        backend,
+        testHooks: env.HUB_TEST_HOOKS === '1',
+      });
       this.#service = { backend, authority, custody, migrator };
     });
   }
@@ -512,10 +519,11 @@ export class TenantObject extends DurableObject<HubEnv> {
   }
 
   // Test hook, for the change page measurements: replaces the stored
-  // patches of the changed paths `offset` to `offset + limit` of one version
-  // with patches of `seededSides`, `lines` lines on each side, through the
-  // migrator and key custody (Migrator.seedPatches). `signed` is an edit
-  // over the whole repository.
+  // patches of changed paths from `offset` of one version with patches of
+  // `seededSides`, `lines` lines on each side, through the migrator and key
+  // custody (Migrator.seedPatches). One call seeds at most `seedFiles` of
+  // them, within SEED_SIDE_LINES a side. `signed` is an edit over the whole
+  // repository.
   async testSeedPatches(
     signed: Signed,
     view: string,
@@ -524,6 +532,13 @@ export class TenantObject extends DurableObject<HubEnv> {
     slice: { readonly offset: number; readonly limit: number }
   ): Promise<Outcome<{ seeded: number; total: number }>> {
     return this.#run(async () => {
+      // The route answers only on test stages; this refuses on its own too.
+      if (this.env.HUB_TEST_HOOKS !== '1') {
+        throw new AuthorityError(
+          'scope_denied',
+          'seeding patches is a test hook, and this stage serves none'
+        );
+      }
       const { action } = signed;
       if (
         action.scope !== 'edit' ||
@@ -535,17 +550,21 @@ export class TenantObject extends DurableObject<HubEnv> {
           'seeding patches needs edit over the whole repository'
         );
       }
-      if (!Number.isSafeInteger(lines) || lines < 1 || lines > SEED_LINES) {
+      if (
+        !Number.isSafeInteger(lines) ||
+        lines < 1 ||
+        lines > SEED_SIDE_LINES
+      ) {
         throw new AuthorityError(
           'malformed',
-          `a seeded side holds 1 to ${SEED_LINES} lines`
+          `a seeded side holds 1 to ${SEED_SIDE_LINES} lines`
         );
       }
       return this.#svc().migrator.seedPatches(
         await this.#authorize(signed),
         view,
         version,
-        { offset: slice.offset, limit: Math.min(slice.limit, SEED_FILES) },
+        { offset: slice.offset, limit: seedFiles(lines, slice.limit) },
         (change) => seededSides(change, lines)
       );
     });

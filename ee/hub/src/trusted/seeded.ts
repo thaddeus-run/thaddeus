@@ -6,8 +6,21 @@
 /** The most files one seeding call replaces. */
 export const SEED_FILES = 50;
 
-/** The most lines of each seeded side, so one call holds tens of MiB at most. */
-export const SEED_LINES = 100_000;
+/**
+ * The most lines one seeding call generates for each side, over all its
+ * files: 50 files of 2,500 lines, as each call of the 10M-line measurement
+ * held, so a call stays near the CPU and memory measured then.
+ */
+export const SEED_SIDE_LINES = 125_000;
+
+/**
+ * How many files one call seeds when each side holds `lines` lines and the
+ * caller asks for `asked`: at most SEED_FILES, and at most as many as keep
+ * the call within SEED_SIDE_LINES. Zero when `lines` alone is past it.
+ */
+export function seedFiles(lines: number, asked: number): number {
+  return Math.min(asked, SEED_FILES, Math.floor(SEED_SIDE_LINES / lines));
+}
 
 /** The first line of a seeded file's new side, as the page shows it. */
 export function seededFirstLine(path: string, lines: number): string {

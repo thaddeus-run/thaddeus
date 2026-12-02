@@ -45,7 +45,6 @@ import {
   type FileFacts,
   fileFacts,
   PATCH_EDIT_BUDGET,
-  patchFor,
   patchFromFacts,
   patchWork,
   type StoredFilePatch,
@@ -194,6 +193,9 @@ export interface MigratorOptions {
   // The plaintext bytes after which a patches slice ends; PATCH_BYTES
   // unless a test sets a smaller budget.
   readonly patchBytes?: number;
+  // Whether `seedPatches` may run. Only a host that serves test hooks sets
+  // it, as the hub does on its test stages; any other migrator refuses.
+  readonly testHooks?: boolean;
 }
 
 interface StoredContent {
@@ -590,6 +592,7 @@ export class Migrator {
   readonly #now: () => number;
   readonly #verifyBytes: number;
   readonly #patchBytes: number;
+  readonly #testHooks: boolean;
   readonly #locks = new Map<string, Promise<unknown>>();
 
   constructor(options: MigratorOptions) {
@@ -602,6 +605,7 @@ export class Migrator {
     this.#now = options.now ?? Date.now;
     this.#verifyBytes = options.verifyBytes ?? VERIFY_BYTES;
     this.#patchBytes = options.patchBytes ?? PATCH_BYTES;
+    this.#testHooks = options.testHooks === true;
   }
 
   /** The DID of the service this migrator writes for. */
@@ -1531,14 +1535,21 @@ export class Migrator {
 
   /**
    * For measurements only, through the hub's test hook: replaces the stored
-   * patch of the changed paths `offset` to `offset + limit` of one version
-   * of a cut-over view with `patchFor` of the two sides `sides` makes for
-   * each, sealed under the file's path with `edit` as the patches step seals
-   * it, with the record of the bytes it serves beside it. The sides need not
-   * be the file's versions, so a page that serves these patches shows text
-   * the repository never held; nothing else is changed. `edit` must cover
-   * the whole repository. Returns how many paths it replaced and how many
-   * the version changed.
+   * patch of the changed paths from `offset` of one version of a cut-over
+   * view with `storedPatchFor` of the two sides `sides` makes for each,
+   * sealed under the file's path with `edit` as the patches step seals it,
+   * with the record of the bytes it serves beside it. The sides need not be
+   * the file's versions, so a page that serves these patches shows text the
+   * repository never held. Refused with `scope_denied` unless the migrator
+   * was made with `testHooks`, and `edit` must cover the whole repository.
+   *
+   * Every patch of a call takes the path a real one of that size takes: a
+   * side pair that `storedPatchFor` would store whole (an added or deleted
+   * file, or a change past the text bounds or the edit cap) refuses the
+   * call with `malformed` before anything is sealed. A call builds at most
+   * `limit` patches and, as a `patches` slice does, ends once the pairs it
+   * diffed add up to PATCH_EDIT_BUDGET of work, building at least one.
+   * Returns how many paths it replaced and how many the version changed.
    */
   async seedPatches(
     edit: Authorization,
@@ -1550,6 +1561,12 @@ export class Migrator {
       readonly after: Uint8Array | null;
     }
   ): Promise<{ seeded: number; total: number }> {
+    if (!this.#testHooks) {
+      throw new MigrationError(
+        'scope_denied',
+        'seeding patches is a test hook, and this migrator serves none'
+      );
+    }
     const { tenant, repo } = this.#target(edit, 'edit', true);
     checkLimit(slice.limit);
     if (!Number.isSafeInteger(slice.offset) || slice.offset < 0) {
@@ -1578,26 +1595,45 @@ export class Migrator {
       version === 0 ? [] : await entriesAt(version - 1),
       await entriesAt(version)
     );
-    const changes = all.slice(slice.offset, slice.offset + slice.limit);
-    for (const change of changes) {
+    // Every patch is built before any is sealed, so a call refused for a
+    // whole patch changes nothing.
+    const built: { path: string; plain: PlainPatch }[] = [];
+    let work = 0;
+    for (const change of all.slice(slice.offset, slice.offset + slice.limit)) {
       const { before, after } = sides(change);
-      const patch = patchFor(change.path, before, after);
-      const text = patch.text ?? '';
-      const plain = patchPlaintext(at, {
-        patch: { ...patch, whole: false },
-        before: before?.length ?? null,
-        after: after?.length ?? null,
-        work: 0,
-        bytes: Buffer.byteLength(text, 'utf8'),
+      const patch = storedPatchFor(change.path, before, after);
+      if (patch.whole) {
+        throw new MigrationError(
+          'malformed',
+          `the seeded patch of ${change.path} would be stored whole, as an added or deleted file or a change past the text bounds or the edit cap is`
+        );
+      }
+      const diffed = before !== null && after !== null && !patch.binary;
+      const cost = diffed
+        ? patchWork(fileFacts(before).lines, fileFacts(after).lines)
+        : 0;
+      built.push({
+        path: change.path,
+        plain: patchPlaintext(at, {
+          patch,
+          before: before?.length ?? null,
+          after: after?.length ?? null,
+          work: cost,
+          bytes: patch.binary ? 0 : Buffer.byteLength(patch.text ?? '', 'utf8'),
+        }),
       });
-      await this.#storePatch(tenant, repo, at, change.path, {
+      work += cost;
+      if (work >= PATCH_EDIT_BUDGET) break;
+    }
+    for (const { path, plain } of built) {
+      await this.#storePatch(tenant, repo, at, path, {
         header: plain.header,
-        sealed: await this.#custody.seal(edit, change.path, plain.plaintext),
-        work: 0,
+        sealed: await this.#custody.seal(edit, path, plain.plaintext),
+        work: plain.work,
         bytes: plain.bytes,
       });
     }
-    return { seeded: changes.length, total: all.length };
+    return { seeded: built.length, total: all.length };
   }
 
   // Checks the authorization is genuine and live for this step's scope. Steps
