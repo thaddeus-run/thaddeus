@@ -664,9 +664,12 @@ The check of what the hub serves passed in every run
 ### The view these runs measured
 
 - CodeView holds a window of consecutive files of the change, at most 300,000
-  lines (`WINDOW_LINES`, a file's header counted as 3), apart from files on
-  screen. At 20 px a line that is at most 6M px even in the stacked layout, half
-  the 12M px past which Pierre's CodeView pages its scroller.
+  lines (`WINDOW_LINES`, a file's header counted as 3), apart from the files on
+  screen and one file below them. At 20 px a line that is at most 6M px even in
+  the stacked layout, half the 12M px past which Pierre's CodeView pages its
+  scroller. It is not a bound on all the tab keeps of the change: files read
+  ahead wait outside it, parsed, up to about one step and one part (a part is at
+  most 16 MiB of patch text).
 - Near the end of the window the next files show, at most 100,000 lines a step;
   files above the screen past the budget go in the same change, and what is on
   screen stays where it was. Near the top, the part before the window is read

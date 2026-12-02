@@ -248,11 +248,87 @@ test('past its budget the window drops files above the screen and keeps the scre
   holds(['c', 'd', 'e', 'f']);
   expect(calls.at(-1)).toBe('replace c,d,e,f');
   expect(win.status()).toMatchObject({ first: 2, end: 6 });
-  // A file on screen stays even past the budget.
+  // A file on screen stays even past the budget. With all four on screen,
+  // g shows below them so the reader can go on; h would only add to what
+  // is past the budget, so the step ends there.
   onScreen(() => ({ first: 0, last: 3 }));
   await settled(win);
   win.more();
-  holds(['c', 'd', 'e', 'f', 'g', 'h']);
+  holds(['c', 'd', 'e', 'f', 'g']);
+  expect(win.status().loading).toBe(false);
+});
+
+test('asking for more from the top of the window keeps it within its budget and still reaches the end', async () => {
+  // Twenty files of 10 lines in parts of two; the window holds 40 lines.
+  const paths = 'abcdefghijklmnopqrst'.split('');
+  const { win, ids, holds, onScreen } = windowed({
+    paths,
+    parts: Array.from({ length: 10 }, (_, i) => ({ start: 2 * i, count: 2 })),
+    lines: () => 10,
+    budget: 40,
+    step: 20,
+  });
+  // The reader stays at the top, as when pressing the button there.
+  onScreen((shown) => (shown.length === 0 ? null : { first: 0, last: 0 }));
+  win.start();
+  await settled(win);
+  for (let i = 0; i < 10; i++) {
+    win.more();
+    await settled(win);
+    expect(ids.length * 10).toBeLessThanOrEqual(40);
+  }
+  holds(['a', 'b', 'c', 'd']);
+  expect(win.status().loading).toBe(false);
+  // Once the reader is at the end of the window, each step goes on, the
+  // files above go, and the last file comes.
+  onScreen((shown) =>
+    shown.length === 0
+      ? null
+      : { first: shown.length - 1, last: shown.length - 1 }
+  );
+  for (let i = 0; i < 20 && ids.at(-1) !== 't'; i++) {
+    win.more();
+    await settled(win);
+    expect(ids.length * 10).toBeLessThanOrEqual(40);
+  }
+  holds(['q', 'r', 's', 't']);
+});
+
+test('a read for above the window that the window moved past is not read again', async () => {
+  const paths = 'abcdefghij'.split('');
+  const { win, holds, requested, onScreen } = windowed({
+    paths,
+    parts: [0, 2, 4, 6, 8].map((start) => ({ start, count: 2 })),
+    lines: () => 10,
+    budget: 40,
+    step: 20,
+  });
+  const atEnd = (shown: readonly string[]) =>
+    shown.length === 0
+      ? null
+      : { first: shown.length - 1, last: shown.length - 1 };
+  onScreen(atEnd);
+  win.start();
+  await settled(win);
+  win.more();
+  await settled(win);
+  win.more();
+  await settled(win);
+  holds(['c', 'd', 'e', 'f']);
+  expect(requested).toEqual([0, 1, 2, 3]);
+  // The reader asks for what is above, then goes down before it arrives:
+  // c and d go, so the files read for above c no longer fit.
+  onScreen(() => ({ first: 0, last: 0 }));
+  win.back();
+  onScreen(atEnd);
+  win.more();
+  holds(['e', 'f', 'g', 'h']);
+  await settled(win);
+  holds(['e', 'f', 'g', 'h']);
+  // Part 0 is not read again for a reader now at the bottom; only the next
+  // part is read ahead.
+  expect(requested).toEqual([0, 1, 2, 3, 0, 4]);
+  expect(win.status().loading).toBe(false);
 });
 
 test('scrolling back reads the part before the window again and puts its files above', async () => {
@@ -360,6 +436,8 @@ test('each path shows at most once whatever the reader does', async () => {
     start += count;
   }
   const weights = new Map(paths.map((p) => [p, 1 + next(9)]));
+  const linesOf = (shown: readonly string[]) =>
+    shown.reduce((sum, p) => sum + (weights.get(p) ?? 0), 0);
   const { win, ids, holds, onScreen } = windowed({
     paths,
     parts,
@@ -390,9 +468,11 @@ test('each path shows at most once whatever the reader does', async () => {
       win.jump(next(paths.length));
     }
     if (next(2) === 0) await settled(win);
-    // Whatever is under way, the view shows exactly the window's files.
+    // Whatever is under way, the view shows exactly the window's files,
+    // within the budget but for the two files on screen and one below.
     holds([...ids]);
     expect(new Set(ids).size).toBe(ids.length);
+    expect(linesOf(ids)).toBeLessThanOrEqual(60 + 3 * 9);
   }
   await settled(win);
   holds([...ids]);

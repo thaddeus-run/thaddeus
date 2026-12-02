@@ -82,11 +82,13 @@ class Moved extends Error {}
 
 /**
  * The most patch lines the view holds at once, each file's header counted
- * as FILE_LINES. Pierre draws a line 20 px high, so 300,000 lines are at
- * most 6M px even in the stacked layout, where every patch line is a row:
- * half of the 12M px past which CodeView pages its scroller, which a
- * reader's wheel could not get past at 10M lines. It is also a fixed bound
- * on what the tab keeps of the change.
+ * as FILE_LINES, apart from the files on screen and one file below them.
+ * Pierre draws a line 20 px high, so 300,000 lines are at most 6M px even
+ * in the stacked layout, where every patch line is a row: half of the 12M
+ * px past which CodeView pages its scroller, which a reader's wheel could
+ * not get past at 10M lines. Files read ahead wait outside this budget,
+ * parsed: up to about one step and one part (a part is at most 16 MiB of
+ * patch text).
  */
 export const WINDOW_LINES = 300_000;
 /**
@@ -373,8 +375,13 @@ export class ChangeWindow<T> {
     await this.#read(n, signal, (file, index) => {
       if (index < lo) before.push({ file, index });
     });
-    // The window moved while the part was read: the reader asks again.
-    if (this.#lo !== lo) return;
+    // The window moved while the part was read, as when the reader went
+    // down: the files no longer fit above it, and a reader back at the top
+    // asks again.
+    if (this.#lo !== lo) {
+      this.#backWanted = false;
+      return;
+    }
     const items: T[] = [];
     const weights: number[] = [];
     let added = 0;
@@ -426,12 +433,30 @@ export class ChangeWindow<T> {
   }
 
   // Shows the held files the reader asked for, and drops files above the
-  // screen past the budget in the same change.
+  // screen past the budget in the same change. A file that would leave the
+  // window past its budget even once the files above the screen go ends the
+  // step, as when the reader asks for more from the top of the window;
+  // while no file shown is below the screen, one shows anyway, so a reader
+  // at the end can always go on.
   #flush(): void {
     const added: T[] = [];
+    const screen =
+      this.#ahead.length > 0 && this.#wanted()
+        ? this.#options.view.onScreen()
+        : null;
+    let above = 0;
+    for (let i = 0; screen !== null && i < screen.first; i++)
+      above += this.#weights[i] ?? 0;
+    let full = false;
     while (this.#ahead.length > 0 && this.#wanted()) {
-      const next = this.#ahead.shift();
+      const next = this.#ahead[0];
       if (next === undefined) break;
+      const below = screen !== null && this.#shown.length - 1 > screen.last;
+      if (below && this.#total + next.lines - above > this.#budget) {
+        full = true;
+        break;
+      }
+      this.#ahead.shift();
       this.#aheadLines -= next.lines;
       this.#shown.push(next.item);
       this.#weights.push(next.lines);
@@ -440,8 +465,12 @@ export class ChangeWindow<T> {
       this.#stepLeft -= next.lines;
       added.push(next.item);
     }
-    if (added.length === 0) return;
+    if (full) this.#stepLeft = 0;
     if (this.#stepLeft <= 0) this.#releasedEnd = this.#hi;
+    if (added.length === 0) {
+      if (full) this.#options.changed();
+      return;
+    }
     if (this.#trimTop()) this.#options.view.replace(this.#shown);
     else this.#options.view.append(added);
     this.#options.changed();

@@ -76,6 +76,18 @@ function markScroller(node: HTMLDivElement | null): void {
   node?.setAttribute('data-testid', 'change-scroller');
 }
 
+// Whether two statuses say the same, so the view does not draw again, and
+// look for an edge again, when nothing changed.
+function sameStatus(a: WindowStatus, b: WindowStatus): boolean {
+  return (
+    a.first === b.first &&
+    a.end === b.end &&
+    a.reading === b.reading &&
+    a.loading === b.loading &&
+    a.failed === b.failed
+  );
+}
+
 // The offsets of the first and last of `items` on CodeView's screen, from
 // their tops; null when none are shown.
 function itemsOnScreen(
@@ -163,6 +175,19 @@ export function ChangeView(props: {
     viewer.render(true);
   }, []);
 
+  // The next files, for the status line's button. It scrolls to the end of
+  // the window first, as a reader who scrolls down would, so the files above
+  // the screen can go as the next ones come; from the top of the window
+  // they could not, and the window would stop short of the next files.
+  const showNext = useCallback(() => {
+    const viewer = codeView.current?.getInstance();
+    if (viewer !== undefined) {
+      viewer.scrollTo({ type: 'position', position: Number.MAX_SAFE_INTEGER });
+      viewer.render(true);
+    }
+    loader.current?.more();
+  }, []);
+
   // Moves the window when the reader nears either end of it.
   const checkEdges = useCallback(() => {
     const viewer = codeView.current?.getInstance();
@@ -238,7 +263,10 @@ export function ChangeView(props: {
       parse: (file) => itemOf(file, keyBase),
       lines: itemLines,
       view,
-      changed: () => setStatus(current.status()),
+      changed: () => {
+        const next = current.status();
+        setStatus((last) => (sameStatus(last, next) ? last : next));
+      },
     });
     loader.current = current;
     current.start();
@@ -341,9 +369,7 @@ export function ChangeView(props: {
                 type="button"
                 disabled={status.loading}
                 onClick={() =>
-                  status.failed === null
-                    ? loader.current?.more()
-                    : loader.current?.retry()
+                  status.failed === null ? showNext() : loader.current?.retry()
                 }
                 className="border-rule hover:border-ink border px-3 py-1 disabled:opacity-50"
               >

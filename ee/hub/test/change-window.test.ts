@@ -296,6 +296,30 @@ describe('a change larger than the view', () => {
     await tab.context().close();
   }, 300_000);
 
+  test('pressing the button for the next part again and again keeps the window bounded and reaches the last file', async () => {
+    const tab = await asAlice();
+    await tab.goto(`${dev.base}/${org}/wide/changes/2`);
+    await lineOnScreen(tab, firstLine(paths[0] ?? ''), {
+      highlighted: true,
+      timeout: 60_000,
+    });
+    // No wheel: only the button on the status line, from the top.
+    const button = tab.getByRole('button', { name: 'Show the next part' });
+    for (let press = 0; press < 40; press++) {
+      const before = await held(tab);
+      if (before.at(-1) === paths.at(-1)) break;
+      await button.click({ timeout: 60_000 });
+      await grows(tab, before.at(-1) ?? '');
+    }
+    const ids = await held(tab);
+    expect(ids.at(-1)).toBe(paths.at(-1));
+    expect(ids[0]).not.toBe(paths[0]);
+    expect(await windowText(tab)).toBe(
+      `files ${paths.indexOf(ids[0] ?? '') + 1} to 200 of 200`
+    );
+    await tab.context().close();
+  }, 300_000);
+
   test('opening a file far outside the window from the tree shows it', async () => {
     const tab = await asAlice();
     await tab.goto(`${dev.base}/${org}/wide/changes/2`);
