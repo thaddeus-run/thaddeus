@@ -108,11 +108,13 @@ evidence the hub does not have yet, uploads only what `missing` lists, and
 instead when the source has moved, when the saved one has less than an hour
 left, or when the hub's pending migration is under another consent.
 
-thaddeus 0.1.12-alpha and older migrate with the steps `begin` and `put`. The
-hub answers both with 410 and the code `cli_too_old`: "This hub needs thaddeus
-0.1.13-alpha or newer to migrate. Update thaddeus and run the command again." It
-reads their body first, up to 64 MiB and not the 32 MiB cap above, so an old CLI
-still sending a large `begin` gets that answer and not a closed connection.
+thaddeus 0.1.12-alpha and older migrate with the steps `begin` and `put`, and so
+do nightlies built before the new steps, such as 0.1.13-nightly.20261202.139.
+The hub answers both steps with 410 and the code `cli_too_old`: "This hub needs
+a newer thaddeus to migrate: the latest nightly, or 0.1.13-alpha or newer.
+Update thaddeus and run the command again." It reads their body first, up to 64
+MiB and not the 32 MiB cap above, so an old CLI still sending a large `begin`
+gets that answer and not a closed connection.
 
 [The scale verification record](../../docs/thadhub-scale-verification.md) has a
 15,000-file migration on the KVM host and what it did not show.

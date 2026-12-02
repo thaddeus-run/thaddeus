@@ -20,11 +20,12 @@ All notable changes to Thaddeus. Format follows
   page.
 
   **Breaking:** the hub answers the old steps `begin` and `put` with 410 and the
-  code `cli_too_old`, so moving a repository into a hub needs thaddeus
-  0.1.13-alpha or newer. Before it answers, the hub reads the body of those
-  steps, up to 64 MiB rather than the 32 MiB cap of the steps above, so an old
-  CLI gets the 410 and not a closed connection. `MigrationTarget` in
-  `@thaddeus.run/migrate` requires `putMany` and no longer has `put`.
+  code `cli_too_old`, so moving a repository into a hub needs a newer thaddeus:
+  the latest nightly, or 0.1.13-alpha or newer. Before it answers, the hub reads
+  the body of those steps, up to 64 MiB rather than the 32 MiB cap of the steps
+  above, so an old CLI gets the 410 and not a closed connection.
+  `MigrationTarget` in `@thaddeus.run/migrate` requires `putMany` and no longer
+  has `put`.
 
 - `thaddeus hub migrate` runs those steps and prints a line for each. It keeps
   the consent it signs until the cutover, so running the same command again
