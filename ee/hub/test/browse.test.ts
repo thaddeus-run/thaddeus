@@ -111,6 +111,53 @@ const visibility = (jar: CookieJar, isPublic: boolean, r = 'app', o = org) =>
     { keepalive: false }
   );
 
+interface ChangeData {
+  files: { path: string; kind: string }[];
+  hidden: number;
+  parts: { start: number; count: number }[];
+}
+interface PartLine {
+  path: string;
+  kind: string;
+  binary: boolean;
+  patch: string | null;
+}
+// A change's page data and every one of its parts, each part's body as it
+// came and parsed into its lines.
+const changeOf = async (
+  jar: CookieJar,
+  version: number,
+  r = 'app',
+  headers: Record<string, string> = {}
+) => {
+  const page = await jar.fetch(`/api/changes/${org}/${r}/${version}`, {
+    headers,
+  });
+  const pageText = await page.text();
+  if (page.status !== 200) {
+    throw new Error(`page data answered ${page.status}: ${pageText}`);
+  }
+  const data = JSON.parse(pageText) as ChangeData;
+  const parts: { body: string; lines: PartLine[] }[] = [];
+  for (let n = 0; n < data.parts.length; n++) {
+    const res = await jar.fetch(
+      `/api/changes/${org}/${r}/${version}?part=${n}`,
+      { headers }
+    );
+    const body = await res.text();
+    expect([n, res.status]).toEqual([n, 200]);
+    expect(res.headers.get('content-type')).toContain('application/x-ndjson');
+    parts.push({
+      body,
+      lines: body
+        .split('\n')
+        .filter((line) => line !== '')
+        .map((line) => JSON.parse(line) as PartLine),
+    });
+  }
+  return { pageText, data, parts };
+};
+
 describe('one version by its number', () => {
   test('the tree names the version it shows, its revision and the head', async () => {
     const head = await tree(alice);
@@ -260,6 +307,69 @@ describe('a grant that leaves paths out', () => {
     expect([all.files.length, all.hidden]).toEqual([3, 0]);
   });
 
+  test("a change's parts leave the excluded paths out and the page counts them hidden", async () => {
+    // Version 3 changes src/a.ts, .env and src/auth/login.ts; version 1 adds
+    // all five files. Bob may read neither .env nor src/auth/**.
+    for (const [version, readable, hidden] of [
+      [3, ['src/a.ts'], 2],
+      [1, ['README.md', 'old.txt', 'src/a.ts'], 2],
+    ] as const) {
+      const { pageText, data, parts } = await changeOf(bob, version);
+      expect(data.files.map((f) => f.path)).toEqual([...readable]);
+      expect(data.hidden).toBe(hidden);
+      // The parts cover exactly the readable files, in order.
+      expect(
+        data.parts.reduce((n, p) => {
+          expect(p.start).toBe(n);
+          return n + p.count;
+        }, 0)
+      ).toBe(readable.length);
+      const streamed = parts.flatMap((p) => p.lines.map((l) => l.path));
+      expect(streamed).toEqual([...readable]);
+      for (const body of [pageText, ...parts.map((p) => p.body)]) {
+        expect(body).not.toContain('login');
+        expect(body).not.toContain('TOKEN');
+        expect(body).not.toContain('.env');
+      }
+      // No part past the readable ones.
+      const past = await get(
+        bob,
+        `/api/changes/${org}/app/${version}?part=${data.parts.length}`
+      );
+      expect([past.status, past.body]).toEqual([404, NOT_FOUND]);
+    }
+    const { parts } = await changeOf(bob, 3);
+    expect(parts[0]?.lines[0]?.patch).toContain('+export const a = 3;');
+    // The admin, with no exclusions, gets all three in the parts.
+    const all = await changeOf(alice, 3);
+    expect(all.data.hidden).toBe(0);
+    expect(all.parts.flatMap((p) => p.lines.map((l) => l.path))).toEqual(
+      ['.env', 'src/a.ts', 'src/auth/login.ts'].sort()
+    );
+  });
+
+  test('the file page sizes a file inside the grant and never one it leaves out', async () => {
+    // big.txt is past what the page carries: its size comes from the facts
+    // stored at upload, read at the page's version.
+    for (const path of [
+      `/${org}/app/tree/big.txt`,
+      `/${org}/app/tree/big.txt?at=2`,
+    ]) {
+      const page = await get(bob, path);
+      expect([path, page.status]).toEqual([path, 200]);
+      expect(page.body).not.toContain('x'.repeat(1024));
+      // The size travels in the page data; nothing else on the page is
+      // 307200.
+      expect(page.body).toContain(String(BIG.length));
+    }
+    for (const path of [
+      `/${org}/app/tree/.env?at=3`,
+      `/${org}/app/tree/src/auth/login.ts?at=2`,
+    ]) {
+      expect([path, (await bob.fetch(path)).status]).toEqual([path, 404]);
+    }
+  });
+
   test('an exclusion that is no pattern, or that covers everything, is refused and changes nothing', async () => {
     for (const except of [['**'], ['../up'], ['a/*/b']]) {
       const res = await setMember(alice, org, 'bob@hub.test', [
@@ -380,6 +490,84 @@ describe('a public repository', () => {
     expect((await nobody.fetch(`/${org}/app/tree/src/nope.ts`)).status).toBe(
       404
     );
+  });
+
+  test("a visitor reads a change's parts and a large file at the page's version", async () => {
+    // Public in full: the parts hold every changed file, even the ones a
+    // member's grant leaves out, signed by the public reader.
+    const { data, parts } = await changeOf(nobody, 3);
+    expect(data.hidden).toBe(0);
+    const lines = parts.flatMap((p) => p.lines);
+    expect(lines.map((l) => l.path)).toEqual(
+      ['.env', 'src/a.ts', 'src/auth/login.ts'].sort()
+    );
+    expect(lines.find((l) => l.path === '.env')?.patch).toContain('+TOKEN=3');
+    // The file page sizes big.txt from its facts at version 2 and starts
+    // its download from the raw route at that version.
+    const page = await get(nobody, `/${org}/app/tree/big.txt?at=2`);
+    expect(page.status).toBe(200);
+    expect(page.body).not.toContain('x'.repeat(1024));
+    expect(page.body).toContain(String(BIG.length));
+    expect(page.body).toContain(`/api/raw/${org}/app/big.txt?at=2`);
+    const file = await raw(nobody, 'big.txt', '?at=2');
+    expect(file.body.length).toBe(BIG.length);
+  });
+
+  test("a change's parts count against a visitor's limit like any other read", async () => {
+    const address = '203.0.113.70';
+    const from = (path: string) =>
+      fetch(`${dev.base}${path}`, { headers: { 'cf-connecting-ip': address } });
+    // 119 reads, then a part as the 120th, which still answers.
+    for (let i = 0; i < 119; i += 17) {
+      const codes = await Promise.all(
+        Array.from({ length: Math.min(17, 119 - i) }, async () => {
+          const res = await from(`/api/versions/${org}/app`);
+          await res.text();
+          return res.status;
+        })
+      );
+      expect(codes.every((c) => c === 200)).toBe(true);
+    }
+    const last = await from(`/api/changes/${org}/app/3?part=0`);
+    expect(last.status).toBe(200);
+    expect(await last.text()).toContain('"path":".env"');
+    const over = await from(`/api/changes/${org}/app/3?part=0`);
+    expect(over.status).toBe(429);
+    expect(JSON.parse(await over.text())).toMatchObject({ error: 'slow_down' });
+    const pageData = await from(`/api/changes/${org}/app/3`);
+    expect(pageData.status).toBe(429);
+    await pageData.text();
+  }, 120_000);
+
+  test("a private repository's change and its parts stay closed to a visitor, as a missing one", async () => {
+    const closed = [
+      `/api/changes/${org}/internal/1`,
+      `/api/changes/${org}/internal/1?part=0`,
+      `/api/changes/${org}/no-such-repo/1?part=0`,
+      `/api/changes/${beta}/app/1`,
+      `/api/changes/${beta}/app/1?part=0`,
+    ];
+    const answers = await Promise.all(closed.map((path) => get(nobody, path)));
+    for (const [i, res] of answers.entries()) {
+      expect([closed[i], res.status, res.body]).toEqual([
+        closed[i],
+        401,
+        answers[0]?.body,
+      ]);
+    }
+    for (const path of [
+      `/${org}/internal/changes/1`,
+      `/${org}/internal/tree/notes.md`,
+    ]) {
+      const page = await nobody.fetch(path);
+      expect([path, page.status]).toEqual([path, 307]);
+      expect(
+        new URL(page.headers.get('location') ?? '', dev.base).pathname
+      ).toBe('/sign-in');
+    }
+    // A signed-in outsider gets the shared 404 for it.
+    const outsider = await get(carol, `/api/changes/${org}/internal/1?part=0`);
+    expect([outsider.status, outsider.body]).toEqual([404, NOT_FOUND]);
   });
 
   test('a visitor is limited to 120 requests a minute from one address, and others are not held up', async () => {

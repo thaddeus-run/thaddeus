@@ -189,6 +189,53 @@ describe('the file page', () => {
   });
 });
 
+// Installed in a page before its own scripts: notes each Worker the page
+// starts, and by type each message sent to one and each answer it gets, so
+// a test sees whether highlighting went through the pool and whether a page
+// started workers at all. Runs in the browser, so it uses nothing from here.
+function recordWorkers(): void {
+  const messages: string[] = [];
+  const started: string[] = [];
+  Object.assign(window, {
+    __workerMessages: messages,
+    __workersStarted: started,
+  });
+  const Base = window.Worker;
+  window.Worker = class extends Base {
+    constructor(url: string | URL, options?: WorkerOptions) {
+      super(url, options);
+      started.push(new URL(url, location.href).href);
+      this.addEventListener('message', (event: MessageEvent) => {
+        const data = event.data as { type?: string; requestType?: string };
+        messages.push(`answered ${data.type} ${data.requestType}`);
+      });
+    }
+    override postMessage(
+      message: unknown,
+      options?: StructuredSerializeOptions | Transferable[]
+    ): void {
+      messages.push(`sent ${(message as { type?: string }).type}`);
+      super.postMessage(message, options as StructuredSerializeOptions);
+    }
+  };
+}
+
+// What recordWorkers has seen in `page` so far.
+async function workersSeen(
+  page: Page
+): Promise<{ started: string[]; messages: string[] }> {
+  return page.evaluate(() => {
+    const seen = window as unknown as {
+      __workersStarted?: string[];
+      __workerMessages?: string[];
+    };
+    return {
+      started: seen.__workersStarted ?? [],
+      messages: seen.__workerMessages ?? [],
+    };
+  });
+}
+
 describe('the file page in a browser', () => {
   let browser: Browser;
   const small = [
@@ -240,38 +287,13 @@ describe('the file page in a browser', () => {
     const page = await asAlice();
     const workers: string[] = [];
     page.on('worker', (worker) => workers.push(worker.url()));
-    // Notes each message the page sends a Worker and each answer it gets,
-    // by type, so the test sees the file's highlight go through one.
-    await page.addInitScript(() => {
-      const messages: string[] = [];
-      Object.assign(window, { __workerMessages: messages });
-      const Base = window.Worker;
-      window.Worker = class extends Base {
-        constructor(url: string | URL, options?: WorkerOptions) {
-          super(url, options);
-          this.addEventListener('message', (event: MessageEvent) => {
-            const data = event.data as { type?: string; requestType?: string };
-            messages.push(`answered ${data.type} ${data.requestType}`);
-          });
-        }
-        override postMessage(
-          message: unknown,
-          options?: StructuredSerializeOptions | Transferable[]
-        ): void {
-          messages.push(`sent ${(message as { type?: string }).type}`);
-          super.postMessage(message, options as StructuredSerializeOptions);
-        }
-      };
-    });
+    await page.addInitScript(recordWorkers);
     await page.goto(`${dev.base}/${org}/view/tree/src/small.ts`);
     await lineOnScreen(page, /^export const small = 1;/, {
       highlighted: true,
       timeout: 60_000,
     });
-    const messages = await page.evaluate(
-      () =>
-        (window as unknown as { __workerMessages: string[] }).__workerMessages
-    );
+    const { messages } = await workersSeen(page);
     expect(workers.length).toBeGreaterThan(0);
     for (const url of workers) expect(url).toStartWith(`${dev.base}/`);
     expect(messages).toContain('sent file');
@@ -414,6 +436,108 @@ describe('the file page in a browser', () => {
     });
     await page.context().close();
   }, 240_000);
+
+  describe('a public repository, for a visitor with no session', () => {
+    // Past the 256 KiB a page carries, so the visitor's browser loads it from
+    // the raw route.
+    let wide = '';
+    for (let i = 0; i < 6_000; i++)
+      wide += `export function g${i}(x: number): number { return x + ${i}; }\n`;
+
+    beforeAll(async () => {
+      await migrateRepo(dev, aliceKey, org, 'open', [
+        { 'src/one.ts': 'export const one = 1;\n', 'src/wide.ts': wide },
+        { 'src/one.ts': 'export const one = 2;\n' },
+      ]);
+      const made = await alice.json(
+        `/api/orgs/${org}/repos/open/visibility`,
+        { public: true },
+        { keepalive: false }
+      );
+      expect(made.status).toBe(204);
+    }, 240_000);
+
+    // A page with no session that records the workers it starts.
+    async function asVisitor(): Promise<Page> {
+      const context = await browser.newContext({
+        viewport: { width: 1440, height: 900 },
+      });
+      const page = await context.newPage();
+      await page.addInitScript(recordWorkers);
+      return page;
+    }
+
+    // Waits until React has taken the page over and then a while longer,
+    // long enough for a pool started at hydration to have made its workers.
+    async function settled(page: Page): Promise<void> {
+      await page.waitForFunction(
+        () => document.documentElement.dataset.hydrated !== undefined,
+        undefined,
+        { timeout: 60_000 }
+      );
+      await page.waitForTimeout(3_000);
+    }
+
+    test('the file page and the change page highlight in workers', async () => {
+      const page = await asVisitor();
+      const raws: string[] = [];
+      page.on('request', (request) => {
+        const url = new URL(request.url());
+        if (url.pathname.startsWith('/api/raw/'))
+          raws.push(`${url.pathname}${url.search}`);
+      });
+      await page.goto(`${dev.base}/${org}/open/tree/src/wide.ts`);
+      expect(new URL(page.url()).pathname).toBe(
+        `/${org}/open/tree/src/wide.ts`
+      );
+      await page
+        .locator('[data-file-state="full"]')
+        .waitFor({ timeout: 60_000 });
+      await lineOnScreen(page, /^export function g0\(x: number\)/, {
+        highlighted: true,
+        timeout: 30_000,
+      });
+      // One download, at the version the page shows, which the head script
+      // started and the file view took over.
+      expect(raws).toEqual([`/api/raw/${org}/open/src/wide.ts?at=2`]);
+      const file = await workersSeen(page);
+      expect(file.started.length).toBeGreaterThan(0);
+      for (const url of file.started) expect(url).toStartWith(`${dev.base}/`);
+      expect(file.messages).toContain('sent file');
+      expect(file.messages).toContain('answered success file');
+
+      await page.goto(`${dev.base}/${org}/open/changes/2`);
+      expect(new URL(page.url()).pathname).toBe(`/${org}/open/changes/2`);
+      await lineOnScreen(page, /^export const one = 2;/, {
+        highlighted: true,
+        timeout: 60_000,
+      });
+      const change = await workersSeen(page);
+      expect(change.started.length).toBeGreaterThan(0);
+      expect(change.messages).toContain('sent diff');
+      expect(change.messages).toContain('answered success diff');
+      await page.context().close();
+    }, 180_000);
+
+    test('a page that highlights nothing starts no worker', async () => {
+      const page = await asVisitor();
+      await page.goto(`${dev.base}/${org}/open/changes`);
+      await page
+        .getByRole('link', { name: 'version 2' })
+        .waitFor({ timeout: 60_000 });
+      await settled(page);
+      expect((await workersSeen(page)).started).toEqual([]);
+      await page.context().close();
+      // Nor a member's dashboard, where the pool used to start.
+      const member = await asAlice();
+      await member.addInitScript(recordWorkers);
+      await member.goto(`${dev.base}/`);
+      await member.getByRole('heading', { name: 'Organizations' }).waitFor();
+      await settled(member);
+      expect((await workersSeen(member)).started).toEqual([]);
+      await member.context().close();
+    }, 180_000);
+  });
 
   test("a large file's raw request starts before hydration", async () => {
     const page = await asAlice();
