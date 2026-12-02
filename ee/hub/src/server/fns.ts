@@ -129,7 +129,8 @@ export const getTreePage = createServerFn({ method: 'GET' })
         const entries = await listTree(signedIn, data.org, data.repo);
         const paths = entries.map((e) => e.path);
         if (data.path === '') return { paths, file: null };
-        if (!paths.includes(data.path)) {
+        const entry = entries.find((e) => e.path === data.path);
+        if (entry === undefined) {
           // A directory shows the tree; anything else is the shared 404.
           if (paths.some((p) => p.startsWith(`${data.path}/`)))
             return { paths, file: null };
@@ -141,6 +142,8 @@ export const getTreePage = createServerFn({ method: 'GET' })
           paths,
           file: {
             path: data.path,
+            // Names these bytes: a new version of the path gets a new id.
+            contentId: entry.contentId,
             size: facts.size,
             lines: facts.lines,
             binary: facts.binary,

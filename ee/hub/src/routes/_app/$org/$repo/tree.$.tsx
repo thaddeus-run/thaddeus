@@ -84,6 +84,7 @@ function Files(): ReactNode {
                   {() => (
                     <FileView
                       path={file.path}
+                      contentId={file.contentId}
                       text={file.text}
                       lines={file.lines}
                       rawUrl={raw}

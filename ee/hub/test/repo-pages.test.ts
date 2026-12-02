@@ -10,8 +10,9 @@ import {
 import { lineOnScreen } from './support/code-lines';
 import type { Dev } from './support/dev';
 import { createOrg, linkKeyByHook, setMember, tenantIdOf } from './support/hub';
-import { migrateRepo } from './support/migrate';
+import { migrateFrom, migrateRepo } from './support/migrate';
 import { startProd } from './support/prod';
+import { sourceAuthor } from './support/source';
 
 let dev: Dev;
 let alice: CookieJar;
@@ -363,6 +364,41 @@ describe('the file page in a browser', () => {
     ).toBe(false);
     await page.context().close();
   }, 180_000);
+
+  test('a file edited to the same length shows its new text after in-app navigation', async () => {
+    const { server, author } = await sourceAuthor(aliceKey, 'src/edit', [
+      { 'src/x.ts': 'export const value = 1;\n', 'src/y.ts': 'y\n' },
+    ]);
+    const first = await migrateFrom(
+      dev,
+      aliceKey,
+      org,
+      'edit',
+      server,
+      'src/edit'
+    );
+    const page = await asAlice();
+    await page.goto(`${dev.base}/${org}/edit/tree/src/x.ts`);
+    await lineOnScreen(page, /^export const value = 1;/, {
+      highlighted: true,
+      timeout: 60_000,
+    });
+    // A new head for the same path, the same length, while the page and its
+    // highlight pool stay open.
+    const app = { org, tenant: await tenantIdOf(dev, org), repo: 'edit' };
+    const token = await first.hub.issue(app, first.service);
+    await first.hub.migration(app, token, first.service).rollback();
+    await author.publish({ 'src/x.ts': 'export const value = 2;\n' });
+    await migrateFrom(dev, aliceKey, org, 'edit', server, 'src/edit');
+    await page.locator('button[data-item-path="src/y.ts"]').click();
+    await lineOnScreen(page, /^y$/, { timeout: 60_000 });
+    await page.locator('button[data-item-path="src/x.ts"]').click();
+    await lineOnScreen(page, /^export const value = 2;/, {
+      highlighted: true,
+      timeout: 30_000,
+    });
+    await page.context().close();
+  }, 240_000);
 
   test("a large file's raw request starts before hydration", async () => {
     const page = await asAlice();

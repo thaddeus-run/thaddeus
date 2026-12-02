@@ -28,9 +28,10 @@ const HIGHLIGHT_MAX_LINES = 200_000;
 // drawn highlighted as they arrive (FilePreview), and the whole file, which
 // a worker highlights once all of it is here, replaces them, so the page
 // never goes back to plain text. `lines` is the file's line count from the
-// facts stored at upload.
+// facts stored at upload; `contentId` names its bytes.
 export function FileView(props: {
   readonly path: string;
+  readonly contentId: string;
   readonly text: string | null;
   readonly lines: number;
   readonly rawUrl: string;
@@ -58,10 +59,12 @@ export function FileView(props: {
     setShown(null);
     setDownload(null);
     previewTop.current = 0;
+    // The pool's cache matches on this key alone and never compares the
+    // text, so it names the bytes, and the path, which picks the language.
     const named = (contents: string): FileContents => ({
       name: props.path,
       contents,
-      cacheKey: `${props.rawUrl}:${contents.length}`,
+      cacheKey: `${props.rawUrl}@${props.contentId}`,
     });
     if (props.text !== null) {
       setFile(named(props.text));
@@ -82,7 +85,7 @@ export function FileView(props: {
     return () => {
       live = false;
     };
-  }, [props.path, props.text, props.rawUrl]);
+  }, [props.path, props.contentId, props.text, props.rawUrl]);
 
   useEffect(() => {
     if (file === null || !poolReady) return;
@@ -106,6 +109,16 @@ export function FileView(props: {
       live = false;
     };
   }, [file, poolReady, pool, plain, props.text]);
+
+  // A whole highlighted file can take hundreds of MB, so the pool's copy goes
+  // once the page stops showing it.
+  const shownKey = shown?.cacheKey;
+  useEffect(() => {
+    if (shownKey === undefined || pool === undefined) return;
+    return () => {
+      pool.evictFileFromCache(shownKey);
+    };
+  }, [shownKey, pool]);
 
   // The whole file replaces the first lines where the reader left them. The
   // Virtualizer's scrolling element is its first child, and the File has

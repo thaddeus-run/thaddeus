@@ -14,9 +14,12 @@ import { type ReactNode, useEffect, useState } from 'react';
 export const THEME = { light: 'pierre-light', dark: 'pierre-dark' } as const;
 
 // Up to four workers, leaving one core for the page itself. One file takes
-// one worker; a change's many files spread across them.
+// one worker; a change's many files spread across them. The pool keeps the
+// last four highlighted files and diffs for the session: a highlighted file
+// of 100,000 lines costs hundreds of MB, and Pierre's default is 100.
 const poolOptions: WorkerPoolOptions = {
   workerFactory: () => new HighlightWorker(),
+  totalASTLRUCacheSize: 4,
   poolSize: Math.min(
     4,
     Math.max(1, (globalThis.navigator?.hardwareConcurrency ?? 2) - 1)
