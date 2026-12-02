@@ -1,15 +1,21 @@
 import { createFileRoute } from '@tanstack/react-router';
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+import {
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 
-import { type ChangedText, ChangeView } from '@/components/change-view';
+import { type ChangedFile, ChangeView } from '@/components/change-view';
 import { ClientOnly } from '@/components/client-only';
 import { RepoHeader } from '@/components/repo-header';
 import { RepoTree } from '@/components/repo-tree';
 import { getChange } from '@/server/fns';
 
 // What one version changed against the one before it. The page carries the
-// list of changed files and the text of the first 50; the browser fetches the
-// rest 50 at a time.
+// list of changed files and how many parts their patches come in; the
+// browser reads the first part, and the rest one part at a time on request.
 export const Route = createFileRoute('/_app/$org/$repo/changes/$version')({
   head: () => ({ meta: [{ title: 'Change · ThadHub' }] }),
   loader: ({ params }) =>
@@ -19,52 +25,66 @@ export const Route = createFileRoute('/_app/$org/$repo/changes/$version')({
   component: Change,
 });
 
+// The files of one part, from its NDJSON lines.
+async function readPart(url: string): Promise<ChangedFile[] | null> {
+  const res = await fetch(url);
+  if (!res.ok) return null;
+  return (await res.text())
+    .split('\n')
+    .filter((line) => line !== '')
+    .map((line) => JSON.parse(line) as ChangedFile);
+}
+
 function Change(): ReactNode {
   const first = Route.useLoaderData();
   const { org, repo, version } = Route.useParams();
-  const [texts, setTexts] = useState<ChangedText[]>(first.texts);
+  const [files, setFiles] = useState<ChangedFile[]>([]);
   const [loading, setLoading] = useState(false);
   // What is loaded, kept outside React's state so a load in progress sees
-  // the pages before it.
-  const loaded = useRef<{ texts: ChangedText[]; next: number; busy: boolean }>({
-    texts: first.texts,
-    next: 1,
+  // the parts before it.
+  const loaded = useRef<{ files: ChangedFile[]; next: number; busy: boolean }>({
+    files: [],
+    next: 0,
     busy: false,
   });
-  useEffect(() => {
-    loaded.current = { texts: first.texts, next: 1, busy: false };
-    setTexts(first.texts);
-  }, [first]);
 
-  // Loads pages of 50 files until `count` files are loaded or none are left.
-  // The page arrives with only its first 50: laying out every changed file at
-  // once kept a 200-file change busy for minutes, so the rest come on request.
-  async function loadUntil(count: number): Promise<void> {
-    const state = loaded.current;
-    if (state.busy) return;
-    state.busy = true;
-    setLoading(true);
-    try {
-      while (state.texts.length < count && state.next < first.pages) {
-        const res = await fetch(
-          `/api/changes/${org}/${repo}/${version}?page=${state.next}`
-        );
-        if (!res.ok) return;
-        const next = await res.json<{ texts: ChangedText[] }>();
-        state.texts = [...state.texts, ...next.texts];
-        state.next += 1;
-        setTexts(state.texts);
+  // Reads parts in order until `count` files are loaded or none are left.
+  // A load for a change the page has since left stops without showing it.
+  const loadUntil = useCallback(
+    async (count: number): Promise<void> => {
+      const state = loaded.current;
+      if (state.busy) return;
+      state.busy = true;
+      setLoading(true);
+      try {
+        while (state.files.length < count && state.next < first.parts) {
+          const part = await readPart(
+            `/api/changes/${org}/${repo}/${version}?part=${state.next}`
+          );
+          if (part === null || loaded.current !== state) return;
+          state.files = [...state.files, ...part];
+          state.next += 1;
+          setFiles(state.files);
+        }
+      } finally {
+        state.busy = false;
+        setLoading(false);
       }
-    } finally {
-      state.busy = false;
-      setLoading(false);
-    }
-  }
+    },
+    [first, org, repo, version]
+  );
 
-  // Opens a file from the tree, loading the pages up to it first.
+  // A new change starts empty and reads its first part.
+  useEffect(() => {
+    loaded.current = { files: [], next: 0, busy: false };
+    setFiles([]);
+    void loadUntil(1);
+  }, [loadUntil]);
+
+  // Opens a file from the tree, loading the parts up to it first.
   async function openFile(path: string): Promise<void> {
     const index = first.files.findIndex((f) => f.path === path);
-    if (index >= loaded.current.texts.length) await loadUntil(index + 1);
+    if (index >= loaded.current.files.length) await loadUntil(index + 1);
     requestAnimationFrame(() =>
       document
         .getElementById(`diff-${encodeURIComponent(path)}`)
@@ -86,20 +106,18 @@ function Change(): ReactNode {
             {`${first.hidden} ${first.hidden === 1 ? 'file' : 'files'} hidden`}
           </span>
         )}
-        {texts.length < first.files.length && (
+        {files.length < first.files.length && (
           <>
             <span className="text-muted">
-              {`showing ${texts.length} of ${first.files.length}`}
+              {`showing ${files.length} of ${first.files.length}`}
             </span>
             <button
               type="button"
               disabled={loading}
-              onClick={() => void loadUntil(texts.length + 1)}
+              onClick={() => void loadUntil(files.length + 1)}
               className="border-rule hover:border-ink border px-3 py-1 disabled:opacity-50"
             >
-              {loading
-                ? 'Loading…'
-                : `Show the next ${Math.min(50, first.files.length - texts.length)}`}
+              {loading ? 'Loading…' : 'Show the next part'}
             </button>
           </>
         )}
@@ -122,7 +140,7 @@ function Change(): ReactNode {
           <ClientOnly
             fallback={<p className="text-muted p-6">Loading the diff</p>}
           >
-            {() => <ChangeView files={texts} />}
+            {() => <ChangeView files={files} />}
           </ClientOnly>
         </section>
       </div>

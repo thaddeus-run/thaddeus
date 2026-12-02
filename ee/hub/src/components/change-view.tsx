@@ -1,15 +1,18 @@
-import { MultiFileDiff, Virtualizer } from '@pierre/diffs/react';
+import { PatchDiff, Virtualizer } from '@pierre/diffs/react';
 import { type ReactNode, useEffect, useState } from 'react';
 
 import { THEME, useHighlightPoolReady } from './worker-pool';
 
-export interface ChangedText {
+/**
+ * One line of a change part: a file's patch in git's format, or null for a
+ * binary file and, on a version without stored patches, for a file past
+ * the part's read budget.
+ */
+export interface ChangedFile {
   readonly path: string;
   readonly kind: 'added' | 'deleted' | 'modified';
-  readonly before: string | null;
-  readonly after: string | null;
   readonly binary: boolean;
-  readonly tooLarge?: boolean;
+  readonly patch: string | null;
 }
 
 const LAYOUT_KEY = 'thadhub-diff-layout';
@@ -22,17 +25,14 @@ function storedLayout(): 'split' | 'unified' {
   }
 }
 
-// A file whose two sides hold more than this many characters together.
-const LARGE_DIFF_CHARS = 20_000;
-function large(f: ChangedText): boolean {
-  return (f.before?.length ?? 0) + (f.after?.length ?? 0) > LARGE_DIFF_CHARS;
-}
+// A patch longer than this many characters.
+const LARGE_PATCH_CHARS = 20_000;
 
-// Every changed file's diff, highlighted by Highlights in the app's worker
+// Every loaded file's patch, highlighted by Highlights in the app's worker
 // pool and virtualized, in a split or stacked layout the viewer picks once.
 // The diffs render once the pool has started (useHighlightPoolReady).
 export function ChangeView(props: {
-  readonly files: readonly ChangedText[];
+  readonly files: readonly ChangedFile[];
   readonly onLayout?: (layout: 'split' | 'unified') => void;
 }): ReactNode {
   const [layout, setLayout] = useState<'split' | 'unified'>('split');
@@ -75,26 +75,27 @@ export function ChangeView(props: {
               id={`diff-${encodeURIComponent(f.path)}`}
               data-path={f.path}
             >
-              {f.tooLarge === true ? (
-                <p className="border-rule text-muted border-b px-4 py-3">
-                  {f.path}: {f.kind}, too large to show on this page
-                </p>
-              ) : f.binary ? (
+              {f.binary ? (
                 <p className="border-rule text-muted border-b px-4 py-3">
                   {f.path}: binary file {f.kind}
                 </p>
+              ) : f.patch === null ? (
+                <p className="border-rule text-muted border-b px-4 py-3">
+                  {f.path}: {f.kind}, too large to show on this page
+                </p>
               ) : (
-                <MultiFileDiff
-                  oldFile={{ name: f.path, contents: f.before ?? '' }}
-                  newFile={{ name: f.path, contents: f.after ?? '' }}
+                <PatchDiff
+                  patch={f.patch}
                   options={{
                     theme: THEME,
                     preferredHighlighter: 'highlights',
                     diffStyle: layout,
                     overflow: 'scroll',
                     // Word-level marks inside changed lines cost most on big
-                    // diffs, so a large file shows whole-line changes only.
-                    ...(large(f) ? { lineDiffType: 'none' as const } : {}),
+                    // diffs, so a large patch shows whole-line changes only.
+                    ...(f.patch.length > LARGE_PATCH_CHARS
+                      ? { lineDiffType: 'none' as const }
+                      : {}),
                   }}
                 />
               )}

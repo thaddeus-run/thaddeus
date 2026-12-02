@@ -179,12 +179,15 @@ export const getVersions = createServerFn({ method: 'GET' })
     )
   );
 
-/** One version's changes and the first page of their text. */
+/**
+ * One version's changed paths, the count of hidden ones and how many parts
+ * its patches come in. The browser reads the parts from the change route.
+ */
 export const getChange = createServerFn({ method: 'GET' })
   .validator((input: { org: string; repo: string; version: string }) => input)
   .handler(async ({ data }) =>
     asPage(
-      (signedIn) => loadChange(signedIn, data.org, data.repo, data.version, 0),
+      (signedIn) => loadChange(signedIn, data.org, data.repo, data.version),
       (handle) =>
         redirect({
           to: '/$org/$repo/changes/$version',

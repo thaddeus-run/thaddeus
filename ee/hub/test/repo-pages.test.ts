@@ -437,62 +437,47 @@ describe('the file page in a browser', () => {
 });
 
 describe('the change page', () => {
-  test('a page answers with at most 8 MiB of file text and marks the rest too large', async () => {
-    // Three files of 2.8 MiB: the third passes the 8 MiB budget.
-    const size = Math.round(2.8 * 1024 * 1024);
-    const big = (fill: string) => fill.repeat(size);
-    await migrateRepo(
-      dev,
-      aliceKey,
-      org,
-      'big',
-      [
-        { 'a.txt': big('a'), 'b.txt': big('b'), 'c.txt': big('c') },
-        { 'a.txt': big('A'), 'b.txt': big('B'), 'c.txt': big('C') },
-      ],
-      { maxRequestBodyBytes: 64 * 1024 * 1024 }
-    );
-    const res = await alice.fetch(`/api/changes/${org}/big/2`);
-    expect(res.status).toBe(200);
-    const {
-      texts,
-    }: {
-      texts: {
-        path: string;
-        tooLarge: boolean;
-        before: string | null;
-        after: string | null;
-      }[];
-    } = await res.json();
-    expect(
-      texts.map((t) => [t.path, t.tooLarge, t.after?.length ?? null])
-    ).toEqual([
-      ['a.txt', false, size],
-      ['b.txt', false, size],
-      ['c.txt', true, null],
-    ]);
-  }, 240_000);
-
   interface Change {
     files: { path: string; kind: string }[];
     hidden: number;
-    texts: {
-      path: string;
-      before: string | null;
-      after: string | null;
-      kind: string;
-    }[];
-    pages: number;
+    parts: number;
   }
-  const change = async (jar: CookieJar, version: string, page = 0) => {
-    const res = await jar.fetch(
-      `/api/changes/${org}/app/${version}?page=${page}`
-    );
+  interface Line {
+    path: string;
+    kind: string;
+    binary: boolean;
+    patch: string | null;
+  }
+  const change = async (jar: CookieJar, version: string, repo = 'app') => {
+    const res = await jar.fetch(`/api/changes/${org}/${repo}/${version}`);
     const body = await res.text();
     return {
       status: res.status,
       body,
       json: res.status === 200 ? (JSON.parse(body) as Change) : null,
+    };
+  };
+  // The lines of one part of a change.
+  const part = async (
+    jar: CookieJar,
+    version: string,
+    n: number,
+    repo = 'app'
+  ) => {
+    const res = await jar.fetch(
+      `/api/changes/${org}/${repo}/${version}?part=${n}`
+    );
+    const body = await res.text();
+    return {
+      status: res.status,
+      body,
+      lines:
+        res.status === 200
+          ? body
+              .split('\n')
+              .filter((l) => l !== '')
+              .map((l) => JSON.parse(l) as Line)
+          : [],
     };
   };
 
@@ -505,24 +490,31 @@ describe('the change page', () => {
     );
   });
 
-  test('version 3 shows each changed file before and after', async () => {
+  test("version 3 shows each changed file's patch", async () => {
     const { json } = await change(alice, '3');
     expect(json?.hidden).toBe(0);
-    const byPath = new Map(json?.texts.map((t) => [t.path, t]));
-    expect(byPath.get('src/a.ts')).toMatchObject({
+    expect(json?.parts).toBe(1);
+    const { lines } = await part(alice, '3', 0);
+    const byPath = new Map(lines.map((l) => [l.path, l]));
+    expect(byPath.get('src/a.ts')).toEqual({
+      path: 'src/a.ts',
       kind: 'modified',
-      before: 'export const a = 2;\n',
-      after: 'export const a = 3;\n',
+      binary: false,
+      patch:
+        'diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-export const a = 2;\n+export const a = 3;\n',
     });
-    expect(byPath.get('src/b.ts')).toMatchObject({
+    expect(byPath.get('src/b.ts')).toEqual({
+      path: 'src/b.ts',
       kind: 'deleted',
-      before: 'b1\n',
-      after: null,
+      binary: false,
+      patch:
+        'diff --git a/src/b.ts b/src/b.ts\n--- a/src/b.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-b1\n',
     });
     expect(byPath.get('src/c.ts')).toMatchObject({
       kind: 'added',
-      before: null,
+      patch: expect.stringContaining('+export const c = 3;\n'),
     });
+    expect([...byPath.keys()]).toEqual(json?.files.map((f) => f.path) ?? []);
     expect([...byPath.keys()].sort()).toEqual(
       [
         'secret/key.txt',
@@ -543,6 +535,13 @@ describe('the change page', () => {
     ]);
     expect(json?.hidden).toBe(2);
     expect(body).not.toContain('secret/');
+    const { lines, body: patches } = await part(bob, '3', 0);
+    expect(lines.map((l) => l.path)).toEqual([
+      'src/a.ts',
+      'src/b.ts',
+      'src/c.ts',
+    ]);
+    expect(patches).not.toContain('secret/');
     const page = await (await bob.fetch(`/${org}/app/changes/3`)).text();
     expect(page).toContain('2 files hidden');
     expect(page).not.toContain('secret/key.txt');
@@ -564,7 +563,7 @@ describe('the change page', () => {
     expect((await alice.fetch(`/${org}/app/changes/4`)).status).toBe(404);
   });
 
-  test('a change with 120 files lists them all and sends text 50 at a time', async () => {
+  test('a change with 120 files lists them all and streams them in one part', async () => {
     const files: Record<string, string> = {};
     for (let i = 0; i < 120; i++)
       files[`many/f${String(i).padStart(4, '0')}.txt`] = `v1 ${i}\n`;
@@ -572,23 +571,16 @@ describe('the change page', () => {
     for (let i = 0; i < 120; i++)
       changed[`many/f${String(i).padStart(4, '0')}.txt`] = `v2 ${i}\n`;
     await migrateRepo(dev, aliceKey, org, 'many', [files, changed]);
-    const res = await alice.fetch(`/api/changes/${org}/many/2?page=0`);
-    const first = JSON.parse(await res.text()) as Change;
-    expect(first.files).toHaveLength(120);
-    expect(first.texts).toHaveLength(50);
-    expect(first.pages).toBe(3);
-    const second = JSON.parse(
-      await (await alice.fetch(`/api/changes/${org}/many/2?page=1`)).text()
-    ) as Change;
-    expect(second.texts[0]?.path).toBe('many/f0050.txt');
-    expect(second.texts[0]?.after).toBe('v2 50\n');
-    const third = JSON.parse(
-      await (await alice.fetch(`/api/changes/${org}/many/2?page=2`)).text()
-    ) as Change;
-    expect(third.texts).toHaveLength(20);
-    expect(
-      (await alice.fetch(`/api/changes/${org}/many/2?page=3`)).status
-    ).toBe(404);
+    const { json } = await change(alice, '2', 'many');
+    expect(json?.files).toHaveLength(120);
+    // 120 small patches fit in the first part's 256 KiB.
+    expect(json?.parts).toBe(1);
+    const { lines } = await part(alice, '2', 0, 'many');
+    expect(lines.map((l) => l.path)).toEqual(
+      json?.files.map((f) => f.path) ?? []
+    );
+    expect(lines[50]?.patch).toContain('-v1 50\n+v2 50\n');
+    expect((await part(alice, '2', 1, 'many')).status).toBe(404);
   }, 300_000);
 });
 

@@ -84,7 +84,7 @@ const pageTime = (body: string) => body.replaceAll(/\bu:\d+/g, 'u:<time>');
 const reads = (handle: string) => [
   `/api/tree/${handle}/web`,
   `/api/versions/${handle}/web`,
-  `/api/changes/${handle}/web/2?page=0`,
+  `/api/changes/${handle}/web/2?part=0`,
   `/api/raw/${handle}/web/src/a.ts`,
 ];
 

@@ -22,6 +22,7 @@ import {
   EVIDENCE_PART_RECORDS,
   type EvidenceProgress,
   type EvidenceRecord,
+  type FileChange,
   type FileFacts,
   type FileRef,
   type FileUpload,
@@ -29,11 +30,13 @@ import {
   type MigrationState,
   Migrator,
   MISSING_LIMIT,
+  patchFor,
   type PatchProgress,
   type Progress,
   type StoredFilePatch,
   type VerifyProgress,
   type VersionChanges,
+  wholeFilePatch,
 } from '@thaddeus.run/migrate';
 import { decodeRecord } from '@thaddeus.run/store';
 import { DurableObject } from 'cloudflare:workers';
@@ -124,7 +127,12 @@ export interface MissingPage {
  * The Worker never holds a credential's authorization or a data key. It sends
  * a signed request, and everything that checks or uses it happens in here.
  */
-/** The most file bytes one readAt answers with. */
+/**
+ * The most file bytes one part of a change reads from each of its two
+ * versions for files that have no stored patch, as pages did before patches
+ * were stored. A file that would pass it is sent without its patch, as too
+ * large to show.
+ */
 export const READ_AT_BUDGET = 8 * 1024 * 1024;
 
 export class TenantObject extends DurableObject<HubEnv> {
@@ -398,35 +406,6 @@ export class TenantObject extends DurableObject<HubEnv> {
     return this.#read(signed, (m, a) => m.treeAt(a, view, version));
   }
 
-  // Files of one version, in order, up to READ_AT_BUDGET bytes in all. A file
-  // that would pass the budget comes back with null bytes, so one answer
-  // stays well under the 32 MiB Workers RPC carries and the page can say the
-  // file is too large to show.
-  async readAt(
-    signed: Signed,
-    view: string,
-    version: number,
-    paths: string[]
-  ): Promise<Outcome<{ path: string; bytes: Uint8Array | null }[]>> {
-    return this.#read(signed, async (m, a) => {
-      const out: { path: string; bytes: Uint8Array | null }[] = [];
-      let total = 0;
-      for (const path of paths) {
-        const bytes =
-          total >= READ_AT_BUDGET
-            ? null
-            : await m.readAt(a, view, version, path);
-        if (bytes === null || total + bytes.byteLength > READ_AT_BUDGET) {
-          out.push({ path, bytes: null });
-          continue;
-        }
-        total += bytes.byteLength;
-        out.push({ path, bytes });
-      }
-      return out;
-    });
-  }
-
   async changes(
     signed: Signed,
     view: string,
@@ -435,15 +414,36 @@ export class TenantObject extends DurableObject<HubEnv> {
     return this.#read(signed, (m, a) => m.changes(a, view, version));
   }
 
-  // The stored patches of `paths` in one version, in order; null where none
-  // is stored. A whole patch has no text and is built from both versions.
-  async patchesAt(
+  // How many bytes of patch text each of `paths` serves in one version,
+  // from the small record stored with each patch, without opening any;
+  // null where no patch is stored for it. Refused for any path outside the
+  // authorization, as a read is.
+  async patchSizes(
     signed: Signed,
     view: string,
     version: number,
     paths: string[]
-  ): Promise<Outcome<(StoredFilePatch | null)[]>> {
-    return this.#read(signed, (m, a) => m.patchesAt(a, view, version, paths));
+  ): Promise<Outcome<(number | null)[]>> {
+    return this.#read(signed, (m, a) => m.patchSizes(a, view, version, paths));
+  }
+
+  // One part of a change: the files of `version` that changed, limited to
+  // exactly the paths the signed action names, each as one NDJSON line (see
+  // changeLines). The lines are streamed as they are built, never returned
+  // as one value, since Workers RPC carries at most 32 MiB in one.
+  async changePart(
+    signed: Signed,
+    view: string,
+    version: number
+  ): Promise<Outcome<ReadableStream<Uint8Array>>> {
+    return this.#read(signed, async (m, a) => {
+      const named = new Set(a.paths);
+      const { changed } = await m.changes(a, view, version);
+      const files = changed
+        .filter((c) => named.has(c.path))
+        .map((c) => ({ path: c.path, kind: kindOf(c) }));
+      return streamOf(changeLines(m, a, view, version, files));
+    });
   }
 
   async #step<T>(
@@ -694,6 +694,186 @@ export function contains(haystack: Uint8Array, needle: Uint8Array): boolean {
     return true;
   }
   return false;
+}
+
+// What a change did to one file.
+type Kind = StoredFilePatch['kind'];
+
+// A changed file of one part: its path and kind.
+interface PartFile {
+  readonly path: string;
+  readonly kind: Kind;
+}
+
+// The stored patches one patchesAt call opens at a time, so a part holds at
+// most this many files' stored text at once.
+const PATCH_BATCH = 50;
+
+// The most characters of patch text in one streamed chunk.
+const CHUNK_CHARS = 1024 * 1024;
+
+const encoder = new TextEncoder();
+
+function kindOf(change: FileChange): Kind {
+  if (change.before === null) return 'added';
+  return change.after === null ? 'deleted' : 'modified';
+}
+
+/**
+ * The lines of one part of a change, as bytes in chunks. Each line is
+ * `{"path","kind","binary","patch"}` and a newline, in the order of `files`.
+ * `patch` is the file's patch in git's format, or null for a binary file.
+ *
+ * A file with a stored patch gets it: its stored text, or for a whole patch
+ * the text wholeFilePatch builds from both versions, whatever its size. A
+ * file without one, as in a repository migrated before patches were built,
+ * gets patchFor of both versions, read under READ_AT_BUDGET per version for
+ * the whole part; one that would pass it is sent with patch null and binary
+ * false, too large to show. Every read goes through the migrator, so
+ * custody records it.
+ */
+async function* changeLines(
+  m: Migrator,
+  a: Authorization,
+  view: string,
+  version: number,
+  files: readonly PartFile[]
+): AsyncGenerator<Uint8Array> {
+  const budget = { before: 0, after: 0 };
+  for (let i = 0; i < files.length; i += PATCH_BATCH) {
+    const batch = files.slice(i, i + PATCH_BATCH);
+    const stored = await m.patchesAt(
+      a,
+      view,
+      version,
+      batch.map((f) => f.path)
+    );
+    for (const [j, file] of batch.entries()) {
+      const patch = stored[j] ?? null;
+      // Its text is not held past its own line.
+      stored[j] = null;
+      if (patch === null) {
+        const computed = await computedPatch(m, a, view, version, file, budget);
+        yield* lineOf(
+          file,
+          computed?.binary ?? false,
+          computed === null ? null : computed.text
+        );
+      } else if (patch.binary || !patch.whole) {
+        yield* lineOf(patch, patch.binary, patch.text);
+      } else {
+        yield* lineOf(
+          patch,
+          false,
+          await wholePatch(m, a, view, version, patch)
+        );
+      }
+    }
+  }
+}
+
+// A stored whole patch's text, built from both versions of the file. The
+// two versions are released when it returns, before the text is streamed.
+async function wholePatch(
+  m: Migrator,
+  a: Authorization,
+  view: string,
+  version: number,
+  file: PartFile
+): Promise<string> {
+  const before =
+    file.kind === 'added'
+      ? null
+      : await m.readAt(a, view, version - 1, file.path);
+  const after =
+    file.kind === 'deleted'
+      ? null
+      : await m.readAt(a, view, version, file.path);
+  return wholeFilePatch(file.path, file.kind, before, after);
+}
+
+// A file's patch worked out from both versions, for a file with no stored
+// patch, or null when either version would pass what the part may still
+// read of it. Each version is read and counted on its own, as pages did.
+async function computedPatch(
+  m: Migrator,
+  a: Authorization,
+  view: string,
+  version: number,
+  file: PartFile,
+  budget: { before: number; after: number }
+): Promise<{ binary: boolean; text: string | null } | null> {
+  const side = async (
+    which: 'before' | 'after'
+  ): Promise<Uint8Array | undefined> => {
+    if (budget[which] >= READ_AT_BUDGET) return undefined;
+    const at = which === 'before' ? version - 1 : version;
+    const bytes = await m.readAt(a, view, at, file.path);
+    if (budget[which] + bytes.byteLength > READ_AT_BUDGET) return undefined;
+    budget[which] += bytes.byteLength;
+    return bytes;
+  };
+  const before = file.kind === 'added' ? null : await side('before');
+  const after = file.kind === 'deleted' ? null : await side('after');
+  if (before === undefined || after === undefined) return null;
+  const { binary, text } = patchFor(file.path, before, after);
+  return { binary, text };
+}
+
+// One NDJSON line for a file. The patch text goes out in chunks of at most
+// CHUNK_CHARS characters, each escaped on its own, so a 32 MiB patch is
+// never also held as one JSON string or one byte array.
+function* lineOf(
+  file: PartFile,
+  binary: boolean,
+  patch: string | null
+): Generator<Uint8Array> {
+  const head = JSON.stringify({
+    path: file.path,
+    kind: file.kind,
+    binary,
+  }).slice(0, -1);
+  if (patch === null) {
+    yield encoder.encode(`${head},"patch":null}\n`);
+    return;
+  }
+  yield encoder.encode(`${head},"patch":"`);
+  for (let at = 0; at < patch.length; ) {
+    let end = Math.min(patch.length, at + CHUNK_CHARS);
+    // A surrogate pair stays in one chunk.
+    const last = patch.charCodeAt(end - 1);
+    if (end < patch.length && last >= 0xd8_00 && last <= 0xdb_ff) end -= 1;
+    yield encoder.encode(JSON.stringify(patch.slice(at, end)).slice(1, -1));
+    at = end;
+  }
+  yield encoder.encode('"}\n');
+}
+
+// A byte stream that takes one chunk from `chunks` each time its reader
+// wants more, so a part is built only as fast as it is read. A failure part
+// way ends the stream with an error, so the reader sees a part cut short,
+// never a wrong line; it is logged by its code alone, which names no path.
+function streamOf(
+  chunks: AsyncGenerator<Uint8Array>
+): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const next = await chunks.next();
+        if (next.done === true) controller.close();
+        else controller.enqueue(next.value);
+      } catch (error) {
+        const code = (error as { code?: unknown }).code;
+        console.error(
+          `a change part stopped: ${typeof code === 'string' ? code : (error as Error).name}`
+        );
+        throw error;
+      }
+    },
+    async cancel() {
+      await chunks.return(undefined);
+    },
+  });
 }
 
 // Reads a step body the route passed as a stream into one buffer.

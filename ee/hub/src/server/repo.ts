@@ -20,8 +20,6 @@ type SignedIn = { readonly user: User; readonly session: WebSession };
 
 // The view every page shows. Branch views beyond main come later.
 export const VIEW = 'main';
-// Files whose text the change page sends per request.
-export const CHANGE_PAGE = 50;
 // Text up to this size goes in the page data; larger files load from the raw
 // route in the browser, so a huge file never passes through server rendering.
 export const INLINE_TEXT = 256 * 1024;
@@ -115,11 +113,6 @@ export async function readFacts(
   return value(await tenantOf(hubEnv(), orgId).facts(signed, VIEW, path));
 }
 
-/** Whether bytes look like a binary file: a NUL byte in the first 8 KiB. */
-export function isBinary(bytes: Uint8Array): boolean {
-  return bytes.subarray(0, 8192).includes(0);
-}
-
 /** Whether a string is a relative path the authority accepts. */
 function isPath(path: string): boolean {
   if (path === '' || path.startsWith('/') || path.endsWith('/')) return false;
@@ -149,41 +142,80 @@ export async function listVersions(
     .reverse();
 }
 
-export interface ChangedFile {
+export interface ChangedPath {
   readonly path: string;
   readonly kind: 'added' | 'deleted' | 'modified';
-  readonly before: string | null;
-  readonly after: string | null;
-  readonly binary: boolean;
-  // Past the bytes one page may load (READ_AT_BUDGET); shown without text.
-  readonly tooLarge: boolean;
-}
-
-export interface ChangePage {
-  readonly version: number;
-  readonly files: {
-    readonly path: string;
-    readonly kind: ChangedFile['kind'];
-  }[];
-  readonly hidden: number;
-  readonly page: number;
-  readonly pages: number;
-  readonly texts: ChangedFile[];
 }
 
 /**
- * What one version changed against the version before it: every changed path
- * the viewer may read with its kind, a count of the ones they may not, and
- * the before and after text of one page of files. Each page of text is
- * authorized for exactly the paths on it.
+ * What the change page carries: every changed path the viewer may read with
+ * its kind, a count of the ones they may not, and how many parts the
+ * patches come in. No file text.
  */
-export async function loadChange(
+export interface ChangePage {
+  readonly version: number;
+  readonly files: ChangedPath[];
+  readonly hidden: number;
+  readonly parts: number;
+}
+
+/** The most bytes of patch text the first part holds, so it arrives fast. */
+export const FIRST_PART_BYTES = 256 * 1024;
+/** The most bytes of patch text any later part holds. */
+export const PART_BYTES = 16 * 1024 * 1024;
+/**
+ * The most files one part holds, whatever their size: a part is signed for
+ * each of its paths, and an action may name at most 10,000.
+ */
+export const PART_FILES = 1_000;
+// A file with no stored patch, as in a repository migrated before patches,
+// takes a fiftieth of its part, so such a change is served 50 files at a
+// time as its pages were.
+const FALLBACK_SHARE = 50;
+
+/**
+ * Where each part of a change starts, as indexes into its files, from the
+ * bytes of patch text each file serves (null where no patch is stored).
+ * Parts hold whole files in order: the first up to FIRST_PART_BYTES, each
+ * later one up to PART_BYTES, and at most PART_FILES files. A file larger
+ * than its part's bound goes in a part by itself.
+ */
+export function partStarts(sizes: readonly (number | null)[]): number[] {
+  const starts: number[] = [];
+  // How full the open part is, in units of its bound over FALLBACK_SHARE,
+  // so a stored size and a fallback file add up in whole numbers.
+  let used = 0;
+  let files = 0;
+  const bound = (part: number) =>
+    (part === 0 ? FIRST_PART_BYTES : PART_BYTES) * FALLBACK_SHARE;
+  const cost = (size: number | null, part: number) =>
+    size === null ? bound(part) / FALLBACK_SHARE : size * FALLBACK_SHARE;
+  for (const [i, size] of sizes.entries()) {
+    const open = starts.length - 1;
+    if (
+      open < 0 ||
+      (files > 0 &&
+        (used + cost(size, open) > bound(open) || files >= PART_FILES))
+    ) {
+      starts.push(i);
+      used = 0;
+      files = 0;
+    }
+    used += cost(size, starts.length - 1);
+    files += 1;
+  }
+  return starts;
+}
+
+// A version's readable changed paths, the count of hidden ones, and where
+// each part starts, from the stored patch sizes. The changes and the sizes
+// are each signed for the viewer's read patterns.
+async function changeParts(
   signedIn: SignedIn,
   handle: string,
   repo: string,
-  versionText: string,
-  page = 0
-): Promise<ChangePage> {
+  versionText: string
+) {
   if (!/^[1-9][0-9]{0,8}$/.test(versionText)) throw notFound();
   const version = Number(versionText);
   const { orgId, patterns } = await readPatterns(signedIn, handle, repo);
@@ -195,74 +227,83 @@ export async function loadChange(
       version
     )
   );
-  const files = changes.changed.map((c) => ({
+  const files: ChangedPath[] = changes.changed.map((c) => ({
     path: c.path,
     kind:
-      c.before === null
-        ? ('added' as const)
-        : c.after === null
-          ? ('deleted' as const)
-          : ('modified' as const),
-    before: c.before,
-    after: c.after,
+      c.before === null ? 'added' : c.after === null ? 'deleted' : 'modified',
   }));
-  const pages = Math.max(1, Math.ceil(files.length / CHANGE_PAGE));
-  if (!Number.isSafeInteger(page) || page < 0 || page >= pages)
-    throw notFound();
-  const slice = files.slice(page * CHANGE_PAGE, (page + 1) * CHANGE_PAGE);
-  const texts: ChangedFile[] = [];
-  if (slice.length > 0) {
-    const tooLarge = new Set<string>();
-    const read = async (at: number, wanted: string[]) => {
-      const found = new Map<string, Uint8Array>();
-      if (wanted.length === 0) return found;
-      const files = value(
-        await tenant.readAt(
-          await signedRead(signedIn, handle, repo, wanted),
-          VIEW,
-          at,
-          wanted
-        )
-      );
-      for (const r of files) {
-        if (r.bytes === null) tooLarge.add(r.path);
-        else found.set(r.path, new Uint8Array(r.bytes));
-      }
-      return found;
-    };
-    const before = await read(
-      version - 1,
-      slice.filter((f) => f.before !== null).map((f) => f.path)
-    );
-    const after = await read(
-      version,
-      slice.filter((f) => f.after !== null).map((f) => f.path)
-    );
-    const decoder = new TextDecoder();
-    for (const f of slice) {
-      const large = tooLarge.has(f.path);
-      const b = large ? undefined : before.get(f.path);
-      const a = large ? undefined : after.get(f.path);
-      const binary =
-        (b !== undefined && isBinary(b)) || (a !== undefined && isBinary(a));
-      texts.push({
-        path: f.path,
-        kind: f.kind,
-        binary,
-        tooLarge: large,
-        before: b === undefined || binary ? null : decoder.decode(b),
-        after: a === undefined || binary ? null : decoder.decode(a),
-      });
-    }
-  }
+  const sizes =
+    files.length === 0
+      ? []
+      : value(
+          await tenant.patchSizes(
+            await signedRead(signedIn, handle, repo, patterns),
+            VIEW,
+            version,
+            files.map((f) => f.path)
+          )
+        );
   return {
+    tenant,
     version,
-    files: files.map((f) => ({ path: f.path, kind: f.kind })),
+    files,
     hidden: changes.hidden,
-    page,
-    pages,
-    texts,
+    starts: partStarts(sizes),
   };
+}
+
+/**
+ * What one version changed against the version before it: every changed path
+ * the viewer may read with its kind, a count of the ones they may not, and
+ * how many parts its patches come in (`changePart`).
+ */
+export async function loadChange(
+  signedIn: SignedIn,
+  handle: string,
+  repo: string,
+  versionText: string
+): Promise<ChangePage> {
+  const { version, files, hidden, starts } = await changeParts(
+    signedIn,
+    handle,
+    repo,
+    versionText
+  );
+  return { version, files, hidden, parts: starts.length };
+}
+
+/**
+ * One part of a change as NDJSON bytes, streamed from the tenant object: one
+ * line `{"path","kind","binary","patch"}` per file of the part, in order.
+ * `patch` is the file's patch text, or null for a binary file or, on a
+ * version without stored patches, a file past the read budget. The part is
+ * signed for exactly its own paths. A part past the last is the shared 404.
+ */
+export async function changePart(
+  signedIn: SignedIn,
+  handle: string,
+  repo: string,
+  versionText: string,
+  part: number
+): Promise<ReadableStream<Uint8Array>> {
+  const { tenant, version, files, starts } = await changeParts(
+    signedIn,
+    handle,
+    repo,
+    versionText
+  );
+  const start = starts[part];
+  if (start === undefined) throw notFound();
+  const paths = files
+    .slice(start, starts[part + 1] ?? files.length)
+    .map((f) => f.path);
+  return value(
+    await tenant.changePart(
+      await signedRead(signedIn, handle, repo, paths),
+      VIEW,
+      version
+    )
+  );
 }
 
 /** The repository's settings for its admins: where it came from and its state. */
