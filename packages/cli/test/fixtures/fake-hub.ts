@@ -249,6 +249,9 @@ export class FakeHub {
   // After `after` requests to `step`, every request to it fails as if the
   // hub went away.
   dieAt: { step: string; after: number } | undefined;
+  // A step the hub carries out and whose answer is then lost, as when the
+  // connection drops after the hub acted.
+  loseAnswerTo: string | undefined;
   // When set, prepare and issue answer 426 update_cli, as ThadHub does for a
   // CLI older than an organization needs.
   updateCli = false;
@@ -399,7 +402,11 @@ export class FakeHub {
           if (step === 'prepare') {
             return record(await this.#prepare(org, repo, body, request));
           }
-          return record(await this.#step(org, repo, step, url, body, request));
+          const answer = await this.#step(org, repo, step, url, body, request);
+          if (this.loseAnswerTo === step) {
+            throw new TypeError('the hub went away');
+          }
+          return record(answer);
         }
       }
       return refuse(404, 'not_found', 'not found');
@@ -507,6 +514,9 @@ export class FakeHub {
     if (parsed.tenant === undefined) throw updateCli();
     if (parsed.tenant !== tenant) {
       throw new Refusal(400, 'malformed', 'the body names another tenant');
+    }
+    if ((await this.migrator.status(tenant, repo))?.state === 'cutover') {
+      throw new Refusal(409, 'exists', `${org}/${repo} is already in ThadHub`);
     }
     this.named.push({ where: 'prepare', tenant: parsed.tenant });
     this.prepared.push({ org, repo, source: parsed.source });

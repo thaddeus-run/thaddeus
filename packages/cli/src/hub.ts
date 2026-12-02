@@ -6,6 +6,7 @@ import {
   decodeConsent,
   evidenceRecords,
   type MigrationPhase,
+  type MigrationState,
   PATCH_FILES,
   type PinnedView,
   type Report,
@@ -481,7 +482,9 @@ function logout(args: readonly string[], env: HubEnv): number {
  * verify the source, have the hub prepare the repository, sign the owner's
  * consent for the hub's service, then run the hub's bounded steps in order
  * (see `runSteps`). The consent is saved until the cutover, so a rerun after
- * a failure goes on under it from the step that stopped (see `consentFor`).
+ * a failure goes on under it from the step that stopped (see `consentFor`),
+ * and a rerun after a cutover whose answer was lost reports the migration
+ * done (see `cutOverEarlier`).
  */
 async function migrate(
   args: readonly string[],
@@ -506,6 +509,16 @@ async function migrate(
   const { login: saved, identity, hub } = session;
   const resolved = await resolveTarget(env, hub, target);
   const { org, repo } = resolved;
+  const earlier = await cutOverEarlier(env, hub, resolved, identity, {
+    server,
+    repo: sourceRepo,
+  });
+  if (earlier !== null) {
+    env.out(
+      `${org}/${repo} was already cut over at ${new Date(earlier.at).toISOString()}, under the consent this machine signed for it`
+    );
+    return 0;
+  }
 
   env.out(`reading ${sourceRepo} from ${server}`);
   const source = await Source.read(
@@ -563,6 +576,53 @@ async function migrate(
     `migrated ${files} files, cut over at version ${mainVersion(cutover)}`
   );
   return 0;
+}
+
+/**
+ * The hub's state of a migration that an earlier run cut over, or null. A
+ * run whose cutover answer was lost keeps its saved consent, and a rerun
+ * would sign a new one only to hear that the repository is already in the
+ * hub. So before anything else, when this machine saved a consent for the
+ * same source and the hub reports the migration cut over under that very
+ * consent, the migration is done: the saved consent is forgotten and the
+ * state returned. This asks the hub only when a consent is saved, and a
+ * refusal here leaves the answer to the steps that follow.
+ */
+async function cutOverEarlier(
+  env: HubEnv,
+  hub: HubClient,
+  target: HubTarget,
+  identity: Identity,
+  source: { readonly server: string; readonly repo: string }
+): Promise<MigrationState | null> {
+  const saved = loadConsent(env.home, hub.url, target.tenant, target.repo);
+  if (saved === null) return null;
+  let consent: Consent;
+  try {
+    consent = decodeConsent(saved.token);
+  } catch {
+    return null;
+  }
+  if (
+    consent.source.owner !== identity.did ||
+    consent.tenant !== target.tenant ||
+    consent.repo !== target.repo ||
+    consent.source.server !== source.server ||
+    consent.source.repo !== source.repo
+  ) {
+    return null;
+  }
+  let state: MigrationState | null;
+  try {
+    const token = await hub.issue(target, consent.service);
+    state = await hub.migration(target, token, consent.service).status();
+  } catch (error) {
+    if (error instanceof HubRefusal) return null;
+    throw error;
+  }
+  if (state?.state !== 'cutover' || state.consent !== consent.id) return null;
+  forgetConsent(env.home, hub.url, target.tenant, target.repo);
+  return state;
 }
 
 /**

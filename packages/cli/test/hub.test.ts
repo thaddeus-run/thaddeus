@@ -692,6 +692,38 @@ describe('thaddeus hub migrate', () => {
     }
   );
 
+  test('a rerun after a cutover whose answer was lost reports the migration done', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    hub.loseAnswerTo = 'cutover';
+    const argv = ['migrate', KEYLESS, 'me/small', '--to', 'acme/small'];
+
+    const first = await cli(ownerHome, hub, argv);
+
+    expect(first.code).toBe(1);
+    expect(first.err[0]).toBe('error: the hub went away');
+    const state = await hub.status('acme', 'small');
+    expect(state?.state).toBe('cutover');
+    expect(savedConsent(hub, 'acme', 'small')?.id).toBe(state?.consent);
+
+    hub.loseAnswerTo = undefined;
+    const steps = hub.steps.length;
+    const prepared = hub.prepared.length;
+    const second = await cli(ownerHome, hub, argv);
+
+    expect(second.err).toEqual([]);
+    expect(second.code).toBe(0);
+    expect(second.out).toEqual([
+      `acme/small was already cut over at ${new Date(state?.at ?? 0).toISOString()}, under the consent this machine signed for it`,
+    ]);
+    // It asked where the migration stands and nothing else: no prepare, no
+    // new consent, no step that would refuse a repository already in.
+    expect(hub.steps.slice(steps)).toEqual(['status']);
+    expect(hub.prepared).toHaveLength(prepared);
+    expect(savedConsent(hub, 'acme', 'small')).toBeNull();
+    expect((await hub.status('acme', 'small'))?.consent).toBe(state?.consent);
+  });
+
   test('a read the keyless server closes before answering is sent again', async () => {
     const hub = await FakeHub.open();
     await login(ownerHome, hub);
