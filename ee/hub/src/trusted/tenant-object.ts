@@ -50,7 +50,8 @@ import { SEED_SIDE_LINES, seededSides, seedFiles } from './seeded';
 
 // One request to the backend, sent by the /__test/backend hook. Values travel
 // as base64, or as `fill` to have the object generate `size` bytes itself so
-// a test can store a large value without sending it.
+// a test can store a large value without sending it. `watchReads` starts
+// noting the key of every read, and `reads` answers those keys and stops.
 export interface BackendProbe {
   readonly op:
     | 'put'
@@ -62,7 +63,9 @@ export interface BackendProbe {
     | 'racePutIfAbsent'
     | 'inspect'
     | 'find'
-    | 'objects';
+    | 'objects'
+    | 'watchReads'
+    | 'reads';
   readonly key?: string;
   readonly value?: string;
   readonly fill?: { readonly size: number; readonly seed: number };
@@ -475,7 +478,12 @@ export class TenantObject extends DurableObject<HubEnv> {
       const { changed } = await m.changes(a, view, version);
       const files = changed
         .filter((c) => named.has(c.path))
-        .map((c) => ({ path: c.path, kind: kindOf(c) }));
+        .map((c) => ({
+          path: c.path,
+          kind: kindOf(c),
+          before: c.before,
+          after: c.after,
+        }));
       const chunks = changeLines(m, a, view, version, files);
       return streamOf(await chunks.next(), chunks);
     });
@@ -704,6 +712,11 @@ export class TenantObject extends DurableObject<HubEnv> {
           customMetadata: o.customMetadata ?? {},
           httpMetadata: o.httpMetadata ?? {},
         }));
+      case 'watchReads':
+        b.watchReads();
+        return null;
+      case 'reads':
+        return b.takeReads();
     }
   }
 
@@ -793,10 +806,13 @@ export function contains(haystack: Uint8Array, needle: Uint8Array): boolean {
 // What a change did to one file.
 type Kind = StoredFilePatch['kind'];
 
-// A changed file of one part: its path and kind.
+// A changed file of one part: its path, its kind and its content id on each
+// side, null where the file is absent, as `changes` gives them.
 interface PartFile {
   readonly path: string;
   readonly kind: Kind;
+  readonly before: string | null;
+  readonly after: string | null;
 }
 
 // The most files one patchesAt call opens.
@@ -826,8 +842,10 @@ function kindOf(change: FileChange): Kind {
  * file without one, as in a repository migrated before patches were built,
  * gets patchFor of both versions, read under READ_AT_BUDGET per version for
  * the whole part; one that would pass it is sent with patch null and binary
- * false, too large to show. Every read goes through the migrator, so
- * custody records it.
+ * false, too large to show. Both sides of a file are opened by the content
+ * ids in `files` (Migrator.readContent), so a part reads the version's file
+ * list once, in `changes`, however many files it builds. Every read goes
+ * through the migrator, so custody records it.
  */
 async function* changeLines(
   m: Migrator,
@@ -855,7 +873,7 @@ async function* changeLines(
       // Its text is not held past its own line.
       stored[j] = null;
       if (patch === null) {
-        const computed = await computedPatch(m, a, view, version, file, budget);
+        const computed = await computedPatch(m, a, file, budget);
         yield* lineOf(
           file,
           computed?.binary ?? false,
@@ -864,11 +882,7 @@ async function* changeLines(
       } else if (patch.binary || !patch.whole) {
         yield* lineOf(patch, patch.binary, patch.text);
       } else {
-        yield* lineOf(
-          patch,
-          false,
-          await wholePatch(m, a, view, version, patch)
-        );
+        yield* lineOf(patch, false, await wholePatch(m, a, file));
       }
     }
   }
@@ -907,24 +921,30 @@ function batches(
   return out;
 }
 
-// A stored whole patch's text, built from both versions of the file. The
-// two versions are released when it returns, before the text is streamed.
+// A stored whole patch's text, built from both sides of the file. The two
+// sides are released when it returns, before the text is streamed.
 async function wholePatch(
   m: Migrator,
   a: Authorization,
-  view: string,
-  version: number,
   file: PartFile
 ): Promise<string> {
-  const before =
-    file.kind === 'added'
-      ? null
-      : await m.readAt(a, view, version - 1, file.path);
-  const after =
-    file.kind === 'deleted'
-      ? null
-      : await m.readAt(a, view, version, file.path);
+  const before = await sideOf(m, a, file, 'before');
+  const after = await sideOf(m, a, file, 'after');
   return wholeFilePatch(file.path, file.kind, before, after);
+}
+
+// One side of a changed file, opened by the content id `changes` gave it,
+// or null where the file is absent on that side.
+function sideOf(
+  m: Migrator,
+  a: Authorization,
+  file: PartFile,
+  which: 'before' | 'after'
+): Promise<Uint8Array | null> {
+  const contentId = file[which];
+  return contentId === null
+    ? Promise.resolve(null)
+    : m.readContent(a, { path: file.path, contentId });
 }
 
 // A file's patch worked out from both versions, for a file with no stored
@@ -933,23 +953,22 @@ async function wholePatch(
 async function computedPatch(
   m: Migrator,
   a: Authorization,
-  view: string,
-  version: number,
   file: PartFile,
   budget: { before: number; after: number }
 ): Promise<{ binary: boolean; text: string | null } | null> {
   const side = async (
     which: 'before' | 'after'
-  ): Promise<Uint8Array | undefined> => {
+  ): Promise<Uint8Array | null | undefined> => {
+    if (file[which] === null) return null;
     if (budget[which] >= READ_AT_BUDGET) return undefined;
-    const at = which === 'before' ? version - 1 : version;
-    const bytes = await m.readAt(a, view, at, file.path);
+    const bytes = await sideOf(m, a, file, which);
+    if (bytes === null) return null;
     if (budget[which] + bytes.byteLength > READ_AT_BUDGET) return undefined;
     budget[which] += bytes.byteLength;
     return bytes;
   };
-  const before = file.kind === 'added' ? null : await side('before');
-  const after = file.kind === 'deleted' ? null : await side('after');
+  const before = await side('before');
+  const after = await side('after');
   if (before === undefined || after === undefined) return null;
   const { binary, text } = patchFor(file.path, before, after);
   return { binary, text };
@@ -959,7 +978,7 @@ async function computedPatch(
 // CHUNK_CHARS characters, each escaped on its own, so a 32 MiB patch is
 // never also held as one JSON string or one byte array.
 function* lineOf(
-  file: PartFile,
+  file: { readonly path: string; readonly kind: Kind },
   binary: boolean,
   patch: string | null
 ): Generator<Uint8Array> {

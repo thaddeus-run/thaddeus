@@ -1,7 +1,7 @@
 import { processFile } from '@pierre/diffs';
 import { Identity, ready } from '@thaddeus.run/identity';
 import { patchFor } from '@thaddeus.run/migrate';
-import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
+import { address, decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { chromium } from 'playwright';
 
@@ -677,6 +677,77 @@ describe('the parts of a change', () => {
     expect(parsed?.hunks).toHaveLength(1);
     expect(parsed?.deletionLines).toHaveLength(106_000);
     expect(parsed?.additionLines).toHaveLength(106_000);
+  }, 300_000);
+
+  test("a part of added and deleted files opens each by its id and reads the version's file list once", async () => {
+    // Version 1 adds 60 files and gone.txt; version 2 changes gone.txt and
+    // version 3 deletes it. Every patch of version 1 and 3 is stored whole
+    // and built from the file when the part is served.
+    const names = Array.from(
+      { length: 60 },
+      (_, i) => `w/f${String(i).padStart(2, '0')}.txt`
+    );
+    const history: Record<string, string | null>[] = [
+      {
+        ...Object.fromEntries(names.map((n, i) => [n, `line ${i}\n`])),
+        'gone.txt': 'one\n',
+      },
+      { 'gone.txt': 'two\n' },
+      { 'gone.txt': null },
+    ];
+    await migrateRepo(dev, aliceKey, org, 'adds', history);
+    const data = await page(alice, 'adds', 1);
+    expect(data.parts).toEqual([{ start: 0, count: 61 }]);
+
+    // Every key the tenant object reads while it serves the part.
+    await probe(org, { op: 'watchReads' });
+    const added = await part(alice, 'adds', 1, 0);
+    const reads = (await probe(org, { op: 'reads' })) as string[];
+    expect(added.status).toBe(200);
+    expect(added.lines).toEqual(
+      data.files.map((f) => expected(f.path, ...sides(history, 1, f.path)))
+    );
+    // The part request runs `changes` twice, once to cut the parts and once
+    // to list this part's files, and each reads the file lists of versions
+    // 1 and 0. Opening each file by its path alone also read version 1's
+    // list once per file: 65 reads here.
+    expect(
+      reads.filter((k) => k.includes('/revision/')).length
+    ).toBeLessThanOrEqual(4);
+    // One content record per file, and the service head records read to
+    // find the version do not grow with the files either.
+    expect(reads.filter((k) => k.includes('/content/'))).toHaveLength(61);
+    expect(
+      reads.filter((k) => k.startsWith('authority/head/')).length
+    ).toBeLessThan(names.length);
+
+    // A deleted file's patch is its old side, opened the same way.
+    const deleted = await part(alice, 'adds', 3, 0);
+    expect(deleted.lines).toEqual([expected('gone.txt', 'two\n', null)]);
+
+    // The sealed bytes of `one\n` stored under the id of `two\n` decrypt
+    // for gone.txt but do not hash to that id, so the part is refused.
+    const tenant = await tenantIdOf(dev, org);
+    const dir = `trusted/${tenant}/${digest('thaddeus.migrate.name', 'adds')}/content/${digest('thaddeus.migrate.path', 'gone.txt')}/`;
+    const id = (text: string) => address(new TextEncoder().encode(text));
+    const one = (await probe(org, {
+      op: 'get',
+      key: `${dir}${id('one\n')}`,
+    })) as { value?: string } | null;
+    if (one?.value === undefined) throw new Error('no content record of one');
+    const record = decodeRecord(Buffer.from(one.value, 'base64')) as Record<
+      string,
+      unknown
+    >;
+    await probe(org, {
+      op: 'put',
+      key: `${dir}${id('two\n')}`,
+      value: Buffer.from(
+        encodeRecord({ ...record, contentId: id('two\n') })
+      ).toString('base64'),
+    });
+    const refused = await alice.fetch(`/api/changes/${org}/adds/3?part=0`);
+    expect([refused.status, await refused.text()]).toEqual([404, NOT_FOUND]);
   }, 300_000);
 
   test("Pierre parses each line's patch back into the file's hunks", async () => {

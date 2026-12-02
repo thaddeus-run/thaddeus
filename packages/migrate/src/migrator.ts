@@ -441,6 +441,9 @@ export const PATCH_FILES = 200;
  */
 export const PATCH_BYTES: number = 64 * 1024 * 1024;
 
+// A content id: the hex blake3 address of a file's bytes.
+const CONTENT_ID = /^[0-9a-f]{64}$/;
+
 const repoKey = (repo: string): string => digest('thaddeus.migrate.name', repo);
 const fileKey = (f: FileRef): string => `${f.path}\0${f.contentId}`;
 
@@ -1398,6 +1401,51 @@ export class Migrator {
   }
 
   /**
+   * One file of a cut-over repository by its path and the content id a
+   * caller already holds, such as one side of a change from `changes`,
+   * opened through key custody and checked against that id as `readAt`
+   * checks it, without reading any version's file list. A change part
+   * builds an added or deleted file's patch this way, so a part of many
+   * such files reads the version's files once, in `changes`, and not once
+   * per file. Refuses a path `authorization` may not read with
+   * `scope_denied` before reading anything, a repository that is not cut
+   * over with `wrong_state`, and an id never sealed under that path with
+   * `not_in_evidence`.
+   */
+  async readContent(
+    authorization: Authorization,
+    file: FileRef
+  ): Promise<Uint8Array> {
+    const { tenant, repo } = this.#target(authorization, 'read', false);
+    if (
+      !isRecord(file) ||
+      typeof file.path !== 'string' ||
+      typeof file.contentId !== 'string' ||
+      !CONTENT_ID.test(file.contentId)
+    ) {
+      throw new MigrationError('malformed', 'a file is a path and content id');
+    }
+    if (!authorization.allows(file.path)) {
+      throw new MigrationError(
+        'scope_denied',
+        `${file.path} is outside the authorized paths`
+      );
+    }
+    await this.#require(tenant, repo, ['cutover']);
+    const bytes = await this.#openFile(tenant, repo, authorization, {
+      path: file.path,
+      contentId: file.contentId,
+    });
+    if (bytes === undefined) {
+      throw new MigrationError(
+        'not_in_evidence',
+        `no content ${file.contentId} is sealed at ${file.path}`
+      );
+    }
+    return bytes;
+  }
+
+  /**
    * What one version of a cut-over view changed against the version before
    * it, compared by path and content id. Version 0 has nothing before it, so
    * every file in it is added. Paths `authorization` may not read are left
@@ -1430,7 +1478,8 @@ export class Migrator {
   /**
    * The stored patches of `paths` at one version of a cut-over view, in the
    * order asked, each opened through key custody. A `whole` patch has no
-   * text: build it with `wholeFilePatch` from both versions of the file.
+   * text: build it with `wholeFilePatch` from both versions of the file,
+   * which `readContent` opens by the ids `changes` gives.
    * Null where that version stored no patch for a path: the path did not
    * change, or the repository was migrated before patches were built. Every
    * path must be one `authorization` may read: a call that names another is
