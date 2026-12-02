@@ -22,7 +22,8 @@
 // serves `alchemy dev`'s development build, for comparison only.
 // PERF_CHANGE_LINES sets how many lines the change's patch holds (see
 // CHANGED below). PERF_ONLY=migrate stops after the migration, with each
-// step's time in the report's `migrateSteps`.
+// step's time in the report's `migrateSteps`. PERF_ONLY=change times only
+// the change page.
 import { Identity, ready } from '@thaddeus.run/identity';
 import { PATCH_FILES, VERIFY_FILES } from '@thaddeus.run/migrate';
 import { MemoryBackend } from '@thaddeus.run/persist';
@@ -52,8 +53,10 @@ if (build !== 'prod' && build !== 'dev') {
 }
 // PERF_SCALE=small rehearses the whole script on a small repository.
 const small = process.env.PERF_SCALE === 'small';
-// PERF_ONLY=migrate measures the migration and skips the pages.
+// PERF_ONLY=migrate measures the migration and skips the pages;
+// PERF_ONLY=change skips the tree and the file.
 const migrateOnly = process.env.PERF_ONLY === 'migrate';
+const changeOnly = process.env.PERF_ONLY === 'change';
 // PERF_FILES sets the repository's file count. A keyless server refuses a
 // push into a repository past about 20,000 files (quota_batch_too_large, a
 // fixed 64 MiB limit), so 50,000 files cannot be built through one today.
@@ -309,55 +312,170 @@ try {
     return result;
   };
 
-  // The tree accepts a click: the `changing` folder row answers by flipping
-  // whether it is expanded. Rows are buttons in the tree's open shadow root.
-  report.tree = await runs(`/${org}/perf/tree`, async (p) => {
-    // Row names are split for truncation, so match the row by its path.
-    const row = p.locator('button[data-item-path="changing/"]');
-    await row.waitFor({ timeout: 180_000 });
-    const flipped =
-      (await row.getAttribute('aria-expanded')) === 'true' ? 'false' : 'true';
-    await row.click();
-    await p
-      .locator(`button[data-item-path="changing/"][aria-expanded="${flipped}"]`)
-      .waitFor({ timeout: 180_000 });
-  });
-  // The big file, against the design's two targets. One load: navigate,
-  // wait until the first line is on screen with its token colours
-  // (`firstLines`, from navigation start; `firstText` is the same line on
-  // screen in any colour), wait until the whole file has replaced the first
-  // lines the page drew as they arrived (`fullView`), then wheel 400,000 px
-  // down and wait until a line from there is on screen with its colours
-  // (`scroll`, from the wheel event's own timestamp). `untilScrolled` is
-  // navigation start to the end of the scroll, the span the combined time
-  // before this covered, though that one did not wait for colours. The
-  // check starts as soon as the navigation commits, since the first lines
-  // can be on screen before the page's load event.
-  const filePath = `/${org}/perf/tree/big.ts`;
-  const fileLoad = () =>
+  // The tree and the big file; PERF_ONLY=change skips them.
+  async function treeAndFile(): Promise<void> {
+    // The tree accepts a click: the `changing` folder row answers by flipping
+    // whether it is expanded. Rows are buttons in the tree's open shadow root.
+    report.tree = await runs(`/${org}/perf/tree`, async (p) => {
+      // Row names are split for truncation, so match the row by its path.
+      const row = p.locator('button[data-item-path="changing/"]');
+      await row.waitFor({ timeout: 180_000 });
+      const flipped =
+        (await row.getAttribute('aria-expanded')) === 'true' ? 'false' : 'true';
+      await row.click();
+      await p
+        .locator(
+          `button[data-item-path="changing/"][aria-expanded="${flipped}"]`
+        )
+        .waitFor({ timeout: 180_000 });
+    });
+    // The big file, against the design's two targets. One load: navigate,
+    // wait until the first line is on screen with its token colours
+    // (`firstLines`, from navigation start; `firstText` is the same line on
+    // screen in any colour), wait until the whole file has replaced the first
+    // lines the page drew as they arrived (`fullView`), then wheel 400,000 px
+    // down and wait until a line from there is on screen with its colours
+    // (`scroll`, from the wheel event's own timestamp). `untilScrolled` is
+    // navigation start to the end of the scroll, the span the combined time
+    // before this covered, though that one did not wait for colours. The
+    // check starts as soon as the navigation commits, since the first lines
+    // can be on screen before the page's load event.
+    const filePath = `/${org}/perf/tree/big.ts`;
+    const fileLoad = () =>
+      shot(async () => {
+        await page.goto(`${dev.base}${filePath}`, { waitUntil: 'commit' });
+        const first = /^export function f0\(x: number\)/;
+        const [firstText, firstLines] = await Promise.all([
+          lineOnScreen(page, first),
+          lineOnScreen(page, first, { highlighted: true }),
+        ]);
+        // The page draws a large file's first lines as they arrive, then the
+        // whole file once a worker has highlighted it; only the whole file
+        // scrolls that far.
+        const fullView = Math.round(
+          await (
+            await page.waitForFunction(
+              () =>
+                document.querySelector('[data-file-state="full"]') === null
+                  ? 0
+                  : performance.now(),
+              undefined,
+              { polling: 'raf', timeout: 180_000 }
+            )
+          ).jsonValue()
+        );
+        await page.mouse.move(900, 500);
+        await page.evaluate(() => {
+          addEventListener(
+            'wheel',
+            (event) =>
+              Object.assign(window, { __perfWheelAt: event.timeStamp }),
+            { once: true, capture: true, passive: true }
+          );
+        });
+        await page.mouse.wheel(0, 400_000);
+        const untilScrolled = await lineOnScreen(
+          page,
+          /^export function f[0-9]{4,}\(/,
+          { highlighted: true }
+        );
+        const wheelAt = await page.evaluate(
+          () => (window as unknown as { __perfWheelAt?: number }).__perfWheelAt
+        );
+        if (wheelAt === undefined || wheelAt < fullView) {
+          throw new Error(`the wheel event was not seen after the whole file`);
+        }
+        return {
+          firstText,
+          firstLines,
+          fullView,
+          wheelAt: Math.round(wheelAt),
+          scroll: Math.round(untilScrolled - wheelAt),
+          untilScrolled,
+        };
+      });
+    const fileWarm = await fileLoad();
+    console.error(`[perf] ${filePath} warm-up: ${JSON.stringify(fileWarm)}`);
+    await checkScripts(filePath);
+    const fileRuns: Awaited<ReturnType<typeof fileLoad>>[] = [];
+    for (let i = 0; i < 5; i++) {
+      fileRuns.push(await fileLoad());
+      console.error(`[perf] ${filePath}: ${JSON.stringify(fileRuns.at(-1))}`);
+    }
+    const fileStat = (key: keyof (typeof fileRuns)[number]) => {
+      const out = fileRuns.map((r) => r[key]);
+      const sorted = [...out].sort((a, b) => a - b);
+      return {
+        warm: fileWarm[key],
+        runs: out,
+        median: sorted[2],
+        worst: sorted[4],
+      };
+    };
+    report.file = {
+      firstText: fileStat('firstText'),
+      firstLines: fileStat('firstLines'),
+      fullView: fileStat('fullView'),
+      scroll: fileStat('scroll'),
+      untilScrolled: fileStat('untilScrolled'),
+    };
+    console.error(`[perf] file: ${JSON.stringify(report.file)}`);
+  }
+  if (!changeOnly) await treeAndFile();
+
+  // The change against the design's two targets, from one warm-up load and
+  // then five. `firstLine`: navigation start to the first changed line on
+  // screen with its colours. `nextPart`: once the first part is all on the
+  // page, one wheel to the end of what is shown, then the next part's first
+  // line on screen with its colours, from the wheel event's own timestamp.
+  // `readAhead` says whether the next part had finished downloading before
+  // that wheel. The parts come from the page data.
+  const changePath = `/${org}/perf/changes/${changeVersion}`;
+  const changeData: {
+    files: { path: string }[];
+    parts: { start: number; count: number }[];
+  } = await page.evaluate(async (url) => {
+    const res = await fetch(url);
+    return res.json();
+  }, `/api/changes/${org}/perf/${changeVersion}`);
+  const [firstPart, nextPart] = changeData.parts;
+  // The first rewritten line of changing/c<n>.ts in the new version.
+  const firstLineOf = (path: string | undefined) => {
+    const n = /^changing\/c([0-9]+)\.ts$/.exec(path ?? '')?.[1];
+    if (n === undefined) throw new Error(`no changed file at ${path}`);
+    return new RegExp(`^export const value_${n}_0 = 2000;`);
+  };
+  const firstPattern = firstLineOf(changeData.files[0]?.path);
+  const nextPattern =
+    nextPart === undefined
+      ? undefined
+      : firstLineOf(changeData.files[nextPart.start]?.path);
+  report.changeParts = {
+    count: changeData.parts.length,
+    first: firstPart,
+    next: nextPart,
+  };
+  const changeLoad = () =>
     shot(async () => {
-      await page.goto(`${dev.base}${filePath}`, { waitUntil: 'commit' });
-      const first = /^export function f0\(x: number\)/;
-      const [firstText, firstLines] = await Promise.all([
-        lineOnScreen(page, first),
-        lineOnScreen(page, first, { highlighted: true }),
-      ]);
-      // The page draws a large file's first lines as they arrive, then the
-      // whole file once a worker has highlighted it; only the whole file
-      // scrolls that far.
-      const fullView = Math.round(
-        await (
-          await page.waitForFunction(
-            () =>
-              document.querySelector('[data-file-state="full"]') === null
-                ? 0
-                : performance.now(),
-            undefined,
-            { polling: 'raf', timeout: 180_000 }
-          )
-        ).jsonValue()
+      await page.goto(`${dev.base}${changePath}`, { waitUntil: 'commit' });
+      const firstLine = await lineOnScreen(page, firstPattern, {
+        highlighted: true,
+        timeout: 600_000,
+      });
+      if (firstPart === undefined || nextPattern === undefined)
+        return { firstLine };
+      await page
+        .getByText(`showing ${firstPart.count} of ${changeData.files.length}`, {
+          exact: true,
+        })
+        .waitFor({ timeout: 600_000 });
+      const scroller = page.getByTestId('change-scroller');
+      const box = await scroller.boundingBox();
+      if (box === null) throw new Error('the change has no scroller');
+      await page.mouse.move(box.x + box.width / 2, box.y + 200);
+      const left = await scroller.evaluate(
+        (el) => el.scrollHeight - el.scrollTop - el.clientHeight
       );
-      await page.mouse.move(900, 500);
       await page.evaluate(() => {
         addEventListener(
           'wheel',
@@ -365,77 +483,65 @@ try {
           { once: true, capture: true, passive: true }
         );
       });
-      await page.mouse.wheel(0, 400_000);
-      const untilScrolled = await lineOnScreen(
-        page,
-        /^export function f[0-9]{4,}\(/,
-        { highlighted: true }
-      );
+      await page.mouse.wheel(0, left + 1_000);
+      const nextAt = await lineOnScreen(page, nextPattern, {
+        highlighted: true,
+        timeout: 600_000,
+      });
       const wheelAt = await page.evaluate(
         () => (window as unknown as { __perfWheelAt?: number }).__perfWheelAt
       );
-      if (wheelAt === undefined || wheelAt < fullView) {
-        throw new Error(`the wheel event was not seen after the whole file`);
-      }
+      if (wheelAt === undefined)
+        throw new Error('the wheel event was not seen');
+      const readAhead = await page.evaluate(
+        (at) =>
+          performance
+            .getEntriesByType('resource')
+            .some(
+              (e) =>
+                new URL(e.name).searchParams.get('part') === '1' &&
+                (e as PerformanceResourceTiming).responseEnd > 0 &&
+                (e as PerformanceResourceTiming).responseEnd <= at
+            ),
+        wheelAt
+      );
       return {
-        firstText,
-        firstLines,
-        fullView,
+        firstLine,
         wheelAt: Math.round(wheelAt),
-        scroll: Math.round(untilScrolled - wheelAt),
-        untilScrolled,
+        nextPart: Math.round(nextAt - wheelAt),
+        readAhead,
       };
     });
-  const fileWarm = await fileLoad();
-  console.error(`[perf] ${filePath} warm-up: ${JSON.stringify(fileWarm)}`);
-  await checkScripts(filePath);
-  const fileRuns: Awaited<ReturnType<typeof fileLoad>>[] = [];
+  const changeWarm = await changeLoad();
+  console.error(`[perf] ${changePath} warm-up: ${JSON.stringify(changeWarm)}`);
+  await checkScripts(changePath);
+  const changeRuns: Awaited<ReturnType<typeof changeLoad>>[] = [];
   for (let i = 0; i < 5; i++) {
-    fileRuns.push(await fileLoad());
-    console.error(`[perf] ${filePath}: ${JSON.stringify(fileRuns.at(-1))}`);
+    changeRuns.push(await changeLoad());
+    console.error(`[perf] ${changePath}: ${JSON.stringify(changeRuns.at(-1))}`);
   }
-  const fileStat = (key: keyof (typeof fileRuns)[number]) => {
-    const out = fileRuns.map((r) => r[key]);
-    const sorted = [...out].sort((a, b) => a - b);
+  const changeStat = (key: 'firstLine' | 'nextPart') => {
+    const out = changeRuns.map((r) =>
+      key in r ? r[key as keyof typeof r] : undefined
+    );
+    const numbers = out.filter((n): n is number => typeof n === 'number');
+    const sorted = [...numbers].sort((a, b) => a - b);
     return {
-      warm: fileWarm[key],
+      warm:
+        key in changeWarm
+          ? changeWarm[key as keyof typeof changeWarm]
+          : undefined,
       runs: out,
-      median: sorted[2],
-      worst: sorted[4],
+      median: sorted[Math.floor((sorted.length - 1) / 2)],
+      worst: sorted.at(-1),
     };
   };
-  report.file = {
-    firstText: fileStat('firstText'),
-    firstLines: fileStat('firstLines'),
-    fullView: fileStat('fullView'),
-    scroll: fileStat('scroll'),
-    untilScrolled: fileStat('untilScrolled'),
+  report.change = {
+    firstLine: changeStat('firstLine'),
+    nextPart: changeStat('nextPart'),
+    readAhead: changeRuns.map((r) => ('readAhead' in r ? r.readAhead : null)),
   };
-  console.error(`[perf] file: ${JSON.stringify(report.file)}`);
-  // The change: the first diff is highlighted, and scrolling renders more.
-  // The change, once: after its first screen the page builds a diff for
-  // every changed file on the main thread, which at full size keeps it busy
-  // for minutes, and the check below runs only when the page is free again.
-  // This load is timed alone, with ten minutes to finish.
-  const changeMs = await since(
-    `/${org}/perf/changes/${changeVersion}`,
-    async (p) => {
-      await lineOnScreen(p, /^export const value_0_0 = 2000;/, {
-        timeout: 600_000,
-        polling: 50,
-      });
-      await p.mouse.move(900, 500);
-      await p.mouse.wheel(0, 200_000);
-      await lineOnScreen(
-        p,
-        /^export const value_[1-9][0-9]*_[0-9]+ = 2[0-9]{3};/,
-        { timeout: 600_000, polling: 50 }
-      );
-    }
-  ).catch((error: unknown) => `failed: ${String(error).split('\n')[0]}`);
-  await checkScripts('the change');
-  report.change = changeMs;
-  console.error(`[perf] change: ${JSON.stringify(changeMs)}`);
+  console.error(`[perf] change: ${JSON.stringify(report.change)}`);
   await browser.close();
 } finally {
   await dev.stop();

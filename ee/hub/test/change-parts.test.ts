@@ -434,7 +434,9 @@ describe('the parts of a change', () => {
       );
     }
 
-    // The page says the part did not load and offers to try again.
+    // The page says the part did not load and offers to try again. The
+    // files whose lines arrived whole before the failure stay shown, and
+    // t2.txt and t3.txt do not show.
     const browser = await chromium.launch();
     try {
       const context = await browser.newContext();
@@ -449,7 +451,7 @@ describe('the parts of a change', () => {
         .getByText('This part of the change did not load in full.')
         .waitFor({ timeout: 60_000 });
       await tab.getByRole('button', { name: 'Retry' }).waitFor();
-      expect(await tab.getByText('showing 0 of 4').count()).toBe(1);
+      expect(await tab.getByText(/^showing [0-2] of 4$/).count()).toBe(1);
 
       // A part that ends cleanly but short, or that holds other files than
       // the page data gives it, fails the same way; a retry that gets the

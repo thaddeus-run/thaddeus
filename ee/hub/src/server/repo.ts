@@ -97,6 +97,26 @@ export async function readFile(
 }
 
 /**
+ * One file at one version, if the viewer may read it, signed and refused
+ * exactly as `readFile` is: a path outside the grant, a version that does
+ * not hold the file and a version past the head all get the shared 404.
+ */
+export async function readFileAt(
+  signedIn: SignedIn,
+  handle: string,
+  repo: string,
+  path: string,
+  version: number
+): Promise<Uint8Array> {
+  const { orgId } = await readPatterns(signedIn, handle, repo);
+  if (!isPath(path)) throw notFound();
+  const signed = await signedRead(signedIn, handle, repo, [path]);
+  return new Uint8Array(
+    value(await tenantOf(hubEnv(), orgId).readAt(signed, VIEW, version, path))
+  );
+}
+
+/**
  * One file's size, line count and type at the current head, from the record
  * stored when it was uploaded, without opening the file. A path the viewer
  * may not read gets the same 404 as one that does not exist.

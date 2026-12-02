@@ -1,4 +1,5 @@
 import { Identity, ready } from '@thaddeus.run/identity';
+import { decodeRecord } from '@thaddeus.run/store';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { type Browser, chromium, type Page } from 'playwright';
 
@@ -78,6 +79,20 @@ const tree = async (jar: CookieJar, o = org, r = 'app') => {
 const raw = async (jar: CookieJar, path: string, o = org, r = 'app') => {
   const res = await jar.fetch(`/api/raw/${o}/${r}/${path}`);
   return { status: res.status, body: await res.text(), headers: res.headers };
+};
+// One backend operation inside the tenant object `tenant`.
+const probe = async (tenant: string, body: Record<string, unknown>) => {
+  const res = await fetch(`${dev.base}/__test/backend/${tenant}`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+  const out = await res.json<{
+    ok: boolean;
+    result?: unknown;
+    error?: string;
+  }>();
+  if (!out.ok) throw new Error(`probe ${String(body.op)}: ${out.error}`);
+  return out.result;
 };
 
 test('the dashboard names only the repositories a member holds a grant on', async () => {
@@ -582,6 +597,334 @@ describe('the change page', () => {
     expect(lines[50]?.patch).toContain('-v1 50\n+v2 50\n');
     expect((await part(alice, '2', 1, 'many')).status).toBe(404);
   }, 300_000);
+
+  test('the raw route reads a file at an earlier version, inside the grant only, and audits it', async () => {
+    const at = (jar: CookieJar, path: string, version: string) =>
+      raw(jar, `${path}?version=${version}`);
+    const b1 = await at(alice, 'src/b.ts', '1');
+    expect([b1.status, b1.body]).toEqual([200, 'b1\n']);
+    expect(b1.headers.get('cache-control')).toBe('private, no-store');
+    expect(b1.headers.get('content-type')).toBe('application/octet-stream');
+    expect(b1.headers.get('content-disposition')).toStartWith('attachment');
+    expect((await at(alice, 'src/a.ts', '2')).body).toBe(
+      'export const a = 2;\n'
+    );
+    expect((await at(bob, 'src/a.ts', '1')).body).toBe('export const a = 1;\n');
+    // Deleted at 3, outside Bob's grant, before the first version or past
+    // the head, and in another organization: the one shared 404.
+    for (const refused of [
+      await at(alice, 'src/b.ts', '3'),
+      await at(bob, 'secret/key.txt', '1'),
+      await at(bob, 'src/a.ts', '0'),
+      await at(bob, 'src/a.ts', '4'),
+      await raw(bob, 'src/a.ts?version=1', beta),
+    ]) {
+      expect([refused.status, refused.body]).toEqual([404, NOT_FOUND]);
+      expect(refused.headers.get('cache-control')).toBe('private, no-store');
+    }
+    for (const word of ['abc', '-1', '1.5', '01', '']) {
+      const res = await at(bob, 'src/a.ts', word);
+      expect(res.status).toBe(400);
+      expect(JSON.parse(res.body)).toMatchObject({ error: 'malformed' });
+    }
+    // Each read opens the file through custody, which records it.
+    const tenant = await tenantIdOf(dev, org);
+    const audit = async () =>
+      (await probe(tenant, {
+        op: 'list',
+        prefix: `authority/audit/${tenant}/`,
+      })) as string[];
+    const before = new Set(await audit());
+    expect((await at(bob, 'src/a.ts', '1')).status).toBe(200);
+    const added = (await audit()).filter((key) => !before.has(key));
+    const records = await Promise.all(
+      added.map(async (key) => {
+        const { value } = (await probe(tenant, { op: 'get', key })) as {
+          value: string;
+        };
+        return decodeRecord(Buffer.from(value, 'base64')) as {
+          event: string;
+          outcome: string;
+          paths?: string[];
+        };
+      })
+    );
+    expect(
+      records
+        .filter((r) => r.event === 'plaintext.read' && r.outcome === 'allow')
+        .map((r) => r.paths)
+    ).toEqual([['src/a.ts']]);
+  });
+});
+
+describe('the change page in a browser', () => {
+  let browser: Browser;
+  // `n` lines of constants named `name`, each set to `value`, about 66
+  // characters each, so a file rewritten whole has a patch of about
+  // 2 * 66 * n bytes.
+  const rewrite = (name: string, n: number, value: number) =>
+    Array.from(
+      { length: n },
+      (_, i) => `export const ${name}_${i} = ${value}; // ${'x'.repeat(40)}\n`
+    ).join('');
+  // 30 numbered lines with line `changed` edited.
+  const numbered = (changed = 0) =>
+    Array.from({ length: 30 }, (_, i) =>
+      i + 1 === changed
+        ? `export const v${i + 1} = -1;\n`
+        : `export const v${i + 1} = ${i + 1};\n`
+    ).join('');
+  // Version 2 changes six files. The first part, up to 256 KiB, holds the
+  // small edit to a/context.ts and two rewrites of about 120 KB each; the
+  // next file's patch would take it past that, so the second part holds
+  // b/next.ts, b/tail.ts and the binary b/z.dat.
+  const flow: Record<string, string>[] = [
+    {
+      'a/context.ts': numbered(),
+      'a/pad0.ts': rewrite('pad0', 900, 1),
+      'a/pad1.ts': rewrite('pad1', 900, 1),
+      'b/next.ts': rewrite('next', 900, 1),
+      'b/tail.ts': 'export const tail = 1;\n',
+      'b/z.dat': 'head\0one',
+    },
+    {
+      'a/context.ts': numbered(15),
+      'a/pad0.ts': rewrite('pad0', 900, 2),
+      'a/pad1.ts': rewrite('pad1', 900, 2),
+      'b/next.ts': rewrite('next', 900, 2),
+      'b/tail.ts': 'export const tail = 2;\n',
+      'b/z.dat': 'head\0two',
+    },
+  ];
+  const page = `/${org}/flow/changes/2`;
+
+  beforeAll(async () => {
+    await migrateRepo(dev, aliceKey, org, 'flow', flow);
+    const res = await alice.fetch(`/api/changes/${org}/flow/2`);
+    const data = await res.json<{
+      files: { path: string }[];
+      parts: { start: number; count: number }[];
+    }>();
+    expect(data.files.map((f) => f.path)).toEqual([
+      'a/context.ts',
+      'a/pad0.ts',
+      'a/pad1.ts',
+      'b/next.ts',
+      'b/tail.ts',
+      'b/z.dat',
+    ]);
+    expect(data.parts).toEqual([
+      { start: 0, count: 3 },
+      { start: 3, count: 3 },
+    ]);
+    browser = await chromium.launch();
+  }, 240_000);
+
+  afterAll(async () => {
+    await browser?.close();
+  });
+
+  async function asAlice(): Promise<Page> {
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+    });
+    const tab = await context.newPage();
+    await tab.goto(
+      await requestMagicLink(new CookieJar(dev.base), 'alice@hub.test')
+    );
+    await tab.getByRole('heading', { name: 'Organizations' }).waitFor();
+    return tab;
+  }
+
+  // The parts of this change the page has asked for, in order, and when
+  // each download ended (0 while it runs).
+  const partsRequested = (tab: Page) =>
+    tab.evaluate(() =>
+      performance
+        .getEntriesByType('resource')
+        .filter((e) => new URL(e.name).searchParams.has('part'))
+        .map((e) => ({
+          part: Number(new URL(e.name).searchParams.get('part')),
+          end: Math.round((e as PerformanceResourceTiming).responseEnd),
+        }))
+    );
+
+  test('the first changed line is on screen and highlighted before the part finishes', async () => {
+    const tab = await asAlice();
+    // One load to fill the browser's cache with the page's scripts, then the
+    // same page with downloads limited to 128 KiB/s, so the first part's
+    // 240 KB take about two seconds.
+    await tab.goto(`${dev.base}${page}`);
+    await lineOnScreen(tab, /^export const v15 = -1;/, {
+      highlighted: true,
+      timeout: 60_000,
+    });
+    const cdp = await tab.context().newCDPSession(tab);
+    await cdp.send('Network.enable');
+    await cdp.send('Network.emulateNetworkConditions', {
+      offline: false,
+      latency: 0,
+      downloadThroughput: 128 * 1024,
+      uploadThroughput: -1,
+    });
+    await tab.goto(`${dev.base}${page}`, { waitUntil: 'commit' });
+    const highlightedAt = await lineOnScreen(tab, /^export const v15 = -1;/, {
+      highlighted: true,
+      timeout: 60_000,
+    });
+    const ended = await tab.waitForFunction(
+      () =>
+        (
+          performance
+            .getEntriesByType('resource')
+            .find((e) => new URL(e.name).searchParams.get('part') === '0') as
+            | PerformanceResourceTiming
+            | undefined
+        )?.responseEnd ?? 0,
+      undefined,
+      { timeout: 60_000 }
+    );
+    const endedAt = await ended.jsonValue();
+    expect(endedAt).toBeGreaterThan(1_000);
+    expect(highlightedAt).toBeLessThan(endedAt);
+    await tab.context().close();
+  }, 180_000);
+
+  test('scrolling to the end loads the next part', async () => {
+    const tab = await asAlice();
+    await tab.goto(`${dev.base}${page}`);
+    await lineOnScreen(tab, /^export const v15 = -1;/, {
+      highlighted: true,
+      timeout: 60_000,
+    });
+    // The second part is read ahead while the reader is near the top, and
+    // not shown until they near the end of the first.
+    await tab.waitForFunction(
+      () =>
+        performance
+          .getEntriesByType('resource')
+          .some(
+            (e) =>
+              new URL(e.name).searchParams.get('part') === '1' &&
+              (e as PerformanceResourceTiming).responseEnd > 0
+          ),
+      undefined,
+      { timeout: 60_000 }
+    );
+    expect(await tab.getByText('showing 3 of 6').count()).toBe(1);
+    expect((await partsRequested(tab)).map((p) => p.part)).toEqual([0, 1]);
+    // Split by default; the stacked layout puts both sides in one column.
+    const layouts = () =>
+      tab.evaluate(() =>
+        [...document.querySelectorAll('diffs-container')].flatMap((host) =>
+          [...(host.shadowRoot?.querySelectorAll('pre') ?? [])].map((pre) =>
+            pre.getAttribute('data-diff-type')
+          )
+        )
+      );
+    const allOf = (type: string) =>
+      tab.waitForFunction((type) => {
+        const types = [...document.querySelectorAll('diffs-container')].flatMap(
+          (host) =>
+            [...(host.shadowRoot?.querySelectorAll('pre') ?? [])].map((pre) =>
+              pre.getAttribute('data-diff-type')
+            )
+        );
+        return types.length > 0 && types.every((t) => t === type);
+      }, type);
+    expect(new Set(await layouts())).toEqual(new Set(['split']));
+    await tab.getByRole('button', { name: 'Stacked' }).click();
+    await allOf('single');
+    await tab.getByRole('button', { name: 'Split' }).click();
+    await allOf('split');
+    // To the end of what is loaded, in one wheel.
+    const scroller = tab.getByTestId('change-scroller');
+    const box = await scroller.boundingBox();
+    await tab.mouse.move(
+      (box?.x ?? 0) + (box?.width ?? 0) / 2,
+      (box?.y ?? 0) + 200
+    );
+    const left = await scroller.evaluate(
+      (el) => el.scrollHeight - el.scrollTop - el.clientHeight
+    );
+    expect(left).toBeGreaterThan(20_000);
+    await tab.mouse.wheel(0, left + 1_000);
+    await lineOnScreen(tab, /^export const next_0 = 2;/, {
+      highlighted: true,
+      timeout: 60_000,
+    });
+    await tab.getByText('showing 3 of 6').waitFor({ state: 'detached' });
+    await tab.context().close();
+  }, 180_000);
+
+  test('opening a file from the tree loads the parts up to it', async () => {
+    const tab = await asAlice();
+    // The read-ahead of the second part is held back here, so opening a
+    // file in it has to wait for that download.
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    await tab.route('**/api/changes/**', async (route) => {
+      if (new URL(route.request().url()).searchParams.get('part') === '1')
+        await held;
+      await route.continue();
+    });
+    await tab.goto(`${dev.base}${page}`);
+    await lineOnScreen(tab, /^export const v15 = -1;/, {
+      highlighted: true,
+      timeout: 60_000,
+    });
+    await tab.locator('button[data-item-path="b/tail.ts"]').click();
+    await Bun.sleep(500);
+    expect(await tab.getByText('showing 3 of 6').count()).toBe(1);
+    release();
+    await lineOnScreen(tab, /^export const tail = 2;/, {
+      highlighted: true,
+      timeout: 60_000,
+    });
+    await tab.getByText('showing 3 of 6').waitFor({ state: 'detached' });
+    // The binary file shows a one-line note in its place.
+    await tab.locator('button[data-item-path="b/z.dat"]').click();
+    await lineOnScreen(tab, /^Binary file, modified/, { timeout: 30_000 });
+    await tab.context().close();
+  }, 180_000);
+
+  test('expanding context shows the unchanged lines', async () => {
+    const tab = await asAlice();
+    await tab.goto(`${dev.base}${page}`);
+    await lineOnScreen(tab, /^export const v15 = -1;/, {
+      highlighted: true,
+      timeout: 60_000,
+    });
+    // The patch holds lines 12 to 18; line 1 is not in it.
+    expect(
+      await tab.evaluate(() =>
+        [...document.querySelectorAll('diffs-container')].some((host) =>
+          [...(host.shadowRoot?.querySelectorAll('[data-line]') ?? [])].some(
+            (line) => line.textContent?.startsWith('export const v1 = 1;')
+          )
+        )
+      )
+    ).toBe(false);
+    await tab.locator('[data-expand-button]').first().click();
+    await lineOnScreen(tab, /^export const v1 = 1;/, {
+      highlighted: true,
+      timeout: 60_000,
+    });
+    // Both versions of that one file came from the raw route.
+    const reads = await tab.evaluate(() =>
+      performance
+        .getEntriesByType('resource')
+        .map((e) => new URL(e.name))
+        .filter((url) => url.pathname.startsWith('/api/raw/'))
+        .map((url) => `${url.pathname}${url.search}`)
+        .sort()
+    );
+    expect(reads).toEqual([
+      `/api/raw/${org}/flow/a/context.ts?version=1`,
+      `/api/raw/${org}/flow/a/context.ts?version=2`,
+    ]);
+    await tab.context().close();
+  }, 180_000);
 });
 
 describe('after rollback', () => {

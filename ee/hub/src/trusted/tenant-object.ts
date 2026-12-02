@@ -381,6 +381,17 @@ export class TenantObject extends DurableObject<HubEnv> {
     return this.#read(signed, (m, a) => m.read(a, view, path));
   }
 
+  // One file at one version, refused as `read` refuses and for a version
+  // that does not hold it, as for expanding the context of a change.
+  async readAt(
+    signed: Signed,
+    view: string,
+    version: number,
+    path: string
+  ): Promise<Outcome<Uint8Array>> {
+    return this.#read(signed, (m, a) => m.readAt(a, view, version, path));
+  }
+
   // A file's size, line count and type from the record stored at upload,
   // without opening it, refused as `read` refuses.
   async facts(
