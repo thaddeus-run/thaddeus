@@ -158,3 +158,59 @@ test('deleting an organization removes its members, repositories, credentials an
     { org: 'org-beta' },
   ]);
 });
+
+test('a lock held on organization fails the migration within seconds, and the migration changes nothing', async () => {
+  // A second database still at 0001, and an open transaction that holds a
+  // lock on organization, as a long read would during a deploy.
+  const busy = await startPostgres({ through: '0001_repository_cutover' });
+  const holder = postgres(busy.url, { max: 1, onnotice: () => undefined });
+  let release = () => {};
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let locked = () => {};
+  const isLocked = new Promise<void>((resolve) => {
+    locked = resolve;
+  });
+  const holding = holder.begin(async (tx) => {
+    await tx`lock table organization in access share mode`;
+    locked();
+    await released;
+  });
+  try {
+    await isLocked;
+    const started = Date.now();
+    const outcome = await Promise.race([
+      applyMigrations(busy.url).then(
+        () => 'applied',
+        (error: unknown) => {
+          const e = error as { code?: unknown; cause?: { code?: unknown } };
+          return String(e.code ?? e.cause?.code ?? error);
+        }
+      ),
+      Bun.sleep(30_000).then(() => 'still waiting after 30 s'),
+    ]);
+    // 55P03 is lock_not_available, which lock_timeout raises.
+    expect(outcome).toBe('55P03');
+    expect(Date.now() - started).toBeLessThan(20_000);
+    release();
+    await holding;
+    const check = postgres(busy.url, { max: 1, onnotice: () => undefined });
+    try {
+      expect(
+        await rows(check`
+          select column_name from information_schema.columns
+          where table_name = 'organization' and column_name = 'id'`)
+      ).toEqual([]);
+    } finally {
+      await check.end();
+    }
+    // With the lock gone, the same migration goes through.
+    await applyMigrations(busy.url);
+  } finally {
+    release();
+    await holding.catch(() => undefined);
+    await holder.end();
+    await busy.stop();
+  }
+}, 120_000);

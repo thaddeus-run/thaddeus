@@ -70,7 +70,7 @@ export const getOrgSettings = createServerFn({ method: 'GET' })
       (signedIn) => orgSettings(signedIn.user.id, org),
       (handle) =>
         redirect({
-          to: '/$org/settings',
+          to: '/$org/settings/general',
           params: { org: handle },
           ...MOVED,
         })

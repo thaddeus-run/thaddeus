@@ -71,7 +71,7 @@ function Members(): ReactNode {
       <div className="mb-6 flex items-baseline justify-between">
         <h1 className="text-lg">Members of {org}</h1>
         <Link
-          to="/$org/settings"
+          to="/$org/settings/general"
           params={{ org }}
           className="text-muted hover:text-ink"
         >

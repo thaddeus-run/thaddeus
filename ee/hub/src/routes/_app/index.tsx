@@ -41,7 +41,7 @@ function Home(): ReactNode {
                     Members
                   </Link>
                   <Link
-                    to="/$org/settings"
+                    to="/$org/settings/general"
                     params={{ org: o.org }}
                     className="text-muted hover:text-ink"
                   >

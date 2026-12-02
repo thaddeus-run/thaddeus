@@ -27,6 +27,28 @@ async function open(page: Page, path: string): Promise<void> {
   await page.waitForSelector('html[data-hydrated]', { timeout: 120_000 });
 }
 
+// Runs `wait`. When it fails, saves a screenshot and the page's HTML under
+// the test log directory before failing, so a timeout shows whether the page
+// was slow, failed or got the 404 page.
+async function recorded(
+  page: Page,
+  name: string,
+  wait: () => Promise<unknown>
+): Promise<void> {
+  try {
+    await wait();
+  } catch (error) {
+    await page
+      .screenshot({ path: join(shots, `${name}.png`) })
+      .catch(() => undefined);
+    await Bun.write(
+      join(shots, `${name}.html`),
+      await page.content().catch((e: unknown) => String(e))
+    );
+    throw error;
+  }
+}
+
 async function signIn(context: BrowserContext, email: string): Promise<Page> {
   const page = await context.newPage();
   await open(page, '/sign-in');
@@ -218,10 +240,48 @@ describe('in a browser', () => {
   // The rename comes last: every case above opens the organization under the
   // handle it was created with.
   test('a member who is not an admin gets the 404 page for the organization settings', async () => {
-    const res = await bob.goto(`${dev.base}/${org}/settings`);
+    const res = await bob.goto(`${dev.base}/${org}/settings/general`);
     expect(res?.status()).toBe(404);
     await bob.getByRole('heading', { name: 'Not found' }).waitFor();
     expect(await bob.getByTestId('rename-handle').count()).toBe(0);
+  }, 120_000);
+
+  test('a handle with an uppercase letter is not sent, on the settings page and the new organization page', async () => {
+    // Every request that would create or rename an organization.
+    const posts: string[] = [];
+    const seePosts = (request: { method(): string; url(): string }) => {
+      if (request.method() === 'POST' && request.url().includes('/api/orgs'))
+        posts.push(request.url());
+    };
+    alice.on('request', seePosts);
+    try {
+      await open(alice, `/${org}/settings/general`);
+      const handle = alice.getByTestId('rename-handle');
+      await handle.fill('Upper');
+      await alice.getByTestId('rename-submit').click();
+      await Bun.sleep(1_000);
+      expect(
+        await handle.evaluate((e) => (e as HTMLInputElement).validity.valid)
+      ).toBe(false);
+      expect(posts).toEqual([]);
+      expect(new URL(alice.url()).pathname).toBe(`/${org}/settings/general`);
+      expect(await alice.getByText(org, { exact: true }).count()).toBe(1);
+
+      await open(alice, '/new');
+      await alice.getByLabel(/Handle/).fill('Upper');
+      await alice.getByLabel('Name').fill('Upper');
+      await alice.getByRole('button', { name: 'Create' }).click();
+      await Bun.sleep(1_000);
+      expect(
+        await alice
+          .getByLabel(/Handle/)
+          .evaluate((e) => (e as HTMLInputElement).validity.valid)
+      ).toBe(false);
+      expect(posts).toEqual([]);
+      expect(new URL(alice.url()).pathname).toBe('/new');
+    } finally {
+      alice.off('request', seePosts);
+    }
   }, 120_000);
 
   test('an admin renames the organization, and its old addresses lead to the new one', async () => {
@@ -245,7 +305,7 @@ describe('in a browser', () => {
     // Settings link.
     await open(alice, '/');
     await alice.getByRole('link', { name: 'Settings', exact: true }).click();
-    await alice.waitForURL(`${dev.base}/${org}/settings`);
+    await alice.waitForURL(`${dev.base}/${org}/settings/general`);
     await alice
       .getByRole('heading', { name: 'Organization settings' })
       .waitFor();
@@ -253,7 +313,7 @@ describe('in a browser', () => {
     await alice.getByRole('link', { name: 'Members', exact: true }).click();
     await alice.waitForURL(`${dev.base}/${org}/settings/members`);
     await alice.getByRole('link', { name: 'Settings', exact: true }).click();
-    await alice.waitForURL(`${dev.base}/${org}/settings`);
+    await alice.waitForURL(`${dev.base}/${org}/settings/general`);
 
     // A handle another organization has is refused, and the page stays.
     await alice.getByTestId('rename-handle').fill(taken);
@@ -262,13 +322,21 @@ describe('in a browser', () => {
     expect(await alice.getByTestId('rename-error').textContent()).toBe(
       `${taken} is taken`
     );
-    expect(new URL(alice.url()).pathname).toBe(`/${org}/settings`);
+    expect(new URL(alice.url()).pathname).toBe(`/${org}/settings/general`);
     await alice.screenshot({ path: join(shots, 'browser-rename-taken.png') });
 
     await alice.getByTestId('rename-handle').fill(renamed);
     await alice.getByTestId('rename-submit').click();
-    await alice.waitForURL(`${dev.base}/${renamed}/settings`);
-    await alice.getByText(renamed, { exact: true }).waitFor();
+    // Both waits load the page under the new handle, so they get as long as
+    // the other loader waits here.
+    await recorded(alice, 'browser-rename-url', () =>
+      alice.waitForURL(`${dev.base}/${renamed}/settings/general`, {
+        timeout: 60_000,
+      })
+    );
+    await recorded(alice, 'browser-rename-handle', () =>
+      alice.getByText(renamed, { exact: true }).waitFor({ timeout: 60_000 })
+    );
     expect(await alice.getByTestId('rename-error').count()).toBe(0);
     await alice.screenshot({ path: join(shots, 'browser-renamed.png') });
 

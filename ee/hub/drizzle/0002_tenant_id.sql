@@ -3,6 +3,12 @@
 -- runs it on a database with rows, in one transaction, minutes before the new
 -- Worker. Every existing organization takes its handle as its ID, which is
 -- the name its tenant object already has, so the old Worker keeps working.
+--
+-- The ALTERs below need locks on tables every Worker query reads. Waiting for
+-- a lock would queue each of those queries behind the ALTER and stall the
+-- site, so a busy table fails the deploy after five seconds instead, and the
+-- whole migration rolls back. Running the deploy again is safe.
+SET LOCAL lock_timeout = '5s';--> statement-breakpoint
 ALTER TABLE "organization" ADD COLUMN "id" text;--> statement-breakpoint
 UPDATE "organization" SET "id" = "handle";--> statement-breakpoint
 ALTER TABLE "organization" ALTER COLUMN "id" SET NOT NULL;--> statement-breakpoint

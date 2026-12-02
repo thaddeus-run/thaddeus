@@ -29,6 +29,7 @@ import {
   webDid,
 } from './support/hub';
 import { migrateRepo } from './support/migrate';
+import { readSource, sourceRepo, transferTo } from './support/source';
 import { call, type Outcome, value } from './support/trusted';
 
 // An admin renames an organization's handle. Its tenant ID, and with it
@@ -66,6 +67,12 @@ const UPDATE_CLI =
 // Over the 32 KiB a tenant object keeps in its own rows, so its sealed
 // content goes to R2. Random hex, so no compression brings it under that.
 const big = randomHex(48 * 1024);
+// A file whose path holds A's first handle as a segment of its own and two
+// characters a URL must encode, as the URL path names it.
+const oddPath = `src/${first}/a%20b%25.ts`;
+const odd = "export const odd = 'a b%';\n";
+// The time in a page's router state, which differs on every request.
+const pageTime = (body: string) => body.replaceAll(/\bu:\d+/g, 'u:<time>');
 
 // The reads a browser makes of A's repository `web`, under `handle`.
 const reads = (handle: string) => [
@@ -82,7 +89,7 @@ const pages = (handle: string) => [
   `/${handle}/web/changes/2`,
   `/${handle}/web/settings`,
   `/${handle}/settings/members`,
-  `/${handle}/settings`,
+  `/${handle}/settings/general`,
 ];
 
 const under = (path: string, from: string, to: string) =>
@@ -118,9 +125,14 @@ async function bodies(jar: CookieJar, paths: string[]) {
   return out;
 }
 
-// A refusal's `error` code.
+// A refusal's `error` code, or the whole body when it is not JSON.
 async function errorOf(res: Response): Promise<string> {
-  return (JSON.parse(await res.text()) as { error: string }).error;
+  const body = await res.text();
+  try {
+    return (JSON.parse(body) as { error: string }).error;
+  } catch {
+    return body;
+  }
 }
 
 async function withSql<T>(run: (sql: postgres.Sql) => Promise<T>): Promise<T> {
@@ -361,6 +373,35 @@ describe('after the rename', () => {
     ]);
   });
 
+  test('a path that holds the old handle and encoded characters keeps them in the redirect', async () => {
+    // In a repository of its own, moved in after the check above that no
+    // handle is stored: a path that holds one is stored with the file.
+    await migrateRepo(dev, aliceKey, second, 'odd', [
+      { [decodeURIComponent(oddPath)]: odd },
+    ]);
+    // Only the handle segment changes. The old handle later in the path and
+    // the encoded characters stay as the browser sent them.
+    for (const [path, location] of [
+      [`/api/raw/${first}/odd/${oddPath}`, `/api/raw/${second}/odd/${oddPath}`],
+      [`/${first}/odd/tree/${oddPath}`, `/${second}/odd/tree/${oddPath}`],
+    ] as const) {
+      const res = await alice.fetch(path, { headers: { accept: 'text/html' } });
+      await res.arrayBuffer();
+      expect([path, res.status, res.headers.get('location')]).toEqual([
+        path,
+        308,
+        location,
+      ]);
+    }
+    const raw = await alice.follow(`/api/raw/${first}/odd/${oddPath}`);
+    expect([raw.status, await raw.text()]).toEqual([200, odd]);
+    const page = await alice.follow(`/${first}/odd/tree/${oddPath}`, {
+      headers: { accept: 'text/html' },
+    });
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain('export const odd');
+  });
+
   test('a page under the old handle redirects a member on a full page load', async () => {
     for (const path of pages(first)) {
       const res = await alice.fetch(path, { headers: { accept: 'text/html' } });
@@ -397,7 +438,8 @@ describe('after the rename', () => {
         ]);
         if (who !== 'signed out') expect(old.body).toBe(text(NOT_FOUND));
       }
-      // A page names its own URL, so only what is not the URL can match.
+      // A page names its own URL and the time it was made, so the bodies
+      // match once each handle and the time are replaced.
       for (const path of pages(first)) {
         const old = await jar.fetch(path, { headers: { accept: 'text/html' } });
         const none = await jar.fetch(under(path, first, never), {
@@ -410,8 +452,17 @@ describe('after the rename', () => {
           none.headers.get('location'),
         ]);
         expect(old.status).not.toBe(308);
-        expect(await old.text()).not.toContain(second);
-        await none.arrayBuffer();
+        const oldBody = await old.text();
+        expect(oldBody).not.toContain(second);
+        expect([
+          who,
+          path,
+          pageTime(oldBody.replaceAll(first, '<handle>')),
+        ]).toEqual([
+          who,
+          path,
+          pageTime((await none.text()).replaceAll(never, '<handle>')),
+        ]);
       }
     }
   });
@@ -537,6 +588,56 @@ describe('a retired handle', () => {
     }
     expect(await tenantIdOf(dev, current)).toBe(orgId);
   });
+
+  test('a rename to the handle an organization is leaving at that moment is refused', async () => {
+    // Bob's rename either meets the handle still current, or waits on
+    // Alice's write to it and then reads the handle she retired.
+    for (let i = 0; i < 20; i++) {
+      const leaving = current;
+      const next = `away-${randomHex(6)}`;
+      const [renamed, taken] = await Promise.all([
+        rename(alice, leaving, next),
+        rename(bob, bobOrg, leaving),
+      ]);
+      await renamed.arrayBuffer();
+      expect([
+        leaving,
+        renamed.status,
+        taken.status,
+        await errorOf(taken),
+      ]).toEqual([leaving, 200, 409, 'handle_taken']);
+      current = next;
+      const both = await withSql(
+        (sql) => sql`
+          select organization.handle from organization
+          join retired_handle on retired_handle.handle = organization.handle`
+      );
+      expect([leaving, [...both]]).toEqual([leaving, []]);
+    }
+    expect(await tenantIdOf(dev, current)).toBe(orgId);
+    expect(await tenantIdOf(dev, bobOrg)).not.toBe(orgId);
+  });
+
+  test('of two organizations swapping handles at once, both are refused and nothing changes', async () => {
+    // Each wants the handle the other has. When both writes reach the unique
+    // index together, Postgres ends one of them as a deadlock.
+    const bobId = await tenantIdOf(dev, bobOrg);
+    for (let i = 0; i < 20; i++) {
+      const [mine, theirs] = await Promise.all([
+        rename(alice, current, bobOrg),
+        rename(bob, bobOrg, current),
+      ]);
+      expect([
+        i,
+        mine.status,
+        await errorOf(mine),
+        theirs.status,
+        await errorOf(theirs),
+      ]).toEqual([i, 409, 'handle_taken', 409, 'handle_taken']);
+    }
+    expect(await tenantIdOf(dev, current)).toBe(orgId);
+    expect(await tenantIdOf(dev, bobOrg)).toBe(bobId);
+  });
 });
 
 describe('machine routes', () => {
@@ -565,6 +666,114 @@ describe('machine routes', () => {
     expect(
       (await bodies(alice, [`/api/raw/${current}/api/src/api.ts`]))[0]?.slice(1)
     ).toEqual([200, "export const api = 'one';\n"]);
+  });
+
+  test('a repository named settings keeps its short address', async () => {
+    await migrateRepo(dev, aliceKey, current, 'settings', [
+      { 'README.md': 'settings\n' },
+    ]);
+    expect(
+      (
+        await setMember(alice, current, 'carol@hub.test', [
+          ...readAll,
+          { repo: 'settings', scopes: ['read'], paths: ['**'] },
+        ])
+      ).status
+    ).toBe(204);
+    // As before the organization had a settings page: the repository's
+    // address opens its files.
+    const res = await carol.fetch(`/${current}/settings`, {
+      headers: { accept: 'text/html' },
+    });
+    await res.arrayBuffer();
+    expect([res.status, res.headers.get('location')]).toEqual([
+      307,
+      `/${current}/settings/tree`,
+    ]);
+    const tree = await carol.follow(`/${current}/settings`, {
+      headers: { accept: 'text/html' },
+    });
+    expect(tree.status).toBe(200);
+    expect(await tree.text()).toContain('README.md');
+  });
+
+  test('a migration that is running when the handle changes fails at its next step, and runs again under the new handle', async () => {
+    const leaving = current;
+    const next = `moved-${randomHex(6)}`;
+    const name = 'src/moving';
+    const source = await sourceRepo(aliceKey, name, [
+      {
+        'src/m1.ts': 'export const m = 1;\n',
+        'src/m2.ts': 'export const m = 2;\n',
+        'src/m3.ts': 'export const m = 3;\n',
+      },
+    ]);
+    // The body of the hub's last answer, to compare a refusal byte for byte.
+    let last = '';
+    const hub = new HubClient(dev.base, aliceKey, async (request) => {
+      const res = await fetch(request);
+      last = await res.clone().text();
+      return res;
+    });
+    const read = await readSource(source, aliceKey, name);
+
+    const { tenant, handle } = await hub.resolve(leaving);
+    const target = { org: handle, tenant, repo: 'moving' };
+    const service = await hub.prepare(target, {
+      server: source.url,
+      repo: name,
+    });
+    const migration = hub.migration(
+      target,
+      await hub.issue(target, service),
+      service
+    );
+    const consent = read.consent(aliceKey, { service, tenant, repo: 'moving' });
+    const begun = await migration.begin(consent, read.evidence);
+    expect(begun.missing).toBe(begun.files);
+    expect(
+      await transferTo(read, aliceKey, migration, consent, { limit: 1 })
+    ).toEqual({ stored: 1, present: 0, remaining: begun.files - 1 });
+
+    const res = await rename(alice, leaving, next);
+    expect(res.status).toBe(200);
+    await res.arrayBuffer();
+    current = next;
+
+    // The next step names the old handle, which only resolve follows.
+    const refused = await migration.missing().then(
+      () => null,
+      (error: unknown) => error
+    );
+    if (!(refused instanceof HubRefusal)) throw refused;
+    expect([refused.status, last]).toEqual([404, NOT_FOUND]);
+
+    // Run again, as `thaddeus hub migrate` does: resolve the handle typed,
+    // then every step under the one it answers.
+    expect(await hub.resolve(leaving)).toEqual({ tenant, handle: next });
+    const again = { org: next, tenant, repo: 'moving' };
+    const service2 = await hub.prepare(again, {
+      server: source.url,
+      repo: name,
+    });
+    const rerun = hub.migration(
+      again,
+      await hub.issue(again, service2),
+      service2
+    );
+    const consent2 = read.consent(aliceKey, {
+      service: service2,
+      tenant,
+      repo: 'moving',
+    });
+    const resumed = await rerun.begin(consent2, read.evidence);
+    expect(resumed.files - resumed.missing).toBe(1);
+    await transferTo(read, aliceKey, rerun, consent2);
+    await rerun.verify();
+    await rerun.cutover(await read.latest());
+    expect(
+      (await bodies(alice, [`/api/raw/${next}/moving/src/m2.ts`]))[0]?.slice(1)
+    ).toEqual([200, 'export const m = 2;\n']);
   });
 
   test('prepare under a retired handle gets the shared 404', async () => {

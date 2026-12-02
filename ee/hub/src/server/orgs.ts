@@ -287,16 +287,18 @@ export async function membership(
 }
 
 /**
- * The current handle of the organization that used to have `handle`, if the
- * user is a member of it, otherwise null. Only a member learns where an
- * organization went: to anyone else an old handle is one that never existed.
+ * The tenant ID and current handle of the organization that used to have
+ * `handle`, if the user is a member of it, otherwise null. Both come from one
+ * row, so a rename in between cannot split them. Only a member learns where
+ * an organization went: to anyone else an old handle is one that never
+ * existed.
  */
 export async function movedTo(
   handle: string,
   userId: string
-): Promise<string | null> {
+): Promise<Pick<Org, 'id' | 'handle'> | null> {
   const [row] = await db()
-    .select({ handle: organizations.handle })
+    .select({ id: organizations.id, handle: organizations.handle })
     .from(retiredHandles)
     .innerJoin(organizations, eq(organizations.id, retiredHandles.orgId))
     .innerJoin(
@@ -304,14 +306,17 @@ export async function movedTo(
       and(eq(members.orgId, retiredHandles.orgId), eq(members.userId, userId))
     )
     .where(eq(retiredHandles.handle, handle));
-  return row?.handle ?? null;
+  return row ?? null;
 }
 
 /**
  * The user's membership by the handle in a browser's URL. When no
  * organization has that handle now but one of the user's used to, this
  * throws OrgMoved with the current handle, so the request can be sent
- * there. A current handle costs one query, as with membership.
+ * there. A member under a current handle costs one query, as with
+ * membership. A signed-in non-member costs a second one whatever the
+ * handle, so the count does not tell a retired handle from one that never
+ * existed.
  */
 export async function membershipOrMoved(
   handle: string,
@@ -320,7 +325,7 @@ export async function membershipOrMoved(
   const mine = await membership(handle, userId);
   if (mine !== null) return mine;
   const moved = await movedTo(handle, userId);
-  if (moved !== null) throw new OrgMoved(moved);
+  if (moved !== null) throw new OrgMoved(moved.handle);
   return null;
 }
 
@@ -389,8 +394,8 @@ export async function createOrg(
   // Any failure here, refused or thrown, removes the rows again, so the
   // handle is free to try once more, and the next try draws a new ID. A try
   // whose answer was lost on the way back may have created its tenant all
-  // the same; that tenant object stays behind, empty, and nothing points at
-  // it.
+  // the same; that tenant object stays behind with only its first policy,
+  // and nothing points at it.
   let outcome: Awaited<ReturnType<ReturnType<typeof tenantOf>['createTenant']>>;
   try {
     outcome = await tenantOf(hubEnv(), id).createTenant(
@@ -470,7 +475,11 @@ export async function renameOrg(
       await tx.insert(retiredHandles).values({ handle: locked.handle, orgId });
     });
   } catch (error) {
-    if (pgCode(error) === '23505') throw handleTaken(next);
+    // 23505: another organization has the handle. 40P01: two organizations
+    // swapping handles at once deadlock on the unique index, and Postgres
+    // ends one of them; each wanted the handle the other has.
+    const code = pgCode(error);
+    if (code === '23505' || code === '40P01') throw handleTaken(next);
     throw error;
   }
   return next;

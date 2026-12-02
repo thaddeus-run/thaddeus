@@ -234,9 +234,8 @@ export async function resolveForMachine(
   const mine = await membership(handle, userId);
   if (mine !== null) return record({ tenant: mine.id, handle: mine.org });
   const moved = await movedTo(handle, userId);
-  const now = moved === null ? null : await findOrg(moved);
-  if (now === null) throw new HubError(404, 'not_found', 'not found');
-  return record({ tenant: now.id, handle: now.handle });
+  if (moved === null) throw new HubError(404, 'not_found', 'not found');
+  return record({ tenant: moved.id, handle: moved.handle });
 }
 
 /** Runs one machine route and turns a HubError into its response. */

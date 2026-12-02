@@ -4,7 +4,7 @@ import { type FormEvent, type ReactNode, useState } from 'react';
 import { getOrgSettings } from '@/server/fns';
 
 // An organization's own settings, for its admins: its handle, and a new one.
-export const Route = createFileRoute('/_app/$org/settings/')({
+export const Route = createFileRoute('/_app/$org/settings/general')({
   head: () => ({ meta: [{ title: 'Organization settings · ThadHub' }] }),
   loader: ({ params }) => getOrgSettings({ data: params.org }),
   component: OrgSettings,
@@ -31,7 +31,7 @@ function OrgSettings(): ReactNode {
     if (res.ok && body.handle !== undefined) {
       setError(null);
       await router.navigate({
-        to: '/$org/settings',
+        to: '/$org/settings/general',
         params: { org: body.handle },
       });
       return;
@@ -63,7 +63,7 @@ function OrgSettings(): ReactNode {
           id="handle"
           data-testid="rename-handle"
           required
-          pattern="[a-z0-9][a-z0-9-]{0,38}"
+          pattern="[a-z0-9][a-z0-9\-]{0,38}"
           value={handle}
           onChange={(e) => setHandle(e.target.value)}
           className="border-rule bg-surface focus:border-accent border px-3 py-2 outline-none"
