@@ -44,7 +44,9 @@ import { changedPaths, type Entry } from './history';
 import {
   type FileFacts,
   fileFacts,
+  PATCH_EDIT_BUDGET,
   patchFromFacts,
+  patchWork,
   type StoredFilePatch,
   storedPatchFor,
 } from './patch';
@@ -190,9 +192,6 @@ export interface MigratorOptions {
   // The plaintext bytes after which a patches slice ends; PATCH_BYTES
   // unless a test sets a smaller budget.
   readonly patchBytes?: number;
-  // The milliseconds of `now` after which a patches slice ends;
-  // PATCH_SLICE_MS unless a test sets another.
-  readonly patchSliceMs?: number;
 }
 
 interface StoredContent {
@@ -305,18 +304,23 @@ interface BuiltPatch {
   readonly patch: StoredFilePatch;
   readonly before: number | null;
   readonly after: number | null;
+  // What diffing the pair may cost (`patchWork`), or 0 when its facts
+  // settled the patch without a diff.
+  readonly work: number;
 }
 
 // One pair's header and what is sealed: the header line, then the text.
 interface PlainPatch {
   readonly header: PatchHeader;
   readonly plaintext: Uint8Array;
+  readonly work: number;
 }
 
 // One pair's header and its sealed plaintext.
 interface SealedPatch {
   readonly header: PatchHeader;
   readonly sealed: SealedContent;
+  readonly work: number;
 }
 
 // A consent with its evidence loaded and checked, for `export`.
@@ -386,13 +390,6 @@ export const PATCH_FILES = 200;
  * most this plus one pair's two files.
  */
 export const PATCH_BYTES: number = 64 * 1024 * 1024;
-
-/**
- * The milliseconds after which a `patches` slice ends. A slice builds at
- * least one pair, so it runs for at most this plus one pair, which
- * PATCH_EDIT_BUDGET bounds.
- */
-export const PATCH_SLICE_MS = 1_000;
 
 const repoKey = (repo: string): string => digest('thaddeus.migrate.name', repo);
 const fileKey = (f: FileRef): string => `${f.path}\0${f.contentId}`;
@@ -520,7 +517,6 @@ export class Migrator {
   readonly #now: () => number;
   readonly #verifyBytes: number;
   readonly #patchBytes: number;
-  readonly #patchSliceMs: number;
   readonly #locks = new Map<string, Promise<unknown>>();
 
   constructor(options: MigratorOptions) {
@@ -533,7 +529,6 @@ export class Migrator {
     this.#now = options.now ?? Date.now;
     this.#verifyBytes = options.verifyBytes ?? VERIFY_BYTES;
     this.#patchBytes = options.patchBytes ?? PATCH_BYTES;
-    this.#patchSliceMs = options.patchSliceMs ?? PATCH_SLICE_MS;
   }
 
   /** The DID of the service this migrator writes for. */
@@ -812,8 +807,8 @@ export class Migrator {
    * patch text; every other change stores a sealed header that says what
    * it is. The cursor is stored after every pair. A slice
    * ends after `limit` pairs (at most PATCH_FILES), once it has opened
-   * PATCH_BYTES of plaintext or once PATCH_SLICE_MS have passed, and builds
-   * at least one. Refuses with `incomplete` at the first file that is not
+   * PATCH_BYTES of plaintext or once the pairs it diffed add up to
+   * PATCH_EDIT_BUDGET of work (`patchWork`), and builds at least one. Refuses with `incomplete` at the first file that is not
    * sealed yet, keeping the patches built before it. Both authorizations
    * must cover the whole repository and be the migrating owner's.
    */
@@ -1879,7 +1874,9 @@ export class Migrator {
   // each version oldest first, each changed path sorted), and stores the
   // cursor after every pair, so a slice that is stopped part way keeps what
   // it built. It ends once it has built `limit`, opened the byte budget of
-  // plaintext or run the time budget, and builds at least one. A side that
+  // plaintext or diffed PATCH_EDIT_BUDGET of work, and builds at least one.
+  // The work is counted from line counts, not read from the clock: a
+  // Worker's clock moves only on I/O, and diffing does none. A side that
   // is not sealed yet ends the slice with `incomplete`. Where a slice ends
   // changes no patch. Returns the cursor it ends on.
   async #patchSlice(
@@ -1895,9 +1892,9 @@ export class Migrator {
     const save = (next: PatchCursor): Promise<void> =>
       this.#backend.put(patchCursorKey(base, consentId), encodeRecord(next));
     let cursor = await this.#patchCursor(base, prefix, meta, consentId);
-    const started = this.#now();
     let built = 0;
     let opened = 0;
+    let work = 0;
     let ended = false;
     while (!ended && cursor.built < cursor.total) {
       const view = meta.views[cursor.view];
@@ -1962,10 +1959,11 @@ export class Migrator {
         await save(cursor);
         built += 1;
         opened += (header.before ?? 0) + (header.after ?? 0);
+        work += made.work;
         if (
           built >= limit ||
           opened >= this.#patchBytes ||
-          this.#now() - started >= this.#patchSliceMs
+          work >= PATCH_EDIT_BUDGET
         ) {
           ended = true;
           break;
@@ -2002,6 +2000,7 @@ export class Migrator {
     return {
       header: plain.header,
       sealed: await this.#custody.seal(auth.edit, change.path, plain.plaintext),
+      work: plain.work,
     };
   }
 
@@ -2034,7 +2033,7 @@ export class Migrator {
     const plaintext = new Uint8Array(head.length + size);
     plaintext.set(head);
     new TextEncoder().encodeInto(text, plaintext.subarray(head.length));
-    return { header, plaintext };
+    return { header, plaintext, work: built.work };
   }
 
   // Works out one change's patch, opening as little as it can. Each side's
@@ -2065,9 +2064,13 @@ export class Migrator {
     if (before === undefined || after === undefined) return undefined;
     const sizes = { before: before?.size ?? null, after: after?.size ?? null };
     const known = patchFromFacts(change.path, before, after);
-    if (known !== null) return { patch: known, ...sizes };
+    if (known !== null) return { patch: known, ...sizes, work: 0 };
     const patch = await this.#diffSides(tenant, repo, read, change);
-    return patch === undefined ? undefined : { patch, ...sizes };
+    if (patch === undefined) return undefined;
+    // Both sides are text files here: patchFromFacts settles an added,
+    // deleted or binary one.
+    const work = patchWork(before?.lines ?? 0, after?.lines ?? 0);
+    return { patch, ...sizes, work };
   }
 
   // Opens both sides of a change within the text bounds and works out its

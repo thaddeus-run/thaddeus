@@ -13,7 +13,6 @@ import {
   PATCH_EDIT_BUDGET,
   PATCH_FILES,
   PATCH_MAX_EDIT_LENGTH,
-  PATCH_SLICE_MS,
   PATCH_TEXT_BYTES,
   PATCH_TEXT_LINES,
   patchFor,
@@ -23,7 +22,7 @@ import {
   wholeFilePatch,
 } from '../src';
 import { digest, pad, utf8 } from '../src/codec';
-import { patchFromFacts, storedPatchFor } from '../src/patch';
+import { patchFromFacts, patchWork, storedPatchFor } from '../src/patch';
 import {
   audited,
   Author,
@@ -326,7 +325,6 @@ describe('patchFor', () => {
     expect(PATCH_EDIT_BUDGET).toBe(200_000_000);
     expect(PATCH_FILES).toBe(200);
     expect(PATCH_BYTES).toBe(64 * 1024 * 1024);
-    expect(PATCH_SLICE_MS).toBe(1_000);
     expect(PATCH_TEXT_BYTES).toBe(4 * 1024 * 1024);
     expect(PATCH_TEXT_LINES).toBe(200_000);
   });
@@ -609,29 +607,25 @@ describe('patches built during migration', () => {
     expect(await audited(after, 'plaintext.read')).toBe(OPENS);
   });
 
-  test('a patches slice ends after its byte or time budget, builds at least one pair, and changes no patch', async () => {
+  test('a patches slice ends after its byte budget, builds at least one pair, and changes no patch', async () => {
     const { owner, s, source, token, st } = await begun();
     await transfer(source, owner, s.migrator, st.edit, token);
-    const budgeted = (budget: { patchBytes?: number; patchSliceMs?: number }) =>
-      new Migrator({
-        authority: s.authority,
-        custody: s.custody,
-        backend: s.backend,
-        now: s.clock.now,
-        ...budget,
-      });
-    // A one-byte budget, then a zero-millisecond one: one pair a slice.
-    const bytes = budgeted({ patchBytes: 1 });
-    const time = budgeted({ patchSliceMs: 0 });
+    // A one-byte budget: one pair a slice.
+    const bytes = new Migrator({
+      authority: s.authority,
+      custody: s.custody,
+      backend: s.backend,
+      now: s.clock.now,
+      patchBytes: 1,
+    });
     for (let built = 1; built < PAIRS; built++) {
-      const slice = built <= 6 ? bytes : time;
-      expect(await slice.patches(st.read, st.edit, 200)).toEqual({
+      expect(await bytes.patches(st.read, st.edit, 200)).toEqual({
         done: false,
         built,
         total: PAIRS,
       });
     }
-    expect(await time.patches(st.read, st.edit, 200)).toEqual({
+    expect(await bytes.patches(st.read, st.edit, 200)).toEqual({
       done: true,
       built: PAIRS,
       total: PAIRS,
@@ -646,6 +640,66 @@ describe('patches built during migration', () => {
       whole: 8,
       binary: 3,
     });
+  });
+
+  test('a patches slice ends once the pairs it diffed reach the work budget, whatever the clock says', async () => {
+    // Three files of 40,000 lines, then a version that changes one line of
+    // each. A side of 40,000 lines gets an edit cap of 2,500, so diffing one
+    // such pair costs the whole budget.
+    expect(patchWork(40_000, 40_000)).toBe(PATCH_EDIT_BUDGET);
+    const owner = Identity.create();
+    const server = keyless();
+    const heavy = await Author.create(server, owner, 'acme/heavy');
+    const names = ['a.log', 'b.log', 'c.log'];
+    await heavy.publish(
+      Object.fromEntries(names.map((name) => [name, lines(40_000)]))
+    );
+    await heavy.publish(
+      Object.fromEntries(
+        names.map((name) => [
+          name,
+          lines(40_000).replace('line 20000\n', 'changed\n'),
+        ])
+      )
+    );
+    const total = 2 * names.length;
+
+    // Each slice runs under its own clock: one that never moves, as a
+    // Worker's does while it only computes, and one that jumps an hour on
+    // every read. Neither changes where a slice ends.
+    for (const step of [0, 60 * 60 * 1000]) {
+      const s = await service();
+      await tenant(s, 'acme', [{ who: owner, repos: ['heavy'] }]);
+      const source = await readSource(server, owner, 'acme/heavy');
+      const token = source.consent(owner, {
+        service: s.authority.did,
+        tenant: 'acme',
+        repo: 'heavy',
+      });
+      const st = await steps(s, owner, 'acme', 'heavy');
+      await s.migrator.begin(st.edit, token, source.evidence);
+      await transfer(source, owner, s.migrator, st.edit, token);
+      let at = s.clock.now();
+      const clocked = new Migrator({
+        authority: s.authority,
+        custody: s.custody,
+        backend: s.backend,
+        now: () => (at += step),
+      });
+      const built: number[] = [];
+      for (;;) {
+        const progress = await clocked.patches(st.read, st.edit, PATCH_FILES);
+        built.push(progress.built);
+        if (progress.done) break;
+      }
+      // The three added files cost nothing to diff, so the first slice
+      // builds them and the first change; each change after that ends a
+      // slice of its own.
+      expect(built).toEqual([4, 5, 6]);
+      expect(built.at(-1)).toBe(total);
+      // Both sides of each change were opened and diffed.
+      expect(await audited(s, 'plaintext.read')).toBe(2 * names.length);
+    }
   });
 
   test('a slice stopped part way keeps every pair it finished', async () => {

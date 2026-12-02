@@ -345,17 +345,16 @@ describe('thaddeus hub migrate', () => {
 
     expect(result.err).toEqual([]);
     expect(result.code).toBe(0);
-    // A patches slice ends after a second, so a slow machine may print
-    // more than one line for it.
-    const patchLines = result.out.filter((l) => l.startsWith('built '));
-    expect(patchLines.at(-1)).toBe('built 150 of 150 patches');
-    expect(result.out.filter((l) => !l.startsWith('built '))).toEqual([
+    // A patches slice ends on its pair count, bytes and diff work, never
+    // on the clock, so 150 small pairs are one slice on any machine.
+    expect(result.out).toEqual([
       `reading me/big from ${KEYLESS}`,
       'opened the migration into acme/web',
       'sent evidence part 1 of 1',
       'checked the evidence of 150 files',
       'uploaded 100 of 150 files',
       'uploaded 150 of 150 files',
+      'built 150 of 150 patches',
       'verified 150 of 150 files',
       'migrated 150 files, cut over at version 2',
     ]);

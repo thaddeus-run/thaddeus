@@ -14,7 +14,9 @@ export const PATCH_MAX_EDIT_LENGTH = 4_000;
  * both sides times the edits it tries, so a larger file gets a lower cap:
  * `min(PATCH_MAX_EDIT_LENGTH, floor(PATCH_EDIT_BUDGET / lines))`. The cap
  * depends on the file alone, never on the clock, so every machine builds
- * the same patch. On the KVM host no file took more than about 1.6 s.
+ * the same patch. On the KVM host no file took more than about 1.6 s. A
+ * `patches` slice also ends once the pairs it diffed add up to this much
+ * work (see `patchWork`).
  */
 export const PATCH_EDIT_BUDGET = 200_000_000;
 
@@ -193,10 +195,7 @@ export function storedPatchFor(
   };
   const oldLines = oldFacts.lines;
   const newLines = newFacts.lines;
-  const cap = Math.min(
-    PATCH_MAX_EDIT_LENGTH,
-    Math.floor(PATCH_EDIT_BUDGET / Math.max(1, oldLines + newLines))
-  );
+  const cap = editCap(oldLines, newLines);
   const old = decoder.decode(before);
   const now = decoder.decode(after);
   if (leastEdits(old, oldLines, now, newLines) > cap) return whole;
@@ -214,6 +213,28 @@ export function storedPatchFor(
       fileHeader(path, true, true, patch.hunks.length > 0) +
       hunksText(patch.hunks),
   };
+}
+
+// The most edits jsdiff looks for in a change of these line counts: fewer
+// for a larger file, so the lines times the edits stay within
+// PATCH_EDIT_BUDGET.
+function editCap(oldLines: number, newLines: number): number {
+  return Math.min(
+    PATCH_MAX_EDIT_LENGTH,
+    Math.floor(PATCH_EDIT_BUDGET / Math.max(1, oldLines + newLines))
+  );
+}
+
+/**
+ * The most work diffing a modified text file of these line counts may cost,
+ * in the units of PATCH_EDIT_BUDGET: the lines of both sides times the edit
+ * cap they get. It depends on the line counts alone, so a `patches` slice
+ * that adds it up ends at the same pair on every machine, whatever its
+ * clock says. A Worker's clock moves only on I/O, so a time budget there
+ * may never end a slice of pairs that do no I/O while they are diffed.
+ */
+export function patchWork(oldLines: number, newLines: number): number {
+  return Math.max(1, oldLines + newLines) * editCap(oldLines, newLines);
 }
 
 /**
