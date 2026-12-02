@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 import { withHandles } from '../src/server/orgs';
 
@@ -130,4 +132,37 @@ test('a message that matches no template names only tenant IDs of the `org-` for
   ).toBe(`${did} met acme and another organization in key`);
   const plain = 'the content does not belong to web:src/a.ts in this tenant';
   expect(withHandles(plain, [key, inco])).toBe(plain);
+});
+
+// withHandles knows each refusal by its exact words. If the authority, the
+// migrator or the tenant object rewords one, its pattern stops matching and a
+// legacy tenant ID passes through the fallback unchanged. This reads the
+// sources for the words each pattern expects, so a reworded message fails
+// here and whoever changes it updates withHandles too.
+test('the sources still word each refusal as withHandles expects', () => {
+  const repo = join(import.meta.dir, '../../..');
+  const source = (path: string): string =>
+    readFileSync(join(repo, path), 'utf8');
+  const authority = source('packages/authority/src/authority.ts');
+  const migrator = source('packages/migrate/src/migrator.ts');
+  const tenantObject = source('ee/hub/src/trusted/tenant-object.ts');
+  for (const words of [
+    '`no tenant named ${tenant}`',
+    '`${tenant} already exists`',
+    '`${change.admin} does not administer ${change.tenant}`',
+    '`${request.principal} holds nothing in ${request.tenant}`',
+    '`${did} holds nothing in ${policy.tenant}`',
+    '`the credential is for ${claims.tenant}, not ${checked.tenant}`',
+  ]) {
+    expect(authority).toContain(words);
+  }
+  for (const words of [
+    '`the consent is for ${consent.tenant}/${consent.repo}, not ${tenant}/${repo}`',
+    '`the record at ${key} does not decode`',
+  ]) {
+    expect(migrator).toContain(words);
+  }
+  expect(tenantObject).toContain(
+    '`this object serves ${this.#tenant}, not ${tenant}`'
+  );
 });

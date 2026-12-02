@@ -416,8 +416,10 @@ export async function createOrg(
       );
     }
     // The rows are gone, so the browser's route cannot look this
-    // organization up to name it by handle; name it here.
-    throw new TrustedError(
+    // organization up to name it by handle; name it here. A HubError, so
+    // the route sends this message as it is and does not rewrite it again.
+    throw new HubError(
+      500,
       outcome.code,
       withHandles(outcome.message, [{ id, handle }])
     );
