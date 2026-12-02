@@ -1,6 +1,6 @@
 {
   "name": "@thaddeus.run/migrate",
-  "version": "0.1.12-alpha",
+  "version": "0.1.13-alpha",
   "description": "Owner-authorized migration of keyless encrypted repositories into trusted-service storage, with preserved signed evidence, resumable import, verification before cutover, rollback and export.",
   "keywords": [
     "evidence",
