@@ -638,55 +638,69 @@ after the other, just before the full-size runs.
 ## Change page at 1M and 10M lines
 
 Machine: the KVM host (AMD EPYC-Rome, 4 cores, 7.7 GB of RAM, no swap). Other
-sessions used 3.8 to 4.1 GB, and `free -m` showed 3,681 to 3,907 MB available
-when each run started. Runs on 2026-12-02 between 09:47 and 11:03 UTC.
+sessions used about 4 GB, and `free -m` showed 3,326, 3,464 and 3,003 MB
+available when the three runs below started. Runs on 2026-12-02 between 14:13
+and 17:18 UTC.
 
-Code: `feature/thadhub-viewer` at `04c7d0a`, committed. The first three runs
-below ran at `6925d51`, `5816173` and `7309e7b`, earlier versions of `04c7d0a`
-that are no longer on the branch; they differ from it only in
-`ee/hub/test/perf/measure.ts` (the memory readings, the handling of a part that
-does not show, the tree fallback). Nothing under `ee/hub` changed during a run
-except `ee/hub/dist`, which a production run builds, and `ee/hub/.alchemy`.
+Code: `feature/thadhub-viewer` at `e6a8fd5`, committed: the windowed change view
+(`34851a0` and `e6a8fd5`, described below). Nothing under `ee/hub` changed
+during a run except `ee/hub/dist`, which a production run builds, and
+`ee/hub/.alchemy`.
 
-Commands, from `ee/hub`, each wrapped by a script that wrote `free -m` and the
-resident memory of every process under the run every 5 s:
+Commands, from `ee/hub`, each wrapped by a script that wrote `free -m`, the
+resident memory of every process under the run and the renderer's VmHWM every 5
+s:
 
 ```bash
 PERF_FILES=1000 PERF_BUILD=prod PERF_ONLY=change PERF_CHANGE_LINES=1000000 \
   bun test/perf/measure.ts
 PERF_FILES=3000 PERF_BUILD=prod PERF_ONLY=change PERF_CHANGE_LINES=10000000 \
-  PERF_SEED_LINES=2500 bun test/perf/measure.ts
+  PERF_SEED_LINES=2000 bun test/perf/measure.ts
 ```
 
 The check of what the hub serves passed in every run
-(`/assets/index-DbCrhufO.js`, React `bundleType` 0).
+(`/assets/index-Bvedqntn.js`, React `bundleType` 0).
+
+### The view these runs measured
+
+- CodeView holds a window of consecutive files of the change, at most 300,000
+  lines (`WINDOW_LINES`, a file's header counted as 3), apart from files on
+  screen. At 20 px a line that is at most 6M px even in the stacked layout, half
+  the 12M px past which Pierre's CodeView pages its scroller.
+- Near the end of the window the next files show, at most 100,000 lines a step;
+  files above the screen past the budget go in the same change, and what is on
+  screen stays where it was. Near the top, the part before the window is read
+  again and its files go above. A file opened from the tree outside the window
+  starts a new window at that file.
+- The status line names the window, for example `files 120 to 193 of 200`.
+- A part that arrives while the reader is at the end is now drawn without a
+  scroll. Pierre 1.6.4's `addItems` skipped drawing when new items started below
+  the range it last drew, a range clamped to the height of the items it held
+  even when the screen reached into the footer: in a probe on the old view the
+  range ended at 40,092 px, the screen at 40,708 px, and the first added file
+  started at 40,100 px. The view now asks CodeView to draw again after each add.
 
 ### Which run took which path
 
-- **1M lines, the real path.** A 1,000-file repository whose version 2 rewrites
-  all 1,250 lines of 400 files: 1,000,000 patch lines. It went from the
+- **1M lines, the real path, 2 runs.** A 1,000-file repository whose version 2
+  rewrites all 1,250 lines of 400 files: 1,000,000 patch lines. It went from the
   in-process keyless server through the calls `thaddeus hub migrate` makes,
   including the patches step, which diffed each file with jsdiff and stored its
-  text. The migration took 151.1 s and 147.6 s, 118.2 s and 116.4 s of it in
+  text. The migration took 144.5 s and 144.6 s, 113.8 s and 113.4 s of it in
   `patches`. The page data cut the change into 4 parts: 3 files, then 186, then
   two more for the other 211.
-- **10M lines, seeded.** A 3,000-file repository whose version 2 changes 10
-  lines in each of 2,000 files went through the same real path (35.2 s and 33.9
-  s). Then the test hook `/__test/seed-patches/:org` replaced each of the 2,000
-  stored patches with `patchFor` of 2,500 generated lines on each side, every
-  line changed: 5,000 patch lines a file, 10,000,000 in all. Each patch was
-  sealed under its path through key custody with its size record, as the patches
-  step seals one, in 40 calls of 50 files (38.4 s and 37.6 s). Only the keyless
-  source and the upload of 10M lines of text were skipped. A seeded line reads
-  `export const seed_17 = 2517; // changing/c42.ts`. The page data cut the
-  change into 33 parts: 1 file, then 64, then 31 more.
-
-The 1M change's lines carry no comment, unlike #253's change: 400 files of 1,250
-lines with the 23-byte comment are 29.4 MB a version, and the keyless server
-refused the rewrite's push, which also carries the first version, with
-`quota_batch_too_large` (its fixed 64 MiB limit). Without the comment a version
-is 17.4 MB and the push goes through. A changed line reads
-`export const value_42_17 = 2017;`.
+- **10M lines, seeded, 1 run.** A 3,000-file repository whose version 2 changes
+  10 lines in each of 2,500 files went through the same real path (37.7 s). Then
+  the test hook `/__test/seed-patches/:org` replaced each of the 2,500 stored
+  patches with a rewrite of 2,000 generated lines on each side, every line
+  changed: 4,000 patch lines a file, 10,000,000 in all. That is within the edit
+  cap: the hook builds each patch with the patches step's own `storedPatchFor`
+  and refuses one that step would store whole, so every seeded patch took the
+  stored-text path. The hook sealed each patch under its path through key
+  custody with its size record, in calls of at most 50 files, in 1,664 s. Only
+  the keyless source and the upload of 10M lines of text were skipped. A seeded
+  line reads `export const seed_17 = 2017; // changing/c42.ts`. The page data
+  cut the change into 32 parts: 1 file, then 80, then 30 more.
 
 ### What each load measures
 
@@ -697,147 +711,94 @@ One warm-up load, then five, each from a fresh navigation:
 - `nextPart`: once the status line shows the first part's files, one wheel
   scrolls to the end of what is shown, and the time runs from that wheel event
   until the first line of the next part's first file is on screen with its
-  colours. If it is not there after 60 s, the load notes what the page held,
-  takes a screenshot, wheels 300 px further, and times the line from that wheel
-  (`afterNudge`).
+  colours. No load needed the 300 px nudge the script keeps for a part not on
+  screen after 60 s.
 
 Then one more load walks the whole change: a wheel to the end of what is shown
-whenever no file has shown for 2 s, until every file is shown, then the last
-file's last line on screen with its colours. At each step it notes the main
-thread's JS heap (CDP `Performance.getMetrics`) and the renderer's resident
-memory from `/proc`, which includes the highlighting workers. If wheels show no
-file for 2 minutes, it notes where CodeView stood and chooses the last file in
-the tree instead (the tree's search, then a click), which shows every part up to
-that file and scrolls to it.
+whenever no new file has shown for 2 s, until the view holds the last file, then
+the last file's last line on screen with its colours. At each step it notes how
+far into the change the view reaches, how many files it holds, the main thread's
+JS heap (CDP `Performance.getMetrics`) and the renderer's resident memory from
+`/proc`, which includes the highlighting workers.
 
 ### Against the targets
 
-| Target                                                | 1M lines, real path, 3 runs                                                                                                                      | 10M lines, seeded, 2 runs                                                                                                                                                   |
-| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| First changed line highlighted within 1.5 s           | Met in all 14 recorded loads. Medians 699 and 840 ms, worst 1,130 ms                                                                             | Met in all 10 loads. Medians 927 and 941 ms, worst 1,488 ms                                                                                                                 |
-| Next part highlighted within 1 s of reaching the end  | Met in 13 of 15 timed loads, 237 to 391 ms. In 2 the part was not on screen after 600 s and 60 s; in the second a 300 px wheel drew it in 142 ms | Not met. On screen in 1 of 10 timed loads (163 ms). In the other 9 it was not there after 60 s, and a 300 px wheel drew it in 145 to 215 ms                                 |
-| The whole change scrolled to its last file, tab alive | Met. The last file's last line was highlighted 2,146 and 2,481 ms after the first wheel, through all 4 parts. The renderer peaked at 824 MiB     | Not shown. Wheels stopped at 321 of 2,000 files. From the tree, 1,349 files showed, then the host ran out of memory and the hub's workerd was killed. The tab did not crash |
+| Target                                                | 1M lines, real path, 2 runs                                                                                                                     | 10M lines, seeded, 1 run                                                                                                                                        |
+| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| First changed line highlighted within 1.5 s           | Met in all 10 timed loads. Medians 533 and 622 ms, worst 972 ms                                                                                 | Met in all 5 timed loads. Median 859 ms, worst 898 ms                                                                                                           |
+| Next part highlighted within 1 s of reaching the end  | Met in all 10 timed loads, 126 to 353 ms. Medians 259 and 298 ms                                                                                | Met in all 5 timed loads, 450 to 568 ms. Median 524 ms                                                                                                          |
+| The whole change scrolled to its last file, tab alive | Met in both runs. The last file's last line was highlighted 2,870 and 3,024 ms after the first wheel, with at most 119 of 400 files in the view | Met. File 2,500 of 2,500, its last line highlighted 45,893 ms after the first wheel, after 125 wheels, with at most 74 files in the view. The tab did not crash |
 
 The loads, in ms:
 
-| Run                          | First changed line                   | Next part after the end                        | Warm-up          |
-| ---------------------------- | ------------------------------------ | ---------------------------------------------- | ---------------- |
-| 1M, run 1, `6925d51`         | 943, 751, 576, 668 and 699           | 237, 342, 349, 374 and 302                     | 1,056 and 165    |
-| 1M, run 2, `5816173`         | 748, 535, 807, 622, fifth not logged | 391, 278, 349, 251, fifth not shown in 600 s   | 953 and 190      |
-| 1M, run 3, `7309e7b`         | 655, 1,130, 766, 840 and 1,043       | 285, 308, not shown in 60 s, 320 and 261       | 1,116 and 172    |
-| 10M seeded, run 1, `7309e7b` | 927, 921, 889, 1,488 and 1,200       | not shown in 60 s four times, and 163 (fourth) | 1,121, not shown |
-| 10M seeded, run 2, `04c7d0a` | 890, 993, 893, 954 and 941           | not shown in 60 s all five times               | 901, not shown   |
+| Run               | First changed line         | Next part after the end    | Warm-up       |
+| ----------------- | -------------------------- | -------------------------- | ------------- |
+| 1M, run 1, 14:13  | 524, 533, 557, 972 and 462 | 331, 275, 259, 126 and 254 | 531 and 499   |
+| 1M, run 2, 17:14  | 779, 541, 678, 622 and 609 | 298, 253, 258, 302 and 353 | 1,025 and 133 |
+| 10M seeded, 16:43 | 898, 776, 794, 859 and 865 | 514, 526, 568, 524 and 450 | 874 and 560   |
 
-Run 2 of the 1M change was the first with a part that did not show. The script
-then waited 600 s for it and stopped there, so that run has no fifth first line
-and no walk; the 60 s limit and the notes came after it.
+In one 1M load (126 ms) and one warm-up (133 ms) the next part had finished
+downloading before the wheel; in the others the time includes waiting for the
+next part's first file over the stream.
 
-### The next part that does not show until the reader scrolls
+### Memory
 
-In each such load the next part had arrived and been added: the status line said
-`showing 189 of 400` (1M) or `showing 65 of 2000` (10M), and CodeView held that
-many files. CodeView's position was the end of the first part (scrollTop 75,181
-of 4,743,892 px at 1M, 49,981 of 3,256,492 px at 10M, 727 px high), and no line
-of the next part was drawn anywhere on the page. The screenshots show the last
-16 rows of the first part's last file at the bottom of the diff, about 310 px of
-blank space above them, and nothing below. A 300 px wheel then drew the next
-part's first line with its colours in 142 to 217 ms (17 loads). The seeded
-changes, whose first part is one file, hit it in 16 of 18 loads, counting
-warm-ups and a seeded 2M diagnostic run below; the 1M change, whose first part
-is 3 files, in 2 of 18. Why the view does not draw past the end until the next
-scroll was not established.
+The renderer's peak is its VmHWM from `/proc`, read at the end; one renderer
+served every load of a run, so the peak covers all six loads and the walk.
 
-### Where the wheel stops
+| Run       | Files in the view at the most | Renderer peak | Renderer resident during the walk | Main thread JS heap, most | Least available with the browser up | workerd, most |
+| --------- | ----------------------------- | ------------- | --------------------------------- | ------------------------- | ----------------------------------- | ------------- |
+| 1M, run 1 | 119 of 400                    | 907 MiB       | 658 to 892 MiB                    | 96 MiB                    | 1,244 MB                            | 470 MiB       |
+| 1M, run 2 | 119 of 400                    | 898 MiB       | 695 to 867 MiB                    | 84 MiB                    | 950 MB                              | 479 MiB       |
+| 10M       | 74 of 2,500                   | 1,196 MiB     | 649 to 1,131 MiB                  | 126 MiB                   | 712 MB                              | 633 MiB       |
 
-Pierre's CodeView (`@pierre/diffs` 1.6.4) keeps its scroller at most 12,000,000
-px tall and maps the change's own height onto it with a page offset. In both 10M
-runs the wheels showed files steadily, 321 files in 4.9 to 5.2 s, and then no
-more. When the walk gave up, after 2 minutes of wheels in run 2:
+At 10M the renderer's resident memory did not grow with the files shown. Every
+twelfth step of the walk, as files reached and MiB resident: 26 and 649, 260 and
+1,056, 500 and 936, 746 and 1,050, 980 and 886, 1,220 and 1,017, 1,460 and 873,
+1,701 and 1,008, 1,947 and 881, 2,193 and 1,030, 2,439 and 902. At `04c7d0a`,
+before the window, it grew about 1.6 MiB a file and reached 2,511 MiB at 1,349
+files.
 
-| Where it stood (10M, run 2)                  | px                 |
-| -------------------------------------------- | ------------------ |
-| The scroller's scrollTop                     | 11,999,890         |
-| The scroller's scrollHeight and clientHeight | 12,000,616 and 727 |
-| CodeView's page offset                       | 875,692            |
-| CodeView's own scrollTop                     | 12,875,582         |
-| CodeView's own height                        | 16,082,092         |
+In the 1M runs this script itself reached 1,911 and 2,882 MiB while it built the
+repository in its keyless server, before the hub or the browser started; run 2's
+least available memory, 202 MB, came then.
 
-The scroller was at its bottom, and the screenshot shows the end of the 321st
-file with `Loading the rest of the change…` under it. CodeView's own position
-was 3.2M px from its end, more than the two screens at which the page asks for
-the next part, so it never asked, and further wheels did not move the scroller.
-Run 1 stopped at the same 321 files and showed nothing more for 10 minutes. The
-1M change is about 10M px tall with all 400 files, under the 12M px scroller,
-which is why its walk reaches the end. The `Show the next part` button stays on
-the status line; the walk did not press it.
+### Runs that did not finish
 
-A diagnostic run on `04c7d0a` with the seeded path at 2M lines
-(`PERF_FILES=1000 PERF_CHANGE_LINES=2000000 PERF_SEED_LINES=2500`, 400 files of
-5,000 patch lines, 8 parts) stopped the same way at 326 of 400 files (CodeView's
-own scrollTop 13,075,982 of 16,332,592 px, page offset 1,076,092 px). Choosing
-the last file in the tree then showed all 400 and its first line highlighted 443
-ms after the click. Its first changed line took a median of 596 ms (worst 657),
-and the next part showed in the warm-up (152 ms) and in none of the five timed
-loads.
+- **10M at 14:17.** The host's disk filled while the patches were seeded:
+  workerd logged `No space left on device (os error 28)` at 14:35:55, a seeding
+  request then timed out, and no page loaded. The test runs had left each
+  stage's local R2 data behind: `test/support/dev.ts` removes a stage's state
+  and its Durable Object directories on stop, but not
+  `ee/hub/.alchemy/local/r2`, where 186 bucket directories and the R2 object
+  store held 7.1 GB. With no hub process running, those and 8 leftover Postgres
+  data directories were deleted by hand, leaving 7.5 GB free.
+- **10M at 16:41.** The production build was killed (exit `null`) with the host
+  at 260 MB available. The run was repeated once at 16:43, with 3,464 MB
+  available; that is the 10M run above.
 
-### Memory, and where the 10M run stopped
+### Before this change
 
-The renderer's peak is its VmHWM from `/proc`; one renderer served every load of
-a run, so the peak covers all six loads and the walk.
-
-| Run           | Files shown at the most | Renderer peak                        | Main thread JS heap, most | Least available on the host with the browser up |
-| ------------- | ----------------------- | ------------------------------------ | ------------------------- | ----------------------------------------------- |
-| 1M, run 1     | 400 of 400              | not read, 658 MiB in the 5 s samples | 111 MiB                   | 1,888 MB                                        |
-| 1M, run 2     | 189 of 400              | 893 MiB, from the 5 s samples        | not read                  | 1,736 MB                                        |
-| 1M, run 3     | 400 of 400              | 824 MiB                              | 87 MiB                    | 1,907 MB                                        |
-| 10M, run 1    | 321 of 2,000            | 1,141 MiB                            | 101 MiB                   | 1,493 MB                                        |
-| 10M, run 2    | 1,349 of 2,000          | 2,511 MiB                            | 202 MiB                   | 238 MB                                          |
-| 2M diagnostic | 400 of 400              | 1,155 MiB                            | 93 MiB                    | 1,775 MB                                        |
-
-Run 2 of the 10M change, after the wheels stopped at 321 files, chose
-`changing/c999.ts` in the tree. The renderer grew with each part:
-
-| From the click | Files shown | Renderer resident | Main thread JS heap |
-| -------------- | ----------- | ----------------- | ------------------- |
-| 2.2 s          | 480         | 1,069 MiB         | 88 MiB              |
-| 6.5 s          | 760         | 1,523 MiB         | 155 MiB             |
-| 10.8 s         | 1,023       | 2,104 MiB         | 158 MiB             |
-| 15.0 s         | 1,275       | 2,340 MiB         | 172 MiB             |
-| 30.1 s         | 1,340       | 2,467 MiB         | 202 MiB             |
-| 32.2 s         | 1,349       | 2,205 MiB         | 179 MiB             |
-
-At 10:53:00 UTC the host had 238 MB available, with the renderer at 2,401 MiB,
-workerd at 442 MiB and this script at 350 MiB. At 10:53:09 the hub's log says
-the Workers runtime "exited unexpectedly (exit code null, signal SIGKILL);
-starting a replacement on the same ports". The kernel log needs a group this
-user is not in, so the OOM killer's own line was not read. The part being
-streamed ended with that workerd, and the page stayed at 1,349 of 2,000 files,
-6,745,000 of the 10M patch lines, until the walk's checks ended 620 s after the
-click. The tab did not crash: Playwright saw no crash event, and the renderer
-still held 2,231 MiB at the end. Whether the page then showed its retry message
-was not captured.
-
-From 480 to 1,340 files the renderer grew about 1.6 MiB per file of 5,000 patch
-lines. A straight line through that reaches about 3.5 GiB at 2,000 files; that
-was not measured. The main thread's JS heap stayed at or under 202 MiB, so most
-of the renderer's memory is outside it: in the three highlighting workers, which
-run in the same process, or outside V8's heap. Which of them was not measured.
-
-workerd held at most 463 to 562 MiB in these runs. In the 1M runs this script
-itself reached 1,968 to 2,985 MiB while it built the repository in its keyless
-server, before the hub or the browser started; run 1's least available memory,
-997 MB, came then.
+At `04c7d0a` (one CodeView that kept every file): the next part was loaded but
+not drawn until a further scroll in 9 of 10 timed loads at 10M and 2 of 18 at
+1M; the wheel stopped at file 321 of 2,000 at 10M, where CodeView pages its
+scroller past 12M px; and opening the last file from the tree reached 1,349
+files with the renderer at 2,511 MiB before the host ran out of memory.
 
 ### Not shown
 
-- The 10M-line change scrolled to its last file, by wheel or from the tree, and
-  the tab's memory with all 2,000 files shown. The wheel stops at about 16M px
-  of change, and the tree path ran the host out of memory at 1,349 files.
-- The next part within 1 s of reaching the end in every load. It fails when the
-  view does not draw past the end until the next scroll, which happened in 2 of
-  18 loads at 1M and 16 of 18 seeded loads.
+- A wheel that scrolls smoothly over several frames, as in a desktop browser.
+  Headless Chromium scrolled each wheel in one step here, with or without
+  `--enable-smooth-scrolling`: one `scroll` event per wheel when no file
+  changed. Whether a running scroll animation keeps the screen in place when
+  files above it go was not observed.
+- The stacked layout at 10M. The runs used the default split layout; the 6M px
+  bound for stacked comes from the arithmetic above.
+- Scrolling back up through the 10M change, and opening a far file from the tree
+  at 10M. Both are covered by browser tests on an 800,000-line change
+  (`ee/hub/test/change-window.test.ts`), not timed here.
+- More than one complete 10M run.
 - Pressing `Show the next part` instead of wheeling.
-- Whether the memory is in the workers or the main thread's native memory.
-- More than two runs of the 10M change. Each 10M number comes from two runs at
-  most.
+- Where the renderer's memory sits: the main thread's JS heap stayed at or under
+  126 MiB, and the workers were not measured apart.
 - Cloudflare itself, as before.
