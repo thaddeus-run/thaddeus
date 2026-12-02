@@ -11,6 +11,7 @@ import {
   logUnexpected,
   notFound,
   OrgMoved,
+  signInFirst,
 } from './errors';
 import { orgsOf, withHandles } from './orgs';
 import { boundedBody } from './signed-request';
@@ -86,9 +87,7 @@ export async function requireWebSession(): Promise<{
   session: WebSession;
 }> {
   const found = await webSession();
-  if (found === null) {
-    throw Response.json({ error: 'sign in first' }, { status: 401 });
-  }
+  if (found === null) throw signInFirst();
   return found;
 }
 
@@ -164,11 +163,9 @@ export async function withWebSession(
  * Runs an API handler that also answers a visitor with no session, who gets
  * null as the viewer: the routes that read a repository, since a public one
  * is readable without signing in. Refusals are answered as in
- * withWebSession, with one difference. A visitor who would get the shared
- * 404 gets 401 instead, the answer these routes gave before any repository
- * could be public. So without a session a private repository, a missing one
- * and a missing path all look the same, and only a public repository
- * answers.
+ * withWebSession. Opening a repository that is not public throws the 401 a
+ * visitor always got from these routes, so without a session a private
+ * repository and a missing one look the same.
  */
 export async function withViewer(
   handler: (
@@ -180,10 +177,7 @@ export async function withViewer(
     viewer = await webSession();
     return await handler(viewer);
   } catch (error) {
-    const response = await refusal(error, viewer?.user.id);
-    return viewer === null && response.status === 404
-      ? Response.json({ error: 'sign in first' }, { status: 401 })
-      : response;
+    return refusal(error, viewer?.user.id);
   }
 }
 

@@ -36,6 +36,14 @@ export function notFound(): HubError {
   return new HubError(404, 'not_found', 'not found');
 }
 
+/**
+ * The answer to a request that needs a signed-in user and has none. Thrown
+ * as it is; the route wrappers pass a thrown Response on.
+ */
+export function signInFirst(): Response {
+  return Response.json({ error: 'sign in first' }, { status: 401 });
+}
+
 /** The response for a refusal. Every 404 has the same body. */
 export function errorResponse(error: HubError): Response {
   const body =

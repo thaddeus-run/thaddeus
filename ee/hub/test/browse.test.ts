@@ -368,7 +368,18 @@ describe('a public repository', () => {
     expect(page.body).toContain('Sign in');
     expect((await nobody.fetch(`/${org}/app/changes`)).status).toBe(200);
     expect((await nobody.fetch(`/${org}/app/changes/3`)).status).toBe(200);
-    expect((await raw(nobody, 'src/nope.ts')).status).toBe(401);
+    // Inside a public repository a visitor gets the same 404 as anyone for
+    // a path or a version it does not have.
+    for (const res of [
+      await raw(nobody, 'src/nope.ts'),
+      await raw(nobody, 'src/a.ts', '?at=9'),
+      await tree(nobody, '?at=9'),
+    ]) {
+      expect([res.status, res.body]).toEqual([404, NOT_FOUND]);
+    }
+    expect((await nobody.fetch(`/${org}/app/tree/src/nope.ts`)).status).toBe(
+      404
+    );
   });
 
   test('a visitor is limited to 120 requests a minute from one address, and others are not held up', async () => {

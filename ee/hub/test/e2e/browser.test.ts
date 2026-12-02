@@ -269,7 +269,15 @@ describe('in a browser', () => {
     expect(
       await alice.locator('button[data-item-path="secret/key.txt"]').count()
     ).toBe(0);
-  }, 120_000);
+    // A folder's address opens that folder.
+    await open(alice, `/${org}/app/tree/secret`);
+    await alice
+      .locator('button[data-item-path="secret/key.txt"]')
+      .waitFor({ timeout: 60_000 });
+    expect(
+      await alice.locator('button[data-item-path="src/a.ts"]').count()
+    ).toBe(0);
+  }, 180_000);
 
   test('the file page names its version, and a version link keeps showing that version', async () => {
     await open(alice, `/${org}/app/tree/src/a.ts`);

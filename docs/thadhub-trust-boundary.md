@@ -65,10 +65,12 @@ so the next read is refused, whatever credential an isolate still holds. A
 rollback makes a repository private as well.
 
 A visitor without a session gets 401 from the web API and is sent to sign in by
-the pages for everything that is not a public repository: a private one, a
-missing one and a missing path look the same. A signed-in user outside the
-organization gets the shared 404 for those. Nobody outside an organization
-learns where it went after a rename, whether it has public repositories or not.
+the pages for every repository that is not public, so a private one and a
+missing one look the same. Inside a public repository, a path or a version it
+does not have is the shared 404 for the visitor as for anyone. A signed-in user
+outside the organization gets the shared 404 for a private or missing
+repository. Nobody outside an organization learns where it went after a rename,
+whether it has public repositories or not.
 
 Visitors without a session are counted: 120 requests a minute per address, and
 600 a minute for all visitors of one organization together. Each such read

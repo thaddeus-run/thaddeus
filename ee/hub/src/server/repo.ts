@@ -10,7 +10,7 @@ import {
 } from './authorize';
 import { db, hubEnv } from './context';
 import { organizations, repositories } from './db/schema';
-import { HubError, notFound } from './errors';
+import { HubError, notFound, signInFirst } from './errors';
 import { membershipOrMoved } from './orgs';
 import { countPublicRead, countVisitor } from './public-limit';
 import type { User, WebSession } from './session';
@@ -124,7 +124,11 @@ function asPublic(orgId: string, repo: string): OpenRepo {
  * learns where it went, public repositories or not.
  *
  * A visitor with no session is counted first, by address and then per
- * organization, and refused with 429 over either limit.
+ * organization, and refused with 429 over either limit. For anything but a
+ * public repository the visitor gets the 401 that asks them to sign in,
+ * whether the repository is private or does not exist. Once a public
+ * repository is open, a path or version it lacks is the shared 404 for them
+ * as for anyone.
  */
 export async function openRepo(
   viewer: Viewer,
@@ -134,7 +138,7 @@ export async function openRepo(
   if (viewer === null) {
     await countVisitor();
     const orgId = await publicRepo(handle, repo);
-    if (orgId === null) throw notFound();
+    if (orgId === null) throw signInFirst();
     await countPublicRead(orgId);
     return asPublic(orgId, repo);
   }

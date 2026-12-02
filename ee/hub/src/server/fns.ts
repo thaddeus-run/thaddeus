@@ -119,11 +119,12 @@ async function asPage<T>(
 }
 
 // Runs the loader of a page that reads a repository, for whoever asks. A
-// public repository answers a visitor with no session; for anything else
+// public repository answers a visitor with no session. For anything else
 // that visitor is sent to sign in, as every page sent them before a
 // repository could be public, so a private repository and a missing one
-// look the same from outside. A signed-in viewer gets the not-found page,
-// or the redirect `moved` builds when their organization left the handle.
+// look the same from outside. The shared 404 becomes the not-found page,
+// and a member whose organization left the handle gets the redirect `moved`
+// builds.
 async function asReader<T>(
   run: (viewer: Viewer) => Promise<T>,
   moved: (handle: string) => AnyRedirect
@@ -133,14 +134,16 @@ async function asReader<T>(
     return await run(viewer);
   } catch (error) {
     if (error instanceof OrgMoved) throw moved(error.handle);
-    if (error instanceof HubError && error.status === 404) {
-      if (viewer === null) throw redirect({ to: '/sign-in' });
-      throw notFound();
-    }
-    // A visitor over the request limit is sent to sign in as well: signing
-    // in is what lifts the limit. The web API answers them 429.
-    if (error instanceof HubError && error.status === 429 && viewer === null)
+    if (error instanceof HubError && error.status === 404) throw notFound();
+    // A visitor who must sign in, or who is over the request limit: signing
+    // in lifts that limit too. The web API answers them 401 and 429.
+    if (
+      viewer === null &&
+      ((error instanceof Response && error.status === 401) ||
+        (error instanceof HubError && error.status === 429))
+    ) {
       throw redirect({ to: '/sign-in' });
+    }
     throw error;
   }
 }
