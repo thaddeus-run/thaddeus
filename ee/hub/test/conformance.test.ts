@@ -1236,13 +1236,15 @@ describe('what the service stores', () => {
         prefix: `migrate/${acmeId}/`,
       })),
     ];
-    // Sealed files and their facts, sealed patches, the owner's evidence
-    // with what each consent received, and the summary later steps read.
+    // Sealed files and their facts, sealed patches and their sizes, the
+    // owner's evidence with what each consent received, and the summary
+    // later steps read.
     // The scan above reads every row and object, so it read all of these.
     const kinds = [
       '/content/',
       '/content-facts/',
       '/patch/',
+      '/patch-size/',
       '/evidence/',
       '/received/',
       '/summary/',
@@ -1279,6 +1281,19 @@ describe('what the service stores', () => {
     }
     console.log(`[patches] text bytes of each: ${sizes.join(', ')}`);
     expect(sizes.some((size) => size > 0)).toBe(true);
+    // Beside each patch, the bytes of text it serves and the revisions it
+    // was built for, in the clear, so a page can be cut into parts without
+    // opening it.
+    const served = keys.filter((k) => k.includes('/patch-size/'));
+    expect(served).toHaveLength(sizes.length);
+    for (const key of served) {
+      expect(Object.keys(await stored(key)).sort()).toEqual([
+        'bytes',
+        'previous',
+        'revision',
+        'v',
+      ]);
+    }
     // Content facts carry a file's path, content id, size, line count and
     // whether it is binary, in the clear.
     const facts = keys.filter((k) => k.includes('/content-facts/'));

@@ -42,6 +42,10 @@ const BINARY_PREFIX = 8 * 1024;
 
 const NO_NEWLINE = '\\ No newline at end of file';
 
+// What git's marker adds after a last line with no newline: the newline the
+// line lacks, the marker and its own newline.
+const MARKER_BYTES = `\n${NO_NEWLINE}\n`.length;
+
 // 32-bit FNV-1a, to hash lines for the edit lower bound.
 const FNV_OFFSET = 0x81_1c_9d_c5;
 const FNV_PRIME = 0x01_00_01_93;
@@ -277,6 +281,33 @@ export function wholeFilePatch(
     fileHeader(path, before !== null, after !== null, true) +
     hunkHeader(1, oldLines, 1, newLines);
   return out.join('');
+}
+
+/**
+ * The most bytes of text `wholeFilePatch` writes for a file whose sides
+ * have these facts, without reading either: the headers, every line of
+ * both sides with its sign, and git's marker after each side that has
+ * lines, in case it ends without a newline. It is exact but for those
+ * markers when the text is UTF-8; a byte that is not becomes U+FFFD, three
+ * bytes, so such a file's patch can be longer. A change page sizes its
+ * parts with it.
+ */
+export function wholePatchBytes(
+  path: string,
+  before: FileFacts | null,
+  after: FileFacts | null
+): number {
+  const oldLines = before?.lines ?? 0;
+  const newLines = after?.lines ?? 0;
+  const hunks = oldLines > 0 || newLines > 0;
+  const head =
+    fileHeader(path, before !== null, after !== null, hunks) +
+    (hunks ? hunkHeader(1, oldLines, 1, newLines) : '');
+  const side = (facts: FileFacts | null): number =>
+    facts === null || facts.lines === 0
+      ? 0
+      : facts.size + facts.lines + MARKER_BYTES;
+  return Buffer.byteLength(head, 'utf8') + side(before) + side(after);
 }
 
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {

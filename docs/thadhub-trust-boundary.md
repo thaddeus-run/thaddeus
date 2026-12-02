@@ -100,6 +100,9 @@ A migration stores more in the clear beside each file:
   to another key does not open, and one left from an earlier migration's history
   is not served. The record holds the sizes of both sides and of the patch text
   in the clear, and its key names the version.
+- Beside each patch, a size record holds how many bytes of patch text it serves
+  and the revisions it was built for, in the clear, so the change page is cut
+  into parts without opening any patch.
 
 ## What one leaked piece gives away
 

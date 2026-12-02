@@ -49,6 +49,7 @@ import {
   patchWork,
   type StoredFilePatch,
   storedPatchFor,
+  wholePatchBytes,
 } from './patch';
 import {
   buildReport,
@@ -284,6 +285,21 @@ interface PatchRecord {
   readonly sealed: SealedContent;
 }
 
+// How many bytes of patch text one stored patch serves, in a small record
+// beside it, so a change page can cut a version's patches into parts without
+// reading them: a PatchRecord with text is read from R2 once it is over 32
+// KiB. `bytes` is the stored text's size, or for a whole patch what
+// `wholePatchBytes` gives from both sides' facts, or 0 for a binary file.
+// `revision` and `previous` are the PatchHeader's, so a record left from an
+// earlier consent's history is not used. Nothing in it is sealed: it holds
+// no text, and revisions are in the clear in head records already.
+interface PatchSizeRecord {
+  readonly v: 1;
+  readonly revision: string;
+  readonly previous: string | null;
+  readonly bytes: number;
+}
+
 // What a sealed patch says it is. Sealing it with the text binds the patch
 // to its view, version, revision and kind as custody binds it to its path,
 // so a record moved to another key is refused. `revision` and `previous`
@@ -322,6 +338,8 @@ interface BuiltPatch {
   // What diffing the pair may cost (`patchWork`), or 0 when its facts
   // settled the patch without a diff.
   readonly work: number;
+  // The bytes of patch text it serves, for its PatchSizeRecord.
+  readonly bytes: number;
 }
 
 // One pair's header and what is sealed: the header line, then the text.
@@ -329,6 +347,7 @@ interface PlainPatch {
   readonly header: PatchHeader;
   readonly plaintext: Uint8Array;
   readonly work: number;
+  readonly bytes: number;
 }
 
 // One pair's header and its sealed plaintext.
@@ -336,6 +355,7 @@ interface SealedPatch {
   readonly header: PatchHeader;
   readonly sealed: SealedContent;
   readonly work: number;
+  readonly bytes: number;
 }
 
 // A consent with its evidence loaded and checked, for `export`.
@@ -421,6 +441,7 @@ const fileKey = (f: FileRef): string => `${f.path}\0${f.contentId}`;
 //   content-facts/<path digest>/<content id>           its FileFacts
 //   revision/<revision>                                a revision's entries
 //   patch/<view digest>/<version>/<path digest>        a file's patch
+//   patch-size/<view digest>/<version>/<path digest>   the bytes it serves
 //
 // Under `migrate/<tenant>/<repo digest>/`:
 //   consent/<consent>                 the owner's consent token
@@ -471,6 +492,14 @@ const patchKey = (
   path: string
 ): string =>
   `${trustedPrefix(tenant, repo)}patch/${digest('thaddeus.migrate.view', view)}/${pad(version)}/${digest('thaddeus.migrate.path', path)}`;
+const patchSizeKey = (
+  tenant: string,
+  repo: string,
+  view: string,
+  version: number,
+  path: string
+): string =>
+  `${trustedPrefix(tenant, repo)}patch-size/${digest('thaddeus.migrate.view', view)}/${pad(version)}/${digest('thaddeus.migrate.path', path)}`;
 
 function invalid(message: string): never {
   throw new MigrationError('invalid_evidence', message);
@@ -1351,6 +1380,73 @@ export class Migrator {
     version: number,
     paths: readonly string[]
   ): Promise<(StoredFilePatch | null)[]> {
+    const { tenant, repo, at } = await this.#patchesOf(
+      authorization,
+      view,
+      version,
+      paths
+    );
+    const out: (StoredFilePatch | null)[] = [];
+    for (const path of paths) {
+      out.push(await this.#openPatch(tenant, repo, authorization, at, path));
+    }
+    return out;
+  }
+
+  /**
+   * How many bytes of patch text each of `paths` serves at one version of a
+   * cut-over view, in the order asked, read from a small record stored with
+   * each patch, so a page can cut a change into parts without reading any
+   * patch. A whole patch counts the text `wholeFilePatch` builds, from both
+   * sides' facts, and a binary file 0. Null where no patch is stored for
+   * this version's revisions: as `patchesAt` answers null, or a patch built
+   * before these records were. Refuses every path outside `authorization`
+   * as `patchesAt` does, before reading anything.
+   */
+  async patchSizes(
+    authorization: Authorization,
+    view: string,
+    version: number,
+    paths: readonly string[]
+  ): Promise<(number | null)[]> {
+    const { tenant, repo, at } = await this.#patchesOf(
+      authorization,
+      view,
+      version,
+      paths
+    );
+    const out: (number | null)[] = [];
+    for (const path of paths) {
+      const record = await this.#read<PatchSizeRecord>(
+        patchSizeKey(tenant, repo, view, version, path)
+      );
+      if (record !== undefined && record.v !== 1) {
+        unsupported('patch size version', record.v);
+      }
+      out.push(
+        record !== undefined &&
+          record.revision === at.revision &&
+          record.previous === at.previous &&
+          Number.isSafeInteger(record.bytes) &&
+          record.bytes >= 0
+          ? record.bytes
+          : null
+      );
+    }
+    return out;
+  }
+
+  // Where the patches of one version of a cut-over view belong, for
+  // `patchesAt` and `patchSizes`: the version must exist, and every path
+  // must be one `authorization` may read, or the call is refused with
+  // `scope_denied` before anything is read. The revisions come from the
+  // service head records.
+  async #patchesOf(
+    authorization: Authorization,
+    view: string,
+    version: number,
+    paths: readonly string[]
+  ): Promise<{ tenant: string; repo: string; at: PatchAt }> {
     const { tenant, repo, head } = await this.#served(authorization, view);
     this.#has(view, head, version);
     if (!Array.isArray(paths) || paths.some((p) => typeof p !== 'string')) {
@@ -1364,8 +1460,6 @@ export class Migrator {
         );
       }
     }
-    // The revisions this version and the one before it hold now, from the
-    // service head records.
     const records = await this.#chain(
       tenant,
       repo,
@@ -1383,17 +1477,16 @@ export class Migrator {
       }
       return revision;
     };
-    const at: PatchAt = {
-      view,
-      version,
-      revision: revisionAt(version),
-      previous: version === 0 ? null : revisionAt(version - 1),
+    return {
+      tenant,
+      repo,
+      at: {
+        view,
+        version,
+        revision: revisionAt(version),
+        previous: version === 0 ? null : revisionAt(version - 1),
+      },
     };
-    const out: (StoredFilePatch | null)[] = [];
-    for (const path of paths) {
-      out.push(await this.#openPatch(tenant, repo, authorization, at, path));
-    }
-    return out;
   }
 
   // Checks the authorization is genuine and live for this step's scope. Steps
@@ -2062,6 +2155,16 @@ export class Migrator {
           patchKey(tenant, repo, view.view, cursor.version, change.path),
           encodeRecord(record)
         );
+        const size: PatchSizeRecord = {
+          v: 1,
+          revision: at.revision,
+          previous: at.previous,
+          bytes: made.bytes,
+        };
+        await this.#backend.put(
+          patchSizeKey(tenant, repo, view.view, cursor.version, change.path),
+          encodeRecord(size)
+        );
         const last = cursor.offset + 1 >= changes.length;
         cursor = {
           ...cursor,
@@ -2106,6 +2209,7 @@ export class Migrator {
       header: plain.header,
       sealed: await this.#custody.seal(auth.edit, change.path, plain.plaintext),
       work: plain.work,
+      bytes: plain.bytes,
     };
   }
 
@@ -2139,7 +2243,7 @@ export class Migrator {
     const plaintext = new Uint8Array(head.length + size);
     plaintext.set(head);
     new TextEncoder().encodeInto(text, plaintext.subarray(head.length));
-    return { header, plaintext, work: built.work };
+    return { header, plaintext, work: built.work, bytes: built.bytes };
   }
 
   // Works out one change's patch, opening as little as it can. Each side's
@@ -2169,14 +2273,24 @@ export class Migrator {
     const after = await factsOf(change.after);
     if (before === undefined || after === undefined) return undefined;
     const sizes = { before: before?.size ?? null, after: after?.size ?? null };
+    // The bytes of text the patch serves: none for a binary file, the
+    // stored text, or the whole patch the hub builds from both sides.
+    const served = (patch: StoredFilePatch): number =>
+      patch.binary
+        ? 0
+        : patch.whole
+          ? wholePatchBytes(change.path, before, after)
+          : Buffer.byteLength(patch.text ?? '', 'utf8');
     const known = patchFromFacts(change.path, before, after);
-    if (known !== null) return { patch: known, ...sizes, work: 0 };
+    if (known !== null) {
+      return { patch: known, ...sizes, work: 0, bytes: served(known) };
+    }
     const patch = await this.#diffSides(tenant, repo, read, change);
     if (patch === undefined) return undefined;
     // Both sides are text files here: patchFromFacts settles an added,
     // deleted or binary one.
     const work = patchWork(before?.lines ?? 0, after?.lines ?? 0);
-    return { patch, ...sizes, work };
+    return { patch, ...sizes, work, bytes: served(patch) };
   }
 
   // Opens both sides of a change within the text bounds and works out its
