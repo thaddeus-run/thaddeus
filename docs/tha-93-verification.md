@@ -52,7 +52,7 @@ deleted in version 2. `acme/internal` is a second repository. Carol is admin of
 | The 300 KiB file at `?at=2`                                                         | Its text is not in the page. The raw route sends all of it as an attachment.                          |
 | In Chromium: "Link to this version", then version 1, then another file in the tree  | The address gains `?at=2`. Version 1 shows the older text, and the next file opens with `?at=1` kept. |
 | In Chromium: the tree at `/tree/` and at `/tree/src/a.ts`                           | Every folder closed. Opened by address, `src` is open and `secret` is not.                            |
-| In Chromium: the tree at `/tree/secret`, a folder | `secret` is open and `src` is not. |
+| In Chromium: the tree at `/tree/secret`, a folder                                   | `secret` is open and `src` is not.                                                                    |
 
 ## THA-93: read permissions and exclusions
 
@@ -77,7 +77,7 @@ checked for them.
 | Bob, Carol, the visitor and a cross-origin request try to make it public             | 403, 404, 401 and 403. An unknown repository is 404 and a body of `"yes"` is 400. It stays private.         |
 | Alice makes it public                                                                | 204. The policy gains one `worker` with read on `app` and `**`. Admins and members are unchanged.           |
 | The visitor reads the tree, a file, a deleted file at `?at=1`, versions and a change | All 200, with every file listed and nothing hidden. The page shows the text and a "Sign in" link.           |
-| The visitor asks the public repository for a missing path and for version 9 | 404 `{"error":"not_found"}` from the API, and the not-found page. |
+| The visitor asks the public repository for a missing path and for version 9          | 404 `{"error":"not_found"}` from the API, and the not-found page.                                           |
 | Five answers to the visitor                                                          | Each has `cache-control: private, no-store`.                                                                |
 | Carol and Bob read `.env`                                                            | Both get it. Bob's exclusions do not apply to a public repository.                                          |
 | The visitor asks for the settings page, `acme/internal` and `beta/app`               | 307 to sign in, 401 and 401. Carol gets 404 for `acme/internal`, and her dashboard lists only `beta`.       |
