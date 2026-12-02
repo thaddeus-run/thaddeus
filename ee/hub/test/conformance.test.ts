@@ -1288,14 +1288,19 @@ describe('what the service stores', () => {
     }
     console.log(`[patches] text bytes of each: ${sizes.join(', ')}`);
     expect(sizes.some((size) => size > 0)).toBe(true);
-    // Beside each patch, the bytes of text it serves and the revisions it
-    // was built for, in the clear, so a page can be cut into parts without
-    // opening it.
+    // Beside each patch, the bytes of text it serves, how many lines it
+    // adds, deletes and holds, and the revisions it was built for, in the
+    // clear, so a page can be cut into parts and say how much a version
+    // changed without opening it. Line counts are in the clear in the
+    // content facts below already.
     const served = keys.filter((k) => k.includes('/patch-size/'));
     expect(served).toHaveLength(sizes.length);
     for (const key of served) {
       expect(Object.keys(await stored(key)).sort()).toEqual([
+        'additions',
         'bytes',
+        'deletions',
+        'lines',
         'previous',
         'revision',
         'v',

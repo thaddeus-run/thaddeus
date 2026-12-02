@@ -537,6 +537,7 @@ describe('after the rename', () => {
       files: [{ path: 'src/a.ts', kind: 'modified' }],
       hidden: 0,
       parts: [{ start: 0, count: 1 }],
+      lines: { additions: 1, deletions: 1, lines: 2 },
     });
     for (const body of [pageText, partText]) {
       expect(body).not.toMatch(tenantId);
