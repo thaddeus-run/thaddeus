@@ -1411,6 +1411,11 @@ export class Migrator {
    * `scope_denied` before reading anything, a repository that is not cut
    * over with `wrong_state`, and an id never sealed under that path with
    * `not_in_evidence`.
+   *
+   * Take the id from a verified tree, such as `changes`, never from a
+   * client. This method does not check that the id belongs to a version the
+   * view serves, so a client-supplied id could open content sealed under
+   * that path by an earlier consent that no version holds any more.
    */
   async readContent(
     authorization: Authorization,
