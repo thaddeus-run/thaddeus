@@ -5,6 +5,8 @@ All notable changes to Thaddeus. Format follows
 
 ## [Unreleased]
 
+## [0.1.13-alpha] - 2026-12-02
+
 ### Added
 
 - A grant in `@thaddeus.run/authority` can leave paths out with `except`, a list
