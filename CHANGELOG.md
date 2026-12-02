@@ -5,6 +5,53 @@ All notable changes to Thaddeus. Format follows
 
 ## [Unreleased]
 
+### Changed
+
+- ThadHub takes a migration in bounded steps: `open`, `evidence`, `finish`,
+  `missing`, `upload`, `patches`, `verify` and `cutover`. Each request does a
+  bounded amount of work and keeps its progress in the tenant object's storage,
+  and no step after `finish` loads the whole evidence. Evidence goes up in parts
+  of at most 8 MiB unless one record alone is larger, files in batches of at
+  most 200 files or 8 MiB, and patches and verify in slices of 200 and 500
+  files. No request body may exceed 32 MiB. The migration also builds and seals
+  each version's patches for the change page.
+
+  **Breaking:** the hub answers the old steps `begin` and `put` with 410 and the
+  code `cli_too_old`, so moving a repository into a hub needs thaddeus
+  0.1.13-alpha or newer. `MigrationTarget` in `@thaddeus.run/migrate` requires
+  `putMany` and no longer has `put`.
+
+- `thaddeus hub migrate` runs those steps and prints a line for each. It keeps
+  the consent it signs until the cutover, so running the same command again
+  after a failure goes on under it: it sends no evidence the hub already has,
+  uploads only what the hub lacks, and patches and verify go on from where they
+  stopped. When the keyless server closes a read before answering, as
+  `thaddeus serve` did while it loaded a 15,000-file repository from disk, the
+  CLI sends the read again, up to 30 times.
+
+### Fixed
+
+- ThadHub's sign-in limit counts across every Worker isolate and location. One
+  `RateLimiter` Durable Object per address and path decides and stores the
+  count, so an eviction does not reset it. Better Auth's own rules apply: 3
+  requests per 10 s on sign-in paths and 5 per minute for sign-in links. If the
+  object cannot be reached, the request fails. Before, each isolate counted on
+  its own, and 40 quick sign-in link requests from one address got 32 answers
+  of 200.
+
+- A 15,000-file migration no longer stalls at the first upload. Before, `begin`
+  took the whole evidence in one request and the tenant object kept all of it in
+  memory, and the first upload held workerd at 100% CPU for over 1 h 45 min. On
+  the KVM host under `alchemy dev`, the same repository now goes through every
+  step up to the cutover in 6 min 11 s. The cutover was cut off when the host
+  ran out of memory, so the 10-minute target is not shown yet.
+
+### Documentation
+
+- `docs/thadhub-scale-verification.md` records the 15,000-file runs, before and
+  after the bounded steps, and what they did not show. `ee/hub/README.md`
+  describes the migration steps, resuming, and the 410 for older CLIs.
+
 ## [0.1.12-alpha] - 2026-12-01
 
 ### Added

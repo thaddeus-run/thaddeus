@@ -75,6 +75,46 @@ thaddeus hub login http://localhost:1337
 thaddeus hub migrate http://localhost:4000 acme/web --to myorg/web
 ```
 
+## Moving a repository in
+
+`thaddeus hub migrate` reads the whole source from the keyless server and checks
+it on the machine. It then asks the hub to prepare the repository, gets a
+credential, signs the owner's consent, and runs the hub's migration steps in
+order. Each step is a request to `/api/trusted/<org>/<repo>/migrate/<step>`,
+signed by the machine's key. The CLI repeats a step until the hub says it is
+done and prints a line each time.
+
+| Step       | One request                                                                                      |
+| ---------- | ------------------------------------------------------------------------------------------------ |
+| `prepare`  | Records the source and answers with the service DID the consent must name.                       |
+| `open`     | Takes the owner's consent.                                                                       |
+| `evidence` | Takes a part of the original signed records: at most 8 MiB, or one record of up to 17 MiB.       |
+| `finish`   | Checks how all the records fit together and stores the summary the later steps read.             |
+| `missing`  | Lists at most 5,000 files the hub still lacks.                                                   |
+| `upload`   | Takes at most 200 files and 8 MiB of plaintext, or one file of up to 16 MiB.                     |
+| `patches`  | Builds and seals the patches of at most 200 changed files, and starts no new one after 1 s.      |
+| `verify`   | Opens at most 500 stored files or 64 MiB again and checks them. The last one checks the history. |
+| `cutover`  | Refuses if the source moved since it was read, then writes each source version as a head record. |
+
+`status` and `rollback` are steps too, behind `thaddeus hub status` and
+`thaddeus hub rollback`. Any step's body is at most 32 MiB, and an `evidence` or
+`upload` body at most 17 MiB.
+
+If a run stops, run the same command again. The CLI keeps the consent it signed
+in `~/.config/thaddeus/hub-consents/` until the cutover, and a rerun goes on
+under it: it prints `continuing under the consent signed at ...`, sends only the
+evidence the hub does not have yet, uploads only what `missing` lists, and
+`patches` and `verify` go on from cursors the hub stores. It signs a new consent
+instead when the source has moved, when the saved one has less than an hour
+left, or when the hub's pending migration is under another consent.
+
+thaddeus 0.1.12-alpha and older migrate with the steps `begin` and `put`. The
+hub answers both with 410 and the code `cli_too_old`: "This hub needs thaddeus
+0.1.13-alpha or newer to migrate. Update thaddeus and run the command again."
+
+[The scale verification record](../../docs/thadhub-scale-verification.md) has a
+15,000-file migration on the KVM host and what it did not show.
+
 ## Environment
 
 Alchemy reads these when it starts and binds them to the Worker.
@@ -93,7 +133,7 @@ Alchemy reads these when it starts and binds them to the Worker.
 | `HUB_GITHUB_CLIENT_SECRET` | GitHub OAuth app secret.                                                                            |
 | `HUB_RESEND_API_KEY`       | Sends sign-in email through Resend. Without it the email is only logged.                            |
 | `HUB_EMAIL_FROM`           | Sender for that email. Defaults to `ThadHub <hub@thaddeus.run>`.                                    |
-| `HUB_RATE_LIMIT`           | `1` limits sign-in requests to 3 per 10 s per address, across isolates. On every stage but `test*`. |
+| `HUB_RATE_LIMIT`           | `1` turns on Better Auth's sign-in limits, counted across all isolates. On every stage but `test*`. |
 | `HUB_LINK_START_LIMIT`     | Link starts per address per minute. Defaults to 10.                                                 |
 | `HUB_DB_HOST`              | With `HUB_DB_PORT`, `HUB_DB_NAME`, `HUB_DB_USER`, `HUB_DB_PASSWORD`: Postgres.                      |
 | `HUB_DEV_PORT`             | The local port. Defaults to 1337.                                                                   |
@@ -176,8 +216,11 @@ so it needs a hub that has that route.
   request.
 - **Rate limits.** Link starts are limited per address and approvals per user,
   across isolates, by Cloudflare rate-limit bindings on the prod stage only.
-  Sign-in requests are limited to 3 per 10 s per address by one `RateLimiter`
-  Durable Object per key; if it cannot be reached the request fails.
+  Sign-in requests follow Better Auth's rules per address: 3 per 10 s on sign-in
+  paths and 5 per minute for sign-in links. One `RateLimiter` Durable Object per
+  address and path keeps the count in its storage, so every isolate and location
+  shares it and an eviction does not reset it. If the object cannot be reached,
+  the request fails.
 
 ## Tests
 
