@@ -295,6 +295,7 @@ routes under `/__test/`. On any other stage those paths are a plain 404, and
 | `/__test/oauth/authorize`            | The fake GitHub's sign-in page (`github-fake`)     |
 | `/__test/tenant/:id/{put,get,evict}` | Raw storage in a tenant object; eviction           |
 | `/__test/ratelimit/evict?k=`         | Evicts the limiter object for one key              |
+| `/__test/ratelimit/reset?k=`         | Forgets the limiter's count for one key            |
 | `/__test/trusted/:id/:method`        | One tenant object method                           |
 | `/__test/backend/:id`                | One storage backend operation                      |
 | `/__test/authorize/:org`             | Signs an action for the browser's session          |

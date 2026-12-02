@@ -837,9 +837,17 @@ export async function setRepoVisibility(
 
 /**
  * Brings the tenant's policy in line with Postgres, signed by the acting
- * admin's web key. Two admins saving at once race on the policy version: the
- * loser rereads every member, including the winner's change, and tries again,
- * up to five times.
+ * admin's web key, and answers the policy in force once the two agree.
+ *
+ * Several saves can run this at once. Each round reads the policy version
+ * first and Postgres after it, so a body is never older than the version it
+ * names, and a save that publishes in between makes this one conflict and
+ * derive again. After a publish that went through, it looks again instead of
+ * returning. Another save may have changed Postgres back to what the policy
+ * already said, found nothing to do and left the version alone, and the body
+ * just published would then be stale with nobody left to notice. Whoever
+ * published last checks last, so once the saves stop, the policy matches
+ * Postgres. Five conflicts, or twenty rounds in all, end it with 409.
  */
 export async function syncPolicy(
   orgId: string,
@@ -848,13 +856,8 @@ export async function syncPolicy(
   const tenant = tenantOf(hubEnv(), orgId);
   const actor = await webKeyOf(actingUserId);
   const service = await tenant.did();
-  for (let attempt = 0; attempt < 5; attempt++) {
-    // The version is read before Postgres, on purpose. A body derived
-    // first could be older than the policy it then replaces: another save
-    // might write Postgres and publish in between, and this one would undo
-    // it in the tenant while Postgres kept it. Read in this order, a body
-    // is never older than the version it names, and a save that lands in
-    // between moves that version, so this one conflicts and derives again.
+  let conflicts = 0;
+  for (let round = 0; round < 20 && conflicts < 5; round++) {
     const current = unwrap(await tenant.policy());
     if (current === null) throw new Error(`${orgId} has no tenant`);
     const body = await memberPolicy(orgId);
@@ -870,10 +873,11 @@ export async function syncPolicy(
       change,
       proveChangePolicy(actor, change)
     );
-    if (outcome.ok) return outcome.value;
+    if (outcome.ok) continue;
     if (outcome.code !== 'conflict') {
       throw new TrustedError(outcome.code, outcome.message);
     }
+    conflicts++;
   }
   throw new HubError(409, 'conflict', 'the policy kept changing; try again');
 }

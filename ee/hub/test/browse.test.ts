@@ -532,46 +532,85 @@ describe('a public repository', () => {
     expect((await visibility(alice, true, 'internal')).status).toBe(404);
   });
 
+  test('saves made at once leave Postgres and the policy agreeing about what is public', async () => {
+    // Four admins' worth of clicks at the same moment, half each way. Any
+    // of them may lose the race and get 409; none may leave the repository
+    // public in Postgres while the policy refuses the public reader.
+    const saves = await Promise.all(
+      [true, false, true, false, true, false, true, false].map((isPublic) =>
+        visibility(alice, isPublic)
+      )
+    );
+    for (const res of saves) expect([204, 409]).toContain(res.status);
+    const sql = postgres(dev.postgres.url, { max: 1 });
+    // Both organizations have a repository named app.
+    const orgId = await tenantIdOf(dev, org);
+    const isPublic = async () => {
+      const [row] = await sql<{ public_at: Date | null }[]>`
+        select public_at from repository
+        where org = ${orgId} and name = 'app'`;
+      return row?.public_at != null;
+    };
+    const readerGrants = async () =>
+      (await policyOf(dev, org)).members
+        .filter((m) => m.kind === 'worker')
+        .flatMap((m) => m.grants as { repo: string }[])
+        .filter((g) => g.repo === 'app').length;
+    try {
+      if (await isPublic()) {
+        expect(await readerGrants()).toBe(1);
+        expect((await tree(nobody)).status).toBe(200);
+      } else {
+        expect((await tree(nobody)).status).toBe(401);
+      }
+      // One more save each way, alone, and the two agree exactly.
+      expect((await visibility(alice, true)).status).toBe(204);
+      expect([await isPublic(), await readerGrants()]).toEqual([true, 1]);
+      expect((await visibility(alice, false)).status).toBe(204);
+      expect([await isPublic(), await readerGrants()]).toEqual([false, 0]);
+    } finally {
+      await sql.end();
+    }
+  }, 120_000);
+
   // Last on purpose: it uses up the organization's visitor limit, which
   // refuses every visitor of the organization for the rest of the minute.
   test('all visitors of one organization together are limited to 600 requests a minute, and its members are not held up', async () => {
     expect((await visibility(alice, true)).status).toBe(204);
-    // 104 requests from each of six addresses: none reaches its own limit
-    // of 120, and together they pass 600. The count runs in one-minute
-    // windows. If a window ended early in the first round and no request
-    // was refused, the second round falls whole into the next one.
-    const round = async (net: number) => {
-      const codes: number[] = [];
-      for (let address = 1; address <= 6; address++) {
-        for (let batch = 0; batch < 8; batch++) {
-          codes.push(
-            ...(await Promise.all(
-              Array.from({ length: 13 }, async () => {
-                const res = await fetch(`${dev.base}/api/tree/${org}/app`, {
-                  headers: { 'cf-connecting-ip': `198.51.${net}.${address}` },
-                });
-                await res.text();
-                return res.status;
-              })
-            ))
-          );
-        }
-      }
-      return codes;
-    };
-    let codes = await round(100);
-    if (!codes.includes(429)) codes = await round(101);
-    expect(codes.filter((c) => c !== 200 && c !== 429)).toEqual([]);
-    // No address sent more than 104 requests, so a 429 here is the
-    // organization's limit. Up to the batch that first met it, at most 600
-    // requests got through. What follows that batch is not counted: the
-    // window may end during the round and let requests through again.
-    const first = codes.indexOf(429);
-    expect(first).toBeGreaterThanOrEqual(0);
-    const throughFirst = codes.slice(0, (Math.floor(first / 13) + 1) * 13);
-    expect(throughFirst.filter((c) => c === 200).length).toBeLessThanOrEqual(
-      600
+    // The count starts from nothing, so its one-minute window opens with
+    // the first request below and every request of this test falls in it.
+    const key = `read-org|${await tenantIdOf(dev, org)}`;
+    const reset = await fetch(
+      `${dev.base}/__test/ratelimit/reset?k=${encodeURIComponent(key)}`,
+      { method: 'POST' }
     );
+    expect(reset.status).toBe(200);
+    const from = async (address: string) => {
+      const res = await fetch(`${dev.base}/api/tree/${org}/app`, {
+        headers: { 'cf-connecting-ip': address },
+      });
+      await res.text();
+      return res.status;
+    };
+    // 100 requests from each of six addresses: none reaches its own limit
+    // of 120, and together they are the 600 the organization allows.
+    const started = Date.now();
+    const codes: number[] = [];
+    for (let address = 1; address <= 6; address++) {
+      for (let batch = 0; batch < 10; batch++) {
+        codes.push(
+          ...(await Promise.all(
+            Array.from({ length: 10 }, () => from(`198.51.100.${address}`))
+          ))
+        );
+      }
+    }
+    expect(codes.filter((c) => c === 200)).toHaveLength(600);
+    // The next visitor is refused, from an address that never asked: the
+    // limit is the organization's. This only says so within the minute.
+    const refused = await from('198.51.100.7');
+    expect(Date.now() - started).toBeLessThan(55_000);
+    expect(refused).toBe(429);
     // Signed-in readers, a member and an outsider, are not counted, and
     // another organization's visitors have their own count.
     expect((await tree(bob)).status).toBe(200);

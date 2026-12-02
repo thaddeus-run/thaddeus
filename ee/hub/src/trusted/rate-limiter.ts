@@ -80,6 +80,11 @@ export class RateLimiter extends DurableObject<HubEnv> {
     return { allowed: true, retryAfter: null };
   }
 
+  // Test hook: forgets every count, so the next request opens a new window.
+  async testReset(): Promise<void> {
+    await this.ctx.storage.deleteAll();
+  }
+
   // Test hook: throws the object away. The next call builds a new instance
   // from storage, as after Cloudflare evicts an idle object.
   async testEvict(): Promise<void> {
