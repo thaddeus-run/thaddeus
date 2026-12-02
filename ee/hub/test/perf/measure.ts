@@ -6,7 +6,10 @@
 // into ThadHub through the hub's signed routes with the client calls
 // `thaddeus hub migrate` makes, then opens each page in Chromium and times
 // from navigation start: the tree and the file five times after a
-// warm-up load, the change once. Run it with
+// warm-up load, the change once. The file gets the design's two numbers
+// apart: its first lines on screen and highlighted, from navigation start,
+// and the lines on screen highlighted after a 400,000 px scroll, from the
+// wheel event. Run it with
 //
 //   cd ee/hub && PERF_FILES=1000 bun test/perf/measure.ts
 //
@@ -34,6 +37,7 @@ import {
 import { Author } from '../../../../packages/migrate/test/helpers';
 import { createServer } from '../../../../packages/server/src';
 import { lastEmail, signInByMagicLink } from '../support/browser';
+import { lineOnScreen } from '../support/code-lines';
 import { type Dev, startDev } from '../support/dev';
 import { createOrg, linkKeyByHook, tenantIdOf } from '../support/hub';
 import { clientDir, startProd } from '../support/prod';
@@ -253,15 +257,10 @@ try {
     .getByRole('heading', { name: 'Organizations' })
     .waitFor({ timeout: 120_000 });
 
-  // Milliseconds from navigation start to the moment `ready` resolves. A
-  // failure leaves a screenshot next to the test logs.
-  async function since(
-    path: string,
-    ready: (p: Page) => Promise<void>
-  ): Promise<number> {
-    await page.goto(`${dev.base}${path}`);
+  // Runs `check`; when it fails, leaves a screenshot next to the test logs.
+  async function shot<T>(check: () => Promise<T>): Promise<T> {
     try {
-      await ready(page);
+      return await check();
     } catch (error) {
       await page.screenshot({
         path: join(
@@ -271,36 +270,16 @@ try {
       });
       throw error;
     }
+  }
+  // Milliseconds from navigation start to the moment `ready` resolves.
+  async function since(
+    path: string,
+    ready: (p: Page) => Promise<void>
+  ): Promise<number> {
+    await page.goto(`${dev.base}${path}`);
+    await shot(() => ready(page));
     return page.evaluate(() => Math.round(performance.now()));
   }
-  // Waits until a code line whose text matches `pattern` is on screen.
-  // Pierre renders each file into the shadow root of a <diffs-container>,
-  // one [data-line] element per line, and this looks only at those lines:
-  // Playwright's text search over a page of 50 diffs (about 400,000
-  // elements) did not finish a pass in three minutes.
-  const lineOnScreen = async (
-    p: Page,
-    pattern: RegExp,
-    timeout = 180_000
-  ): Promise<void> => {
-    await p.waitForFunction(
-      (source) => {
-        const re = new RegExp(source);
-        for (const host of document.querySelectorAll('diffs-container')) {
-          for (const line of host.shadowRoot?.querySelectorAll('[data-line]') ??
-            []) {
-            if (!re.test(line.textContent ?? '')) continue;
-            const box = line.getBoundingClientRect();
-            if (box.height > 0 && box.bottom > 0 && box.top < innerHeight)
-              return true;
-          }
-        }
-        return false;
-      },
-      pattern.source,
-      { timeout, polling: 50 }
-    );
-  };
 
   // On the production build, every timed page must load its module scripts
   // from dist/client too, not only the sign-in page checked above.
@@ -343,14 +322,78 @@ try {
       .locator(`button[data-item-path="changing/"][aria-expanded="${flipped}"]`)
       .waitFor({ timeout: 180_000 });
   });
-  // The big file: its first lines are highlighted, and scrolling far down
-  // renders lines from there.
-  report.file = await runs(`/${org}/perf/tree/big.ts`, async (p) => {
-    await lineOnScreen(p, /^export function f0\(x: number\)/);
-    await p.mouse.move(900, 500);
-    await p.mouse.wheel(0, 400_000);
-    await lineOnScreen(p, /^export function f[0-9]{4,}\(/);
-  });
+  // The big file, against the design's two targets. One load: navigate,
+  // wait until the first line is on screen with its token colours
+  // (`firstLines`, from navigation start; `firstText` is the same line on
+  // screen with or without colours), wheel 400,000 px down and wait
+  // until a line from there is on screen with its colours (`scroll`, from
+  // the wheel event's own timestamp). `untilScrolled` is navigation start to
+  // the end of the scroll, the span the combined time before this covered,
+  // though that one did not wait for colours. The check starts as soon as
+  // the navigation commits, since the page can show its first lines before
+  // its load event, which waits for the file's preload.
+  const filePath = `/${org}/perf/tree/big.ts`;
+  const fileLoad = () =>
+    shot(async () => {
+      await page.goto(`${dev.base}${filePath}`, { waitUntil: 'commit' });
+      const first = /^export function f0\(x: number\)/;
+      const [firstText, firstLines] = await Promise.all([
+        lineOnScreen(page, first),
+        lineOnScreen(page, first, { highlighted: true }),
+      ]);
+      await page.mouse.move(900, 500);
+      await page.evaluate(() => {
+        addEventListener(
+          'wheel',
+          (event) => Object.assign(window, { __perfWheelAt: event.timeStamp }),
+          { once: true, capture: true, passive: true }
+        );
+      });
+      await page.mouse.wheel(0, 400_000);
+      const untilScrolled = await lineOnScreen(
+        page,
+        /^export function f[0-9]{4,}\(/,
+        { highlighted: true }
+      );
+      const wheelAt = await page.evaluate(
+        () => (window as unknown as { __perfWheelAt?: number }).__perfWheelAt
+      );
+      if (wheelAt === undefined || wheelAt < firstLines) {
+        throw new Error(`the wheel event was not seen after the first lines`);
+      }
+      return {
+        firstText,
+        firstLines,
+        wheelAt: Math.round(wheelAt),
+        scroll: Math.round(untilScrolled - wheelAt),
+        untilScrolled,
+      };
+    });
+  const fileWarm = await fileLoad();
+  console.error(`[perf] ${filePath} warm-up: ${JSON.stringify(fileWarm)}`);
+  await checkScripts(filePath);
+  const fileRuns: Awaited<ReturnType<typeof fileLoad>>[] = [];
+  for (let i = 0; i < 5; i++) {
+    fileRuns.push(await fileLoad());
+    console.error(`[perf] ${filePath}: ${JSON.stringify(fileRuns.at(-1))}`);
+  }
+  const fileStat = (key: keyof (typeof fileRuns)[number]) => {
+    const out = fileRuns.map((r) => r[key]);
+    const sorted = [...out].sort((a, b) => a - b);
+    return {
+      warm: fileWarm[key],
+      runs: out,
+      median: sorted[2],
+      worst: sorted[4],
+    };
+  };
+  report.file = {
+    firstText: fileStat('firstText'),
+    firstLines: fileStat('firstLines'),
+    scroll: fileStat('scroll'),
+    untilScrolled: fileStat('untilScrolled'),
+  };
+  console.error(`[perf] file: ${JSON.stringify(report.file)}`);
   // The change: the first diff is highlighted, and scrolling renders more.
   // The change, once: after its first screen the page builds a diff for
   // every changed file on the main thread, which at full size keeps it busy
@@ -359,13 +402,16 @@ try {
   const changeMs = await since(
     `/${org}/perf/changes/${changeVersion}`,
     async (p) => {
-      await lineOnScreen(p, /^export const value_0_0 = 2000;/, 600_000);
+      await lineOnScreen(p, /^export const value_0_0 = 2000;/, {
+        timeout: 600_000,
+        polling: 50,
+      });
       await p.mouse.move(900, 500);
       await p.mouse.wheel(0, 200_000);
       await lineOnScreen(
         p,
         /^export const value_[1-9][0-9]*_[0-9]+ = 2[0-9]{3};/,
-        600_000
+        { timeout: 600_000, polling: 50 }
       );
     }
   ).catch((error: unknown) => `failed: ${String(error).split('\n')[0]}`);

@@ -1,10 +1,17 @@
 import { Identity, ready } from '@thaddeus.run/identity';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { type Browser, chromium, type Page } from 'playwright';
 
-import { CookieJar, signInByMagicLink } from './support/browser';
-import { type Dev, startDev } from './support/dev';
+import {
+  CookieJar,
+  requestMagicLink,
+  signInByMagicLink,
+} from './support/browser';
+import { lineOnScreen } from './support/code-lines';
+import type { Dev } from './support/dev';
 import { createOrg, linkKeyByHook, setMember, tenantIdOf } from './support/hub';
 import { migrateRepo } from './support/migrate';
+import { startProd } from './support/prod';
 
 let dev: Dev;
 let alice: CookieJar;
@@ -33,9 +40,11 @@ const versions: Record<string, string | null>[] = [
   },
 ];
 
+// The production build in workerd (test/support/prod.ts), so the browser
+// tests below run the same client bundle and worker script a deploy serves.
 beforeAll(async () => {
   await ready();
-  dev = await startDev();
+  dev = await startProd();
   alice = await signInByMagicLink(dev.base, 'alice@hub.test');
   expect((await createOrg(alice, org)).status).toBe(201);
   aliceKey = Identity.create();
@@ -162,6 +171,142 @@ describe('the file page', () => {
     expect(res.headers.get('content-disposition')).toStartWith('attachment');
     expect(res.headers.get('x-content-type-options')).toBe('nosniff');
   });
+});
+
+describe('the file page in a browser', () => {
+  let browser: Browser;
+  const small = [
+    'export const small = 1;',
+    'export function twice(x: number): number {',
+    '  return x * 2;',
+    '}',
+    '',
+  ].join('\n');
+  // Past the 256 KiB a page carries, so the browser loads it from the raw
+  // route.
+  let big = '';
+  for (let i = 0; i < 6_000; i++)
+    big += `export function f${i}(x: number): number { return x * ${i}; }\n`;
+  // As many lines as the design's large file. Pierre counts 100,001 of them,
+  // the last one empty, which is past its default highlighting limit.
+  let huge = '';
+  for (let i = 0; i < 100_000; i++) huge += `const v${i} = ${i};\n`;
+
+  beforeAll(async () => {
+    expect(big.length).toBeGreaterThan(256 * 1024);
+    await migrateRepo(dev, aliceKey, org, 'view', [
+      { 'src/small.ts': small, 'src/big.ts': big, 'src/huge.ts': huge },
+    ]);
+    browser = await chromium.launch();
+  }, 240_000);
+
+  afterAll(async () => {
+    await browser?.close();
+  });
+
+  // A page in a browser signed in as Alice through a magic link, at the size
+  // the performance targets use.
+  async function asAlice(): Promise<Page> {
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+    });
+    const page = await context.newPage();
+    const link = await requestMagicLink(
+      new CookieJar(dev.base),
+      'alice@hub.test'
+    );
+    await page.goto(link);
+    await page.getByRole('heading', { name: 'Organizations' }).waitFor();
+    return page;
+  }
+
+  test('the file page highlights in a worker', async () => {
+    const page = await asAlice();
+    const workers: string[] = [];
+    page.on('worker', (worker) => workers.push(worker.url()));
+    // Notes each message the page sends a Worker and each answer it gets,
+    // by type, so the test sees the file's highlight go through one.
+    await page.addInitScript(() => {
+      const messages: string[] = [];
+      Object.assign(window, { __workerMessages: messages });
+      const Base = window.Worker;
+      window.Worker = class extends Base {
+        constructor(url: string | URL, options?: WorkerOptions) {
+          super(url, options);
+          this.addEventListener('message', (event: MessageEvent) => {
+            const data = event.data as { type?: string; requestType?: string };
+            messages.push(`answered ${data.type} ${data.requestType}`);
+          });
+        }
+        override postMessage(
+          message: unknown,
+          options?: StructuredSerializeOptions | Transferable[]
+        ): void {
+          messages.push(`sent ${(message as { type?: string }).type}`);
+          super.postMessage(message, options as StructuredSerializeOptions);
+        }
+      };
+    });
+    await page.goto(`${dev.base}/${org}/view/tree/src/small.ts`);
+    await lineOnScreen(page, /^export const small = 1;/, {
+      highlighted: true,
+      timeout: 60_000,
+    });
+    const messages = await page.evaluate(
+      () =>
+        (window as unknown as { __workerMessages: string[] }).__workerMessages
+    );
+    expect(workers.length).toBeGreaterThan(0);
+    for (const url of workers) expect(url).toStartWith(`${dev.base}/`);
+    expect(messages).toContain('sent file');
+    expect(messages).toContain('answered success file');
+    await page.context().close();
+  }, 120_000);
+
+  test('a file of 100,000 lines is highlighted', async () => {
+    const page = await asAlice();
+    await page.goto(`${dev.base}/${org}/view/tree/src/huge.ts`);
+    await lineOnScreen(page, /^const v0 = 0;/, {
+      highlighted: true,
+      timeout: 30_000,
+    });
+    await page.context().close();
+  }, 120_000);
+
+  test("a large file's raw request starts before hydration", async () => {
+    const page = await asAlice();
+    // Notes the moment the root marks the page hydrated.
+    await page.addInitScript(() => {
+      new MutationObserver((_, observer) => {
+        if (document.documentElement.dataset.hydrated === undefined) return;
+        Object.assign(window, { __hydratedAt: performance.now() });
+        observer.disconnect();
+      }).observe(document, {
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['data-hydrated'],
+      });
+    });
+    await page.goto(`${dev.base}/${org}/view/tree/src/big.ts`);
+    await lineOnScreen(page, /^export function f0\(x: number\)/, {
+      timeout: 60_000,
+    });
+    const seen = await page.evaluate(() => ({
+      hydratedAt: (window as unknown as { __hydratedAt?: number }).__hydratedAt,
+      raw: performance
+        .getEntriesByType('resource')
+        .filter((e) => new URL(e.name).pathname.startsWith('/api/raw/'))
+        .map((e) => ({
+          start: e.startTime,
+          initiator: (e as PerformanceResourceTiming).initiatorType,
+        })),
+    }));
+    // One download of the file, begun before React took the page over.
+    expect(seen.hydratedAt).toBeNumber();
+    expect(seen.raw).toHaveLength(1);
+    expect(seen.raw[0]?.start).toBeLessThan(seen.hydratedAt ?? 0);
+    await page.context().close();
+  }, 120_000);
 });
 
 describe('the change page', () => {

@@ -7,10 +7,11 @@ import {
 } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
 
+import { HighlightPool } from '@/components/worker-pool';
 import { getMe } from '@/server/fns';
 
 // Every page under this layout needs a signed-in user; anyone else goes to
-// the sign-in page.
+// the sign-in page. Its pages share one pool of highlight workers.
 export const Route = createFileRoute('/_app')({
   beforeLoad: async () => {
     const me = await getMe();
@@ -51,7 +52,9 @@ function AppLayout(): ReactNode {
           Sign out
         </button>
       </header>
-      <Outlet />
+      <HighlightPool>
+        <Outlet />
+      </HighlightPool>
     </div>
   );
 }

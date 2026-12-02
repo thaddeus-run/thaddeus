@@ -1,7 +1,7 @@
 import { MultiFileDiff, Virtualizer } from '@pierre/diffs/react';
 import { type ReactNode, useEffect, useState } from 'react';
 
-import { THEME } from './file-view';
+import { THEME, useHighlightPoolReady } from './worker-pool';
 
 export interface ChangedText {
   readonly path: string;
@@ -28,14 +28,16 @@ function large(f: ChangedText): boolean {
   return (f.before?.length ?? 0) + (f.after?.length ?? 0) > LARGE_DIFF_CHARS;
 }
 
-// Every changed file's diff, highlighted by Highlights and virtualized, in a
-// split or stacked layout the viewer picks once.
+// Every changed file's diff, highlighted by Highlights in the app's worker
+// pool and virtualized, in a split or stacked layout the viewer picks once.
+// The diffs render once the pool has started (useHighlightPoolReady).
 export function ChangeView(props: {
   readonly files: readonly ChangedText[];
   readonly onLayout?: (layout: 'split' | 'unified') => void;
 }): ReactNode {
   const [layout, setLayout] = useState<'split' | 'unified'>('split');
   useEffect(() => setLayout(storedLayout()), []);
+  const poolReady = useHighlightPoolReady();
 
   function choose(next: 'split' | 'unified'): void {
     setLayout(next);
@@ -64,39 +66,42 @@ export function ChangeView(props: {
           Stacked
         </button>
       </div>
-      <Virtualizer className="flex-1 overflow-auto">
-        {props.files.map((f) => (
-          <section
-            key={f.path}
-            id={`diff-${encodeURIComponent(f.path)}`}
-            data-path={f.path}
-          >
-            {f.tooLarge === true ? (
-              <p className="border-rule text-muted border-b px-4 py-3">
-                {f.path}: {f.kind}, too large to show on this page
-              </p>
-            ) : f.binary ? (
-              <p className="border-rule text-muted border-b px-4 py-3">
-                {f.path}: binary file {f.kind}
-              </p>
-            ) : (
-              <MultiFileDiff
-                oldFile={{ name: f.path, contents: f.before ?? '' }}
-                newFile={{ name: f.path, contents: f.after ?? '' }}
-                options={{
-                  theme: THEME,
-                  preferredHighlighter: 'highlights',
-                  diffStyle: layout,
-                  overflow: 'scroll',
-                  // Word-level marks inside changed lines cost most on big
-                  // diffs, so a large file shows whole-line changes only.
-                  ...(large(f) ? { lineDiffType: 'none' as const } : {}),
-                }}
-              />
-            )}
-          </section>
-        ))}
-      </Virtualizer>
+      {!poolReady && <p className="text-muted p-6">Loading the diffs</p>}
+      {poolReady && (
+        <Virtualizer className="flex-1 overflow-auto">
+          {props.files.map((f) => (
+            <section
+              key={f.path}
+              id={`diff-${encodeURIComponent(f.path)}`}
+              data-path={f.path}
+            >
+              {f.tooLarge === true ? (
+                <p className="border-rule text-muted border-b px-4 py-3">
+                  {f.path}: {f.kind}, too large to show on this page
+                </p>
+              ) : f.binary ? (
+                <p className="border-rule text-muted border-b px-4 py-3">
+                  {f.path}: binary file {f.kind}
+                </p>
+              ) : (
+                <MultiFileDiff
+                  oldFile={{ name: f.path, contents: f.before ?? '' }}
+                  newFile={{ name: f.path, contents: f.after ?? '' }}
+                  options={{
+                    theme: THEME,
+                    preferredHighlighter: 'highlights',
+                    diffStyle: layout,
+                    overflow: 'scroll',
+                    // Word-level marks inside changed lines cost most on big
+                    // diffs, so a large file shows whole-line changes only.
+                    ...(large(f) ? { lineDiffType: 'none' as const } : {}),
+                  }}
+                />
+              )}
+            </section>
+          ))}
+        </Virtualizer>
+      )}
     </div>
   );
 }

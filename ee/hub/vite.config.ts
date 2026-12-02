@@ -13,6 +13,11 @@ export default defineConfig({
   resolve: {
     alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) },
   },
+  // Pierre's highlight worker (src/components/worker-pool.tsx) loads its
+  // highlighter with a dynamic import. As an ES module worker it fetches only
+  // the one it uses, Highlights; the default iife format inlines every
+  // dynamic import, Shiki and all its grammars, into an 11 MB worker script.
+  worker: { format: 'es' },
   environments: {
     // The Worker's first import, @thaddeus.run/identity/workerd, must run
     // before libsodium loads (see src/worker.ts). A production build splits

@@ -2,29 +2,44 @@ import { createFileRoute } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
 
 import { ClientOnly } from '@/components/client-only';
-import { FileView } from '@/components/file-view';
+import { FileView, rawFetchScript, rawUrl } from '@/components/file-view';
 import { RepoHeader } from '@/components/repo-header';
 import { RepoTree } from '@/components/repo-tree';
 import { getTreePage } from '@/server/fns';
 
 // A repository's files: the tree of everything the viewer may read, and the
-// open file. Highlighting happens in the browser.
+// open file. Highlighting happens in the browser. A text file too large to
+// travel with the page starts downloading from the raw route in a script in
+// the page's head, while the browser is still loading the page's own
+// scripts, rather than after hydration.
 export const Route = createFileRoute('/_app/$org/$repo/tree/$')({
-  head: () => ({ meta: [{ title: 'Files · ThadHub' }] }),
   loader: ({ params }) =>
     getTreePage({
       data: { org: params.org, repo: params.repo, path: params._splat ?? '' },
     }),
+  head: ({ loaderData, params }) => {
+    const file = loaderData?.file ?? null;
+    return {
+      meta: [{ title: 'Files · ThadHub' }],
+      scripts:
+        file !== null && !file.binary && file.text === null
+          ? [
+              {
+                children: rawFetchScript(
+                  rawUrl(params.org, params.repo, file.path)
+                ),
+              },
+            ]
+          : [],
+    };
+  },
   component: Files,
 });
 
 function Files(): ReactNode {
   const { paths, file } = Route.useLoaderData();
   const { org, repo, _splat } = Route.useParams();
-  const raw =
-    file === null
-      ? ''
-      : `/api/raw/${org}/${repo}/${file.path.split('/').map(encodeURIComponent).join('/')}`;
+  const raw = file === null ? '' : rawUrl(org, repo, file.path);
   return (
     <div className="flex h-[calc(100vh-49px)] flex-col">
       <RepoHeader org={org} repo={repo} current="files" />
