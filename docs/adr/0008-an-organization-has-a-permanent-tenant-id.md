@@ -27,10 +27,10 @@ take it back, and no other organization may claim it. Releasing it would hand a
 stranger the redirects and the trust that went with the name. Loosening this
 later is a policy change, and tightening it later would not undo a takeover.
 
-Nobody is shown a tenant ID. The CLI and the pages show handles. The ID is not a
-secret, but nobody needs to type it, and every place that showed it would have
-to keep working. An older organization's ID is a handle it once had, so after a
-rename its ID would tell a stranger the old handle.
+Nothing shows a person a tenant ID. The CLI and the pages show handles. The ID
+is not a secret, but nobody needs to type it, and every place that showed it
+would have to keep working. An older organization's ID is a handle it once had,
+so after a rename its ID would tell a stranger the old handle.
 
 Some refusals from a tenant object name a tenant, and the hub passes them on. In
 each one it shows an organization's handle where the tenant object named that
@@ -42,6 +42,18 @@ only the tenant in it. In a message it does not know, it rewrites only tenant
 IDs of the `org-` form. It never searches a message for an older organization's
 ID as a word, because that ID can be a word such as `key`, which also appears
 inside a DID.
+
+The issue route still lets a caller test a guess. The hub passes an issue
+request to the tenant object before anyone has proved a key, and the tenant
+object refuses a wrong tenant name with `wrong_tenant` before it checks anything
+else. A request that names the right tenant gets a different refusal. An `org-`
+ID holds 144 random bits, so nobody guesses one. A renamed older organization's
+ID is its old handle, so a caller who already suspects that handle can confirm
+it. The same route answers 426 to a request that names the handle of a new or
+renamed organization, and 404 for a handle no organization has, as it did before
+tenant IDs. To close this, the hub would check the issue proof and the key's
+membership itself and answer the shared 404 otherwise, as resolve and prepare
+do. This change does not do that.
 
 ThadHub sends a signed-in member who reads under an old handle to the same
 address under the new one, with a 308 and `cache-control: private, no-store`.

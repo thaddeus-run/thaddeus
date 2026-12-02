@@ -43,9 +43,15 @@ custody and writes an audit record. That holds for:
 
 On the pages and the web API, everyone else gets the same 404,
 `{"error":"not_found"}`, for a path outside their grant, a repository in another
-organization, and one that does not exist. The signed machine routes answer a
-caller who has already proved its key with the refusal's code instead, such as
-403 `wrong_tenant` for a credential from another organization.
+organization, and one that does not exist. The signed machine routes answer with
+the refusal's code instead, such as 403 `wrong_tenant` for a credential from
+another organization. Resolve and prepare check the caller's key and its
+membership first and give everyone else that 404. The issue route passes the
+request to the tenant object before any proof. Its answers tell a caller without
+a key whether a handle exists and whether a tenant name they guessed is right,
+which for a renamed older organization confirms a guessed old handle.
+[ADR 0008](adr/0008-an-organization-has-a-permanent-tenant-id.md) says why this
+stays open.
 
 An organization's tenant ID names its tenant object, its authority tenant, its
 data keys, its head records and its R2 objects. It never changes, and no page or
