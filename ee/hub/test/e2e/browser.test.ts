@@ -254,6 +254,11 @@ describe('in a browser', () => {
       );
     for (let i = 0; i < 300 && (await toEnd()) < 20_000; i++)
       await Bun.sleep(100);
+    // The loading screen goes a frame after the first line is drawn, and a
+    // wheel over it would not reach the change.
+    await alice
+      .getByTestId('change-loading')
+      .waitFor({ state: 'detached', timeout: 30_000 });
     await alice.mouse.wheel(0, await toEnd());
     await alice
       .getByText('file 1 of 3')
