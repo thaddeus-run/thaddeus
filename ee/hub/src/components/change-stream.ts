@@ -1,8 +1,8 @@
 // Reading a change's parts in the browser. A part is NDJSON, one line per
 // file; readParts hands each file over as soon as its line is whole,
-// PartLoader reads the parts in order, checks each against the page data,
-// and decides when each part's files may show, and itemOf turns each file
-// into what CodeView shows.
+// ChangeWindow reads the parts, checks each against the page data, and
+// keeps a bounded window of consecutive files in the view, and itemOf turns
+// each file into what CodeView shows.
 
 import { type CodeViewItem, processFile } from '@pierre/diffs';
 
@@ -80,10 +80,29 @@ const MOVED =
 // change or the viewer's grant moved on since the page loaded.
 class Moved extends Error {}
 
-/** What the page shows about the loading. */
-export interface LoaderStatus {
-  /** How many files, from the first, have been handed to `show`. */
-  readonly shown: number;
+/**
+ * The most patch lines the view holds at once, each file's header counted
+ * as FILE_LINES. Pierre draws a line 20 px high, so 300,000 lines are at
+ * most 6M px even in the stacked layout, where every patch line is a row:
+ * half of the 12M px past which CodeView pages its scroller, which a
+ * reader's wheel could not get past at 10M lines. It is also a fixed bound
+ * on what the tab keeps of the change.
+ */
+export const WINDOW_LINES = 300_000;
+/**
+ * The most patch lines one step shows when the reader nears an end of the
+ * window, so the window moves by a third of itself at a time.
+ */
+export const STEP_LINES = 100_000;
+/** What a file's header and the gap after it take, in lines. */
+export const FILE_LINES = 3;
+
+/** What the page shows about the window. */
+export interface WindowStatus {
+  /** The index of the first file shown. */
+  readonly first: number;
+  /** One past the index of the last file shown. */
+  readonly end: number;
   /** Whether a part is being read. */
   readonly reading: boolean;
   /** Whether files the reader asked for are still to come. */
@@ -92,96 +111,180 @@ export interface LoaderStatus {
   readonly failed: string | null;
 }
 
-export interface PartLoaderOptions<T> {
+/** Where the window's files go: CodeView, or a list in a test. */
+export interface WindowView<T> {
+  /** Adds items below what is shown. */
+  append(items: readonly T[]): void;
+  /**
+   * Shows exactly `items`, which keep every file now on screen, and keeps
+   * those where they are on screen.
+   */
+  replace(items: readonly T[]): void;
+  /**
+   * The offsets, into what is shown, of the first and the last file on
+   * screen, or null while nothing is.
+   */
+  onScreen(): { readonly first: number; readonly last: number } | null;
+}
+
+export interface ChangeWindowOptions<T> {
   /** Every changed path the page lists, in order. */
   readonly paths: readonly string[];
   /** The parts those files come in, from the page data. */
   readonly parts: readonly PartRange[];
-  /** Requests part `n`. */
+  /** Requests part `n`. Any part may be requested again at any time. */
   readonly fetch: (n: number, signal: AbortSignal) => Promise<Response>;
-  /** Turns a file into what `show` takes, as soon as its line is read. */
+  /** Turns a file into an item, as soon as its line is read. */
   readonly parse: (file: ChangedFile, index: number) => T;
-  /** Shows the next files in order. */
-  readonly show: (items: T[]) => void;
+  /** How many lines an item takes. */
+  readonly lines: (item: T) => number;
+  readonly view: WindowView<T>;
   /** Called whenever `status()` may have changed. */
   readonly changed: () => void;
+  /** WINDOW_LINES unless a test wants less. */
+  readonly budget?: number;
+  /** STEP_LINES unless a test wants less. */
+  readonly step?: number;
 }
 
 /**
- * Reads a change's parts in order, one at a time, and shows their files in
- * order. The first part shows as it arrives. Each later part shows when the
- * page calls `more` (the reader nears the end of what is shown) or `through`
- * (the reader opens a file in it). One part past what may show is read
- * ahead and held, parsed, so `more` shows it at once.
+ * A window of consecutive files of a change in the view, never more than
+ * `budget` lines except for what is on screen. The parts are read one at a
+ * time and every part is checked against the page data: its lines must name
+ * the part's paths in order and be exactly as many. A part that ends short
+ * or names other files stops the window with a message; `retry` reads it
+ * again and skips the files that already arrived.
  *
- * Each part is checked against the page data: its lines must name the
- * part's paths in order and be exactly as many. A part that ends short
- * stops the loader with a message; `retry` reads it again and skips the
- * files that already arrived.
+ * - The first part shows as it arrives, and the one after it is read ahead.
+ * - `more` (the reader nears the end) shows the next files, at most `step`
+ *   lines of them, from what was read ahead or as they arrive; files above
+ *   the screen past the budget go in the same change.
+ * - `back` (the reader nears the top) reads the part before the window
+ *   again and puts up to `step` lines of its files above; files below the
+ *   screen past the budget go, and are read again when the reader comes
+ *   back down.
+ * - `jump` starts a new window at a file: what was shown goes, and the
+ *   file's part is read from that file on.
+ *
+ * Files [first, end) are shown, each once, in order.
  */
-export class PartLoader<T> {
-  readonly #options: PartLoaderOptions<T>;
-  readonly #abort = new AbortController();
-  // Files [0, received) have arrived whole; files [0, shown) are shown;
-  // `held` holds files [shown, received), parsed.
-  #received = 0;
-  #shown = 0;
-  #held: T[] = [];
-  // Parts [0, released) may show.
-  #released = 1;
-  #reading = false;
+export class ChangeWindow<T> {
+  readonly #options: ChangeWindowOptions<T>;
+  readonly #budget: number;
+  readonly #step: number;
+  // Files [lo, hi) are shown: `shown` holds their items, `weights` their
+  // lines and `total` the sum.
+  #lo = 0;
+  #hi = 0;
+  #shown: T[] = [];
+  #weights: number[] = [];
+  #total = 0;
+  // Files [hi, hi + ahead.length) have arrived, parsed, and wait to show.
+  #ahead: { item: T; lines: number }[] = [];
+  #aheadLines = 0;
+  // Files [hi, releasedEnd) show as soon as they arrive, until `stepLeft`
+  // more lines have shown.
+  #releasedEnd = 0;
+  #stepLeft = 0;
+  // Whether the reader asked for the files before lo.
+  #backWanted = false;
+  // Whether to read a part ahead of what may show. Not after files below
+  // the screen were dropped for files above it, until the reader comes
+  // back down.
+  #readAhead = true;
+  // The read under way and what stops it.
+  #reading: 'forward' | 'back' | null = null;
+  #stopRead: AbortController | null = null;
+  #stopped = false;
   #failed: string | null = null;
 
-  constructor(options: PartLoaderOptions<T>) {
+  constructor(options: ChangeWindowOptions<T>) {
     this.#options = options;
+    this.#budget = options.budget ?? WINDOW_LINES;
+    this.#step = options.step ?? STEP_LINES;
   }
 
-  status(): LoaderStatus {
+  status(): WindowStatus {
     return {
-      shown: this.#shown,
-      reading: this.#reading,
-      loading: this.#failed === null && this.#shown < this.#releasedEnd(),
+      first: this.#lo,
+      end: this.#hi,
+      reading: this.#reading !== null,
+      loading: this.#failed === null && (this.#wanted() || this.#backWanted),
       failed: this.#failed,
     };
   }
 
   /** Starts reading the first part. */
   start(): void {
-    void this.#run();
+    if (this.#options.parts.length === 0) return;
+    this.#releasedEnd = this.#partEnd(0);
+    this.#stepLeft = this.#step;
+    this.#pump();
   }
 
   /** Stops reading for good, as when the page goes away. */
   stop(): void {
-    this.#abort.abort();
+    this.#stopped = true;
+    this.#stopRead?.abort();
+  }
+
+  /** Shows the next files once the last step is shown. */
+  more(): void {
+    if (this.#failed !== null || this.#hi >= this.#options.paths.length) return;
+    if (this.#wanted()) return;
+    this.#releasedEnd = this.#partEnd(this.#partOf(this.#hi));
+    this.#stepLeft = this.#step;
+    this.#readAhead = true;
+    this.#flush();
+    this.#pump();
+    this.#options.changed();
   }
 
   /**
-   * Lets the next part show once every part before it has, and reads the
-   * one after it ahead.
+   * Reads the files before the window, once something is shown. A read
+   * ahead stops for it; a read of files the reader asked for finishes first.
    */
-  more(): void {
-    const { parts } = this.#options;
-    if (this.#shown < this.#releasedEnd() || this.#released >= parts.length)
-      return;
-    this.#released += 1;
-    this.#flush();
-    void this.#run();
+  back(): void {
+    if (this.#failed !== null || this.#backWanted) return;
+    if (this.#lo === 0 || this.#hi === this.#lo) return;
+    this.#backWanted = true;
+    if (this.#reading === 'forward' && !this.#wanted()) this.#stopRead?.abort();
+    this.#pump();
+    this.#options.changed();
   }
 
-  /** Lets every part up to the one holding file `index` show. */
-  through(index: number): void {
-    const part = this.#partOf(index);
-    if (part < 0 || part < this.#released) return;
-    this.#released = part + 1;
-    this.#flush();
-    void this.#run();
+  /** Starts a new window at file `index`. */
+  jump(index: number): void {
+    if (index < 0 || index >= this.#options.paths.length) return;
+    this.#stopRead?.abort();
+    this.#lo = index;
+    this.#hi = index;
+    this.#shown = [];
+    this.#weights = [];
+    this.#total = 0;
+    this.#ahead = [];
+    this.#aheadLines = 0;
+    this.#releasedEnd = this.#partEnd(this.#partOf(index));
+    this.#stepLeft = this.#step;
+    this.#backWanted = false;
+    this.#readAhead = true;
+    this.#failed = null;
+    this.#options.view.replace([]);
+    this.#pump();
+    this.#options.changed();
   }
 
   /** Reads the part that failed again. */
   retry(): void {
+    if (this.#failed === null) return;
     this.#failed = null;
+    this.#pump();
     this.#options.changed();
-    void this.#run();
+  }
+
+  // Whether files the reader asked for below the window are still to show.
+  #wanted(): boolean {
+    return this.#hi < this.#releasedEnd && this.#stepLeft > 0;
   }
 
   // The index of the part that holds file `index`, or -1.
@@ -200,38 +303,112 @@ export class PartLoader<T> {
     return -1;
   }
 
-  // The index one past the last file that may show.
-  #releasedEnd(): number {
-    const last = this.#options.parts[this.#released - 1];
-    return last === undefined ? 0 : last.start + last.count;
+  // One past the index of part `n`'s last file.
+  #partEnd(n: number): number {
+    const range = this.#options.parts[n];
+    return range === undefined ? 0 : range.start + range.count;
   }
 
-  // Reads parts in order while the next file to arrive is in a part that
-  // may show or in the one after it.
-  async #run(): Promise<void> {
-    if (this.#reading || this.#failed !== null) return;
-    const { paths } = this.#options;
-    const { signal } = this.#abort;
-    this.#reading = true;
+  // Starts the next read, if one is due and none is under way: the files
+  // before the window when the reader asked for them, else the next files
+  // below, if the reader asked for them or to read one part ahead of what
+  // may show.
+  #pump(): void {
+    if (this.#stopped || this.#failed !== null || this.#reading !== null)
+      return;
+    if (this.#backWanted && this.#lo > 0 && this.#hi > this.#lo) {
+      void this.#run('back', this.#partOf(this.#lo - 1));
+      return;
+    }
+    const received = this.#hi + this.#ahead.length;
+    if (received >= this.#options.paths.length) return;
+    const part = this.#partOf(received);
+    const ahead =
+      this.#readAhead &&
+      this.#aheadLines < this.#step &&
+      part <= this.#partOf(Math.max(this.#releasedEnd, 1) - 1) + 1;
+    if (this.#wanted() || ahead) void this.#run('forward', part);
+  }
+
+  // Runs one read of part `n` and starts the next one after it. A read that
+  // was stopped, by `jump`, `back` or `stop`, is not a failure.
+  async #run(kind: 'forward' | 'back', n: number): Promise<void> {
+    const stop = new AbortController();
+    this.#reading = kind;
+    this.#stopRead = stop;
     this.#options.changed();
     try {
-      while (!signal.aborted && this.#received < paths.length) {
-        const part = this.#partOf(this.#received);
-        if (part < 0 || part > this.#released) break;
-        await this.#read(part, signal);
-      }
+      if (kind === 'forward') await this.#readForward(n, stop.signal);
+      else await this.#readBack(n, stop.signal);
     } catch (error) {
-      if (!signal.aborted)
+      if (!stop.signal.aborted)
         this.#failed = error instanceof Moved ? MOVED : SHORT;
     } finally {
-      this.#reading = false;
-      if (!signal.aborted) this.#options.changed();
+      this.#reading = null;
+      this.#stopRead = null;
     }
+    if (this.#stopped) return;
+    this.#pump();
+    this.#options.changed();
   }
 
-  // Reads part `n` from its start, checking each line's path, and keeps the
-  // files that had not arrived before.
-  async #read(n: number, signal: AbortSignal): Promise<void> {
+  // Reads part `n` from its start, checking each line's path, and holds the
+  // files from the next one to arrive on.
+  async #readForward(n: number, signal: AbortSignal): Promise<void> {
+    await this.#read(n, signal, (file, index) => {
+      if (index !== this.#hi + this.#ahead.length) return;
+      const item = this.#options.parse(file, index);
+      const lines = this.#options.lines(item);
+      this.#ahead.push({ item, lines });
+      this.#aheadLines += lines;
+      this.#flush();
+    });
+  }
+
+  // Reads part `n` again for the files before the window, and puts the
+  // last `step` lines of them above it.
+  async #readBack(n: number, signal: AbortSignal): Promise<void> {
+    const lo = this.#lo;
+    const before: { file: ChangedFile; index: number }[] = [];
+    await this.#read(n, signal, (file, index) => {
+      if (index < lo) before.push({ file, index });
+    });
+    // The window moved while the part was read: the reader asks again.
+    if (this.#lo !== lo) return;
+    const items: T[] = [];
+    const weights: number[] = [];
+    let added = 0;
+    for (let i = before.length - 1; i >= 0 && added < this.#step; i--) {
+      const { file, index } = before[i] ?? {};
+      if (file === undefined || index === undefined) break;
+      const item = this.#options.parse(file, index);
+      const lines = this.#options.lines(item);
+      items.push(item);
+      weights.push(lines);
+      added += lines;
+    }
+    items.reverse();
+    weights.reverse();
+    const screen = this.#options.view.onScreen();
+    this.#lo -= items.length;
+    this.#shown = [...items, ...this.#shown];
+    this.#weights = [...weights, ...this.#weights];
+    this.#total += added;
+    this.#backWanted = false;
+    this.#trimBottom(
+      screen === null ? this.#shown.length - 1 : screen.last + items.length
+    );
+    this.#options.view.replace(this.#shown);
+  }
+
+  // Reads part `n`, checks that each line names the next path of the part
+  // and that the part holds exactly its count, and hands each file over
+  // with its index.
+  async #read(
+    n: number,
+    signal: AbortSignal,
+    onFile: (file: ChangedFile, index: number) => void
+  ): Promise<void> {
     const { paths, parts } = this.#options;
     const range = parts[n];
     if (range === undefined) throw new Error(SHORT);
@@ -239,26 +416,123 @@ export class PartLoader<T> {
     if (!res.ok || res.body === null) throw new Error(SHORT);
     let line = 0;
     await readParts(res.body, (file) => {
+      if (signal.aborted) throw new Error(SHORT);
       const index = range.start + line;
       if (line >= range.count || file.path !== paths[index]) throw new Moved();
       line += 1;
-      if (index < this.#received) return;
-      this.#held.push(this.#options.parse(file, index));
-      this.#received += 1;
-      this.#flush();
+      onFile(file, index);
     });
     if (line !== range.count) throw new Error(SHORT);
   }
 
-  // Shows the held files that may show.
+  // Shows the held files the reader asked for, and drops files above the
+  // screen past the budget in the same change.
   #flush(): void {
-    const room = this.#releasedEnd() - this.#shown;
-    if (room <= 0 || this.#held.length === 0) return;
-    const items = this.#held.splice(0, room);
-    this.#shown += items.length;
-    this.#options.show(items);
+    const added: T[] = [];
+    while (this.#ahead.length > 0 && this.#wanted()) {
+      const next = this.#ahead.shift();
+      if (next === undefined) break;
+      this.#aheadLines -= next.lines;
+      this.#shown.push(next.item);
+      this.#weights.push(next.lines);
+      this.#total += next.lines;
+      this.#hi += 1;
+      this.#stepLeft -= next.lines;
+      added.push(next.item);
+    }
+    if (added.length === 0) return;
+    if (this.#stepLeft <= 0) this.#releasedEnd = this.#hi;
+    if (this.#trimTop()) this.#options.view.replace(this.#shown);
+    else this.#options.view.append(added);
     this.#options.changed();
   }
+
+  // Drops files from the top while the window is past its budget and the
+  // file is above the screen. Says whether any went.
+  #trimTop(): boolean {
+    if (this.#total <= this.#budget) return false;
+    const screen = this.#options.view.onScreen();
+    if (screen === null) return false;
+    let drop = 0;
+    while (this.#total > this.#budget && drop < screen.first) {
+      this.#total -= this.#weights[drop] ?? 0;
+      drop += 1;
+    }
+    if (drop === 0) return false;
+    this.#shown.splice(0, drop);
+    this.#weights.splice(0, drop);
+    this.#lo += drop;
+    return true;
+  }
+
+  // Drops files from the bottom while the window is past its budget and the
+  // file is below the one at offset `last`, the last on screen. What was
+  // read ahead follows files no longer shown, so it goes too, and is read
+  // again when the reader comes back down.
+  #trimBottom(last: number): void {
+    let keep = this.#shown.length;
+    while (this.#total > this.#budget && keep - 1 > last) {
+      keep -= 1;
+      this.#total -= this.#weights[keep] ?? 0;
+    }
+    if (keep === this.#shown.length) return;
+    this.#shown.length = keep;
+    this.#weights.length = keep;
+    this.#hi = this.#lo + keep;
+    this.#ahead = [];
+    this.#aheadLines = 0;
+    this.#releasedEnd = this.#hi;
+    this.#stepLeft = 0;
+    this.#readAhead = false;
+  }
+}
+
+/**
+ * The offsets, into a list of item tops in px from the top of the view, of
+ * the first and the last item a screen `height` high at `top` reaches, or
+ * null for no items.
+ */
+export function screenRange(
+  tops: readonly number[],
+  top: number,
+  height: number
+): { first: number; last: number } | null {
+  if (tops.length === 0) return null;
+  let first = 0;
+  while (first + 1 < tops.length && (tops[first + 1] ?? 0) <= top) first += 1;
+  let last = first;
+  while (last + 1 < tops.length && (tops[last + 1] ?? 0) < top + height)
+    last += 1;
+  return { first, last };
+}
+
+/**
+ * Where the view must scroll to keep an item where it was on screen: the
+ * item's new top, less how far below the top of the screen it was.
+ */
+export function anchoredTop(
+  before: { readonly top: number; readonly scrollTop: number },
+  top: number
+): number {
+  return top - (before.top - before.scrollTop);
+}
+
+/** The status line's words for files [first, end) of `total`. */
+export function windowLabel(first: number, end: number, total: number): string {
+  const n = (x: number) => x.toLocaleString('en-US');
+  if (end <= first) return `loading file ${n(first + 1)} of ${n(total)}`;
+  if (end - first === 1) return `file ${n(first + 1)} of ${n(total)}`;
+  return `files ${n(first + 1)} to ${n(end)} of ${n(total)}`;
+}
+
+/**
+ * The lines an item takes in the window: its patch's rows in the stacked
+ * layout, the taller one, or 1 for a note, and its header.
+ */
+export function itemLines(item: CodeViewItem<undefined>): number {
+  return (
+    FILE_LINES + (item.type === 'diff' ? item.fileDiff.unifiedLineCount : 1)
+  );
 }
 
 // A key for a patch's text in the worker pool's cache: its length and two

@@ -523,7 +523,11 @@ describe('the parts of a change', () => {
         .getByText('This part of the change did not load in full.')
         .waitFor({ timeout: 60_000 });
       await tab.getByRole('button', { name: 'Retry' }).waitFor();
-      expect(await tab.getByText(/^showing [0-2] of 4$/).count()).toBe(1);
+      expect(
+        await tab
+          .getByText(/^(loading file 1|file 1|files 1 to 2) of 4$/)
+          .count()
+      ).toBe(1);
 
       // A part that ends cleanly but short, or that holds other files than
       // the page data gives it, fails the same way; a retry that gets the
@@ -554,7 +558,7 @@ describe('the parts of a change', () => {
         .waitFor({ timeout: 60_000 });
       // The two files that arrived whole stay shown.
       expect(
-        await tab.getByText('showing 2 of 6', { exact: true }).count()
+        await tab.getByText('files 1 to 2 of 6', { exact: true }).count()
       ).toBe(1);
       await serve((lines) => [
         lines[1] ?? '',
@@ -566,14 +570,14 @@ describe('the parts of a change', () => {
         .getByText('This change no longer matches the page.', { exact: false })
         .waitFor({ timeout: 60_000 });
       expect(
-        await tab.getByText('showing 2 of 6', { exact: true }).count()
+        await tab.getByText('files 1 to 2 of 6', { exact: true }).count()
       ).toBe(1);
       await tab.unroute('**/api/changes/**');
       await tab.getByRole('button', { name: 'Retry' }).click();
       // The status line goes once all six files are shown, and each is in
       // the view once: the retry skipped the two that had arrived.
       await tab
-        .getByText(/^showing \d+ of 6$/)
+        .getByTestId('change-window')
         .waitFor({ state: 'detached', timeout: 60_000 });
       expect(await tab.getByTestId('part-failed').count()).toBe(0);
       const files = (await page(alice, 'app', 2)).files.map((f) => f.path);

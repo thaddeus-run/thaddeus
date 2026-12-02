@@ -1,10 +1,16 @@
 import { expect, test } from 'bun:test';
 
 import {
+  anchoredTop,
   type ChangedFile,
+  ChangeWindow,
+  FILE_LINES,
+  itemLines,
   itemOf,
-  PartLoader,
   readParts,
+  screenRange,
+  WINDOW_LINES,
+  windowLabel,
 } from '../src/components/change-stream';
 
 // A stream that hands out `chunks` one per read and notes how many it has
@@ -81,30 +87,45 @@ test('readParts rejects a part that ends partway through a line', async () => {
   expect(seen).toEqual(['src/a.ts', 'bin.dat']);
 });
 
-// A change of seven files in four parts, served from memory: each request
-// for a part is noted, and the part's lines come back whole unless `cut`
-// says how many lines of that request to send.
-function change(
-  cut: (request: number) => number | undefined = () => undefined
+// A change of `paths` in `parts`, served from memory into a window whose
+// view is an array of the ids it shows. Each request for a part is noted,
+// and the part's lines come back whole unless `cut` says how many lines of
+// that request to send. Each file weighs `lines(path)` lines. `screen` says
+// which of the shown files are on screen, as offsets into what is shown; by
+// default the first one.
+function windowed(
+  options: {
+    paths?: string[];
+    parts?: { start: number; count: number }[];
+    lines?: (path: string) => number;
+    budget?: number;
+    step?: number;
+    cut?: (request: number) => number | undefined;
+    // The paths the parts hold, when they differ from the page data's.
+    served?: string[];
+  } = {}
 ) {
-  const paths = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
-  const parts = [
+  const paths = options.paths ?? ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
+  const parts = options.parts ?? [
     { start: 0, count: 2 },
     { start: 2, count: 2 },
     { start: 4, count: 1 },
     { start: 5, count: 2 },
   ];
   const requested: number[] = [];
-  const shown: string[] = [];
-  const loader = new PartLoader<string>({
+  const ids: string[] = [];
+  const calls: string[] = [];
+  let screen = (shown: readonly string[]) =>
+    shown.length === 0 ? null : { first: 0, last: 0 };
+  const win = new ChangeWindow<string>({
     paths,
     parts,
     fetch: (n) => {
       requested.push(n);
       const range = parts[n] ?? { start: 0, count: 0 };
-      const body = paths
+      const body = (options.served ?? paths)
         .slice(range.start, range.start + range.count)
-        .slice(0, cut(requested.length))
+        .slice(0, options.cut?.(requested.length))
         .map((path) =>
           line({ path, kind: 'modified', binary: false, patch: '' })
         )
@@ -112,62 +133,352 @@ function change(
       return Promise.resolve(new Response(body));
     },
     parse: (file) => file.path,
-    show: (items) => shown.push(...items),
+    lines: (path) => options.lines?.(path) ?? 1,
+    view: {
+      append: (items) => {
+        ids.push(...items);
+        calls.push(`append ${items.join(',')}`);
+      },
+      replace: (items) => {
+        ids.splice(0, ids.length, ...items);
+        calls.push(`replace ${items.join(',')}`);
+      },
+      onScreen: () => screen(ids),
+    },
     changed: () => undefined,
+    budget: options.budget,
+    step: options.step,
   });
-  return { loader, requested, shown };
+  // What the view shows is exactly the window's files, each once.
+  const holds = (want: string[]) => {
+    expect(ids).toEqual(want);
+    const { first, end } = win.status();
+    expect(ids).toEqual(paths.slice(first, end));
+  };
+  return {
+    win,
+    paths,
+    requested,
+    ids,
+    calls,
+    holds,
+    onScreen: (
+      next: (shown: readonly string[]) => { first: number; last: number } | null
+    ) => {
+      screen = next;
+    },
+  };
 }
 
-// Resolves once the loader has stopped reading.
-async function settled(loader: {
-  status(): { reading: boolean };
-}): Promise<void> {
-  for (let i = 0; i < 100 && loader.status().reading; i++) await Bun.sleep(1);
-  expect(loader.status().reading).toBe(false);
+// Resolves once the window has stopped reading.
+async function settled(win: { status(): { reading: boolean } }): Promise<void> {
+  for (let i = 0; i < 200 && win.status().reading; i++) await Bun.sleep(1);
+  expect(win.status().reading).toBe(false);
 }
 
-test('the loader shows the first part and keeps one more part read ahead', async () => {
-  const { loader, requested, shown } = change();
-  loader.start();
-  await settled(loader);
-  expect(shown).toEqual(['a', 'b']);
+test('the window shows the first part and keeps one more part read ahead', async () => {
+  const { win, requested, holds } = windowed();
+  win.start();
+  await settled(win);
+  holds(['a', 'b']);
   expect(requested).toEqual([0, 1]);
   // The next part shows at once from what was read ahead, and the one after
   // it is read next.
-  loader.more();
-  expect(shown).toEqual(['a', 'b', 'c', 'd']);
-  await settled(loader);
+  win.more();
+  holds(['a', 'b', 'c', 'd']);
+  await settled(win);
   expect(requested).toEqual([0, 1, 2]);
-  // Opening the last file reads every part up to it and shows them in order.
-  loader.through(6);
-  await settled(loader);
-  expect(shown).toEqual(['a', 'b', 'c', 'd', 'e', 'f', 'g']);
+  // A step already shown in full waits for the reader: nothing more shows
+  // until the next call.
+  win.more();
+  holds(['a', 'b', 'c', 'd', 'e']);
+  await settled(win);
   expect(requested).toEqual([0, 1, 2, 3]);
-  expect(loader.status()).toMatchObject({ shown: 7, failed: null });
+  win.more();
+  holds(['a', 'b', 'c', 'd', 'e', 'f', 'g']);
+  expect(win.status()).toMatchObject({ first: 0, end: 7, failed: null });
+});
+
+test('a step shows at most its lines of a part, and the next step the rest', async () => {
+  // One part of six files of 10 lines; a step is 25 lines.
+  const { win, requested, holds } = windowed({
+    paths: ['p0', 'q0', 'q1', 'q2', 'q3', 'q4'],
+    parts: [
+      { start: 0, count: 1 },
+      { start: 1, count: 5 },
+    ],
+    lines: () => 10,
+    step: 25,
+  });
+  win.start();
+  await settled(win);
+  holds(['p0']);
+  win.more();
+  // 10 + 10 + 10 reaches 25 lines: three files, then the step ends.
+  holds(['p0', 'q0', 'q1', 'q2']);
+  expect(win.status().loading).toBe(false);
+  win.more();
+  holds(['p0', 'q0', 'q1', 'q2', 'q3', 'q4']);
+  expect(requested).toEqual([0, 1]);
+});
+
+test('past its budget the window drops files above the screen and keeps the screen', async () => {
+  // Ten files of 10 lines in parts of two; the window holds 40 lines.
+  const paths = 'abcdefghij'.split('');
+  const { win, holds, calls, onScreen } = windowed({
+    paths,
+    parts: [0, 2, 4, 6, 8].map((start) => ({ start, count: 2 })),
+    lines: () => 10,
+    budget: 40,
+    step: 20,
+  });
+  // The reader is at the end: the last shown file is on screen.
+  onScreen((shown) =>
+    shown.length === 0
+      ? null
+      : { first: shown.length - 1, last: shown.length - 1 }
+  );
+  win.start();
+  await settled(win);
+  win.more();
+  holds(['a', 'b', 'c', 'd']);
+  win.more();
+  await settled(win);
+  // Past 40 lines: a goes as e comes, b as f comes.
+  holds(['c', 'd', 'e', 'f']);
+  expect(calls.at(-1)).toBe('replace c,d,e,f');
+  expect(win.status()).toMatchObject({ first: 2, end: 6 });
+  // A file on screen stays even past the budget.
+  onScreen(() => ({ first: 0, last: 3 }));
+  await settled(win);
+  win.more();
+  holds(['c', 'd', 'e', 'f', 'g', 'h']);
+});
+
+test('scrolling back reads the part before the window again and puts its files above', async () => {
+  const paths = 'abcdefghij'.split('');
+  const { win, holds, requested, onScreen } = windowed({
+    paths,
+    parts: [0, 2, 4, 6, 8].map((start) => ({ start, count: 2 })),
+    lines: () => 10,
+    budget: 40,
+    step: 20,
+  });
+  onScreen((shown) =>
+    shown.length === 0
+      ? null
+      : { first: shown.length - 1, last: shown.length - 1 }
+  );
+  win.start();
+  await settled(win);
+  win.more();
+  win.more();
+  await settled(win);
+  holds(['c', 'd', 'e', 'f']);
+  expect(requested).toEqual([0, 1, 2, 3]);
+  // Back at the top of the window: part 0 is read again and a, b go above;
+  // the files past the budget below the screen go.
+  onScreen(() => ({ first: 0, last: 0 }));
+  win.back();
+  await settled(win);
+  holds(['a', 'b', 'c', 'd']);
+  expect(requested).toEqual([0, 1, 2, 3, 0]);
+  expect(win.status()).toMatchObject({ first: 0, end: 4, loading: false });
+  // At the start there is nothing before; going down again reads e and f
+  // again from their part.
+  win.back();
+  onScreen((shown) => ({ first: shown.length - 1, last: shown.length - 1 }));
+  win.more();
+  await settled(win);
+  holds(['c', 'd', 'e', 'f']);
+  expect(requested.slice(5)).toEqual([2, 3]);
+});
+
+test('scrolling back within a part takes only the files before the window', async () => {
+  // One part of six files after a small first one; the window starts at q2.
+  const paths = ['p0', 'q0', 'q1', 'q2', 'q3', 'q4'];
+  const { win, holds, requested } = windowed({
+    paths,
+    parts: [
+      { start: 0, count: 1 },
+      { start: 1, count: 5 },
+    ],
+    lines: () => 10,
+    step: 15,
+  });
+  win.start();
+  await settled(win);
+  win.jump(3);
+  await settled(win);
+  // From q2 on, one step of 15 lines: q2 and q3.
+  holds(['q2', 'q3']);
+  win.back();
+  await settled(win);
+  // The part is read again; q1 and q0 come before q2, a step of 15 lines
+  // takes q1 and q0.
+  holds(['q0', 'q1', 'q2', 'q3']);
+  win.back();
+  await settled(win);
+  holds(['p0', 'q0', 'q1', 'q2', 'q3']);
+  expect(requested).toEqual([0, 1, 1, 1, 0]);
+});
+
+test('opening a file far outside the window starts a new window at it', async () => {
+  const { win, holds, requested, calls } = windowed();
+  win.start();
+  await settled(win);
+  holds(['a', 'b']);
+  win.jump(6);
+  // What was shown goes at once; the file's part is read.
+  expect(calls.at(-1)).toBe('replace ');
+  await settled(win);
+  holds(['g']);
+  expect(requested).toEqual([0, 1, 3]);
+  expect(win.status()).toMatchObject({ first: 6, end: 7 });
+  win.back();
+  await settled(win);
+  holds(['f', 'g']);
+  win.back();
+  await settled(win);
+  holds(['e', 'f', 'g']);
+  expect(requested).toEqual([0, 1, 3, 3, 2]);
+});
+
+test('each path shows at most once whatever the reader does', async () => {
+  // Forty files of 1 to 9 lines in parts of 1 to 5, a window of 60 lines,
+  // steps of 20, and 300 moves chosen by a fixed sequence.
+  let seed = 7;
+  const next = (n: number) => {
+    seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+    return seed % n;
+  };
+  const paths = Array.from({ length: 40 }, (_, i) => `f${i}`);
+  const parts: { start: number; count: number }[] = [];
+  for (let start = 0; start < paths.length; ) {
+    const count = Math.min(1 + next(5), paths.length - start);
+    parts.push({ start, count });
+    start += count;
+  }
+  const weights = new Map(paths.map((p) => [p, 1 + next(9)]));
+  const { win, ids, holds, onScreen } = windowed({
+    paths,
+    parts,
+    lines: (path) => weights.get(path) ?? 1,
+    budget: 60,
+    step: 20,
+  });
+  let at = 0;
+  onScreen((shown) =>
+    shown.length === 0
+      ? null
+      : {
+          first: Math.min(at, shown.length - 1),
+          last: Math.min(at + 1, shown.length - 1),
+        }
+  );
+  win.start();
+  for (let move = 0; move < 300; move++) {
+    const kind = next(10);
+    if (kind < 4) {
+      at = Math.max(0, ids.length - 2);
+      win.more();
+    } else if (kind < 8) {
+      at = 0;
+      win.back();
+    } else {
+      at = 0;
+      win.jump(next(paths.length));
+    }
+    if (next(2) === 0) await settled(win);
+    // Whatever is under way, the view shows exactly the window's files.
+    holds([...ids]);
+    expect(new Set(ids).size).toBe(ids.length);
+  }
+  await settled(win);
+  holds([...ids]);
+  expect(win.status().failed).toBeNull();
 });
 
 test('a retry after a short part shows each file once', async () => {
   // The first request for part 0 ends cleanly after one of its two lines.
-  const { loader, requested, shown } = change((request) =>
-    request === 1 ? 1 : undefined
-  );
-  loader.start();
-  await settled(loader);
-  expect(loader.status()).toMatchObject({
-    shown: 1,
+  const { win, requested, holds } = windowed({
+    cut: (request) => (request === 1 ? 1 : undefined),
+  });
+  win.start();
+  await settled(win);
+  expect(win.status()).toMatchObject({
+    end: 1,
     failed: 'This part of the change did not load in full.',
   });
-  expect(shown).toEqual(['a']);
+  holds(['a']);
   expect(requested).toEqual([0]);
-  loader.retry();
-  await settled(loader);
+  win.retry();
+  await settled(win);
   // Part 0 is read again from its start; `a` is checked and skipped.
   expect(requested).toEqual([0, 0, 1]);
-  expect(shown).toEqual(['a', 'b']);
-  expect(loader.status()).toMatchObject({ shown: 2, failed: null });
-  loader.through(6);
-  await settled(loader);
-  expect(shown).toEqual(['a', 'b', 'c', 'd', 'e', 'f', 'g']);
+  holds(['a', 'b']);
+  expect(win.status()).toMatchObject({ end: 2, failed: null });
+  win.more();
+  win.more();
+  await settled(win);
+  win.more();
+  holds(['a', 'b', 'c', 'd', 'e', 'f', 'g']);
+});
+
+test('a part that names other files stops the window with a message', async () => {
+  const { win, holds } = windowed({
+    served: ['a', 'b', 'x', 'd', 'e', 'f', 'g'],
+  });
+  win.start();
+  await settled(win);
+  win.more();
+  await settled(win);
+  holds(['a', 'b']);
+  expect(win.status().failed).toBe(
+    'This change no longer matches the page. Reload the page to see it.'
+  );
+});
+
+test('the screen and the anchor are found from item tops', () => {
+  // Items at 0, 100, 250 and 600, a screen 200 high.
+  const tops = [0, 100, 250, 600];
+  expect(screenRange(tops, 0, 200)).toEqual({ first: 0, last: 1 });
+  expect(screenRange(tops, 120, 200)).toEqual({ first: 1, last: 2 });
+  expect(screenRange(tops, 700, 200)).toEqual({ first: 3, last: 3 });
+  expect(screenRange([], 0, 200)).toBeNull();
+  // An item 30 px above the top of the screen moves to 1,030: the screen
+  // follows to 1,060, so the item stays 30 px above it.
+  expect(anchoredTop({ top: 70, scrollTop: 100 }, 1_030)).toBe(1_060);
+  // An item 40 px down the screen that moves up by 500.
+  expect(anchoredTop({ top: 540, scrollTop: 500 }, 40)).toBe(0);
+});
+
+test('the status line names the files in the window', () => {
+  expect(windowLabel(1_200, 1_450, 2_000)).toBe(
+    'files 1,201 to 1,450 of 2,000'
+  );
+  expect(windowLabel(0, 1, 3)).toBe('file 1 of 3');
+  expect(windowLabel(4, 4, 6)).toBe('loading file 5 of 6');
+});
+
+test('a file weighs its patch rows and its header', () => {
+  const diff = itemOf(
+    {
+      path: 'x.ts',
+      kind: 'modified',
+      binary: false,
+      patch:
+        'diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1,3 +1,3 @@\n ctx\n-a\n-b\n+c\n+d\n',
+    },
+    'acme/app@2'
+  );
+  expect(itemLines(diff)).toBe(5 + FILE_LINES);
+  const note = itemOf(
+    { path: 'b.dat', kind: 'added', binary: true, patch: null },
+    'acme/app@2'
+  );
+  expect(itemLines(note)).toBe(1 + FILE_LINES);
+  expect(WINDOW_LINES).toBe(300_000);
 });
 
 test('a patch the parser throws on shows as a note in its place', () => {

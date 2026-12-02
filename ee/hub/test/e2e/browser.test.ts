@@ -234,9 +234,9 @@ describe('in a browser', () => {
       );
     await migrateRepo(dev, key, org, 'many', [files(1), files(2)]);
     await open(alice, `/${org}/many/changes/2`);
-    await alice.getByText('showing 1 of 3').waitFor({ timeout: 60_000 });
+    await alice.getByText('file 1 of 3').waitFor({ timeout: 60_000 });
     await alice.getByRole('button', { name: 'Show the next part' }).click();
-    await alice.getByText('showing 1 of 3').waitFor({ state: 'detached' });
+    await alice.getByText('file 1 of 3').waitFor({ state: 'detached' });
     expect(
       await alice.getByRole('button', { name: /Show the next/ }).count()
     ).toBe(0);

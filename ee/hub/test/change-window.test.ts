@@ -140,6 +140,49 @@ async function wheelToEnd(tab: Page): Promise<string> {
   return last;
 }
 
+// What the page's CodeView holds, checked to be consecutive files of the
+// change in order, so no file is there twice.
+async function held(tab: Page): Promise<string[]> {
+  const ids = await codeViewIds(tab);
+  const first = paths.indexOf(ids[0] ?? '');
+  if (ids.length > 0)
+    expect(ids).toEqual(paths.slice(first, first + ids.length));
+  // Within the budget: 300,000 lines and the files on screen, at 4,003
+  // lines a file with its header.
+  expect(ids.length).toBeLessThanOrEqual(76);
+  return ids;
+}
+
+// Waits until the window holds files past `last`.
+async function grows(tab: Page, last: string): Promise<string[]> {
+  await tab.waitForFunction(
+    (last) => {
+      const items = (
+        window as unknown as {
+          __INSTANCE?: { items?: { item: { id: string } }[] };
+        }
+      ).__INSTANCE?.items;
+      return items !== undefined && items.at(-1)?.item.id !== last;
+    },
+    last,
+    { timeout: 60_000, polling: 100 }
+  );
+  return held(tab);
+}
+
+// The status line's words for the window.
+const windowText = (tab: Page) =>
+  tab.getByTestId('change-window').textContent();
+
+// Wheels up exactly to the top of what the scroller holds, and says which
+// file was first there.
+async function wheelToTop(tab: Page): Promise<string> {
+  await hover(tab);
+  const { top, first } = await edges(tab);
+  await tab.mouse.wheel(0, -top);
+  return first;
+}
+
 describe('a change larger than the view', () => {
   test('a part that arrives while the reader is at the end is drawn without another scroll', async () => {
     const tab = await asAlice();
@@ -176,6 +219,102 @@ describe('a change larger than the view', () => {
       highlighted: true,
       timeout: 15_000,
     });
+    await tab.context().close();
+  }, 180_000);
+
+  test('scrolling to the end again and again reaches the last file with the window bounded', async () => {
+    const tab = await asAlice();
+    await tab.goto(`${dev.base}/${org}/wide/changes/2`);
+    await lineOnScreen(tab, firstLine(paths[0] ?? ''), {
+      highlighted: true,
+      timeout: 60_000,
+    });
+    let dropped = false;
+    for (let step = 0; step < 60; step++) {
+      await held(tab);
+      const last = await wheelToEnd(tab);
+      if (last === paths.at(-1)) break;
+      const after = await grows(tab, last);
+      // The file that was last is still where the wheel put it: what the
+      // window added below and dropped above did not move the screen.
+      await lineOnScreen(tab, lastLine(last), { timeout: 10_000 });
+      if (after[0] !== paths[0]) dropped = true;
+    }
+    expect(dropped).toBe(true);
+    await wheelToEnd(tab);
+    await lineOnScreen(tab, lastLine(paths.at(-1) ?? ''), {
+      highlighted: true,
+      timeout: 30_000,
+    });
+    const ids = await held(tab);
+    expect(ids.at(-1)).toBe(paths.at(-1));
+    expect(ids[0]).not.toBe(paths[0]);
+    expect(await windowText(tab)).toBe(
+      `files ${paths.indexOf(ids[0] ?? '') + 1} to 200 of 200`
+    );
+    await tab.context().close();
+  }, 300_000);
+
+  test('scrolling back to the top shows the first file again, every file once', async () => {
+    const tab = await asAlice();
+    await tab.goto(`${dev.base}/${org}/wide/changes/2`);
+    await lineOnScreen(tab, firstLine(paths[0] ?? ''), {
+      highlighted: true,
+      timeout: 60_000,
+    });
+    // Down until the window has left the first files behind.
+    for (let step = 0; step < 60; step++) {
+      const before = await held(tab);
+      if (before[0] !== paths[0] && before.length > 0) break;
+      await grows(tab, await wheelToEnd(tab));
+    }
+    expect((await held(tab))[0]).not.toBe(paths[0]);
+    // Then up, a wheel to the top of the window at a time.
+    for (let step = 0; step < 60; step++) {
+      await held(tab);
+      const first = await wheelToTop(tab);
+      if (first === paths[0]) break;
+      await tab.waitForFunction(
+        (first) =>
+          (
+            window as unknown as {
+              __INSTANCE?: { items?: { item: { id: string } }[] };
+            }
+          ).__INSTANCE?.items?.[0]?.item.id !== first,
+        first,
+        { timeout: 60_000, polling: 100 }
+      );
+      // The file that was first is still on screen.
+      await lineOnScreen(tab, firstLine(first), { timeout: 10_000 });
+    }
+    await wheelToTop(tab);
+    await lineOnScreen(tab, firstLine(paths[0] ?? ''), {
+      highlighted: true,
+      timeout: 30_000,
+    });
+    expect((await held(tab))[0]).toBe(paths[0]);
+    await tab.context().close();
+  }, 300_000);
+
+  test('opening a file far outside the window from the tree shows it', async () => {
+    const tab = await asAlice();
+    await tab.goto(`${dev.base}/${org}/wide/changes/2`);
+    await lineOnScreen(tab, firstLine(paths[0] ?? ''), {
+      highlighted: true,
+      timeout: 60_000,
+    });
+    const target = paths[190] ?? '';
+    await tab.getByPlaceholder('Search').fill('f190.ts');
+    await tab.locator(`button[data-item-path="${target}"]`).click();
+    await lineOnScreen(tab, firstLine(target), {
+      highlighted: true,
+      timeout: 60_000,
+    });
+    // A window around the file, not every file up to it: the files of the
+    // second part never came back.
+    const ids = await held(tab);
+    expect(ids).toContain(target);
+    expect(ids).not.toContain(paths[1]);
     await tab.context().close();
   }, 180_000);
 });

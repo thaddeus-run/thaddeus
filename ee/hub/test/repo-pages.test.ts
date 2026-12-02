@@ -811,7 +811,7 @@ describe('the change page in a browser', () => {
       undefined,
       { timeout: 60_000 }
     );
-    expect(await tab.getByText('showing 3 of 6').count()).toBe(1);
+    expect(await tab.getByText('files 1 to 3 of 6').count()).toBe(1);
     expect((await partsRequested(tab)).map((p) => p.part)).toEqual([0, 1]);
     // Split by default; the stacked layout puts both sides in one column.
     const layouts = () =>
@@ -853,11 +853,11 @@ describe('the change page in a browser', () => {
       highlighted: true,
       timeout: 60_000,
     });
-    await tab.getByText('showing 3 of 6').waitFor({ state: 'detached' });
+    await tab.getByTestId('change-window').waitFor({ state: 'detached' });
     await tab.context().close();
   }, 180_000);
 
-  test('opening a file from the tree loads the parts up to it', async () => {
+  test('opening a file from the tree loads a window around it', async () => {
     const tab = await asAlice();
     // The read-ahead of the second part is held back here, so opening a
     // file in it has to wait for that download.
@@ -875,13 +875,23 @@ describe('the change page in a browser', () => {
     });
     await tab.locator('button[data-item-path="b/tail.ts"]').click();
     await Bun.sleep(500);
-    expect(await tab.getByText('showing 3 of 6').count()).toBe(1);
+    // The view starts again at the file and waits for its part.
+    expect(await tab.getByText('loading file 5 of 6').count()).toBe(1);
     release();
     await lineOnScreen(tab, /^export const tail = 2;/, {
       highlighted: true,
       timeout: 60_000,
     });
-    await tab.getByText('showing 3 of 6').waitFor({ state: 'detached' });
+    // With the file at the top of the view, the reader is near the top of
+    // the window, so the file before it comes back above; the file stays on
+    // screen, and nothing more loads until the reader scrolls up.
+    await tab.getByText('files 4 to 6 of 6', { exact: true }).waitFor();
+    expect(await codeViewIds(tab)).toEqual([
+      'b/next.ts',
+      'b/tail.ts',
+      'b/z.dat',
+    ]);
+    await lineOnScreen(tab, /^export const tail = 2;/, { timeout: 10_000 });
     // The binary file shows a one-line note in its place.
     await tab.locator('button[data-item-path="b/z.dat"]').click();
     await lineOnScreen(tab, /^Binary file, modified/, { timeout: 30_000 });
@@ -895,7 +905,7 @@ describe('the change page in a browser', () => {
       highlighted: true,
       timeout: 60_000,
     });
-    await tab.getByText('showing 3 of 6', { exact: true }).waitFor();
+    await tab.getByText('files 1 to 3 of 6', { exact: true }).waitFor();
     // The router loads this version's page data again, as after
     // router.invalidate() or a navigation to the same URL. The router puts
     // itself on `window.__TSR_ROUTER__` in the browser.
@@ -918,7 +928,7 @@ describe('the change page in a browser', () => {
     );
     await tab.mouse.wheel(0, left + 1_000);
     await tab
-      .getByText(/^showing \d+ of 6$/)
+      .getByTestId('change-window')
       .waitFor({ state: 'detached', timeout: 60_000 });
     expect(await tab.getByTestId('part-failed').count()).toBe(0);
     expect(await codeViewIds(tab)).toEqual([

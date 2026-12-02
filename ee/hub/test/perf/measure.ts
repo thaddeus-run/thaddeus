@@ -41,6 +41,7 @@ import {
 } from '../../../../packages/cli/src/hub-client';
 import { Author } from '../../../../packages/migrate/test/helpers';
 import { createServer } from '../../../../packages/server/src';
+import { windowLabel } from '../../src/components/change-stream';
 import { seededFirstLine } from '../../src/trusted/seeded';
 import { lastEmail, signInByMagicLink } from '../support/browser';
 import { lineOnScreen } from '../support/code-lines';
@@ -566,9 +567,8 @@ try {
         scrollHeight: v === undefined ? null : Math.round(v.getScrollHeight()),
         height: v === undefined ? null : Math.round(v.getHeight()),
         status:
-          [...document.querySelectorAll('span')]
-            .map((el) => el.textContent ?? '')
-            .find((t) => t.startsWith('showing ')) ?? null,
+          document.querySelector('[data-testid="change-window"]')
+            ?.textContent ?? null,
         nextLineTop,
         windowHeight: innerHeight,
       };
@@ -600,7 +600,7 @@ try {
       if (firstPart === undefined || nextPattern === undefined)
         return { firstLine };
       await page
-        .getByText(`showing ${firstPart.count} of ${changeData.files.length}`, {
+        .getByText(windowLabel(0, firstPart.count, changeData.files.length), {
           exact: true,
         })
         .waitFor({ timeout: 600_000 });
@@ -688,15 +688,17 @@ try {
 
   // The whole change, in one more load: the first changed line, then a
   // wheel to the end of what is shown whenever no file has shown for 2 s,
-  // until every file is shown, then a wheel to the end and the last file's
-  // last line on screen with its colours. `ms` runs from just before the
-  // first wheel. `steps` notes each time more files showed: how many, ms
-  // since the first wheel, the main thread's JS heap in MiB (CDP
-  // Performance.getMetrics, JSHeapUsedSize) and the renderer's resident
-  // memory, workers included (`rendererMemory`). `renderers` is each
-  // renderer's most resident memory since it started, read at the end. A
-  // crash of the tab ends the walk with what had shown by then, and
-  // `reached` says whether the last line was seen.
+  // until the last file is in the view, then a wheel to the end and the
+  // last file's last line on screen with its colours. `ms` runs from just
+  // before the first wheel. `steps` notes each time more files showed: how
+  // far into the change the view reaches (`shown`, one past the index of
+  // its last file), how many files it holds (`held`), ms since the first
+  // wheel, the main thread's JS heap in MiB (CDP Performance.getMetrics,
+  // JSHeapUsedSize) and the renderer's resident memory, workers included
+  // (`rendererMemory`). `renderers` is each renderer's most resident memory
+  // since it started, read at the end. A crash of the tab ends the walk with
+  // what had shown by then, and `reached` says whether the last line was
+  // seen.
   //
   // When no file has shown for 2 minutes of wheels, `stalled` notes where
   // CodeView and its scroller stood, with a screenshot, and the walk goes on
@@ -713,6 +715,7 @@ try {
     });
     const steps: {
       shown: number;
+      held: number;
       ms: number;
       heapMiB: number;
       rssMiB: number;
@@ -726,6 +729,7 @@ try {
       wheels: 0,
       peakHeapMiB: 0,
       shown: 0,
+      mostHeld: 0,
       crashed: false,
       error: undefined as string | undefined,
       renderers: [] as ReturnType<typeof rendererMemory>,
@@ -741,19 +745,30 @@ try {
         | undefined,
     };
     type Viewer = {
-      items?: unknown[];
+      items?: { item: { id: string } }[];
       scrollPageOffset?: number;
       getScrollHeight(): number;
       getScrollTop(): number;
       getHeight(): number;
     };
-    // Pierre's CodeView leaves itself on window.__INSTANCE.
-    const shownNow = () =>
-      page.evaluate(
-        () =>
-          (window as unknown as { __INSTANCE?: Viewer }).__INSTANCE?.items
-            ?.length ?? 0
-      );
+    // How far into the change the view reaches, one past the index of the
+    // last file it holds, and how many files it holds. Pierre's CodeView
+    // leaves itself on window.__INSTANCE.
+    const paths = changeData.files.map((f) => f.path);
+    const viewNow = async () => {
+      const ids = await page.evaluate(() => {
+        const items = (window as unknown as { __INSTANCE?: Viewer }).__INSTANCE
+          ?.items;
+        return {
+          last: items?.at(-1)?.item.id ?? null,
+          held: items?.length ?? 0,
+        };
+      });
+      const shown = ids.last === null ? 0 : paths.indexOf(ids.last) + 1;
+      out.mostHeld = Math.max(out.mostHeld, ids.held);
+      return { shown, held: ids.held };
+    };
+    const shownNow = async () => (await viewNow()).shown;
     // A wheel past the end of what is shown, by CodeView's own measure of
     // the change's height, which is larger than the scroller's.
     const wheelToEnd = async () => {
@@ -793,26 +808,24 @@ try {
       while (out.shown < total) {
         await wheelToEnd();
         const before = out.shown;
-        const next = await page
+        const last = paths[before - 1] ?? null;
+        await page
           .waitForFunction(
-            (prev) => {
-              const n =
-                (window as unknown as { __INSTANCE?: Viewer }).__INSTANCE?.items
-                  ?.length ?? 0;
-              return n > prev ? n : 0;
-            },
-            before,
+            (prev) =>
+              (
+                window as unknown as { __INSTANCE?: Viewer }
+              ).__INSTANCE?.items?.at(-1)?.item.id !== prev,
+            last,
             { timeout: 2_000, polling: 100 }
           )
-          .then(
-            (h) => h.jsonValue(),
-            () => before
-          );
-        if (next > before) {
-          out.shown = next;
+          .catch(() => undefined);
+        const now = await viewNow();
+        if (now.shown > before) {
+          out.shown = now.shown;
           still = 0;
           steps.push({
-            shown: next,
+            shown: now.shown,
+            held: now.held,
             ms: await since(),
             heapMiB: await heapMiB(),
             rssMiB: Math.max(0, ...rendererMemory().map((r) => r.nowMiB)),
@@ -883,9 +896,11 @@ try {
             highlighted: true,
             timeout: 2_000,
           }).catch(() => undefined);
-          tree.shown = await shownNow();
+          const now = await viewNow();
+          tree.shown = now.shown;
           tree.steps.push({
-            shown: tree.shown,
+            shown: now.shown,
+            held: now.held,
             ms: Math.round(
               (await page.evaluate(() => performance.now())) - clicked
             ),

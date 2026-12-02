@@ -18,19 +18,27 @@ import {
 } from 'react';
 
 import {
+  anchoredTop,
+  ChangeWindow,
+  itemLines,
   itemOf,
-  type LoaderStatus,
-  PartLoader,
   type PartRange,
+  screenRange,
+  windowLabel,
+  type WindowStatus,
+  type WindowView,
 } from './change-stream';
 import { rawUrl } from './file-view';
 import { THEME } from './worker-pool';
 
 type Item = CodeViewItem<undefined>;
+type Viewer = NonNullable<
+  ReturnType<CodeViewHandle<undefined, undefined>['getInstance']>
+>;
 
 /** What the change page's tree asks of the view. */
 export interface ChangeViewHandle {
-  /** Scrolls to a file's diff, after loading the parts up to it. */
+  /** Scrolls to a file's diff, after loading a window around it. */
   open(path: string): void;
 }
 
@@ -57,20 +65,43 @@ function nearEnd(viewer: {
   );
 }
 
+// Whether the reader is within two screens of the top of what is shown.
+function nearTop(viewer: { getHeight(): number; getScrollTop(): number }) {
+  const height = viewer.getHeight();
+  return height > 0 && viewer.getScrollTop() < 2 * height;
+}
+
 // Marks CodeView's scroll container for tests and measurements.
 function markScroller(node: HTMLDivElement | null): void {
   node?.setAttribute('data-testid', 'change-scroller');
+}
+
+// The offsets of the first and last of `items` on CodeView's screen, from
+// their tops; null when none are shown.
+function itemsOnScreen(
+  viewer: Viewer,
+  items: readonly Item[]
+): { first: number; last: number } | null {
+  return screenRange(
+    items.map((item) => viewer.getTopForItem(item.id) ?? 0),
+    viewer.getScrollTop(),
+    viewer.getHeight()
+  );
 }
 
 /**
  * A change's diffs in one virtualized CodeView, highlighted in the app's
  * worker pool, in a split or stacked layout the viewer picks once.
  *
- * The parts stream in order (PartLoader): each file is parsed and added as
- * soon as its line arrives, so the first diff shows before its part ends.
- * The next part shows when the reader comes within two screens of the end,
- * and one part past that is always read ahead. Expanding the context around
- * a hunk reads both versions of that one file from the raw route.
+ * CodeView holds a window of consecutive files (ChangeWindow), never more
+ * than WINDOW_LINES lines except for what is on screen. The parts stream
+ * in: each file is parsed and added as soon as its line arrives, so the
+ * first diff shows before its part ends. Near the end of the window the
+ * next files show, and files above the screen go; near the top the files
+ * before it are read again and go above, and files below the screen go.
+ * What is on screen stays in place through both. One part past what shows
+ * is read ahead. Expanding the context around a hunk reads both versions of
+ * that one file from the raw route.
  */
 export function ChangeView(props: {
   readonly org: string;
@@ -93,14 +124,17 @@ export function ChangeView(props: {
   }));
   const [layout, setLayout] = useState<'split' | 'unified'>('split');
   useEffect(() => setLayout(storedLayout()), []);
-  const [status, setStatus] = useState<LoaderStatus>({
-    shown: 0,
+  const [status, setStatus] = useState<WindowStatus>({
+    first: 0,
+    end: 0,
     reading: true,
     loading: true,
     failed: null,
   });
   const codeView = useRef<CodeViewHandle<undefined, undefined>>(null);
-  const loader = useRef<PartLoader<Item> | null>(null);
+  const loader = useRef<ChangeWindow<Item> | null>(null);
+  // What CodeView holds, in order, as the window last gave it.
+  const held = useRef<Item[]>([]);
   // The file the reader opened from the tree, until it is shown.
   const opening = useRef<string | null>(null);
   const indexOf = useMemo(
@@ -117,42 +151,93 @@ export function ChangeView(props: {
     }
   }
 
-  // Scrolls to the opened file once it is shown.
+  // Scrolls to the opened file once it is shown, at once, so a change of
+  // the window right after works from where the file is.
   const scrollToOpened = useCallback(() => {
     const path = opening.current;
-    const index = path === null ? undefined : indexOf.get(path);
-    const shown = loader.current?.status().shown ?? 0;
-    if (path === null || index === undefined || index >= shown) return;
-    opening.current = null;
-    codeView.current?.scrollTo({ type: 'item', id: path, align: 'start' });
-  }, [indexOf]);
-
-  // Lets the next part show when the reader nears the end of what is shown.
-  const checkEnd = useCallback(() => {
     const viewer = codeView.current?.getInstance();
-    if (viewer !== undefined && nearEnd(viewer)) loader.current?.more();
+    if (path === null || viewer === undefined) return;
+    if (!held.current.some((item) => item.id === path)) return;
+    opening.current = null;
+    viewer.scrollTo({ type: 'item', id: path, align: 'start' });
+    viewer.render(true);
+  }, []);
+
+  // Moves the window when the reader nears either end of it.
+  const checkEdges = useCallback(() => {
+    const viewer = codeView.current?.getInstance();
+    if (viewer === undefined) return;
+    if (nearEnd(viewer)) loader.current?.more();
+    if (nearTop(viewer)) loader.current?.back();
   }, []);
 
   // Reads the change's parts into CodeView, from the first.
   useEffect(() => {
     const keyBase = `${org}/${repo}@${version}`;
-    const current = new PartLoader<Item>({
-      paths: files.map((f) => f.path),
-      parts,
-      fetch: (n, signal) =>
-        fetch(`/api/changes/${org}/${repo}/${version}?part=${n}`, { signal }),
-      parse: (file) => itemOf(file, keyBase),
-      show: (items) => {
+    const view: WindowView<Item> = {
+      append(items) {
         const handle = codeView.current;
-        handle?.addItems(items);
+        if (handle === null) return;
+        held.current.push(...items);
+        handle.addItems(items);
         // Pierre 1.6.4's addItems skips drawing when the new items start
         // below the range it last drew, and that range ends where the old
         // items end even when the screen reaches past them into the footer.
         // So files added while the reader was at the end were not drawn
         // until the next scroll. Drawing again works the range out anew.
-        handle?.getInstance()?.render();
+        handle.getInstance()?.render();
         scrollToOpened();
       },
+      replace(items) {
+        const viewer = codeView.current?.getInstance();
+        if (viewer === undefined) return;
+        // The first file on screen that stays, and where it is.
+        const before = held.current;
+        const kept = new Set(items.map((item) => item.id));
+        const screen = itemsOnScreen(viewer, before);
+        let anchor: { id: string; top: number; scrollTop: number } | null =
+          null;
+        for (
+          let i = screen?.first ?? 0;
+          screen !== null && i <= screen.last;
+          i++
+        ) {
+          const id = before[i]?.id;
+          const top = id === undefined ? undefined : viewer.getTopForItem(id);
+          if (id !== undefined && top !== undefined && kept.has(id)) {
+            anchor = { id, top, scrollTop: viewer.getScrollTop() };
+            break;
+          }
+        }
+        held.current = [...items];
+        viewer.setItems(items);
+        viewer.render(true);
+        const top =
+          anchor === null ? undefined : viewer.getTopForItem(anchor.id);
+        if (anchor !== null && top !== undefined) {
+          const want = anchoredTop(anchor, top);
+          if (Math.abs(viewer.getScrollTop() - want) >= 1) {
+            viewer.scrollTo({ type: 'position', position: want });
+            viewer.render(true);
+          }
+        }
+        scrollToOpened();
+      },
+      onScreen() {
+        const viewer = codeView.current?.getInstance();
+        return viewer === undefined
+          ? null
+          : itemsOnScreen(viewer, held.current);
+      },
+    };
+    const current = new ChangeWindow<Item>({
+      paths: files.map((f) => f.path),
+      parts,
+      fetch: (n, signal) =>
+        fetch(`/api/changes/${org}/${repo}/${version}?part=${n}`, { signal }),
+      parse: (file) => itemOf(file, keyBase),
+      lines: itemLines,
+      view,
       changed: () => setStatus(current.status()),
     });
     loader.current = current;
@@ -163,12 +248,12 @@ export function ChangeView(props: {
     };
   }, [org, repo, version, files, parts, scrollToOpened]);
 
-  // After files show, the end may already be near, as when the first part
-  // is shorter than the screen.
+  // After the window changes, the reader may already be near an end, as
+  // when the first part is shorter than the screen.
   useEffect(() => {
-    const frame = requestAnimationFrame(checkEnd);
+    const frame = requestAnimationFrame(checkEdges);
     return () => cancelAnimationFrame(frame);
-  }, [status, checkEnd]);
+  }, [status, checkEdges]);
 
   useImperativeHandle(
     props.ref,
@@ -178,8 +263,9 @@ export function ChangeView(props: {
         const current = loader.current;
         if (index === undefined || current === null) return;
         opening.current = path;
-        if (index < current.status().shown) scrollToOpened();
-        else current.through(index);
+        const { first, end } = current.status();
+        if (index >= first && index < end) scrollToOpened();
+        else current.jump(index);
       },
     }),
     [indexOf, scrollToOpened]
@@ -220,7 +306,9 @@ export function ChangeView(props: {
     [layout, loadDiffFiles]
   );
 
-  const more = status.shown < files.length;
+  const total = files.length;
+  const whole = status.first === 0 && status.end === total;
+  const below = status.end < total;
   return (
     <div className="flex h-full flex-col">
       <div className="border-rule flex items-baseline gap-3 border-b px-4 py-2">
@@ -238,32 +326,34 @@ export function ChangeView(props: {
         >
           Stacked
         </button>
-        {more && (
+        {!whole && (
           <>
-            <span className="text-muted">
-              {`showing ${status.shown} of ${files.length}`}
+            <span className="text-muted" data-testid="change-window">
+              {windowLabel(status.first, status.end, total)}
             </span>
             {status.failed !== null && (
               <span role="alert" data-testid="part-failed">
                 {status.failed}
               </span>
             )}
-            <button
-              type="button"
-              disabled={status.loading}
-              onClick={() =>
-                status.failed === null
-                  ? loader.current?.more()
-                  : loader.current?.retry()
-              }
-              className="border-rule hover:border-ink border px-3 py-1 disabled:opacity-50"
-            >
-              {status.failed !== null
-                ? 'Retry'
-                : status.loading
-                  ? 'Loading…'
-                  : 'Show the next part'}
-            </button>
+            {(below || status.failed !== null) && (
+              <button
+                type="button"
+                disabled={status.loading}
+                onClick={() =>
+                  status.failed === null
+                    ? loader.current?.more()
+                    : loader.current?.retry()
+                }
+                className="border-rule hover:border-ink border px-3 py-1 disabled:opacity-50"
+              >
+                {status.failed !== null
+                  ? 'Retry'
+                  : status.loading
+                    ? 'Loading…'
+                    : 'Show the next part'}
+              </button>
+            )}
           </>
         )}
       </div>
@@ -274,11 +364,23 @@ export function ChangeView(props: {
         options={options}
         onScroll={(_top, viewer) => {
           if (nearEnd(viewer)) loader.current?.more();
+          if (nearTop(viewer)) loader.current?.back();
         }}
-        // Room at the end for the part that comes next, so a reader who
-        // scrolls to the end sees it appear there.
+        // Room above the window for the files before it, while there are
+        // any, so a reader who scrolls up sees them come in there.
+        renderCodeViewHeader={() =>
+          status.first > 0 ? (
+            <p className="text-muted px-4 py-3" style={{ minHeight: 600 }}>
+              {status.failed === null
+                ? 'Loading the files before these…'
+                : 'The files before these did not load.'}
+            </p>
+          ) : null
+        }
+        // Room at the end for the files that come next, so a reader who
+        // scrolls to the end sees them appear there.
         renderCodeViewFooter={() =>
-          more ? (
+          below ? (
             <p
               className="text-muted px-4 py-3"
               style={{ minHeight: status.failed === null ? 600 : undefined }}
