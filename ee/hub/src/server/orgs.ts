@@ -847,7 +847,13 @@ export async function setRepoVisibility(
  * already said, found nothing to do and left the version alone, and the body
  * just published would then be stale with nobody left to notice. Whoever
  * published last checks last, so once the saves stop, the policy matches
- * Postgres. Five conflicts, or twenty rounds in all, end it with 409.
+ * Postgres.
+ *
+ * Five conflicts, or twenty rounds in all, end it with 409. Once this call
+ * has published, though, its caller's save is in force in the tenant, so
+ * nothing that goes wrong in a later round fails it: the caller would undo
+ * in Postgres what the tenant already enforces. It answers the policy it
+ * published, and whoever is still publishing does the checking.
  */
 export async function syncPolicy(
   orgId: string,
@@ -856,30 +862,42 @@ export async function syncPolicy(
   const tenant = tenantOf(hubEnv(), orgId);
   const actor = await webKeyOf(actingUserId);
   const service = await tenant.did();
+  let published: TenantPolicy | undefined;
   let conflicts = 0;
-  for (let round = 0; round < 20 && conflicts < 5; round++) {
-    const current = unwrap(await tenant.policy());
-    if (current === null) throw new Error(`${orgId} has no tenant`);
-    const body = await memberPolicy(orgId);
-    if (samePolicy(current, body)) return current;
-    const change = {
-      service,
-      tenant: orgId,
-      admin: actor.did,
-      expectedVersion: current.version,
-      policy: body,
-    };
-    const outcome = await tenant.changePolicy(
-      change,
-      proveChangePolicy(actor, change)
-    );
-    if (outcome.ok) continue;
-    if (outcome.code !== 'conflict') {
-      throw new TrustedError(outcome.code, outcome.message);
+  try {
+    for (let round = 0; round < 20 && conflicts < 5; round++) {
+      const current = unwrap(await tenant.policy());
+      if (current === null) throw new Error(`${orgId} has no tenant`);
+      const body = await memberPolicy(orgId);
+      if (samePolicy(current, body)) return current;
+      const change = {
+        service,
+        tenant: orgId,
+        admin: actor.did,
+        expectedVersion: current.version,
+        policy: body,
+      };
+      const outcome = await tenant.changePolicy(
+        change,
+        proveChangePolicy(actor, change)
+      );
+      if (outcome.ok) {
+        published = outcome.value;
+      } else if (outcome.code === 'conflict') {
+        conflicts++;
+      } else {
+        throw new TrustedError(outcome.code, outcome.message);
+      }
     }
-    conflicts++;
+    throw new HubError(409, 'conflict', 'the policy kept changing; try again');
+  } catch (error) {
+    if (published === undefined) throw error;
+    console.error(
+      `could not confirm the policy of ${orgId} after publishing version ${published.version}`,
+      error
+    );
+    return published;
   }
-  throw new HubError(409, 'conflict', 'the policy kept changing; try again');
 }
 
 /**

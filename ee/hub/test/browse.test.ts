@@ -532,6 +532,24 @@ describe('a public repository', () => {
     expect((await visibility(alice, true, 'internal')).status).toBe(404);
   });
 
+  test('a save whose policy was published stays in force when the check after it fails', async () => {
+    // The tenant answers the first read of its policy and fails the second:
+    // the one made after the new policy is published.
+    const armed = await fetch(
+      `${dev.base}/__test/tenant/${await tenantIdOf(dev, org)}/fail?method=policy&after=1`,
+      { method: 'POST' }
+    );
+    expect(armed.status).toBe(200);
+    expect((await visibility(alice, true)).status).toBe(204);
+    // Postgres and the tenant both say public: a visitor reads, and the
+    // policy names the reader.
+    expect((await tree(nobody)).status).toBe(200);
+    const policy = await policyOf(dev, org);
+    expect(policy.members.filter((m) => m.kind === 'worker')).toHaveLength(1);
+    expect((await visibility(alice, false)).status).toBe(204);
+    expect((await tree(nobody)).status).toBe(401);
+  });
+
   test('saves made at once leave Postgres and the policy agreeing about what is public', async () => {
     // Four admins' worth of clicks at the same moment, half each way. Any
     // of them may lose the race and get 409; none may leave the repository

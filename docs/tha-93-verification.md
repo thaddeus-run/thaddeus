@@ -21,7 +21,7 @@ against production at `hub.thaddeus.run`.
 | ---------------------------------------------- | -------- |
 | `packages/authority` (`bun test`)              | 85 pass  |
 | `packages/migrate` (`bun test`)                | 109 pass |
-| `ee/hub/test/browse.test.ts`, new              | 25 pass  |
+| `ee/hub/test/browse.test.ts`, new              | 26 pass  |
 | `ee/hub/test/e2e/browser.test.ts`, 4 new       | 14 pass  |
 | `ee/hub/test/policy.test.ts`, 3 new            | 6 pass   |
 | `ee/hub/test/tenant-id-migration.test.ts`      | 10 pass  |
@@ -71,24 +71,25 @@ checked for them.
 
 ## THA-48: public repositories
 
-| Check                                                                                | Observed                                                                                                         |
-| ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
-| Before anything is public: the visitor and Carol ask for `acme/app`                  | The visitor gets 401 from the API and 307 to `/sign-in` from the page. Carol gets 404.                           |
-| Bob, Carol, the visitor and a cross-origin request try to make it public             | 403, 404, 401 and 403. An unknown repository is 404 and a body of `"yes"` is 400. It stays private.              |
-| Alice makes it public                                                                | 204. The policy gains one `worker` with read on `app` and `**`. Admins and members are unchanged.                |
-| The visitor reads the tree, a file, a deleted file at `?at=1`, versions and a change | All 200, with every file listed and nothing hidden. The page shows the text and a "Sign in" link.                |
-| The visitor asks the public repository for a missing path and for version 9          | 404 `{"error":"not_found"}` from the API, and the not-found page.                                                |
-| Five answers to the visitor                                                          | Each has `cache-control: private, no-store`.                                                                     |
-| Carol and Bob read `.env`                                                            | Both get it. Bob's exclusions do not apply to a public repository.                                               |
-| The visitor asks for the settings page, `acme/internal` and `beta/app`               | 307 to sign in, 401 and 401. Carol gets 404 for `acme/internal`, and her dashboard lists only `beta`.            |
-| 121 visitor requests from one address in a minute                                    | 120 answer 200, then 429 `slow_down` for the tree and a file, and 307 to sign in for a page.                     |
-| Another address, and Carol from the limited address                                  | Both 200.                                                                                                        |
-| The organization's count is reset, then six addresses send 100 requests each         | All 600 answer 200. The next request, from a seventh address, gets 429. Bob and Carol still read.                |
-| Eight saves of the visibility at once, four each way                                 | Each answers 204 or 409. Afterwards Postgres and the policy agree, and one more save each way leaves them exact. |
-| The dev runtime restarts and the tenant object is evicted                            | The visitor reads version 2 of a file and the head. Private again, Bob's exclusions hold and `?at=1` opens.      |
-| Alice makes it private while the visitor and Carol are reading                       | The visitor's next request is 401 and the page 307. Carol gets 404. The policy has no `worker`.                  |
-| `acme/internal` is made public, then rolled back with the owner's key                | The visitor reads it, then gets 401. `public_at` is null, and making it public again is 404.                     |
-| In Chromium: "Make public", a visitor's window, then "Make private"                  | The visitor reads a file and a change without signing in, then lands on `/sign-in`.                              |
+| Check                                                                                 | Observed                                                                                                         |
+| ------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Before anything is public: the visitor and Carol ask for `acme/app`                   | The visitor gets 401 from the API and 307 to `/sign-in` from the page. Carol gets 404.                           |
+| Bob, Carol, the visitor and a cross-origin request try to make it public              | 403, 404, 401 and 403. An unknown repository is 404 and a body of `"yes"` is 400. It stays private.              |
+| Alice makes it public                                                                 | 204. The policy gains one `worker` with read on `app` and `**`. Admins and members are unchanged.                |
+| The visitor reads the tree, a file, a deleted file at `?at=1`, versions and a change  | All 200, with every file listed and nothing hidden. The page shows the text and a "Sign in" link.                |
+| The visitor asks the public repository for a missing path and for version 9           | 404 `{"error":"not_found"}` from the API, and the not-found page.                                                |
+| Five answers to the visitor                                                           | Each has `cache-control: private, no-store`.                                                                     |
+| Carol and Bob read `.env`                                                             | Both get it. Bob's exclusions do not apply to a public repository.                                               |
+| The visitor asks for the settings page, `acme/internal` and `beta/app`                | 307 to sign in, 401 and 401. Carol gets 404 for `acme/internal`, and her dashboard lists only `beta`.            |
+| 121 visitor requests from one address in a minute                                     | 120 answer 200, then 429 `slow_down` for the tree and a file, and 307 to sign in for a page.                     |
+| Another address, and Carol from the limited address                                   | Both 200.                                                                                                        |
+| The organization's count is reset, then six addresses send 100 requests each          | All 600 answer 200. The next request, from a seventh address, gets 429. Bob and Carol still read.                |
+| Eight saves of the visibility at once, four each way                                  | Each answers 204 or 409. Afterwards Postgres and the policy agree, and one more save each way leaves them exact. |
+| Alice makes it public while the tenant fails the policy read that follows the publish | 204. The visitor reads it and the policy names the reader, so Postgres and the tenant agree.                     |
+| The dev runtime restarts and the tenant object is evicted                             | The visitor reads version 2 of a file and the head. Private again, Bob's exclusions hold and `?at=1` opens.      |
+| Alice makes it private while the visitor and Carol are reading                        | The visitor's next request is 401 and the page 307. Carol gets 404. The policy has no `worker`.                  |
+| `acme/internal` is made public, then rolled back with the owner's key                 | The visitor reads it, then gets 401. `public_at` is null, and making it public again is 404.                     |
+| In Chromium: "Make public", a visitor's window, then "Make private"                   | The visitor reads a file and a change without signing in, then lands on `/sign-in`.                              |
 
 ## What this did not show
 

@@ -174,7 +174,10 @@ export async function testHook(
     return new Response('ok');
   }
   if (area === 'tenant' && op === 'fail' && request.method === 'POST') {
-    await object.testFailNext(url.searchParams.get('method') ?? '');
+    await object.testFailNext(
+      url.searchParams.get('method') ?? '',
+      Number(url.searchParams.get('after') ?? '0')
+    );
     return new Response('ok');
   }
   if (area === 'tenant' && op === 'clock' && request.method === 'POST') {
