@@ -153,9 +153,10 @@ export interface ChangeWindowOptions<T> {
  * A window of consecutive files of a change in the view, never more than
  * `budget` lines except for what is on screen. The parts are read one at a
  * time and every part is checked against the page data: its lines must name
- * the part's paths in order and be exactly as many. A part that ends short
- * or names other files stops the window with a message; `retry` reads it
- * again and skips the files that already arrived.
+ * the part's paths in order and be exactly as many. A part that ends short,
+ * names other files or holds a line too many stops the window with a
+ * message; `retry` reads that part again, for the same side of the window,
+ * and skips the files that already arrived.
  *
  * - The first part shows as it arrives, and the one after it is read ahead.
  * - `more` (the reader nears the end) shows the next files, at most `step`
@@ -164,7 +165,8 @@ export interface ChangeWindowOptions<T> {
  * - `back` (the reader nears the top) reads the part before the window
  *   again and puts up to `step` lines of its files above; files below the
  *   screen past the budget go, and are read again when the reader comes
- *   back down.
+ *   back down. If the reader went down the window while the part was read
+ *   and the files would not fit, they are dropped.
  * - `jump` starts a new window at a file: what was shown goes, and the
  *   file's part is read from that file on.
  *
@@ -199,6 +201,10 @@ export class ChangeWindow<T> {
   #stopRead: AbortController | null = null;
   #stopped = false;
   #failed: string | null = null;
+  // The read that failed, which `retry` runs again: a part can fail after
+  // all its files are in, as when it holds one line too many, so the part
+  // still to come is not always the one that failed.
+  #failedRead: { kind: 'forward' | 'back'; part: number } | null = null;
 
   constructor(options: ChangeWindowOptions<T>) {
     this.#options = options;
@@ -271,16 +277,27 @@ export class ChangeWindow<T> {
     this.#backWanted = false;
     this.#readAhead = true;
     this.#failed = null;
+    this.#failedRead = null;
     this.#options.view.replace([]);
     this.#pump();
     this.#options.changed();
   }
 
-  /** Reads the part that failed again. */
+  /**
+   * Reads the part that failed again, for below or above the window as it
+   * was read, checked from its start; the files already shown or read ahead
+   * are skipped.
+   */
   retry(): void {
     if (this.#failed === null) return;
+    const read = this.#failedRead;
     this.#failed = null;
-    this.#pump();
+    this.#failedRead = null;
+    if (read !== null && !this.#stopped && this.#reading === null) {
+      void this.#run(read.kind, read.part);
+    } else {
+      this.#pump();
+    }
     this.#options.changed();
   }
 
@@ -343,8 +360,10 @@ export class ChangeWindow<T> {
       if (kind === 'forward') await this.#readForward(n, stop.signal);
       else await this.#readBack(n, stop.signal);
     } catch (error) {
-      if (!stop.signal.aborted)
+      if (!stop.signal.aborted) {
         this.#failed = error instanceof Moved ? MOVED : SHORT;
+        this.#failedRead = { kind, part: n };
+      }
     } finally {
       this.#reading = null;
       this.#stopRead = null;
@@ -368,9 +387,15 @@ export class ChangeWindow<T> {
   }
 
   // Reads part `n` again for the files before the window, and puts the
-  // last `step` lines of them above it.
+  // last `step` lines of them above it. A reader who went down the window
+  // while the part was read, as to its last file, gets them only if the
+  // window stays within its budget apart from the files on screen: files
+  // below the screen can make room, but with the last file on screen there
+  // are none. Otherwise the files are dropped and the request ends; a
+  // reader who comes back to the top asks again.
   async #readBack(n: number, signal: AbortSignal): Promise<void> {
     const lo = this.#lo;
+    const from = this.#options.view.onScreen();
     const before: { file: ChangedFile; index: number }[] = [];
     await this.#read(n, signal, (file, index) => {
       if (index < lo) before.push({ file, index });
@@ -397,6 +422,14 @@ export class ChangeWindow<T> {
     items.reverse();
     weights.reverse();
     const screen = this.#options.view.onScreen();
+    if (screen !== null && from !== null && screen.first > from.first) {
+      let above = 0;
+      for (let i = 0; i < screen.first; i++) above += this.#weights[i] ?? 0;
+      if (added + above > this.#budget) {
+        this.#backWanted = false;
+        return;
+      }
+    }
     this.#lo -= items.length;
     this.#shown = [...items, ...this.#shown];
     this.#weights = [...weights, ...this.#weights];

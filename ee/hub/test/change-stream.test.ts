@@ -90,7 +90,8 @@ test('readParts rejects a part that ends partway through a line', async () => {
 // A change of `paths` in `parts`, served from memory into a window whose
 // view is an array of the ids it shows. Each request for a part is noted,
 // and the part's lines come back whole unless `cut` says how many lines of
-// that request to send. Each file weighs `lines(path)` lines. `screen` says
+// that request to send, or `extra` says to send one more line, for a path
+// `x`, after them. Each file weighs `lines(path)` lines. `screen` says
 // which of the shown files are on screen, as offsets into what is shown; by
 // default the first one.
 function windowed(
@@ -101,6 +102,7 @@ function windowed(
     budget?: number;
     step?: number;
     cut?: (request: number) => number | undefined;
+    extra?: (request: number) => boolean;
     // The paths the parts hold, when they differ from the page data's.
     served?: string[];
   } = {}
@@ -123,9 +125,11 @@ function windowed(
     fetch: (n) => {
       requested.push(n);
       const range = parts[n] ?? { start: 0, count: 0 };
-      const body = (options.served ?? paths)
+      const sent = (options.served ?? paths)
         .slice(range.start, range.start + range.count)
-        .slice(0, options.cut?.(requested.length))
+        .slice(0, options.cut?.(requested.length));
+      if (options.extra?.(requested.length) === true) sent.push('x');
+      const body = sent
         .map((path) =>
           line({ path, kind: 'modified', binary: false, patch: '' })
         )
@@ -503,6 +507,177 @@ test('a retry after a short part shows each file once', async () => {
   await settled(win);
   win.more();
   holds(['a', 'b', 'c', 'd', 'e', 'f', 'g']);
+});
+
+test('a retry after a part with one record too many reads that part again', async () => {
+  // The first request for part 0 sends a and b, then a line for x: refused
+  // once both of part 0's files are in, so the next file to come is in part 1.
+  const { win, requested, holds } = windowed({
+    extra: (request) => request === 1,
+  });
+  win.start();
+  await settled(win);
+  expect(win.status()).toMatchObject({
+    end: 2,
+    failed:
+      'This change no longer matches the page. Reload the page to see it.',
+  });
+  holds(['a', 'b']);
+  expect(requested).toEqual([0]);
+  win.retry();
+  await settled(win);
+  // Part 0 is read again and checked from its start; a and b are skipped.
+  // Only then is part 1 read ahead.
+  expect(requested).toEqual([0, 0, 1]);
+  holds(['a', 'b']);
+  expect(win.status().failed).toBeNull();
+  win.more();
+  win.more();
+  await settled(win);
+  win.more();
+  holds(['a', 'b', 'c', 'd', 'e', 'f', 'g']);
+});
+
+test('a retry after the last part had one record too many reads the last part again', async () => {
+  // One part of two files. Once both are in, nothing is left to receive, so
+  // a retry that went by what is still to come would request nothing.
+  const { win, requested, holds } = windowed({
+    paths: ['a', 'b'],
+    parts: [{ start: 0, count: 2 }],
+    extra: (request) => request === 1,
+  });
+  win.start();
+  await settled(win);
+  holds(['a', 'b']);
+  expect(win.status().failed).toBe(
+    'This change no longer matches the page. Reload the page to see it.'
+  );
+  win.retry();
+  await settled(win);
+  expect(requested).toEqual([0, 0]);
+  holds(['a', 'b']);
+  expect(win.status()).toMatchObject({ end: 2, failed: null });
+  // A response that still holds the extra record fails again.
+  const again = windowed({
+    paths: ['a', 'b'],
+    parts: [{ start: 0, count: 2 }],
+    extra: () => true,
+  });
+  again.win.start();
+  await settled(again.win);
+  again.win.retry();
+  await settled(again.win);
+  expect(again.requested).toEqual([0, 0]);
+  again.holds(['a', 'b']);
+  expect(again.win.status().failed).not.toBeNull();
+});
+
+test('a retry after a read for above the window failed reads that part again for above', async () => {
+  const paths = 'abcdefghij'.split('');
+  const { win, holds, requested, onScreen } = windowed({
+    paths,
+    parts: [0, 2, 4, 6, 8].map((start) => ({ start, count: 2 })),
+    lines: () => 10,
+    budget: 40,
+    step: 20,
+    // The fifth request, the read of part 0 for above c, has a line too many.
+    extra: (request) => request === 5,
+  });
+  onScreen((shown) =>
+    shown.length === 0
+      ? null
+      : { first: shown.length - 1, last: shown.length - 1 }
+  );
+  win.start();
+  await settled(win);
+  win.more();
+  win.more();
+  await settled(win);
+  holds(['c', 'd', 'e', 'f']);
+  onScreen(() => ({ first: 0, last: 0 }));
+  win.back();
+  await settled(win);
+  holds(['c', 'd', 'e', 'f']);
+  expect(win.status().failed).not.toBeNull();
+  win.retry();
+  await settled(win);
+  expect(requested).toEqual([0, 1, 2, 3, 0, 0]);
+  holds(['a', 'b', 'c', 'd']);
+  expect(win.status().failed).toBeNull();
+});
+
+test('a read for above the window is dropped for a reader who went to its end while it was read', async () => {
+  // Ten files of 10 lines in parts of two; the window holds 40 lines.
+  const setup = () => {
+    const w = windowed({
+      paths: 'abcdefghij'.split(''),
+      parts: [0, 2, 4, 6, 8].map((start) => ({ start, count: 2 })),
+      lines: () => 10,
+      budget: 40,
+      step: 20,
+    });
+    w.onScreen((shown) =>
+      shown.length === 0
+        ? null
+        : { first: shown.length - 1, last: shown.length - 1 }
+    );
+    return w;
+  };
+  // The window is c to f, full, at the end of what was read.
+  const left = setup();
+  left.win.start();
+  await settled(left.win);
+  left.win.more();
+  left.win.more();
+  await settled(left.win);
+  left.holds(['c', 'd', 'e', 'f']);
+  // The reader asks for what is above from the top, then scrolls to f, the
+  // last file, before part 0 arrives. Nothing below f could go to make room
+  // for a and b, so they are not put above, and the window stays at 40.
+  left.onScreen(() => ({ first: 0, last: 0 }));
+  left.win.back();
+  left.onScreen(() => ({ first: 3, last: 3 }));
+  await settled(left.win);
+  left.holds(['c', 'd', 'e', 'f']);
+  expect(left.requested).toEqual([0, 1, 2, 3, 0]);
+  expect(left.win.status()).toMatchObject({ loading: false, failed: null });
+  // The request is over: nothing reads part 0 again until the reader asks.
+  await settled(left.win);
+  expect(left.requested).toEqual([0, 1, 2, 3, 0]);
+
+  // A reader who stays at the top gets a and b; e and f go below.
+  const stayed = setup();
+  stayed.win.start();
+  await settled(stayed.win);
+  stayed.win.more();
+  stayed.win.more();
+  await settled(stayed.win);
+  stayed.onScreen(() => ({ first: 0, last: 0 }));
+  stayed.win.back();
+  await settled(stayed.win);
+  stayed.holds(['a', 'b', 'c', 'd']);
+  expect(stayed.requested).toEqual([0, 1, 2, 3, 0]);
+});
+
+test('a reader who stays at the top gets the files before the window even past its budget', async () => {
+  // File a alone weighs 50 lines, more than the window's 40.
+  const { win, holds, onScreen } = windowed({
+    paths: 'abcdefghij'.split(''),
+    parts: [0, 2, 4, 6, 8].map((start) => ({ start, count: 2 })),
+    lines: (path) => (path === 'a' ? 50 : 10),
+    budget: 40,
+    step: 20,
+  });
+  win.start();
+  await settled(win);
+  win.jump(2);
+  await settled(win);
+  holds(['c', 'd']);
+  onScreen(() => ({ first: 0, last: 0 }));
+  win.back();
+  await settled(win);
+  // a and b go above c, which stays on screen; d, below it, goes.
+  holds(['a', 'b', 'c']);
 });
 
 test('a part that names other files stops the window with a message', async () => {
