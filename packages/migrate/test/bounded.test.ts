@@ -258,6 +258,19 @@ describe('evidence in parts', () => {
     });
   });
 
+  test('a record sent with a v field of its own is stored as version 1', async () => {
+    const { s, token, st, records } = await sizable();
+    const op = firstOf(records, 'op');
+    // Extra fields pass the per-record check, so a client could send one
+    // named like the storage version.
+    const tagged = records.map((r) =>
+      r === op ? ({ ...r, v: 2 } as EvidenceRecord) : r
+    );
+    const progress = await inParts(s.migrator, st.edit, token, tagged);
+    expect(progress.files).toBeGreaterThan(0);
+    expect((await s.migrator.status('acme', 'web'))?.state).toBe('importing');
+  });
+
   test('an object sent again naming other plaintext is refused', async () => {
     const { s, token, st, records } = await sizable();
     await s.migrator.openEvidence(st.edit, token);
@@ -947,16 +960,18 @@ describe('batched uploads and verify in slices', () => {
       encodeRecord({ ...meta, files: progress.files + 1 })
     );
 
-    // A slice checks every file there is and still falls one short.
-    expect(await s.migrator.verifyNext(st.read, VERIFY_FILES)).toEqual({
-      done: false,
-      checked: progress.files,
-      total: progress.files + 1,
-    });
+    // A slice checks every file there is and still falls one short. The CLI
+    // calls verifyNext directly, so verifyNext itself refuses, every time.
+    const stopped = `verify stopped at ${progress.files} of ${progress.files + 1} files: the stored summary names files its chunks do not hold`;
+    for (let call = 0; call < 2; call++) {
+      const error = await refused(
+        s.migrator.verifyNext(st.read, VERIFY_FILES),
+        'malformed'
+      );
+      expect(error.message).toBe(stopped);
+    }
     const error = await refused(s.migrator.verify(st.read), 'malformed');
-    expect(error.message).toBe(
-      `verify stopped at ${progress.files} of ${progress.files + 1} files: the stored summary names files its chunks do not hold`
-    );
+    expect(error.message).toBe(stopped);
     expect((await s.migrator.status('acme', 'web'))?.state).toBe('importing');
   });
 
@@ -1004,6 +1019,35 @@ describe('batched uploads and verify in slices', () => {
     expect((await s.migrator.verify(st.read)).files).toBe(total);
     // The ten files checked before the refusal were not opened again.
     expect((await audited(s, 'plaintext.read')) - patching).toBe(total);
+  });
+
+  test('verify refuses a file lost after an earlier slice checked it', async () => {
+    const { owner, s, source, token, st, records } = await sizable();
+    const progress = await inParts(s.migrator, st.edit, token, records);
+    // Summary order, which verification follows.
+    const order = await s.migrator.missing(st.edit);
+    await transfer(source, owner, s.migrator, st.edit, token);
+    await buildPatches(s.migrator, st);
+    expect((await s.migrator.verifyNext(st.read, 7)).done).toBe(false);
+
+    // The first file, which that slice checked, is lost from storage. The
+    // cursor is past it, so no later slice opens it again.
+    const lost = order[0];
+    if (lost === undefined) throw new Error('need a file');
+    const key = (await s.backend.list('trusted/acme/')).find(
+      (k) => k.includes('/content/') && k.endsWith(`/${lost.contentId}`)
+    );
+    if (key === undefined) throw new Error('the first file is not sealed');
+    await s.backend.delete(key);
+    const error = await refused(s.migrator.verify(st.read), 'incomplete');
+    expect(error.message).toBe(
+      `${lost.path} is no longer sealed; upload it again and verify again`
+    );
+    expect((await s.migrator.status('acme', 'web'))?.state).toBe('importing');
+
+    // Uploaded again, the migration verifies.
+    await transfer(source, owner, s.migrator, st.edit, token);
+    expect((await s.migrator.verify(st.read)).files).toBe(progress.files);
   });
 
   test('the step limits are the numbers the hub bounds requests with', () => {

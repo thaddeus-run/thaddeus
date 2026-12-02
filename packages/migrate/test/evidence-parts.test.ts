@@ -170,6 +170,30 @@ describe('verifyEvidence after the split', () => {
     );
   });
 
+  test('two objects at one address naming different plaintext ids are refused', async () => {
+    const { evidence, consent } = await twoVersions();
+    const [good, other, ...rest] = evidence.objects;
+    if (good === undefined || other === undefined) {
+      throw new Error('need two objects');
+    }
+    // A copy of the good object, ciphertext and all, that names the other
+    // file's plaintext id. The other file's own object is left out, so each
+    // plaintext id still has one object, but `evidenceRecords` keeps one
+    // record per address and would drop one of the two claims.
+    const twin = { ...good, plaintext_id: other.plaintext_id };
+    const error = await refused(
+      () =>
+        verifyEvidence(
+          { ...evidence, objects: [good, twin, ...rest] },
+          consent
+        ),
+      'invalid_evidence'
+    );
+    expect(error.message).toBe(
+      `encrypted object ${good.id} names two plaintext ids`
+    );
+  });
+
   test('a forged copy of an object beside the good one is refused', async () => {
     const { evidence, consent } = await twoVersions();
     const [good, other, ...rest] = evidence.objects;

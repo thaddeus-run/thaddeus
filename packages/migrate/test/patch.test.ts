@@ -101,6 +101,20 @@ describe('patchFor', () => {
     expect(applied(before, patch)).toBe(after);
   });
 
+  test('a change UTF-8 decoding hides is binary, not a patch with no hunks', () => {
+    // 0x80 and 0x81 both decode to U+FFFD, so the texts are equal though the
+    // bytes differ.
+    const before = new Uint8Array([0x61, 0x80, 0x0a]);
+    const after = new Uint8Array([0x61, 0x81, 0x0a]);
+    expect(storedPatchFor('odd.txt', before, after)).toEqual({
+      path: 'odd.txt',
+      kind: 'modified',
+      binary: true,
+      whole: false,
+      text: null,
+    });
+  });
+
   test('an added file diffs against /dev/null', () => {
     expect(patchFor('src/new.ts', null, utf8('a\nb\n'))).toEqual({
       path: 'src/new.ts',
@@ -867,6 +881,30 @@ describe('patches built during migration', () => {
   });
 });
 
+// Migrates a keyless repository `name` with `history`, one published
+// version each, into acme/web on `s`, as far as its patches.
+async function migrateInto(
+  s: Service,
+  owner: Identity,
+  name: string,
+  history: Record<string, string | null>[]
+) {
+  const server = keyless(`http://${name.replace('/', '-')}.test`);
+  const author = await Author.create(server, owner, name);
+  for (const files of history) await author.publish(files);
+  const source = await readSource(server, owner, name);
+  const token = source.consent(owner, {
+    service: s.authority.did,
+    tenant: 'acme',
+    repo: 'web',
+  });
+  const st = await steps(s, owner, 'acme', 'web');
+  await s.migrator.begin(st.edit, token, source.evidence);
+  await transfer(source, owner, s.migrator, st.edit, token);
+  await buildPatches(s.migrator, st);
+  return { source, st };
+}
+
 describe('reading stored patches', () => {
   test('patchesAt refuses a path outside the read grant', async () => {
     const { owner, s } = await migrated();
@@ -943,25 +981,8 @@ describe('reading stored patches', () => {
     const owner = Identity.create();
     const s = await service();
     await tenant(s, 'acme', [{ who: owner, repos: ['web'] }]);
-    const migrate = async (
-      name: string,
-      history: Record<string, string | null>[]
-    ) => {
-      const server = keyless(`http://${name.replace('/', '-')}.test`);
-      const author = await Author.create(server, owner, name);
-      for (const files of history) await author.publish(files);
-      const source = await readSource(server, owner, name);
-      const token = source.consent(owner, {
-        service: s.authority.did,
-        tenant: 'acme',
-        repo: 'web',
-      });
-      const st = await steps(s, owner, 'acme', 'web');
-      await s.migrator.begin(st.edit, token, source.evidence);
-      await transfer(source, owner, s.migrator, st.edit, token);
-      await buildPatches(s.migrator, st);
-      return { source, st };
-    };
+    const migrate = (name: string, history: Record<string, string | null>[]) =>
+      migrateInto(s, owner, name, history);
     const first = await migrate('acme/one', [
       { 'docs/guide.md': lines(10) },
       { 'docs/guide.md': lines(10).replace('line 5\n', 'five\n') },
@@ -997,6 +1018,37 @@ describe('reading stored patches', () => {
         text: 'diff --git a/notes.txt b/notes.txt\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-one\n+two\n',
       },
     ]);
+  });
+
+  test('a patch sealed against another tree before its version is not served', async () => {
+    // Two migrations hold the same tree at main 2, so main 2 has the same
+    // revision in both, but their trees at main 1 differ. docs/guide.md
+    // changed at main 2 in the first and did not in the second.
+    const owner = Identity.create();
+    const s = await service();
+    await tenant(s, 'acme', [{ who: owner, repos: ['web'] }]);
+    const changed = lines(10).replace('line 5\n', 'five\n');
+    const first = await migrateInto(s, owner, 'acme/one', [
+      { 'docs/guide.md': lines(10) },
+      { 'docs/guide.md': changed },
+    ]);
+    const stale = await s.backend.get(patchKey('main', 2, 'docs/guide.md'));
+    if (stale === undefined) throw new Error('patch missing');
+    await s.migrator.rollback(first.st.integrate);
+
+    const second = await migrateInto(s, owner, 'acme/two', [
+      { 'docs/guide.md': changed, 'old.txt': 'old\n' },
+      { 'old.txt': null },
+    ]);
+    await s.migrator.verify(second.st.read);
+    await s.migrator.cutover(second.st.integrate, await second.source.latest());
+    // The first migration's record, left as an earlier consent's would be:
+    // its header names main 2 and main 2's revision, but another tree
+    // before it.
+    await s.backend.put(patchKey('main', 2, 'docs/guide.md'), stale);
+    expect(
+      await s.migrator.patchesAt(second.st.read, 'main', 2, ['docs/guide.md'])
+    ).toEqual([null]);
   });
 
   test('patchesAt answers null for a version migrated without patches', async () => {

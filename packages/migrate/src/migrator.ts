@@ -286,16 +286,18 @@ interface PatchRecord {
 
 // What a sealed patch says it is. Sealing it with the text binds the patch
 // to its view, version, revision and kind as custody binds it to its path,
-// so a record moved to another key is refused. `revision` is the revision
-// the version held when the patch was built: a record left from an earlier
-// consent whose history differed names another and is not served. `form`
-// is `text` for stored patch text, `whole` for a patch built from both
-// versions when served, and `binary`.
+// so a record moved to another key is refused. `revision` and `previous`
+// are the revisions the version and the version before it held when the
+// patch was built (`previous` is null at version 0): a record left from an
+// earlier consent whose history differed on either side names another and
+// is not served. `form` is `text` for stored patch text, `whole` for a
+// patch built from both versions when served, and `binary`.
 interface PatchHeader {
   readonly v: 1;
   readonly view: string;
   readonly version: number;
   readonly revision: string;
+  readonly previous: string | null;
   readonly kind: StoredFilePatch['kind'];
   readonly form: 'text' | 'whole' | 'binary';
   readonly before: number | null;
@@ -303,11 +305,13 @@ interface PatchHeader {
   readonly size: number;
 }
 
-// Where a patch belongs: a version of a view, and that version's revision.
+// Where a patch belongs: a version of a view, that version's revision and
+// the revision of the version before it, null at version 0.
 interface PatchAt {
   readonly view: string;
   readonly version: number;
   readonly revision: string;
+  readonly previous: string | null;
 }
 
 // One pair's patch and the bytes of each side it was built from.
@@ -872,12 +876,14 @@ export class Migrator {
    * time. Each call opens sealed files after a stored cursor through key
    * custody, checks each hash and stores its size, until it has opened
    * `limit` files (at most VERIFY_FILES) or VERIFY_BYTES of plaintext. The
-   * call that checks the last file also checks every evidence record the
-   * consent received is still stored, builds the report from the stored
-   * summary and sizes, and moves the migration to `verified`. Refuses with
-   * `incomplete` until `patches` is done, and at the first file that is not
-   * sealed yet, keeping what it checked before it. Once every file is
-   * checked, calling again rebuilds the same report without opening a file.
+   * call that checks the last file also checks every file is still sealed
+   * and every evidence record the consent received is still stored, builds
+   * the report from the stored summary and sizes, and moves the migration to
+   * `verified`. Refuses with `incomplete` until `patches` is done, and at
+   * the first file that is not sealed yet, keeping what it checked before
+   * it. Refuses with `malformed` once the chunks run out before the files
+   * the summary counts. Once every file is checked, calling again rebuilds
+   * the same report without opening a file.
    */
   async verifyNext(
     authorization: Authorization,
@@ -899,7 +905,7 @@ export class Migrator {
       if (!(await this.#patched(base, state.consent))) {
         throw new MigrationError('incomplete', 'patches are not built yet');
       }
-      const { checked } = await this.#verifySlice(
+      const { checked, chunk } = await this.#verifySlice(
         tenant,
         repo,
         authorization,
@@ -909,7 +915,24 @@ export class Migrator {
         most
       );
       if (checked < meta.files) {
+        // Past the last chunk no slice can check another file, so asking
+        // again would answer the same forever.
+        if (chunk >= meta.chunks.length) {
+          throw new MigrationError(
+            'malformed',
+            `verify stopped at ${checked} of ${meta.files} files: the stored summary names files its chunks do not hold`
+          );
+        }
         return { done: false, checked, total: meta.files };
+      }
+      // A file an earlier slice checked may have been lost since, and the
+      // cursor is past it.
+      const [lost] = await this.#missing(tenant, repo, prefix, meta, 1);
+      if (lost !== undefined) {
+        throw new MigrationError(
+          'incomplete',
+          `${lost.path} is no longer sealed; upload it again and verify again`
+        );
       }
       await this.#checkStored(base, state.consent, meta);
       const report = reportWith(
@@ -1283,8 +1306,9 @@ export class Migrator {
    * refused with `scope_denied` before anything is opened, never answered
    * without it. A patch whose sealed header names another view, version or
    * size than where it is stored is refused with `invalid_evidence`. One
-   * sealed for another revision of that version, left from an earlier
-   * consent whose history differed, is treated as absent: null.
+   * sealed for another revision of that version or of the version before
+   * it, left from an earlier consent whose history differed, is treated as
+   * absent: null.
    */
   async patchesAt(
     authorization: Authorization,
@@ -1305,16 +1329,31 @@ export class Migrator {
         );
       }
     }
-    // The revision this version holds now, from the service head records.
-    const records = await this.#chain(tenant, repo, view, head, version);
-    const revision = records.find((r) => r.version === version)?.revision;
-    if (revision === undefined) {
-      throw new MigrationError(
-        'incomplete',
-        `the service head record for ${view} version ${version} is missing`
-      );
-    }
-    const at: PatchAt = { view, version, revision };
+    // The revisions this version and the one before it hold now, from the
+    // service head records.
+    const records = await this.#chain(
+      tenant,
+      repo,
+      view,
+      head,
+      Math.max(0, version - 1)
+    );
+    const revisionAt = (at: number): string => {
+      const revision = records.find((r) => r.version === at)?.revision;
+      if (revision === undefined) {
+        throw new MigrationError(
+          'incomplete',
+          `the service head record for ${view} version ${at} is missing`
+        );
+      }
+      return revision;
+    };
+    const at: PatchAt = {
+      view,
+      version,
+      revision: revisionAt(version),
+      previous: version === 0 ? null : revisionAt(version - 1),
+    };
     const out: (StoredFilePatch | null)[] = [];
     for (const path of paths) {
       out.push(await this.#openPatch(tenant, repo, authorization, at, path));
@@ -1498,10 +1537,15 @@ export class Migrator {
     let added = 0;
     for (const { record, marker } of part) {
       const name = `${record.kind}/${record.key}`;
-      await this.#create(
-        evidenceKey(base, name),
-        encodeRecord({ v: 1, ...record })
-      );
+      // Only the checked fields, so a field the client added cannot replace
+      // the storage version.
+      const stored: StoredEvidence = {
+        v: 1,
+        kind: record.kind,
+        key: record.key,
+        record: record.record,
+      };
+      await this.#create(evidenceKey(base, name), encodeRecord(stored));
       // The marker goes last, so a record counts as received only once it
       // is stored.
       if (await this.#create(`${received}${name}`, marker)) added += 1;
@@ -1958,6 +2002,7 @@ export class Migrator {
         view: view.view,
         version: cursor.version,
         revision: current.revision,
+        previous: view.versions[cursor.version - 1]?.revision ?? null,
       };
       for (const change of changes.slice(cursor.offset)) {
         const made = await this.#sealPatch(tenant, repo, auth, at, change);
@@ -2048,6 +2093,7 @@ export class Migrator {
       view: at.view,
       version: at.version,
       revision: at.revision,
+      previous: at.previous,
       kind: patch.kind,
       form: patch.binary ? 'binary' : patch.whole ? 'whole' : 'text',
       before: built.before,
@@ -2243,9 +2289,10 @@ export class Migrator {
   }
 
   // One stored patch, opened through key custody; null when none is stored
-  // or the one stored was sealed for another revision of this version. Its
-  // sealed header must name this view and version and agree with the
-  // record's sizes, or the record was moved or changed in storage.
+  // or the one stored was sealed for another revision of this version or of
+  // the version before it. Its sealed header must name this view and
+  // version and agree with the record's sizes, or the record was moved or
+  // changed in storage.
   async #openPatch(
     tenant: string,
     repo: string,
@@ -2294,7 +2341,9 @@ export class Migrator {
     }
     // Sealed for this view and version, but for the history of an earlier
     // consent: not a patch of the version served now.
-    if (header.revision !== at.revision) return null;
+    if (header.revision !== at.revision || header.previous !== at.previous) {
+      return null;
+    }
     const kind = header.kind as StoredFilePatch['kind'];
     return {
       path,

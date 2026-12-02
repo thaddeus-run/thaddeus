@@ -371,9 +371,10 @@ export function graphOf(evidence: Evidence): EvidenceGraph {
  * Checks how already-checked records fit together and against the consent,
  * then reconstructs each pinned view's history. Refuses a chain the
  * consent's owner did not sign, a missing or extra operation, ciphertext or
- * a capability nothing references, or a history whose revisions differ from
- * the ones the owner signed in the consent. It assumes `checkRecord` passed
- * on every record and does not check an operation's signature again.
+ * a capability nothing references, one address that names two plaintext
+ * ids, or a history whose revisions differ from the ones the owner signed
+ * in the consent. It assumes `checkRecord` passed on every record and does
+ * not check an operation's signature again.
  */
 export function checkGraph(
   graph: EvidenceGraph,
@@ -453,7 +454,15 @@ export function checkGraph(
     if (p.prompt !== null) prompts.add(p.prompt.plaintext_id);
   }
   const ciphertext = new Set<string>();
+  // Each object's plaintext id by its address. Records are kept one per
+  // address, so a second claim on one address would be dropped unchecked.
+  const claims = new Map<string, string>();
   for (const object of graph.objects) {
+    const claim = claims.get(object.id);
+    if (claim !== undefined && claim !== object.plaintext_id) {
+      invalid(`encrypted object ${object.id} names two plaintext ids`);
+    }
+    claims.set(object.id, object.plaintext_id);
     if (
       !payloads.has(object.plaintext_id) &&
       !prompts.has(object.plaintext_id)

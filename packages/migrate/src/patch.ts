@@ -167,7 +167,8 @@ export function patchFor(
  * a whole patch is only marked, not written out. `patchFromFacts` decides
  * from the bytes' facts; only a modified text file within PATCH_TEXT_BYTES
  * and PATCH_TEXT_LINES runs jsdiff, and keeps text when its change is
- * within the edit cap.
+ * within the edit cap. Two sides whose bytes differ but decode to the same
+ * text are binary.
  */
 export function storedPatchFor(
   path: string,
@@ -198,6 +199,11 @@ export function storedPatchFor(
   const cap = editCap(oldLines, newLines);
   const old = decoder.decode(before);
   const now = decoder.decode(after);
+  // Bytes that are not UTF-8 decode to U+FFFD, so two different files can
+  // decode to the same text. A diff of it would show no change.
+  if (old === now && !sameBytes(before, after)) {
+    return { path, kind: 'modified', binary: true, whole: false, text: null };
+  }
   if (leastEdits(old, oldLines, now, newLines) > cap) return whole;
   const patch = structuredPatch('', '', old, now, undefined, undefined, {
     context: CONTEXT,
@@ -271,6 +277,10 @@ export function wholeFilePatch(
     fileHeader(path, before !== null, after !== null, true) +
     hunkHeader(1, oldLines, 1, newLines);
   return out.join('');
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((byte, i) => byte === b[i]);
 }
 
 function isBinary(bytes: Uint8Array | null): boolean {
