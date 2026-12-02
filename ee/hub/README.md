@@ -57,7 +57,15 @@ files and `/:org/:repo/changes` for versions, and the web API is `/api/tree`,
   version: its tree, a file as it was, a file deleted since. Without it they
   read the newest version. A version the repository does not have is the
   shared 404. The tree starts with every folder closed, except the ones that
-  lead to the open file.
+  lead to the open file. A file too large to travel with the page is sized from
+  the facts stored at upload and downloaded from `/api/raw` at the page's
+  version.
+- **Changes.** `/api/changes/:org/:repo/:version` answers the changed paths the
+  viewer may read, how many are hidden and the parts their patches come in;
+  `?part=n` streams one part as NDJSON, signed for exactly its own paths.
+  Expanding a diff's context reads both versions of that file from `/api/raw`
+  with `?at=`. The file and change pages highlight in a pool of workers that
+  only those two pages start.
 - **Grants and exclusions.** A member reads what their read grants on the
   repository name. On the members page, `/:org/settings/members`, an admin gives
   each grant its paths (`**`, `dir/**` or one file) and, under "except", the
