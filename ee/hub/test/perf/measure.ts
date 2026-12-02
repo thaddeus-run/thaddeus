@@ -1,10 +1,6 @@
-// Measures ThadHub against the THA-54 performance targets (spec section 7) on
-// this machine, under alchemy dev:
-//
-//   - a tree of 50,000 files interactive within 1 second,
-//   - a 100,000-line file highlighted and scrollable within 3 seconds,
-//   - a change of 100,000 lines across 200 files highlighted and scrollable
-//     within 3 seconds.
+// Measures ThadHub's tree, file and change pages on this machine, against the
+// targets of the scale design (docs/superpowers/specs/
+// 2026-12-01-thadhub-scale-design.md, Goals and section 5).
 //
 // It builds the repository on a keyless server inside this process, moves it
 // into ThadHub through the hub's signed routes with the client calls
@@ -12,16 +8,24 @@
 // from navigation start: the tree and the file five times after a
 // warm-up load, the change once. Run it with
 //
-//   cd ee/hub && bun test/perf/measure.ts
+//   cd ee/hub && PERF_FILES=1000 bun test/perf/measure.ts
 //
+// or `PERF_FILES=1000 CI= moonx hub:perf`, which builds the packages first,
 // and it prints one JSON report. It is not part of `moonx hub:test`.
-// PERF_ONLY=migrate stops after the migration, with each step's time in the
-// report's `migrateSteps`.
+//
+// PERF_BUILD=prod, the default, serves Vite's production build in workerd
+// (test/support/prod.ts) and aborts unless the page's main script is a hashed
+// asset from dist/client and React runs in production mode. PERF_BUILD=dev
+// serves `alchemy dev`'s development build, for comparison only.
+// PERF_CHANGE_LINES sets how many lines the change's patch holds (see
+// CHANGED below). PERF_ONLY=migrate stops after the migration, with each
+// step's time in the report's `migrateSteps`.
 import { Identity, ready } from '@thaddeus.run/identity';
 import { PATCH_FILES, VERIFY_FILES } from '@thaddeus.run/migrate';
 import { MemoryBackend } from '@thaddeus.run/persist';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { chromium, type Page } from 'playwright';
+import { type Browser, chromium, type Page } from 'playwright';
 
 import {
   evidenceParts,
@@ -30,12 +34,18 @@ import {
 import { Author } from '../../../../packages/migrate/test/helpers';
 import { createServer } from '../../../../packages/server/src';
 import { lastEmail, signInByMagicLink } from '../support/browser';
-import { startDev } from '../support/dev';
+import { type Dev, startDev } from '../support/dev';
 import { createOrg, linkKeyByHook, tenantIdOf } from '../support/hub';
+import { clientDir, startProd } from '../support/prod';
 import { evidenceRecords, readSource, transferTo } from '../support/source';
 
 await ready();
 const org = 'perf';
+// PERF_BUILD picks what the hub serves: `prod` (the default) or `dev`.
+const build = process.env.PERF_BUILD ?? 'prod';
+if (build !== 'prod' && build !== 'dev') {
+  throw new Error(`PERF_BUILD must be prod or dev, not ${build}`);
+}
 // PERF_SCALE=small rehearses the whole script on a small repository.
 const small = process.env.PERF_SCALE === 'small';
 // PERF_ONLY=migrate measures the migration and skips the pages.
@@ -44,9 +54,30 @@ const migrateOnly = process.env.PERF_ONLY === 'migrate';
 // push into a repository past about 20,000 files (quota_batch_too_large, a
 // fixed 64 MiB limit), so 50,000 files cannot be built through one today.
 const FILES = small ? 1_000 : Number(process.env.PERF_FILES ?? 50_000);
-const CHANGED = small ? 20 : 200;
-const LINES_PER_CHANGED = small ? 50 : 500;
+// The change rewrites every line of CHANGED files, so its patch holds one
+// deleted and one added line per rewritten line. Unset, PERF_CHANGE_LINES
+// keeps #253's change: 200 files of 500 lines, a 200,000-line patch. Set, the
+// change rewrites 1,250 lines per file in as many files as it takes for the
+// patch to hold that many lines: 1,000,000 is 400 files.
+const changeLines =
+  process.env.PERF_CHANGE_LINES === undefined
+    ? undefined
+    : Number(process.env.PERF_CHANGE_LINES);
+if (changeLines !== undefined && !(changeLines > 0)) {
+  throw new Error('PERF_CHANGE_LINES must be a positive number of lines');
+}
+const LINES_PER_CHANGED = small ? 50 : changeLines === undefined ? 500 : 1_250;
+const CHANGED = small
+  ? 20
+  : changeLines === undefined
+    ? 200
+    : Math.ceil(changeLines / (2 * LINES_PER_CHANGED));
 const BIG_LINES = small ? 2_000 : 100_000;
+if (FILES <= CHANGED + 1) {
+  throw new Error(
+    `PERF_FILES must exceed the ${CHANGED} changed files and the big one`
+  );
+}
 // Files per published version, under the keyless server's 4,096 operations
 // per request.
 const BATCH = small ? 500 : 3_000;
@@ -123,11 +154,16 @@ const changeVersion = versions;
 
 // 2. ThadHub, a signed-in admin, the owner's key linked to her, and the
 // migration.
-const dev = await startDev();
+const dev = build === 'prod' ? await startProd() : await startDev();
 const report: Record<string, unknown> = {
   machine: `${process.platform} ${process.arch}`,
   date: new Date().toISOString(),
+  build,
   files: FILES,
+  bigLines: BIG_LINES,
+  changedFiles: CHANGED,
+  changedLinesPerFile: LINES_PER_CHANGED,
+  changePatchLines: 2 * CHANGED * LINES_PER_CHANGED,
   buildMs,
   changeVersion,
 };
@@ -183,8 +219,22 @@ try {
     process.exit(0);
   }
 
-  // 3. The pages, five times each, in a browser signed in as Alice.
+  // 3. The pages, five times each, in a browser signed in as Alice, after a
+  // check of what the hub serves. On the production build anything else
+  // stops the run before a number is taken.
   const browser = await chromium.launch();
+  const served = await servedBuild(browser, dev).catch(async (error) => {
+    await browser.close();
+    throw error;
+  });
+  report.served = served;
+  console.error(`[perf] served: ${JSON.stringify(served)}`);
+  if (build === 'prod' && !served.production) {
+    await browser.close();
+    throw new Error(
+      `PERF_BUILD=prod, but the hub does not serve the production build: ${JSON.stringify(served)}`
+    );
+  }
   const context = await browser.newContext({
     viewport: { width: 1440, height: 900 },
   });
@@ -252,11 +302,26 @@ try {
     );
   };
 
-  // The first load warms the dev server's module graph and is reported
-  // apart; then five timed loads. Each result goes to stderr at once, so a
-  // later failure does not lose it.
+  // On the production build, every timed page must load its module scripts
+  // from dist/client too, not only the sign-in page checked above.
+  const checkScripts = async (path: string): Promise<void> => {
+    if (build !== 'prod') return;
+    const scripts = await moduleScripts(page);
+    const found = await Promise.all(scripts.map((s) => fromDist(dev, s)));
+    if (scripts.length === 0 || found.includes(false)) {
+      throw new Error(
+        `${path} loads ${JSON.stringify(scripts)}, not hashed assets from dist/client`
+      );
+    }
+  };
+
+  // The first load warms the server (under `alchemy dev`, Vite's module
+  // graph) and the browser's cache, and is reported apart; then five timed
+  // loads. Each result goes to stderr at once, so a later failure does not
+  // lose it.
   const runs = async (path: string, ready: (p: Page) => Promise<void>) => {
     const warm = await since(path, ready);
+    await checkScripts(path);
     const out: number[] = [];
     for (let i = 0; i < 5; i++) out.push(await since(path, ready));
     const sorted = [...out].sort((a, b) => a - b);
@@ -304,6 +369,7 @@ try {
       );
     }
   ).catch((error: unknown) => `failed: ${String(error).split('\n')[0]}`);
+  await checkScripts('the change');
   report.change = changeMs;
   console.error(`[perf] change: ${JSON.stringify(changeMs)}`);
   await browser.close();
@@ -311,3 +377,81 @@ try {
   await dev.stop();
 }
 console.log(JSON.stringify(report, null, 2));
+
+// The src of each module script on the page, such as /assets/index-R9sU3vcz.js
+// in a production build or /@vite/client under `alchemy dev`.
+function moduleScripts(page: Page): Promise<string[]> {
+  return page.evaluate(() =>
+    [...document.querySelectorAll('script[type="module"][src]')].map(
+      (s) => s.getAttribute('src') ?? ''
+    )
+  );
+}
+
+// Whether `src` names a content-hashed file in dist/client, such as
+// /assets/index-R9sU3vcz.js, and the hub serves exactly that file's bytes.
+async function fromDist(dev: Dev, src: string): Promise<boolean> {
+  if (!/^\/assets\/[^/]+-[\w-]{8}\.js$/.test(src)) return false;
+  let file: Buffer;
+  try {
+    file = readFileSync(join(clientDir, src));
+  } catch {
+    return false;
+  }
+  const res = await fetch(`${dev.base}${src}`);
+  if (!res.ok) return false;
+  return Buffer.compare(file, Buffer.from(await res.arrayBuffer())) === 0;
+}
+
+// What the hub serves, read in a browser context of its own: the sign-in
+// page's module scripts, whether each comes from dist/client, and the
+// bundleType React DOM hands the React DevTools hook as it starts, 0 in a
+// production build and 1 in a development one. The hook here is a stand-in
+// that only records it. React calls the hook on every commit, so it stays
+// out of the context that takes the timings.
+async function servedBuild(browser: Browser, dev: Dev) {
+  const context = await browser.newContext();
+  try {
+    await context.addInitScript(() => {
+      const bundleTypes: number[] = [];
+      Object.assign(window, {
+        __perfBundleTypes: bundleTypes,
+        __REACT_DEVTOOLS_GLOBAL_HOOK__: {
+          supportsFiber: true,
+          renderers: new Map(),
+          inject(internals: { bundleType?: number }) {
+            bundleTypes.push(internals.bundleType ?? -1);
+            return bundleTypes.length;
+          },
+          checkDCE() {},
+          onCommitFiberRoot() {},
+          onCommitFiberUnmount() {},
+          onPostCommitFiberRoot() {},
+        },
+      });
+    });
+    const page = await context.newPage();
+    await page.goto(`${dev.base}/sign-in`);
+    await page.waitForSelector('html[data-hydrated]', { timeout: 120_000 });
+    const scripts = await moduleScripts(page);
+    const fromDistClient = await Promise.all(
+      scripts.map((s) => fromDist(dev, s))
+    );
+    const reactBundleTypes = await page.evaluate(
+      () =>
+        (window as unknown as { __perfBundleTypes: number[] }).__perfBundleTypes
+    );
+    return {
+      scripts,
+      fromDistClient,
+      reactBundleTypes,
+      production:
+        scripts.length > 0 &&
+        !fromDistClient.includes(false) &&
+        reactBundleTypes.length > 0 &&
+        reactBundleTypes.every((t) => t === 0),
+    };
+  } finally {
+    await context.close();
+  }
+}
