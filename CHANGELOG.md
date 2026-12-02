@@ -37,6 +37,38 @@ All notable changes to Thaddeus. Format follows
   visitors of one organization to 600 a minute. Making it private again stops
   those reads from the next request.
 
+- ThadHub's file page highlights in a pool of Web Workers, one fewer than the
+  machine's cores and at most four. Only the file and change pages start it. For
+  a text file over 256 KiB, a script in the page's head starts the download
+  before React hydrates. The page highlights the first lines as they arrive and
+  shows the whole file once a worker has highlighted it. The page takes a file's
+  size, line count and type from the facts stored at upload, so it no longer
+  reads a large file before it answers. On a production build a 100,000-line
+  file showed its first lines highlighted in a median of 813 ms.
+
+- ThadHub's change page streams a version's patches in parts. The patches are
+  the ones the migration stored. The hub builds the patch of an added or deleted
+  file, or of a change too large to diff, from the file as it serves the part.
+  It opens each such file by its content id, so a part reads the version's file
+  list once however many files it holds. Every text file the hub accepts, up to
+  16 MiB, shows its patch. One CodeView shows a window of consecutive files, at
+  most 300,000 lines besides the files on screen, and a status line names the
+  files in it. The page shows more files when the reader comes within two
+  screens of the end of the window, reads one part ahead, and reads the part
+  before the window again when the reader scrolls back to its top. Opening a
+  file in the changed-file tree that is outside the window starts a new window
+  at that file. Expanding a diff's context reads both versions of that file from
+  `/api/raw` with `?at=`. On a production build a change of 1M patch lines
+  showed its first changed line in a median of 630 ms.
+
+- `moonx hub:perf` (`ee/hub/test/perf/measure.ts`) times the tree, file and
+  change pages on a production build. It builds `dist/` with the Vite build
+  `alchemy deploy` runs and serves it in workerd with local Postgres, Durable
+  Object and R2 storage. It stops before timing anything unless the page loads
+  hashed assets from `dist/client` and React runs in production mode.
+  `PERF_CHANGE_LINES`, `PERF_SEED_LINES` and `PERF_ADDED` choose the change it
+  times.
+
 ### Changed
 
 - ThadHub's file tree starts with every folder closed, except the ones that lead
@@ -72,6 +104,16 @@ All notable changes to Thaddeus. Format follows
   CLI sends the read again, up to 30 times. Before the cutover it reads only the
   source's view heads, not the whole source again.
 
+- ThadHub's `/api/changes/:org/:repo/:version` no longer takes `?page=` or
+  answers `texts`, both versions of 50 files at a time. Without `part` it
+  answers `version`, `files` (each changed path the viewer may read, with its
+  kind), `hidden` and `parts`, the `start` and `count` of each part. `?part=n`
+  streams that part as `application/x-ndjson`, one line per file:
+  `{"path","kind","binary","patch"}`, where `patch` is the file's patch in git's
+  format, or null for a binary file. The hub signs each part for exactly its own
+  paths. A `part` that is not a whole number answers 400 `malformed`, and a part
+  past the last the shared 404.
+
 ### Removed
 
 - Nightlies no longer report to the status page's Releases heartbeat. The job
@@ -105,7 +147,10 @@ All notable changes to Thaddeus. Format follows
 - `docs/thadhub-scale-verification.md` records the file and change pages on a
   production build, including changes of 1M lines through a real migration and
   of 10M lines seeded through the test hook `/__test/seed-patches/:org`, which
-  `ee/hub/README.md` lists.
+  `ee/hub/README.md` lists. It compares the final numbers with each target,
+  times a version that adds 3,000 files before and after the change route
+  stopped reading the file list per file, and states the known limit of opening
+  a 16 MiB file in the tenant object.
 
 ## [0.1.12-alpha] - 2026-12-01
 

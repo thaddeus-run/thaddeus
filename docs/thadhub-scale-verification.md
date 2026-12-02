@@ -624,10 +624,12 @@ after the other, just before the full-size runs.
   was replaced at `a259bc4` (above).
 - Spread across sessions. Each number above comes from one run.
 - The first highlighted lines of the 100,000-line file within 1.5 s in every
-  load. At `f6e92ee` the median is 800 ms and the worst 1,517 ms, and the
+  load at `f6e92ee`. There the median is 800 ms and the worst 1,517 ms, and the
   earlier run of the same code had a worst of 2,039 ms with 383 MB of memory
-  available. Most of what remains is the raw route reading and decrypting the
-  whole file before its first byte.
+  available. The run after merging #267 met it in all five loads, worst 953 ms
+  ([After merging #267](#after-merging-267)). That is one run, so it does not
+  show the target holds in every load on a busier host. Most of what remains is
+  the raw route reading and decrypting the whole file before its first byte.
 - A scroll past the first 200 lines before the whole file is in place. The
   first-lines view holds only those lines, so such a scroll waits for the whole
   file, a median of 1,942 ms from navigation start.
@@ -857,6 +859,20 @@ tree            {"warm":263,"runs":[202,221,242,207,258],"median":221,"worst":25
 1M walk         {"reached":true,"parts":4,"files":400,"ms":2946,"wheels":12,"mostHeld":119,"crashed":false}
 ```
 
+Against the targets, on the final code:
+
+| Target                                                            | After merging #267, `def0128`                                                   |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| File of 100,000 lines, first lines highlighted within 1.5 s       | Met in all 5 timed loads. Median 813 ms, worst 953 ms                           |
+| That file, lines highlighted within 200 ms of a 400,000 px scroll | Not met in 1 of 5 loads: the fifth took 480 ms. Met in the other 4, 61 to 96 ms |
+| 1M-line change, first changed line highlighted within 1.5 s       | Met in all 5 timed loads. Median 630 ms, worst 816 ms                           |
+| 1M-line change, next part highlighted within 1 s of the end       | Met in all 5 timed loads. Median 272 ms, worst 307 ms                           |
+| The whole change scrolled to its last file, tab alive             | Met at 1M: the last file's last line 2,946 ms after the first wheel, no crash   |
+| 10M-line change, all of the above                                 | Not run again after the merge. The last 10M run is at `e6a8fd5` (section above) |
+
+The scroll target is the one this code missed. One load in five took 480 ms
+against 200 ms, so the file page meets it at the median and not in every load.
+
 - No regression shows at the medians. The one slow scroll, 480 ms, was the fifth
   load; the main thread dispatched its wheel 285 ms after the whole file was in
   place, against 34 to 101 ms in the other loads. The run's least available
@@ -876,3 +892,94 @@ tree            {"warm":263,"runs":[202,221,242,207,258],"median":221,"worst":25
 - Not shown: the pages for a visitor. Both runs read as a signed-in member; a
   visitor's reads go through the public reader and the visitor limits, which add
   a rate-limiter call per request.
+
+## A version that adds 3,000 files
+
+Every migrated repository's version 1 adds all its files, and an added file's
+patch is stored whole: the change route builds its text from the file when it
+serves the part. Until `f53985e`, building it opened the file with
+`Migrator.readAt`, which verified the head, walked the service head chain back
+to the version and decoded the version's whole file list to find the one path. A
+part of 1,000 added files did that 1,000 times in the organization's tenant
+object. Now the part opens each side with `Migrator.readContent`, by the content
+id `changes` already returned, through key custody with the same hash check. The
+same goes for a deleted file, a change stored whole, and the fallback for
+repositories migrated before patches.
+
+Machine: the KVM host, as above. Commands, from `ee/hub`, on 2026-12-02, each
+wrapped by the script that samples memory every 5 s:
+
+```bash
+PERF_ADDED=3000 PERF_BUILD=prod bun test/perf/measure.ts
+```
+
+`PERF_ADDED` (`6c15da6`) builds a repository whose version 1 adds 3,000 one-line
+files, `src/pkgNNN/fileN.ts`, and whose version 2 adds one more file. It times
+version 1's change page, one warm-up load and then five, and walks to its last
+file, as the 1M runs do. The page data cut the change into 3 parts of 1,000
+files, the most a part holds. The check of what the hub serves passed in both
+runs (React `bundleType` 0, hashed assets from `dist/client`).
+
+- Before: `6c15da6`, at 19:35 UTC with 3,018 MB available.
+- After: `f53985e`, at 20:08 UTC with 3,540 MB available.
+
+| Version 1 of 3,000 added files                        | Before, `6c15da6`                                    | After, `f53985e`                              |
+| ----------------------------------------------------- | ---------------------------------------------------- | --------------------------------------------- |
+| First changed line highlighted (target 1.5 s)         | Median 4,202 ms, worst 4,327 ms. Not met in any load | Median 1,071 ms, worst 1,199 ms. Met in all 5 |
+| Loads, first changed line                             | 4,202, 4,327, 3,776, 4,262 and 3,810 ms              | 1,199, 1,030, 1,074, 1,052 and 1,071 ms       |
+| First part's 1,000 files on the page, from navigation | 156.5 to 164.1 s                                     | 6.1 to 6.7 s                                  |
+| Next part after the end (target 1 s)                  | Median 639 ms, worst 855 ms. Met in all 5            | Median 317 ms, worst 443 ms. Met in all 5     |
+| Loads, next part                                      | 423, 639, 855, 491 and 655 ms                        | 317, 291, 298, 369 and 443 ms                 |
+| Walk to the last file                                 | 472.7 s, 2,996 wheels                                | 18.0 s, 218 wheels                            |
+| Warm-up, first line and next part                     | 2,262 and 775 ms                                     | 1,225 and 595 ms                              |
+
+- The first part's time is the moment the measurement's wheel started: it waits
+  until the status line names all 1,000 files of the first part. Before, the
+  tenant object took about 160 ms per added file; after, about 6 ms.
+- The next part met its target before as well, because it is timed from that
+  wheel, 160 s in, and only waits for the next part's first file. A reader who
+  scrolled sooner would likely have waited behind the rest of the first part.
+- In the before run, the five timed loads took 3.8 to 4.3 s to the first line
+  and the warm-up 2.3 s. I did not find out why the timed loads were slower.
+- In every load of both runs the next part had not finished downloading before
+  the wheel (`readAhead` false).
+- Memory: the least available was 2,217 MB before and 2,176 MB after. workerd
+  held at most 438 and 382 MiB, and Chromium's renderer peaked at 264 and 417
+  MiB.
+- The first line after the fix, about 1.1 s, is still slower than the 1M
+  change's 630 ms. Each part request runs `changes` again and reads a size
+  record for each of the 3,000 changed paths to cut the parts before it builds
+  any line (review item M5). That was not timed apart.
+
+`ee/hub/test/change-parts.test.ts` counts the records a part reads through the
+`/__test/backend` hook's `watchReads` and `reads`. For a part of 61 added files
+the old code read 65 revision records, and the new one reads at most 4.
+
+Not shown: a version 1 of more than 3,000 files. The script publishes it in one
+push, and the keyless server takes at most 4,096 operations in one request. On
+the old path each file's cost also grew with the size of the version's file
+list, so a larger repository was slower per file as well as having more files.
+
+## Known limit: opening a 16 MiB file
+
+Opening one 16 MiB sealed file in the tenant object costs about 75 to 115 MiB:
+the content record is JSON with the ciphertext in base64, and libsodium's memory
+grows to about 3.5 times the largest message it decrypts (the design's "Known
+limit", from the task 6 review). `verify` and the raw file route pay it, as they
+did before this work. A Cloudflare isolate gets 128 MB.
+
+The change route pays it more often. A change part builds the text of every
+whole patch when it serves it, from the file itself. An added or deleted file
+opens one side. A modified file stored whole, because both sides together pass 4
+MiB or 200,000 lines or the diff passes the edit cap, opens both: the part opens
+the old side, holds it while it opens the new one, then builds the patch text
+from both. Two sides near 16 MiB plus that text likely pass 128 MB, and on
+Cloudflare such a part would end with an error at that file. Opening each side
+by its content id (see above) changed how many records a part reads, not what
+one file costs to open.
+
+Nothing here measured it. Local workerd enforces no memory limit, and the
+largest whole patch in the tests, `a 20 MiB patch is alone in its part`
+(`ee/hub/test/change-parts.test.ts`), has about 10 MiB a side. Writing a whole
+patch one side at a time (the old lines, then drop them, then the new) would
+hold one side at once. That is not built.
