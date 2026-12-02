@@ -584,6 +584,10 @@ describe('THA-54 verification matrix', () => {
       /resuming: \d+ of 400 files are already on the hub/,
       240_000
     );
+    // The killed run's consent is used again, so the hub has its evidence.
+    expect(resumed.out()).toContain('continuing under the consent signed at');
+    expect(resumed.out()).toContain('the hub already has');
+    expect(resumed.out()).not.toContain('sent evidence part');
     // Cut this run off with a restart of the whole runtime, once it is past
     // the evidence. The kill above may have come after the second upload,
     // so this run may upload nothing and go on to the patches.
@@ -610,6 +614,8 @@ describe('THA-54 verification matrix', () => {
       show('case 13 restarted run', `${resumed.out()} ${resumed.err()}`);
       show('case 13 final run', finished.out);
       expect(finished.code, finished.err).toBe(0);
+      expect(finished.out).toContain('continuing under the consent signed at');
+      expect(finished.out).not.toContain('sent evidence part');
       expect(finished.out).toContain('migrated 400 files');
     } else {
       expect(resumed.out()).toContain('migrated 400 files');

@@ -1,5 +1,6 @@
 import { Client } from '@thaddeus.run/client';
 import { type Identity, ready } from '@thaddeus.run/identity';
+import { decodeConsent, signConsent } from '@thaddeus.run/migrate';
 import { MemoryBackend } from '@thaddeus.run/persist';
 import { createServer } from '@thaddeus.run/server';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
@@ -9,10 +10,12 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { consentPath } from '../src/hub';
 import { identityPath, loadIdentity } from '../src/identity';
 import { type CliEnv, run } from '../src/run';
 import { EMAIL, FakeHub } from './fixtures/fake-hub';
@@ -32,7 +35,11 @@ const encoder = new TextEncoder();
 const tmp = mkdtempSync(join(tmpdir(), 'thaddeus-hub-'));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
-const keyless = createServer({ backend: new MemoryBackend() });
+// 64 MiB bodies, for the source whose files are 3 MiB each.
+const keyless = createServer({
+  backend: new MemoryBackend(),
+  maxRequestBodyBytes: 64 * 1024 * 1024,
+});
 const keylessFetch = keyless.fetch.bind(keyless);
 
 // The CLI's single fetch, sent to the keyless server or the hub by host.
@@ -130,10 +137,11 @@ const hubFile = (home: string): string =>
 async function source(
   owner: Identity,
   name: string,
-  versions: Record<string, string>[]
+  versions: Record<string, string>[],
+  create = true
 ): Promise<void> {
   const client = new Client(KEYLESS, owner, keylessFetch);
-  await client.createRepo(name);
+  if (create) await client.createRepo(name);
   const { repo } = await client.clone(name, new MemoryBackend());
   for (const [i, files] of versions.entries()) {
     const view = `work/${i}`;
@@ -165,6 +173,14 @@ beforeAll(async () => {
     second[file(i)] = `export const v${i} = 1;\n`;
   await source(owner, 'me/big', [first, second]);
   await source(owner, 'me/small', [{ 'readme.md': '# small\n' }]);
+  // Three files of 3 MiB, so their evidence takes two 8 MiB parts.
+  await source(
+    owner,
+    'me/heavy',
+    ['a', 'b', 'c'].map((name) => ({
+      [`${name}.bin`]: name.repeat(3 * 1024 * 1024),
+    }))
+  );
 }, 120_000);
 
 async function login(home: string, hub: FakeHub): Promise<void> {
@@ -175,6 +191,27 @@ async function login(home: string, hub: FakeHub): Promise<void> {
 
 const uploads = (lines: string[]): string[] =>
   lines.filter((l) => l.startsWith('uploaded '));
+const patches = (lines: string[]): string[] =>
+  lines.filter((l) => l.startsWith('built '));
+const verified = (lines: string[]): string[] =>
+  lines.filter((l) => l.startsWith('verified '));
+
+// The consent the owner's machine saved for a migration into `org/repo` on
+// the test hub, or null when none is saved.
+function savedConsent(org: string, repo: string) {
+  const path = consentPath(ownerHome, HUB, org, repo);
+  if (!existsSync(path)) return null;
+  return decodeConsent(
+    (JSON.parse(readFileSync(path, 'utf8')) as { token: string }).token
+  );
+}
+
+// When the hub's consent with this id was signed, as the CLI prints it.
+function issuedAt(id: string | undefined): string {
+  const saved = savedConsent('acme', 'web');
+  expect(saved?.id).toBe(id);
+  return new Date(saved?.issuedAt ?? 0).toISOString();
+}
 
 // The trusted-route paths the hub was sent since it had seen `from` paths.
 const trustedPaths = (hub: FakeHub, from: number): string[] =>
@@ -360,13 +397,22 @@ describe('thaddeus hub migrate', () => {
     ]);
     expect((await hub.status('acme', 'web'))?.state).toBe('importing');
 
+    const consent = (await hub.status('acme', 'web'))?.consent;
+    const signed = issuedAt(consent);
     await hub.restart();
     hub.dieAt = undefined;
     hub.uploaded = 0;
+    const before = hub.steps.length;
     const second = await cli(ownerHome, hub, argv);
 
     expect(second.err).toEqual([]);
     expect(second.code).toBe(0);
+    // The same consent, so the hub has every evidence record already.
+    expect(second.out).toContain(
+      `continuing under the consent signed at ${signed}`
+    );
+    expect(hub.steps.slice(before)).not.toContain('evidence');
+    expect((await hub.status('acme', 'web'))?.consent).toBe(consent);
     expect(hub.uploaded).toBe(50);
     expect(second.out).toContain(
       'resuming: 100 of 150 files are already on the hub'
@@ -374,6 +420,188 @@ describe('thaddeus hub migrate', () => {
     expect(uploads(second.out)).toEqual(['uploaded 50 of 50 files']);
     expect(second.out.at(-1)).toBe('migrated 150 files, cut over at version 2');
     expect((await hub.status('acme', 'web'))?.state).toBe('cutover');
+  });
+
+  test('a run stopped between evidence parts sends only the records the hub lacks', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    hub.dieAt = { step: 'evidence', after: 1 };
+    const argv = ['migrate', KEYLESS, 'me/heavy', '--to', 'acme/heavy'];
+
+    const first = await cli(ownerHome, hub, argv);
+
+    expect(first.code).toBe(1);
+    expect(first.out).toContain('sent evidence part 1 of 2');
+    expect(hub.evidenceRecords).toHaveLength(1);
+    const [sent = 0] = hub.evidenceRecords;
+    const consent = (await hub.status('acme', 'heavy'))?.consent;
+
+    hub.dieAt = undefined;
+    const second = await cli(ownerHome, hub, argv);
+
+    expect(second.err).toEqual([]);
+    expect(second.code).toBe(0);
+    expect(hub.evidenceRecords).toHaveLength(2);
+    const [, rest = 0] = hub.evidenceRecords;
+    expect(second.out).toContain(
+      `the hub already has ${sent} of ${sent + rest} evidence records`
+    );
+    expect(second.out).toContain('sent evidence part 1 of 1');
+    expect((await hub.status('acme', 'heavy'))?.consent).toBe(consent);
+    expect(second.out.at(-1)).toBe('migrated 3 files, cut over at version 3');
+  });
+
+  test('a run stopped after the evidence sends none of it again', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    hub.dieAt = { step: 'finish', after: 0 };
+    const argv = ['migrate', KEYLESS, 'me/big', '--to', 'acme/web'];
+
+    expect((await cli(ownerHome, hub, argv)).code).toBe(1);
+    const [records = 0] = hub.evidenceRecords;
+
+    hub.dieAt = undefined;
+    const second = await cli(ownerHome, hub, argv);
+
+    expect(second.code).toBe(0);
+    expect(hub.evidenceRecords).toEqual([records]);
+    expect(second.out).toContain(
+      `the hub already has ${records} of ${records} evidence records`
+    );
+    expect(second.out.at(-1)).toBe('migrated 150 files, cut over at version 2');
+  });
+
+  test('a run stopped between patch slices builds only the rest', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    hub.patchLimit = 50;
+    hub.dieAt = { step: 'patches', after: 1 };
+    const argv = ['migrate', KEYLESS, 'me/big', '--to', 'acme/web'];
+
+    const first = await cli(ownerHome, hub, argv);
+
+    expect(first.code).toBe(1);
+    expect(patches(first.out)).toEqual(['built 50 of 150 patches']);
+
+    hub.dieAt = undefined;
+    const before = hub.steps.length;
+    const second = await cli(ownerHome, hub, argv);
+
+    expect(second.code).toBe(0);
+    // Under a new consent this would start again at 50.
+    expect(patches(second.out)).toEqual([
+      'built 100 of 150 patches',
+      'built 150 of 150 patches',
+    ]);
+    expect(hub.steps.slice(before)).not.toContain('evidence');
+    expect(hub.steps.slice(before)).not.toContain('upload');
+    expect(second.out.at(-1)).toBe('migrated 150 files, cut over at version 2');
+  });
+
+  test('a run stopped between verify slices checks only the rest', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    hub.verifyLimit = 50;
+    hub.dieAt = { step: 'verify', after: 1 };
+    const argv = ['migrate', KEYLESS, 'me/big', '--to', 'acme/web'];
+
+    const first = await cli(ownerHome, hub, argv);
+
+    expect(first.code).toBe(1);
+    expect(verified(first.out)).toEqual(['verified 50 of 150 files']);
+
+    hub.dieAt = undefined;
+    const second = await cli(ownerHome, hub, argv);
+
+    expect(second.code).toBe(0);
+    // The patches are all built, so one call says so.
+    expect(patches(second.out)).toEqual(['built 150 of 150 patches']);
+    expect(verified(second.out)).toEqual([
+      'verified 100 of 150 files',
+      'verified 150 of 150 files',
+    ]);
+    expect(second.out.at(-1)).toBe('migrated 150 files, cut over at version 2');
+  });
+
+  test('a saved consent whose source moved since is replaced', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    await source(owner, 'me/moving', [{ 'a.txt': 'one\n' }]);
+    hub.dieAt = { step: 'finish', after: 0 };
+    const argv = ['migrate', KEYLESS, 'me/moving', '--to', 'acme/moving'];
+
+    expect((await cli(ownerHome, hub, argv)).code).toBe(1);
+    const saved = savedConsent('acme', 'moving');
+    expect(saved).not.toBeNull();
+    expect((await hub.status('acme', 'moving'))?.consent).toBe(saved?.id);
+
+    await source(owner, 'me/moving', [{ 'a.txt': 'two\n' }], false);
+    hub.dieAt = undefined;
+    const second = await cli(ownerHome, hub, argv);
+
+    expect(second.err).toEqual([]);
+    expect(second.code).toBe(0);
+    expect(second.out.join('\n')).not.toContain('continuing under');
+    const state = await hub.status('acme', 'moving');
+    expect(state?.state).toBe('cutover');
+    expect(state?.consent).not.toBe(saved?.id);
+    expect(second.out.at(-1)).toBe('migrated 2 files, cut over at version 2');
+    // Done, so nothing is kept for a rerun.
+    expect(savedConsent('acme', 'moving')).toBeNull();
+  });
+
+  test('a saved consent with less than an hour left is replaced', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    hub.dieAt = { step: 'finish', after: 0 };
+    const argv = ['migrate', KEYLESS, 'me/small', '--to', 'acme/small'];
+    expect((await cli(ownerHome, hub, argv)).code).toBe(1);
+    // The same consent, signed 23.5 hours ago for 24 hours.
+    const path = consentPath(ownerHome, HUB, 'acme', 'small');
+    const file = JSON.parse(readFileSync(path, 'utf8')) as { token: string };
+    const old = decodeConsent(file.token);
+    const HOUR = 60 * 60 * 1000;
+    const token = signConsent(owner, {
+      service: old.service,
+      tenant: old.tenant,
+      repo: old.repo,
+      source: { server: old.source.server, repo: old.source.repo },
+      views: old.views,
+      now: Date.now() - 23.5 * HOUR,
+      lifetimeMs: 24 * HOUR,
+    });
+    writeFileSync(path, JSON.stringify({ ...file, token }));
+    const replaced = decodeConsent(token).id;
+
+    hub.dieAt = undefined;
+    const second = await cli(ownerHome, hub, argv);
+
+    expect(second.err).toEqual([]);
+    expect(second.code).toBe(0);
+    expect(second.out.join('\n')).not.toContain('continuing under');
+    expect((await hub.status('acme', 'small'))?.consent).not.toBe(replaced);
+    expect(second.out.at(-1)).toBe('migrated 1 files, cut over at version 1');
+  });
+
+  test('the saved consent is kept only while a migration is unfinished', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    hub.dieAt = { step: 'verify', after: 0 };
+    const argv = ['migrate', KEYLESS, 'me/small', '--to', 'acme/small'];
+
+    expect((await cli(ownerHome, hub, argv)).code).toBe(1);
+    const path = consentPath(ownerHome, HUB, 'acme', 'small');
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect(statSync(join(path, '..')).mode & 0o777).toBe(0o700);
+    expect(savedConsent('acme', 'small')?.id).toBe(
+      (await hub.status('acme', 'small'))?.consent
+    );
+
+    // A rollback withdraws the migration, so its consent goes too.
+    expect(
+      (await cli(ownerHome, hub, ['rollback', 'acme/small', '--yes'])).code
+    ).toBe(0);
+    expect(existsSync(path)).toBe(false);
   });
 
   test.each(['open', 'evidence', 'finish', 'patches', 'verify', 'cutover'])(
@@ -394,6 +622,11 @@ describe('thaddeus hub migrate', () => {
 
       expect(second.err).toEqual([]);
       expect(second.code).toBe(0);
+      // Once the hub opened the migration, the rerun goes on under the same
+      // consent, whether the hub was receiving, importing or verified.
+      expect(
+        second.out.some((l) => l.startsWith('continuing under the consent'))
+      ).toBe(step !== 'open');
       expect(second.out.at(-1)).toBe('migrated 1 files, cut over at version 1');
       expect((await hub.status('acme', 'small'))?.state).toBe('cutover');
     }

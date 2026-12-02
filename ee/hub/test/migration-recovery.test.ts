@@ -53,9 +53,10 @@ afterAll(async () => {
   await dev?.stop();
 }, 30_000);
 
-// One run of `thaddeus hub migrate`: it reads the source, prepares, gets a
-// credential and signs a new consent, then runs the steps, up to `stop` when
-// it is given.
+// One run of `thaddeus hub migrate` with no saved consent that fits: it
+// reads the source, prepares, gets a credential and signs a new consent,
+// then runs the steps, up to `stop` when it is given. A rerun under a new
+// consent is what a CLI on another machine, or with a moved source, sends.
 async function run(
   source: Keyless,
   name: string,

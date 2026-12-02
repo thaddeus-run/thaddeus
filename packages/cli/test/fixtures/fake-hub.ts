@@ -228,8 +228,15 @@ export class FakeHub {
   readonly steps: string[] = [];
   // Files received in upload batches.
   uploaded = 0;
+  // How many records each evidence request carried, in order.
+  readonly evidenceRecords: number[] = [];
   // The most files one answer to missing lists; ThadHub's is MISSING_LIMIT.
   missingLimit: number = MISSING_LIMIT;
+  // The most pairs one patches slice builds and files one verify slice
+  // checks, below the migrator's own caps, so a test can stop a step
+  // between slices.
+  patchLimit: number = Number.POSITIVE_INFINITY;
+  verifyLimit: number = Number.POSITIVE_INFINITY;
   // After `after` requests to `step`, every request to it fails as if the
   // hub went away.
   dieAt: { step: string; after: number } | undefined;
@@ -583,8 +590,11 @@ export class FakeHub {
         });
         return m.openEvidence(authorization, consent);
       }
-      case 'evidence':
-        return m.addEvidence(authorization, evidenceOf(body));
+      case 'evidence': {
+        const records = evidenceOf(body);
+        this.evidenceRecords.push(records.length);
+        return m.addEvidence(authorization, records);
+      }
       case 'finish':
         return m.finishEvidence(authorization);
       case 'missing': {
@@ -625,10 +635,17 @@ export class FakeHub {
           readAction,
           read.proof
         );
-        return m.patches(reader, authorization, Number(limit));
+        return m.patches(
+          reader,
+          authorization,
+          Math.min(Number(limit), this.patchLimit)
+        );
       }
       case 'verify':
-        return m.verifyNext(authorization, Number(limit));
+        return m.verifyNext(
+          authorization,
+          Math.min(Number(limit), this.verifyLimit)
+        );
       case 'cutover': {
         const { latest } = decodeRecord(body) as { latest: HeadRecord[] };
         return m.cutover(authorization, latest);
