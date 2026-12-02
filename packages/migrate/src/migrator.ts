@@ -929,6 +929,10 @@ export class Migrator {
       // cursor is past it.
       const [lost] = await this.#missing(tenant, repo, prefix, meta, 1);
       if (lost !== undefined) {
+        // Dropping the cursor makes the next verification start at the first
+        // file, so the re-uploaded record is opened, not skipped. The stored
+        // sizes are not reused: a cursor at the start reads none.
+        await this.#backend.delete(cursorKey(base, state.consent));
         throw new MigrationError(
           'incomplete',
           `${lost.path} is no longer sealed; upload it again and verify again`

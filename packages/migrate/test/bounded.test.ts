@@ -1050,6 +1050,44 @@ describe('batched uploads and verify in slices', () => {
     expect((await s.migrator.verify(st.read)).files).toBe(progress.files);
   });
 
+  test('a file lost before the last slice is opened again once it is uploaded', async () => {
+    const { owner, s, source, token, st, records } = await sizable();
+    const progress = await inParts(s.migrator, st.edit, token, records);
+    const order = await s.migrator.missing(st.edit);
+    await transfer(source, owner, s.migrator, st.edit, token);
+    await buildPatches(s.migrator, st);
+
+    // Slices until the next one is the last.
+    let slice = await s.migrator.verifyNext(st.read, 7);
+    while (!slice.done && slice.total - slice.checked > 7) {
+      slice = await s.migrator.verifyNext(st.read, 7);
+    }
+    expect(slice.done).toBe(false);
+
+    // A file an earlier slice checked is lost; the last slice refuses.
+    const lost = order[0];
+    if (lost === undefined) throw new Error('need a file');
+    const key = (await s.backend.list('trusted/acme/')).find(
+      (k) => k.includes('/content/') && k.endsWith(`/${lost.contentId}`)
+    );
+    if (key === undefined) throw new Error('the first file is not sealed');
+    await s.backend.delete(key);
+    await refused(s.migrator.verifyNext(st.read, 7), 'incomplete');
+
+    // Uploaded again, every file is opened again, the new record included.
+    const [again] = await uploads(source, owner, [lost]);
+    if (again === undefined) throw new Error('need an upload');
+    expect(await s.migrator.putMany(st.edit, [again])).toEqual({
+      stored: 1,
+      present: 0,
+    });
+    const before = await audited(s, 'plaintext.read');
+    let next = await s.migrator.verifyNext(st.read, 7);
+    while (!next.done) next = await s.migrator.verifyNext(st.read, 7);
+    expect((await audited(s, 'plaintext.read')) - before).toBe(progress.files);
+    expect((await s.migrator.status('acme', 'web'))?.state).toBe('verified');
+  });
+
   test('the step limits are the numbers the hub bounds requests with', () => {
     expect(BATCH_FILES).toBe(200);
     expect(BATCH_BYTES).toBe(8 * 1024 * 1024);
