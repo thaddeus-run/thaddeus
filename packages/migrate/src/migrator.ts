@@ -162,6 +162,16 @@ export interface MigratedVersion {
 }
 
 /**
+ * One version of a cut-over view as a reader sees it: what identifies the
+ * version, the view's head version when it was read, and the files of the
+ * version the reader may read.
+ */
+export interface Snapshot extends MigratedVersion {
+  readonly head: number;
+  readonly entries: Entry[];
+}
+
+/**
  * One path a version changed. `before` and `after` are content ids, null on
  * the side where the file is absent.
  */
@@ -1235,11 +1245,34 @@ export class Migrator {
     view: string,
     version: number
   ): Promise<Entry[]> {
+    return (await this.snapshot(authorization, view, version)).entries;
+  }
+
+  /**
+   * One version of a cut-over view with what identifies it: its number, its
+   * revision, when the service recorded it, and the view's head version at
+   * this read. `version` null means the head. A page that shows files uses
+   * this to say which version it shows and whether a newer one exists.
+   * Refuses with `not_in_evidence` for a version the view does not have.
+   */
+  async snapshot(
+    authorization: Authorization,
+    view: string,
+    version: number | null
+  ): Promise<Snapshot> {
     const { tenant, repo, head } = await this.#served(authorization, view);
-    this.#has(view, head, version);
-    const records = await this.#chain(tenant, repo, view, head, version);
-    const entries = await this.#entries(tenant, repo, records.at(-1));
-    return entries.filter((e) => authorization.allows(e.path));
+    const wanted = version ?? head.version;
+    this.#has(view, head, wanted);
+    const records = await this.#chain(tenant, repo, view, head, wanted);
+    const record = records.at(-1) ?? head;
+    const entries = await this.#entries(tenant, repo, record);
+    return {
+      version: record.version,
+      revision: record.revision,
+      at: record.at,
+      head: head.version,
+      entries: entries.filter((e) => authorization.allows(e.path)),
+    };
   }
 
   /**
@@ -1379,7 +1412,7 @@ export class Migrator {
         `this step needs a ${scope} authorization, not ${authorization.scope}`
       );
     }
-    if (whole && !authorization.paths.includes('**')) {
+    if (whole && !authorization.whole) {
       throw new MigrationError(
         'scope_denied',
         'a migration step needs an authorization over the whole repository (**)'

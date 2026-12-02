@@ -24,6 +24,11 @@ export interface Grant {
   // Path patterns: `**` (the whole repository), `dir/**` (everything under
   // dir/) or one exact path.
   readonly paths: readonly string[];
+  // Patterns left out of `paths`: `dir/**` or one exact path. An exclusion
+  // wins over every grant of the same scope in the same repository, so a
+  // second grant cannot bring an excluded path back. Absent when the grant
+  // leaves nothing out.
+  readonly except?: readonly string[];
 }
 
 const TENANT_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -92,6 +97,31 @@ export function assertPattern(pattern: unknown): asserts pattern is string {
   }
 }
 
+/**
+ * Validates the patterns a grant or an action leaves out and returns them
+ * sorted, each once. `**` is refused: leaving out the whole repository would
+ * make a grant that grants nothing.
+ */
+export function canonicalExcept(except: unknown): string[] {
+  if (except === undefined) return [];
+  if (!Array.isArray(except)) {
+    throw new AuthorityError('malformed', 'except must be an array');
+  }
+  if (except.length > 10_000) {
+    throw new AuthorityError('malformed', 'except names too many patterns');
+  }
+  for (const pattern of except) {
+    assertPattern(pattern);
+    if (pattern === '**') {
+      throw new AuthorityError(
+        'malformed',
+        'except cannot leave out the whole repository (**)'
+      );
+    }
+  }
+  return [...new Set(except as string[])].sort(byCodeUnit);
+}
+
 /** Throws unless `path` is an exact repository path (no wildcard). */
 export function assertPath(path: unknown): asserts path is string {
   if (typeof path !== 'string' || !isPath(path)) {
@@ -116,6 +146,33 @@ export function patternCovers(outer: string, inner: string): boolean {
     return innerBase.startsWith(prefix);
   }
   return outer === inner;
+}
+
+// True when some path is named by both patterns. Two patterns either nest or
+// share nothing, so they overlap exactly when one covers the other.
+function patternsOverlap(a: string, b: string): boolean {
+  return patternCovers(a, b) || patternCovers(b, a);
+}
+
+/**
+ * True when one of `patterns` covers `path` and nothing in `except` touches
+ * it. `path` is usually one exact file; anything that is not a path or a
+ * pattern is never reached.
+ */
+export function reaches(
+  patterns: readonly string[],
+  except: readonly string[],
+  path: string
+): boolean {
+  try {
+    assertPattern(path);
+  } catch {
+    return false;
+  }
+  return (
+    patterns.some((pattern) => patternCovers(pattern, path)) &&
+    !except.some((excluded) => patternsOverlap(excluded, path))
+  );
 }
 
 /** Throws unless `scope` is one of the five scopes. */
@@ -163,10 +220,14 @@ export function canonicalGrants(grants: unknown): Grant[] {
     }
     for (const scope of scopes) assertScope(scope);
     for (const pattern of paths) assertPattern(pattern);
+    const left = canonicalExcept((grant as Record<string, unknown>).except);
     return {
       repo,
       scopes: [...new Set(scopes as Scope[])].sort(byCodeUnit),
       paths: [...new Set(paths as string[])].sort(byCodeUnit),
+      // Left off when empty, so a grant without exclusions encodes to the
+      // bytes it had before exclusions existed.
+      ...(left.length === 0 ? {} : { except: left }),
     };
   });
   return canonical.sort((a, b) =>
@@ -174,18 +235,34 @@ export function canonicalGrants(grants: unknown): Grant[] {
   );
 }
 
-/** True when some grant allows `scope` in `repo` over all of `pattern`. */
+/**
+ * True when the grants allow `scope` in `repo` over all of `pattern` once
+ * the patterns in `except` are left out of it. Some grant must name the
+ * whole pattern, and every exclusion of that scope and repository that
+ * touches the pattern must itself be left out by `except`. An exclusion
+ * counts whichever grant it stands in, so it wins over the other grants.
+ */
 export function grantsCover(
   grants: readonly Grant[],
   repo: string,
   scope: Scope,
-  pattern: string
+  pattern: string,
+  except: readonly string[] = []
 ): boolean {
-  return grants.some(
-    (grant) =>
-      grant.repo === repo &&
-      grant.scopes.includes(scope) &&
+  const mine = grants.filter(
+    (grant) => grant.repo === repo && grant.scopes.includes(scope)
+  );
+  return (
+    mine.some((grant) =>
       grant.paths.some((outer) => patternCovers(outer, pattern))
+    ) &&
+    mine.every((grant) =>
+      (grant.except ?? []).every(
+        (excluded) =>
+          !patternsOverlap(excluded, pattern) ||
+          except.some((left) => patternCovers(left, excluded))
+      )
+    )
   );
 }
 
@@ -195,10 +272,15 @@ export function grantsSubsume(
   inner: readonly Grant[]
 ): boolean {
   return inner.every((grant) =>
-    grant.scopes.every((scope) =>
-      grant.paths.every((pattern) =>
-        grantsCover(outer, grant.repo, scope, pattern)
-      )
-    )
+    grant.scopes.every((scope) => {
+      // Exclusions win over every inner grant of the scope too, so each of
+      // them narrows what this grant asks for.
+      const except = inner
+        .filter((g) => g.repo === grant.repo && g.scopes.includes(scope))
+        .flatMap((g) => g.except ?? []);
+      return grant.paths.every((pattern) =>
+        grantsCover(outer, grant.repo, scope, pattern, except)
+      );
+    })
   );
 }

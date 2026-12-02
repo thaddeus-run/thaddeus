@@ -12,6 +12,7 @@ import {
   assertPattern,
   assertScope,
   assertTenant,
+  canonicalExcept,
   canonicalGrants,
   type Grant,
   type PrincipalKind,
@@ -35,13 +36,15 @@ export interface HolderKey {
 }
 
 // One thing a credential is used for. `paths` are the patterns the request
-// touches; `digest` lets a transport bind the proof to its exact request, such
-// as a hash of the HTTP method, path and body.
+// touches and `except` the patterns it leaves out of them, as a grant does;
+// `digest` lets a transport bind the proof to its exact request, such as a
+// hash of the HTTP method, path and body.
 export interface Action {
   readonly scope: Scope;
   readonly tenant: string;
   readonly repo: string;
   readonly paths: readonly string[];
+  readonly except?: readonly string[];
   readonly digest?: string;
 }
 
@@ -89,6 +92,7 @@ export function canonicalAction(action: Action): Action {
     throw new AuthorityError('malformed', 'an action names too many paths');
   }
   for (const pattern of action.paths) assertPattern(pattern);
+  const except = canonicalExcept(action.except);
   if (
     action.digest !== undefined &&
     (typeof action.digest !== 'string' || action.digest.length > 256)
@@ -100,6 +104,7 @@ export function canonicalAction(action: Action): Action {
     tenant: action.tenant,
     repo: action.repo,
     paths: [...new Set(action.paths)].sort(byCodeUnit),
+    ...(except.length === 0 ? {} : { except }),
     ...(action.digest === undefined ? {} : { digest: action.digest }),
   };
 }
@@ -109,6 +114,9 @@ export function tokenDigest(token: string): string {
   return digest('thaddeus.authority.token.v1', token);
 }
 
+// An action that leaves nothing out signs the six fields it always did, so a
+// proof from a client that knows no exclusions still verifies. One that
+// leaves patterns out signs them as a seventh.
 export function actionBody(token: string, action: Action): unknown {
   const a = canonicalAction(action);
   return [
@@ -118,6 +126,7 @@ export function actionBody(token: string, action: Action): unknown {
     a.repo,
     a.paths,
     a.digest ?? '',
+    ...(a.except === undefined ? [] : [a.except]),
   ];
 }
 

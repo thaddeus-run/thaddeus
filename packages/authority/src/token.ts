@@ -180,6 +180,8 @@ export interface TicketClaims {
   readonly scope: string;
   readonly repo: string;
   readonly paths: readonly string[];
+  // The patterns the queued action left out. Absent when it left out none.
+  readonly except?: readonly string[];
   readonly queuedAt: number;
 }
 
@@ -201,7 +203,7 @@ export function decodeTicket(token: unknown, issuer: string): TicketClaims {
     }
     throw error;
   }
-  const { v, id, credential, scope, repo, paths, queuedAt } = raw;
+  const { v, id, credential, scope, repo, paths, except, queuedAt } = raw;
   if (
     v !== 1 ||
     typeof id !== 'string' ||
@@ -211,6 +213,9 @@ export function decodeTicket(token: unknown, issuer: string): TicketClaims {
     typeof repo !== 'string' ||
     !Array.isArray(paths) ||
     paths.some((path) => typeof path !== 'string') ||
+    (except !== undefined &&
+      (!Array.isArray(except) ||
+        except.some((path) => typeof path !== 'string'))) ||
     !Number.isSafeInteger(queuedAt)
   ) {
     throw new AuthorityError('bad_ticket', 'the ticket is malformed');
@@ -222,6 +227,7 @@ export function decodeTicket(token: unknown, issuer: string): TicketClaims {
     scope,
     repo,
     paths: paths as string[],
+    ...(except === undefined ? {} : { except: except as string[] }),
     queuedAt: queuedAt as number,
   };
 }
