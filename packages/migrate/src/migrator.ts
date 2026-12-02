@@ -1208,6 +1208,37 @@ export class Migrator {
   }
 
   /**
+   * The size, line count and type of one file at a cut-over view's current
+   * head, from the facts record stored with it, so a page can tell a large
+   * or binary file without opening it. Refuses as `read` does when the head
+   * holds no file at `path` that `authorization` may read. A file uploaded
+   * before facts were recorded has no record and is opened to learn them.
+   */
+  async facts(
+    authorization: Authorization,
+    view: string,
+    path: string
+  ): Promise<FileFacts> {
+    const { tenant, repo, head } = await this.#served(authorization, view);
+    const entry = (await this.treeAt(authorization, view, head.version)).find(
+      (e) => e.path === path
+    );
+    if (entry === undefined) {
+      throw new MigrationError(
+        'not_in_evidence',
+        `${view} has no readable ${path} at its head`
+      );
+    }
+    const stored = await this.#facts(tenant, repo, entry);
+    if (stored !== undefined) return stored;
+    const bytes = await this.#openFile(tenant, repo, authorization, entry);
+    if (bytes === undefined) {
+      throw new MigrationError('incomplete', `${path} is not sealed`);
+    }
+    return fileFacts(bytes);
+  }
+
+  /**
    * Every version of a cut-over view, oldest first: one per service head
    * record, from version 0 to the current head. Any read authorization for
    * the repository may list them, whatever paths it covers.

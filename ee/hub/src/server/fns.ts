@@ -6,10 +6,10 @@ import { listLinkedKeys, pendingLink } from './link';
 import { listMembers, myOrganizations, orgSettings } from './orgs';
 import {
   INLINE_TEXT,
-  isBinary,
   listTree,
   listVersions,
   loadChange,
+  readFacts,
   readFile,
   repoSettings,
 } from './repo';
@@ -118,7 +118,8 @@ async function asPage<T>(
 /**
  * The tree and, when a file is open, that file: its text when it is small
  * enough to send with the page, otherwise only its size, and the browser loads
- * it from the raw route.
+ * it from the raw route. Size and type come from the facts stored at upload,
+ * so only a file sent with the page is opened here.
  */
 export const getTreePage = createServerFn({ method: 'GET' })
   .validator((input: { org: string; repo: string; path: string }) => input)
@@ -134,18 +135,20 @@ export const getTreePage = createServerFn({ method: 'GET' })
             return { paths, file: null };
           throw new HubError(404, 'not_found', 'not found');
         }
-        const bytes = await readFile(signedIn, data.org, data.repo, data.path);
-        const binary = isBinary(bytes);
+        const facts = await readFacts(signedIn, data.org, data.repo, data.path);
+        const inline = !facts.binary && facts.size <= INLINE_TEXT;
         return {
           paths,
           file: {
             path: data.path,
-            size: bytes.byteLength,
-            binary,
-            text:
-              binary || bytes.byteLength > INLINE_TEXT
-                ? null
-                : new TextDecoder().decode(bytes),
+            size: facts.size,
+            lines: facts.lines,
+            binary: facts.binary,
+            text: inline
+              ? new TextDecoder().decode(
+                  await readFile(signedIn, data.org, data.repo, data.path)
+                )
+              : null,
           },
         };
       },

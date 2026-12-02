@@ -22,6 +22,7 @@ import {
   EVIDENCE_PART_RECORDS,
   type EvidenceProgress,
   type EvidenceRecord,
+  type FileFacts,
   type FileRef,
   type FileUpload,
   type MigratedVersion,
@@ -370,6 +371,16 @@ export class TenantObject extends DurableObject<HubEnv> {
     path: string
   ): Promise<Outcome<Uint8Array>> {
     return this.#read(signed, (m, a) => m.read(a, view, path));
+  }
+
+  // A file's size, line count and type from the record stored at upload,
+  // without opening it, refused as `read` refuses.
+  async facts(
+    signed: Signed,
+    view: string,
+    path: string
+  ): Promise<Outcome<FileFacts>> {
+    return this.#read(signed, (m, a) => m.facts(a, view, path));
   }
 
   async versions(

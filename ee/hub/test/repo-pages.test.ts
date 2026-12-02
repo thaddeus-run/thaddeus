@@ -266,12 +266,103 @@ describe('the file page in a browser', () => {
   test('a file of 100,000 lines is highlighted', async () => {
     const page = await asAlice();
     await page.goto(`${dev.base}/${org}/view/tree/src/huge.ts`);
+    // The whole file, after its first lines have been drawn as they arrived.
+    await page.locator('[data-file-state="full"]').waitFor({ timeout: 60_000 });
     await lineOnScreen(page, /^const v0 = 0;/, {
       highlighted: true,
       timeout: 30_000,
     });
     await page.context().close();
   }, 120_000);
+
+  test("a large file's first lines are highlighted before its download ends", async () => {
+    const page = await asAlice();
+    // One load to fill the browser's cache with the page's scripts, then the
+    // same page again with downloads limited to 1 MiB/s, so the 2 MB file
+    // takes about two seconds to arrive.
+    await page.goto(`${dev.base}/${org}/view/tree/src/huge.ts`);
+    await lineOnScreen(page, /^const v0 = 0;/, {
+      highlighted: true,
+      timeout: 60_000,
+    });
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Network.enable');
+    await cdp.send('Network.emulateNetworkConditions', {
+      offline: false,
+      latency: 0,
+      downloadThroughput: 1024 * 1024,
+      uploadThroughput: -1,
+    });
+    await page.goto(`${dev.base}/${org}/view/tree/src/huge.ts`, {
+      waitUntil: 'commit',
+    });
+    const highlightedAt = await lineOnScreen(page, /^const v0 = 0;/, {
+      highlighted: true,
+      timeout: 60_000,
+    });
+    const ended = await page.waitForFunction(
+      () =>
+        (
+          performance
+            .getEntriesByType('resource')
+            .find((e) => e.name.includes('/api/raw/')) as
+            | PerformanceResourceTiming
+            | undefined
+        )?.responseEnd ?? 0,
+      undefined,
+      { timeout: 60_000 }
+    );
+    const endedAt = await ended.jsonValue();
+    expect(endedAt).toBeGreaterThan(1_000);
+    expect(highlightedAt).toBeLessThan(endedAt);
+    await page.context().close();
+  }, 180_000);
+
+  test('the whole file keeps where the reader scrolled its first lines', async () => {
+    const page = await asAlice();
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Network.enable');
+    await cdp.send('Network.emulateNetworkConditions', {
+      offline: false,
+      latency: 0,
+      downloadThroughput: 1024 * 1024,
+      uploadThroughput: -1,
+    });
+    await page.goto(`${dev.base}/${org}/view/tree/src/huge.ts`, {
+      waitUntil: 'commit',
+    });
+    await lineOnScreen(page, /^const v0 = 0;/, {
+      highlighted: true,
+      timeout: 60_000,
+    });
+    expect(await page.locator('[data-file-state="preview"]').count()).toBe(1);
+    // 1,000 px is 50 lines of 20 px.
+    await page.mouse.move(900, 500);
+    await page.mouse.wheel(0, 1_000);
+    await lineOnScreen(page, /^const v6[0-9] = /, { timeout: 10_000 });
+    await page.locator('[data-file-state="full"]').waitFor({ timeout: 60_000 });
+    await lineOnScreen(page, /^const v6[0-9] = /, {
+      highlighted: true,
+      timeout: 10_000,
+    });
+    expect(
+      await page.evaluate(() =>
+        [...document.querySelectorAll('diffs-container')].some((host) =>
+          [...(host.shadowRoot?.querySelectorAll('[data-line]') ?? [])].some(
+            (line) => {
+              const box = line.getBoundingClientRect();
+              return (
+                line.textContent?.startsWith('const v0 = 0;') === true &&
+                box.bottom > 0 &&
+                box.top < innerHeight
+              );
+            }
+          )
+        )
+      )
+    ).toBe(false);
+    await page.context().close();
+  }, 180_000);
 
   test("a large file's raw request starts before hydration", async () => {
     const page = await asAlice();

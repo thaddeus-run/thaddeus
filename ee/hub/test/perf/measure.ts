@@ -325,13 +325,14 @@ try {
   // The big file, against the design's two targets. One load: navigate,
   // wait until the first line is on screen with its token colours
   // (`firstLines`, from navigation start; `firstText` is the same line on
-  // screen with or without colours), wheel 400,000 px down and wait
-  // until a line from there is on screen with its colours (`scroll`, from
-  // the wheel event's own timestamp). `untilScrolled` is navigation start to
-  // the end of the scroll, the span the combined time before this covered,
-  // though that one did not wait for colours. The check starts as soon as
-  // the navigation commits, since the page can show its first lines before
-  // its load event, which waits for the file's preload.
+  // screen in any colour), wait until the whole file has replaced the first
+  // lines the page drew as they arrived (`fullView`), then wheel 400,000 px
+  // down and wait until a line from there is on screen with its colours
+  // (`scroll`, from the wheel event's own timestamp). `untilScrolled` is
+  // navigation start to the end of the scroll, the span the combined time
+  // before this covered, though that one did not wait for colours. The
+  // check starts as soon as the navigation commits, since the first lines
+  // can be on screen before the page's load event.
   const filePath = `/${org}/perf/tree/big.ts`;
   const fileLoad = () =>
     shot(async () => {
@@ -341,6 +342,21 @@ try {
         lineOnScreen(page, first),
         lineOnScreen(page, first, { highlighted: true }),
       ]);
+      // The page draws a large file's first lines as they arrive, then the
+      // whole file once a worker has highlighted it; only the whole file
+      // scrolls that far.
+      const fullView = Math.round(
+        await (
+          await page.waitForFunction(
+            () =>
+              document.querySelector('[data-file-state="full"]') === null
+                ? 0
+                : performance.now(),
+            undefined,
+            { polling: 'raf', timeout: 180_000 }
+          )
+        ).jsonValue()
+      );
       await page.mouse.move(900, 500);
       await page.evaluate(() => {
         addEventListener(
@@ -358,12 +374,13 @@ try {
       const wheelAt = await page.evaluate(
         () => (window as unknown as { __perfWheelAt?: number }).__perfWheelAt
       );
-      if (wheelAt === undefined || wheelAt < firstLines) {
-        throw new Error(`the wheel event was not seen after the first lines`);
+      if (wheelAt === undefined || wheelAt < fullView) {
+        throw new Error(`the wheel event was not seen after the whole file`);
       }
       return {
         firstText,
         firstLines,
+        fullView,
         wheelAt: Math.round(wheelAt),
         scroll: Math.round(untilScrolled - wheelAt),
         untilScrolled,
@@ -390,6 +407,7 @@ try {
   report.file = {
     firstText: fileStat('firstText'),
     firstLines: fileStat('firstLines'),
+    fullView: fileStat('fullView'),
     scroll: fileStat('scroll'),
     untilScrolled: fileStat('untilScrolled'),
   };

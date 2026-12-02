@@ -1,5 +1,5 @@
 import type { Action, Grant } from '@thaddeus.run/authority';
-import type { Entry } from '@thaddeus.run/migrate';
+import type { Entry, FileFacts } from '@thaddeus.run/migrate';
 import { and, eq } from 'drizzle-orm';
 
 import { type Outcome, tenantOf } from '../trusted/client';
@@ -96,6 +96,23 @@ export async function readFile(
   return new Uint8Array(
     value(await tenantOf(hubEnv(), orgId).read(signed, VIEW, path))
   );
+}
+
+/**
+ * One file's size, line count and type at the current head, from the record
+ * stored when it was uploaded, without opening the file. A path the viewer
+ * may not read gets the same 404 as one that does not exist.
+ */
+export async function readFacts(
+  signedIn: SignedIn,
+  handle: string,
+  repo: string,
+  path: string
+): Promise<FileFacts> {
+  const { orgId } = await readPatterns(signedIn, handle, repo);
+  if (!isPath(path)) throw notFound();
+  const signed = await signedRead(signedIn, handle, repo, [path]);
+  return value(await tenantOf(hubEnv(), orgId).facts(signed, VIEW, path));
 }
 
 /** Whether bytes look like a binary file: a NUL byte in the first 8 KiB. */

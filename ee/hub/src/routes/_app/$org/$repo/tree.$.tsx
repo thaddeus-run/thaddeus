@@ -2,7 +2,8 @@ import { createFileRoute } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
 
 import { ClientOnly } from '@/components/client-only';
-import { FileView, rawFetchScript, rawUrl } from '@/components/file-view';
+import { FileView, rawUrl } from '@/components/file-view';
+import { rawFetchScript } from '@/components/raw-download';
 import { RepoHeader } from '@/components/repo-header';
 import { RepoTree } from '@/components/repo-tree';
 import { getTreePage } from '@/server/fns';
@@ -81,7 +82,12 @@ function Files(): ReactNode {
                   }
                 >
                   {() => (
-                    <FileView path={file.path} text={file.text} rawUrl={raw} />
+                    <FileView
+                      path={file.path}
+                      text={file.text}
+                      lines={file.lines}
+                      rawUrl={raw}
+                    />
                   )}
                 </ClientOnly>
               </div>

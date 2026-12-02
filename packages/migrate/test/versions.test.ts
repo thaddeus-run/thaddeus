@@ -10,7 +10,9 @@ import {
   transfer,
   transferTo,
 } from '../src';
+import { fileFacts } from '../src/patch';
 import {
+  audited,
   Author,
   buildPatches,
   keyless,
@@ -194,6 +196,36 @@ describe('reading earlier versions of a migrated repository', () => {
       s.migrator.read(narrow, 'main', 'docs/guide.md'),
       'not_in_evidence'
     );
+  });
+
+  test("facts gives a readable file's size, lines and type without opening it", async () => {
+    const { owner, s, st } = await migrated();
+    const opened = await audited(s, 'plaintext.read');
+    expect(await s.migrator.facts(st.read, 'main', 'src/main.rs')).toEqual(
+      fileFacts(new TextEncoder().encode('fn main() { run(); }'))
+    );
+    expect(await audited(s, 'plaintext.read')).toBe(opened);
+
+    // A path the credential may not read, one the head no longer has and
+    // one that never existed are refused alike, as read refuses them.
+    const narrow = await readOnly(s, owner, ['src/**']);
+    for (const path of ['docs/guide.md', 'README.md', 'src/nope.rs']) {
+      await refused(s.migrator.facts(narrow, 'main', path), 'not_in_evidence');
+    }
+    await refused(
+      s.migrator.facts(st.edit, 'main', 'src/main.rs'),
+      'scope_denied'
+    );
+
+    // A file uploaded before facts were recorded has no facts record; it is
+    // opened once to learn them.
+    for (const key of await s.backend.list('trusted/acme/')) {
+      if (key.includes('/content-facts/')) await s.backend.delete(key);
+    }
+    expect(await s.migrator.facts(st.read, 'main', 'docs/guide.md')).toEqual(
+      fileFacts(new TextEncoder().encode('guide two'))
+    );
+    expect(await audited(s, 'plaintext.read')).toBe(opened + 1);
   });
 
   test('all four refuse a credential without read and a rolled-back repository', async () => {
