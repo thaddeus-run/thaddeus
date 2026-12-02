@@ -546,6 +546,46 @@ describe('a credential that leaves paths out', () => {
     ).toHaveLength(1);
   });
 
+  test('facts and patch sizes leave them out too, at the head and at any version', async () => {
+    const { owner, s } = await migrated();
+    const most = await readOnly(s, owner, ['**'], ['docs/**', 'src/lib.rs']);
+    // Facts at an earlier version, including a file the head no longer has.
+    expect(await s.migrator.facts(most, 'main', 'README.md', 2)).toEqual(
+      fileFacts(new TextEncoder().encode('hello readme'))
+    );
+    expect(await s.migrator.facts(most, 'main', 'src/main.rs', 2)).toEqual(
+      fileFacts(new TextEncoder().encode('fn main() { run() }'))
+    );
+    await refused(
+      s.migrator.facts(most, 'main', 'README.md'),
+      'not_in_evidence'
+    );
+    for (const path of ['docs/guide.md', 'src/lib.rs']) {
+      await refused(s.migrator.facts(most, 'main', path), 'not_in_evidence');
+      for (const version of [1, 2, 3]) {
+        await refused(
+          s.migrator.facts(most, 'main', path, version),
+          'not_in_evidence'
+        );
+      }
+      await refused(
+        s.migrator.patchSizes(most, 'main', 2, [path]),
+        'scope_denied'
+      );
+    }
+    // A version the view does not have is refused as treeAt refuses it.
+    await refused(
+      s.migrator.facts(most, 'main', 'src/main.rs', 4),
+      'not_in_evidence'
+    );
+    const sizes = await s.migrator.patchSizes(most, 'main', 3, [
+      'README.md',
+      'src/main.rs',
+      'src/util.rs',
+    ]);
+    expect(sizes.every((n) => typeof n === 'number' && n > 0)).toBe(true);
+  });
+
   test('is not an authorization over the whole repository', async () => {
     const { owner, s, st } = await migrated();
     const most = await readOnly(s, owner, ['**'], ['docs/**']);
