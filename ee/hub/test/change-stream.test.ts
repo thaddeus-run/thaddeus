@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test';
 
 import {
   type ChangedFile,
+  itemOf,
   PartLoader,
   readParts,
 } from '../src/components/change-stream';
@@ -81,8 +82,11 @@ test('readParts rejects a part that ends partway through a line', async () => {
 });
 
 // A change of seven files in four parts, served from memory: each request
-// for a part is noted, and the part's lines come back whole.
-function change() {
+// for a part is noted, and the part's lines come back whole unless `cut`
+// says how many lines of that request to send.
+function change(
+  cut: (request: number) => number | undefined = () => undefined
+) {
   const paths = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
   const parts = [
     { start: 0, count: 2 },
@@ -100,6 +104,7 @@ function change() {
       const range = parts[n] ?? { start: 0, count: 0 };
       const body = paths
         .slice(range.start, range.start + range.count)
+        .slice(0, cut(requested.length))
         .map((path) =>
           line({ path, kind: 'modified', binary: false, patch: '' })
         )
@@ -139,4 +144,69 @@ test('the loader shows the first part and keeps one more part read ahead', async
   expect(shown).toEqual(['a', 'b', 'c', 'd', 'e', 'f', 'g']);
   expect(requested).toEqual([0, 1, 2, 3]);
   expect(loader.status()).toMatchObject({ shown: 7, failed: null });
+});
+
+test('a retry after a short part shows each file once', async () => {
+  // The first request for part 0 ends cleanly after one of its two lines.
+  const { loader, requested, shown } = change((request) =>
+    request === 1 ? 1 : undefined
+  );
+  loader.start();
+  await settled(loader);
+  expect(loader.status()).toMatchObject({
+    shown: 1,
+    failed: 'This part of the change did not load in full.',
+  });
+  expect(shown).toEqual(['a']);
+  expect(requested).toEqual([0]);
+  loader.retry();
+  await settled(loader);
+  // Part 0 is read again from its start; `a` is checked and skipped.
+  expect(requested).toEqual([0, 0, 1]);
+  expect(shown).toEqual(['a', 'b']);
+  expect(loader.status()).toMatchObject({ shown: 2, failed: null });
+  loader.through(6);
+  await settled(loader);
+  expect(shown).toEqual(['a', 'b', 'c', 'd', 'e', 'f', 'g']);
+});
+
+test('a patch the parser throws on shows as a note in its place', () => {
+  const file: ChangedFile = {
+    path: 'src/odd.ts',
+    kind: 'modified',
+    binary: false,
+    patch: 'diff --git a/src/odd.ts b/src/odd.ts\n',
+  };
+  const item = itemOf(file, 'acme/app@2', () => {
+    throw new Error('the parser gave up');
+  });
+  expect(item).toMatchObject({
+    id: 'src/odd.ts',
+    type: 'file',
+    file: {
+      name: 'src/odd.ts',
+      contents: 'Could not show this patch, modified',
+    },
+  });
+  // A binary file and a patch that parses, through the real parser.
+  expect(
+    itemOf({ ...file, binary: true, patch: null }, 'acme/app@2')
+  ).toMatchObject({
+    type: 'file',
+    file: { contents: 'Binary file, modified' },
+  });
+  const parsed = itemOf(
+    {
+      ...file,
+      kind: 'added',
+      patch:
+        'diff --git a/src/odd.ts b/src/odd.ts\n--- /dev/null\n+++ b/src/odd.ts\n@@ -0,0 +1 @@\n+x\n',
+    },
+    'acme/app@2'
+  );
+  expect(parsed).toMatchObject({
+    id: 'src/odd.ts',
+    type: 'diff',
+    fileDiff: { type: 'new', isPartial: false },
+  });
 });

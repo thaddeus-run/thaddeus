@@ -50,3 +50,21 @@ export async function lineOnScreen(
   );
   return Math.round(await found.jsonValue());
 }
+
+// The ids of every item in the page's CodeView, in order, whether or not it
+// is on screen. CodeView draws only the items near the screen, so the DOM
+// cannot say what it holds; this reads Pierre's own handle on the instance,
+// which CodeView.setup leaves on `window.__INSTANCE`, and fails when it is
+// not there.
+export async function codeViewIds(page: Page): Promise<string[]> {
+  const ids = await page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __INSTANCE?: { items?: { item: { id: string } }[] };
+        }
+      ).__INSTANCE?.items?.map((record) => record.item.id) ?? null
+  );
+  if (ids === null) throw new Error('the page has no CodeView instance');
+  return ids;
+}

@@ -1,4 +1,3 @@
-import { processFile } from '@pierre/diffs';
 import {
   CodeView,
   type CodeViewHandle,
@@ -19,7 +18,7 @@ import {
 } from 'react';
 
 import {
-  type ChangedFile,
+  itemOf,
   type LoaderStatus,
   PartLoader,
   type PartRange,
@@ -43,61 +42,6 @@ function storedLayout(): 'split' | 'unified' {
   } catch {
     return 'split';
   }
-}
-
-// A key for a patch's text in the worker pool's cache: its length and two
-// 32-bit FNV-1a style hashes of its UTF-16 code units. The pool keeps
-// highlighted diffs for the whole session, so the key must change when the
-// text does, as after a repository is migrated again; one pass over the
-// text costs far less than parsing it.
-function textKey(text: string): string {
-  let a = 0x811c9dc5;
-  let b = 0x01000193 ^ text.length;
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i);
-    a = Math.imul(a ^ c, 0x01000193);
-    b = Math.imul(b ^ c, 0x5bd1e995);
-  }
-  return `${text.length.toString(36)}.${(a >>> 0).toString(36)}.${(b >>> 0).toString(36)}`;
-}
-
-// A one-line note in a file's place: a binary file, a file too large to
-// show, or a patch Pierre could not read.
-function noteItem(path: string, note: string): Item {
-  return {
-    id: path,
-    type: 'file',
-    file: {
-      name: path,
-      contents: note,
-      lang: 'text',
-      cacheKey: `note:${note}`,
-    },
-  };
-}
-
-// What CodeView shows for one line of a part: the file's patch as a partial
-// diff, parsed by Pierre, whose context can be expanded through
-// loadDiffFiles; or a note. A file too large to show only happens on a
-// version migrated without stored patches.
-function itemOf(file: ChangedFile, keyBase: string): Item {
-  if (file.binary) return noteItem(file.path, `Binary file, ${file.kind}`);
-  if (file.patch === null)
-    return noteItem(file.path, `Too large to show on this page, ${file.kind}`);
-  const fileDiff = processFile(file.patch, {
-    cacheKey: `${keyBase}:${file.path}:${textKey(file.patch)}`,
-  });
-  if (fileDiff === undefined)
-    return noteItem(file.path, `Could not show this patch, ${file.kind}`);
-  // The patches carry no `new file` or `deleted file` line, so Pierre reads
-  // every patch as a change with context left to load. An added or deleted
-  // file's patch is already the whole file, so it says so, and Pierre offers
-  // no context to expand.
-  if (file.kind !== 'modified') {
-    fileDiff.type = file.kind === 'added' ? 'new' : 'deleted';
-    fileDiff.isPartial = false;
-  }
-  return { id: file.path, type: 'diff', fileDiff };
 }
 
 // Whether the reader is within two screens of the end of what is shown.
@@ -136,7 +80,17 @@ export function ChangeView(props: {
   readonly parts: readonly PartRange[];
   readonly ref?: Ref<ChangeViewHandle>;
 }): ReactNode {
-  const { org, repo, version, files, parts } = props;
+  const { org, repo, version } = props;
+  // The files and parts this view reads, as the page data first gave them.
+  // The page keys the view by org, repo and version, so another change
+  // mounts a new view. Page data loaded again for the same version, as after
+  // router.invalidate() or a navigation to the same URL, keeps this view and
+  // what its CodeView holds; a CodeView that already holds a file cannot
+  // take it again.
+  const [{ files, parts }] = useState(() => ({
+    files: props.files,
+    parts: props.parts,
+  }));
   const [layout, setLayout] = useState<'split' | 'unified'>('split');
   useEffect(() => setLayout(storedLayout()), []);
   const [status, setStatus] = useState<LoaderStatus>({

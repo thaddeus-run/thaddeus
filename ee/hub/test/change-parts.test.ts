@@ -12,6 +12,7 @@ import {
   requestMagicLink,
   signInByMagicLink,
 } from './support/browser';
+import { codeViewIds } from './support/code-lines';
 import type { Dev } from './support/dev';
 import { createOrg, linkKeyByHook, setMember, tenantIdOf } from './support/hub';
 import { migrateRepo } from './support/migrate';
@@ -480,6 +481,10 @@ describe('the parts of a change', () => {
       await tab
         .getByText('This part of the change did not load in full.')
         .waitFor({ timeout: 60_000 });
+      // The two files that arrived whole stay shown.
+      expect(
+        await tab.getByText('showing 2 of 6', { exact: true }).count()
+      ).toBe(1);
       await serve((lines) => [
         lines[1] ?? '',
         lines[0] ?? '',
@@ -489,10 +494,20 @@ describe('the parts of a change', () => {
       await tab
         .getByText('This change no longer matches the page.', { exact: false })
         .waitFor({ timeout: 60_000 });
+      expect(
+        await tab.getByText('showing 2 of 6', { exact: true }).count()
+      ).toBe(1);
       await tab.unroute('**/api/changes/**');
       await tab.getByRole('button', { name: 'Retry' }).click();
-      await tab.getByText('showing 0 of 6').waitFor({ state: 'detached' });
+      // The status line goes once all six files are shown, and each is in
+      // the view once: the retry skipped the two that had arrived.
+      await tab
+        .getByText(/^showing \d+ of 6$/)
+        .waitFor({ state: 'detached', timeout: 60_000 });
       expect(await tab.getByTestId('part-failed').count()).toBe(0);
+      const files = (await page(alice, 'app', 2)).files.map((f) => f.path);
+      expect(files).toHaveLength(6);
+      expect(await codeViewIds(tab)).toEqual(files);
     } finally {
       await browser.close();
     }

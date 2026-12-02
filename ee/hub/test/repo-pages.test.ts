@@ -8,7 +8,7 @@ import {
   requestMagicLink,
   signInByMagicLink,
 } from './support/browser';
-import { lineOnScreen } from './support/code-lines';
+import { codeViewIds, lineOnScreen } from './support/code-lines';
 import type { Dev } from './support/dev';
 import { createOrg, linkKeyByHook, setMember, tenantIdOf } from './support/hub';
 import { migrateFrom, migrateRepo } from './support/migrate';
@@ -885,6 +885,52 @@ describe('the change page in a browser', () => {
     // The binary file shows a one-line note in its place.
     await tab.locator('button[data-item-path="b/z.dat"]').click();
     await lineOnScreen(tab, /^Binary file, modified/, { timeout: 30_000 });
+    await tab.context().close();
+  }, 180_000);
+
+  test('loading the page data again for the same version shows each file once', async () => {
+    const tab = await asAlice();
+    await tab.goto(`${dev.base}${page}`);
+    await lineOnScreen(tab, /^export const v15 = -1;/, {
+      highlighted: true,
+      timeout: 60_000,
+    });
+    await tab.getByText('showing 3 of 6', { exact: true }).waitFor();
+    // The router loads this version's page data again, as after
+    // router.invalidate() or a navigation to the same URL. The router puts
+    // itself on `window.__TSR_ROUTER__` in the browser.
+    await tab.evaluate(async () => {
+      await (
+        window as unknown as {
+          __TSR_ROUTER__: { invalidate(): Promise<void> };
+        }
+      ).__TSR_ROUTER__.invalidate();
+    });
+    // The rest, after one wheel to the end.
+    const scroller = tab.getByTestId('change-scroller');
+    const box = await scroller.boundingBox();
+    await tab.mouse.move(
+      (box?.x ?? 0) + (box?.width ?? 0) / 2,
+      (box?.y ?? 0) + 200
+    );
+    const left = await scroller.evaluate(
+      (el) => el.scrollHeight - el.scrollTop - el.clientHeight
+    );
+    await tab.mouse.wheel(0, left + 1_000);
+    await tab
+      .getByText(/^showing \d+ of 6$/)
+      .waitFor({ state: 'detached', timeout: 60_000 });
+    expect(await tab.getByTestId('part-failed').count()).toBe(0);
+    expect(await codeViewIds(tab)).toEqual([
+      'a/context.ts',
+      'a/pad0.ts',
+      'a/pad1.ts',
+      'b/next.ts',
+      'b/tail.ts',
+      'b/z.dat',
+    ]);
+    // Each part was asked for once.
+    expect((await partsRequested(tab)).map((p) => p.part)).toEqual([0, 1]);
     await tab.context().close();
   }, 180_000);
 

@@ -1,7 +1,10 @@
 // Reading a change's parts in the browser. A part is NDJSON, one line per
-// file; readParts hands each file over as soon as its line is whole, and
+// file; readParts hands each file over as soon as its line is whole,
 // PartLoader reads the parts in order, checks each against the page data,
-// and decides when each part's files may show.
+// and decides when each part's files may show, and itemOf turns each file
+// into what CodeView shows.
+
+import { type CodeViewItem, processFile } from '@pierre/diffs';
 
 /**
  * One line of a change part: a file's patch in git's format, or null for a
@@ -256,4 +259,72 @@ export class PartLoader<T> {
     this.#options.show(items);
     this.#options.changed();
   }
+}
+
+// A key for a patch's text in the worker pool's cache: its length and two
+// 32-bit FNV-1a style hashes of its UTF-16 code units. The pool keeps
+// highlighted diffs for the whole session, so the key must change when the
+// text does, as after a repository is migrated again; one pass over the
+// text costs far less than parsing it.
+function textKey(text: string): string {
+  let a = 0x811c9dc5;
+  let b = 0x01000193 ^ text.length;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    a = Math.imul(a ^ c, 0x01000193);
+    b = Math.imul(b ^ c, 0x5bd1e995);
+  }
+  return `${text.length.toString(36)}.${(a >>> 0).toString(36)}.${(b >>> 0).toString(36)}`;
+}
+
+// A one-line note in a file's place: a binary file, a file too large to
+// show, or a patch Pierre could not read.
+function noteItem(path: string, note: string): CodeViewItem<undefined> {
+  return {
+    id: path,
+    type: 'file',
+    file: {
+      name: path,
+      contents: note,
+      lang: 'text',
+      cacheKey: `note:${note}`,
+    },
+  };
+}
+
+/**
+ * What CodeView shows for one line of a part: the file's patch as a partial
+ * diff, parsed by `parse` (Pierre's processFile), whose context can be
+ * expanded; or a one-line note for a binary file, a file too large to show
+ * (only on a version migrated without stored patches), or a patch the
+ * parser rejects or throws on. It never throws, so one bad patch cannot
+ * stop its part. `keyBase` names the change in the pool's cache keys.
+ */
+export function itemOf(
+  file: ChangedFile,
+  keyBase: string,
+  parse: typeof processFile = processFile
+): CodeViewItem<undefined> {
+  if (file.binary) return noteItem(file.path, `Binary file, ${file.kind}`);
+  if (file.patch === null)
+    return noteItem(file.path, `Too large to show on this page, ${file.kind}`);
+  let fileDiff: ReturnType<typeof processFile>;
+  try {
+    fileDiff = parse(file.patch, {
+      cacheKey: `${keyBase}:${file.path}:${textKey(file.patch)}`,
+    });
+  } catch {
+    fileDiff = undefined;
+  }
+  if (fileDiff === undefined)
+    return noteItem(file.path, `Could not show this patch, ${file.kind}`);
+  // The patches carry no `new file` or `deleted file` line, so Pierre reads
+  // every patch as a change with context left to load. An added or deleted
+  // file's patch is already the whole file, so it says so, and Pierre offers
+  // no context to expand.
+  if (file.kind !== 'modified') {
+    fileDiff.type = file.kind === 'added' ? 'new' : 'deleted';
+    fileDiff.isPartial = false;
+  }
+  return { id: file.path, type: 'diff', fileDiff };
 }
