@@ -358,6 +358,13 @@ export const MISSING_LIMIT = 5_000;
  */
 export const EVIDENCE_PART_BYTES: number = 8 * 1024 * 1024;
 
+/**
+ * The most records one evidence part holds, whatever their size. Each is
+ * checked as it arrives, signatures included: in process 12,000 small
+ * records took about 7 s, past the 5 s a request may use.
+ */
+export const EVIDENCE_PART_RECORDS = 4_000;
+
 /** The most files one `verifyNext` slice opens; a larger limit is cut to it. */
 export const VERIFY_FILES = 500;
 

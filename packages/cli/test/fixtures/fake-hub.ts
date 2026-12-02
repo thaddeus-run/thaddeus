@@ -19,6 +19,7 @@ import type { HeadRecord } from '@thaddeus.run/log';
 import {
   decodeConsent,
   EVIDENCE_PART_BYTES,
+  EVIDENCE_PART_RECORDS,
   type EvidenceRecord,
   type FileUpload,
   MigrationError,
@@ -174,7 +175,8 @@ function uploadFiles(body: Uint8Array): FileUpload[] {
 
 // An evidence part: the records, each encrypted object's ciphertext
 // replaced by its length, then the ciphertexts. A part over
-// EVIDENCE_PART_BYTES must hold one record, as ThadHub requires.
+// EVIDENCE_PART_BYTES must hold one record, and no part holds more than
+// EVIDENCE_PART_RECORDS, as ThadHub requires.
 function evidenceOf(body: Uint8Array): EvidenceRecord[] {
   const { header, take, end } = unframe(body);
   const entries = header as EvidenceRecord[];
@@ -183,6 +185,13 @@ function evidenceOf(body: Uint8Array): EvidenceRecord[] {
       413,
       'too_large',
       `an evidence part over ${EVIDENCE_PART_BYTES} bytes holds one record`
+    );
+  }
+  if (entries.length > EVIDENCE_PART_RECORDS) {
+    throw new Refusal(
+      413,
+      'too_large',
+      `an evidence part holds at most ${EVIDENCE_PART_RECORDS} records`
     );
   }
   const records = entries.map((entry) => {

@@ -19,6 +19,7 @@ import {
   type Cutover,
   type Entry,
   EVIDENCE_PART_BYTES,
+  EVIDENCE_PART_RECORDS,
   type EvidenceProgress,
   type EvidenceRecord,
   type FileRef,
@@ -791,8 +792,10 @@ function uploadFiles(body: Uint8Array): FileUpload[] {
  * encrypted object's ciphertext replaced by its length, and the ciphertexts
  * follow in that order. Each is put back as a view into the body, so the
  * migrator checks the object's address over the real bytes. A part over
- * EVIDENCE_PART_BYTES must hold exactly one record, or it is refused as too
- * large; a header is never larger than that.
+ * EVIDENCE_PART_BYTES must hold exactly one record, and no part may hold
+ * more than EVIDENCE_PART_RECORDS, since addEvidence checks each record's
+ * signatures in this one request; either is refused as too large. A header
+ * is never larger than EVIDENCE_PART_BYTES.
  */
 function evidenceOf(body: Uint8Array): EvidenceRecord[] {
   const { header, take, end } = unframe(
@@ -810,6 +813,12 @@ function evidenceOf(body: Uint8Array): EvidenceRecord[] {
     throw new TrustedError(
       'too_large',
       `an evidence part over ${EVIDENCE_PART_BYTES} bytes holds one record`
+    );
+  }
+  if (header.length > EVIDENCE_PART_RECORDS) {
+    throw new TrustedError(
+      'too_large',
+      `an evidence part holds at most ${EVIDENCE_PART_RECORDS} records`
     );
   }
   const records = header.map((entry: unknown) => {

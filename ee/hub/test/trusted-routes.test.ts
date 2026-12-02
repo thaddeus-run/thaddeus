@@ -2,6 +2,7 @@ import { proveAction } from '@thaddeus.run/authority';
 import { Identity, ready } from '@thaddeus.run/identity';
 import {
   EVIDENCE_PART_BYTES,
+  EVIDENCE_PART_RECORDS,
   type EvidenceRecord,
   MISSING_LIMIT,
 } from '@thaddeus.run/migrate';
@@ -345,6 +346,34 @@ describe('signed migration routes', () => {
     );
     expect(
       await refusedWith(migration.evidence(object(17 * 1024 * 1024 + 1)))
+    ).toBe('413 too_large');
+  });
+
+  test('an evidence part of more than 4,000 records is refused with 413', async () => {
+    const hub = new HubClient(dev.base, aliceKey);
+    const service = await hub.prepare(at('counted'), {
+      server: source.url,
+      repo: 'acme/web',
+    });
+    const token = await hub.issue(at('counted'), service);
+    const migration = hub.migration(at('counted'), token, service);
+    const read = await readSource(source, aliceKey, 'acme/web');
+    await migration.open(
+      read.consent(aliceKey, { service, tenant: orgId, repo: 'counted' })
+    );
+    const records = (count: number): EvidenceRecord[] =>
+      Array.from({ length: count }, (_, i) => ({
+        kind: 'op',
+        key: `small-${i}`,
+        record: 'x',
+      }));
+    // At the cap a part reaches the migrator, which refuses the records
+    // themselves; one more and the hub refuses the part before it.
+    expect(
+      await refusedWith(migration.evidence(records(EVIDENCE_PART_RECORDS)))
+    ).toBe('400 invalid_evidence');
+    expect(
+      await refusedWith(migration.evidence(records(EVIDENCE_PART_RECORDS + 1)))
     ).toBe('413 too_large');
   });
 

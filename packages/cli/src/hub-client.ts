@@ -11,6 +11,7 @@ import type { Identity } from '@thaddeus.run/identity';
 import {
   type Cutover,
   EVIDENCE_PART_BYTES,
+  EVIDENCE_PART_RECORDS,
   type EvidenceProgress,
   type EvidenceRecord,
   type FileRef,
@@ -225,14 +226,16 @@ export function evidenceSize(record: EvidenceRecord): number {
 }
 
 /**
- * Splits evidence records into parts of at most `partBytes` bytes once
- * framed by `evidenceBody`, in order. A record larger than that, such as a
- * large file's encrypted object, goes in a part of its own, which the hub
- * takes up to its upload limit.
+ * Splits evidence records into parts, in order, of at most `partBytes`
+ * bytes once framed by `evidenceBody` and at most `partRecords` records,
+ * since the hub checks every record of a part in one request. A record
+ * larger than `partBytes`, such as a large file's encrypted object, goes
+ * in a part of its own, which the hub takes up to its upload limit.
  */
 export function evidenceParts(
   records: readonly EvidenceRecord[],
-  partBytes: number = EVIDENCE_PART_BYTES
+  partBytes: number = EVIDENCE_PART_BYTES,
+  partRecords: number = EVIDENCE_PART_RECORDS
 ): EvidenceRecord[][] {
   // Each header entry encoded alone carries the record wrapper, which is
   // more than the comma it costs in a list; the frame's length and the
@@ -243,7 +246,10 @@ export function evidenceParts(
   let bytes = 0;
   for (const record of records) {
     const size = evidenceSize(record);
-    if (part.length > 0 && bytes + size > budget) {
+    if (
+      part.length > 0 &&
+      (bytes + size > budget || part.length >= partRecords)
+    ) {
       parts.push(part);
       part = [];
       bytes = 0;
@@ -559,7 +565,8 @@ export class HubMigration implements MigrationTarget {
 
   /**
    * Sends one part of the evidence, framed by `evidenceBody`. The hub
-   * refuses a part over EVIDENCE_PART_BYTES unless it holds one record.
+   * refuses a part over EVIDENCE_PART_BYTES unless it holds one record, and
+   * a part of more than EVIDENCE_PART_RECORDS records.
    */
   evidence(records: readonly EvidenceRecord[]): Promise<EvidenceProgress> {
     return this.#step('evidence', 'edit', evidenceBody(records));

@@ -1,6 +1,11 @@
 import { Client } from '@thaddeus.run/client';
 import { type Identity, ready } from '@thaddeus.run/identity';
-import { decodeConsent, signConsent } from '@thaddeus.run/migrate';
+import {
+  decodeConsent,
+  EVIDENCE_PART_RECORDS,
+  type EvidenceRecord,
+  signConsent,
+} from '@thaddeus.run/migrate';
 import { MemoryBackend } from '@thaddeus.run/persist';
 import { createServer } from '@thaddeus.run/server';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
@@ -16,6 +21,7 @@ import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { consentPath } from '../src/hub';
+import { evidenceParts } from '../src/hub-client';
 import { identityPath, loadIdentity } from '../src/identity';
 import { type CliEnv, run } from '../src/run';
 import { EMAIL, FakeHub } from './fixtures/fake-hub';
@@ -177,6 +183,11 @@ beforeAll(async () => {
     second[file(i)] = `export const v${i} = 1;\n`;
   await source(owner, 'me/big', [first, second]);
   await source(owner, 'me/small', [{ 'readme.md': '# small\n' }]);
+  // 1,400 small files: about 4,200 evidence records, a few kilobytes each,
+  // so the record cap, not the byte cap, splits them.
+  const wide: Record<string, string> = {};
+  for (let i = 0; i < 1_400; i += 1) wide[`w/${i}.txt`] = `${i}\n`;
+  await source(owner, 'me/wide', [wide]);
   // Three files of 3 MiB, so their evidence takes two 8 MiB parts.
   await source(
     owner,
@@ -425,6 +436,50 @@ describe('thaddeus hub migrate', () => {
     expect(second.out.at(-1)).toBe('migrated 150 files, cut over at version 2');
     expect((await hub.status('acme', 'web'))?.state).toBe('cutover');
   });
+
+  test('evidence parts hold at most 4,000 records, and one oversized record alone', () => {
+    const small = (i: number): EvidenceRecord => ({
+      kind: 'cap',
+      key: `cap-${String(i).padStart(5, '0')}`,
+      record: { n: i },
+    });
+    const records = Array.from({ length: 9_001 }, (_, i) => small(i));
+    expect(evidenceParts(records).map((p) => p.length)).toEqual([
+      EVIDENCE_PART_RECORDS,
+      EVIDENCE_PART_RECORDS,
+      1_001,
+    ]);
+    const big: EvidenceRecord = {
+      kind: 'object',
+      key: 'big',
+      record: { id: 'big', ciphertext: new Uint8Array(9 * 1024 * 1024) },
+    };
+    const mixed = [...records.slice(0, 10), big, ...records.slice(10, 20)];
+    expect(evidenceParts(mixed).map((p) => p.length)).toEqual([10, 1, 10]);
+  });
+
+  test('a migration with more than 4,000 evidence records sends parts of at most 4,000', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+
+    const result = await cli(ownerHome, hub, [
+      'migrate',
+      KEYLESS,
+      'me/wide',
+      '--to',
+      'acme/wide',
+    ]);
+
+    expect(result.err).toEqual([]);
+    expect(result.code).toBe(0);
+    expect(hub.evidenceRecords.length).toBeGreaterThan(1);
+    expect(Math.max(...hub.evidenceRecords)).toBeLessThanOrEqual(
+      EVIDENCE_PART_RECORDS
+    );
+    expect(result.out.at(-1)).toBe(
+      'migrated 1400 files, cut over at version 1'
+    );
+  }, 60_000);
 
   test('a run stopped between evidence parts sends only the records the hub lacks', async () => {
     const hub = await FakeHub.open();
