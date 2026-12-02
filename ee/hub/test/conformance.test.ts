@@ -1262,8 +1262,8 @@ describe('what the service stores', () => {
       >;
     };
     // A patch record carries the sizes of both sides and of its text in the
-    // clear; the text, its view, version and kind are sealed under the
-    // file's path. src/app.ts changed between the versions, so its patch
+    // clear; the text, its view, version, revision and kind are sealed under
+    // the file's path. src/app.ts changed between the versions, so its patch
     // holds text, which the scan above did not find.
     const sizes: number[] = [];
     for (const key of keys.filter((k) => k.includes('/patch/'))) {

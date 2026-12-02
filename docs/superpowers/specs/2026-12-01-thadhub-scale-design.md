@@ -341,7 +341,9 @@ They replace the fixed 4,000-edit cap in 4.1.
   count and whether it is binary, in a small record of its own. The patch step
   settles large and binary files from it without opening them, and `verify`
   checks the facts against the bytes.
-- **Each sealed patch names its view and version**, checked when it is read.
+- **Each sealed patch names its view, version and revision**, checked when it is
+  read. A patch sealed for another revision of that version, left from an
+  earlier consent, is treated as absent.
 - **Known limit.** Opening any 16 MiB sealed file in the tenant object costs
   about 75 to 115 MiB (the content record's JSON and base64, and libsodium's
   memory growth). `verify` and the raw file route pay it today, as before this

@@ -936,6 +936,69 @@ describe('reading stored patches', () => {
     ).toContain('+five\n');
   });
 
+  test('a patch sealed for another revision of the version is not served', async () => {
+    // Two migrations into acme/web on one service. The first, from
+    // acme/one, builds its patches and is rolled back before cutover; the
+    // second, from acme/two, holds other files at main 2 and is cut over.
+    const owner = Identity.create();
+    const s = await service();
+    await tenant(s, 'acme', [{ who: owner, repos: ['web'] }]);
+    const migrate = async (
+      name: string,
+      history: Record<string, string | null>[]
+    ) => {
+      const server = keyless(`http://${name.replace('/', '-')}.test`);
+      const author = await Author.create(server, owner, name);
+      for (const files of history) await author.publish(files);
+      const source = await readSource(server, owner, name);
+      const token = source.consent(owner, {
+        service: s.authority.did,
+        tenant: 'acme',
+        repo: 'web',
+      });
+      const st = await steps(s, owner, 'acme', 'web');
+      await s.migrator.begin(st.edit, token, source.evidence);
+      await transfer(source, owner, s.migrator, st.edit, token);
+      await buildPatches(s.migrator, st);
+      return { source, st };
+    };
+    const first = await migrate('acme/one', [
+      { 'docs/guide.md': lines(10) },
+      { 'docs/guide.md': lines(10).replace('line 5\n', 'five\n') },
+    ]);
+    // Its main 2 patch, sealed with main 2's revision in acme/one.
+    const stale = await s.backend.get(patchKey('main', 2, 'docs/guide.md'));
+    if (stale === undefined) throw new Error('patch missing');
+    await s.migrator.rollback(first.st.integrate);
+
+    const second = await migrate('acme/two', [
+      { 'docs/guide.md': lines(10), 'notes.txt': 'one\n' },
+      { 'notes.txt': 'two\n' },
+    ]);
+    await s.migrator.verify(second.st.read);
+    await s.migrator.cutover(second.st.integrate, await second.source.latest());
+    // docs/guide.md did not change in acme/two's main 2, so nothing was
+    // stored for it there. Put back the first migration's record, as one
+    // left from an earlier consent would be: it opens, and its header names
+    // main 2, but another revision of it.
+    await s.backend.put(patchKey('main', 2, 'docs/guide.md'), stale);
+    expect(
+      await s.migrator.patchesAt(second.st.read, 'main', 2, [
+        'docs/guide.md',
+        'notes.txt',
+      ])
+    ).toEqual([
+      null,
+      {
+        path: 'notes.txt',
+        kind: 'modified',
+        binary: false,
+        whole: false,
+        text: 'diff --git a/notes.txt b/notes.txt\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-one\n+two\n',
+      },
+    ]);
+  });
+
   test('patchesAt answers null for a version migrated without patches', async () => {
     const { s, st } = await migrated();
     // A repository migrated before patches were built has none stored.

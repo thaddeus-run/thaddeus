@@ -96,9 +96,10 @@ A migration stores more in the clear beside each file:
 - The summary lists the paths and content hashes of every migrated version, as
   revisions do.
 - Each patch is sealed per path, like a file. The sealed part holds the patch
-  text and the view, version and kind it belongs to, so a record moved to
-  another key does not open. The record holds the sizes of both sides and of the
-  patch text in the clear, and its key names the version.
+  text and the view, version, revision and kind it belongs to, so a record moved
+  to another key does not open, and one left from an earlier migration's history
+  is not served. The record holds the sizes of both sides and of the patch text
+  in the clear, and its key names the version.
 
 ## What one leaked piece gives away
 
