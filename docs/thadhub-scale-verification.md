@@ -457,6 +457,75 @@ four (2,349 to 2,551 ms to colours):
 - The worker takes about 1,080 ms, because Pierre's worker highlights the whole
   file in one request, not the lines on screen first.
 
+### Sizes from stored facts and a streamed first screen, `f6e92ee`
+
+Same machine and command, at 07:05 UTC on 2026-12-02, with 2,744 MB available at
+the start. Code: `feature/thadhub-viewer` at `f6e92ee`, committed. The check of
+what the hub serves passed (`/assets/index-CKrAp4dO.js`, React `bundleType` 0).
+
+What changed in the page:
+
+- The page's loader takes a file's size and type from the facts record stored at
+  upload, through the tenant object and the same read authorization, and opens
+  only a file it sends with the page.
+- The page reads a large file's download as it arrives. Pierre's `FileStream`
+  highlights the first 200 lines on the main thread from the first piece. Once
+  all of the file is here, a worker highlights it into the pool's cache, and the
+  virtualized file replaces those lines at the place the reader scrolled to.
+
+Pierre 1.6.4 highlights progressively only in `FileStream`. `File` and the
+worker highlight a file whole: `renderFileWithHighlighter` tokenizes all of
+`contents`, and the worker takes one request per file. `FileStream` keeps every
+line it draws and is not virtualized, so it gets the first screens only.
+
+The scroll now starts once the whole file is in place (`fullView`), since before
+that only the first 200 lines are on the page. The first number is unchanged:
+navigation start to the first line on screen with colours.
+
+| File of 100,000 lines             | Median   | Worst    | Loads                                | Target                     |
+| --------------------------------- | -------- | -------- | ------------------------------------ | -------------------------- |
+| First lines highlighted           | 800 ms   | 1,517 ms | 800, 766, 775, 1,036 and 1,517       | 1.5 s, met in four of five |
+| Lines highlighted after a scroll  | 74 ms    | 115 ms   | 71, 50, 81, 115 and 74               | 200 ms, met in all five    |
+| The whole file in place           | 1,942 ms | 2,677 ms | 1,924, 1,761, 1,942, 2,284 and 2,677 |                            |
+| From navigation to scroll's lines | 2,093 ms | 2,799 ms | 2,039, 1,858, 2,093, 2,609 and 2,799 |                            |
+
+The warm-up load took 707 ms to the first highlighted lines and 56 ms for the
+scroll.
+
+A run 13 minutes earlier, on the same code without the scroll carry-over, gave a
+median of 965 ms and a worst of 2,039 ms for the first lines, and 106 ms and 403
+ms for the scroll. Available memory fell to 383 MB during its file loads. The
+two runs differ by about 160 ms at the median, so neither median is precise to
+better than that.
+
+In the same run the tree took a median of 224 ms (loads 213, 224, 243, 246 and
+222 ms) and the change of 200 files 3,881 ms in one load. The migration took
+29.8 s, 12.5 s of it in `patches`. Available memory fell to 488 MB at 07:06:29,
+during the file loads, when Chromium's renderer held 1,169 MB; workerd held at
+most 494 MB.
+
+The same diagnostic as before, on `f6e92ee`, second of four loads (the four
+reached the first highlighted line at 805, 786, 990 and 898 ms):
+
+| Step                                  | ms from navigation start |
+| ------------------------------------- | ------------------------ |
+| Page HTML arrives                     | 50                       |
+| Head script starts the raw fetch      | 69                       |
+| React hydrates the page               | 125                      |
+| The page mounts the first-lines view  | 186                      |
+| Raw route's first byte, then its last | 651 and 671              |
+| The pool creates its three workers    | 715                      |
+| First line on screen, highlighted     | 786                      |
+
+- The HTML arrives in 50 to 120 ms, against about 550 ms before.
+- Most of the remaining time is the raw route: 580 to 670 ms from the request to
+  its first byte, because it reads and decrypts the whole 6.8 MB file before it
+  sends anything. Reading the response as it arrives helps only after that.
+- The main thread's highlighter, which the first lines need, arrives with the
+  pool's chunks just after the raw download ends, and the first line is drawn 30
+  to 115 ms later. The likely cause is still local workerd answering those
+  requests behind the raw route. This was not confirmed.
+
 ### The development build in the same session
 
 Two runs with `PERF_BUILD=dev`, started at 05:17:07 and 05:21:59 UTC, migrated
@@ -486,12 +555,14 @@ after the other, just before the full-size runs.
   assets from disk.
 - Where the change page's 5.2 s goes. No profile was taken.
 - Spread across sessions. Each number above comes from one run.
-- The 1.5 s for the first highlighted lines of the 100,000-line file. At
-  `b1c9ac0` the median is 2,458 ms. Two changes would be needed, neither tried:
-  taking the file's size and type in the loader from the facts record stored at
-  upload instead of reading the file, and highlighting the lines on screen
-  before the rest of the file. Pierre 1.6.4's worker highlights a file only
-  whole.
+- The first highlighted lines of the 100,000-line file within 1.5 s in every
+  load. At `f6e92ee` the median is 800 ms and the worst 1,517 ms, and the
+  earlier run of the same code had a worst of 2,039 ms with 383 MB of memory
+  available. Most of what remains is the raw route reading and decrypting the
+  whole file before its first byte.
+- A scroll past the first 200 lines before the whole file is in place. The
+  first-lines view holds only those lines, so such a scroll waits for the whole
+  file, a median of 1,942 ms from navigation start.
 - Whether the workers start late on Cloudflare too. Locally the pool's chunks
   wait for workerd while the raw route runs; Cloudflare serves assets apart from
   the Worker.
