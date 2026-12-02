@@ -42,6 +42,9 @@ const keyless = createServer({
 });
 const keylessFetch = keyless.fetch.bind(keyless);
 
+// Every request the CLI sent, as `<host> <method> <path>`, in order.
+const trace: string[] = [];
+
 // The CLI's single fetch, sent to the keyless server or the hub by host.
 // `closed` keyless requests fail first as Bun's fetch fails when a server's
 // idle timeout closes the connection before it answers.
@@ -51,7 +54,8 @@ function route(
 ): (request: Request) => Promise<Response> {
   let toClose = closed;
   return (request) => {
-    const { host } = new URL(request.url);
+    const { host, pathname } = new URL(request.url);
+    trace.push(`${host} ${request.method} ${pathname}`);
     if (host === 'keyless.test') {
       if (toClose > 0) {
         toClose -= 1;
@@ -676,6 +680,62 @@ describe('thaddeus hub migrate', () => {
     expect(result.sleeps).toHaveLength(29);
     // Nothing reached the hub before the source was read.
     expect(hub.prepared).toEqual([]);
+  });
+
+  test('cutover reads only the view heads of the source, not the repository again', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    trace.length = 0;
+
+    const result = await cli(ownerHome, hub, [
+      'migrate',
+      KEYLESS,
+      'me/big',
+      '--to',
+      'acme/web',
+    ]);
+
+    expect(result.code).toBe(0);
+    const verify = trace.findLastIndex((t) => t.endsWith('/migrate/verify'));
+    const cutover = trace.findIndex((t) => t.endsWith('/migrate/cutover'));
+    expect(verify).toBeGreaterThan(0);
+    expect(trace.slice(verify + 1, cutover)).toEqual([
+      'keyless.test GET /repos/me%2Fbig/views',
+    ]);
+    // Reading the source at the start pulled every page of main.
+    expect(
+      trace.slice(0, verify).filter((t) => t.includes('/pull')).length
+    ).toBeGreaterThan(1);
+  });
+
+  test('a refusal whose error is not a string still prints a code and message', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+
+    // What the hub's dev proxy answers when the worker is down.
+    hub.answerWith = {
+      status: 502,
+      body: JSON.stringify({
+        error: {
+          _tag: 'ProxyError',
+          message: 'Failed to reach the worker',
+          status: 502,
+        },
+      }),
+    };
+    const proxy = await cli(ownerHome, hub, ['status', 'acme/web']);
+    expect(proxy.code).toBe(1);
+    expect(proxy.err).toEqual([
+      'refused: Failed to reach the worker (ProxyError)',
+    ]);
+
+    hub.answerWith = { status: 502, body: 'Bad Gateway' };
+    const text = await cli(ownerHome, hub, ['status', 'acme/web']);
+    expect(text.err).toEqual(['refused: Bad Gateway (refused)']);
+
+    hub.answerWith = { status: 503, body: JSON.stringify({ error: 42 }) };
+    const odd = await cli(ownerHome, hub, ['status', 'acme/web']);
+    expect(odd.err).toEqual(['refused: {"error":42} (refused)']);
   });
 
   test('a refusal from the hub prints its message and code', async () => {

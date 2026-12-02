@@ -64,7 +64,6 @@ export class Source {
   readonly evidence: Evidence;
   readonly #client: Client;
   readonly #repo: Repo;
-  readonly #backend: MemoryBackend;
   readonly #files: ReadonlySet<string>;
 
   private constructor(fields: {
@@ -75,7 +74,6 @@ export class Source {
     evidence: Evidence;
     client: Client;
     repo: Repo;
-    backend: MemoryBackend;
   }) {
     this.server = fields.server;
     this.name = fields.name;
@@ -84,7 +82,6 @@ export class Source {
     this.evidence = fields.evidence;
     this.#client = fields.client;
     this.#repo = fields.repo;
-    this.#backend = fields.backend;
     this.#files = new Set(
       fields.views.flatMap((v) =>
         v.history.flatMap((h) =>
@@ -161,7 +158,6 @@ export class Source {
       evidence,
       client,
       repo,
-      backend,
     });
   }
 
@@ -236,22 +232,36 @@ export class Source {
   }
 
   /**
-   * Reads the source's current signed head for every pinned view again, for
-   * `Migrator.cutover`. The client refuses a chain that rolled back or forked
-   * against what was read before.
+   * The source's current signed head record of every pinned view, for
+   * `Migrator.cutover`, which checks each one's signature and owner and
+   * refuses a view whose head is not the one migrated. It reads only the
+   * server's list of view heads, a page of head records at a time, and not
+   * the repository again: pulling a 15,000-file source took 69 s and over
+   * 500 MB.
    */
   async latest(): Promise<HeadRecord[]> {
-    const heads: HeadRecord[] = [];
-    for (const { view } of this.views) {
-      const pulled = await this.#client.pull(
+    const listed = new Map<string, HeadRecord>();
+    let cursor: string | null = null;
+    do {
+      const page = await this.#client.listViewsPage(
         this.name,
-        this.#repo,
-        this.#backend,
-        view
+        cursor === null ? {} : { cursor }
       );
-      heads.push(pulled.head);
-    }
-    return heads;
+      for (const [view, head] of Object.entries(page.views)) {
+        listed.set(view, head);
+      }
+      cursor = page.nextCursor;
+    } while (cursor !== null);
+    return this.views.map(({ view }) => {
+      const head = listed.get(view);
+      if (head === undefined) {
+        throw new MigrationError(
+          'source_moved',
+          `${this.name} no longer has a signed view ${view}`
+        );
+      }
+      return head;
+    });
   }
 }
 

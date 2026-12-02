@@ -252,6 +252,9 @@ export class FakeHub {
   readonly #tenants = new Map<string, string>();
   // Each old handle and the handle it is now.
   readonly #moved = new Map<string, string>();
+  // When set, every trusted route answers this instead, as a proxy in
+  // front of the hub might.
+  answerWith: { status: number; body: string } | undefined;
 
   static async open(): Promise<FakeHub> {
     const hub = new FakeHub();
@@ -367,6 +370,15 @@ export class FakeHub {
         );
       }
       const [api, trusted, org = '', repo = '', migrate, step = ''] = parts;
+      if (
+        api === 'api' &&
+        trusted === 'trusted' &&
+        this.answerWith !== undefined
+      ) {
+        return new Response(this.answerWith.body, {
+          status: this.answerWith.status,
+        });
+      }
       if (api === 'api' && trusted === 'trusted') {
         if (parts.length === 4 && repo === 'resolve') {
           return record(this.#resolve(org, body, request));

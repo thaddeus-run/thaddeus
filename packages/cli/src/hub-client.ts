@@ -117,22 +117,44 @@ export function signBody(
   );
 }
 
+// A non-empty string, or undefined for anything else.
+function text(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined;
+}
+
+// The fields of a JSON object, or none for anything else.
+function fields(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+/**
+ * A refusal from an error response of any shape. The hub answers
+ * `{ error, message }` with string fields; a proxy in front of it may nest
+ * an object under `error`, such as `{ _tag, message }`. The code and
+ * message come from whichever string fields there are, and otherwise the
+ * code is `refused` and the message the raw body.
+ */
 async function refusal(res: Response): Promise<HubRefusal> {
-  const text = await res.text();
+  const raw = await res.text();
+  let parsed: unknown;
   try {
-    const body = JSON.parse(text) as { error?: string; message?: string };
-    return new HubRefusal(
-      res.status,
-      body.error ?? 'refused',
-      body.message ?? body.error ?? text
-    );
+    parsed = JSON.parse(raw);
   } catch {
-    return new HubRefusal(
-      res.status,
-      'refused',
-      text !== '' ? text : res.statusText
-    );
+    parsed = undefined;
   }
+  const body = fields(parsed);
+  const inner = fields(body.error);
+  const code =
+    text(body.error) ?? text(inner._tag) ?? text(inner.code) ?? text(body._tag);
+  const message =
+    text(body.message) ??
+    text(inner.message) ??
+    text(body.error) ??
+    text(raw) ??
+    res.statusText;
+  return new HubRefusal(res.status, code ?? 'refused', message);
 }
 
 /**
