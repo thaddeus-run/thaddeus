@@ -119,6 +119,22 @@ export async function migrateRepo(
 ): Promise<{ source: Keyless; hub: HubClient; service: string }> {
   const name = `src/${repo}`;
   const source = await sourceRepo(owner, name, versions, options);
+  return migrateFrom(dev, owner, org, repo, source, name);
+}
+
+/**
+ * Moves the keyless repository `name` on `source` into `org/repo`, as
+ * migrateRepo does once it has published. A repository rolled back from the
+ * hub can come over again this way from the same source.
+ */
+export async function migrateFrom(
+  dev: Dev,
+  owner: Identity,
+  org: string,
+  repo: string,
+  source: Keyless,
+  name: string
+): Promise<{ source: Keyless; hub: HubClient; service: string }> {
   const hub = new HubClient(dev.base, owner);
   const { tenant, handle } = await hub.resolve(org);
   const target = { org: handle, tenant, repo };

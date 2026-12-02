@@ -80,8 +80,9 @@ Any of these makes the work a failure even if the numbers pass:
   compared with the source.
 - Numbers taken from Vite's development build, or from a run during which files
   under `ee/hub` changed.
-- A text file of up to 16 MiB, the most the hub accepts, shown as "too large" on
-  a version that has stored patches.
+- A text file whose patch is stored as text shown as "too large" on a version
+  that has stored patches. Whole patches over 8 MiB are the one exception (see
+  "Settled during implementation").
 
 ## Approaches considered
 
@@ -259,10 +260,12 @@ holds `read`. So:
   whose patch alone is over the bound goes in a part by itself. Bytes go out as
   a stream as they are read, never as one RPC value, so a part is not held to
   Workers RPC's 32 MiB and the browser can parse a file before its part ends.
-- Every text file the hub accepts (up to `PUT_LIMIT`, 16 MiB) shows its patch.
-  Today's 8 MiB page budget (`READ_AT_BUDGET`) no longer marks a file "too
-  large". The fallback in 4.2 keeps that budget, since it reads both full
-  versions. This is my call.
+- Every text file whose patch is stored as text shows it. A whole patch (an
+  added or deleted file, or a change past the patch bounds) is built from both
+  sides in the tenant object, so one whose two sides together exceed 8 MiB
+  (`READ_AT_BUDGET`) shows as too large; building it risks the object's 128 MB
+  isolate. This replaces my earlier call that every file up to 16 MiB shows its
+  patch. The fallback in 4.2 keeps the same 8 MiB budget.
 - Each part is authorized for exactly the paths in it, as pages are today.
   Unreadable paths are never named.
 
@@ -345,6 +348,15 @@ They replace the fixed 4,000-edit cap in 4.1.
 - **Each sealed patch names its view, version and revision**, checked when it is
   read. A patch sealed for another revision of that version, left from an
   earlier consent, is treated as absent.
+- **Whole patches over 8 MiB show as too large.** A whole patch whose two sides
+  together pass 8 MiB of file size (`READ_AT_BUDGET`, the old page budget) is
+  served with no patch, as too large to show. The tenant object builds a whole
+  patch's text from both sides, and near 16 MiB a side that risks its 128 MB
+  isolate. The part checks the size from the patch-size record and the sides'
+  stored facts before it opens either side, and never opens a side it already
+  knows is over. `wholeFilePatch` also writes into one buffer now, not a string
+  per line. This replaces the rule in 4.3, and the failure criterion above, that
+  every text file up to 16 MiB shows its patch.
 - **Known limit.** Opening any 16 MiB sealed file in the tenant object costs
   about 75 to 115 MiB (the content record's JSON and base64, and libsodium's
   memory growth). `verify` and the raw file route pay it today, as before this

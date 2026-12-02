@@ -218,21 +218,27 @@ describe('in a browser', () => {
     }
   }, 120_000);
 
-  test('a large change shows 50 files first and the rest on request', async () => {
+  test('a large change shows its first part first and the rest on request', async () => {
     const key = Identity.create();
     await linkKeyByHook(dev, 'alice@hub.test', key.did);
+    // Three files rewritten whole, each a patch of about 280 KB: the first
+    // is past the first part's 256 KiB on its own, so the other two come in
+    // the next part.
     const files = (n: number) =>
       Object.fromEntries(
-        Array.from({ length: 60 }, (_, i) => [
+        Array.from({ length: 3 }, (_, i) => [
           `lib/f${String(i).padStart(2, '0')}.ts`,
-          `export const v = ${n};\n`,
+          Array.from(
+            { length: 2_000 },
+            (_, j) => `export const value${j} = ${n}; // ${'x'.repeat(40)}\n`
+          ).join(''),
         ])
       );
     await migrateRepo(dev, key, org, 'many', [files(1), files(2)]);
     await open(alice, `/${org}/many/changes/2`);
-    await alice.getByText('showing 50 of 60').waitFor({ timeout: 60_000 });
-    await alice.getByRole('button', { name: 'Show the next 10' }).click();
-    await alice.getByText('showing 50 of 60').waitFor({ state: 'detached' });
+    await alice.getByText('file 1 of 3').waitFor({ timeout: 60_000 });
+    await alice.getByRole('button', { name: 'Show the next part' }).click();
+    await alice.getByText('file 1 of 3').waitFor({ state: 'detached' });
     expect(
       await alice.getByRole('button', { name: /Show the next/ }).count()
     ).toBe(0);

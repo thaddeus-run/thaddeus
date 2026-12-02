@@ -33,6 +33,19 @@ export async function sourceRepo(
   versions: Record<string, string | null>[],
   options: { maxRequestBodyBytes?: number } = {}
 ): Promise<Keyless> {
+  return (await sourceAuthor(owner, name, versions, options)).server;
+}
+
+/**
+ * sourceRepo, also returning the author, for a test that publishes more
+ * versions to the same repository later.
+ */
+export async function sourceAuthor(
+  owner: Identity,
+  name: string,
+  versions: Record<string, string | null>[],
+  options: { maxRequestBodyBytes?: number } = {}
+): Promise<{ server: Keyless; author: Author }> {
   const url = `http://keyless-${crypto.randomUUID().slice(0, 6)}.test`;
   const server =
     options.maxRequestBodyBytes === undefined
@@ -47,5 +60,5 @@ export async function sourceRepo(
         })();
   const author = await Author.create(server, owner, name);
   for (const files of versions) await author.publish(files);
-  return server;
+  return { server, author };
 }

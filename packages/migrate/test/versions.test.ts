@@ -10,7 +10,9 @@ import {
   transfer,
   transferTo,
 } from '../src';
+import { fileFacts } from '../src/patch';
 import {
+  audited,
   Author,
   buildPatches,
   keyless,
@@ -116,6 +118,154 @@ describe('reading earlier versions of a migrated repository', () => {
     );
   });
 
+  test("readContent opens a side of a change by its id without reading any version's files, checked against the id", async () => {
+    const { owner, s, st } = await migrated();
+    const { changed } = await s.migrator.changes(st.read, 'main', 3);
+    const side = (path: string, which: 'before' | 'after') => {
+      const id = changed.find((c) => c.path === path)?.[which];
+      if (id === undefined || id === null) throw new Error(`no ${which} side`);
+      return { path, contentId: id };
+    };
+    // Every key the service reads from here on.
+    const reads: string[] = [];
+    const get = s.backend.get.bind(s.backend);
+    s.backend.get = (key: string) => {
+      reads.push(key);
+      return get(key);
+    };
+    const opened = await audited(s, 'plaintext.read');
+    expect(
+      text(await s.migrator.readContent(st.read, side('README.md', 'before')))
+    ).toBe('hello readme');
+    expect(
+      text(await s.migrator.readContent(st.read, side('src/util.rs', 'after')))
+    ).toBe('pub fn util() {}');
+    expect(await audited(s, 'plaintext.read')).toBe(opened + 2);
+    // No revision's file list and no service head record was read.
+    expect(reads.filter((k) => k.includes('/revision/'))).toEqual([]);
+    expect(reads.filter((k) => k.startsWith('authority/head/'))).toEqual([]);
+    expect(reads.filter((k) => k.includes('/content/'))).toHaveLength(2);
+
+    // A path the credential may not read is refused before anything is
+    // opened, as is a credential without read and an id that is not one.
+    const narrow = await readOnly(s, owner, ['src/**']);
+    const readme = side('README.md', 'before');
+    await refused(s.migrator.readContent(narrow, readme), 'scope_denied');
+    const except = await readOnly(s, owner, ['**'], ['README.md']);
+    await refused(s.migrator.readContent(except, readme), 'scope_denied');
+    await refused(s.migrator.readContent(st.edit, readme), 'scope_denied');
+    for (const contentId of ['', 'abc', `${readme.contentId}/x`]) {
+      await refused(
+        s.migrator.readContent(st.read, { path: 'README.md', contentId }),
+        'malformed'
+      );
+    }
+    expect(await audited(s, 'plaintext.read')).toBe(opened + 2);
+    // An id sealed under another path is not this path's content.
+    await refused(
+      s.migrator.readContent(st.read, {
+        path: 'src/main.rs',
+        contentId: readme.contentId,
+      }),
+      'not_in_evidence'
+    );
+
+    // Content stored under the id of other bytes at the same path, as if
+    // swapped in storage, decrypts for that path but does not hash to the
+    // id, and is refused.
+    const now = side('src/main.rs', 'after');
+    const was = side('src/main.rs', 'before');
+    const keys = await s.backend.list('trusted/acme/');
+    const keyOf = (id: string) => {
+      const key = keys.find(
+        (k) => k.includes('/content/') && k.endsWith(`/${id}`)
+      );
+      if (key === undefined) throw new Error(`no content ${id}`);
+      return key;
+    };
+    const older = decodeRecord((await get(keyOf(was.contentId)))!) as Record<
+      string,
+      unknown
+    >;
+    await s.backend.put(
+      keyOf(now.contentId),
+      encodeRecord({ ...older, contentId: now.contentId })
+    );
+    await refused(s.migrator.readContent(st.read, now), 'content_mismatch');
+
+    await s.migrator.rollback(st.integrate);
+    await refused(s.migrator.readContent(st.read, readme), 'wrong_state');
+  });
+
+  test('contentFacts reads the stored facts of each side by its id without opening any content', async () => {
+    const { owner, s, st } = await migrated();
+    const { changed } = await s.migrator.changes(st.read, 'main', 3);
+    const side = (path: string, which: 'before' | 'after') => {
+      const id = changed.find((c) => c.path === path)?.[which];
+      if (id === undefined || id === null) throw new Error(`no ${which} side`);
+      return { path, contentId: id };
+    };
+    const reads: string[] = [];
+    const get = s.backend.get.bind(s.backend);
+    s.backend.get = (key: string) => {
+      reads.push(key);
+      return get(key);
+    };
+    const opened = await audited(s, 'plaintext.read');
+    const readme = side('README.md', 'before');
+    expect(
+      await s.migrator.contentFacts(st.read, [
+        readme,
+        side('src/util.rs', 'after'),
+      ])
+    ).toEqual([
+      { size: 'hello readme'.length, binary: false, lines: 1 },
+      { size: 'pub fn util() {}'.length, binary: false, lines: 1 },
+    ]);
+    expect(await s.migrator.contentFacts(st.read, [])).toEqual([]);
+    // Only the facts records: no content, no file list, nothing opened.
+    expect(reads.filter((k) => k.includes('/content/'))).toEqual([]);
+    expect(reads.filter((k) => k.includes('/revision/'))).toEqual([]);
+    expect(reads.filter((k) => k.includes('/content-facts/'))).toHaveLength(2);
+    expect(await audited(s, 'plaintext.read')).toBe(opened);
+
+    // A file whose facts were never stored, as one uploaded before they
+    // were, has none.
+    const keys = await s.backend.list('trusted/acme/');
+    const factsKey = keys.find(
+      (k) => k.includes('/content-facts/') && k.endsWith(`/${readme.contentId}`)
+    );
+    if (factsKey === undefined) throw new Error('no facts of README.md');
+    const stored = await get(factsKey);
+    await s.backend.delete(factsKey);
+    expect(await s.migrator.contentFacts(st.read, [readme])).toEqual([null]);
+    // Facts stored for another file are refused.
+    if (stored === undefined) throw new Error('no facts record');
+    const util = side('src/util.rs', 'after');
+    await s.backend.put(
+      factsKey,
+      encodeRecord({
+        ...(decodeRecord(stored) as Record<string, unknown>),
+        contentId: util.contentId,
+      })
+    );
+    await refused(
+      s.migrator.contentFacts(st.read, [readme]),
+      'invalid_evidence'
+    );
+
+    // Refused before reading anything, as readContent is.
+    const narrow = await readOnly(s, owner, ['src/**']);
+    await refused(s.migrator.contentFacts(narrow, [readme]), 'scope_denied');
+    await refused(s.migrator.contentFacts(st.edit, [readme]), 'scope_denied');
+    await refused(
+      s.migrator.contentFacts(st.read, [{ path: 'README.md', contentId: 'x' }]),
+      'malformed'
+    );
+    await s.migrator.rollback(st.integrate);
+    await refused(s.migrator.contentFacts(st.read, [util]), 'wrong_state');
+  });
+
   test('changes lists the paths changedPaths reports, with the content id on each side', async () => {
     const { s, st, main } = await migrated();
     const before = main.history[2]?.entries ?? [];
@@ -194,6 +344,36 @@ describe('reading earlier versions of a migrated repository', () => {
       s.migrator.read(narrow, 'main', 'docs/guide.md'),
       'not_in_evidence'
     );
+  });
+
+  test("facts gives a readable file's size, lines and type without opening it", async () => {
+    const { owner, s, st } = await migrated();
+    const opened = await audited(s, 'plaintext.read');
+    expect(await s.migrator.facts(st.read, 'main', 'src/main.rs')).toEqual(
+      fileFacts(new TextEncoder().encode('fn main() { run(); }'))
+    );
+    expect(await audited(s, 'plaintext.read')).toBe(opened);
+
+    // A path the credential may not read, one the head no longer has and
+    // one that never existed are refused alike, as read refuses them.
+    const narrow = await readOnly(s, owner, ['src/**']);
+    for (const path of ['docs/guide.md', 'README.md', 'src/nope.rs']) {
+      await refused(s.migrator.facts(narrow, 'main', path), 'not_in_evidence');
+    }
+    await refused(
+      s.migrator.facts(st.edit, 'main', 'src/main.rs'),
+      'scope_denied'
+    );
+
+    // A file uploaded before facts were recorded has no facts record; it is
+    // opened once to learn them.
+    for (const key of await s.backend.list('trusted/acme/')) {
+      if (key.includes('/content-facts/')) await s.backend.delete(key);
+    }
+    expect(await s.migrator.facts(st.read, 'main', 'docs/guide.md')).toEqual(
+      fileFacts(new TextEncoder().encode('guide two'))
+    );
+    expect(await audited(s, 'plaintext.read')).toBe(opened + 1);
   });
 
   test('all four refuse a credential without read and a rolled-back repository', async () => {
@@ -512,6 +692,46 @@ describe('a credential that leaves paths out', () => {
     expect(
       await s.migrator.patchesAt(most, 'main', 3, ['src/main.rs'])
     ).toHaveLength(1);
+  });
+
+  test('facts and patch sizes leave them out too, at the head and at any version', async () => {
+    const { owner, s } = await migrated();
+    const most = await readOnly(s, owner, ['**'], ['docs/**', 'src/lib.rs']);
+    // Facts at an earlier version, including a file the head no longer has.
+    expect(await s.migrator.facts(most, 'main', 'README.md', 2)).toEqual(
+      fileFacts(new TextEncoder().encode('hello readme'))
+    );
+    expect(await s.migrator.facts(most, 'main', 'src/main.rs', 2)).toEqual(
+      fileFacts(new TextEncoder().encode('fn main() { run() }'))
+    );
+    await refused(
+      s.migrator.facts(most, 'main', 'README.md'),
+      'not_in_evidence'
+    );
+    for (const path of ['docs/guide.md', 'src/lib.rs']) {
+      await refused(s.migrator.facts(most, 'main', path), 'not_in_evidence');
+      for (const version of [1, 2, 3]) {
+        await refused(
+          s.migrator.facts(most, 'main', path, version),
+          'not_in_evidence'
+        );
+      }
+      await refused(
+        s.migrator.patchSizes(most, 'main', 2, [path]),
+        'scope_denied'
+      );
+    }
+    // A version the view does not have is refused as treeAt refuses it.
+    await refused(
+      s.migrator.facts(most, 'main', 'src/main.rs', 4),
+      'not_in_evidence'
+    );
+    const sizes = await s.migrator.patchSizes(most, 'main', 3, [
+      'README.md',
+      'src/main.rs',
+      'src/util.rs',
+    ]);
+    expect(sizes.every((n) => typeof n === 'number' && n > 0)).toBe(true);
   });
 
   test('is not an authorization over the whole repository', async () => {

@@ -81,6 +81,47 @@ export async function testHook(
       });
     }
   }
+  // For the change page measurements: replaces the stored patches of one
+  // version's changed files, `limit` of them from `offset` in path order,
+  // with patches of generated text, `lines` lines on each side (see
+  // trusted/seeded.ts), sealed through key custody. It signs an edit over
+  // the whole repository for the browser's session, so only a member who
+  // may edit it can seed it.
+  if (
+    area === 'seed-patches' &&
+    tenant !== undefined &&
+    request.method === 'POST'
+  ) {
+    const signedIn = await webSession();
+    if (signedIn === null)
+      return new Response('sign in first', { status: 401 });
+    const number = (name: string, fallback?: number) =>
+      Number(url.searchParams.get(name) ?? fallback);
+    const repo = url.searchParams.get('repo') ?? '';
+    try {
+      const signed = await authorizeWeb(signedIn, tenant, {
+        scope: 'edit',
+        repo,
+        paths: ['**'],
+      });
+      const found = await findOrg(tenant);
+      if (found === null) throw notFound();
+      const outcome = await env.TENANT.getByName(found.id).testSeedPatches(
+        signed,
+        url.searchParams.get('view') ?? 'main',
+        number('version'),
+        number('lines'),
+        { offset: number('offset', 0), limit: number('limit', 50) }
+      );
+      return Response.json(outcome, { status: outcome.ok ? 200 : 400 });
+    } catch (error) {
+      const status = (error as { status?: unknown }).status;
+      return Response.json(
+        { ok: false, error: String(error) },
+        { status: typeof status === 'number' ? status : 500 }
+      );
+    }
+  }
   // Uses a stored credential again with a fresh proof from the user's web
   // key, as someone who kept the token would.
   if (area === 'replay' && tenant !== undefined && request.method === 'POST') {

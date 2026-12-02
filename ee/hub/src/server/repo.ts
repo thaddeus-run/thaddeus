@@ -1,5 +1,5 @@
 import type { Action, Grant } from '@thaddeus.run/authority';
-import type { Snapshot } from '@thaddeus.run/migrate';
+import type { FileFacts, Snapshot } from '@thaddeus.run/migrate';
 import { and, eq, isNotNull, isNull } from 'drizzle-orm';
 
 import { type Outcome, type Signed, tenantOf } from '../trusted/client';
@@ -30,8 +30,6 @@ export type Viewer = SignedIn | null;
 
 // The view every page shows. Branch views beyond main come later.
 export const VIEW = 'main';
-// Files whose text the change page sends per request.
-export const CHANGE_PAGE = 50;
 // Text up to this size goes in the page data; larger files load from the raw
 // route in the browser, so a huge file never passes through server rendering.
 export const INLINE_TEXT = 256 * 1024;
@@ -231,9 +229,27 @@ export async function readFile(
   );
 }
 
-/** Whether bytes look like a binary file: a NUL byte in the first 8 KiB. */
-export function isBinary(bytes: Uint8Array): boolean {
-  return bytes.subarray(0, 8192).includes(0);
+/**
+ * One file's size, line count and type at one version, the head when `at`
+ * is null, from the record stored when it was uploaded, without opening the
+ * file. Signed and refused exactly as `readFile` is: a path the viewer may
+ * not read, one the grant leaves out and one the version does not hold all
+ * get the shared 404.
+ */
+export async function readFacts(
+  open: OpenRepo,
+  path: string,
+  at: number | null = null
+): Promise<FileFacts> {
+  if (!isPath(path)) throw notFound();
+  const signed = await open.sign([path]);
+  const tenant = tenantOf(hubEnv(), open.orgId);
+  return value(
+    open,
+    at === null
+      ? await tenant.facts(signed, VIEW, path)
+      : await tenant.facts(signed, VIEW, path, at)
+  );
 }
 
 /** Whether a string is a relative path the authority accepts. */
@@ -262,39 +278,91 @@ export async function listVersions(open: OpenRepo): Promise<VersionSummary[]> {
     .reverse();
 }
 
-export interface ChangedFile {
+export interface ChangedPath {
   readonly path: string;
   readonly kind: 'added' | 'deleted' | 'modified';
-  readonly before: string | null;
-  readonly after: string | null;
-  readonly binary: boolean;
-  // Past the bytes one page may load (READ_AT_BUDGET); shown without text.
-  readonly tooLarge: boolean;
-}
-
-export interface ChangePage {
-  readonly version: number;
-  readonly files: {
-    readonly path: string;
-    readonly kind: ChangedFile['kind'];
-  }[];
-  readonly hidden: number;
-  readonly page: number;
-  readonly pages: number;
-  readonly texts: ChangedFile[];
 }
 
 /**
- * What one version changed against the version before it: every changed path
- * the viewer may read with its kind, a count of the ones they may not, and
- * the before and after text of one page of files. Each page of text is
- * authorized for exactly the paths on it.
+ * One part of a change: the index in `files` of its first file and how many
+ * files it holds. The browser checks a part it reads against it, so a part
+ * cut short or a change that moved on since the page loaded shows as an
+ * error, never as files silently missing or doubled.
  */
-export async function loadChange(
-  open: OpenRepo,
-  versionText: string,
-  page = 0
-): Promise<ChangePage> {
+export interface PartRange {
+  readonly start: number;
+  readonly count: number;
+}
+
+/**
+ * What the change page carries: every changed path the viewer may read with
+ * its kind, a count of the ones they may not, and the parts the patches
+ * come in. No file text.
+ */
+export interface ChangePage {
+  readonly version: number;
+  readonly files: ChangedPath[];
+  readonly hidden: number;
+  readonly parts: PartRange[];
+}
+
+/** The most bytes of patch text the first part holds, so it arrives fast. */
+export const FIRST_PART_BYTES = 256 * 1024;
+/** The most bytes of patch text any later part holds. */
+export const PART_BYTES = 16 * 1024 * 1024;
+/**
+ * The most files one part holds, whatever their size: a part is signed for
+ * each of its paths, and an action may name at most 10,000.
+ */
+export const PART_FILES = 1_000;
+// A file with no stored patch, as in a repository migrated before patches,
+// takes a fiftieth of its part, so such a change is served 50 files at a
+// time as its pages were.
+const FALLBACK_SHARE = 50;
+
+/**
+ * The parts of a change, from the bytes of patch text each file serves
+ * (null where no patch is stored). Parts hold whole files in order: the
+ * first up to FIRST_PART_BYTES, each later one up to PART_BYTES, and at most
+ * PART_FILES files. A file larger than its part's bound goes in a part by
+ * itself.
+ */
+export function cutParts(sizes: readonly (number | null)[]): PartRange[] {
+  const starts: number[] = [];
+  // How full the open part is, in units of its bound over FALLBACK_SHARE,
+  // so a stored size and a fallback file add up in whole numbers.
+  let used = 0;
+  let files = 0;
+  const bound = (part: number) =>
+    (part === 0 ? FIRST_PART_BYTES : PART_BYTES) * FALLBACK_SHARE;
+  const cost = (size: number | null, part: number) =>
+    size === null ? bound(part) / FALLBACK_SHARE : size * FALLBACK_SHARE;
+  for (const [i, size] of sizes.entries()) {
+    const open = starts.length - 1;
+    if (
+      open < 0 ||
+      (files > 0 &&
+        (used + cost(size, open) > bound(open) || files >= PART_FILES))
+    ) {
+      starts.push(i);
+      used = 0;
+      files = 0;
+    }
+    used += cost(size, starts.length - 1);
+    files += 1;
+  }
+  return starts.map((start, i) => ({
+    start,
+    count: (starts[i + 1] ?? sizes.length) - start,
+  }));
+}
+
+// A version's readable changed paths, the count of hidden ones, and its
+// parts, cut from the stored patch sizes. The changes and the sizes are
+// each signed over everything the viewer may read, less what their grant
+// leaves out, so a path it leaves out is only counted in `hidden` and never
+// named or sized.
+async function changeParts(open: OpenRepo, versionText: string) {
   if (!/^[1-9][0-9]{0,8}$/.test(versionText)) throw notFound();
   const version = Number(versionText);
   const tenant = tenantOf(hubEnv(), open.orgId);
@@ -302,70 +370,77 @@ export async function loadChange(
     open,
     await tenant.changes(await overAll(open), VIEW, version)
   );
-  const files = changes.changed.map((c) => ({
+  const files: ChangedPath[] = changes.changed.map((c) => ({
     path: c.path,
     kind:
-      c.before === null
-        ? ('added' as const)
-        : c.after === null
-          ? ('deleted' as const)
-          : ('modified' as const),
-    before: c.before,
-    after: c.after,
+      c.before === null ? 'added' : c.after === null ? 'deleted' : 'modified',
   }));
-  const pages = Math.max(1, Math.ceil(files.length / CHANGE_PAGE));
-  if (!Number.isSafeInteger(page) || page < 0 || page >= pages)
-    throw notFound();
-  const slice = files.slice(page * CHANGE_PAGE, (page + 1) * CHANGE_PAGE);
-  const texts: ChangedFile[] = [];
-  if (slice.length > 0) {
-    const tooLarge = new Set<string>();
-    const read = async (at: number, wanted: string[]) => {
-      const found = new Map<string, Uint8Array>();
-      if (wanted.length === 0) return found;
-      const files = value(
-        open,
-        await tenant.readAt(await open.sign(wanted), VIEW, at, wanted)
-      );
-      for (const r of files) {
-        if (r.bytes === null) tooLarge.add(r.path);
-        else found.set(r.path, new Uint8Array(r.bytes));
-      }
-      return found;
-    };
-    const before = await read(
-      version - 1,
-      slice.filter((f) => f.before !== null).map((f) => f.path)
-    );
-    const after = await read(
-      version,
-      slice.filter((f) => f.after !== null).map((f) => f.path)
-    );
-    const decoder = new TextDecoder();
-    for (const f of slice) {
-      const large = tooLarge.has(f.path);
-      const b = large ? undefined : before.get(f.path);
-      const a = large ? undefined : after.get(f.path);
-      const binary =
-        (b !== undefined && isBinary(b)) || (a !== undefined && isBinary(a));
-      texts.push({
-        path: f.path,
-        kind: f.kind,
-        binary,
-        tooLarge: large,
-        before: b === undefined || binary ? null : decoder.decode(b),
-        after: a === undefined || binary ? null : decoder.decode(a),
-      });
-    }
-  }
+  const sizes =
+    files.length === 0
+      ? []
+      : value(
+          open,
+          await tenant.patchSizes(
+            await overAll(open),
+            VIEW,
+            version,
+            files.map((f) => f.path)
+          )
+        );
   return {
+    tenant,
     version,
-    files: files.map((f) => ({ path: f.path, kind: f.kind })),
+    files,
     hidden: changes.hidden,
-    page,
-    pages,
-    texts,
+    parts: cutParts(sizes),
   };
+}
+
+/**
+ * What one version changed against the version before it: every changed path
+ * the viewer may read with its kind, a count of the ones they may not, and
+ * the parts its patches come in (`changePart`).
+ */
+export async function loadChange(
+  open: OpenRepo,
+  versionText: string
+): Promise<ChangePage> {
+  const { version, files, hidden, parts } = await changeParts(
+    open,
+    versionText
+  );
+  return { version, files, hidden, parts };
+}
+
+/**
+ * One part of a change as NDJSON bytes, streamed from the tenant object: one
+ * line `{"path","kind","binary","patch"}` per file of the part, in order.
+ * `patch` is the file's patch text, or null for a binary file, a whole
+ * patch whose two sides pass 8 MiB together, or, on a version without
+ * stored patches, a file past the read budget. The part is
+ * signed for exactly its own paths. A part past the last is the shared 404.
+ * A part whose first file the tenant object cannot read is refused with the
+ * same 404 before any byte is sent; a failure after that ends the stream
+ * with an error, and the page finds the part short of its count.
+ */
+export async function changePart(
+  open: OpenRepo,
+  versionText: string,
+  part: number
+): Promise<ReadableStream<Uint8Array>> {
+  const { tenant, version, files, parts } = await changeParts(
+    open,
+    versionText
+  );
+  const range = parts[part];
+  if (range === undefined) throw notFound();
+  const paths = files
+    .slice(range.start, range.start + range.count)
+    .map((f) => f.path);
+  return value(
+    open,
+    await tenant.changePart(await open.sign(paths), VIEW, version)
+  );
 }
 
 /**

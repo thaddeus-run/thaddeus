@@ -6,12 +6,12 @@ import { listLinkedKeys, pendingLink } from './link';
 import { listMembers, myOrganizations, orgSettings } from './orgs';
 import {
   INLINE_TEXT,
-  isBinary,
   listTree,
   listVersions,
   loadChange,
   openRepo,
   pinnedVersion,
+  readFacts,
   readFile,
   repoSettings,
   type Viewer,
@@ -152,8 +152,9 @@ async function asReader<T>(
  * The tree of one version and, when a file is open, that file: its text
  * when it is small enough to send with the page, otherwise only its size,
  * and the browser loads it from the raw route. `at` pins a version; without
- * it the page shows the head. The file is read at the version the tree came
- * from, so the two always agree.
+ * it the page shows the head. The file's size and type come from the facts
+ * stored at upload, read at the version the tree came from, so the two
+ * always agree and only a file sent with the page is opened here.
  */
 export const getTreePage = createServerFn({ method: 'GET' })
   .validator(
@@ -174,24 +175,29 @@ export const getTreePage = createServerFn({ method: 'GET' })
           paths,
         };
         if (data.path === '') return { ...shown, file: null };
-        if (!paths.includes(data.path)) {
+        const entry = tree.entries.find((e) => e.path === data.path);
+        if (entry === undefined) {
           // A directory shows the tree; anything else is the shared 404.
           if (paths.some((p) => p.startsWith(`${data.path}/`)))
             return { ...shown, file: null };
           throw new HubError(404, 'not_found', 'not found');
         }
-        const bytes = await readFile(open, data.path, tree.version);
-        const binary = isBinary(bytes);
+        const facts = await readFacts(open, data.path, tree.version);
+        const inline = !facts.binary && facts.size <= INLINE_TEXT;
         return {
           ...shown,
           file: {
             path: data.path,
-            size: bytes.byteLength,
-            binary,
-            text:
-              binary || bytes.byteLength > INLINE_TEXT
-                ? null
-                : new TextDecoder().decode(bytes),
+            // Names these bytes: a new version of the path gets a new id.
+            contentId: entry.contentId,
+            size: facts.size,
+            lines: facts.lines,
+            binary: facts.binary,
+            text: inline
+              ? new TextDecoder().decode(
+                  await readFile(open, data.path, tree.version)
+                )
+              : null,
           },
         };
       },
@@ -223,7 +229,10 @@ export const getVersions = createServerFn({ method: 'GET' })
     )
   );
 
-/** One version's changes and the first page of their text. */
+/**
+ * One version's changed paths, the count of hidden ones and how many parts
+ * its patches come in. The browser reads the parts from the change route.
+ */
 export const getChange = createServerFn({ method: 'GET' })
   .validator((input: { org: string; repo: string; version: string }) => input)
   .handler(async ({ data }) =>
@@ -232,7 +241,7 @@ export const getChange = createServerFn({ method: 'GET' })
         const open = await openRepo(viewer, data.org, data.repo);
         return {
           public: open.public,
-          ...(await loadChange(open, data.version, 0)),
+          ...(await loadChange(open, data.version)),
         };
       },
       (handle) =>

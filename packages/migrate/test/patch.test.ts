@@ -7,6 +7,7 @@ import { applyPatch } from 'diff';
 
 import {
   changedPaths,
+  type FileChange,
   type FilePatch,
   Migrator,
   PATCH_BYTES,
@@ -45,6 +46,9 @@ import {
 // `n` lines, "line 1" to "line n", each ending in a newline.
 const lines = (n: number): string =>
   Array.from({ length: n }, (_, i) => `line ${i + 1}\n`).join('');
+
+// The bytes git's "\ No newline at end of file" marker adds after a side.
+const MARKER = '\n\\ No newline at end of file\n'.length;
 
 // The text a patch turns `before` into, as jsdiff applies it.
 function applied(before: string, patch: FilePatch): string | false {
@@ -334,6 +338,80 @@ describe('patchFor', () => {
     }
   });
 
+  test('wholeFilePatch writes the text it wrote when it built a string per line', () => {
+    // The way wholeFilePatch wrote a side before: decode it, then each line
+    // with its sign on its own, and git's marker after a last line with no
+    // newline.
+    const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+    const lineByLine = (sign: string, side: Uint8Array | null) => {
+      const text = side === null ? '' : decoder.decode(side);
+      const out: string[] = [];
+      let start = 0;
+      while (start < text.length) {
+        const end = text.indexOf('\n', start);
+        if (end < 0) {
+          out.push(
+            `${sign}${text.slice(start)}\n\\ No newline at end of file\n`
+          );
+          break;
+        }
+        out.push(sign + text.slice(start, end + 1));
+        start = end + 1;
+      }
+      return { text: out.join(''), lines: out.length };
+    };
+    const range = (count: number) =>
+      `${count === 0 ? 0 : 1}${count === 1 ? '' : `,${count}`}`;
+    const before = (
+      path: string,
+      a: Uint8Array | null,
+      b: Uint8Array | null
+    ) => {
+      const minus = lineByLine('-', a);
+      const plus = lineByLine('+', b);
+      const head = `diff --git a/${path} b/${path}\n`;
+      if (minus.lines === 0 && plus.lines === 0) return head;
+      return `${head}--- ${a === null ? '/dev/null' : `a/${path}`}\n+++ ${b === null ? '/dev/null' : `b/${path}`}\n@@ -${range(minus.lines)} +${range(plus.lines)} @@\n${minus.text}${plus.text}`;
+    };
+    const bytes = (...parts: (string | number[])[]) =>
+      new Uint8Array(
+        parts.flatMap((p) =>
+          typeof p === 'string' ? [...new TextEncoder().encode(p)] : p
+        )
+      );
+    const sides: Uint8Array[] = [
+      bytes(''),
+      bytes('\n'),
+      bytes('\n\n'),
+      bytes('one line'),
+      bytes('a\nb\n'),
+      bytes('a\nb'),
+      bytes('crlf\r\nlone\rcr\r\n'),
+      bytes('sep line para\n'),
+      bytes('ü é 😀 中文\n末尾'),
+      bytes('﻿bom first\n'),
+      // Not UTF-8: a sequence cut short by a newline, one cut short at the
+      // end, a stray continuation byte and a byte that never starts one.
+      bytes('a', [0xe2, 0x82], '\nb\n'),
+      bytes('a\n', [0xe2, 0x82]),
+      bytes([0x80], 'x\n', [0xff], '\n'),
+      bytes(lines(1_000)),
+    ];
+    for (const a of sides) {
+      for (const b of sides) {
+        expect(wholeFilePatch('m.txt', 'modified', a, b)).toBe(
+          before('m.txt', a, b)
+        );
+      }
+      expect(wholeFilePatch('n.txt', 'added', null, a)).toBe(
+        before('n.txt', null, a)
+      );
+      expect(wholeFilePatch('d.txt', 'deleted', a, null)).toBe(
+        before('d.txt', a, null)
+      );
+    }
+  });
+
   test('the patch limits are the numbers the hub bounds requests with', () => {
     expect(PATCH_MAX_EDIT_LENGTH).toBe(4_000);
     expect(PATCH_EDIT_BUDGET).toBe(200_000_000);
@@ -493,6 +571,12 @@ async function expectStoredPatches(
         version.version,
         paths
       );
+      const sizes = await s.migrator.patchSizes(
+        st.read,
+        view.view,
+        version.version,
+        paths
+      );
       for (const [i, path] of paths.entries()) {
         const old = await side(before, path);
         const now = await side(version.entries, path);
@@ -502,6 +586,17 @@ async function expectStoredPatches(
           ? wholeFilePatch(path, patch.kind, old, now)
           : patch.text;
         expect(served).toBe(patchFor(path, old, now).text);
+        // The stored size is the text's, or for a whole patch at most git's
+        // marker on each side over it: the facts do not say whether a file
+        // ends with a newline.
+        const bytes = Buffer.byteLength(served ?? '', 'utf8');
+        const size = sizes[i] as number;
+        if (patch.whole) {
+          expect(size).toBeGreaterThanOrEqual(bytes);
+          expect(size).toBeLessThanOrEqual(bytes + 2 * MARKER);
+        } else {
+          expect(size).toBe(bytes);
+        }
         forms[patch.binary ? 'binary' : patch.whole ? 'whole' : 'text'] += 1;
       }
       before = version.entries;
@@ -974,6 +1069,108 @@ describe('reading stored patches', () => {
     ).toContain('+five\n');
   });
 
+  test('seedPatches refuses on a migrator made without testHooks', async () => {
+    const { s, st } = await migrated();
+    const writes = await audited(s, 'plaintext.write');
+    await refused(
+      s.migrator.seedPatches(
+        st.edit,
+        'main',
+        2,
+        { offset: 0, limit: 1 },
+        () => ({
+          before: utf8(lines(3)),
+          after: utf8(lines(4)),
+        })
+      ),
+      'scope_denied'
+    );
+    expect(await audited(s, 'plaintext.write')).toBe(writes);
+  });
+
+  test('seedPatches replaces a slice of stored patches with storedPatchFor of the given sides, sealed through custody', async () => {
+    const { s, st } = await migrated();
+    const seeding = new Migrator({
+      authority: s.authority,
+      custody: s.custody,
+      backend: s.backend,
+      testHooks: true,
+    });
+    // Main 2 changed docs/guide.md, img/logo.png and src/lib.rs (added).
+    const paths = ['docs/guide.md', 'img/logo.png', 'src/lib.rs'];
+    const rewrite = (n: number) => (change: FileChange) => ({
+      before: change.before === null ? null : utf8(lines(n)),
+      after: change.after === null ? null : utf8(lines(n).replaceAll('l', 'L')),
+    });
+    const before = await s.migrator.patchesAt(st.read, 'main', 2, paths);
+    const writes = await audited(s, 'plaintext.write');
+    await refused(
+      seeding.seedPatches(
+        st.read,
+        'main',
+        2,
+        { offset: 0, limit: 1 },
+        rewrite(3)
+      ),
+      'scope_denied'
+    );
+    // Patches a real one of that size would store whole are refused, before
+    // anything is sealed: src/lib.rs is added, and a rewrite of 2,100 lines
+    // needs 4,200 edits, past PATCH_MAX_EDIT_LENGTH.
+    await refused(
+      seeding.seedPatches(
+        st.edit,
+        'main',
+        2,
+        { offset: 1, limit: 2 },
+        rewrite(3)
+      ),
+      'malformed'
+    );
+    await refused(
+      seeding.seedPatches(
+        st.edit,
+        'main',
+        2,
+        { offset: 0, limit: 1 },
+        rewrite(2_100)
+      ),
+      'malformed'
+    );
+    expect(await audited(s, 'plaintext.write')).toBe(writes);
+    expect(await s.migrator.patchesAt(st.read, 'main', 2, paths)).toEqual(
+      before
+    );
+
+    expect(
+      await seeding.seedPatches(
+        st.edit,
+        'main',
+        2,
+        { offset: 0, limit: 2 },
+        rewrite(3)
+      )
+    ).toEqual({ seeded: 2, total: 3 });
+    expect(await audited(s, 'plaintext.write')).toBe(writes + 2);
+    const stored = await s.migrator.patchesAt(st.read, 'main', 2, paths);
+    const sizes = await s.migrator.patchSizes(st.read, 'main', 2, paths);
+    const expected = paths.slice(0, 2).map((path) => {
+      const { before: old, after: now } = rewrite(3)({
+        path,
+        before: 'x',
+        after: 'x',
+      });
+      return storedPatchFor(path, old, now);
+    });
+    expect(stored.slice(0, 2)).toEqual(expected);
+    expect(expected.every((p) => !p.whole && p.text !== null)).toBe(true);
+    expect(sizes.slice(0, 2)).toEqual(
+      expected.map((p) => Buffer.byteLength(p.text ?? '', 'utf8'))
+    );
+    // After the slice, the patch the migration built stays.
+    expect(stored[2]).toEqual(before[2]);
+  });
+
   test('a patch sealed for another revision of the version is not served', async () => {
     // Two migrations into acme/web on one service. The first, from
     // acme/one, builds its patches and is rolled back before cutover; the
@@ -1066,5 +1263,62 @@ describe('reading stored patches', () => {
     expect(
       text(await s.migrator.readAt(st.read, 'main', 3, 'src/main.rs'))
     ).toBe('fn main() { run(); }\n');
+  });
+
+  test('patchSizes answers from small records, opens nothing and refuses a path outside the grant', async () => {
+    const { owner, s } = await migrated();
+    const narrow = await readOnly(s, owner, ['src/**']);
+    const reads = await audited(s, 'plaintext.read');
+    // src/main.rs changed with stored text in main 3; src/lib.rs did not
+    // change there.
+    expect(
+      await s.migrator.patchSizes(narrow, 'main', 3, [
+        'src/main.rs',
+        'src/lib.rs',
+      ])
+    ).toEqual([
+      Buffer.byteLength(
+        'diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-fn main() {}\n+fn main() { run(); }\n'
+      ),
+      null,
+    ]);
+    for (const paths of [
+      ['src/main.rs', 'README.md'],
+      ['README.md'],
+      ['docs/never-there.md'],
+    ]) {
+      await refused(
+        s.migrator.patchSizes(narrow, 'main', 3, paths),
+        'scope_denied'
+      );
+    }
+    await refused(
+      s.migrator.patchSizes(narrow, 'main', 9, []),
+      'not_in_evidence'
+    );
+    expect(await audited(s, 'plaintext.read')).toBe(reads);
+  });
+
+  test('patchSizes answers null without a size record or for one of another revision', async () => {
+    const { s, st } = await migrated();
+    const sizeKey = (path: string) =>
+      patchKey('main', 2, path).replace('/patch/', '/patch-size/');
+    const guide = await s.backend.get(sizeKey('docs/guide.md'));
+    if (guide === undefined) throw new Error('size record missing');
+    // One left from an earlier consent's history names other revisions.
+    const record = decodeRecord(guide) as Record<string, unknown>;
+    await s.backend.put(
+      sizeKey('docs/guide.md'),
+      encodeRecord({ ...record, previous: 'another' })
+    );
+    // A patch built before size records were stored has none.
+    await s.backend.delete(sizeKey('src/lib.rs'));
+    expect(
+      await s.migrator.patchSizes(st.read, 'main', 2, [
+        'docs/guide.md',
+        'src/lib.rs',
+        'img/logo.png',
+      ])
+    ).toEqual([null, null, 0]);
   });
 });

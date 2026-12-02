@@ -73,7 +73,7 @@ const RETIRED_STEPS = new Set(['begin', 'put']);
 // sent up to 64 MiB.
 const RETIRED_BODY_LIMIT = 64 * 1024 * 1024;
 export const CLI_TOO_OLD =
-  'This hub needs thaddeus 0.1.13-alpha or newer to migrate. Update thaddeus and run the command again.';
+  'This hub needs a newer thaddeus to migrate: the latest nightly, or 0.1.13-alpha or newer. Update thaddeus and run the command again.';
 
 // How a refusal from the tenant answers a machine.
 function statusFor(code: string): number {

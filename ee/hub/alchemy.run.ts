@@ -95,61 +95,78 @@ export default Alchemy.Stack(
       originConnectionLimit: 5,
       dev: { ...db, sslmode: 'disable' },
     });
-    const website = yield* Cloudflare.Website.Vite('Website', {
-      main: 'src/worker.ts',
-      compatibility: { flags: ['nodejs_compat'] },
-      // A hostname belongs to one Worker, so only prod takes the domain.
-      domain: prod ? { name: PROD_DOMAIN } : undefined,
-      env: {
-        TENANT: Cloudflare.DurableObject<TenantObject>('TenantObject'),
-        RATE_LIMITER: Cloudflare.DurableObject<RateLimiter>('RateLimiter'),
-        CONTENT: content,
-        DB: database,
-        // Test hook routes exist only on stages whose name starts with test.
-        HUB_TEST_HOOKS: stage.startsWith('test') ? '1' : '0',
-        // The sign-in limit is on everywhere but test stages, whose tests
-        // sign in many times from one address and opt in with HUB_RATE_LIMIT.
-        HUB_RATE_LIMIT: stage.startsWith('test')
-          ? (env.HUB_RATE_LIMIT ?? '0')
-          : '1',
-        ...(prod
-          ? { HUB_ORIGIN: `https://${PROD_DOMAIN}` }
-          : plain('HUB_ORIGIN')),
-        // Development keys as hex: the service signing seed and the root key.
-        ...secret('HUB_SERVICE_SEED'),
-        ...secret('HUB_ROOT_KEY'),
-        // Deployed keys in AWS KMS, used with the restricted runtime user.
-        ...plain('HUB_SERVICE_KMS_KEY_ARN'),
-        ...plain('HUB_ROOT_KMS_KEY_ARN'),
-        ...secret('HUB_AWS_ACCESS_KEY_ID'),
-        ...secret('HUB_AWS_SECRET_ACCESS_KEY'),
-        ...secret('HUB_AUTH_SECRET'),
-        ...secret('HUB_GITHUB_CLIENT_SECRET'),
-        ...secret('HUB_RESEND_API_KEY'),
-        ...plain('HUB_ALLOWED_EMAILS'),
-        ...plain('HUB_GITHUB_CLIENT_ID'),
-        ...plain('HUB_EMAIL_FROM'),
-        ...plain('HUB_LINK_START_LIMIT'),
-        // Limits shared by every isolate of the deployed Worker, on top of
-        // the in-memory counters that cover one isolate (src/server/link.ts).
-        ...(prod
-          ? {
-              LINK_START_LIMITER: Cloudflare.RateLimit('LINK_START_LIMITER', {
-                namespaceId: 4701,
-                simple: { limit: 10, period: 60 },
-              }),
-              LINK_APPROVE_LIMITER: Cloudflare.RateLimit(
-                'LINK_APPROVE_LIMITER',
-                { namespaceId: 4702, simple: { limit: 20, period: 60 } }
-              ),
-            }
-          : {}),
-      },
-      dev: {
-        port: Number(env.HUB_DEV_PORT ?? '1337'),
-        strictPort: env.HUB_DEV_PORT !== undefined,
-      },
-    });
+    const bindings = {
+      TENANT: Cloudflare.DurableObject<TenantObject>('TenantObject'),
+      RATE_LIMITER: Cloudflare.DurableObject<RateLimiter>('RateLimiter'),
+      CONTENT: content,
+      DB: database,
+      // Test hook routes exist only on stages whose name starts with test.
+      HUB_TEST_HOOKS: stage.startsWith('test') ? '1' : '0',
+      // The sign-in limit is on everywhere but test stages, whose tests
+      // sign in many times from one address and opt in with HUB_RATE_LIMIT.
+      HUB_RATE_LIMIT: stage.startsWith('test')
+        ? (env.HUB_RATE_LIMIT ?? '0')
+        : '1',
+      ...(prod
+        ? { HUB_ORIGIN: `https://${PROD_DOMAIN}` }
+        : plain('HUB_ORIGIN')),
+      // Development keys as hex: the service signing seed and the root key.
+      ...secret('HUB_SERVICE_SEED'),
+      ...secret('HUB_ROOT_KEY'),
+      // Deployed keys in AWS KMS, used with the restricted runtime user.
+      ...plain('HUB_SERVICE_KMS_KEY_ARN'),
+      ...plain('HUB_ROOT_KMS_KEY_ARN'),
+      ...secret('HUB_AWS_ACCESS_KEY_ID'),
+      ...secret('HUB_AWS_SECRET_ACCESS_KEY'),
+      ...secret('HUB_AUTH_SECRET'),
+      ...secret('HUB_GITHUB_CLIENT_SECRET'),
+      ...secret('HUB_RESEND_API_KEY'),
+      ...plain('HUB_ALLOWED_EMAILS'),
+      ...plain('HUB_GITHUB_CLIENT_ID'),
+      ...plain('HUB_EMAIL_FROM'),
+      ...plain('HUB_LINK_START_LIMIT'),
+      // Limits shared by every isolate of the deployed Worker, on top of
+      // the in-memory counters that cover one isolate (src/server/link.ts).
+      ...(prod
+        ? {
+            LINK_START_LIMITER: Cloudflare.RateLimit('LINK_START_LIMITER', {
+              namespaceId: 4701,
+              simple: { limit: 10, period: 60 },
+            }),
+            LINK_APPROVE_LIMITER: Cloudflare.RateLimit('LINK_APPROVE_LIMITER', {
+              namespaceId: 4702,
+              simple: { limit: 20, period: 60 },
+            }),
+          }
+        : {}),
+    };
+    const dev = {
+      port: Number(env.HUB_DEV_PORT ?? '1337'),
+      strictPort: env.HUB_DEV_PORT !== undefined,
+    };
+    // HUB_SERVE_BUILD=1 serves the production build in dist/, which
+    // test/support/prod.ts writes first, instead of building from src/:
+    // workerd runs dist/server unchanged and serves dist/client as the
+    // assets. Under `alchemy dev` that replaces Vite's development build, so
+    // performance runs measure what a deploy ships. Never used for prod.
+    const website =
+      env.HUB_SERVE_BUILD === '1' && !prod
+        ? yield* Cloudflare.Worker('Website', {
+            main: 'dist/server/index.js',
+            bundle: false,
+            assets: 'dist/client',
+            compatibility: { flags: ['nodejs_compat'] },
+            env: bindings,
+            dev,
+          })
+        : yield* Cloudflare.Website.Vite('Website', {
+            main: 'src/worker.ts',
+            compatibility: { flags: ['nodejs_compat'] },
+            // A hostname belongs to one Worker, so only prod takes the domain.
+            domain: prod ? { name: PROD_DOMAIN } : undefined,
+            env: bindings,
+            dev,
+          });
     return { url: website.url.as<string>() };
   })
 );

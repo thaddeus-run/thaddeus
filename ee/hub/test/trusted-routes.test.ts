@@ -254,7 +254,7 @@ describe('signed migration routes', () => {
     // What thaddeus 0.1.12-alpha sends: the whole evidence in one begin,
     // then one file per put.
     const message =
-      'This hub needs thaddeus 0.1.13-alpha or newer to migrate. Update thaddeus and run the command again.';
+      'This hub needs a newer thaddeus to migrate: the latest nightly, or 0.1.13-alpha or newer. Update thaddeus and run the command again.';
     const hub = new HubClient(dev.base, aliceKey);
     const service = await hub.prepare(at('old'), {
       server: source.url,

@@ -3,9 +3,11 @@ import { createFileRoute } from '@tanstack/react-router';
 import { openRepo, pinnedVersion, readFile } from '@/server/repo';
 import { withViewer } from '@/server/session';
 
-// One file's bytes, at the head or at the version `?at=` names. Never sent
-// with a text or HTML content type and always as an attachment, so a
-// repository file cannot run as a page on this origin.
+// One file's bytes, at the head or at the version `?at=` names. The file
+// page reads a large file at its version here, and the change page reads
+// both versions of a file to expand a diff's context. Never sent with a
+// text or HTML content type and always as an attachment, so a repository
+// file cannot run as a page on this origin.
 export const Route = createFileRoute('/api/raw/$org/$repo/$')({
   server: {
     handlers: {

@@ -57,7 +57,15 @@ files and `/:org/:repo/changes` for versions, and the web API is `/api/tree`,
   version: its tree, a file as it was, a file deleted since. Without it they
   read the newest version. A version the repository does not have is the
   shared 404. The tree starts with every folder closed, except the ones that
-  lead to the open file.
+  lead to the open file. A file too large to travel with the page is sized from
+  the facts stored at upload and downloaded from `/api/raw` at the page's
+  version.
+- **Changes.** `/api/changes/:org/:repo/:version` answers the changed paths the
+  viewer may read, how many are hidden and the parts their patches come in;
+  `?part=n` streams one part as NDJSON, signed for exactly its own paths.
+  Expanding a diff's context reads both versions of that file from `/api/raw`
+  with `?at=`. The file and change pages highlight in a pool of workers that
+  only those two pages start.
 - **Grants and exclusions.** A member reads what their read grants on the
   repository name. On the members page, `/:org/settings/members`, an admin gives
   each grant its paths (`**`, `dir/**` or one file) and, under "except", the
@@ -146,11 +154,13 @@ evidence the hub does not have yet, uploads only what `missing` lists, and
 instead when the source has moved, when the saved one has less than an hour
 left, or when the hub's pending migration is under another consent.
 
-thaddeus 0.1.12-alpha and older migrate with the steps `begin` and `put`. The
-hub answers both with 410 and the code `cli_too_old`: "This hub needs thaddeus
-0.1.13-alpha or newer to migrate. Update thaddeus and run the command again." It
-reads their body first, up to 64 MiB and not the 32 MiB cap above, so an old CLI
-still sending a large `begin` gets that answer and not a closed connection.
+thaddeus 0.1.12-alpha and older migrate with the steps `begin` and `put`, and so
+do nightlies built before the new steps, such as 0.1.13-nightly.20261202.139.
+The hub answers both steps with 410 and the code `cli_too_old`: "This hub needs
+a newer thaddeus to migrate: the latest nightly, or 0.1.13-alpha or newer.
+Update thaddeus and run the command again." It reads their body first, up to 64
+MiB and not the 32 MiB cap above, so an old CLI still sending a large `begin`
+gets that answer and not a closed connection.
 
 [The scale verification record](../../docs/thadhub-scale-verification.md) has a
 15,000-file migration on the KVM host and what it did not show.
@@ -289,20 +299,21 @@ Stages whose name starts with `test` get `HUB_TEST_HOOKS=1`, which switches on
 routes under `/__test/`. On any other stage those paths are a plain 404, and
 `test/health.test.ts` checks that.
 
-| Hook                                 | Does                                               |
-| ------------------------------------ | -------------------------------------------------- |
-| `/__test/email?to=`                  | The last email sent to an address                  |
-| `/__test/oauth/authorize`            | The fake GitHub's sign-in page (`github-fake`)     |
-| `/__test/tenant/:id/{put,get,evict}` | Raw storage in a tenant object; eviction           |
-| `/__test/ratelimit/evict?k=`         | Evicts the limiter object for one key              |
-| `/__test/ratelimit/reset?k=`         | Forgets the limiter's count for one key            |
-| `/__test/trusted/:id/:method`        | One tenant object method                           |
-| `/__test/backend/:id`                | One storage backend operation                      |
-| `/__test/authorize/:org`             | Signs an action for the browser's session          |
-| `/__test/replay/:id`                 | Uses a stored credential again with a fresh proof  |
-| `/__test/next-tenant-id/:id`         | Gives the next organization created this tenant ID |
-| `/__test/webkey/*`                   | Web key checks next to the root key                |
-| `/__test/link-key`                   | Links a machine key without the device flow        |
-| `/__test/db/roundtrip`               | Writes and reads Postgres through Hyperdrive       |
+| Hook                                 | Does                                                   |
+| ------------------------------------ | ------------------------------------------------------ |
+| `/__test/email?to=`                  | The last email sent to an address                      |
+| `/__test/oauth/authorize`            | The fake GitHub's sign-in page (`github-fake`)         |
+| `/__test/tenant/:id/{put,get,evict}` | Raw storage in a tenant object; eviction               |
+| `/__test/ratelimit/evict?k=`         | Evicts the limiter object for one key                  |
+| `/__test/ratelimit/reset?k=`         | Forgets the limiter's count for one key                |
+| `/__test/trusted/:id/:method`        | One tenant object method                               |
+| `/__test/backend/:id`                | One storage backend operation                          |
+| `/__test/authorize/:org`             | Signs an action for the browser's session              |
+| `/__test/seed-patches/:org`          | Seeds one version's stored patches with generated text |
+| `/__test/replay/:id`                 | Uses a stored credential again with a fresh proof      |
+| `/__test/next-tenant-id/:id`         | Gives the next organization created this tenant ID     |
+| `/__test/webkey/*`                   | Web key checks next to the root key                    |
+| `/__test/link-key`                   | Links a machine key without the device flow            |
+| `/__test/db/roundtrip`               | Writes and reads Postgres through Hyperdrive           |
 
 `:id` is a tenant ID and `:org` a handle.

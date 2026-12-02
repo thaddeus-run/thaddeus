@@ -32,6 +32,9 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
   readonly #sql: SqlStorage;
   readonly #bucket: R2Bucket;
   readonly #tenant: string;
+  // The key of every `get` since `watchReads`, for the /__test/backend
+  // hook; undefined, and nothing noted, unless a test is watching.
+  #reads: string[] | undefined;
 
   constructor(storage: DurableObjectStorage, bucket: R2Bucket, tenant: string) {
     this.#storage = storage;
@@ -77,6 +80,7 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
   }
 
   async get(key: string): Promise<Uint8Array | undefined> {
+    this.#reads?.push(key);
     // A put can replace a large value and delete its R2 object between this
     // read and the R2 fetch, so a missing object means "read the row again".
     for (let attempt = 0; attempt < 5; attempt++) {
@@ -89,6 +93,18 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
       if (object !== null) return new Uint8Array(await object.arrayBuffer());
     }
     throw new Error(`the stored object for ${key} keeps disappearing`);
+  }
+
+  /** Test hook: starts noting the key of every `get`. */
+  watchReads(): void {
+    this.#reads = [];
+  }
+
+  /** Test hook: the keys `get` read since `watchReads`, in order; stops. */
+  takeReads(): string[] {
+    const reads = this.#reads ?? [];
+    this.#reads = undefined;
+    return reads;
   }
 
   async openScan(prefix: string): Promise<BackendScan> {
