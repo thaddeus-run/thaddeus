@@ -92,7 +92,7 @@ done and prints a line each time.
 | `finish`   | Checks how all the records fit together and stores the summary the later steps read.             |
 | `missing`  | Lists at most 5,000 files the hub still lacks.                                                   |
 | `upload`   | Takes at most 200 files and 8 MiB of plaintext, or one file of up to 16 MiB.                     |
-| `patches`  | Builds and seals the patches of at most 200 changed files, and starts no new one after 1 s.      |
+| `patches`  | Builds and seals the patches of at most 200 changed files, stopping once its diff work is spent. |
 | `verify`   | Opens at most 500 stored files or 64 MiB again and checks them. The last one checks the history. |
 | `cutover`  | Refuses if the source moved since it was read, then writes each source version as a head record. |
 
