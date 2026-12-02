@@ -135,8 +135,9 @@ export interface MissingPage {
 /**
  * The most file bytes one part of a change reads from each of its two
  * versions for files that have no stored patch, as pages did before patches
- * were stored. A file that would pass it is sent without its patch, as too
- * large to show.
+ * were stored, and the most bytes the two sides of one stored whole patch
+ * may hold together. A file that would pass it is sent without its patch,
+ * as too large to show.
  */
 export const READ_AT_BUDGET = 8 * 1024 * 1024;
 
@@ -838,8 +839,10 @@ function kindOf(change: FileChange): Kind {
  * `patch` is the file's patch in git's format, or null for a binary file.
  *
  * A file with a stored patch gets it: its stored text, or for a whole patch
- * the text wholeFilePatch builds from both versions, whatever its size. A
- * file without one, as in a repository migrated before patches were built,
+ * the text wholeFilePatch builds from both versions, unless the two sides
+ * together pass READ_AT_BUDGET; that one is sent with patch null and binary
+ * false, too large to show (see wholePatch). A file without a stored patch,
+ * as in a repository migrated before patches were built,
  * gets patchFor of both versions, read under READ_AT_BUDGET per version for
  * the whole part; one that would pass it is sent with patch null and binary
  * false, too large to show. Both sides of a file are opened by the content
@@ -861,6 +864,7 @@ async function* changeLines(
     version,
     files.map((f) => f.path)
   );
+  const sizeOf = new Map(files.map((f, i) => [f.path, sizes[i] ?? null]));
   for (const batch of batches(files, sizes)) {
     const stored = await m.patchesAt(
       a,
@@ -882,7 +886,8 @@ async function* changeLines(
       } else if (patch.binary || !patch.whole) {
         yield* lineOf(patch, patch.binary, patch.text);
       } else {
-        yield* lineOf(patch, false, await wholePatch(m, a, file));
+        const size = sizeOf.get(file.path) ?? null;
+        yield* lineOf(patch, false, await wholePatch(m, a, file, size));
       }
     }
   }
@@ -921,15 +926,36 @@ function batches(
   return out;
 }
 
-// A stored whole patch's text, built from both sides of the file. The two
-// sides are released when it returns, before the text is streamed.
+// A stored whole patch's text, built from both sides of the file, or null
+// when the two sides together pass READ_AT_BUDGET: building it holds both
+// sides and the text at once, which near 16 MiB a side risks the object's
+// 128 MB isolate. `stored` is the patch's size from its patch-size record.
+// A whole patch is both sides and more, so one within the budget has sides
+// within it and is built at once. Any other is checked against the sides'
+// stored facts first, and one they show is over is never opened. A side
+// with no facts, uploaded before they were stored, is opened, and checked
+// before the text is built. The two sides are released when it returns,
+// before the text is streamed.
 async function wholePatch(
   m: Migrator,
   a: Authorization,
-  file: PartFile
-): Promise<string> {
+  file: PartFile,
+  stored: number | null
+): Promise<string | null> {
+  if (stored === null || stored > READ_AT_BUDGET) {
+    const refs = (['before', 'after'] as const).flatMap((which) => {
+      const contentId = file[which];
+      return contentId === null ? [] : [{ path: file.path, contentId }];
+    });
+    const facts = await m.contentFacts(a, refs);
+    const known = facts.reduce((sum, f) => sum + (f?.size ?? 0), 0);
+    if (known > READ_AT_BUDGET) return null;
+  }
   const before = await sideOf(m, a, file, 'before');
+  if ((before?.byteLength ?? 0) > READ_AT_BUDGET) return null;
   const after = await sideOf(m, a, file, 'after');
+  const bytes = (before?.byteLength ?? 0) + (after?.byteLength ?? 0);
+  if (bytes > READ_AT_BUDGET) return null;
   return wholeFilePatch(file.path, file.kind, before, after);
 }
 

@@ -645,9 +645,10 @@ describe('the parts of a change', () => {
     ]);
   }, 300_000);
 
-  test('a 20 MiB patch is alone in its part', async () => {
+  test('a 20 MiB whole patch is alone in its part and too large to show', async () => {
     // 106,000 lines of 100 bytes on each side, rewritten: within PUT_LIMIT,
-    // and a whole patch of both sides, over 20 MiB.
+    // and a whole patch of both sides, over 20 MiB. Its sides pass 8 MiB
+    // together, so the part never opens them.
     const big = (fill: string) => `${fill.repeat(99)}\n`.repeat(106_000);
     expect(big('x').length).toBeLessThanOrEqual(PUT_LIMIT);
     const history: Record<string, string>[] = [
@@ -663,20 +664,81 @@ describe('the parts of a change', () => {
       { start: 1, count: 1 },
       { start: 2, count: 1 },
     ]);
+    await probe(org, { op: 'watchReads' });
     const got = await allParts(alice, 'huge', 2);
-    expect(got.map((lines) => lines.map((l) => l.path))).toEqual([
-      ['a.txt'],
-      ['big.txt'],
-      ['c.txt'],
+    const reads = (await probe(org, { op: 'reads' })) as string[];
+    expect(got).toEqual([
+      [expected('a.txt', 'a1\n', 'a2\n')],
+      [{ path: 'big.txt', kind: 'modified', binary: false, patch: null }],
+      [expected('c.txt', 'c1\n', 'c2\n')],
     ]);
-    const [line] = got[1] ?? [];
-    expect(Buffer.byteLength(line?.patch ?? '')).toBeGreaterThan(20 * MiB);
-    expect(line).toEqual(expected('big.txt', ...sides(history, 2, 'big.txt')));
-    // Pierre reads it back as one hunk of every old and every new line.
+    // Only a.txt's and c.txt's sides were opened, for their diffs at
+    // migration; serving the parts opened no file at all.
+    const bigDir = `/content/${digest('thaddeus.migrate.path', 'big.txt')}/`;
+    expect(reads.filter((k) => k.includes(bigDir))).toEqual([]);
+    expect(reads.filter((k) => k.includes('/content/'))).toEqual([]);
+  }, 300_000);
+
+  test('an added file over 8 MiB shows as too large without being opened, and one of 8 MiB shows its patch', async () => {
+    // READ_AT_BUDGET: the most bytes a whole patch's two sides may hold
+    // together. `n` bytes of 100-byte lines of `fill`, the last one short.
+    const CAP = 8 * MiB;
+    const sized = (fill: string, n: number) => {
+      const lines = `${fill.repeat(99)}\n`.repeat(Math.floor(n / 100));
+      return lines + fill.repeat(n - lines.length);
+    };
+    const history: Record<string, string>[] = [
+      {
+        'a.txt': 'a1\n',
+        'over.txt': sized('o', CAP + 1),
+        'under.txt': sized('u', CAP),
+      },
+    ];
+    await migrateRepo(dev, aliceKey, org, 'cap', history, {
+      maxRequestBodyBytes: 64 * MiB,
+    });
+    // Each large patch is past the first part's 256 KiB, and the two would
+    // pass 16 MiB together, so each is alone in its part.
+    const { parts } = await page(alice, 'cap', 1);
+    expect(parts).toEqual([
+      { start: 0, count: 1 },
+      { start: 1, count: 1 },
+      { start: 2, count: 1 },
+    ]);
+    const dirOf = (path: string) =>
+      `/content/${digest('thaddeus.migrate.path', path)}/`;
+
+    await probe(org, { op: 'watchReads' });
+    const over = await part(alice, 'cap', 1, 1);
+    const overReads = (await probe(org, { op: 'reads' })) as string[];
+    expect(over.status).toBe(200);
+    expect(over.lines).toEqual([
+      { path: 'over.txt', kind: 'added', binary: false, patch: null },
+    ]);
+    // Its stored facts were read, and its content never was.
+    expect(overReads.filter((k) => k.includes('/content-facts/'))).toHaveLength(
+      1
+    );
+    expect(overReads.filter((k) => k.includes(dirOf('over.txt')))).toEqual([]);
+    expect(overReads.filter((k) => k.includes('/content/'))).toEqual([]);
+
+    await probe(org, { op: 'watchReads' });
+    const under = await part(alice, 'cap', 1, 2);
+    const underReads = (await probe(org, { op: 'reads' })) as string[];
+    expect(under.status).toBe(200);
+    const [line] = under.lines;
+    expect(line).toEqual(
+      expected('under.txt', null, history[0]?.['under.txt'])
+    );
+    expect(Buffer.byteLength(line?.patch ?? '')).toBeGreaterThan(CAP);
+    expect(
+      underReads.filter((k) => k.includes(dirOf('under.txt')))
+    ).toHaveLength(1);
+    // Pierre reads it back as one hunk that adds every line.
     const parsed = processFile(line?.patch ?? '', { throwOnError: true });
     expect(parsed?.hunks).toHaveLength(1);
-    expect(parsed?.deletionLines).toHaveLength(106_000);
-    expect(parsed?.additionLines).toHaveLength(106_000);
+    expect(parsed?.additionLines).toHaveLength(Math.ceil(CAP / 100));
+    expect(parsed?.deletionLines).toEqual([]);
   }, 300_000);
 
   test("a part of added and deleted files opens each by its id and reads the version's file list once", async () => {

@@ -345,6 +345,15 @@ They replace the fixed 4,000-edit cap in 4.1.
 - **Each sealed patch names its view, version and revision**, checked when it is
   read. A patch sealed for another revision of that version, left from an
   earlier consent, is treated as absent.
+- **Whole patches over 8 MiB show as too large.** A whole patch whose two sides
+  together pass 8 MiB of file size (`READ_AT_BUDGET`, the old page budget) is
+  served with no patch, as too large to show. The tenant object builds a whole
+  patch's text from both sides, and near 16 MiB a side that risks its 128 MB
+  isolate. The part checks the size from the patch-size record and the sides'
+  stored facts before it opens either side, and never opens a side it already
+  knows is over. `wholeFilePatch` also writes into one buffer now, not a string
+  per line. This replaces the rule in 4.3, and the failure criterion above, that
+  every text file up to 16 MiB shows its patch.
 - **Known limit.** Opening any 16 MiB sealed file in the tenant object costs
   about 75 to 115 MiB (the content record's JSON and base64, and libsodium's
   memory growth). `verify` and the raw file route pay it today, as before this

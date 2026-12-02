@@ -415,8 +415,9 @@ export async function loadChange(
 /**
  * One part of a change as NDJSON bytes, streamed from the tenant object: one
  * line `{"path","kind","binary","patch"}` per file of the part, in order.
- * `patch` is the file's patch text, or null for a binary file or, on a
- * version without stored patches, a file past the read budget. The part is
+ * `patch` is the file's patch text, or null for a binary file, a whole
+ * patch whose two sides pass 8 MiB together, or, on a version without
+ * stored patches, a file past the read budget. The part is
  * signed for exactly its own paths. A part past the last is the shared 404.
  * A part whose first file the tenant object cannot read is refused with the
  * same 404 before any byte is sent; a failure after that ends the stream

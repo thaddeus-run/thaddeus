@@ -197,6 +197,75 @@ describe('reading earlier versions of a migrated repository', () => {
     await refused(s.migrator.readContent(st.read, readme), 'wrong_state');
   });
 
+  test('contentFacts reads the stored facts of each side by its id without opening any content', async () => {
+    const { owner, s, st } = await migrated();
+    const { changed } = await s.migrator.changes(st.read, 'main', 3);
+    const side = (path: string, which: 'before' | 'after') => {
+      const id = changed.find((c) => c.path === path)?.[which];
+      if (id === undefined || id === null) throw new Error(`no ${which} side`);
+      return { path, contentId: id };
+    };
+    const reads: string[] = [];
+    const get = s.backend.get.bind(s.backend);
+    s.backend.get = (key: string) => {
+      reads.push(key);
+      return get(key);
+    };
+    const opened = await audited(s, 'plaintext.read');
+    const readme = side('README.md', 'before');
+    expect(
+      await s.migrator.contentFacts(st.read, [
+        readme,
+        side('src/util.rs', 'after'),
+      ])
+    ).toEqual([
+      { size: 'hello readme'.length, binary: false, lines: 1 },
+      { size: 'pub fn util() {}'.length, binary: false, lines: 1 },
+    ]);
+    expect(await s.migrator.contentFacts(st.read, [])).toEqual([]);
+    // Only the facts records: no content, no file list, nothing opened.
+    expect(reads.filter((k) => k.includes('/content/'))).toEqual([]);
+    expect(reads.filter((k) => k.includes('/revision/'))).toEqual([]);
+    expect(reads.filter((k) => k.includes('/content-facts/'))).toHaveLength(2);
+    expect(await audited(s, 'plaintext.read')).toBe(opened);
+
+    // A file whose facts were never stored, as one uploaded before they
+    // were, has none.
+    const keys = await s.backend.list('trusted/acme/');
+    const factsKey = keys.find(
+      (k) => k.includes('/content-facts/') && k.endsWith(`/${readme.contentId}`)
+    );
+    if (factsKey === undefined) throw new Error('no facts of README.md');
+    const stored = await get(factsKey);
+    await s.backend.delete(factsKey);
+    expect(await s.migrator.contentFacts(st.read, [readme])).toEqual([null]);
+    // Facts stored for another file are refused.
+    if (stored === undefined) throw new Error('no facts record');
+    const util = side('src/util.rs', 'after');
+    await s.backend.put(
+      factsKey,
+      encodeRecord({
+        ...(decodeRecord(stored) as Record<string, unknown>),
+        contentId: util.contentId,
+      })
+    );
+    await refused(
+      s.migrator.contentFacts(st.read, [readme]),
+      'invalid_evidence'
+    );
+
+    // Refused before reading anything, as readContent is.
+    const narrow = await readOnly(s, owner, ['src/**']);
+    await refused(s.migrator.contentFacts(narrow, [readme]), 'scope_denied');
+    await refused(s.migrator.contentFacts(st.edit, [readme]), 'scope_denied');
+    await refused(
+      s.migrator.contentFacts(st.read, [{ path: 'README.md', contentId: 'x' }]),
+      'malformed'
+    );
+    await s.migrator.rollback(st.integrate);
+    await refused(s.migrator.contentFacts(st.read, [util]), 'wrong_state');
+  });
+
   test('changes lists the paths changedPaths reports, with the content id on each side', async () => {
     const { s, st, main } = await migrated();
     const before = main.history[2]?.entries ?? [];

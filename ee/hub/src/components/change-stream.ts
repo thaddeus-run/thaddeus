@@ -8,8 +8,9 @@ import { type CodeViewItem, processFile } from '@pierre/diffs';
 
 /**
  * One line of a change part: a file's patch in git's format, or null for a
- * binary file and, on a version without stored patches, for a file too large
- * to show.
+ * binary file and for a file too large to show: a whole patch whose two
+ * sides pass 8 MiB together, or on a version without stored patches a file
+ * past the part's read budget.
  */
 export interface ChangedFile {
   readonly path: string;
@@ -632,7 +633,8 @@ function noteItem(path: string, note: string): CodeViewItem<undefined> {
  * What CodeView shows for one line of a part: the file's patch as a partial
  * diff, parsed by `parse` (Pierre's processFile), whose context can be
  * expanded; or a one-line note for a binary file, a file too large to show
- * (only on a version migrated without stored patches), or a patch the
+ * (an added, deleted or rewritten file whose sides pass 8 MiB together, or a
+ * file on a version migrated without stored patches), or a patch the
  * parser rejects or throws on. It never throws, so one bad patch cannot
  * stop its part. `keyBase` names the change in the pool's cache keys.
  */

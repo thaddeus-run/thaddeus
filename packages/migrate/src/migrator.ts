@@ -1451,6 +1451,50 @@ export class Migrator {
   }
 
   /**
+   * The facts `putMany` stored for each of `files`, by path and the content
+   * id a caller already holds, as `readContent` takes them, in the order
+   * asked: size, whether binary and line count, from each file's facts
+   * record, without opening any content. A change part checks a whole
+   * patch's size this way before it opens either side. Null where no facts
+   * were stored, as for a file uploaded before they were. Refuses as
+   * `readContent` does, before reading anything, and a facts record that
+   * names another file as `invalid_evidence`. Take the ids from a verified
+   * tree, as for `readContent`.
+   */
+  async contentFacts(
+    authorization: Authorization,
+    files: readonly FileRef[]
+  ): Promise<(FileFacts | null)[]> {
+    const { tenant, repo } = this.#target(authorization, 'read', false);
+    if (
+      !Array.isArray(files) ||
+      files.some(
+        (file) =>
+          !isRecord(file) ||
+          typeof file.path !== 'string' ||
+          typeof file.contentId !== 'string' ||
+          !CONTENT_ID.test(file.contentId)
+      )
+    ) {
+      throw new MigrationError('malformed', 'files are paths and content ids');
+    }
+    for (const file of files) {
+      if (!authorization.allows(file.path)) {
+        throw new MigrationError(
+          'scope_denied',
+          `${file.path} is outside the authorized paths`
+        );
+      }
+    }
+    await this.#require(tenant, repo, ['cutover']);
+    const out: (FileFacts | null)[] = [];
+    for (const file of files) {
+      out.push((await this.#facts(tenant, repo, file)) ?? null);
+    }
+    return out;
+  }
+
+  /**
    * What one version of a cut-over view changed against the version before
    * it, compared by path and content id. Version 0 has nothing before it, so
    * every file in it is added. Paths `authorization` may not read are left

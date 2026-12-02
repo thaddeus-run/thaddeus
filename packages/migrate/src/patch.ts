@@ -44,7 +44,13 @@ const NO_NEWLINE = '\\ No newline at end of file';
 
 // What git's marker adds after a last line with no newline: the newline the
 // line lacks, the marker and its own newline.
-const MARKER_BYTES = `\n${NO_NEWLINE}\n`.length;
+const MARKER = new TextEncoder().encode(`\n${NO_NEWLINE}\n`);
+const MARKER_BYTES = MARKER.length;
+
+// The bytes of a newline and of the signs a whole patch puts before lines.
+const NEWLINE = 0x0a;
+const MINUS = 0x2d;
+const PLUS = 0x2b;
 
 // 32-bit FNV-1a, to hash lines for the edit lower bound.
 const FNV_OFFSET = 0x81_1c_9d_c5;
@@ -269,18 +275,28 @@ export function wholeFilePatch(
       `a ${kind} file has ${before === null ? 'no' : 'a'} version before and ${after === null ? 'no' : 'a'} version after`
     );
   }
-  const old = before === null ? '' : decoder.decode(before);
-  const now = after === null ? '' : decoder.decode(after);
-  const out: string[] = [''];
-  const oldLines = appendLines(out, '-', old);
-  const newLines = appendLines(out, '+', now);
+  const old = before ?? new Uint8Array();
+  const now = after ?? new Uint8Array();
+  const oldLines = countLines(old);
+  const newLines = countLines(now);
   if (oldLines === 0 && newLines === 0) {
     return fileHeader(path, before !== null, after !== null, false);
   }
-  out[0] =
+  // Both sides with their signs go into one buffer, decoded once, so the
+  // text costs no string per line: 16 MiB of short lines would otherwise be
+  // millions of strings, past a Worker's 128 MB. The signs and markers are
+  // ASCII and each follows a newline or ends the buffer, so decoding it
+  // whole gives the text that decoding each side and then signing each
+  // line gives.
+  const body = new Uint8Array(
+    signedSize(old, oldLines) + signedSize(now, newLines)
+  );
+  writeSigned(body, writeSigned(body, 0, MINUS, old), PLUS, now);
+  return (
     fileHeader(path, before !== null, after !== null, true) +
-    hunkHeader(1, oldLines, 1, newLines);
-  return out.join('');
+    hunkHeader(1, oldLines, 1, newLines) +
+    decoder.decode(body)
+  );
 }
 
 /**
@@ -381,22 +397,39 @@ function lineHashes(text: string, lines: number): Uint32Array {
   return out.sort();
 }
 
-// Pushes every line of `text` with `sign` in front, and git's marker after a
-// last line with no newline. Returns how many lines it pushed.
-function appendLines(out: string[], sign: '-' | '+', text: string): number {
-  let lines = 0;
-  let start = 0;
-  while (start < text.length) {
-    const end = text.indexOf('\n', start);
-    lines += 1;
-    if (end < 0) {
-      out.push(`${sign}${text.slice(start)}\n${NO_NEWLINE}\n`);
-      break;
+// The bytes `writeSigned` writes for `side` of `lines` lines: each byte, a
+// sign per line, and git's marker when the last line has no newline.
+function signedSize(side: Uint8Array, lines: number): number {
+  const last = side.at(-1);
+  if (last === undefined) return 0;
+  return side.length + lines + (last === NEWLINE ? 0 : MARKER_BYTES);
+}
+
+// Writes every line of `side` into `out` from `at` with `sign` in front,
+// and git's marker after a last line with no newline, one byte at a time,
+// so no line becomes an object of its own. Returns where it stopped.
+function writeSigned(
+  out: Uint8Array,
+  at: number,
+  sign: number,
+  side: Uint8Array
+): number {
+  let to = at;
+  let lineStart = true;
+  for (const byte of side) {
+    if (lineStart) {
+      out[to] = sign;
+      to += 1;
     }
-    out.push(sign + text.slice(start, end + 1));
-    start = end + 1;
+    out[to] = byte;
+    to += 1;
+    lineStart = byte === NEWLINE;
   }
-  return lines;
+  if (!lineStart) {
+    out.set(MARKER, to);
+    to += MARKER.length;
+  }
+  return to;
 }
 
 // git's file header. With no hunks, as for an empty file, git writes no

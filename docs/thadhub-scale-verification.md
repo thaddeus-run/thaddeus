@@ -968,18 +968,25 @@ grows to about 3.5 times the largest message it decrypts (the design's "Known
 limit", from the task 6 review). `verify` and the raw file route pay it, as they
 did before this work. A Cloudflare isolate gets 128 MB.
 
-The change route pays it more often. A change part builds the text of every
-whole patch when it serves it, from the file itself. An added or deleted file
-opens one side. A modified file stored whole, because both sides together pass 4
-MiB or 200,000 lines or the diff passes the edit cap, opens both: the part opens
-the old side, holds it while it opens the new one, then builds the patch text
-from both. Two sides near 16 MiB plus that text likely pass 128 MB, and on
-Cloudflare such a part would end with an error at that file. Opening each side
-by its content id (see above) changed how many records a part reads, not what
-one file costs to open.
+The change route paid it more often, and paid more on top. A change part builds
+the text of each whole patch when it serves it, from the file itself. An added
+or deleted file opens one side. A modified file stored whole, because both sides
+together pass 4 MiB or 200,000 lines or the diff passes the edit cap, opens
+both. `wholeFilePatch` also built a string per line before joining them. For a
+16 MiB added file of 8.4 million one-byte lines, Node with a 128 MB heap ran out
+of memory, and Bun's resident memory grew by 652 MiB.
 
-Nothing here measured it. Local workerd enforces no memory limit, and the
-largest whole patch in the tests, `a 20 MiB patch is alone in its part`
-(`ee/hub/test/change-parts.test.ts`), has about 10 MiB a side. Writing a whole
-patch one side at a time (the old lines, then drop them, then the new) would
-hold one side at once. That is not built.
+So the change route no longer shows every text file up to 16 MiB. A whole patch
+whose two sides pass 8 MiB together (`READ_AT_BUDGET`) is served as too large to
+show. The part checks the patch-size record and then the sides' stored facts
+first, so it never opens a file it already knows is over. `wholeFilePatch` now
+writes both sides into one buffer and decodes it once. The same 16 MiB file then
+built under a 128 MB Node heap with 28 MiB in use afterwards, and Bun grew by
+101 MiB. The tests
+`a 20 MiB whole patch is alone in its part and too large to show` and
+`an added file over 8 MiB shows as too large without being opened, and one of 8 MiB shows its patch`
+(`ee/hub/test/change-parts.test.ts`) count the part's content reads: none for a
+file over the cap.
+
+Nothing here measured a part at the cap inside a Cloudflare isolate. Local
+workerd enforces no memory limit.

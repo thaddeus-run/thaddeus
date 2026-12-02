@@ -338,6 +338,80 @@ describe('patchFor', () => {
     }
   });
 
+  test('wholeFilePatch writes the text it wrote when it built a string per line', () => {
+    // The way wholeFilePatch wrote a side before: decode it, then each line
+    // with its sign on its own, and git's marker after a last line with no
+    // newline.
+    const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+    const lineByLine = (sign: string, side: Uint8Array | null) => {
+      const text = side === null ? '' : decoder.decode(side);
+      const out: string[] = [];
+      let start = 0;
+      while (start < text.length) {
+        const end = text.indexOf('\n', start);
+        if (end < 0) {
+          out.push(
+            `${sign}${text.slice(start)}\n\\ No newline at end of file\n`
+          );
+          break;
+        }
+        out.push(sign + text.slice(start, end + 1));
+        start = end + 1;
+      }
+      return { text: out.join(''), lines: out.length };
+    };
+    const range = (count: number) =>
+      `${count === 0 ? 0 : 1}${count === 1 ? '' : `,${count}`}`;
+    const before = (
+      path: string,
+      a: Uint8Array | null,
+      b: Uint8Array | null
+    ) => {
+      const minus = lineByLine('-', a);
+      const plus = lineByLine('+', b);
+      const head = `diff --git a/${path} b/${path}\n`;
+      if (minus.lines === 0 && plus.lines === 0) return head;
+      return `${head}--- ${a === null ? '/dev/null' : `a/${path}`}\n+++ ${b === null ? '/dev/null' : `b/${path}`}\n@@ -${range(minus.lines)} +${range(plus.lines)} @@\n${minus.text}${plus.text}`;
+    };
+    const bytes = (...parts: (string | number[])[]) =>
+      new Uint8Array(
+        parts.flatMap((p) =>
+          typeof p === 'string' ? [...new TextEncoder().encode(p)] : p
+        )
+      );
+    const sides: Uint8Array[] = [
+      bytes(''),
+      bytes('\n'),
+      bytes('\n\n'),
+      bytes('one line'),
+      bytes('a\nb\n'),
+      bytes('a\nb'),
+      bytes('crlf\r\nlone\rcr\r\n'),
+      bytes('sep line para\n'),
+      bytes('ü é 😀 中文\n末尾'),
+      bytes('﻿bom first\n'),
+      // Not UTF-8: a sequence cut short by a newline, one cut short at the
+      // end, a stray continuation byte and a byte that never starts one.
+      bytes('a', [0xe2, 0x82], '\nb\n'),
+      bytes('a\n', [0xe2, 0x82]),
+      bytes([0x80], 'x\n', [0xff], '\n'),
+      bytes(lines(1_000)),
+    ];
+    for (const a of sides) {
+      for (const b of sides) {
+        expect(wholeFilePatch('m.txt', 'modified', a, b)).toBe(
+          before('m.txt', a, b)
+        );
+      }
+      expect(wholeFilePatch('n.txt', 'added', null, a)).toBe(
+        before('n.txt', null, a)
+      );
+      expect(wholeFilePatch('d.txt', 'deleted', a, null)).toBe(
+        before('d.txt', a, null)
+      );
+    }
+  });
+
   test('the patch limits are the numbers the hub bounds requests with', () => {
     expect(PATCH_MAX_EDIT_LENGTH).toBe(4_000);
     expect(PATCH_EDIT_BUDGET).toBe(200_000_000);

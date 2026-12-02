@@ -50,16 +50,17 @@ All notable changes to Thaddeus. Format follows
   the ones the migration stored. The hub builds the patch of an added or deleted
   file, or of a change too large to diff, from the file as it serves the part.
   It opens each such file by its content id, so a part reads the version's file
-  list once however many files it holds. Every text file the hub accepts, up to
-  16 MiB, shows its patch. One CodeView shows a window of consecutive files, at
-  most 300,000 lines besides the files on screen, and a status line names the
-  files in it. The page shows more files when the reader comes within two
-  screens of the end of the window, reads one part ahead, and reads the part
-  before the window again when the reader scrolls back to its top. Opening a
-  file in the changed-file tree that is outside the window starts a new window
-  at that file. Expanding a diff's context reads both versions of that file from
-  `/api/raw` with `?at=`. On a production build a change of 1M patch lines
-  showed its first changed line in a median of 630 ms.
+  list once however many files it holds. An added, deleted or rewritten file
+  whose two sides pass 8 MiB together shows as too large, and the part never
+  opens it. One CodeView shows a window of consecutive files, at most 300,000
+  lines besides the files on screen, and a status line names the files in it.
+  The page shows more files when the reader comes within two screens of the end
+  of the window, reads one part ahead, and reads the part before the window
+  again when the reader scrolls back to its top. Opening a file in the
+  changed-file tree that is outside the window starts a new window at that file.
+  Expanding a diff's context reads both versions of that file from `/api/raw`
+  with `?at=`. On a production build a change of 1M patch lines showed its first
+  changed line in a median of 630 ms.
 
 - `moonx hub:perf` (`ee/hub/test/perf/measure.ts`) times the tree, file and
   change pages on a production build. It builds `dist/` with the Vite build
