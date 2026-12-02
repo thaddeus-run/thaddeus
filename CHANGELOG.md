@@ -11,10 +11,10 @@ All notable changes to Thaddeus. Format follows
   `missing`, `upload`, `patches`, `verify` and `cutover`. Each request does a
   bounded amount of work and keeps its progress in the tenant object's storage,
   and no step after `finish` loads the whole evidence. Evidence goes up in parts
-  of at most 8 MiB unless one record alone is larger, files in batches of at
-  most 200 files or 8 MiB, and patches and verify in slices of 200 and 500
-  files. No request body may exceed 32 MiB. The migration also builds and seals
-  each version's patches for the change page.
+  of at most 4,000 records and 8 MiB unless one record alone is larger, files in
+  batches of at most 200 files or 8 MiB, and patches and verify in slices of 200
+  and 500 files. No request body may exceed 32 MiB. The migration also builds
+  and seals each version's patches for the change page.
 
   **Breaking:** the hub answers the old steps `begin` and `put` with 410 and the
   code `cli_too_old`, so moving a repository into a hub needs thaddeus
@@ -27,7 +27,8 @@ All notable changes to Thaddeus. Format follows
   uploads only what the hub lacks, and patches and verify go on from where they
   stopped. When the keyless server closes a read before answering, as
   `thaddeus serve` did while it loaded a 15,000-file repository from disk, the
-  CLI sends the read again, up to 30 times.
+  CLI sends the read again, up to 30 times. Before the cutover it reads only the
+  source's view heads, not the whole source again.
 
 ### Fixed
 
@@ -42,9 +43,10 @@ All notable changes to Thaddeus. Format follows
 - A 15,000-file migration no longer stalls at the first upload. Before, `begin`
   took the whole evidence in one request and the tenant object kept all of it in
   memory, and the first upload held workerd at 100% CPU for over 1 h 45 min. On
-  the KVM host under `alchemy dev`, the same repository now goes through every
-  step up to the cutover in 6 min 11 s. The cutover was cut off when the host
-  ran out of memory, so the 10-minute target is not shown yet.
+  the KVM host under `alchemy dev`, the same repository of 6 versions now moves
+  in through `thaddeus hub migrate` in 1 min 50 s from start to cutover, and a
+  run killed during the patches finishes on the next run without sending
+  evidence again.
 
 ### Documentation
 

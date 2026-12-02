@@ -88,7 +88,7 @@ done and prints a line each time.
 | ---------- | ------------------------------------------------------------------------------------------------ |
 | `prepare`  | Records the source and answers with the service DID the consent must name.                       |
 | `open`     | Takes the owner's consent.                                                                       |
-| `evidence` | Takes a part of the original signed records: at most 8 MiB, or one record of up to 17 MiB.       |
+| `evidence` | Takes a part of the signed records: at most 4,000 records and 8 MiB, or one record up to 17 MiB. |
 | `finish`   | Checks how all the records fit together and stores the summary the later steps read.             |
 | `missing`  | Lists at most 5,000 files the hub still lacks.                                                   |
 | `upload`   | Takes at most 200 files and 8 MiB of plaintext, or one file of up to 16 MiB.                     |

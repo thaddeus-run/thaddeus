@@ -43,10 +43,15 @@ evidence at 2,000 files took 3.5 s and kept about 7 MB.
 ## Bounded migration at 15,000 files
 
 Machine: the same KVM host (AMD EPYC-Rome, 4 cores, 7.7 GB of RAM, no swap).
-Other sessions held about 4 GB, and for part of this work one of them ran the
-hub's test files one at a time, each with its own `alchemy dev`. Code:
-`feature/thadhub-scale` at `f618171`, committed, with the CLI compiled from it
-by `CI= moon run cli:compile`.
+Other sessions held about 4 GB, and through most of this work one of them ran
+the hub's test files one at a time, each with its own `alchemy dev`.
+
+Code: `feature/thadhub-scale`, committed, with the CLI compiled from the same
+tree by `CI= moon run cli:compile`. Runs 1 and 2 used `f618171`. Run 3 used
+`4f0a923`, which adds three fixes after them: `Source.latest()` reads only the
+source's view heads before the cutover instead of pulling the source again, an
+evidence part holds at most 4,000 records, and the CLI prints a refusal whose
+error is an object.
 
 Source: the repository task 8 built, `acme/perf`, 15,000 files over 6 versions,
 on disk under `.agents/ignore/task8/disk15k` and served by the compiled
@@ -68,49 +73,78 @@ compiled CLI a HOME whose identity is that key. Then it runs
 the CLI prints with the time. The CLI reaches the hub through a proxy in the
 script that logs each request's body size, status and time. With `both`, the
 script then migrates the same source into `perf/perf2`, kills the CLI halfway
-through patches or verify, whichever took longer, and runs it again.
+through patches or verify, whichever took longer, and runs it again. For run 3
+it also handles a hub that dies. When a `hub migrate` run fails and
+`/api/health` does not answer, it restarts the hub with `dev.restart()`, which
+keeps the stage and its Durable Object storage, and runs the same command again,
+at most twice.
 
 This is the dev server, not the production build section 5 of the design asks
 for. No harness runs the production build in workerd on this branch yet.
 
 ### Runs
 
-Before each run I waited until `free -m` showed at least 2,500 MB available. The
-first wait took 18 minutes, with available memory moving between 250 and 2,796
-MB as the other session's hub tests started and stopped. Before run 2 I also
-waited until no other `alchemy dev` was running.
+Before each run I waited until `free -m` showed at least 2,500 MB available,
+which took 18 minutes before run 1 and 17 before run 3. Available memory moved
+between 230 and 2,821 MB as the other session's hub tests started and stopped.
 
-| Run | Started (UTC) | Available at start | What happened                                                                                                                                                                                                                                                                 |
-| --- | ------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | 00:54:49      | 2,677 MB           | The hub never started. At 00:55:11, 16 s after `alchemy dev` began creating the app, its Vite process got SIGKILL. The other session's test processes held 1.1 to 1.3 GB then, and available memory was 909 MB at the last sample before the kill.                            |
-| 2   | 01:01:37      | 2,704 MB           | Every step through verify finished. The cutover request got 502 in 28 ms. Vite had gone between the samples at 01:07:29 and 01:07:42, when 237 and 234 MB were available, and workerd stayed up. No other hub was running. The CLI exited 1, so the resume run did not start. |
+| Run | Code      | Started (UTC) | Available at start | What happened                                                                                                                                                                                                                                                                 |
+| --- | --------- | ------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | `f618171` | 00:54:49      | 2,677 MB           | The hub never started. At 00:55:11, 16 s after `alchemy dev` began creating the app, its Vite process got SIGKILL. The other session's test processes held 1.1 to 1.3 GB then, and available memory was 909 MB at the last sample before the kill.                            |
+| 2   | `f618171` | 01:01:37      | 2,704 MB           | Every step through verify finished. The cutover request got 502 in 28 ms. Vite had gone between the samples at 01:07:29 and 01:07:42, when 237 and 234 MB were available, and workerd stayed up. No other hub was running. The CLI exited 1, so the resume run did not start. |
+| 3   | `4f0a923` | 02:29:31      | 2,768 MB           | Finished, with one restart of the hub. The interrupted migration finished too. Details below.                                                                                                                                                                                 |
 
-I did not try a third time: run 2 failed with only this run's processes using
-the memory, so another try would likely fail the same way.
+Run 3, in order:
 
-### Steps of run 2
+1. 02:29:48. The CLI started reading the source. About 14 s after the run
+   started, the other session started a hub test of its own, whose processes
+   grew to 1.6 GB. Available memory stayed between 221 and 264 MB until
+   02:32:34. The keyless server closed the CLI's first read 8 times while it
+   loaded the repository, and the CLI sent it again each time.
+2. Between 02:32:34 and 02:32:47, my hub's Vite process (1,005 MB) was gone.
+3. 02:33:40. The CLI had read the source. Its first hub request, `prepare`, got
+   `refused: Failed to reach the worker (upstream address: http://127.0.0.1:44657/) (ProxyError)`,
+   and it exited 1 after 231.4 s. It had not signed a consent yet.
+4. The hub did not answer `/api/health`. `dev.restart()` on the same stage took
+   15.6 s, until 02:33:55.
+5. 02:33:55 to 02:35:45. The same command ran from the start, since the first
+   run had stopped before `open`. It printed
+   `migrated 15000 files, cut over at version 6` after 109.9 s and exited 0.
+6. Alice read `src/pkg000/file0.ts` and `src/pkg149/file99.ts` from `perf/perf`
+   through `/api/raw`. Both matched the source.
+
+### Steps
 
 Times come from the lines the CLI printed, and request counts and times from the
 proxy. The source reads go to the keyless server and are not in the proxy log.
+Run 3 is the completed run after the restart. Run 2 is the earlier run on
+`f618171`.
 
-| Step                      | Time    | Requests             | Slowest request | Notes                                                                                                                                  |
-| ------------------------- | ------- | -------------------- | --------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| Read the source           | 75.3 s  |                      |                 | The keyless server closed the first read after 12 s while it loaded the repository. The CLI sent it again, and that read was answered. |
-| prepare, issue, open      | 0.6 s   | 3                    | 340 ms          |                                                                                                                                        |
-| evidence                  | 26.1 s  | 4                    | 7.3 s           | 24,731,885 bytes in parts of 8,155,049, 8,073,577, 8,179,105 and 324,154                                                               |
-| finish                    | 87.9 s  | 1                    | 87.9 s          | The final check over every operation, in one request                                                                                   |
-| missing and upload        | 40.0 s  | 4 missing, 75 upload | 691 ms          | Uploads took 24.5 s in all, the slowest 665 ms                                                                                         |
-| patches                   | 54.6 s  | 76                   | 5.3 s           | Median 278 ms. The first 46 took 150 to 381 ms; after them, 500 ms to 3.4 s, plus the one of 5.3 s                                     |
-| verify                    | 17.5 s  | 30                   | 1.5 s           | The slowest is the last, which checks the history                                                                                      |
-| Read the source's heads   | 69.1 s  |                      |                 | `Source.latest()` pulls every pinned view from the keyless server again for the cutover                                                |
-| cutover                   |         | 1                    |                 | 502 after 28 ms; the hub's Vite process was gone                                                                                       |
-| Up to the cutover request | 371.4 s |                      |                 | 6 min 11 s                                                                                                                             |
+| Step                    | Run 3   | Run 2       | Run 3 requests       | Run 3 slowest | Notes for run 3                                                                                       |
+| ----------------------- | ------- | ----------- | -------------------- | ------------- | ----------------------------------------------------------------------------------------------------- |
+| Read the source         | 49.5 s  | 75.3 s      |                      |               | The keyless server already held the repository from the failed first run; in run 2 it loaded it first |
+| prepare, issue, open    | 0.4 s   | 0.6 s       | 3                    | 230 ms        |                                                                                                       |
+| evidence                | 17.6 s  | 26.1 s      | 12                   | 2.0 s         | 24,732,069 bytes, parts of 670,307 to 2,660,729 bytes, each 457 ms to 2.0 s, median 1.7 s             |
+| finish                  | 3.8 s   | 87.9 s      | 1                    | 3.8 s         | The final check over every operation, in one request                                                  |
+| missing and upload      | 22.2 s  | 40.0 s      | 4 missing, 75 upload | 375 ms        | Uploads median 115 ms, slowest 204 ms                                                                 |
+| patches                 | 9.3 s   | 54.6 s      | 75                   | 228 ms        | Median 120 ms                                                                                         |
+| verify                  | 6.3 s   | 17.5 s      | 30                   | 1.3 s         | Median 173 ms. The slowest is the last, which checks the history                                      |
+| Read the source's heads | 19 ms   | 69.1 s      |                      |               | `Source.latest()`: from the last verify answer to the cutover request                                 |
+| cutover                 | 0.7 s   | 502         | 1                    | 699 ms        |                                                                                                       |
+| Start to cutover        | 109.9 s | not reached | 201 to the hub       |               | 1 min 50 s                                                                                            |
 
-Against the 10-minute target: everything before the cutover took 6 min 11 s,
-which left 3 min 49 s for it. The cutover never ran, so the total is not shown.
-From the first evidence part on, available memory stayed between 234 and 490 MB,
-so the page cache was nearly empty and storage reads may have been slower than
-on an idle host.
+Against the 10-minute target: the completed run took 1 min 50 s from start to
+cutover. Counted from the first run's start, with its failure, the health check
+and the restart, the migration took 5 min 57 s, from 02:29:48.7 to 02:35:45.5.
+Both are under 10 minutes on this host, under `alchemy dev`.
+
+Every step was faster in run 3 than in run 2. Two of the fixes explain part of
+that: smaller evidence parts, and reading only the heads before the cutover.
+Nothing changed in `finish`, the uploads, the patches or verify, yet they were
+1.8 to 23 times faster; `finish` took 3.8 s against 87.9 s. During run 2's
+`finish`, available memory was 236 to 256 MB, so the host had almost no page
+cache; during run 3's it was 480 to 503 MB. I think memory pressure slowed run
+2, but these runs do not prove it.
 
 ### Request bodies
 
@@ -121,82 +155,90 @@ What the code allows:
   bodies to at most `UPLOAD_LIMIT`, `PUT_LIMIT` plus 1 MiB, which is 17 MiB
   (`ee/hub/src/trusted/client.ts:6` and `:13`, `bodyLimit` at `machine.ts:180`).
 - An evidence part of several records is at most 8 MiB (`EVIDENCE_PART_BYTES`,
-  `packages/migrate/src/migrator.ts:359`). Only a part of one record may go up
-  to 17 MiB.
+  `packages/migrate/src/migrator.ts:359`) and 4,000 records
+  (`EVIDENCE_PART_RECORDS`, `migrator.ts:366`, refused above that at
+  `ee/hub/src/trusted/tenant-object.ts:730`). Only a part of one record may go
+  up to 17 MiB.
 - An upload of several files holds at most 200 files (`BATCH_FILES`,
   `migrator.ts:341`) and 8 MiB of plaintext (`BATCH_BYTES`, `migrator.ts:347`),
   with a header of at most 1 MiB (`UPLOAD_HEADER_LIMIT`,
-  `ee/hub/src/trusted/tenant-object.ts:608`). One file alone may be up to 16 MiB
-  (`PUT_LIMIT`).
+  `tenant-object.ts:609`). One file alone may be up to 16 MiB (`PUT_LIMIT`).
 - A `missing` answer lists at most 5,000 files (`MISSING_LIMIT`,
   `migrator.ts:353`). A `patches` slice builds at most 200 pairs, reads at most
-  64 MiB and stops after 1,000 ms (`PATCH_FILES`, `PATCH_BYTES`,
-  `PATCH_SLICE_MS`, `migrator.ts:374` to `:388`), always building at least one
-  pair. A `verify` slice opens at most 500 files or 64 MiB (`VERIFY_FILES`,
-  `VERIFY_BYTES`, `migrator.ts:362` and `:368`).
+  64 MiB and starts no new pair after 1,000 ms (`PATCH_FILES`, `PATCH_BYTES`,
+  `PATCH_SLICE_MS`, `migrator.ts:381` to `:395`), always building at least one.
+  A `verify` slice opens at most 500 files or 64 MiB (`VERIFY_FILES`,
+  `VERIFY_BYTES`, `migrator.ts:369` and `:375`).
 - `begin` and `put` from older CLIs are read to at most 64 MiB and dropped, then
   answered with 410 (`RETIRED_BODY_LIMIT`, `machine.ts:64`).
 
-Observed in run 2: the largest request body was 8,179,105 bytes (7.8 MiB),
-evidence part 3. Upload bodies were at most 29,603 bytes, because this
-repository's files are tiny, so this run did not come near the 8 MiB batch
-bound. `patches` bodies were 338 bytes and the cutover's 811. The largest answer
-was 554,542 bytes, a `missing` list of 5,000 files.
+Observed in run 3: the 45,007 evidence records went in 12 parts, and the largest
+request body was 2,660,729 bytes (2.5 MiB), an evidence part. In run 2, before
+the record cap, the same records went in 4 parts of up to 8,179,105 bytes.
+Upload bodies were at most 29,603 bytes, because this repository's files are
+tiny, so neither run came near the 8 MiB batch bound. `patches` bodies were 338
+bytes and the cutover's 811. The largest answer was 554,542 bytes, a `missing`
+list of 5,000 files, and the cutover answered with 58,047 bytes.
 
 ### Memory
 
-workerd's resident memory was 215 to 258 MB after the hub started, 452 MB during
-`finish`, 550 MB at its peak during the patches (01:06:37), and 454 to 462 MB at
-the end. That is the whole workerd process: the Worker, every Durable Object and
-the local storage, not the tenant object's heap alone.
+workerd's resident memory in run 3 was 213 to 221 MB during the first CLI run.
+After the restart it was 228 to 442 MB during the full migration, highest at
+02:35:38 during patches and verify, then 478 to 518 MB during the interrupted
+migration, with both repositories stored. Its peak was 518 MB at 02:38:18. That
+is the whole workerd process: the Worker, every Durable Object and the local
+storage, not the tenant object's heap alone. In run 2 workerd peaked at 550 MB
+during the patches.
 
-The other processes of run 2 at their peaks: Vite under `alchemy dev` 1,106 MB
-(down to about 550 MB after 01:05:16), alchemy's bun processes 320 to 470 MB
-together, the CLI 529 MB while it read the heads again before cutover, and the
-keyless server 224 MB. Together they held 1.9 to 2.4 GB from the time the hub
-was up until Vite died.
+The other processes of run 3 at their peaks: Vite under `alchemy dev` 1,127 MB
+after the restart (about 550 to 600 MB from 02:36:28), alchemy's bun processes
+360 to 470 MB together, the CLI 346 MB, and the keyless server 212 MB. In run 2
+the CLI peaked at 529 MB, while it pulled the source a second time. After the
+restart, available memory was at least 378 MB.
 
 ### Interrupted and resumed
 
-Not run at 15,000 files, because it needed run 2 to finish. What I have is the
-rehearsal of the same script on the same commit and binary, with a 600-file
-source over 3 versions:
+In run 3, after the full migration, the script migrated the same source into
+`perf/perf2` and sent SIGKILL during the patches:
 
-- The first migration took 7.0 s.
-- The second, into `perf/perf2`, got SIGKILL right after it printed
-  `built 400 of 600 patches`.
-- The rerun printed `continuing under the consent signed at` the killed run's
-  time, `the hub already has 1804 of 1804 evidence records` and
-  `resuming: 600 of 600 files are already on the hub`, then
-  `built 600 of 600 patches` after one request. It finished in 5.2 s.
-- The proxy log shows what the rerun sent: no evidence and no uploads, one
-  `patches` request, two `verify` requests and the cutover.
+- The killed run read the source in 49.5 s, sent 12 evidence parts, finished the
+  evidence, uploaded all 15,000 files and made 38 `patches` requests. It got
+  SIGKILL right after `built 7600 of 15000 patches`, 95.0 s after it started.
+- The rerun printed
+  `continuing under the consent signed at 2026-12-02T02:36:35.694Z`, which is
+  the killed run's consent, then
+  `the hub already has 45007 of 45007 evidence records` and
+  `resuming: 15000 of 15000 files are already on the hub`. It printed no
+  `sent evidence part` line.
+- The proxy log shows what the rerun sent: `prepare`, `issue`, `status`, `open`,
+  `finish` (374 ms), one `missing`, no evidence and no uploads, 37 `patches`
+  requests, 30 `verify` requests and the cutover. 38 and 37 `patches` requests
+  make the 75 of the full run, so the patches went on from the stored cursor.
+- The rerun took 60.9 s, 49.1 s of it reading the source. It cut over at version
+  6, and Alice read both files from `perf/perf2` with the source's contents.
 
-So the rerun resumed under the same consent without sending evidence again, and
-the patches went on from the stored cursor. That this holds at 15,000 files is
-not shown.
+The 600-file rehearsal of the same script on `f618171` showed the same, with a
+kill after `built 400 of 600 patches`.
 
 ### Not shown
 
-- The 10-minute target. The cutover did not run, so the total is unknown.
-- The resume at 15,000 files.
+- A run of 15,000 files from start to cutover without a restart. Every attempt
+  on this host lost the hub's Vite process to memory pressure at some point. In
+  run 3 the hub died before the first hub request, so the rerun started over. No
+  migration was resumed across a hub restart.
+- The interruption during verify. Only the patches were interrupted.
+- The production build. These are `alchemy dev` numbers.
 - The tenant object's heap against 64 MiB. Local workerd does not enforce the
   128 MB isolate limit and reports no heap per object. The resident memory above
   covers the whole process.
 - CPU per request against 5 s. Local workerd does not enforce CPU limits, and
-  the times above are wall times through the dev server, not CPU time. `finish`
-  took 87.9 s in one request, and one `patches` request took 5.3 s. If most of
-  `finish` is CPU, it is past Cloudflare's 30 s default per request at this
-  size. The design allows the final evidence check more memory than the other
-  steps. It does not say how long it may take.
-- Why Vite died in both runs. An out-of-memory kill is likely, but this account
-  cannot read the kernel log (`dmesg` is not permitted).
+  the times above are wall times through the dev server, not CPU time. In run 3
+  every request took under 4 s, the slowest being `finish` at 3.8 s. In run 2
+  `finish` took 87.9 s and one `patches` request 5.3 s, and I cannot say how
+  much of that was CPU.
+- Upload batches near their byte bound. Every file here is about 25 bytes.
+- Why Vite died. An out-of-memory kill is likely, but this account cannot read
+  the kernel log (`dmesg` is not permitted).
 - `PERF_FILES=15000 PERF_ONLY=migrate bun test/perf/measure.ts`. It builds the
   source in process, which was killed at 15,000 files on this host before, so I
   did not run it.
-
-When the hub's process went away, the CLI printed
-`refused: [object Object] ([object Object])`. The 502 had a 138-byte JSON body
-whose `error` field is not a string, and `refusal` in
-`packages/cli/src/hub-client.ts` passes that field on as the code and the
-message.
