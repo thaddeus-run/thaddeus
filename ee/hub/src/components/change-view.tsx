@@ -143,7 +143,14 @@ export function ChangeView(props: {
         fetch(`/api/changes/${org}/${repo}/${version}?part=${n}`, { signal }),
       parse: (file) => itemOf(file, keyBase),
       show: (items) => {
-        codeView.current?.addItems(items);
+        const handle = codeView.current;
+        handle?.addItems(items);
+        // Pierre 1.6.4's addItems skips drawing when the new items start
+        // below the range it last drew, and that range ends where the old
+        // items end even when the screen reaches past them into the footer.
+        // So files added while the reader was at the end were not drawn
+        // until the next scroll. Drawing again works the range out anew.
+        handle?.getInstance()?.render();
         scrollToOpened();
       },
       changed: () => setStatus(current.status()),
