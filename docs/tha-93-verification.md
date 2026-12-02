@@ -71,23 +71,23 @@ checked for them.
 
 ## THA-48: public repositories
 
-| Check                                                                                | Observed                                                                                                    |
-| ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
-| Before anything is public: the visitor and Carol ask for `acme/app`                  | The visitor gets 401 from the API and 307 to `/sign-in` from the page. Carol gets 404.                      |
-| Bob, Carol, the visitor and a cross-origin request try to make it public             | 403, 404, 401 and 403. An unknown repository is 404 and a body of `"yes"` is 400. It stays private.         |
-| Alice makes it public                                                                | 204. The policy gains one `worker` with read on `app` and `**`. Admins and members are unchanged.           |
-| The visitor reads the tree, a file, a deleted file at `?at=1`, versions and a change | All 200, with every file listed and nothing hidden. The page shows the text and a "Sign in" link.           |
-| The visitor asks the public repository for a missing path and for version 9          | 404 `{"error":"not_found"}` from the API, and the not-found page.                                           |
-| Five answers to the visitor                                                          | Each has `cache-control: private, no-store`.                                                                |
-| Carol and Bob read `.env`                                                            | Both get it. Bob's exclusions do not apply to a public repository.                                          |
-| The visitor asks for the settings page, `acme/internal` and `beta/app`               | 307 to sign in, 401 and 401. Carol gets 404 for `acme/internal`, and her dashboard lists only `beta`.       |
-| 121 visitor requests from one address in a minute                                    | 120 answer 200, then 429 `slow_down` for the tree and a file, and 307 to sign in for a page.                |
-| Another address, and Carol from the limited address                                  | Both 200.                                                                                                   |
-| Six addresses send 104 requests each                                                 | At most 600 answer 200 and the rest 429. A new address gets 429. Bob and Carol still read.                  |
-| The dev runtime restarts and the tenant object is evicted                            | The visitor reads version 2 of a file and the head. Private again, Bob's exclusions hold and `?at=1` opens. |
-| Alice makes it private while the visitor and Carol are reading                       | The visitor's next request is 401 and the page 307. Carol gets 404. The policy has no `worker`.             |
-| `acme/internal` is made public, then rolled back with the owner's key                | The visitor reads it, then gets 401. `public_at` is null, and making it public again is 404.                |
-| In Chromium: "Make public", a visitor's window, then "Make private"                  | The visitor reads a file and a change without signing in, then lands on `/sign-in`.                         |
+| Check                                                                                | Observed                                                                                                                |
+| ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| Before anything is public: the visitor and Carol ask for `acme/app`                  | The visitor gets 401 from the API and 307 to `/sign-in` from the page. Carol gets 404.                                  |
+| Bob, Carol, the visitor and a cross-origin request try to make it public             | 403, 404, 401 and 403. An unknown repository is 404 and a body of `"yes"` is 400. It stays private.                     |
+| Alice makes it public                                                                | 204. The policy gains one `worker` with read on `app` and `**`. Admins and members are unchanged.                       |
+| The visitor reads the tree, a file, a deleted file at `?at=1`, versions and a change | All 200, with every file listed and nothing hidden. The page shows the text and a "Sign in" link.                       |
+| The visitor asks the public repository for a missing path and for version 9          | 404 `{"error":"not_found"}` from the API, and the not-found page.                                                       |
+| Five answers to the visitor                                                          | Each has `cache-control: private, no-store`.                                                                            |
+| Carol and Bob read `.env`                                                            | Both get it. Bob's exclusions do not apply to a public repository.                                                      |
+| The visitor asks for the settings page, `acme/internal` and `beta/app`               | 307 to sign in, 401 and 401. Carol gets 404 for `acme/internal`, and her dashboard lists only `beta`.                   |
+| 121 visitor requests from one address in a minute                                    | 120 answer 200, then 429 `slow_down` for the tree and a file, and 307 to sign in for a page.                            |
+| Another address, and Carol from the limited address                                  | Both 200.                                                                                                               |
+| Six addresses send 104 requests each                                                 | The first 429 comes from an address under its own limit, with at most 600 answered before it. Bob and Carol still read. |
+| The dev runtime restarts and the tenant object is evicted                            | The visitor reads version 2 of a file and the head. Private again, Bob's exclusions hold and `?at=1` opens.             |
+| Alice makes it private while the visitor and Carol are reading                       | The visitor's next request is 401 and the page 307. Carol gets 404. The policy has no `worker`.                         |
+| `acme/internal` is made public, then rolled back with the owner's key                | The visitor reads it, then gets 401. `public_at` is null, and making it public again is 404.                            |
+| In Chromium: "Make public", a visitor's window, then "Make private"                  | The visitor reads a file and a change without signing in, then lands on `/sign-in`.                                     |
 
 ## What this did not show
 

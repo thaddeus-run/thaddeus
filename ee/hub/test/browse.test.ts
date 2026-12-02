@@ -538,8 +538,8 @@ describe('a public repository', () => {
     expect((await visibility(alice, true)).status).toBe(204);
     // 104 requests from each of six addresses: none reaches its own limit
     // of 120, and together they pass 600. The count runs in one-minute
-    // windows, so if a window ended during the first round, the second
-    // round falls whole into the next one.
+    // windows. If a window ended early in the first round and no request
+    // was refused, the second round falls whole into the next one.
     const round = async (net: number) => {
       const codes: number[] = [];
       for (let address = 1; address <= 6; address++) {
@@ -562,15 +562,16 @@ describe('a public repository', () => {
     let codes = await round(100);
     if (!codes.includes(429)) codes = await round(101);
     expect(codes.filter((c) => c !== 200 && c !== 429)).toEqual([]);
-    expect(codes.filter((c) => c === 200).length).toBeLessThanOrEqual(600);
-    expect(codes.filter((c) => c === 429).length).toBeGreaterThanOrEqual(24);
-    // An address that never asked before is refused too: the limit is the
-    // organization's.
-    const fresh = await fetch(`${dev.base}/api/tree/${org}/app`, {
-      headers: { 'cf-connecting-ip': '198.51.102.1' },
-    });
-    expect(fresh.status).toBe(429);
-    await fresh.text();
+    // No address sent more than 104 requests, so a 429 here is the
+    // organization's limit. Up to the batch that first met it, at most 600
+    // requests got through. What follows that batch is not counted: the
+    // window may end during the round and let requests through again.
+    const first = codes.indexOf(429);
+    expect(first).toBeGreaterThanOrEqual(0);
+    const throughFirst = codes.slice(0, (Math.floor(first / 13) + 1) * 13);
+    expect(throughFirst.filter((c) => c === 200).length).toBeLessThanOrEqual(
+      600
+    );
     // Signed-in readers, a member and an outsider, are not counted, and
     // another organization's visitors have their own count.
     expect((await tree(bob)).status).toBe(200);

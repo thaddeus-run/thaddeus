@@ -849,9 +849,15 @@ export async function syncPolicy(
   const actor = await webKeyOf(actingUserId);
   const service = await tenant.did();
   for (let attempt = 0; attempt < 5; attempt++) {
-    const body = await memberPolicy(orgId);
+    // The version is read before Postgres, on purpose. A body derived
+    // first could be older than the policy it then replaces: another save
+    // might write Postgres and publish in between, and this one would undo
+    // it in the tenant while Postgres kept it. Read in this order, a body
+    // is never older than the version it names, and a save that lands in
+    // between moves that version, so this one conflicts and derives again.
     const current = unwrap(await tenant.policy());
     if (current === null) throw new Error(`${orgId} has no tenant`);
+    const body = await memberPolicy(orgId);
     if (samePolicy(current, body)) return current;
     const change = {
       service,
