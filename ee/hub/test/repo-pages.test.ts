@@ -600,7 +600,7 @@ describe('the change page', () => {
 
   test('the raw route reads a file at an earlier version, inside the grant only, and audits it', async () => {
     const at = (jar: CookieJar, path: string, version: string) =>
-      raw(jar, `${path}?version=${version}`);
+      raw(jar, `${path}?at=${version}`);
     const b1 = await at(alice, 'src/b.ts', '1');
     expect([b1.status, b1.body]).toEqual([200, 'b1\n']);
     expect(b1.headers.get('cache-control')).toBe('private, no-store');
@@ -611,21 +611,20 @@ describe('the change page', () => {
     );
     expect((await at(bob, 'src/a.ts', '1')).body).toBe('export const a = 1;\n');
     // Deleted at 3, outside Bob's grant, before the first version or past
-    // the head, and in another organization: the one shared 404.
+    // the head, in another organization, and an `at` that is no version
+    // number (as the file page's `?at=` treats it): the one shared 404.
     for (const refused of [
       await at(alice, 'src/b.ts', '3'),
       await at(bob, 'secret/key.txt', '1'),
       await at(bob, 'src/a.ts', '0'),
       await at(bob, 'src/a.ts', '4'),
-      await raw(bob, 'src/a.ts?version=1', beta),
+      await raw(bob, 'src/a.ts?at=1', beta),
+      ...(await Promise.all(
+        ['abc', '-1', '1.5', '01', ''].map((word) => at(bob, 'src/a.ts', word))
+      )),
     ]) {
       expect([refused.status, refused.body]).toEqual([404, NOT_FOUND]);
       expect(refused.headers.get('cache-control')).toBe('private, no-store');
-    }
-    for (const word of ['abc', '-1', '1.5', '01', '']) {
-      const res = await at(bob, 'src/a.ts', word);
-      expect(res.status).toBe(400);
-      expect(JSON.parse(res.body)).toMatchObject({ error: 'malformed' });
     }
     // Each read opens the file through custody, which records it.
     const tenant = await tenantIdOf(dev, org);
@@ -976,8 +975,8 @@ describe('the change page in a browser', () => {
         .sort()
     );
     expect(reads).toEqual([
-      `/api/raw/${org}/flow/a/context.ts?version=1`,
-      `/api/raw/${org}/flow/a/context.ts?version=2`,
+      `/api/raw/${org}/flow/a/context.ts?at=1`,
+      `/api/raw/${org}/flow/a/context.ts?at=2`,
     ]);
     await tab.context().close();
   }, 180_000);

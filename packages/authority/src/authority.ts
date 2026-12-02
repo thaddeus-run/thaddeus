@@ -52,14 +52,13 @@ import {
   assertKind,
   assertName,
   assertPath,
-  assertPattern,
   assertScope,
   assertTenant,
   canonicalGrants,
   grantsCover,
   grantsSubsume,
-  patternCovers,
   type PrincipalKind,
+  reaches,
   type Scope,
 } from './scope';
 import {
@@ -133,6 +132,8 @@ export interface AuditRecord {
   readonly scope?: Scope;
   readonly repo?: string;
   readonly paths?: readonly string[];
+  // The patterns the request left out of `paths`, when it left any out.
+  readonly except?: readonly string[];
   readonly code?: AuthorityErrorCode;
   readonly detail?: string;
 }
@@ -168,14 +169,10 @@ interface Internals {
 // refused.
 const genuine = new WeakMap<Authorization, Internals>();
 
-/** @internal True when one of `patterns` covers the exact file `path`. */
-export function reaches(patterns: readonly string[], path: string): boolean {
-  try {
-    assertPattern(path);
-  } catch {
-    return false;
-  }
-  return patterns.some((pattern) => patternCovers(pattern, path));
+// The `except` field of an audit record or a ticket for an action: present
+// only when the action leaves patterns out.
+function exceptOf(action: Action): { except?: readonly string[] } {
+  return action.except === undefined ? {} : { except: action.except };
 }
 
 type AuditBase = Omit<AuditRecord, 'id' | 'at' | 'outcome'>;
@@ -194,14 +191,18 @@ export function writeAudit(
 
 /**
  * Proof that one request passed the authority: a holder used a live
- * credential for `scope` over `paths` in `repo`. Gates such as key custody
- * and head advancement re-check it at the moment they act.
+ * credential for `scope` over `paths` in `repo`, less the patterns in
+ * `except`. Gates such as key custody and head advancement re-check it at
+ * the moment they act.
  */
 export class Authorization {
   readonly tenant: string;
   readonly repo: string;
   readonly scope: Scope;
   readonly paths: readonly string[];
+  // The patterns the request left out of `paths`. Empty when it left out
+  // none.
+  readonly except: readonly string[];
   readonly principal: string;
   readonly subject: string;
   readonly kind: PrincipalKind;
@@ -222,6 +223,7 @@ export class Authorization {
     this.repo = action.repo;
     this.scope = action.scope;
     this.paths = Object.freeze([...action.paths]);
+    this.except = Object.freeze([...(action.except ?? [])]);
     this.principal = claims.principal;
     this.subject = claims.subject;
     this.kind = claims.kind;
@@ -239,7 +241,16 @@ export class Authorization {
    * search hits, logs and subscription events through this.
    */
   allows(path: string): boolean {
-    return reaches(this.paths, path);
+    return reaches(this.paths, this.except, path);
+  }
+
+  /**
+   * True when this authorization is over the whole repository: every path,
+   * with nothing left out. Steps that act on a repository as a whole need
+   * this.
+   */
+  get whole(): boolean {
+    return this.paths.includes('**') && this.except.length === 0;
   }
 }
 
@@ -733,6 +744,7 @@ export class Authority {
               scope: canonical.scope,
               repo: canonical.repo,
               paths: canonical.paths,
+              ...exceptOf(canonical),
             }),
       }),
       async () => {
@@ -807,8 +819,11 @@ export class Authority {
     if (this.#isRevoked(claims)) {
       throw new AuthorityError('revoked', 'the credential has been revoked');
     }
+    const except = action.except ?? [];
     for (const pattern of action.paths) {
-      if (!grantsCover(claims.grants, action.repo, action.scope, pattern)) {
+      if (
+        !grantsCover(claims.grants, action.repo, action.scope, pattern, except)
+      ) {
         throw new AuthorityError(
           'scope_denied',
           `the credential does not grant ${action.scope} on ${action.repo}:${pattern}`
@@ -819,7 +834,7 @@ export class Authority {
     for (const pattern of action.paths) {
       if (
         member === undefined ||
-        !grantsCover(member.grants, action.repo, action.scope, pattern)
+        !grantsCover(member.grants, action.repo, action.scope, pattern, except)
       ) {
         throw new AuthorityError(
           'policy_denied',
@@ -886,6 +901,7 @@ export class Authority {
         scope: action.scope,
         repo: action.repo,
         paths: action.paths,
+        ...exceptOf(action),
         queuedAt: this.#now(),
       },
       this.#signer
@@ -898,6 +914,7 @@ export class Authority {
       scope: action.scope,
       repo: action.repo,
       paths: action.paths,
+      ...exceptOf(action),
       detail: `ticket ${id}`,
     });
     return ticket;
@@ -918,6 +935,7 @@ export class Authority {
       tenant: credential.tenant,
       repo: claims.repo,
       paths: claims.paths,
+      ...(claims.except === undefined ? {} : { except: claims.except }),
     });
     return this.#lock(credential.tenant, () =>
       this.#audited(
@@ -928,6 +946,7 @@ export class Authority {
           scope: action.scope,
           repo: action.repo,
           paths: action.paths,
+          ...exceptOf(action),
         },
         async () => {
           const policyVersion = this.#validate(credential, action);
@@ -1095,7 +1114,7 @@ export class Authority {
         },
         async () => {
           for (const path of changed) {
-            if (!reaches(action.paths, path)) {
+            if (!reaches(action.paths, action.except ?? [], path)) {
               throw new AuthorityError(
                 'scope_denied',
                 `${path} changed but is outside the authorized paths`

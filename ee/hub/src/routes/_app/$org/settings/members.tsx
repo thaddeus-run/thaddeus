@@ -156,6 +156,22 @@ function MemberRow(props: {
     ]);
   }
 
+  // The patterns a grant leaves out, one per line. A blank field means
+  // none, so the grant carries no `except` at all.
+  function setExcept(repo: string, text: string): void {
+    const current = grantFor(repo);
+    if (current === undefined) return;
+    const except = text
+      .split(/\r?\n/)
+      .map((p) => p.trim())
+      .filter((p) => p !== '');
+    const { except: _before, ...rest } = current;
+    setGrants([
+      ...grants.filter((g) => g.repo !== repo),
+      except.length === 0 ? rest : { ...rest, except },
+    ]);
+  }
+
   return (
     <li className="border-rule bg-surface border p-4">
       <div className="mb-3 flex items-center gap-4">
@@ -214,6 +230,17 @@ function MemberRow(props: {
               rows={Math.max(1, grant?.paths.length ?? 1)}
               defaultValue={(grant?.paths ?? ['**']).join('\n')}
               onBlur={(e) => setPaths(repo, e.target.value)}
+              className="border-rule bg-paper min-w-40 flex-1 border px-2 py-1 disabled:opacity-50"
+            />
+            <span className="text-muted">except</span>
+            <textarea
+              aria-label={`paths left out in ${repo}`}
+              title="Paths this member may not use, one per line: a file, or a folder as dir/**"
+              placeholder="nothing"
+              disabled={grant === undefined}
+              rows={Math.max(1, grant?.except?.length ?? 1)}
+              defaultValue={(grant?.except ?? []).join('\n')}
+              onBlur={(e) => setExcept(repo, e.target.value)}
               className="border-rule bg-paper min-w-40 flex-1 border px-2 py-1 disabled:opacity-50"
             />
           </div>

@@ -180,6 +180,14 @@ export async function testHook(
       .catch(() => undefined);
     return new Response('ok');
   }
+  // Forgets the limiter's count for one key (`k`), so a test can open a new
+  // window with its next request instead of waiting a minute.
+  if (area === 'ratelimit' && tenant === 'reset' && request.method === 'POST') {
+    await env.RATE_LIMITER.getByName(
+      url.searchParams.get('k') ?? ''
+    ).testReset();
+    return new Response('ok');
+  }
   if (tenant === undefined) return unknown();
   const object = env.TENANT.getByName(tenant);
 
@@ -207,7 +215,10 @@ export async function testHook(
     return new Response('ok');
   }
   if (area === 'tenant' && op === 'fail' && request.method === 'POST') {
-    await object.testFailNext(url.searchParams.get('method') ?? '');
+    await object.testFailNext(
+      url.searchParams.get('method') ?? '',
+      Number(url.searchParams.get('after') ?? '0')
+    );
     return new Response('ok');
   }
   if (area === 'tenant' && op === 'clock' && request.method === 'POST') {

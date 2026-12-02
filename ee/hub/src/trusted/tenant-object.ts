@@ -33,6 +33,7 @@ import {
   patchFor,
   type PatchProgress,
   type Progress,
+  type Snapshot,
   type StoredFilePatch,
   type VerifyProgress,
   type VersionChanges,
@@ -141,8 +142,9 @@ export class TenantObject extends DurableObject<HubEnv> {
   #service: Service | undefined;
   // Added to the clock by the /__test/ clock hook. Always 0 otherwise.
   #clockOffset = 0;
-  // A method the /__test/ fail hook makes throw once, to test recovery.
-  #failNext: string | undefined;
+  // A method the /__test/ fail hook makes throw once, to test recovery,
+  // after letting `after` calls of it through.
+  #failNext: { method: string; after: number } | undefined;
 
   constructor(ctx: DurableObjectState, env: HubEnv) {
     super(ctx, env);
@@ -194,6 +196,7 @@ export class TenantObject extends DurableObject<HubEnv> {
 
   /** The tenant's current policy, or null before createTenant. */
   async policy(): Promise<Outcome<TenantPolicy | null>> {
+    this.#maybeFail('policy');
     return this.#run(() => {
       try {
         return this.#svc().authority.policy(this.#tenant);
@@ -322,8 +325,7 @@ export class TenantObject extends DurableObject<HubEnv> {
         action?.scope !== 'read' ||
         action.tenant !== signed.action.tenant ||
         action.repo !== signed.action.repo ||
-        action.paths.length !== 1 ||
-        action.paths[0] !== '**'
+        !isWhole(action)
       ) {
         throw new AuthorityError(
           'scope_denied',
@@ -381,33 +383,44 @@ export class TenantObject extends DurableObject<HubEnv> {
     return this.#read(signed, (m, a) => m.tree(a, view));
   }
 
+  // One file at the head, or at `version` when one is given, with no
+  // budget: the raw route and the file page read one file at a time, and
+  // the change page reads both versions of a file to expand its context.
+  // At a version that does not hold the path, it is refused as `read`
+  // refuses.
   async read(
     signed: Signed,
     view: string,
-    path: string
+    path: string,
+    version?: number
   ): Promise<Outcome<Uint8Array>> {
-    return this.#read(signed, (m, a) => m.read(a, view, path));
+    return this.#read(signed, (m, a) =>
+      version === undefined
+        ? m.read(a, view, path)
+        : m.readAt(a, view, version, path)
+    );
   }
 
-  // One file at one version, refused as `read` refuses and for a version
-  // that does not hold it, as for expanding the context of a change.
-  async readAt(
+  // One version with what identifies it and the view's head version; the
+  // head when `version` is null. The file page shows which version it has.
+  async snapshot(
     signed: Signed,
     view: string,
-    version: number,
-    path: string
-  ): Promise<Outcome<Uint8Array>> {
-    return this.#read(signed, (m, a) => m.readAt(a, view, version, path));
+    version: number | null
+  ): Promise<Outcome<Snapshot>> {
+    return this.#read(signed, (m, a) => m.snapshot(a, view, version));
   }
 
-  // A file's size, line count and type from the record stored at upload,
-  // without opening it, refused as `read` refuses.
+  // A file's size, line count and type at the head, or at `version` when
+  // one is given, from the record stored at upload, without opening it,
+  // refused as `read` refuses.
   async facts(
     signed: Signed,
     view: string,
-    path: string
+    path: string,
+    version?: number
   ): Promise<Outcome<FileFacts>> {
-    return this.#read(signed, (m, a) => m.facts(a, view, path));
+    return this.#read(signed, (m, a) => m.facts(a, view, path, version));
   }
 
   async versions(
@@ -476,12 +489,7 @@ export class TenantObject extends DurableObject<HubEnv> {
     return this.#run(async () => {
       const scope = STEP_SCOPE[step];
       const { action } = signed;
-      if (
-        scope === undefined ||
-        action.scope !== scope ||
-        action.paths.length !== 1 ||
-        action.paths[0] !== '**'
-      ) {
+      if (scope === undefined || action.scope !== scope || !isWhole(action)) {
         throw new AuthorityError(
           'scope_denied',
           `${step} needs ${String(scope)} over the whole repository`
@@ -540,11 +548,7 @@ export class TenantObject extends DurableObject<HubEnv> {
         );
       }
       const { action } = signed;
-      if (
-        action.scope !== 'edit' ||
-        action.paths.length !== 1 ||
-        action.paths[0] !== '**'
-      ) {
+      if (action.scope !== 'edit' || !isWhole(action)) {
         throw new AuthorityError(
           'scope_denied',
           'seeding patches needs edit over the whole repository'
@@ -570,14 +574,19 @@ export class TenantObject extends DurableObject<HubEnv> {
     });
   }
 
-  // Test hook: makes the next call to `method` throw, as a failing tenant
-  // would.
-  async testFailNext(method: string): Promise<void> {
-    this.#failNext = method;
+  // Test hook: makes a call to `method` throw, as a failing tenant would:
+  // the next one, or the one after `after` calls that go through.
+  async testFailNext(method: string, after = 0): Promise<void> {
+    this.#failNext = { method, after };
   }
 
   #maybeFail(method: string): void {
-    if (this.#failNext !== method) return;
+    const armed = this.#failNext;
+    if (armed?.method !== method) return;
+    if (armed.after > 0) {
+      this.#failNext = { method, after: armed.after - 1 };
+      return;
+    }
     this.#failNext = undefined;
     throw new Error(`${method} failed on purpose`);
   }
@@ -738,6 +747,17 @@ export class TenantObject extends DurableObject<HubEnv> {
     }
     return { rows, objects: objects.length, hits };
   }
+}
+
+// Whether an action is over the whole repository: `**` alone, with nothing
+// left out. Every migration step needs that.
+function isWhole(action: Action): boolean {
+  return (
+    Array.isArray(action.paths) &&
+    action.paths.length === 1 &&
+    action.paths[0] === '**' &&
+    (action.except === undefined || action.except.length === 0)
+  );
 }
 
 // Every object in the bucket, across pages.

@@ -9,9 +9,12 @@ import {
   listTree,
   listVersions,
   loadChange,
+  openRepo,
+  pinnedVersion,
   readFacts,
   readFile,
   repoSettings,
+  type Viewer,
 } from './repo';
 import { listWebSessions, webSession } from './session';
 
@@ -115,31 +118,74 @@ async function asPage<T>(
   }
 }
 
+// Runs the loader of a page that reads a repository, for whoever asks. A
+// public repository answers a visitor with no session. For anything else
+// that visitor is sent to sign in, as every page sent them before a
+// repository could be public, so a private repository and a missing one
+// look the same from outside. The shared 404 becomes the not-found page,
+// and a member whose organization left the handle gets the redirect `moved`
+// builds.
+async function asReader<T>(
+  run: (viewer: Viewer) => Promise<T>,
+  moved: (handle: string) => AnyRedirect
+): Promise<T> {
+  const viewer = await webSession();
+  try {
+    return await run(viewer);
+  } catch (error) {
+    if (error instanceof OrgMoved) throw moved(error.handle);
+    if (error instanceof HubError && error.status === 404) throw notFound();
+    // A visitor who must sign in, or who is over the request limit: signing
+    // in lifts that limit too. The web API answers them 401 and 429.
+    if (
+      viewer === null &&
+      ((error instanceof Response && error.status === 401) ||
+        (error instanceof HubError && error.status === 429))
+    ) {
+      throw redirect({ to: '/sign-in' });
+    }
+    throw error;
+  }
+}
+
 /**
- * The tree and, when a file is open, that file: its text when it is small
- * enough to send with the page, otherwise only its size, and the browser loads
- * it from the raw route. Size and type come from the facts stored at upload,
- * so only a file sent with the page is opened here.
+ * The tree of one version and, when a file is open, that file: its text
+ * when it is small enough to send with the page, otherwise only its size,
+ * and the browser loads it from the raw route. `at` pins a version; without
+ * it the page shows the head. The file's size and type come from the facts
+ * stored at upload, read at the version the tree came from, so the two
+ * always agree and only a file sent with the page is opened here.
  */
 export const getTreePage = createServerFn({ method: 'GET' })
-  .validator((input: { org: string; repo: string; path: string }) => input)
+  .validator(
+    (input: { org: string; repo: string; path: string; at?: number }) => input
+  )
   .handler(async ({ data }) =>
-    asPage(
-      async (signedIn) => {
-        const entries = await listTree(signedIn, data.org, data.repo);
-        const paths = entries.map((e) => e.path);
-        if (data.path === '') return { paths, file: null };
-        const entry = entries.find((e) => e.path === data.path);
+    asReader(
+      async (viewer) => {
+        const open = await openRepo(viewer, data.org, data.repo);
+        const tree = await listTree(open, pinnedVersion(data.at));
+        const paths = tree.entries.map((e) => e.path);
+        const shown = {
+          public: open.public,
+          version: tree.version,
+          revision: tree.revision,
+          at: tree.at,
+          head: tree.head,
+          paths,
+        };
+        if (data.path === '') return { ...shown, file: null };
+        const entry = tree.entries.find((e) => e.path === data.path);
         if (entry === undefined) {
           // A directory shows the tree; anything else is the shared 404.
           if (paths.some((p) => p.startsWith(`${data.path}/`)))
-            return { paths, file: null };
+            return { ...shown, file: null };
           throw new HubError(404, 'not_found', 'not found');
         }
-        const facts = await readFacts(signedIn, data.org, data.repo, data.path);
+        const facts = await readFacts(open, data.path, tree.version);
         const inline = !facts.binary && facts.size <= INLINE_TEXT;
         return {
-          paths,
+          ...shown,
           file: {
             path: data.path,
             // Names these bytes: a new version of the path gets a new id.
@@ -149,7 +195,7 @@ export const getTreePage = createServerFn({ method: 'GET' })
             binary: facts.binary,
             text: inline
               ? new TextDecoder().decode(
-                  await readFile(signedIn, data.org, data.repo, data.path)
+                  await readFile(open, data.path, tree.version)
                 )
               : null,
           },
@@ -159,17 +205,21 @@ export const getTreePage = createServerFn({ method: 'GET' })
         redirect({
           to: '/$org/$repo/tree/$',
           params: { org: handle, repo: data.repo, _splat: data.path },
+          search: data.at === undefined ? {} : { at: data.at },
           ...MOVED,
         })
     )
   );
 
-/** The repository's versions, newest first. */
+/** The repository's versions, newest first, and whether it is public. */
 export const getVersions = createServerFn({ method: 'GET' })
   .validator((input: { org: string; repo: string }) => input)
   .handler(async ({ data }) =>
-    asPage(
-      (signedIn) => listVersions(signedIn, data.org, data.repo),
+    asReader(
+      async (viewer) => {
+        const open = await openRepo(viewer, data.org, data.repo);
+        return { public: open.public, versions: await listVersions(open) };
+      },
       (handle) =>
         redirect({
           to: '/$org/$repo/changes',
@@ -186,8 +236,14 @@ export const getVersions = createServerFn({ method: 'GET' })
 export const getChange = createServerFn({ method: 'GET' })
   .validator((input: { org: string; repo: string; version: string }) => input)
   .handler(async ({ data }) =>
-    asPage(
-      (signedIn) => loadChange(signedIn, data.org, data.repo, data.version),
+    asReader(
+      async (viewer) => {
+        const open = await openRepo(viewer, data.org, data.repo);
+        return {
+          public: open.public,
+          ...(await loadChange(open, data.version)),
+        };
+      },
       (handle) =>
         redirect({
           to: '/$org/$repo/changes/$version',

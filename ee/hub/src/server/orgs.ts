@@ -6,7 +6,7 @@ import {
   proveRevoke,
   type TenantPolicy,
 } from '@thaddeus.run/authority';
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 
 import { tenantOf, TrustedError, unwrap } from '../trusted/client';
 import { emailAllowed } from './auth';
@@ -24,6 +24,7 @@ import {
 } from './db/schema';
 import { HubError, notFound, OrgMoved } from './errors';
 import { derivePolicy, type MemberKeys, samePolicy } from './policy';
+import { publicReaderOf } from './public-reader';
 import { webDidOf, webKeyOf } from './web-key';
 
 // An organization handle is the first part of every repository address, so
@@ -741,7 +742,17 @@ export async function keysOf(userId: string): Promise<string[]> {
   return [...web, ...linked].map((k) => k.did);
 }
 
-/** The policy an organization's members in Postgres call for. */
+// A repository the hub serves: cut over and not withdrawn.
+const served = and(
+  isNotNull(repositories.cutoverAt),
+  isNull(repositories.withdrawnAt)
+);
+
+/**
+ * The policy Postgres calls for: an organization's members with their keys
+ * and grants, and its public reader with read on each repository that is
+ * public now.
+ */
 export async function memberPolicy(orgId: string) {
   const rows = await db()
     .select()
@@ -755,14 +766,94 @@ export async function memberPolicy(orgId: string) {
       dids: await keysOf(row.userId),
     });
   }
-  return derivePolicy(withKeys);
+  const open = await db()
+    .select({ name: repositories.name })
+    .from(repositories)
+    .where(
+      and(
+        eq(repositories.orgId, orgId),
+        isNotNull(repositories.publicAt),
+        served
+      )
+    );
+  if (open.length === 0) return derivePolicy(withKeys);
+  const reader = await publicReaderOf(orgId, { create: true });
+  if (reader === null) throw new Error(`no public reader key for ${orgId}`);
+  return derivePolicy(withKeys, {
+    did: reader.did,
+    repos: open.map((r) => r.name),
+  });
+}
+
+/**
+ * Makes a repository public or private, for an admin of its organization,
+ * then updates the tenant policy: public adds the organization's public
+ * reader with read over the repository, private takes that grant away.
+ * Saying what already holds changes no row and still brings the policy in
+ * line.
+ *
+ * If the policy cannot be updated, a repository that was to become public
+ * goes back to private, so the page never calls public what the tenant
+ * refuses. One that was to become private stays private here: the hub stops
+ * reading it for outsiders at once, and the next policy update drops the
+ * grant.
+ */
+export async function setRepoVisibility(
+  actorId: string,
+  handle: string,
+  repo: string,
+  isPublic: boolean
+): Promise<void> {
+  const { id: orgId } = await requireAdmin(handle, actorId);
+  const isRepo = and(
+    eq(repositories.orgId, orgId),
+    eq(repositories.name, repo),
+    served
+  );
+  const [row] = await db()
+    .select({ publicAt: repositories.publicAt })
+    .from(repositories)
+    .where(isRepo);
+  if (row === undefined) throw notFound();
+  if ((row.publicAt !== null) === isPublic) {
+    await syncPolicy(orgId, actorId);
+    return;
+  }
+  const publicAt = isPublic ? new Date() : null;
+  await db().update(repositories).set({ publicAt }).where(isRepo);
+  try {
+    await syncPolicy(orgId, actorId);
+  } catch (error) {
+    if (publicAt !== null) {
+      // Only while the row still holds this save.
+      await db()
+        .update(repositories)
+        .set({ publicAt: null })
+        .where(and(isRepo, eq(repositories.publicAt, publicAt)));
+    }
+    throw error;
+  }
 }
 
 /**
  * Brings the tenant's policy in line with Postgres, signed by the acting
- * admin's web key. Two admins saving at once race on the policy version: the
- * loser rereads every member, including the winner's change, and tries again,
- * up to five times.
+ * admin's web key, and answers the policy in force once the two agree.
+ *
+ * Several saves can run this at once. Each round reads the policy version
+ * first and Postgres after it, so a body is never older than the version it
+ * names, and a save that publishes in between makes this one conflict and
+ * derive again. After a publish that went through, it looks again instead of
+ * returning. Another save may have changed Postgres back to what the policy
+ * already said, found nothing to do and left the version alone, and the body
+ * just published would then be stale with nobody left to notice. Whoever
+ * published last checks last, so once the saves stop, the policy matches
+ * Postgres.
+ *
+ * Five conflicts, or twenty rounds in all, end it with 409. Once this call
+ * has published, though, its caller's save is in force in the tenant, so
+ * nothing that goes wrong in a later round fails it: the caller would undo
+ * in Postgres what the tenant already enforces. It answers the policy it
+ * published, and whoever is still publishing does the checking.
  */
 export async function syncPolicy(
   orgId: string,
@@ -771,28 +862,42 @@ export async function syncPolicy(
   const tenant = tenantOf(hubEnv(), orgId);
   const actor = await webKeyOf(actingUserId);
   const service = await tenant.did();
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const body = await memberPolicy(orgId);
-    const current = unwrap(await tenant.policy());
-    if (current === null) throw new Error(`${orgId} has no tenant`);
-    if (samePolicy(current, body)) return current;
-    const change = {
-      service,
-      tenant: orgId,
-      admin: actor.did,
-      expectedVersion: current.version,
-      policy: body,
-    };
-    const outcome = await tenant.changePolicy(
-      change,
-      proveChangePolicy(actor, change)
-    );
-    if (outcome.ok) return outcome.value;
-    if (outcome.code !== 'conflict') {
-      throw new TrustedError(outcome.code, outcome.message);
+  let published: TenantPolicy | undefined;
+  let conflicts = 0;
+  try {
+    for (let round = 0; round < 20 && conflicts < 5; round++) {
+      const current = unwrap(await tenant.policy());
+      if (current === null) throw new Error(`${orgId} has no tenant`);
+      const body = await memberPolicy(orgId);
+      if (samePolicy(current, body)) return current;
+      const change = {
+        service,
+        tenant: orgId,
+        admin: actor.did,
+        expectedVersion: current.version,
+        policy: body,
+      };
+      const outcome = await tenant.changePolicy(
+        change,
+        proveChangePolicy(actor, change)
+      );
+      if (outcome.ok) {
+        published = outcome.value;
+      } else if (outcome.code === 'conflict') {
+        conflicts++;
+      } else {
+        throw new TrustedError(outcome.code, outcome.message);
+      }
     }
+    throw new HubError(409, 'conflict', 'the policy kept changing; try again');
+  } catch (error) {
+    if (published === undefined) throw error;
+    console.error(
+      `could not confirm the policy of ${orgId} after publishing version ${published.version}`,
+      error
+    );
+    return published;
   }
-  throw new HubError(409, 'conflict', 'the policy kept changing; try again');
 }
 
 /**

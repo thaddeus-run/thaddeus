@@ -304,7 +304,7 @@ export function ChangeView(props: {
   const loadDiffFiles = useCallback(
     async (fileDiff: FileDiffMetadata): Promise<FileDiffLoadedFiles> => {
       const read = async (path: string, at: number): Promise<string> => {
-        const res = await fetch(`${rawUrl(org, repo, path)}?version=${at}`);
+        const res = await fetch(`${rawUrl(org, repo, path)}?at=${at}`);
         if (!res.ok) throw new Error(`the raw route answered ${res.status}`);
         return res.text();
       };

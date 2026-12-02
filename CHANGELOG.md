@@ -5,7 +5,43 @@ All notable changes to Thaddeus. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- A grant in `@thaddeus.run/authority` can leave paths out with `except`, a list
+  of `dir/**` or exact paths, and an action can too. An exclusion wins over
+  every other grant of the same scope in the same repository. A request over a
+  wider pattern is refused unless its own `except` covers each exclusion it
+  touches. Key custody, head advancement, queued tickets and the audit records
+  hold to it. A grant or action without `except` signs and encodes as before, so
+  older clients keep working.
+
+- `Migrator.snapshot` in `@thaddeus.run/migrate` answers one version of a
+  cut-over view with its number, revision, time and the view's head version. A
+  migration step over the whole repository refuses an authorization that leaves
+  paths out.
+
+- ThadHub's file page names the version it shows and its revision. An address
+  with `?at=<version>` keeps showing that version: the tree, the file and the
+  raw download, including files deleted since. The changes list and each change
+  link to the files at that version.
+
+- An admin can leave paths out of a member's grant on the members page. The
+  member's tree, files, earlier versions, raw downloads and change pages leave
+  those paths out from their next request, and a change counts them as hidden.
+
+- An admin can make a ThadHub repository public on its settings page. Anyone
+  with its address then reads all of it without signing in. The organization's
+  tenant policy names a public reader with read on that repository, and every
+  such read is signed by that key and checked like any other. A visitor who is
+  not signed in is limited to 120 requests a minute per address, and all such
+  visitors of one organization to 600 a minute. Making it private again stops
+  those reads from the next request.
+
 ### Changed
+
+- ThadHub's file tree starts with every folder closed, except the ones that lead
+  to the open file. The tree of changed files on a change page still starts
+  open.
 
 - ThadHub takes a migration in bounded steps: `open`, `evidence`, `finish`,
   `missing`, `upload`, `patches`, `verify` and `cutover`. Each request keeps its
@@ -35,6 +71,12 @@ All notable changes to Thaddeus. Format follows
   `thaddeus serve` did while it loaded a 15,000-file repository from disk, the
   CLI sends the read again, up to 30 times. Before the cutover it reads only the
   source's view heads, not the whole source again.
+
+### Removed
+
+- Nightlies no longer report to the status page's Releases heartbeat. The job
+  failed every nightly with a 404 from the heartbeat URL and marked healthy runs
+  as failed.
 
 ### Fixed
 

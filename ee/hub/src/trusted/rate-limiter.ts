@@ -19,6 +19,11 @@ interface Counter {
   readonly lastRequest: number;
 }
 
+interface Window {
+  readonly count: number;
+  readonly start: number;
+}
+
 // One object per rate-limit key (address and path), so every isolate and
 // location counts against the same place. The count lives in storage, so an
 // evicted object does not forget it.
@@ -49,6 +54,35 @@ export class RateLimiter extends DurableObject<HubEnv> {
       lastRequest: now,
     });
     return { allowed: true, retryAfter: null };
+  }
+
+  // Counts one request in a fixed window: the window opens at its first
+  // request and closes `window` seconds later, however many requests came.
+  // Reads of public repositories use this. `consume` would never reset for
+  // a reader who keeps asking less than `window` seconds apart.
+  async count(rule: RateRule): Promise<RateDecision> {
+    const now = Date.now();
+    const data = await this.ctx.storage.get<Window>('window');
+    if (data === undefined || now - data.start >= rule.window * 1000) {
+      await this.ctx.storage.put<Window>('window', { count: 1, start: now });
+      return { allowed: true, retryAfter: null };
+    }
+    if (data.count >= rule.max) {
+      return {
+        allowed: false,
+        retryAfter: Math.ceil((data.start + rule.window * 1000 - now) / 1000),
+      };
+    }
+    await this.ctx.storage.put<Window>('window', {
+      count: data.count + 1,
+      start: data.start,
+    });
+    return { allowed: true, retryAfter: null };
+  }
+
+  // Test hook: forgets every count, so the next request opens a new window.
+  async testReset(): Promise<void> {
+    await this.ctx.storage.deleteAll();
   }
 
   // Test hook: throws the object away. The next call builds a new instance

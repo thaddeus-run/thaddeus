@@ -163,6 +163,16 @@ export interface MigratedVersion {
 }
 
 /**
+ * One version of a cut-over view as a reader sees it: what identifies the
+ * version, the view's head version when it was read, and the files of the
+ * version the reader may read.
+ */
+export interface Snapshot extends MigratedVersion {
+  readonly head: number;
+  readonly entries: Entry[];
+}
+
+/**
  * One path a version changed. `before` and `after` are content ids, null on
  * the side where the file is absent.
  */
@@ -1269,24 +1279,27 @@ export class Migrator {
 
   /**
    * The size, line count and type of one file at a cut-over view's current
-   * head, from the facts record stored with it, so a page can tell a large
-   * or binary file without opening it. Refuses as `read` does when the head
-   * holds no file at `path` that `authorization` may read. A file uploaded
-   * before facts were recorded has no record and is opened to learn them.
+   * head, or at `version` when one is given, from the facts record stored
+   * with it, so a page can tell a large or binary file without opening it.
+   * Refuses as `read` and `readAt` do when that version holds no file at
+   * `path` that `authorization` may read. A file uploaded before facts were
+   * recorded has no record and is opened to learn them.
    */
   async facts(
     authorization: Authorization,
     view: string,
-    path: string
+    path: string,
+    version?: number
   ): Promise<FileFacts> {
     const { tenant, repo, head } = await this.#served(authorization, view);
-    const entry = (await this.treeAt(authorization, view, head.version)).find(
+    const wanted = version ?? head.version;
+    const entry = (await this.treeAt(authorization, view, wanted)).find(
       (e) => e.path === path
     );
     if (entry === undefined) {
       throw new MigrationError(
         'not_in_evidence',
-        `${view} has no readable ${path} at its head`
+        `${view} has no readable ${path} at version ${wanted}`
       );
     }
     const stored = await this.#facts(tenant, repo, entry);
@@ -1326,11 +1339,34 @@ export class Migrator {
     view: string,
     version: number
   ): Promise<Entry[]> {
+    return (await this.snapshot(authorization, view, version)).entries;
+  }
+
+  /**
+   * One version of a cut-over view with what identifies it: its number, its
+   * revision, when the service recorded it, and the view's head version at
+   * this read. `version` null means the head. A page that shows files uses
+   * this to say which version it shows and whether a newer one exists.
+   * Refuses with `not_in_evidence` for a version the view does not have.
+   */
+  async snapshot(
+    authorization: Authorization,
+    view: string,
+    version: number | null
+  ): Promise<Snapshot> {
     const { tenant, repo, head } = await this.#served(authorization, view);
-    this.#has(view, head, version);
-    const records = await this.#chain(tenant, repo, view, head, version);
-    const entries = await this.#entries(tenant, repo, records.at(-1));
-    return entries.filter((e) => authorization.allows(e.path));
+    const wanted = version ?? head.version;
+    this.#has(view, head, wanted);
+    const records = await this.#chain(tenant, repo, view, head, wanted);
+    const record = records.at(-1) ?? head;
+    const entries = await this.#entries(tenant, repo, record);
+    return {
+      version: record.version,
+      revision: record.revision,
+      at: record.at,
+      head: head.version,
+      entries: entries.filter((e) => authorization.allows(e.path)),
+    };
   }
 
   /**
@@ -1650,7 +1686,7 @@ export class Migrator {
         `this step needs a ${scope} authorization, not ${authorization.scope}`
       );
     }
-    if (whole && !authorization.paths.includes('**')) {
+    if (whole && !authorization.whole) {
       throw new MigrationError(
         'scope_denied',
         'a migration step needs an authorization over the whole repository (**)'

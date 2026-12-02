@@ -8,12 +8,11 @@ import {
   type Authority,
   type Authorization,
   internalsOf,
-  reaches,
   writeAudit,
 } from './authority';
 import { digest, utf8 } from './codec';
 import { AuthorityError } from './errors';
-import { assertPath, type Scope } from './scope';
+import { assertPath, reaches, type Scope } from './scope';
 import type { CredentialClaims } from './token';
 
 // What a gate acts on: the credential and the exact repository the authority
@@ -266,7 +265,7 @@ export class KeyCustody {
           `${event} needs a ${scope} authorization, not ${action.scope}`
         );
       }
-      if (!reaches(action.paths, path)) {
+      if (!reaches(action.paths, action.except ?? [], path)) {
         throw new AuthorityError(
           'scope_denied',
           `${path} is outside the authorized paths`

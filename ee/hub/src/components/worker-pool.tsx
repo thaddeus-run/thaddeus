@@ -31,11 +31,14 @@ const highlighterOptions: WorkerInitializationRenderOptions = {
   preferredHighlighter: 'highlights',
 };
 
-// One pool of Pierre's highlight workers for the app, so highlighting a large
-// file or change runs off the main thread. Every Pierre component below picks
-// it up from context. Pierre creates the pool only where `window` exists, so
-// server rendering passes no pool and starts no Worker; in the browser the
-// pool is created once, during hydration, and kept across pages.
+// One pool of Pierre's highlight workers, so highlighting a large file or
+// change runs off the main thread. The file page and the change page each
+// wrap themselves in it, for members and visitors alike, and every Pierre
+// component below picks it up from context. Pierre keeps one pool for the
+// tab: moving between those two pages keeps it, and it stops once no page
+// that needs it is open, so the dashboard and the settings start no Worker.
+// Pierre creates the pool only where `window` exists, so server rendering
+// passes no pool and starts no Worker.
 export function HighlightPool(props: {
   readonly children: ReactNode;
 }): ReactNode {

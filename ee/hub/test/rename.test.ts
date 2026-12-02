@@ -477,8 +477,7 @@ describe('after the rename', () => {
     const tenantId = /org-[0-9a-f]{36}/;
     const partPath = (handle: string) => `/api/changes/${handle}/web/2?part=0`;
     const pagePath = (handle: string) => `/api/changes/${handle}/web/2`;
-    const rawPath = (handle: string) =>
-      `/api/raw/${handle}/web/src/a.ts?version=1`;
+    const rawPath = (handle: string) => `/api/raw/${handle}/web/src/a.ts?at=1`;
     expect(orgId).toMatch(/^org-[0-9a-f]{36}$/);
     expect(current).toBe(second);
 
@@ -522,7 +521,7 @@ describe('after the rename', () => {
       200,
       "export const a = 'one';\n",
     ]);
-    const head = await alice.fetch(`/api/raw/${second}/web/src/a.ts?version=2`);
+    const head = await alice.fetch(`/api/raw/${second}/web/src/a.ts?at=2`);
     expect([head.status, await head.text()]).toEqual([
       200,
       "export const a = 'two';\n",

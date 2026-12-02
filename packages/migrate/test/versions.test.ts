@@ -470,3 +470,86 @@ describe('sending files to a migration target', () => {
     expect(await s.backend.list('trusted/acme/')).toHaveLength(1);
   });
 });
+
+describe('a snapshot of one version', () => {
+  test('names the version it shows, its revision and the head it was read under', async () => {
+    const { s, st, main } = await migrated();
+    const latest = await s.migrator.snapshot(st.read, 'main', null);
+    expect(latest).toEqual({
+      version: 3,
+      revision: main.history[3]?.revision ?? '',
+      at: s.clock.now(),
+      head: 3,
+      entries: await s.migrator.tree(st.read, 'main'),
+    });
+    const second = await s.migrator.snapshot(st.read, 'main', 2);
+    expect(second.version).toBe(2);
+    expect(second.revision).toBe(main.history[2]?.revision ?? '');
+    expect(second.head).toBe(3);
+    expect(second.entries).toEqual(await s.migrator.treeAt(st.read, 'main', 2));
+  });
+
+  test('lists only what the credential may read, and refuses what treeAt refuses', async () => {
+    const { owner, s, st } = await migrated();
+    const narrow = await readOnly(s, owner, ['src/**']);
+    expect(
+      (await s.migrator.snapshot(narrow, 'main', 2)).entries.map((e) => e.path)
+    ).toEqual(['src/lib.rs', 'src/main.rs']);
+    for (const version of [-1, 4, 1.5]) {
+      await refused(
+        s.migrator.snapshot(st.read, 'main', version),
+        'not_in_evidence'
+      );
+    }
+    await refused(s.migrator.snapshot(st.edit, 'main', null), 'scope_denied');
+    await s.migrator.rollback(st.integrate);
+    await refused(s.migrator.snapshot(st.read, 'main', null), 'wrong_state');
+  });
+});
+
+describe('a credential that leaves paths out', () => {
+  test('sees every version without them: names, files, changes and patches', async () => {
+    const { owner, s } = await migrated();
+    const most = await readOnly(s, owner, ['**'], ['docs/**', 'src/lib.rs']);
+    expect((await s.migrator.tree(most, 'main')).map((e) => e.path)).toEqual([
+      'src/main.rs',
+      'src/util.rs',
+    ]);
+    expect(
+      (await s.migrator.treeAt(most, 'main', 2)).map((e) => e.path)
+    ).toEqual(['README.md', 'src/main.rs']);
+
+    const third = await s.migrator.changes(most, 'main', 3);
+    expect(third.changed.map((c) => c.path)).toEqual([
+      'README.md',
+      'src/main.rs',
+      'src/util.rs',
+    ]);
+    expect(third.hidden).toBe(1);
+
+    expect(text(await s.migrator.read(most, 'main', 'src/main.rs'))).toBe(
+      'fn main() { run(); }'
+    );
+    for (const path of ['docs/guide.md', 'src/lib.rs']) {
+      await refused(s.migrator.read(most, 'main', path), 'not_in_evidence');
+      await refused(
+        s.migrator.readAt(most, 'main', 2, path),
+        'not_in_evidence'
+      );
+      await refused(
+        s.migrator.patchesAt(most, 'main', 2, [path]),
+        'scope_denied'
+      );
+    }
+    expect(
+      await s.migrator.patchesAt(most, 'main', 3, ['src/main.rs'])
+    ).toHaveLength(1);
+  });
+
+  test('is not an authorization over the whole repository', async () => {
+    const { owner, s, st } = await migrated();
+    const most = await readOnly(s, owner, ['**'], ['docs/**']);
+    await refused(s.migrator.export(most), 'scope_denied');
+    expect(typeof (await s.migrator.export(st.read))).toBe('string');
+  });
+});

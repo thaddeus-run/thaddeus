@@ -11,6 +11,7 @@ import {
   logUnexpected,
   notFound,
   OrgMoved,
+  signInFirst,
 } from './errors';
 import { orgsOf, withHandles } from './orgs';
 import { boundedBody } from './signed-request';
@@ -86,9 +87,7 @@ export async function requireWebSession(): Promise<{
   session: WebSession;
 }> {
   const found = await webSession();
-  if (found === null) {
-    throw Response.json({ error: 'sign in first' }, { status: 401 });
-  }
+  if (found === null) throw signInFirst();
   return found;
 }
 
@@ -156,19 +155,47 @@ export async function withWebSession(
     userId = signedIn.user.id;
     return await handler(signedIn);
   } catch (error) {
-    if (error instanceof Response) return error;
-    if (error instanceof OrgMoved) return movedResponse(error.handle);
-    if (error instanceof HubError) return errorResponse(error);
-    if (error instanceof TrustedError) {
-      if (NOT_YOURS.has(error.code)) return errorResponse(notFound());
-      const theirs = userId === undefined ? [] : await orgsOf(userId);
-      return errorResponse(
-        new HubError(500, error.code, withHandles(error.message, theirs))
-      );
-    }
-    logUnexpected('a signed-in route', error);
-    throw error;
+    return refusal(error, userId);
   }
+}
+
+/**
+ * Runs an API handler that also answers a visitor with no session, who gets
+ * null as the viewer: the routes that read a repository, since a public one
+ * is readable without signing in. Refusals are answered as in
+ * withWebSession. Opening a repository that is not public throws the 401 a
+ * visitor always got from these routes, so without a session a private
+ * repository and a missing one look the same.
+ */
+export async function withViewer(
+  handler: (
+    viewer: { user: User; session: WebSession } | null
+  ) => Promise<Response>
+): Promise<Response> {
+  let viewer: { user: User; session: WebSession } | null = null;
+  try {
+    viewer = await webSession();
+    return await handler(viewer);
+  } catch (error) {
+    return refusal(error, viewer?.user.id);
+  }
+}
+
+// The response for whatever a handler threw. Anything unexpected is logged
+// and thrown on, to become a bare 500.
+async function refusal(error: unknown, userId?: string): Promise<Response> {
+  if (error instanceof Response) return error;
+  if (error instanceof OrgMoved) return movedResponse(error.handle);
+  if (error instanceof HubError) return errorResponse(error);
+  if (error instanceof TrustedError) {
+    if (NOT_YOURS.has(error.code)) return errorResponse(notFound());
+    const theirs = userId === undefined ? [] : await orgsOf(userId);
+    return errorResponse(
+      new HubError(500, error.code, withHandles(error.message, theirs))
+    );
+  }
+  logUnexpected('a web route', error);
+  throw error;
 }
 
 // The answer to a member who asked under a handle their organization has
