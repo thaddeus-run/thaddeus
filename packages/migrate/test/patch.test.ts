@@ -23,7 +23,13 @@ import {
   wholeFilePatch,
 } from '../src';
 import { digest, pad, utf8 } from '../src/codec';
-import { patchFromFacts, patchWork, storedPatchFor } from '../src/patch';
+import {
+  fileFacts,
+  patchFromFacts,
+  patchLines,
+  patchWork,
+  storedPatchFor,
+} from '../src/patch';
 import {
   audited,
   Author,
@@ -49,6 +55,20 @@ const lines = (n: number): string =>
 
 // The bytes git's "\ No newline at end of file" marker adds after a side.
 const MARKER = '\n\\ No newline at end of file\n'.length;
+
+// The lines of a served patch's text by their sign, counted the plain way:
+// every line from the first hunk header on that starts with +, - or a
+// space. Null text, as a binary file has, holds none.
+function countedLines(text: string | null) {
+  const all = (text ?? '').split('\n');
+  const first = all.findIndex((l) => l.startsWith('@@'));
+  const hunks = first === -1 ? [] : all.slice(first);
+  const starting = (sign: string) =>
+    hunks.filter((l) => l.startsWith(sign)).length;
+  const additions = starting('+');
+  const deletions = starting('-');
+  return { additions, deletions, lines: additions + deletions + starting(' ') };
+}
 
 // The text a patch turns `before` into, as jsdiff applies it.
 function applied(before: string, patch: FilePatch): string | false {
@@ -412,6 +432,81 @@ describe('patchFor', () => {
     }
   });
 
+  test('patchLines counts what a patch adds, deletes and holds, without mistaking its header or its text for signs', () => {
+    const lines = (path: string, old: string | null, now: string | null) => {
+      const before = old === null ? null : bytes(old);
+      const after = now === null ? null : bytes(now);
+      return patchLines(
+        storedPatchFor(path, before, after),
+        before === null ? null : fileFacts(before),
+        after === null ? null : fileFacts(after)
+      );
+    };
+    // One line of ten changed: a deletion, an addition, three lines of
+    // context on each side. The `---` and `+++` of the header are no edits.
+    const old = Array.from({ length: 10 }, (_, i) => `line ${i + 1}\n`).join(
+      ''
+    );
+    expect(lines('a.txt', old, old.replace('line 5\n', 'five\n'))).toEqual({
+      additions: 1,
+      deletions: 1,
+      lines: 8,
+    });
+    // Lines whose own text starts with the signs, and with a hunk header.
+    expect(
+      lines(
+        'signs.txt',
+        'keep\n-- gone\n@@ -1 +1 @@\nlast\n',
+        'keep\n++ here\n@@ -1 +1 @@\nlast\n'
+      )
+    ).toEqual({ additions: 1, deletions: 1, lines: 5 });
+    // git's marker for a missing final newline is no line of the file.
+    expect(lines('end.txt', 'a\nb', 'a\nc')).toEqual({
+      additions: 1,
+      deletions: 1,
+      lines: 3,
+    });
+    // A whole patch is counted from the facts of its sides alone.
+    expect(lines('new.txt', null, 'one\ntwo\nthree')).toEqual({
+      additions: 3,
+      deletions: 0,
+      lines: 3,
+    });
+    expect(lines('old.txt', 'one\ntwo\n', null)).toEqual({
+      additions: 0,
+      deletions: 2,
+      lines: 2,
+    });
+    expect(lines('empty.txt', null, '')).toEqual({
+      additions: 0,
+      deletions: 0,
+      lines: 0,
+    });
+    expect(lines('logo.png', 'PNG\u0000one\n', 'PNG\u0000two\n')).toEqual({
+      additions: 0,
+      deletions: 0,
+      lines: 0,
+    });
+    // Every form agrees with a plain count over the text the hub serves.
+    for (const [path, a, b] of [
+      ['a.txt', old, old.replace('line 5\n', 'five\n')],
+      ['signs.txt', 'keep\n-- gone\nlast\n', 'keep\n++ here\nlast\n'],
+      ['end.txt', 'a\nb', 'a\nc'],
+      ['new.txt', null, 'one\ntwo\nthree'],
+      ['old.txt', 'one\ntwo\n', null],
+    ] as const) {
+      expect(lines(path, a, b)).toEqual(
+        countedLines(
+          patchFor(
+            path,
+            a === null ? null : bytes(a),
+            b === null ? null : bytes(b)
+          ).text
+        )
+      );
+    }
+  });
+
   test('the patch limits are the numbers the hub bounds requests with', () => {
     expect(PATCH_MAX_EDIT_LENGTH).toBe(4_000);
     expect(PATCH_EDIT_BUDGET).toBe(200_000_000);
@@ -577,6 +672,12 @@ async function expectStoredPatches(
         version.version,
         paths
       );
+      const stats = await s.migrator.patchStats(
+        st.read,
+        view.view,
+        version.version,
+        paths
+      );
       for (const [i, path] of paths.entries()) {
         const old = await side(before, path);
         const now = await side(version.entries, path);
@@ -597,6 +698,8 @@ async function expectStoredPatches(
         } else {
           expect(size).toBe(bytes);
         }
+        // Beside the size, the lines of the text the hub serves.
+        expect(stats[i]).toEqual({ bytes: size, lines: countedLines(served) });
         forms[patch.binary ? 'binary' : patch.whole ? 'whole' : 'text'] += 1;
       }
       before = version.entries;
@@ -1167,6 +1270,11 @@ describe('reading stored patches', () => {
     expect(sizes.slice(0, 2)).toEqual(
       expected.map((p) => Buffer.byteLength(p.text ?? '', 'utf8'))
     );
+    // The seeded patches' size records hold the seeded text's lines.
+    const stats = await s.migrator.patchStats(st.read, 'main', 2, paths);
+    expect(stats.slice(0, 2).map((p) => p?.lines)).toEqual(
+      expected.map((p) => countedLines(p.text))
+    );
     // After the slice, the patch the migration built stays.
     expect(stored[2]).toEqual(before[2]);
   });
@@ -1320,5 +1428,53 @@ describe('reading stored patches', () => {
         'img/logo.png',
       ])
     ).toEqual([null, null, 0]);
+  });
+
+  test('patchStats answers each patch its lines, and null lines for a record stored before them', async () => {
+    const { owner, s, st } = await migrated();
+    const sizeKey = (path: string) =>
+      patchKey('main', 2, path).replace('/patch/', '/patch-size/');
+    const paths = ['docs/guide.md', 'img/logo.png', 'src/lib.rs'];
+    const reads = await audited(s, 'plaintext.read');
+    const stats = await s.migrator.patchStats(st.read, 'main', 2, paths);
+    expect(stats.map((p) => p?.lines)).toEqual([
+      // One line of ten changed, with three lines of context on each side.
+      { additions: 1, deletions: 1, lines: 8 },
+      // Binary.
+      { additions: 0, deletions: 0, lines: 0 },
+      // Added whole, one line with no final newline.
+      { additions: 1, deletions: 0, lines: 1 },
+    ]);
+    expect(stats.map((p) => p?.bytes ?? null)).toEqual(
+      await s.migrator.patchSizes(st.read, 'main', 2, paths)
+    );
+    // A size record written before lines were stored has only its bytes.
+    const guide = await s.backend.get(sizeKey('docs/guide.md'));
+    if (guide === undefined) throw new Error('size record missing');
+    const { additions, deletions, lines, ...sized } = decodeRecord(
+      guide
+    ) as Record<string, unknown>;
+    expect([additions, deletions, lines]).toEqual([1, 1, 8]);
+    await s.backend.put(sizeKey('docs/guide.md'), encodeRecord(sized));
+    // One whose counts are not whole numbers is read the same way.
+    const lib = decodeRecord(
+      (await s.backend.get(sizeKey('src/lib.rs'))) ?? new Uint8Array()
+    ) as Record<string, unknown>;
+    await s.backend.put(
+      sizeKey('src/lib.rs'),
+      encodeRecord({ ...lib, additions: -1 })
+    );
+    expect(await s.migrator.patchStats(st.read, 'main', 2, paths)).toEqual([
+      { bytes: stats[0]?.bytes ?? -1, lines: null },
+      stats[1] ?? null,
+      { bytes: stats[2]?.bytes ?? -1, lines: null },
+    ]);
+    // Refused as patchSizes is, and nothing is opened.
+    const narrow = await readOnly(s, owner, ['src/**']);
+    await refused(
+      s.migrator.patchStats(narrow, 'main', 2, ['docs/guide.md']),
+      'scope_denied'
+    );
+    expect(await audited(s, 'plaintext.read')).toBe(reads);
   });
 });

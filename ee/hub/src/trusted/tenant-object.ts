@@ -32,6 +32,7 @@ import {
   MISSING_LIMIT,
   patchFor,
   type PatchProgress,
+  type PatchStats,
   type Progress,
   type Snapshot,
   type StoredFilePatch,
@@ -450,17 +451,19 @@ export class TenantObject extends DurableObject<HubEnv> {
     return this.#read(signed, (m, a) => m.changes(a, view, version));
   }
 
-  // How many bytes of patch text each of `paths` serves in one version,
-  // from the small record stored with each patch, without opening any;
-  // null where no patch is stored for it. Refused for any path outside the
-  // authorization, as a read is.
-  async patchSizes(
+  // What is stored beside each patch of `paths` in one version, read from
+  // its small record without opening any patch: the bytes of text it serves
+  // and its lines (how many it adds, deletes and holds), so the change page
+  // can cut its parts and say how much the version changed from one read of
+  // the records. Null where no patch is stored for a path. Refused for any
+  // path outside the authorization, as a read is.
+  async patchStats(
     signed: Signed,
     view: string,
     version: number,
     paths: string[]
-  ): Promise<Outcome<(number | null)[]>> {
-    return this.#read(signed, (m, a) => m.patchSizes(a, view, version, paths));
+  ): Promise<Outcome<(PatchStats | null)[]>> {
+    return this.#read(signed, (m, a) => m.patchStats(a, view, version, paths));
   }
 
   // One part of a change: the files of `version` that changed, limited to

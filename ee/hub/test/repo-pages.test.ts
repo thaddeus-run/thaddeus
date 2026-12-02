@@ -258,7 +258,12 @@ describe('the file page in a browser', () => {
   beforeAll(async () => {
     expect(big.length).toBeGreaterThan(256 * 1024);
     await migrateRepo(dev, aliceKey, org, 'view', [
-      { 'src/small.ts': small, 'src/big.ts': big, 'src/huge.ts': huge },
+      {
+        'src/small.ts': small,
+        'src/big.ts': big,
+        'src/huge.ts': huge,
+        'src/$odd/x.ts': 'export const odd = 1;\n',
+      },
     ]);
     browser = await chromium.launch();
   }, 240_000);
@@ -399,6 +404,33 @@ describe('the file page in a browser', () => {
         )
       )
     ).toBe(false);
+    await page.context().close();
+  }, 180_000);
+
+  test('opening a file from the tree says so until its page data is here', async () => {
+    const page = await asAlice();
+    await page.goto(`${dev.base}/${org}/view/tree/src/small.ts`);
+    await lineOnScreen(page, /^export const small = 1;/, { timeout: 60_000 });
+    const note = page.getByTestId('file-loading');
+    expect(await note.count()).toBe(0);
+    // The next file's page data is held back, as a slow read would hold it.
+    // Of the server functions, only a page's data carries a payload.
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    await page.route(/\/_serverFn\/.*payload=/, async (route) => {
+      await held;
+      await route.continue();
+    });
+    // A path the address escapes, to see it named as the tree names it.
+    await page.locator('button[data-item-path="src/$odd/"]').click();
+    await page.locator('button[data-item-path="src/$odd/x.ts"]').click();
+    await note.getByText('Loading src/$odd/x.ts').waitFor({ timeout: 10_000 });
+    // The file the page had stays under the note until the next one is here.
+    await lineOnScreen(page, /^export const small = 1;/, { timeout: 5_000 });
+    release();
+    await note.waitFor({ state: 'detached', timeout: 30_000 });
+    await lineOnScreen(page, /^export const odd = 1;/, { timeout: 60_000 });
+    expect(await note.count()).toBe(0);
     await page.context().close();
   }, 180_000);
 
@@ -580,6 +612,7 @@ describe('the change page', () => {
     files: { path: string; kind: string }[];
     hidden: number;
     parts: { start: number; count: number }[];
+    lines: { additions: number; deletions: number; lines: number } | null;
   }
   interface Line {
     path: string;
@@ -633,6 +666,8 @@ describe('the change page', () => {
     const { json } = await change(alice, '3');
     expect(json?.hidden).toBe(0);
     expect(json?.parts).toEqual([{ start: 0, count: 5 }]);
+    // Two one-line edits, two one-line files added and one deleted.
+    expect(json?.lines).toEqual({ additions: 4, deletions: 3, lines: 7 });
     const { lines } = await part(alice, '3', 0);
     const byPath = new Map(lines.map((l) => [l.path, l]));
     expect(byPath.get('src/a.ts')).toEqual({
@@ -673,6 +708,8 @@ describe('the change page', () => {
       'src/c.ts',
     ]);
     expect(json?.hidden).toBe(2);
+    // The lines of the three files he may read; the hidden two add nothing.
+    expect(json?.lines).toEqual({ additions: 2, deletions: 2, lines: 4 });
     expect(body).not.toContain('secret/');
     const { lines, body: patches } = await part(bob, '3', 0);
     expect(lines.map((l) => l.path)).toEqual([
@@ -913,6 +950,149 @@ describe('the change page in a browser', () => {
     await tab.context().close();
   }, 180_000);
 
+  test('one loading screen covers the page until the first files are drawn', async () => {
+    // The server sends the page under its loading screen.
+    expect(await (await alice.fetch(page)).text()).toContain(
+      'data-testid="change-loading"'
+    );
+    const tab = await asAlice();
+    // Every frame the page draws without its loading screen, once it has
+    // had one: whether a line of code is drawn in it.
+    await tab.addInitScript(() => {
+      const bare: boolean[] = [];
+      (window as unknown as { __bare: boolean[] }).__bare = bare;
+      let covered = false;
+      const frame = (): void => {
+        const cover =
+          document.querySelector('[data-testid="change-loading"]') !== null;
+        covered ||= cover;
+        if (covered && !cover) {
+          bare.push(
+            [...document.querySelectorAll('diffs-container')].some(
+              (host) => host.shadowRoot?.querySelector('[data-line]') != null
+            )
+          );
+        }
+        requestAnimationFrame(frame);
+      };
+      requestAnimationFrame(frame);
+    });
+    // The first part is held back, so the page has its data and no file.
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    await tab.route('**/api/changes/**', async (route) => {
+      if (new URL(route.request().url()).searchParams.get('part') === '0')
+        await held;
+      await route.continue();
+    });
+    await tab.goto(`${dev.base}${page}`);
+    await tab.waitForSelector('html[data-hydrated]', { timeout: 60_000 });
+    const screen = tab.getByTestId('change-loading');
+    await screen.getByText('Loading version 2').waitFor();
+    // The tree is mounted under it, with the bars and the stats, and the
+    // screen is what a reader sees and clicks in the middle of each.
+    await tab
+      .locator('button[data-item-path="a/context.ts"]')
+      .waitFor({ state: 'attached', timeout: 30_000 });
+    const behind = await tab.evaluate(() => {
+      const screen = document.querySelector('[data-testid="change-loading"]');
+      const under = (selector: string): boolean => {
+        const box = document.querySelector(selector)?.getBoundingClientRect();
+        if (box === undefined || box.width === 0 || box.height === 0)
+          return false;
+        const hit = document.elementFromPoint(
+          box.x + box.width / 2,
+          box.y + box.height / 2
+        );
+        return screen?.contains(hit) === true;
+      };
+      return {
+        diff: under('[data-testid="diff"]'),
+        tree: under('aside'),
+        stats: under('[data-testid="change-stats"]'),
+        inert: screen?.nextElementSibling?.hasAttribute('inert') === true,
+      };
+    });
+    expect(behind).toEqual({
+      diff: true,
+      tree: true,
+      stats: true,
+      inert: true,
+    });
+    await Bun.sleep(1_000);
+    expect(await screen.count()).toBe(1);
+    release();
+    // It goes once the first file is drawn, and not a frame before: the
+    // bars, the tree and the diff show together.
+    await screen.waitFor({ state: 'detached', timeout: 30_000 });
+    expect((await codeViewIds(tab))[0]).toBe('a/context.ts');
+    await lineOnScreen(tab, /^export const v15 = -1;/, { timeout: 10_000 });
+    const bare = await tab.evaluate(
+      () => (window as unknown as { __bare: boolean[] }).__bare
+    );
+    expect(bare.length).toBeGreaterThan(0);
+    expect(bare.filter((drawn) => !drawn)).toEqual([]);
+    await tab.context().close();
+  }, 180_000);
+
+  test('opening a change from the list shows the loading screen while its page data loads', async () => {
+    const tab = await asAlice();
+    await tab.goto(`${dev.base}/${org}/flow/changes`);
+    await tab.waitForSelector('html[data-hydrated]', { timeout: 60_000 });
+    // The change's page data is held back, as a change of thousands of
+    // files holds it. Of the server functions, only a page's data carries
+    // a payload.
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    await tab.route(/\/_serverFn\/.*payload=/, async (route) => {
+      await held;
+      await route.continue();
+    });
+    await tab.getByRole('link', { name: 'version 2' }).click();
+    const screen = tab.getByTestId('change-loading');
+    await screen.getByText('Loading version 2').waitFor({ timeout: 10_000 });
+    // The list is gone and no part of the change page shows yet.
+    expect(await tab.getByRole('link', { name: 'version 1' }).count()).toBe(0);
+    expect(await tab.getByTestId('diff').count()).toBe(0);
+    release();
+    await lineOnScreen(tab, /^export const v15 = -1;/, { timeout: 60_000 });
+    await screen.waitFor({ state: 'detached', timeout: 10_000 });
+    await tab.context().close();
+  }, 180_000);
+
+  test('the stats under the tree add up the lines of every patch', async () => {
+    // One line of 30 changed with three lines of context on each side,
+    // three files of 900 lines rewritten, a one-line file changed, and a
+    // binary file, which has no lines.
+    const data = await (
+      await alice.fetch(`/api/changes/${org}/flow/2`)
+    ).json<{ lines: unknown }>();
+    expect(data.lines).toEqual({
+      additions: 2_702,
+      deletions: 2_702,
+      lines: 5_410,
+    });
+    const tab = await asAlice();
+    await tab.goto(`${dev.base}${page}`);
+    await lineOnScreen(tab, /^export const v15 = -1;/, { timeout: 60_000 });
+    const rows = await tab
+      .getByTestId('change-stats')
+      .locator('div')
+      .evaluateAll((rows) =>
+        rows.map((row) => [
+          row.querySelector('dt')?.textContent,
+          row.querySelector('dd')?.textContent,
+        ])
+      );
+    expect(rows).toEqual([
+      ['Files', '6'],
+      ['Additions', '2,702'],
+      ['Deletions', '2,702'],
+      ['Lines', '5,410'],
+    ]);
+    await tab.context().close();
+  }, 180_000);
+
   test('scrolling to the end loads the next part', async () => {
     const tab = await asAlice();
     await tab.goto(`${dev.base}${page}`);
@@ -936,6 +1116,8 @@ describe('the change page in a browser', () => {
     );
     expect(await tab.getByText('files 1 to 3 of 6').count()).toBe(1);
     expect((await partsRequested(tab)).map((p) => p.part)).toEqual([0, 1]);
+    // Scrolling is the only way on: no button asks for the next part.
+    expect(await tab.getByRole('button', { name: /next/i }).count()).toBe(0);
     // Split by default; the stacked layout puts both sides in one column.
     const layouts = () =>
       tab.evaluate(() =>

@@ -29,6 +29,7 @@ import {
   type WindowView,
 } from './change-stream';
 import { rawUrl } from './file-view';
+import { Spinner } from './loading';
 import { THEME } from './worker-pool';
 
 type Item = CodeViewItem<undefined>;
@@ -71,9 +72,18 @@ function nearTop(viewer: { getHeight(): number; getScrollTop(): number }) {
   return height > 0 && viewer.getScrollTop() < 2 * height;
 }
 
-// Marks CodeView's scroll container for tests and measurements.
-function markScroller(node: HTMLDivElement | null): void {
-  node?.setAttribute('data-testid', 'change-scroller');
+// How long the page waits for CodeView to draw the first files it was given
+// before it shows itself anyway, so nothing can keep the loading screen up
+// for good.
+const DRAW_WAIT_MS = 3_000;
+
+// Whether CodeView has drawn a line of code. Pierre renders each file into
+// the shadow root of a <diffs-container>, one [data-line] element per line.
+function lineDrawn(scroller: HTMLElement | null): boolean {
+  for (const host of scroller?.querySelectorAll('diffs-container') ?? []) {
+    if (host.shadowRoot?.querySelector('[data-line]') != null) return true;
+  }
+  return false;
 }
 
 // Whether two statuses say the same, so the view does not draw again, and
@@ -112,8 +122,16 @@ function itemsOnScreen(
  * next files show, and files above the screen go; near the top the files
  * before it are read again and go above, and files below the screen go.
  * What is on screen stays in place through both. One part past what shows
- * is read ahead. Expanding the context around a hunk reads both versions of
- * that one file from the raw route.
+ * is read ahead. Scrolling is the only way through the change: the status
+ * line says which files show and turns a spinner while more are on their
+ * way, and offers a button only to read a part that failed again.
+ * Expanding the context around a hunk reads both versions of that one file
+ * from the raw route.
+ *
+ * `onShown` is called once the first files are drawn, or the first part
+ * failed, so the page can take its loading screen away. CodeView draws an
+ * item a frame or more after it takes it (25 to 320 ms in measurements), so
+ * the view looks for a drawn line every frame rather than go by the window.
  */
 export function ChangeView(props: {
   readonly org: string;
@@ -121,9 +139,10 @@ export function ChangeView(props: {
   readonly version: number;
   readonly files: readonly { readonly path: string }[];
   readonly parts: readonly PartRange[];
+  readonly onShown?: () => void;
   readonly ref?: Ref<ChangeViewHandle>;
 }): ReactNode {
-  const { org, repo, version } = props;
+  const { org, repo, version, onShown } = props;
   // The files and parts this view reads, as the page data first gave them.
   // The page keys the view by org, repo and version, so another change
   // mounts a new view. Page data loaded again for the same version, as after
@@ -144,6 +163,12 @@ export function ChangeView(props: {
     failed: null,
   });
   const codeView = useRef<CodeViewHandle<undefined, undefined>>(null);
+  // CodeView's scroll container, marked for tests and measurements.
+  const scroller = useRef<HTMLDivElement | null>(null);
+  const markScroller = useCallback((node: HTMLDivElement | null) => {
+    scroller.current = node;
+    node?.setAttribute('data-testid', 'change-scroller');
+  }, []);
   const loader = useRef<ChangeWindow<Item> | null>(null);
   // What CodeView holds, in order, as the window last gave it.
   const held = useRef<Item[]>([]);
@@ -173,19 +198,6 @@ export function ChangeView(props: {
     opening.current = null;
     viewer.scrollTo({ type: 'item', id: path, align: 'start' });
     viewer.render(true);
-  }, []);
-
-  // The next files, for the status line's button. It scrolls to the end of
-  // the window first, as a reader who scrolls down would, so the files above
-  // the screen can go as the next ones come; from the top of the window
-  // they could not, and the window would stop short of the next files.
-  const showNext = useCallback(() => {
-    const viewer = codeView.current?.getInstance();
-    if (viewer !== undefined) {
-      viewer.scrollTo({ type: 'position', position: Number.MAX_SAFE_INTEGER });
-      viewer.render(true);
-    }
-    loader.current?.more();
   }, []);
 
   // Moves the window when the reader nears either end of it.
@@ -283,6 +295,24 @@ export function ChangeView(props: {
     return () => cancelAnimationFrame(frame);
   }, [status, checkEdges]);
 
+  // Tells the page once CodeView has drawn a line of the first files, or at
+  // once when their part failed and there is nothing to wait for.
+  const arrived = status.end > status.first;
+  const failed = status.failed !== null;
+  useEffect(() => {
+    if (onShown === undefined || !(arrived || failed)) return;
+    if (failed) {
+      onShown();
+      return;
+    }
+    const until = performance.now() + DRAW_WAIT_MS;
+    let frame = requestAnimationFrame(function look() {
+      if (lineDrawn(scroller.current) || performance.now() > until) onShown();
+      else frame = requestAnimationFrame(look);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [arrived, failed, onShown]);
+
   useImperativeHandle(
     props.ref,
     () => ({
@@ -359,26 +389,29 @@ export function ChangeView(props: {
             <span className="text-muted" data-testid="change-window">
               {windowLabel(status.first, status.end, total)}
             </span>
-            {status.failed !== null && (
-              <span role="alert" data-testid="part-failed">
-                {status.failed}
+            {status.loading && (
+              <span
+                role="status"
+                aria-label="Loading more of the change"
+                className="self-center leading-none"
+                data-testid="change-loading-more"
+              >
+                <Spinner className="size-3" />
               </span>
             )}
-            {(below || status.failed !== null) && (
-              <button
-                type="button"
-                disabled={status.loading}
-                onClick={() =>
-                  status.failed === null ? showNext() : loader.current?.retry()
-                }
-                className="border-rule hover:border-ink border px-3 py-1 disabled:opacity-50"
-              >
-                {status.failed !== null
-                  ? 'Retry'
-                  : status.loading
-                    ? 'Loading…'
-                    : 'Show the next part'}
-              </button>
+            {status.failed !== null && (
+              <>
+                <span role="alert" data-testid="part-failed">
+                  {status.failed}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => loader.current?.retry()}
+                  className="border-rule hover:border-ink border px-3 py-1"
+                >
+                  Retry
+                </button>
+              </>
             )}
           </>
         )}

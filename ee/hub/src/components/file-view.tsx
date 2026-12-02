@@ -7,6 +7,7 @@ import {
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 
 import { FilePreview } from './file-preview';
+import { Loading } from './loading';
 import { type RawDownload, rawDownload } from './raw-download';
 import { THEME, useHighlightPoolReady } from './worker-pool';
 
@@ -166,5 +167,5 @@ export function FileView(props: {
         }}
       />
     );
-  return <p className="text-muted p-6">Loading {props.path}</p>;
+  return <Loading>Loading {props.path}</Loading>;
 }

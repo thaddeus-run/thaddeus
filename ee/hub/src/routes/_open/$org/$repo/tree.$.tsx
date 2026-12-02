@@ -1,8 +1,9 @@
-import { createFileRoute, Link } from '@tanstack/react-router';
+import { createFileRoute, Link, useRouterState } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
 
 import { ClientOnly } from '@/components/client-only';
 import { FileView, rawUrl } from '@/components/file-view';
+import { Loading, LoadingCover } from '@/components/loading';
 import { rawFetchScript } from '@/components/raw-download';
 import { RepoHeader } from '@/components/repo-header';
 import { RepoTree } from '@/components/repo-tree';
@@ -16,6 +17,11 @@ import { getTreePage } from '@/server/fns';
 // too large to travel with the page starts downloading from the raw route,
 // at the page's version, in a script in the page's head, while the browser
 // is still loading the page's own scripts, rather than after hydration.
+//
+// Opening another file loads the page data again, which can take seconds,
+// and the page keeps showing the file it had until that data is here. The
+// file's pane says so meanwhile (useOpening): a spinner over the old file,
+// with the path that is on its way.
 export const Route = createFileRoute('/_open/$org/$repo/tree/$')({
   // An `at` that is no version number becomes 0, which no repository shows,
   // so a mistyped pin is the not-found page and never silently the newest
@@ -67,12 +73,38 @@ function versionUrl(base: string, version: number): string {
   return `${base}?at=${version}`;
 }
 
+// The path this page is loading in place of the one it shows, from the
+// click in the tree, or on a link to another version of the same files,
+// until its page data is here; '' for the tree with no file open. Null when
+// nothing is loading, and when the reader is leaving for another page.
+function useOpening(org: string, repo: string): string | null {
+  return useRouterState({
+    select: (state) => {
+      const { location, resolvedLocation } = state;
+      if (!state.isLoading || resolvedLocation === undefined) return null;
+      if (location.href === resolvedLocation.href) return null;
+      const tree = `/${org}/${repo}/tree`;
+      if (location.pathname === tree) return '';
+      if (!location.pathname.startsWith(`${tree}/`)) return null;
+      // The router leaves the escapes of characters such as `$` in the
+      // pathname, so `routes/$org` reads `routes/%24org` there.
+      const path = location.pathname.slice(tree.length + 1);
+      try {
+        return decodeURIComponent(path);
+      } catch {
+        return path;
+      }
+    },
+  });
+}
+
 function Files(): ReactNode {
   const shown = Route.useLoaderData();
   const { paths, file, version, head } = shown;
   const { org, repo, _splat } = Route.useParams();
   const { at } = Route.useSearch();
   const { me } = Route.useRouteContext();
+  const opening = useOpening(org, repo);
   const pinned = at !== undefined;
   const base = file === null ? '' : rawUrl(org, repo, file.path);
   // The page reads a large file from the raw route at the version it shows.
@@ -147,7 +179,12 @@ function Files(): ReactNode {
               )}
             </ClientOnly>
           </aside>
-          <section className="min-w-0 flex-1" data-testid="file">
+          <section className="relative min-w-0 flex-1" data-testid="file">
+            {opening !== null && (
+              <LoadingCover veil testId="file-loading">
+                {opening === '' ? 'Loading the files' : `Loading ${opening}`}
+              </LoadingCover>
+            )}
             {file === null && <p className="text-muted p-6">Choose a file.</p>}
             {file?.binary === true && (
               <div className="p-6">
@@ -166,11 +203,7 @@ function Files(): ReactNode {
                   </a>
                 </div>
                 <div className="min-h-0 flex-1">
-                  <ClientOnly
-                    fallback={
-                      <p className="text-muted p-6">Loading {file.path}</p>
-                    }
-                  >
+                  <ClientOnly fallback={<Loading>Loading {file.path}</Loading>}>
                     {() => (
                       <FileView
                         path={file.path}

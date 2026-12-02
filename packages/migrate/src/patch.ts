@@ -51,6 +51,9 @@ const MARKER_BYTES = MARKER.length;
 const NEWLINE = 0x0a;
 const MINUS = 0x2d;
 const PLUS = 0x2b;
+// What starts a context line and a hunk header in a patch's text.
+const SPACE = 0x20;
+const AT = 0x40;
 
 // 32-bit FNV-1a, to hash lines for the edit lower bound.
 const FNV_OFFSET = 0x81_1c_9d_c5;
@@ -324,6 +327,58 @@ export function wholePatchBytes(
       ? 0
       : facts.size + facts.lines + MARKER_BYTES;
   return Buffer.byteLength(head, 'utf8') + side(before) + side(after);
+}
+
+/**
+ * How many lines a patch adds and deletes, and how many it holds in all with
+ * the context around them. A change page adds them up over a version without
+ * reading any patch.
+ */
+export interface PatchLines {
+  readonly additions: number;
+  readonly deletions: number;
+  readonly lines: number;
+}
+
+/**
+ * The lines of a stored patch, from the patch and the facts of the sides it
+ * was built from. A whole patch deletes every old line and adds every new
+ * one, so its counts are the sides' line counts and neither side is opened.
+ * Stored text is counted line by line. A binary file has no lines.
+ */
+export function patchLines(
+  patch: StoredFilePatch,
+  before: FileFacts | null,
+  after: FileFacts | null
+): PatchLines {
+  if (patch.binary) return { additions: 0, deletions: 0, lines: 0 };
+  if (patch.whole) {
+    const deletions = before?.lines ?? 0;
+    const additions = after?.lines ?? 0;
+    return { additions, deletions, lines: additions + deletions };
+  }
+  return textLines(patch.text ?? '');
+}
+
+// The lines of a patch's text by their sign. Everything before the first
+// hunk header is the file header, whose `---` and `+++` lines are no edits.
+// From there every line is a hunk header, a line with its sign, or git's
+// marker for a missing final newline, which is no line of the file.
+function textLines(text: string): PatchLines {
+  let additions = 0;
+  let deletions = 0;
+  let context = 0;
+  let inHunks = false;
+  for (let at = 0; at < text.length; ) {
+    const sign = text.charCodeAt(at);
+    if (sign === AT) inHunks = true;
+    else if (inHunks && sign === PLUS) additions += 1;
+    else if (inHunks && sign === MINUS) deletions += 1;
+    else if (inHunks && sign === SPACE) context += 1;
+    const end = text.indexOf('\n', at);
+    at = end === -1 ? text.length : end + 1;
+  }
+  return { additions, deletions, lines: additions + deletions + context };
 }
 
 function sameBytes(a: Uint8Array, b: Uint8Array): boolean {

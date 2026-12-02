@@ -5,7 +5,8 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* The landing's mono Ledger palette: cream paper and near-black ink, one
- * ink-blue accent and one brick for anything refused. */
+ * ink-blue accent, one brick for anything refused or deleted, and one green
+ * for the lines a change adds. */
 :root {
   --paper: #f6f3ec;
   --ink: #17171a;
@@ -17,6 +18,7 @@
   --refuse: #9a3b2e;
   --tint: rgb(43 63 181 / 8%);
   --added: rgb(46 125 50 / 14%);
+  --gain: #2e7d32;
   --removed: rgb(154 59 46 / 14%);
 }
 
@@ -31,6 +33,7 @@
   --refuse: #e08b7b;
   --tint: rgb(157 173 255 / 12%);
   --added: rgb(129 199 132 / 16%);
+  --gain: #81c784;
   --removed: rgb(224 139 123 / 16%);
 }
 
@@ -43,6 +46,7 @@
   --color-surface: var(--surface);
   --color-accent: var(--accent);
   --color-refuse: var(--refuse);
+  --color-gain: var(--gain);
   --color-tint: var(--tint);
   --font-mono: 'Fragment Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 }
@@ -53,4 +57,20 @@ html {
   font-family: var(--font-mono);
   font-size: 14px;
   -webkit-font-smoothing: antialiased;
+}
+
+/* A loading note stays unseen for a moment, so something that is ready at
+ * once never flashes it. */
+@keyframes appear {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+.appear-late {
+  animation: appear 200ms ease-out 150ms both;
 }
