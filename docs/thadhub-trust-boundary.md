@@ -65,12 +65,13 @@ including one the caller sent, becomes "another organization".
 The handle in an address only finds the organization in Postgres, so an admin
 can rename it with `POST /api/orgs/:org/rename` and nothing the tenant object
 holds changes. An old handle stays with its organization for good. It sends a
-signed-in member's reads to the same address under the new handle, and to
-everyone else it is a handle that never existed, with the same 404. A linked
-machine learns the tenant ID from the signed `POST /api/trusted/:org/resolve`,
-which answers a key whose user is a member and gives any other linked key the
-same 404. [ADR 0008](adr/0008-an-organization-has-a-permanent-tenant-id.md) has
-the reasons.
+signed-in member's reads to the same address under the new handle. On the pages
+and the web API, everyone else gets the 404 of a handle that never existed. A
+linked machine learns the tenant ID from the signed
+`POST /api/trusted/:org/resolve`, which answers a key whose user is a member and
+gives any other linked key the same 404.
+[ADR 0008](adr/0008-an-organization-has-a-permanent-tenant-id.md) has the
+reasons.
 
 ## What each store holds
 
