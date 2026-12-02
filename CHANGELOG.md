@@ -60,6 +60,11 @@ All notable changes to Thaddeus. Format follows
   after the bounded steps, and what they did not show. `ee/hub/README.md`
   describes the migration steps, resuming, and the 410 for older CLIs.
 
+- `docs/thadhub-scale-verification.md` records the file and change pages on a
+  production build, including changes of 1M lines through a real migration and
+  of 10M lines seeded through the test hook `/__test/seed-patches/:org`, which
+  `ee/hub/README.md` lists.
+
 ## [0.1.12-alpha] - 2026-12-01
 
 ### Added

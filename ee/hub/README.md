@@ -245,19 +245,20 @@ Stages whose name starts with `test` get `HUB_TEST_HOOKS=1`, which switches on
 routes under `/__test/`. On any other stage those paths are a plain 404, and
 `test/health.test.ts` checks that.
 
-| Hook                                 | Does                                               |
-| ------------------------------------ | -------------------------------------------------- |
-| `/__test/email?to=`                  | The last email sent to an address                  |
-| `/__test/oauth/authorize`            | The fake GitHub's sign-in page (`github-fake`)     |
-| `/__test/tenant/:id/{put,get,evict}` | Raw storage in a tenant object; eviction           |
-| `/__test/ratelimit/evict?k=`         | Evicts the limiter object for one key              |
-| `/__test/trusted/:id/:method`        | One tenant object method                           |
-| `/__test/backend/:id`                | One storage backend operation                      |
-| `/__test/authorize/:org`             | Signs an action for the browser's session          |
-| `/__test/replay/:id`                 | Uses a stored credential again with a fresh proof  |
-| `/__test/next-tenant-id/:id`         | Gives the next organization created this tenant ID |
-| `/__test/webkey/*`                   | Web key checks next to the root key                |
-| `/__test/link-key`                   | Links a machine key without the device flow        |
-| `/__test/db/roundtrip`               | Writes and reads Postgres through Hyperdrive       |
+| Hook                                 | Does                                                   |
+| ------------------------------------ | ------------------------------------------------------ |
+| `/__test/email?to=`                  | The last email sent to an address                      |
+| `/__test/oauth/authorize`            | The fake GitHub's sign-in page (`github-fake`)         |
+| `/__test/tenant/:id/{put,get,evict}` | Raw storage in a tenant object; eviction               |
+| `/__test/ratelimit/evict?k=`         | Evicts the limiter object for one key                  |
+| `/__test/trusted/:id/:method`        | One tenant object method                               |
+| `/__test/backend/:id`                | One storage backend operation                          |
+| `/__test/authorize/:org`             | Signs an action for the browser's session              |
+| `/__test/seed-patches/:org`          | Seeds one version's stored patches with generated text |
+| `/__test/replay/:id`                 | Uses a stored credential again with a fresh proof      |
+| `/__test/next-tenant-id/:id`         | Gives the next organization created this tenant ID     |
+| `/__test/webkey/*`                   | Web key checks next to the root key                    |
+| `/__test/link-key`                   | Links a machine key without the device flow            |
+| `/__test/db/roundtrip`               | Writes and reads Postgres through Hyperdrive           |
 
 `:id` is a tenant ID and `:org` a handle.
