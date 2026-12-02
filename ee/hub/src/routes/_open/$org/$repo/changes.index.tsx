@@ -5,7 +5,7 @@ import { RepoHeader } from '@/components/repo-header';
 import { getVersions } from '@/server/fns';
 
 // Every version of the repository, newest first.
-export const Route = createFileRoute('/_app/$org/$repo/changes/')({
+export const Route = createFileRoute('/_open/$org/$repo/changes/')({
   head: () => ({ meta: [{ title: 'Changes · ThadHub' }] }),
   loader: ({ params }) =>
     getVersions({ data: { org: params.org, repo: params.repo } }),
@@ -13,11 +13,18 @@ export const Route = createFileRoute('/_app/$org/$repo/changes/')({
 });
 
 function Versions(): ReactNode {
-  const versions = Route.useLoaderData();
+  const { versions, public: isPublic } = Route.useLoaderData();
   const { org, repo } = Route.useParams();
+  const { me } = Route.useRouteContext();
   return (
     <div>
-      <RepoHeader org={org} repo={repo} current="changes" />
+      <RepoHeader
+        org={org}
+        repo={repo}
+        current="changes"
+        public={isPublic}
+        visitor={me === null}
+      />
       <ul className="divide-rule mx-auto max-w-3xl divide-y px-6 py-6">
         {versions.map((v) => (
           <li key={v.version} className="flex gap-4 py-2">
@@ -28,9 +35,17 @@ function Versions(): ReactNode {
             >
               {`version ${v.version}`}
             </Link>
-            <span className="text-muted">
+            <span className="text-muted flex-1">
               {new Date(v.at).toLocaleString()}
             </span>
+            <Link
+              to="/$org/$repo/tree/$"
+              params={{ org, repo, _splat: '' }}
+              search={{ at: v.version }}
+              className="text-muted hover:text-ink"
+            >
+              Files
+            </Link>
           </li>
         ))}
       </ul>

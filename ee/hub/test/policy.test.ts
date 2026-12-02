@@ -65,3 +65,56 @@ test('the same members in another order give the same policy', () => {
     samePolicy(one, derivePolicy([{ admin: true, grants: [], dids: [a] }]))
   ).toBe(false);
 });
+
+test('an exclusion on a grant reaches the policy', () => {
+  const most: Grant = {
+    repo: 'app',
+    scopes: ['read'],
+    paths: ['**'],
+    except: ['.env', 'src/auth/**'],
+  };
+  const body = derivePolicy([
+    { admin: true, grants: [], dids: [a] },
+    { admin: false, grants: [most], dids: [b] },
+  ]);
+  expect(body.members.find((m) => m.subject === b)?.grants).toEqual([most]);
+});
+
+test('public repositories put one reader in the policy, with read on each and nothing else', () => {
+  const people = [
+    { admin: true, grants: [all('app'), all('site')], dids: [a] },
+    { admin: false, grants: [read('app', 'src/**')], dids: [b] },
+  ];
+  const reader = Identity.create().did;
+  const body = derivePolicy(people, { did: reader, repos: ['site', 'app'] });
+  expect(body.admins).toEqual([a]);
+  expect(body.members.find((m) => m.subject === reader)).toEqual({
+    subject: reader,
+    kind: 'worker',
+    grants: [
+      { repo: 'app', scopes: ['read'], paths: ['**'] },
+      { repo: 'site', scopes: ['read'], paths: ['**'] },
+    ],
+  });
+  // The people keep exactly what they had.
+  expect(body.members.filter((m) => m.subject !== reader)).toEqual([
+    ...derivePolicy(people).members,
+  ]);
+});
+
+test('with no public repository the reader is not in the policy', () => {
+  const people = [{ admin: true, grants: [all('app')], dids: [a] }];
+  const reader = Identity.create().did;
+  expect(
+    samePolicy(
+      derivePolicy(people, { did: reader, repos: [] }),
+      derivePolicy(people)
+    )
+  ).toBe(true);
+  expect(
+    samePolicy(
+      derivePolicy(people, { did: reader, repos: ['app'] }),
+      derivePolicy(people)
+    )
+  ).toBe(false);
+});

@@ -1,7 +1,7 @@
 import { createFileRoute, redirect } from '@tanstack/react-router';
 
 // A repository's address opens its files.
-export const Route = createFileRoute('/_app/$org/$repo/')({
+export const Route = createFileRoute('/_open/$org/$repo/')({
   beforeLoad: ({ params }) => {
     throw redirect({
       to: '/$org/$repo/tree/$',

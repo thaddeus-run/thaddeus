@@ -1,4 +1,4 @@
-import { createFileRoute } from '@tanstack/react-router';
+import { createFileRoute, Link } from '@tanstack/react-router';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 
 import { type ChangedText, ChangeView } from '@/components/change-view';
@@ -10,7 +10,7 @@ import { getChange } from '@/server/fns';
 // What one version changed against the one before it. The page carries the
 // list of changed files and the text of the first 50; the browser fetches the
 // rest 50 at a time.
-export const Route = createFileRoute('/_app/$org/$repo/changes/$version')({
+export const Route = createFileRoute('/_open/$org/$repo/changes/$version')({
   head: () => ({ meta: [{ title: 'Change · ThadHub' }] }),
   loader: ({ params }) =>
     getChange({
@@ -22,6 +22,7 @@ export const Route = createFileRoute('/_app/$org/$repo/changes/$version')({
 function Change(): ReactNode {
   const first = Route.useLoaderData();
   const { org, repo, version } = Route.useParams();
+  const { me } = Route.useRouteContext();
   const [texts, setTexts] = useState<ChangedText[]>(first.texts);
   const [loading, setLoading] = useState(false);
   // What is loaded, kept outside React's state so a load in progress sees
@@ -75,9 +76,23 @@ function Change(): ReactNode {
   const statuses = first.files.map((f) => ({ path: f.path, status: f.kind }));
   return (
     <div className="flex h-[calc(100vh-49px)] flex-col">
-      <RepoHeader org={org} repo={repo} current="changes" />
+      <RepoHeader
+        org={org}
+        repo={repo}
+        current="changes"
+        public={first.public}
+        visitor={me === null}
+      />
       <div className="border-rule flex items-baseline gap-4 border-b px-6 py-2">
         <span>{`Version ${first.version}`}</span>
+        <Link
+          to="/$org/$repo/tree/$"
+          params={{ org, repo, _splat: '' }}
+          search={{ at: first.version }}
+          className="text-muted hover:text-ink"
+        >
+          Files at this version
+        </Link>
         <span className="text-muted">
           {`${first.files.length} ${first.files.length === 1 ? 'file' : 'files'} changed`}
         </span>

@@ -135,6 +135,19 @@ from sign-in until logout, expiry or revocation. The browser holds only an
 opaque reference to it. Ending a web session revokes the session credential
 behind it. _Avoid_: Session credential, which the authority issues; login.
 
+**Exclusion**: A path pattern a grant leaves out of the paths it names. It wins
+over every other grant of the same scope in the same repository. _Avoid_: Deny
+rule, blocklist.
+
+**Public repository**: A ThadHub repository an admin opened to everyone: anyone
+with its address reads all of it without signing in. Every other repository is
+private. _Avoid_: Open source, which is about a license.
+
+**Public reader**: The key ThadHub holds for one organization and signs with
+when someone without a grant reads one of its public repositories. The tenant
+policy names it as a worker with read on each public repository. _Avoid_:
+Anonymous user, guest.
+
 **Agent session**: A credential a member issues to an agent key it runs, cut
 from the member's own grants. Revoking the member revokes it. _Avoid_:
 Delegation, which names the shipped signed grant for uploads.

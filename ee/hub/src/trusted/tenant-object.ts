@@ -30,6 +30,7 @@ import {
   MISSING_LIMIT,
   type PatchProgress,
   type Progress,
+  type Snapshot,
   type StoredFilePatch,
   type VerifyProgress,
   type VersionChanges,
@@ -305,8 +306,7 @@ export class TenantObject extends DurableObject<HubEnv> {
         action?.scope !== 'read' ||
         action.tenant !== signed.action.tenant ||
         action.repo !== signed.action.repo ||
-        action.paths.length !== 1 ||
-        action.paths[0] !== '**'
+        !isWhole(action)
       ) {
         throw new AuthorityError(
           'scope_denied',
@@ -364,12 +364,29 @@ export class TenantObject extends DurableObject<HubEnv> {
     return this.#read(signed, (m, a) => m.tree(a, view));
   }
 
+  // One file at the head, or at `version` when one is given, with no
+  // budget: the raw route and the file page read one file at a time.
   async read(
     signed: Signed,
     view: string,
-    path: string
+    path: string,
+    version?: number
   ): Promise<Outcome<Uint8Array>> {
-    return this.#read(signed, (m, a) => m.read(a, view, path));
+    return this.#read(signed, (m, a) =>
+      version === undefined
+        ? m.read(a, view, path)
+        : m.readAt(a, view, version, path)
+    );
+  }
+
+  // One version with what identifies it and the view's head version; the
+  // head when `version` is null. The file page shows which version it has.
+  async snapshot(
+    signed: Signed,
+    view: string,
+    version: number | null
+  ): Promise<Outcome<Snapshot>> {
+    return this.#read(signed, (m, a) => m.snapshot(a, view, version));
   }
 
   async versions(
@@ -443,12 +460,7 @@ export class TenantObject extends DurableObject<HubEnv> {
     return this.#run(async () => {
       const scope = STEP_SCOPE[step];
       const { action } = signed;
-      if (
-        scope === undefined ||
-        action.scope !== scope ||
-        action.paths.length !== 1 ||
-        action.paths[0] !== '**'
-      ) {
+      if (scope === undefined || action.scope !== scope || !isWhole(action)) {
         throw new AuthorityError(
           'scope_denied',
           `${step} needs ${String(scope)} over the whole repository`
@@ -653,6 +665,17 @@ export class TenantObject extends DurableObject<HubEnv> {
     }
     return { rows, objects: objects.length, hits };
   }
+}
+
+// Whether an action is over the whole repository: `**` alone, with nothing
+// left out. Every migration step needs that.
+function isWhole(action: Action): boolean {
+  return (
+    Array.isArray(action.paths) &&
+    action.paths.length === 1 &&
+    action.paths[0] === '**' &&
+    (action.except === undefined || action.except.length === 0)
+  );
 }
 
 // Every object in the bucket, across pages.

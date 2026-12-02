@@ -67,6 +67,25 @@ const auth = await authority.authorize(
 const plaintext = await custody.open(auth, 'src/a.ts', sealed);
 ```
 
+A grant can leave paths out with `except`, and so can an action:
+
+```ts
+// Everything in `app` but the environment file and the auth module.
+const grant = {
+  repo: 'app',
+  scopes: ['read' as const],
+  paths: ['**'],
+  except: ['.env', 'src/auth/**'],
+};
+```
+
+An exclusion wins over every other grant of the same scope in the same
+repository. A request for one excluded file is refused. A request over a wider
+pattern, such as `**`, is refused unless its own `except` covers each exclusion
+it touches, and `Authorization.allows` then answers false for the excluded
+paths. A grant without `except` signs and encodes as it did before exclusions
+existed.
+
 The shipped `@thaddeus.run/server` does not use this package yet. Remote
 workspaces (THA-152), the query API (THA-148), the browser boundary (THA-89) and
 shared-head advancement (THA-67) put it behind routes. The

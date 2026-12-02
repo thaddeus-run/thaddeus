@@ -4,8 +4,20 @@ import type { ReactNode } from 'react';
 
 type Status = 'added' | 'deleted' | 'modified';
 
+/** Every directory above a file, outermost first: `a/b/c.ts` gives a, a/b. */
+export function ancestors(path: string): string[] {
+  const segments = path.split('/').slice(0, -1);
+  return segments.map((_, i) => segments.slice(0, i + 1).join('/'));
+}
+
 // The repository's files as a tree. Choosing a file opens it, or, on the
 // change page, scrolls to its diff.
+//
+// On the file page every folder starts closed, except the ones that lead to
+// the open file, so the selection is in view. `at` is the version the page
+// is pinned to, and opening another file keeps it. The change page lists
+// only the files a version changed and passes `statuses`; there the tree
+// starts open, because the list of changed files is the point of it.
 export function RepoTree(props: {
   readonly paths: readonly string[];
   readonly selected?: string;
@@ -13,12 +25,18 @@ export function RepoTree(props: {
   readonly onOpen?: (path: string) => void;
   readonly org: string;
   readonly repo: string;
+  readonly at?: number;
 }): ReactNode {
   const navigate = useNavigate();
+  const changes = props.statuses !== undefined;
   const { model } = useFileTree({
     paths: props.paths,
     flattenEmptyDirectories: true,
-    initialExpansion: props.paths.length > 2_000 ? 'closed' : 'open',
+    initialExpansion:
+      changes && props.paths.length <= 2_000 ? 'open' : 'closed',
+    ...(changes || props.selected === undefined
+      ? {}
+      : { initialExpandedPaths: ancestors(props.selected) }),
     initialSelectedPaths: props.selected === undefined ? [] : [props.selected],
     search: true,
     ...(props.statuses === undefined ? {} : { gitStatus: props.statuses }),
@@ -32,6 +50,7 @@ export function RepoTree(props: {
       void navigate({
         to: '/$org/$repo/tree/$',
         params: { org: props.org, repo: props.repo, _splat: path },
+        search: props.at === undefined ? {} : { at: props.at },
       });
     },
   });

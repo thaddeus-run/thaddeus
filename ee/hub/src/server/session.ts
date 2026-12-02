@@ -156,19 +156,52 @@ export async function withWebSession(
     userId = signedIn.user.id;
     return await handler(signedIn);
   } catch (error) {
-    if (error instanceof Response) return error;
-    if (error instanceof OrgMoved) return movedResponse(error.handle);
-    if (error instanceof HubError) return errorResponse(error);
-    if (error instanceof TrustedError) {
-      if (NOT_YOURS.has(error.code)) return errorResponse(notFound());
-      const theirs = userId === undefined ? [] : await orgsOf(userId);
-      return errorResponse(
-        new HubError(500, error.code, withHandles(error.message, theirs))
-      );
-    }
-    logUnexpected('a signed-in route', error);
-    throw error;
+    return refusal(error, userId);
   }
+}
+
+/**
+ * Runs an API handler that also answers a visitor with no session, who gets
+ * null as the viewer: the routes that read a repository, since a public one
+ * is readable without signing in. Refusals are answered as in
+ * withWebSession, with one difference. A visitor who would get the shared
+ * 404 gets 401 instead, the answer these routes gave before any repository
+ * could be public. So without a session a private repository, a missing one
+ * and a missing path all look the same, and only a public repository
+ * answers.
+ */
+export async function withViewer(
+  handler: (
+    viewer: { user: User; session: WebSession } | null
+  ) => Promise<Response>
+): Promise<Response> {
+  let viewer: { user: User; session: WebSession } | null = null;
+  try {
+    viewer = await webSession();
+    return await handler(viewer);
+  } catch (error) {
+    const response = await refusal(error, viewer?.user.id);
+    return viewer === null && response.status === 404
+      ? Response.json({ error: 'sign in first' }, { status: 401 })
+      : response;
+  }
+}
+
+// The response for whatever a handler threw. Anything unexpected is logged
+// and thrown on, to become a bare 500.
+async function refusal(error: unknown, userId?: string): Promise<Response> {
+  if (error instanceof Response) return error;
+  if (error instanceof OrgMoved) return movedResponse(error.handle);
+  if (error instanceof HubError) return errorResponse(error);
+  if (error instanceof TrustedError) {
+    if (NOT_YOURS.has(error.code)) return errorResponse(notFound());
+    const theirs = userId === undefined ? [] : await orgsOf(userId);
+    return errorResponse(
+      new HubError(500, error.code, withHandles(error.message, theirs))
+    );
+  }
+  logUnexpected('a web route', error);
+  throw error;
 }
 
 // The answer to a member who asked under a handle their organization has

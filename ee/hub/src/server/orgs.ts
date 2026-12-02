@@ -6,7 +6,7 @@ import {
   proveRevoke,
   type TenantPolicy,
 } from '@thaddeus.run/authority';
-import { and, eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 
 import { tenantOf, TrustedError, unwrap } from '../trusted/client';
 import { emailAllowed } from './auth';
@@ -24,6 +24,7 @@ import {
 } from './db/schema';
 import { HubError, notFound, OrgMoved } from './errors';
 import { derivePolicy, type MemberKeys, samePolicy } from './policy';
+import { publicReaderOf } from './public-reader';
 import { webDidOf, webKeyOf } from './web-key';
 
 // An organization handle is the first part of every repository address, so
@@ -741,7 +742,17 @@ export async function keysOf(userId: string): Promise<string[]> {
   return [...web, ...linked].map((k) => k.did);
 }
 
-/** The policy an organization's members in Postgres call for. */
+// A repository the hub serves: cut over and not withdrawn.
+const served = and(
+  isNotNull(repositories.cutoverAt),
+  isNull(repositories.withdrawnAt)
+);
+
+/**
+ * The policy Postgres calls for: an organization's members with their keys
+ * and grants, and its public reader with read on each repository that is
+ * public now.
+ */
 export async function memberPolicy(orgId: string) {
   const rows = await db()
     .select()
@@ -755,7 +766,73 @@ export async function memberPolicy(orgId: string) {
       dids: await keysOf(row.userId),
     });
   }
-  return derivePolicy(withKeys);
+  const open = await db()
+    .select({ name: repositories.name })
+    .from(repositories)
+    .where(
+      and(
+        eq(repositories.orgId, orgId),
+        isNotNull(repositories.publicAt),
+        served
+      )
+    );
+  if (open.length === 0) return derivePolicy(withKeys);
+  const reader = await publicReaderOf(orgId, { create: true });
+  if (reader === null) throw new Error(`no public reader key for ${orgId}`);
+  return derivePolicy(withKeys, {
+    did: reader.did,
+    repos: open.map((r) => r.name),
+  });
+}
+
+/**
+ * Makes a repository public or private, for an admin of its organization,
+ * then updates the tenant policy: public adds the organization's public
+ * reader with read over the repository, private takes that grant away.
+ * Saying what already holds changes no row and still brings the policy in
+ * line.
+ *
+ * If the policy cannot be updated, a repository that was to become public
+ * goes back to private, so the page never calls public what the tenant
+ * refuses. One that was to become private stays private here: the hub stops
+ * reading it for outsiders at once, and the next policy update drops the
+ * grant.
+ */
+export async function setRepoVisibility(
+  actorId: string,
+  handle: string,
+  repo: string,
+  isPublic: boolean
+): Promise<void> {
+  const { id: orgId } = await requireAdmin(handle, actorId);
+  const isRepo = and(
+    eq(repositories.orgId, orgId),
+    eq(repositories.name, repo),
+    served
+  );
+  const [row] = await db()
+    .select({ publicAt: repositories.publicAt })
+    .from(repositories)
+    .where(isRepo);
+  if (row === undefined) throw notFound();
+  if ((row.publicAt !== null) === isPublic) {
+    await syncPolicy(orgId, actorId);
+    return;
+  }
+  const publicAt = isPublic ? new Date() : null;
+  await db().update(repositories).set({ publicAt }).where(isRepo);
+  try {
+    await syncPolicy(orgId, actorId);
+  } catch (error) {
+    if (publicAt !== null) {
+      // Only while the row still holds this save.
+      await db()
+        .update(repositories)
+        .set({ publicAt: null })
+        .where(and(isRepo, eq(repositories.publicAt, publicAt)));
+    }
+    throw error;
+  }
 }
 
 /**
