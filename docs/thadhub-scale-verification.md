@@ -526,6 +526,73 @@ reached the first highlighted line at 805, 786, 990 and 898 ms):
   to 115 ms later. The likely cause is still local workerd answering those
   requests behind the raw route. This was not confirmed.
 
+### The change page on one CodeView, `a259bc4`
+
+Same machine. Code: `feature/thadhub-viewer` at `a259bc4`, committed. Two runs
+on 2026-12-02, started at 09:00:52 and 09:02:28 UTC, with 2,873 and 2,882 MB
+available at the start and `ps` and `free` sampled every 10 s. Nothing under
+`ee/hub` changed during the runs except `ee/hub/dist`. The check of what the hub
+serves passed in both (`/assets/index-BJa4echr.js`, React `bundleType` 0).
+
+Command, from `ee/hub`:
+
+```bash
+PERF_FILES=1000 PERF_BUILD=prod PERF_ONLY=change bun test/perf/measure.ts
+```
+
+`PERF_ONLY=change` skips the tree and the file. The repository and the change
+are the same as above: 1,000 files, and a version that rewrites all 500 lines of
+200 files, a patch of 200,000 lines. The page data cut it into two parts: the
+first 4 files (up to 256 KiB of patch text), then the other 196.
+
+What changed in the page: one Pierre `CodeView` holds every file. Each file is
+parsed and added as soon as its NDJSON line arrives, so the first diff shows
+before its part ends. The next part shows when the reader comes within two
+screens of the end of what is shown, and one part past that is read ahead.
+Highlighting runs in the worker pool from `b1c9ac0`.
+
+Each load takes two numbers. `firstLine` runs from navigation start until the
+first changed line of `changing/c0.ts` is on screen with at least two text
+colours. Then, once the status line shows the first part's 4 files, one wheel
+scrolls the diff to the end of what is shown. `nextPart` runs from that wheel
+event's own timestamp until the first line of the next part's first file (from
+the page data) is on screen with its colours. One warm-up load, then five.
+
+| Change of 200 files, run 1 | Median | Worst  | Loads                      | Target                 |
+| -------------------------- | ------ | ------ | -------------------------- | ---------------------- |
+| First changed line         | 475 ms | 707 ms | 667, 707, 422, 443 and 475 | 1.5 s, met in all five |
+| Next part after the end    | 216 ms | 704 ms | 133, 134, 704, 216 and 217 | 1 s, met in all five   |
+
+| Change of 200 files, run 2 | Median | Worst  | Loads                      | Target                 |
+| -------------------------- | ------ | ------ | -------------------------- | ---------------------- |
+| First changed line         | 480 ms | 811 ms | 463, 469, 789, 811 and 480 | 1.5 s, met in all five |
+| Next part after the end    | 165 ms | 205 ms | 167, 205, 164, 158 and 165 | 1 s, met in all five   |
+
+The warm-up loads took 794 and 731 ms to the first line, and 204 and 221 ms for
+the next part.
+
+In every timed load the wheel came 60 to 137 ms after the first line, before the
+second part had finished downloading (`readAhead` false in all ten). So the
+next-part times include waiting for that part's first file to arrive over the
+stream, not only drawing a part already read ahead. A reader who stays on the
+first screen longer than the download would see the read-ahead part at once.
+
+The old page, at `f6e92ee`, took 3,881 ms in one load from navigation start
+through its first screen and one scroll, and showed the second part only on a
+click.
+
+Each run took about 75 s, the migration 31.2 and 30.6 s of it. Available memory
+was at least 1,279 MB in the first run and 1,293 MB in the second. The change
+loads took about 10 s, so one sample per run caught Chromium's renderer, at 307
+and 416 MiB. workerd held at most 457 MiB.
+
+Not shown here:
+
+- The 1M and 10M-line changes, and scrolling a change to its last file. Task 14
+  runs those with the same two numbers (`PERF_CHANGE_LINES`).
+- A next part that was read ahead before the reader reached the end. The
+  measurement scrolls at once, the harder case.
+
 ### The development build in the same session
 
 Two runs with `PERF_BUILD=dev`, started at 05:17:07 and 05:21:59 UTC, migrated
@@ -553,7 +620,8 @@ after the other, just before the full-size runs.
   not survive the file page on this host, twice.
 - Cloudflare itself. Local workerd enforces no CPU or memory limit and serves
   assets from disk.
-- Where the change page's 5.2 s goes. No profile was taken.
+- Where the old change page's 5.2 s went. No profile was taken before the page
+  was replaced at `a259bc4` (above).
 - Spread across sessions. Each number above comes from one run.
 - The first highlighted lines of the 100,000-line file within 1.5 s in every
   load. At `f6e92ee` the median is 800 ms and the worst 1,517 ms, and the
