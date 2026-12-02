@@ -181,13 +181,23 @@ function saveConsent(home: string, saved: SavedConsent): void {
   chmodSync(path, 0o600);
 }
 
+// Removes a saved consent once the hub confirmed the cutover or rollback.
+// The hub step already happened, so a file that cannot be removed only
+// gets a warning and the command still succeeds.
 function forgetConsent(
-  home: string,
+  env: HubEnv,
   url: string,
   tenant: string,
   repo: string
 ): void {
-  rmSync(consentPath(home, url, tenant, repo), { force: true });
+  const path = consentPath(env.home, url, tenant, repo);
+  try {
+    rmSync(path, { force: true });
+  } catch (error) {
+    env.err(
+      `warning: could not remove the saved consent ${path}: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
 }
 
 /** The saved hub link, or null when this machine is not logged in. */
@@ -571,7 +581,7 @@ async function migrate(
     consent.receiving ? opened.received : Number.POSITIVE_INFINITY,
     env.out
   );
-  forgetConsent(env.home, hub.url, resolved.tenant, repo);
+  forgetConsent(env, hub.url, resolved.tenant, repo);
   env.out(
     `migrated ${files} files, cut over at version ${mainVersion(cutover)}`
   );
@@ -621,7 +631,7 @@ async function cutOverEarlier(
     throw error;
   }
   if (state?.state !== 'cutover' || state.consent !== consent.id) return null;
-  forgetConsent(env.home, hub.url, target.tenant, target.repo);
+  forgetConsent(env, hub.url, target.tenant, target.repo);
   return state;
 }
 
@@ -872,7 +882,7 @@ async function rollback(args: readonly string[], env: HubEnv): Promise<number> {
   }
   const token = await session.hub.issue(resolved, service);
   await session.hub.migration(resolved, token, service).rollback();
-  forgetConsent(env.home, session.hub.url, resolved.tenant, repo);
+  forgetConsent(env, session.hub.url, resolved.tenant, repo);
   env.out(
     `withdrew ${org}/${repo} from ${session.login.url}; the keyless source is the only copy again`
   );

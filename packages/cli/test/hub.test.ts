@@ -10,6 +10,7 @@ import { MemoryBackend } from '@thaddeus.run/persist';
 import { createServer } from '@thaddeus.run/server';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import {
+  chmodSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -889,6 +890,35 @@ describe('thaddeus hub status and rollback', () => {
 
     const after = await cli(ownerHome, hub, ['status', 'acme/small']);
     expect(after.out.join('\n')).toMatch(/^acme\/small: rolled back at /);
+  });
+
+  test('a rollback that cannot remove its saved consent still reports success', async () => {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    hub.dieAt = { step: 'verify', after: 0 };
+    const argv = ['migrate', KEYLESS, 'me/small', '--to', 'acme/small'];
+    expect((await cli(ownerHome, hub, argv)).code).toBe(1);
+    hub.dieAt = undefined;
+    const path = consentPath(ownerHome, HUB, hub.tenantOf('acme'), 'small');
+    expect(existsSync(path)).toBe(true);
+
+    // The directory stays readable but no longer takes changes.
+    const dir = join(path, '..');
+    chmodSync(dir, 0o500);
+    let result: Awaited<ReturnType<typeof cli>>;
+    try {
+      result = await cli(ownerHome, hub, ['rollback', 'acme/small', '--yes']);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    expect(result.code).toBe(0);
+    expect(result.out.join('\n')).toContain('withdrew acme/small');
+    expect(result.err).toHaveLength(1);
+    expect(result.err[0]).toStartWith(
+      `warning: could not remove the saved consent ${path}: `
+    );
+    expect((await hub.status('acme', 'small'))?.state).toBe('rolled_back');
+    rmSync(path, { force: true });
   });
 
   test('rollback takes a typed line when the binary can ask one', async () => {
