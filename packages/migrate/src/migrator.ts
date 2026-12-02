@@ -937,12 +937,22 @@ export class Migrator {
   /**
    * Runs `verifyNext` to the end, 500 files a slice, and returns the
    * report. Refuses with `incomplete` while files are missing or patches
-   * are not built.
+   * are not built. A slice that checks no file is refused as `malformed`
+   * instead of being asked again: it happens only when the stored summary
+   * names more files than its chunks hold.
    */
   async verify(authorization: Authorization): Promise<Report> {
+    let checked = -1;
     while (true) {
       const progress = await this.verifyNext(authorization, VERIFY_FILES);
       if (progress.done) return progress.report;
+      if (progress.checked <= checked) {
+        throw new MigrationError(
+          'malformed',
+          `verify stopped at ${progress.checked} of ${progress.total} files: the stored summary names files its chunks do not hold`
+        );
+      }
+      checked = progress.checked;
     }
   }
 

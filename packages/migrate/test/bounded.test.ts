@@ -903,6 +903,38 @@ describe('batched uploads and verify in slices', () => {
     expect(await audited(after, 'plaintext.read')).toBe(patching + total);
   });
 
+  test('verify refuses a summary that names more files than its chunks hold, instead of looping', async () => {
+    const { owner, s, source, token, st, records, consent } = await sizable();
+    const progress = await inParts(s.migrator, st.edit, token, records);
+    await transfer(source, owner, s.migrator, st.edit, token);
+    await buildPatches(s.migrator, st);
+    // The stored summary claims one file more than its chunks list, as
+    // storage changed behind the service would.
+    const [key] = (await s.backend.list('migrate/acme/')).filter((k) =>
+      k.endsWith(`/summary/${consent}/meta`)
+    );
+    if (key === undefined) throw new Error('no summary meta');
+    const meta = decodeRecord(
+      (await s.backend.get(key)) as Uint8Array
+    ) as Record<string, unknown>;
+    await s.backend.put(
+      key,
+      encodeRecord({ ...meta, files: progress.files + 1 })
+    );
+
+    // A slice checks every file there is and still falls one short.
+    expect(await s.migrator.verifyNext(st.read, VERIFY_FILES)).toEqual({
+      done: false,
+      checked: progress.files,
+      total: progress.files + 1,
+    });
+    const error = await refused(s.migrator.verify(st.read), 'malformed');
+    expect(error.message).toBe(
+      `verify stopped at ${progress.files} of ${progress.files + 1} files: the stored summary names files its chunks do not hold`
+    );
+    expect((await s.migrator.status('acme', 'web'))?.state).toBe('importing');
+  });
+
   test('verify still refuses with incomplete while files are missing', async () => {
     const { owner, s, source, token, st, records } = await sizable();
     const progress = await inParts(s.migrator, st.edit, token, records);
