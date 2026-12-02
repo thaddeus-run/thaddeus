@@ -97,8 +97,8 @@ done and prints a line each time.
 | `cutover`  | Refuses if the source moved since it was read, then writes each source version as a head record. |
 
 `status` and `rollback` are steps too, behind `thaddeus hub status` and
-`thaddeus hub rollback`. Any step's body is at most 32 MiB, and an `evidence` or
-`upload` body at most 17 MiB.
+`thaddeus hub rollback`. The body of any of these steps is at most 32 MiB, and
+an `evidence` or `upload` body at most 17 MiB.
 
 If a run stops, run the same command again. The CLI keeps the consent it signed
 in `~/.config/thaddeus/hub-consents/` until the cutover, and a rerun goes on
@@ -110,7 +110,9 @@ left, or when the hub's pending migration is under another consent.
 
 thaddeus 0.1.12-alpha and older migrate with the steps `begin` and `put`. The
 hub answers both with 410 and the code `cli_too_old`: "This hub needs thaddeus
-0.1.13-alpha or newer to migrate. Update thaddeus and run the command again."
+0.1.13-alpha or newer to migrate. Update thaddeus and run the command again." It
+reads their body first, up to 64 MiB and not the 32 MiB cap above, so an old CLI
+still sending a large `begin` gets that answer and not a closed connection.
 
 [The scale verification record](../../docs/thadhub-scale-verification.md) has a
 15,000-file migration on the KVM host and what it did not show.

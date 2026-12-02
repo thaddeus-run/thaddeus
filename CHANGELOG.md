@@ -8,18 +8,23 @@ All notable changes to Thaddeus. Format follows
 ### Changed
 
 - ThadHub takes a migration in bounded steps: `open`, `evidence`, `finish`,
-  `missing`, `upload`, `patches`, `verify` and `cutover`. Each request does a
-  bounded amount of work and keeps its progress in the tenant object's storage,
-  and no step after `finish` loads the whole evidence. Evidence goes up in parts
-  of at most 4,000 records and 8 MiB unless one record alone is larger, files in
-  batches of at most 200 files or 8 MiB, and patches and verify in slices of 200
-  and 500 files. No request body may exceed 32 MiB. The migration also builds
-  and seals each version's patches for the change page.
+  `missing`, `upload`, `patches`, `verify` and `cutover`. Each request keeps its
+  progress in the tenant object's storage, and each does a bounded amount of
+  work except `finish`. That final evidence check holds the metadata of every
+  operation at once, about 1 KB per operation, so its memory grows with the
+  repository. No step after `finish` loads the whole evidence. Evidence goes up
+  in parts of at most 4,000 records and 8 MiB unless one record alone is larger,
+  files in batches of at most 200 files or 8 MiB, and patches and verify in
+  slices of 200 and 500 files. No request body to these steps may exceed 32 MiB.
+  The migration also builds and seals each version's patches for the change
+  page.
 
   **Breaking:** the hub answers the old steps `begin` and `put` with 410 and the
   code `cli_too_old`, so moving a repository into a hub needs thaddeus
-  0.1.13-alpha or newer. `MigrationTarget` in `@thaddeus.run/migrate` requires
-  `putMany` and no longer has `put`.
+  0.1.13-alpha or newer. Before it answers, the hub reads the body of those
+  steps, up to 64 MiB rather than the 32 MiB cap of the steps above, so an old
+  CLI gets the 410 and not a closed connection. `MigrationTarget` in
+  `@thaddeus.run/migrate` requires `putMany` and no longer has `put`.
 
 - `thaddeus hub migrate` runs those steps and prints a line for each. It keeps
   the consent it signs until the cutover, so running the same command again
