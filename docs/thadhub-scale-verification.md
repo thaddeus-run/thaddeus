@@ -320,3 +320,86 @@ Not shown:
 - Production. #253's probe, 40 quick sign-in-link requests for an address
   outside the allowlist, runs against hub.thaddeus.run after this merges and
   deploys. It has not run yet.
+
+## Pages on a production build
+
+Machine: the KVM host (AMD EPYC-Rome, 4 cores, 7.7 GB of RAM, no swap). Other
+sessions held about 4.7 GB, and `free -m` showed 2,980 to 3,011 MB available
+when each run started. Code: `feature/thadhub-viewer` at `251eb2f`, committed.
+Nothing under `ee/hub` changed during the runs except `ee/hub/dist`, which a
+production run builds before it starts the hub.
+
+Command, from `ee/hub`, on 2026-12-02, with `ps` and `free` sampled every 10 s:
+
+```bash
+PERF_FILES=1000 PERF_BUILD=prod bun test/perf/measure.ts
+PERF_FILES=1000 PERF_BUILD=dev bun test/perf/measure.ts
+```
+
+`PERF_BUILD=prod` is `startProd` in `ee/hub/test/support/prod.ts`. It builds
+`dist/` with the Vite build Alchemy runs for `moonx hub:deploy`, then starts
+`alchemy dev` with `HUB_SERVE_BUILD=1`. With that set, `alchemy.run.ts` declares
+the Website as a prebuilt Worker: workerd runs `dist/server` unchanged and
+serves `dist/client` as static assets, with the local Postgres, Durable Object
+and R2 storage and the test hooks. No Vite process runs.
+
+Before it times anything, the script opens the sign-in page in a browser context
+of its own and checks what the hub serves. On the production build the page's
+only module script was `/assets/index-R9sU3vcz.js`, byte for byte the file in
+`dist/client`, and React DOM reported `bundleType` 0 to a stand-in DevTools
+hook, which means a production build. With `PERF_BUILD=dev` the same check saw
+`/@id/virtual:tanstack-start-dev-client-entry` and `bundleType` 1. A production
+run stops when the check fails, and it checks each timed page's scripts again.
+
+The repository has #253's shape: 1,000 files, one of them `big.ts` with 100,000
+lines, and a version that rewrites all 500 lines of 200 files, a patch of
+200,000 lines. The file check waits for the first line on screen, scrolls
+400,000 px and waits for a line past `f1000`. The change check waits for the
+first file's first changed line, scrolls 200,000 px and waits for a line of a
+later file. Each time therefore covers the first screen and one scroll. The tree
+and the file get a warm-up load and then five timed loads; the change is loaded
+once.
+
+| Page                    | Production build, `251eb2f`                                    | Development build, #253 |
+| ----------------------- | -------------------------------------------------------------- | ----------------------- |
+| Tree of 1,000 files     | median 232 ms; loads 239, 244, 177, 232 and 184 ms             | median 330 ms           |
+| File of 100,000 lines   | median 1,531 ms; loads 1,559, 1,510, 1,520, 1,531 and 1,709 ms | about 3.7 s             |
+| Change of 200 files     | 5,180 ms, one load                                             | 8.8 s                   |
+| Warm-up, tree then file | 292 ms and 1,651 ms                                            |                         |
+
+The design's 1.5 s targets time the first screen alone, so these times compare
+with #253's and not with the targets.
+
+The migration on the production build took 30.0 s, 12.3 s of it in `patches`. In
+the 10 s samples, workerd held at most 577 MB and Chromium's renderer 832 MB,
+and the least memory available was 844 MB.
+
+### The development build in the same session
+
+Two runs with `PERF_BUILD=dev`, started at 05:17:07 and 05:21:59 UTC, migrated
+the repository and timed the tree, with medians of 298 ms and 325 ms. Both then
+lost Vite's dev server during the first load of the file. In each, Vite's node
+process held 1.0 to 1.1 GB, available memory fell to 237 MB and then 212 MB, and
+at the next sample the process was gone. The page showed
+`Failed to reach the worker` with status 502, and the check timed out after 180
+s. I stopped after the second run, so there is no development number for the
+file or the change from this session.
+
+What did run on both builds was the 1,000-file rehearsal, `PERF_SCALE=small`: a
+2,000-line file and 20 files of 50 lines changed. Both ran at `251eb2f`, one
+after the other, just before the full-size runs.
+
+| Page                | Production build, median | Development build, median |
+| ------------------- | ------------------------ | ------------------------- |
+| Tree of 1,000 files | 222 ms                   | 310 ms                    |
+| File of 2,000 lines | 332 ms                   | 464 ms                    |
+| Change of 20 files  | 847 ms, one load         | 1,198 ms, one load        |
+
+### Not shown
+
+- A full-size development run beside the production one. Vite's dev server did
+  not survive the file page on this host, twice.
+- Cloudflare itself. Local workerd enforces no CPU or memory limit and serves
+  assets from disk.
+- Where the change page's 5.2 s goes. No profile was taken.
+- Spread across sessions. Each number above comes from one run.
