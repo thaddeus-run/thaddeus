@@ -80,6 +80,7 @@ const pages = (handle: string) => [
   `/${handle}/web/changes/2`,
   `/${handle}/web/settings`,
   `/${handle}/settings/members`,
+  `/${handle}/settings`,
 ];
 
 const under = (path: string, from: string, to: string) =>

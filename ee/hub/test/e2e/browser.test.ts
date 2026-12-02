@@ -214,4 +214,88 @@ describe('in a browser', () => {
     ).toBe(0);
     await alice.screenshot({ path: join(shots, 'browser-change-more.png') });
   }, 240_000);
+
+  // The rename comes last: every case above opens the organization under the
+  // handle it was created with.
+  test('a member who is not an admin gets the 404 page for the organization settings', async () => {
+    const res = await bob.goto(`${dev.base}/${org}/settings`);
+    expect(res?.status()).toBe(404);
+    await bob.getByRole('heading', { name: 'Not found' }).waitFor();
+    expect(await bob.getByTestId('rename-handle').count()).toBe(0);
+  }, 120_000);
+
+  test('an admin renames the organization, and its old addresses lead to the new one', async () => {
+    const renamed = `renamed-${crypto.randomUUID().slice(0, 6)}`;
+    const taken = `taken-${crypto.randomUUID().slice(0, 6)}`;
+    const made = await bob.request.post(`${dev.base}/api/orgs`, {
+      headers: { origin: dev.base, 'content-type': 'application/json' },
+      data: { handle: taken, name: 'Taken' },
+    });
+    expect(made.status()).toBe(201);
+    // A tab opened before the rename, whose links still name the old handle.
+    // No file is open in it, so the file it opens later is the first it
+    // shows.
+    const stale = await alice.context().newPage();
+    await open(stale, `/${org}/app/tree/`);
+    await stale
+      .locator('button[data-item-path="src/c.ts"]')
+      .waitFor({ timeout: 60_000 });
+
+    // Alice belongs to this organization alone, so the home page has one
+    // Settings link.
+    await open(alice, '/');
+    await alice.getByRole('link', { name: 'Settings', exact: true }).click();
+    await alice.waitForURL(`${dev.base}/${org}/settings`);
+    await alice
+      .getByRole('heading', { name: 'Organization settings' })
+      .waitFor();
+    // The two settings pages link to each other.
+    await alice.getByRole('link', { name: 'Members', exact: true }).click();
+    await alice.waitForURL(`${dev.base}/${org}/settings/members`);
+    await alice.getByRole('link', { name: 'Settings', exact: true }).click();
+    await alice.waitForURL(`${dev.base}/${org}/settings`);
+
+    // A handle another organization has is refused, and the page stays.
+    await alice.getByTestId('rename-handle').fill(taken);
+    await alice.getByTestId('rename-submit').click();
+    await alice.getByTestId('rename-error').waitFor({ timeout: 30_000 });
+    expect(await alice.getByTestId('rename-error').textContent()).toBe(
+      `${taken} is taken`
+    );
+    expect(new URL(alice.url()).pathname).toBe(`/${org}/settings`);
+    await alice.screenshot({ path: join(shots, 'browser-rename-taken.png') });
+
+    await alice.getByTestId('rename-handle').fill(renamed);
+    await alice.getByTestId('rename-submit').click();
+    await alice.waitForURL(`${dev.base}/${renamed}/settings`);
+    await alice.getByText(renamed, { exact: true }).waitFor();
+    expect(await alice.getByTestId('rename-error').count()).toBe(0);
+    await alice.screenshot({ path: join(shots, 'browser-renamed.png') });
+
+    // A full page load of a file under the old handle.
+    await open(alice, `/${org}/app/tree/src/a.ts`);
+    expect(new URL(alice.url()).pathname).toBe(`/${renamed}/app/tree/src/a.ts`);
+    await alice
+      .getByText('export const a = 2;')
+      .first()
+      .waitFor({ timeout: 60_000 });
+
+    // A client-side navigation from the stale tab to a file under the old
+    // handle. The mark on the window shows the page never reloaded.
+    await stale.evaluate(() => {
+      (window as { stale?: boolean }).stale = true;
+    });
+    await stale.locator('button[data-item-path="src/c.ts"]').click();
+    await stale.waitForURL(`${dev.base}/${renamed}/app/tree/src/c.ts`, {
+      timeout: 60_000,
+    });
+    await stale
+      .getByText('export const c = 2;')
+      .first()
+      .waitFor({ timeout: 60_000 });
+    expect(
+      await stale.evaluate(() => (window as { stale?: boolean }).stale)
+    ).toBe(true);
+    await stale.screenshot({ path: join(shots, 'browser-renamed-file.png') });
+  }, 240_000);
 });

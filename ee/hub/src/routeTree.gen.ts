@@ -25,6 +25,7 @@ import { Route as ApiOrgsIndexRouteImport } from './routes/api/orgs/index'
 import { Route as ApiSessionsIndexRouteImport } from './routes/api/sessions/index'
 import { Route as AppOrgRepoIndexRouteImport } from './routes/_app/$org/$repo/index'
 import { Route as AppOrgRepoSettingsRouteImport } from './routes/_app/$org/$repo/settings'
+import { Route as AppOrgSettingsIndexRouteImport } from './routes/_app/$org/settings/index'
 import { Route as AppOrgSettingsMembersRouteImport } from './routes/_app/$org/settings/members'
 import { Route as ApiHubLinkApproveRouteImport } from './routes/api/hub/link/approve'
 import { Route as ApiHubLinkCompleteRouteImport } from './routes/api/hub/link/complete'
@@ -122,6 +123,11 @@ const AppOrgRepoIndexRoute = AppOrgRepoIndexRouteImport.update({
 const AppOrgRepoSettingsRoute = AppOrgRepoSettingsRouteImport.update({
   id: '/$org/$repo/settings',
   path: '/$org/$repo/settings',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppOrgSettingsIndexRoute = AppOrgSettingsIndexRouteImport.update({
+  id: '/$org/settings/',
+  path: '/$org/settings/',
   getParentRoute: () => AppRoute,
 } as any)
 const AppOrgSettingsMembersRoute = AppOrgSettingsMembersRouteImport.update({
@@ -252,6 +258,7 @@ export interface FileRoutesByFullPath {
   '/api/trusted/$org/resolve': typeof ApiTrustedOrgResolveRoute
   '/api/versions/$org/$repo': typeof ApiVersionsOrgRepoRoute
   '/$org/$repo/': typeof AppOrgRepoIndexRoute
+  '/$org/settings/': typeof AppOrgSettingsIndexRoute
   '/$org/$repo/changes/$version': typeof AppOrgRepoChangesVersionRoute
   '/$org/$repo/tree/$': typeof AppOrgRepoTreeSplatRoute
   '/api/changes/$org/$repo/$version': typeof ApiChangesOrgRepoVersionRoute
@@ -288,6 +295,7 @@ export interface FileRoutesByTo {
   '/api/trusted/$org/resolve': typeof ApiTrustedOrgResolveRoute
   '/api/versions/$org/$repo': typeof ApiVersionsOrgRepoRoute
   '/$org/$repo': typeof AppOrgRepoIndexRoute
+  '/$org/settings': typeof AppOrgSettingsIndexRoute
   '/$org/$repo/changes/$version': typeof AppOrgRepoChangesVersionRoute
   '/$org/$repo/tree/$': typeof AppOrgRepoTreeSplatRoute
   '/api/changes/$org/$repo/$version': typeof ApiChangesOrgRepoVersionRoute
@@ -326,6 +334,7 @@ export interface FileRoutesById {
   '/api/trusted/$org/resolve': typeof ApiTrustedOrgResolveRoute
   '/api/versions/$org/$repo': typeof ApiVersionsOrgRepoRoute
   '/_app/$org/$repo/': typeof AppOrgRepoIndexRoute
+  '/_app/$org/settings/': typeof AppOrgSettingsIndexRoute
   '/_app/$org/$repo/changes/$version': typeof AppOrgRepoChangesVersionRoute
   '/_app/$org/$repo/tree/$': typeof AppOrgRepoTreeSplatRoute
   '/api/changes/$org/$repo/$version': typeof ApiChangesOrgRepoVersionRoute
@@ -364,6 +373,7 @@ export interface FileRouteTypes {
     | '/api/trusted/$org/resolve'
     | '/api/versions/$org/$repo'
     | '/$org/$repo/'
+    | '/$org/settings/'
     | '/$org/$repo/changes/$version'
     | '/$org/$repo/tree/$'
     | '/api/changes/$org/$repo/$version'
@@ -400,6 +410,7 @@ export interface FileRouteTypes {
     | '/api/trusted/$org/resolve'
     | '/api/versions/$org/$repo'
     | '/$org/$repo'
+    | '/$org/settings'
     | '/$org/$repo/changes/$version'
     | '/$org/$repo/tree/$'
     | '/api/changes/$org/$repo/$version'
@@ -437,6 +448,7 @@ export interface FileRouteTypes {
     | '/api/trusted/$org/resolve'
     | '/api/versions/$org/$repo'
     | '/_app/$org/$repo/'
+    | '/_app/$org/settings/'
     | '/_app/$org/$repo/changes/$version'
     | '/_app/$org/$repo/tree/$'
     | '/api/changes/$org/$repo/$version'
@@ -586,6 +598,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppOrgRepoSettingsRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/$org/settings/': {
+      id: '/_app/$org/settings/'
+      path: '/$org/settings'
+      fullPath: '/$org/settings/'
+      preLoaderRoute: typeof AppOrgSettingsIndexRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/$org/settings/members': {
       id: '/_app/$org/settings/members'
       path: '/$org/settings/members'
@@ -731,6 +750,7 @@ interface AppRouteChildren {
   AppOrgRepoSettingsRoute: typeof AppOrgRepoSettingsRoute
   AppOrgSettingsMembersRoute: typeof AppOrgSettingsMembersRoute
   AppOrgRepoIndexRoute: typeof AppOrgRepoIndexRoute
+  AppOrgSettingsIndexRoute: typeof AppOrgSettingsIndexRoute
   AppOrgRepoChangesVersionRoute: typeof AppOrgRepoChangesVersionRoute
   AppOrgRepoTreeSplatRoute: typeof AppOrgRepoTreeSplatRoute
   AppOrgRepoChangesIndexRoute: typeof AppOrgRepoChangesIndexRoute
@@ -745,6 +765,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppOrgRepoSettingsRoute: AppOrgRepoSettingsRoute,
   AppOrgSettingsMembersRoute: AppOrgSettingsMembersRoute,
   AppOrgRepoIndexRoute: AppOrgRepoIndexRoute,
+  AppOrgSettingsIndexRoute: AppOrgSettingsIndexRoute,
   AppOrgRepoChangesVersionRoute: AppOrgRepoChangesVersionRoute,
   AppOrgRepoTreeSplatRoute: AppOrgRepoTreeSplatRoute,
   AppOrgRepoChangesIndexRoute: AppOrgRepoChangesIndexRoute,

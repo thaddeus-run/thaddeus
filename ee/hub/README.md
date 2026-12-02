@@ -7,9 +7,10 @@ one Cloudflare Worker that [Alchemy](https://alchemy.run) sets up
 Source License; see [`../README.md`](../README.md).
 
 The design is in
-[the THA-54 spec](../../docs/superpowers/specs/2026-11-29-tha-54-thadhub-sign-in-design.md)
+[the THA-54 spec](../../docs/superpowers/specs/2026-11-29-tha-54-thadhub-sign-in-design.md),
+[ADR 0007](../../docs/adr/0007-thadhub-holds-the-key-behind-a-web-session.md)
 and
-[ADR 0007](../../docs/adr/0007-thadhub-holds-the-key-behind-a-web-session.md).
+[ADR 0008](../../docs/adr/0008-an-organization-has-a-permanent-tenant-id.md).
 [ThadHub's trust boundary](../../docs/thadhub-trust-boundary.md) says who can
 read code and what each store holds;
 [`test/conformance.test.ts`](./test/conformance.test.ts) checks it.
@@ -20,13 +21,23 @@ read code and what each store holds;
   HTTP routes and the test hooks. It holds nothing durable.
 - **TenantObject**
   ([`src/trusted/tenant-object.ts`](./src/trusted/tenant-object.ts)): one
-  Durable Object per organization, running the trusted service's `Authority`,
-  `KeyCustody` and `Migrator` on its SQLite storage. Sealed file contents over
-  32 KiB go to the R2 bucket. Every repository read and every migration step is
-  a signed request that this object authorizes.
+  Durable Object per organization, named by the organization's tenant ID and
+  running the trusted service's `Authority`, `KeyCustody` and `Migrator` on its
+  SQLite storage. Sealed file contents over 32 KiB go to the R2 bucket. Every
+  repository read and every migration step is a signed request that this object
+  authorizes.
 - **Postgres** ([`src/server/db/schema.ts`](./src/server/db/schema.ts)): users,
   web sessions (Better Auth), linked keys, organizations, members and their
   grants, repositories. The tenant policy is derived from it after every change.
+- **Organizations** ([`src/server/orgs.ts`](./src/server/orgs.ts)): each has a
+  tenant ID that never changes and a handle, the first part of every address.
+  The tenant ID names the tenant object and everything it stores, and nothing
+  shows it to a person. An admin renames the handle on the organization's
+  settings page, which posts to `/api/orgs/:org/rename`. The old handle stays
+  with the organization for good and sends its signed-in members to the new one.
+  A linked machine learns the tenant ID from the signed
+  `POST /api/trusted/:org/resolve` and names it in everything it signs after
+  that.
 - **Web keys** ([`src/server/web-key.ts`](./src/server/web-key.ts)): one key per
   user, wrapped by the root key, that signs the authority requests a browser
   makes. The browser holds only the session cookie.
@@ -130,8 +141,10 @@ bun ee/hub/scripts/smoke.ts https://hub.thaddeus.run
 The Cloudflare token needs the Workers template's permissions plus Hyperdrive,
 Secrets Store and DNS edit on the account and the `thaddeus.run` zone. A prod
 deploy stops before it touches Cloudflare when a required value is missing.
-Database migrations run first and may already have applied. So far they only add
-tables and columns, so the Worker still running keeps working.
+Database migrations run first and may already have applied, so each one has to
+leave the Worker still running able to work. `0002_tenant_id` gives every
+existing organization its handle as its tenant ID, so the old Worker's reads
+still match. Creating an organization fails until the new Worker is live.
 
 ### Operating it
 
@@ -163,15 +176,18 @@ Stages whose name starts with `test` get `HUB_TEST_HOOKS=1`, which switches on
 routes under `/__test/`. On any other stage those paths are a plain 404, and
 `test/health.test.ts` checks that.
 
-| Hook                                | Does                                              |
-| ----------------------------------- | ------------------------------------------------- |
-| `/__test/email?to=`                 | The last email sent to an address                 |
-| `/__test/oauth/authorize`           | The fake GitHub's sign-in page (`github-fake`)    |
-| `/__test/tenant/:t/{put,get,evict}` | Raw storage in a tenant object; eviction          |
-| `/__test/trusted/:t/:method`        | One tenant object method                          |
-| `/__test/backend/:t`                | One storage backend operation                     |
-| `/__test/authorize/:org`            | Signs an action for the browser's session         |
-| `/__test/replay/:org`               | Uses a stored credential again with a fresh proof |
-| `/__test/webkey/*`                  | Web key checks next to the root key               |
-| `/__test/link-key`                  | Links a machine key without the device flow       |
-| `/__test/db/roundtrip`              | Writes and reads Postgres through Hyperdrive      |
+| Hook                                 | Does                                               |
+| ------------------------------------ | -------------------------------------------------- |
+| `/__test/email?to=`                  | The last email sent to an address                  |
+| `/__test/oauth/authorize`            | The fake GitHub's sign-in page (`github-fake`)     |
+| `/__test/tenant/:id/{put,get,evict}` | Raw storage in a tenant object; eviction           |
+| `/__test/trusted/:id/:method`        | One tenant object method                           |
+| `/__test/backend/:id`                | One storage backend operation                      |
+| `/__test/authorize/:org`             | Signs an action for the browser's session          |
+| `/__test/replay/:id`                 | Uses a stored credential again with a fresh proof  |
+| `/__test/next-tenant-id/:id`         | Gives the next organization created this tenant ID |
+| `/__test/webkey/*`                   | Web key checks next to the root key                |
+| `/__test/link-key`                   | Links a machine key without the device flow        |
+| `/__test/db/roundtrip`               | Writes and reads Postgres through Hyperdrive       |
+
+`:id` is a tenant ID and `:org` a handle.

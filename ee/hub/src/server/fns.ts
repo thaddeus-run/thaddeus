@@ -3,7 +3,7 @@ import { createServerFn } from '@tanstack/react-start';
 
 import { HubError, OrgMoved } from './errors';
 import { listLinkedKeys, pendingLink } from './link';
-import { listMembers, myOrganizations } from './orgs';
+import { listMembers, myOrganizations, orgSettings } from './orgs';
 import {
   INLINE_TEXT,
   isBinary,
@@ -56,6 +56,21 @@ export const getMembers = createServerFn({ method: 'GET' })
       (handle) =>
         redirect({
           to: '/$org/settings/members',
+          params: { org: handle },
+          ...MOVED,
+        })
+    )
+  );
+
+/** An organization's handle and name, for its admins; anyone else gets a 404. */
+export const getOrgSettings = createServerFn({ method: 'GET' })
+  .validator((org: string) => org)
+  .handler(async ({ data: org }) =>
+    asPage(
+      (signedIn) => orgSettings(signedIn.user.id, org),
+      (handle) =>
+        redirect({
+          to: '/$org/settings',
           params: { org: handle },
           ...MOVED,
         })

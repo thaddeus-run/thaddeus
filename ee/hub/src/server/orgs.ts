@@ -764,3 +764,17 @@ export async function listMembers(actorId: string, handle: string) {
     repositories: repos.map((r) => r.name),
   };
 }
+
+/**
+ * An organization's handle and name, for its admins, so the settings page
+ * can show them. A member who is not an admin sees the same 404 as a
+ * stranger, as on the members page.
+ */
+export async function orgSettings(
+  actorId: string,
+  handle: string
+): Promise<{ org: string; name: string }> {
+  const mine = await membershipOrMoved(handle, actorId);
+  if (mine === null || !mine.admin) throw notFound();
+  return { org: mine.org, name: mine.name };
+}

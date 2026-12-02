@@ -47,26 +47,40 @@ organization, and one that does not exist. The signed machine routes answer a
 caller who has already proved its key with the refusal's code instead, such as
 403 `wrong_tenant` for a credential from another organization.
 
+An organization's tenant ID names its tenant object, its authority tenant, its
+data keys, its head records and its R2 objects. It never changes, and nothing
+shows it to a person. The handle in an address only finds the organization in
+Postgres, so an admin can rename it with `POST /api/orgs/:org/rename` and
+nothing the tenant object holds changes. An old handle stays with its
+organization for good. It sends a signed-in member's reads to the same address
+under the new handle, and to everyone else it is a handle that never existed,
+with the same 404. A linked machine learns the tenant ID from the signed
+`POST /api/trusted/:org/resolve`, which answers a key whose user is a member and
+gives any other linked key the same 404.
+[ADR 0008](adr/0008-an-organization-has-a-permanent-tenant-id.md) has the
+reasons.
+
 ## What each store holds
 
-| Store                          | Holds                                                                                                                                                                                                                            | Holds no                  |
-| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
-| Postgres (PlanetScale)         | Users and emails, Better Auth sessions with their tokens, session credential tokens, web keys wrapped by the root key, linked key DIDs, hashed link codes, members and grants, repository names and sources                      | File text, unwrapped keys |
-| Tenant object storage (SQLite) | Policy versions, revocations, nonces, audit records, head records, the owner-signed migration evidence, the repository's wrapped data key, sealed file contents up to 32 KiB, and every path, size and content hash in the clear | File text, unwrapped keys |
-| R2                             | Stored file records over 32 KiB, named `<organization>/<random UUID>`, with no metadata. Each record holds its file's path, size and content hash in the clear beside the sealed text.                                           | File text                 |
-| AWS KMS                        | The service signing key and the root key. Neither leaves KMS.                                                                                                                                                                    | Anything else             |
-| Worker memory                  | A user's unwrapped web key for up to 5 minutes, a repository's data key while its tenant object runs                                                                                                                             | Nothing durable           |
+| Store                          | Holds                                                                                                                                                                                                                                                                      | Holds no                  |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| Postgres (PlanetScale)         | Users and emails, Better Auth sessions with their tokens, session credential tokens, web keys wrapped by the root key, linked key DIDs, hashed link codes, organizations with their tenant IDs, handles and past handles, members and grants, repository names and sources | File text, unwrapped keys |
+| Tenant object storage (SQLite) | Policy versions, revocations, nonces, audit records, head records, the owner-signed migration evidence, the repository's wrapped data key, sealed file contents up to 32 KiB, and every path, size and content hash in the clear                                           | File text, unwrapped keys |
+| R2                             | Stored file records over 32 KiB, named `<tenant ID>/<random UUID>`, with no metadata. Each record holds its file's path, size and content hash in the clear beside the sealed text.                                                                                        | File text                 |
+| AWS KMS                        | The service signing key and the root key. Neither leaves KMS.                                                                                                                                                                                                              | Anything else             |
+| Worker memory                  | A user's unwrapped web key for up to 5 minutes, a repository's data key while its tenant object runs                                                                                                                                                                       | Nothing durable           |
 
 Paths, sizes and content hashes are not secret from someone who reads tenant
 object storage or R2. Content hashes let that reader confirm a guess about a
 file's contents. File text itself is sealed with XChaCha20-Poly1305 under the
-repository's data key, bound to its organization, repository and path.
+repository's data key, bound to its organization's tenant ID, repository and
+path.
 
 ## What one leaked piece gives away
 
 | Leaked                                             | Gives                                                                                                                                                                                                                                                                             |
 | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A Postgres dump                                    | Who uses ThadHub, organizations, grants and repository names. No code. A session token forms no cookie without `HUB_AUTH_SECRET`, and a credential token is useless without the web key, which only KMS unwraps.                                                                  |
+| A Postgres dump                                    | Who uses ThadHub, organizations and every handle they have had, grants and repository names. No code. A session token forms no cookie without `HUB_AUTH_SECRET`, and a credential token is useless without the web key, which only KMS unwraps.                                   |
 | A copy of tenant object storage or R2              | Paths, sizes, content hashes and history. No file text without the data key, which only KMS unwraps.                                                                                                                                                                              |
 | A Postgres dump and `HUB_AUTH_SECRET`              | A working cookie for every live web session, so that user's access until the session ends or is revoked.                                                                                                                                                                          |
 | Storage and the KMS runtime access key             | Everything. This is the operator's position.                                                                                                                                                                                                                                      |

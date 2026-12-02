@@ -406,6 +406,7 @@ describe('another tenant', () => {
       `/${acme}/web/changes/2`,
       `/${acme}/web/settings`,
       `/${acme}/settings/members`,
+      `/${acme}/settings`,
     ];
     for (const url of pages) {
       const res = await carol.follow(url);
@@ -1106,6 +1107,7 @@ describe('HTTP caches', () => {
       `/${acme}/web/changes/2`,
       `/${acme}/web/settings`,
       `/${acme}/settings/members`,
+      `/${acme}/settings`,
       '/settings/sessions',
       '/settings/keys',
     ];

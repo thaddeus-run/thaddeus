@@ -1,0 +1,63 @@
+# An organization has a permanent tenant ID
+
+An organization's handle is the first part of every ThadHub address, and an
+admin may want to change it. The handle also named the organization's tenant
+object, its authority tenant, its data keys, its head records and its R2
+objects. None of those can be renamed, so neither could the handle. Now every
+organization has a tenant ID that never changes, and ThadHub names the tenant by
+it everywhere. A rename changes one row in Postgres and never calls the tenant
+object.
+
+A new tenant ID is `org-` and 36 lowercase hex characters from 18 random bytes.
+At 40 characters it fits the authority's tenant pattern, which allows 63, and it
+is longer than any handle, which allows 39. So a new ID never equals a handle or
+the ID of an older organization. An organization created before tenant IDs keeps
+its handle as its ID, because its tenant object, data keys, credentials and head
+records already carry that name. No stored data moves.
+
+The columns `member.org`, `repository.org` and `session_credential.org` keep
+their names and now hold the tenant ID. The deploy migrates the database a few
+minutes before the new Worker goes live, and the old Worker keeps reading in
+that window because every existing ID equals its handle. Creating an
+organization fails until the new Worker is live.
+
+A handle an organization gives up stays with it for good. The organization may
+take it back, and no other organization may claim it. Releasing it would hand a
+stranger the redirects and the trust that went with the name. Loosening this
+later is a policy change, and tightening it later would not undo a takeover.
+
+Nobody is shown the tenant ID. The CLI and the pages show handles. The ID is not
+a secret, but nobody needs to type it, and every place that showed it would have
+to keep working. When the hub passes on a refusal from a tenant object, it
+replaces every tenant ID of the `org-` form in its message. The ID of an
+organization the reader belongs to becomes that organization's handle, and any
+other becomes "another organization". The hub leaves an older organization's ID
+alone. That ID is a handle the organization once had, so it shows nothing new,
+and it can be a short word such as `key` that also appears elsewhere in the
+message.
+
+A signed-in member who reads under an old handle is sent to the same address
+under the new one, with a 308 and `cache-control: private, no-store`. Everyone
+else gets the answer for a handle that never existed. A redirect tells its
+reader that the organization exists and what it is called now, and the shared
+404 must not tell anyone that. A write under an old handle gets the shared 404,
+from a member too.
+
+The CLI learns the tenant ID from a signed `POST /api/trusted/:org/resolve`,
+which answers `{ tenant, handle }` to a linked key whose user is a member.
+Prepare could not carry the ID, because status and rollback never call it.
+Resolve follows an old handle for a member, and the CLI prints
+`<typed> is now <handle>`. The other signed routes take only the current handle.
+A migration that is running when the handle changes fails at its next step and
+has to be started again, and the new run resolves the handle afresh.
+
+A CLI from before tenant IDs signs the handle as the tenant. Where the ID is not
+the handle, prepare and issue answer `426 update_cli`. Without that, the tenant
+object would answer `wrong_tenant`, which tells the user nothing. Where the ID
+is the handle, as for an older organization never renamed, prepare and issue
+accept that CLI's requests as before.
+
+Every try to create an organization draws a fresh ID, so a retry never meets the
+tenant object of the try before it, and `createOrg` no longer recovers from
+`tenant_exists`. If the answer to a create is lost on its way back, the tenant
+object it made stays behind, empty and unreachable. That costs a few bytes.
