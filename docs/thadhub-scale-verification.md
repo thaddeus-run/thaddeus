@@ -638,14 +638,16 @@ after the other, just before the full-size runs.
 ## Change page at 1M and 10M lines
 
 Machine: the KVM host (AMD EPYC-Rome, 4 cores, 7.7 GB of RAM, no swap). Other
-sessions used about 4 GB, and `free -m` showed 3,326, 3,464 and 3,003 MB
-available when the three runs below started. Runs on 2026-12-02 between 14:13
-and 17:18 UTC.
+sessions used about 4 GB, and `free -m` showed 3,326, 3,464, 3,003 and 3,135 MB
+available when the four runs below started. Runs on 2026-12-02 between 14:13 and
+17:45 UTC.
 
 Code: `feature/thadhub-viewer` at `e6a8fd5`, committed: the windowed change view
-(`34851a0` and `e6a8fd5`, described below). Nothing under `ee/hub` changed
-during a run except `ee/hub/dist`, which a production run builds, and
-`ee/hub/.alchemy`.
+(`34851a0` and `e6a8fd5`, described below). The third 1M run is at `ac30be8`,
+which keeps the window within its budget when the next part is asked for from
+the top of the window; that check runs on every step, so the scroll to the end
+was measured again. Nothing under `ee/hub` changed during a run except
+`ee/hub/dist`, which a production run builds, and `ee/hub/.alchemy`.
 
 Commands, from `ee/hub`, each wrapped by a script that wrote `free -m`, the
 resident memory of every process under the run and the renderer's VmHWM every 5
@@ -685,13 +687,13 @@ The check of what the hub serves passed in every run
 
 ### Which run took which path
 
-- **1M lines, the real path, 2 runs.** A 1,000-file repository whose version 2
+- **1M lines, the real path, 3 runs.** A 1,000-file repository whose version 2
   rewrites all 1,250 lines of 400 files: 1,000,000 patch lines. It went from the
   in-process keyless server through the calls `thaddeus hub migrate` makes,
   including the patches step, which diffed each file with jsdiff and stored its
-  text. The migration took 144.5 s and 144.6 s, 113.8 s and 113.4 s of it in
-  `patches`. The page data cut the change into 4 parts: 3 files, then 186, then
-  two more for the other 211.
+  text. The migration took 144.5 s, 144.6 s and 152.6 s, 113.8 s, 113.4 s and
+  120.4 s of it in `patches`. The page data cut the change into 4 parts: 3
+  files, then 186, then two more for the other 211.
 - **10M lines, seeded, 1 run.** A 3,000-file repository whose version 2 changes
   10 lines in each of 2,500 files went through the same real path (37.7 s). Then
   the test hook `/__test/seed-patches/:org` replaced each of the 2,500 stored
@@ -726,23 +728,24 @@ JS heap (CDP `Performance.getMetrics`) and the renderer's resident memory from
 
 ### Against the targets
 
-| Target                                                | 1M lines, real path, 2 runs                                                                                                                     | 10M lines, seeded, 1 run                                                                                                                                        |
-| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| First changed line highlighted within 1.5 s           | Met in all 10 timed loads. Medians 533 and 622 ms, worst 972 ms                                                                                 | Met in all 5 timed loads. Median 859 ms, worst 898 ms                                                                                                           |
-| Next part highlighted within 1 s of reaching the end  | Met in all 10 timed loads, 126 to 353 ms. Medians 259 and 298 ms                                                                                | Met in all 5 timed loads, 450 to 568 ms. Median 524 ms                                                                                                          |
-| The whole change scrolled to its last file, tab alive | Met in both runs. The last file's last line was highlighted 2,870 and 3,024 ms after the first wheel, with at most 119 of 400 files in the view | Met. File 2,500 of 2,500, its last line highlighted 45,893 ms after the first wheel, after 125 wheels, with at most 74 files in the view. The tab did not crash |
+| Target                                                | 1M lines, real path, 3 runs                                                                                                                                 | 10M lines, seeded, 1 run                                                                                                                                        |
+| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| First changed line highlighted within 1.5 s           | Met in all 15 timed loads. Medians 533, 622 and 683 ms, worst 972 ms                                                                                        | Met in all 5 timed loads. Median 859 ms, worst 898 ms                                                                                                           |
+| Next part highlighted within 1 s of reaching the end  | Met in all 15 timed loads, 126 to 353 ms. Medians 259, 298 and 253 ms                                                                                       | Met in all 5 timed loads, 450 to 568 ms. Median 524 ms                                                                                                          |
+| The whole change scrolled to its last file, tab alive | Met in all three runs. The last file's last line was highlighted 2,870, 3,024 and 3,450 ms after the first wheel, with at most 119 of 400 files in the view | Met. File 2,500 of 2,500, its last line highlighted 45,893 ms after the first wheel, after 125 wheels, with at most 74 files in the view. The tab did not crash |
 
 The loads, in ms:
 
-| Run               | First changed line         | Next part after the end    | Warm-up       |
-| ----------------- | -------------------------- | -------------------------- | ------------- |
-| 1M, run 1, 14:13  | 524, 533, 557, 972 and 462 | 331, 275, 259, 126 and 254 | 531 and 499   |
-| 1M, run 2, 17:14  | 779, 541, 678, 622 and 609 | 298, 253, 258, 302 and 353 | 1,025 and 133 |
-| 10M seeded, 16:43 | 898, 776, 794, 859 and 865 | 514, 526, 568, 524 and 450 | 874 and 560   |
+| Run                         | First changed line         | Next part after the end    | Warm-up       |
+| --------------------------- | -------------------------- | -------------------------- | ------------- |
+| 1M, run 1, 14:13            | 524, 533, 557, 972 and 462 | 331, 275, 259, 126 and 254 | 531 and 499   |
+| 1M, run 2, 17:14            | 779, 541, 678, 622 and 609 | 298, 253, 258, 302 and 353 | 1,025 and 133 |
+| 1M, run 3, `ac30be8`, 17:41 | 539, 566, 683, 875 and 865 | 298, 326, 253, 152 and 238 | 570 and 503   |
+| 10M seeded, 16:43           | 898, 776, 794, 859 and 865 | 514, 526, 568, 524 and 450 | 874 and 560   |
 
-In one 1M load (126 ms) and one warm-up (133 ms) the next part had finished
-downloading before the wheel; in the others the time includes waiting for the
-next part's first file over the stream.
+In two 1M loads (126 and 152 ms) and one warm-up (133 ms) the next part had
+finished downloading before the wheel; in the others the time includes waiting
+for the next part's first file over the stream.
 
 ### Memory
 
@@ -753,6 +756,7 @@ served every load of a run, so the peak covers all six loads and the walk.
 | --------- | ----------------------------- | ------------- | --------------------------------- | ------------------------- | ----------------------------------- | ------------- |
 | 1M, run 1 | 119 of 400                    | 907 MiB       | 658 to 892 MiB                    | 96 MiB                    | 1,244 MB                            | 470 MiB       |
 | 1M, run 2 | 119 of 400                    | 898 MiB       | 695 to 867 MiB                    | 84 MiB                    | 950 MB                              | 479 MiB       |
+| 1M, run 3 | 119 of 400                    | 931 MiB       | 654 to 881 MiB                    | 77 MiB                    | 1,062 MB                            | 470 MiB       |
 | 10M       | 74 of 2,500                   | 1,196 MiB     | 649 to 1,131 MiB                  | 126 MiB                   | 712 MB                              | 633 MiB       |
 
 At 10M the renderer's resident memory did not grow with the files shown. Every
@@ -762,9 +766,9 @@ twelfth step of the walk, as files reached and MiB resident: 26 and 649, 260 and
 before the window, it grew about 1.6 MiB a file and reached 2,511 MiB at 1,349
 files.
 
-In the 1M runs this script itself reached 1,911 and 2,882 MiB while it built the
-repository in its keyless server, before the hub or the browser started; run 2's
-least available memory, 202 MB, came then.
+In the 1M runs this script itself reached 1,911, 2,882 and 2,393 MiB while it
+built the repository in its keyless server, before the hub or the browser
+started; run 2's least available memory, 202 MB, came then.
 
 ### Runs that did not finish
 
@@ -801,7 +805,9 @@ files with the renderer at 2,511 MiB before the host ran out of memory.
   at 10M. Both are covered by browser tests on an 800,000-line change
   (`ee/hub/test/change-window.test.ts`), not timed here.
 - More than one complete 10M run.
-- Pressing `Show the next part` instead of wheeling.
+- Pressing `Show the next part` instead of wheeling, at 1M or 10M. A browser
+  test presses it from the top of an 800,000-line change to its last file, with
+  at most 76 files in the view; that is not timed.
 - Where the renderer's memory sits: the main thread's JS heap stayed at or under
   126 MiB, and the workers were not measured apart.
 - Cloudflare itself, as before.
