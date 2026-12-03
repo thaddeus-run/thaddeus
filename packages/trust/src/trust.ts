@@ -266,6 +266,10 @@ const UNKNOWN_RECORD: RecordFacts = {
   assumption: 'Nothing is known about what it signs.',
 };
 
+// Whether a signer is named: present, and not a blank string.
+const named = (signer: unknown): boolean =>
+  signer != null && (typeof signer !== 'string' || signer.trim() !== '');
+
 // Whether `v` holds what its state needs. A `verified`, `stale`, `revoked`
 // or `attributed` record was checked by someone, so it names its signer and
 // who checked it, and a reader is told what the check leaves to trust. An
@@ -278,7 +282,7 @@ function wellFormed<Signer>(v: Verification<Signer>): boolean {
     case 'revoked':
     case 'attributed':
       return (
-        v.signer != null &&
+        named(v.signer) &&
         v.verifier != null &&
         v.verifier.name.trim() !== '' &&
         v.verifier.assumption.trim() !== ''

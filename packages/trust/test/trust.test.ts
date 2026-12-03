@@ -90,6 +90,8 @@ describe('present', () => {
     for (const v of [
       { ...inState('verified'), verifier: null },
       { ...inState('verified'), signer: null },
+      { ...inState('verified'), signer: '' },
+      { ...inState('verified'), signer: '   ' },
       { ...inState('verified'), verifier: { name: ' ', assumption: 'x' } },
       { ...inState('verified'), verifier: { name: 'x', assumption: '' } },
       { ...inState('revoked'), verifier: null },
