@@ -17,6 +17,7 @@ import {
   type Viewer,
 } from './repo';
 import { listWebSessions, webSession } from './session';
+import { loadWhy } from './why';
 
 // Server functions the pages call. Each runs in the Worker, inside the
 // request that asked, so it sees that request's cookie.
@@ -247,6 +248,31 @@ export const getChange = createServerFn({ method: 'GET' })
       (handle) =>
         redirect({
           to: '/$org/$repo/changes/$version',
+          params: { org: handle, repo: data.repo, version: data.version },
+          ...MOVED,
+        })
+    )
+  );
+
+/**
+ * Why one version changed, the first page of it: how ThadHub recorded the
+ * version, the owner-signed record it reproduces and the operations it added
+ * that carry a signed why. The browser reads later pages from the why route.
+ */
+export const getWhy = createServerFn({ method: 'GET' })
+  .validator((input: { org: string; repo: string; version: string }) => input)
+  .handler(async ({ data }) =>
+    asReader(
+      async (viewer) => {
+        const open = await openRepo(viewer, data.org, data.repo);
+        return {
+          public: open.public,
+          ...(await loadWhy(open, data.version, 0)),
+        };
+      },
+      (handle) =>
+        redirect({
+          to: '/$org/$repo/why/$version',
           params: { org: handle, repo: data.repo, version: data.version },
           ...MOVED,
         })

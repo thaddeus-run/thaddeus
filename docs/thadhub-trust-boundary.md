@@ -47,6 +47,13 @@ when a read grant names it and no read grant on that repository excludes it. The
 tree, a file, an earlier version, a raw download and a change page are all
 filtered the same way, and a change page only counts the files it hides.
 
+The why page of a version (`/api/why`) is filtered by the same grant. It shows
+the signed "why" claims on the operations a version added, and an operation on a
+path the reader may not read is only counted: neither its path nor its claim
+leaves the tenant object. ThadHub's own record of a version lists every path the
+version changed, so the page sends who asked for the version and who signed it,
+never that list.
+
 ## Public repositories
 
 Every repository is private until an admin of its organization makes it public
@@ -111,13 +118,13 @@ reasons.
 
 ## What each store holds
 
-| Store                          | Holds                                                                                                                                                                                                                                                                                                                                                        | Holds no                  |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------- |
-| Postgres (PlanetScale)         | Users and emails, Better Auth sessions with their tokens, session credential tokens, web keys and public reader keys wrapped by the root key, linked key DIDs, hashed link codes, organizations with their tenant IDs, handles and past handles, members and grants, repository names, sources and which are public                                          | File text, unwrapped keys |
-| Tenant object storage (SQLite) | Policy versions, revocations, nonces, audit records, head records, the owner-signed migration evidence and a marker for each record a consent received, the summary the migration steps read, the repository's wrapped data key, sealed file contents and sealed patches up to 32 KiB, each file's facts, and every path, size and content hash in the clear | File text, unwrapped keys |
-| R2                             | Every stored record over 32 KiB, named `<tenant ID>/<random UUID>`, with no metadata. A file record holds its file's path, size and content hash in the clear beside the sealed text. A patch record holds the byte sizes of both sides and of its text beside the sealed patch.                                                                             | File text                 |
-| AWS KMS                        | The service signing key and the root key. Neither leaves KMS.                                                                                                                                                                                                                                                                                                | Anything else             |
-| Worker memory                  | A user's unwrapped web key and an organization's unwrapped public reader key for up to 5 minutes, the public reader's credential for a repository for up to 15 minutes, a repository's data key while its tenant object runs                                                                                                                                 | Nothing durable           |
+| Store                          | Holds                                                                                                                                                                                                                                                                                                                                                                       | Holds no                  |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| Postgres (PlanetScale)         | Users and emails, Better Auth sessions with their tokens, session credential tokens, web keys and public reader keys wrapped by the root key, linked key DIDs, hashed link codes, organizations with their tenant IDs, handles and past handles, members and grants, repository names, sources and which are public                                                         | File text, unwrapped keys |
+| Tenant object storage (SQLite) | Policy versions, revocations, nonces, audit records, head records, the owner-signed migration evidence and a marker for each record a consent received, the summary the migration steps read, the why index, the repository's wrapped data key, sealed file contents and sealed patches up to 32 KiB, each file's facts, and every path, size and content hash in the clear | File text, unwrapped keys |
+| R2                             | Every stored record over 32 KiB, named `<tenant ID>/<random UUID>`, with no metadata. A file record holds its file's path, size and content hash in the clear beside the sealed text. A patch record holds the byte sizes of both sides and of its text beside the sealed patch.                                                                                            | File text                 |
+| AWS KMS                        | The service signing key and the root key. Neither leaves KMS.                                                                                                                                                                                                                                                                                                               | Anything else             |
+| Worker memory                  | A user's unwrapped web key and an organization's unwrapped public reader key for up to 5 minutes, the public reader's credential for a repository for up to 15 minutes, a repository's data key while its tenant object runs                                                                                                                                                | Nothing durable           |
 
 Paths, sizes and content hashes are not secret from someone who reads tenant
 object storage or R2. Content hashes let that reader confirm a guess about a
@@ -139,13 +146,19 @@ A migration stores more in the clear beside each file:
 - Beside each patch, a size record holds how many bytes of patch text it serves
   and the revisions it was built for, in the clear, so the change page is cut
   into parts without opening any patch.
+- The evidence holds every signed "why" claim as the keyless server served it,
+  with its intent, reasoning and task in the clear. A prompt bound to a claim
+  stays encrypted to the keys it was granted to; ThadHub never opens it.
+- The why index lists, for each version, the operations it added with their
+  paths and the keys of the claims on them, in the clear. The first read of any
+  version's why builds it from the evidence.
 
 ## What one leaked piece gives away
 
 | Leaked                                             | Gives                                                                                                                                                                                                                                                                             |
 | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | A Postgres dump                                    | Who uses ThadHub, organizations and every handle they have had, grants and repository names. No code. A session token forms no cookie without `HUB_AUTH_SECRET`, and a credential token is useless without the web key, which only KMS unwraps.                                   |
-| A copy of tenant object storage or R2              | Paths, sizes, line counts, which files are binary, content hashes, the size of each change and history. No file text without the data key, which only KMS unwraps.                                                                                                                |
+| A copy of tenant object storage or R2              | Paths, sizes, line counts, which files are binary, content hashes, the size of each change, history and the text of every signed why. No file text without the data key, which only KMS unwraps.                                                                                  |
 | A Postgres dump and `HUB_AUTH_SECRET`              | A working cookie for every live web session, so that user's access until the session ends or is revoked.                                                                                                                                                                          |
 | Storage and the KMS runtime access key             | Everything. This is the operator's position.                                                                                                                                                                                                                                      |
 | A session cookie                                   | That user's access for at most 8 hours, less after an hour without use, or until they sign that browser out.                                                                                                                                                                      |
@@ -184,7 +197,9 @@ nothing here vouches for them:
   execution worker can join a policy through ThadHub yet. The checks add workers
   to a tenant policy directly, which the next policy update in ThadHub removes
   again.
-- Changing repository files from the browser (THA-89).
+- Changing repository files from the browser (THA-89). A version ThadHub records
+  after the move carries no why until then, and the why page says that no
+  owner-signed record stands behind it.
 - Revocation that holds across more than one instance of a tenant object.
   Cloudflare runs one instance per organization, which the authority needs
   (THA-83).

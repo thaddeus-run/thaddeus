@@ -111,6 +111,13 @@ function ChangePage(props: {
             >
               Files at this version
             </Link>
+            <Link
+              to="/$org/$repo/why/$version"
+              params={{ org, repo, version: String(change.version) }}
+              className="text-muted hover:text-ink"
+            >
+              Why
+            </Link>
             <span className="text-muted">
               {`${change.files.length} ${change.files.length === 1 ? 'file' : 'files'} changed`}
             </span>

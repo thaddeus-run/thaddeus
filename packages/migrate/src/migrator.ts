@@ -70,6 +70,20 @@ import {
   type SummaryMeta,
   writeSummary,
 } from './summary';
+import {
+  buildWhy,
+  claimText,
+  forgetWhy,
+  readOp,
+  readProvenance,
+  readSourceHead,
+  readWhyVersion,
+  recordedOf,
+  type VersionWhy,
+  WHY_BYTES,
+  WHY_PAGE,
+  whyBuilt,
+} from './why';
 
 /** The trusted-service repository format a migration writes. */
 export const TRUSTED_FORMAT = 'thaddeus.trusted-repo.v1';
@@ -216,6 +230,9 @@ export interface MigratorOptions {
   // The plaintext bytes after which a patches slice ends; PATCH_BYTES
   // unless a test sets a smaller budget.
   readonly patchBytes?: number;
+  // The bytes of claim text after which a `why` page ends; WHY_BYTES
+  // unless a test sets a smaller budget.
+  readonly whyBytes?: number;
   // Whether `seedPatches` may run. Only a host that serves test hooks sets
   // it, as the hub does on its test stages; any other migrator refuses.
   readonly testHooks?: boolean;
@@ -649,6 +666,7 @@ export class Migrator {
   readonly #now: () => number;
   readonly #verifyBytes: number;
   readonly #patchBytes: number;
+  readonly #whyBytes: number;
   readonly #testHooks: boolean;
   readonly #locks = new Map<string, Promise<unknown>>();
 
@@ -662,6 +680,7 @@ export class Migrator {
     this.#now = options.now ?? Date.now;
     this.#verifyBytes = options.verifyBytes ?? VERIFY_BYTES;
     this.#patchBytes = options.patchBytes ?? PATCH_BYTES;
+    this.#whyBytes = options.whyBytes ?? WHY_BYTES;
     this.#testHooks = options.testHooks === true;
   }
 
@@ -1539,6 +1558,126 @@ export class Migrator {
   }
 
   /**
+   * Why one version of a cut-over view changed (see `VersionWhy`): how the
+   * service recorded it (`Recorded`, from its service head record, without
+   * the paths that record names), the owner-signed source head record it
+   * reproduces, and, from the `from`th on, the operations it added on paths
+   * `authorization` may read that carry a provenance claim, each with its
+   * claims. A page holds at most `limit` (up to WHY_PAGE) of them, and ends
+   * early once their claims hold WHY_BYTES of text, after at least one; the
+   * reader asks for the next page from where it ended. An operation on a path the
+   * authorization may not read is only counted in `hidden`, so neither its
+   * path nor its claims leave the service. A version the service recorded
+   * after the migration has no source record and no operations.
+   *
+   * Nothing is verified here beyond what every read checks: the records are
+   * returned as stored, and the reader checks each signature. The first
+   * call for a migration builds the index this reads (`buildWhy`), under
+   * the repository's migration lock; what it writes holds operation ids,
+   * paths and record keys, which the evidence already holds in the clear.
+   */
+  async why(
+    authorization: Authorization,
+    view: string,
+    version: number,
+    from = 0,
+    limit: number = WHY_PAGE
+  ): Promise<VersionWhy> {
+    checkLimit(limit);
+    if (!Number.isSafeInteger(from) || from < 0) {
+      throw new MigrationError('malformed', 'from is a whole number from 0');
+    }
+    const { tenant, repo, head } = await this.#served(authorization, view);
+    this.#has(view, head, version);
+    const records = await this.#chain(tenant, repo, view, head, version);
+    const record = records.at(-1);
+    if (record?.version !== version) {
+      throw new MigrationError(
+        'incomplete',
+        `the service head record for ${view} version ${version} is missing`
+      );
+    }
+    const state = await this.#require(tenant, repo, ['cutover']);
+    const base = migratePrefix(tenant, repo);
+    if (!(await whyBuilt(this.#backend, base, state.consent))) {
+      await this.#lock(tenant, repo, async () => {
+        if (await whyBuilt(this.#backend, base, state.consent)) return;
+        // A rollback since the state was read leaves nothing to index.
+        await this.#require(tenant, repo, ['cutover']);
+        const consent = await this.#consent(tenant, repo, state.consent);
+        await buildWhy(this.#backend, base, consent);
+      });
+    }
+    const indexed = await readWhyVersion(
+      this.#backend,
+      base,
+      state.consent,
+      view,
+      version
+    );
+    if (indexed === undefined) {
+      return {
+        version,
+        recorded: recordedOf(record),
+        source: null,
+        ops: [],
+        total: 0,
+        unexplained: 0,
+        hidden: 0,
+      };
+    }
+    const readable = indexed.ops.filter((op) => authorization.allows(op.path));
+    const explained = readable.filter((op) => op.provenance.length > 0);
+    const page = explained.slice(from, from + Math.min(limit, WHY_PAGE));
+    const ops = [];
+    // The claim text this page holds. A page ends once it passes the
+    // budget, after at least one operation, so a page of long claims stays
+    // far inside what one Workers RPC value carries (32 MiB); the reader
+    // asks for the next page from where this one ended.
+    let text = 0;
+    for (const entry of page) {
+      if (ops.length > 0 && text >= this.#whyBytes) break;
+      const op = await readOp(this.#backend, base, entry.id);
+      // The path the index filtered on must be the operation's own.
+      if (op.path !== entry.path) {
+        throw new MigrationError(
+          'invalid_evidence',
+          `the why index files operation ${entry.id} under another path`
+        );
+      }
+      const provenance = [];
+      for (const key of entry.provenance) {
+        const p = await readProvenance(this.#backend, base, key);
+        if (p.op !== entry.id) {
+          throw new MigrationError(
+            'invalid_evidence',
+            `the why index files a claim on ${p.op} under ${entry.id}`
+          );
+        }
+        provenance.push(p);
+        text += claimText(p);
+      }
+      ops.push({ op, provenance });
+    }
+    const source = await readSourceHead(this.#backend, base, indexed.head);
+    if (source.view !== view || source.version !== version) {
+      throw new MigrationError(
+        'invalid_evidence',
+        `the why index files ${source.view} version ${source.version} under ${view} version ${version}`
+      );
+    }
+    return {
+      version,
+      recorded: recordedOf(record),
+      source,
+      ops,
+      total: explained.length,
+      unexplained: readable.length - explained.length,
+      hidden: indexed.ops.length - readable.length,
+    };
+  }
+
+  /**
    * What one version of a cut-over view changed against the version before
    * it, compared by path and content id. Version 0 has nothing before it, so
    * every file in it is added. Paths `authorization` may not read are left
@@ -2360,6 +2499,9 @@ export class Migrator {
     // the files it checked and the patches it built, so both start over.
     await this.#backend.delete(cursorKey(base, consent.id));
     await this.#backend.delete(patchCursorKey(base, consent.id));
+    // Evidence received again may hold claims the why index lacks, so the
+    // next read builds it again.
+    await forgetWhy(this.#backend, base, consent.id);
     await writeSummary(
       this.#backend,
       summaryPrefix(base, consent.id),

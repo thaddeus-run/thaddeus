@@ -42,8 +42,10 @@ import { Route as ApiVersionsOrgRepoRouteImport } from './routes/api/versions/$o
 import { Route as OpenOrgRepoChangesIndexRouteImport } from './routes/_open/$org/$repo/changes.index'
 import { Route as OpenOrgRepoChangesVersionRouteImport } from './routes/_open/$org/$repo/changes.$version'
 import { Route as OpenOrgRepoTreeSplatRouteImport } from './routes/_open/$org/$repo/tree.$'
+import { Route as OpenOrgRepoWhyVersionRouteImport } from './routes/_open/$org/$repo/why.$version'
 import { Route as ApiChangesOrgRepoVersionRouteImport } from './routes/api/changes/$org/$repo/$version'
 import { Route as ApiRawOrgRepoSplatRouteImport } from './routes/api/raw/$org/$repo/$'
+import { Route as ApiWhyOrgRepoVersionRouteImport } from './routes/api/why/$org/$repo/$version'
 import { Route as ApiOrgsOrgMembersUserIdRemoveRouteImport } from './routes/api/orgs/$org/members.$userId.remove'
 import { Route as ApiOrgsOrgReposRepoVisibilityRouteImport } from './routes/api/orgs/$org/repos.$repo.visibility'
 import { Route as ApiTrustedOrgRepoMigrateStepRouteImport } from './routes/api/trusted/$org/$repo/migrate/$step'
@@ -212,6 +214,11 @@ const OpenOrgRepoTreeSplatRoute = OpenOrgRepoTreeSplatRouteImport.update({
   path: '/$org/$repo/tree/$',
   getParentRoute: () => OpenRoute,
 } as any)
+const OpenOrgRepoWhyVersionRoute = OpenOrgRepoWhyVersionRouteImport.update({
+  id: '/$org/$repo/why/$version',
+  path: '/$org/$repo/why/$version',
+  getParentRoute: () => OpenRoute,
+} as any)
 const ApiChangesOrgRepoVersionRoute =
   ApiChangesOrgRepoVersionRouteImport.update({
     id: '/api/changes/$org/$repo/$version',
@@ -221,6 +228,11 @@ const ApiChangesOrgRepoVersionRoute =
 const ApiRawOrgRepoSplatRoute = ApiRawOrgRepoSplatRouteImport.update({
   id: '/api/raw/$org/$repo/$',
   path: '/api/raw/$org/$repo/$',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiWhyOrgRepoVersionRoute = ApiWhyOrgRepoVersionRouteImport.update({
+  id: '/api/why/$org/$repo/$version',
+  path: '/api/why/$org/$repo/$version',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiOrgsOrgMembersUserIdRemoveRoute =
@@ -273,8 +285,10 @@ export interface FileRoutesByFullPath {
   '/$org/$repo/': typeof OpenOrgRepoIndexRoute
   '/$org/$repo/changes/$version': typeof OpenOrgRepoChangesVersionRoute
   '/$org/$repo/tree/$': typeof OpenOrgRepoTreeSplatRoute
+  '/$org/$repo/why/$version': typeof OpenOrgRepoWhyVersionRoute
   '/api/changes/$org/$repo/$version': typeof ApiChangesOrgRepoVersionRoute
   '/api/raw/$org/$repo/$': typeof ApiRawOrgRepoSplatRoute
+  '/api/why/$org/$repo/$version': typeof ApiWhyOrgRepoVersionRoute
   '/$org/$repo/changes/': typeof OpenOrgRepoChangesIndexRoute
   '/api/orgs/$org/members/$userId/remove': typeof ApiOrgsOrgMembersUserIdRemoveRoute
   '/api/orgs/$org/repos/$repo/visibility': typeof ApiOrgsOrgReposRepoVisibilityRoute
@@ -311,8 +325,10 @@ export interface FileRoutesByTo {
   '/$org/$repo': typeof OpenOrgRepoIndexRoute
   '/$org/$repo/changes/$version': typeof OpenOrgRepoChangesVersionRoute
   '/$org/$repo/tree/$': typeof OpenOrgRepoTreeSplatRoute
+  '/$org/$repo/why/$version': typeof OpenOrgRepoWhyVersionRoute
   '/api/changes/$org/$repo/$version': typeof ApiChangesOrgRepoVersionRoute
   '/api/raw/$org/$repo/$': typeof ApiRawOrgRepoSplatRoute
+  '/api/why/$org/$repo/$version': typeof ApiWhyOrgRepoVersionRoute
   '/$org/$repo/changes': typeof OpenOrgRepoChangesIndexRoute
   '/api/orgs/$org/members/$userId/remove': typeof ApiOrgsOrgMembersUserIdRemoveRoute
   '/api/orgs/$org/repos/$repo/visibility': typeof ApiOrgsOrgReposRepoVisibilityRoute
@@ -352,8 +368,10 @@ export interface FileRoutesById {
   '/_open/$org/$repo/': typeof OpenOrgRepoIndexRoute
   '/_open/$org/$repo/changes/$version': typeof OpenOrgRepoChangesVersionRoute
   '/_open/$org/$repo/tree/$': typeof OpenOrgRepoTreeSplatRoute
+  '/_open/$org/$repo/why/$version': typeof OpenOrgRepoWhyVersionRoute
   '/api/changes/$org/$repo/$version': typeof ApiChangesOrgRepoVersionRoute
   '/api/raw/$org/$repo/$': typeof ApiRawOrgRepoSplatRoute
+  '/api/why/$org/$repo/$version': typeof ApiWhyOrgRepoVersionRoute
   '/_open/$org/$repo/changes/': typeof OpenOrgRepoChangesIndexRoute
   '/api/orgs/$org/members/$userId/remove': typeof ApiOrgsOrgMembersUserIdRemoveRoute
   '/api/orgs/$org/repos/$repo/visibility': typeof ApiOrgsOrgReposRepoVisibilityRoute
@@ -392,8 +410,10 @@ export interface FileRouteTypes {
     | '/$org/$repo/'
     | '/$org/$repo/changes/$version'
     | '/$org/$repo/tree/$'
+    | '/$org/$repo/why/$version'
     | '/api/changes/$org/$repo/$version'
     | '/api/raw/$org/$repo/$'
+    | '/api/why/$org/$repo/$version'
     | '/$org/$repo/changes/'
     | '/api/orgs/$org/members/$userId/remove'
     | '/api/orgs/$org/repos/$repo/visibility'
@@ -430,8 +450,10 @@ export interface FileRouteTypes {
     | '/$org/$repo'
     | '/$org/$repo/changes/$version'
     | '/$org/$repo/tree/$'
+    | '/$org/$repo/why/$version'
     | '/api/changes/$org/$repo/$version'
     | '/api/raw/$org/$repo/$'
+    | '/api/why/$org/$repo/$version'
     | '/$org/$repo/changes'
     | '/api/orgs/$org/members/$userId/remove'
     | '/api/orgs/$org/repos/$repo/visibility'
@@ -470,8 +492,10 @@ export interface FileRouteTypes {
     | '/_open/$org/$repo/'
     | '/_open/$org/$repo/changes/$version'
     | '/_open/$org/$repo/tree/$'
+    | '/_open/$org/$repo/why/$version'
     | '/api/changes/$org/$repo/$version'
     | '/api/raw/$org/$repo/$'
+    | '/api/why/$org/$repo/$version'
     | '/_open/$org/$repo/changes/'
     | '/api/orgs/$org/members/$userId/remove'
     | '/api/orgs/$org/repos/$repo/visibility'
@@ -502,6 +526,7 @@ export interface RootRouteChildren {
   ApiVersionsOrgRepoRoute: typeof ApiVersionsOrgRepoRoute
   ApiChangesOrgRepoVersionRoute: typeof ApiChangesOrgRepoVersionRoute
   ApiRawOrgRepoSplatRoute: typeof ApiRawOrgRepoSplatRoute
+  ApiWhyOrgRepoVersionRoute: typeof ApiWhyOrgRepoVersionRoute
   ApiOrgsOrgReposRepoVisibilityRoute: typeof ApiOrgsOrgReposRepoVisibilityRoute
   ApiTrustedOrgRepoMigrateStepRoute: typeof ApiTrustedOrgRepoMigrateStepRoute
 }
@@ -739,6 +764,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OpenOrgRepoTreeSplatRouteImport
       parentRoute: typeof OpenRoute
     }
+    '/_open/$org/$repo/why/$version': {
+      id: '/_open/$org/$repo/why/$version'
+      path: '/$org/$repo/why/$version'
+      fullPath: '/$org/$repo/why/$version'
+      preLoaderRoute: typeof OpenOrgRepoWhyVersionRouteImport
+      parentRoute: typeof OpenRoute
+    }
     '/api/changes/$org/$repo/$version': {
       id: '/api/changes/$org/$repo/$version'
       path: '/api/changes/$org/$repo/$version'
@@ -751,6 +783,13 @@ declare module '@tanstack/react-router' {
       path: '/api/raw/$org/$repo/$'
       fullPath: '/api/raw/$org/$repo/$'
       preLoaderRoute: typeof ApiRawOrgRepoSplatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/why/$org/$repo/$version': {
+      id: '/api/why/$org/$repo/$version'
+      path: '/api/why/$org/$repo/$version'
+      fullPath: '/api/why/$org/$repo/$version'
+      preLoaderRoute: typeof ApiWhyOrgRepoVersionRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/orgs/$org/members/$userId/remove': {
@@ -805,6 +844,7 @@ interface OpenRouteChildren {
   OpenOrgRepoIndexRoute: typeof OpenOrgRepoIndexRoute
   OpenOrgRepoChangesVersionRoute: typeof OpenOrgRepoChangesVersionRoute
   OpenOrgRepoTreeSplatRoute: typeof OpenOrgRepoTreeSplatRoute
+  OpenOrgRepoWhyVersionRoute: typeof OpenOrgRepoWhyVersionRoute
   OpenOrgRepoChangesIndexRoute: typeof OpenOrgRepoChangesIndexRoute
 }
 
@@ -812,6 +852,7 @@ const OpenRouteChildren: OpenRouteChildren = {
   OpenOrgRepoIndexRoute: OpenOrgRepoIndexRoute,
   OpenOrgRepoChangesVersionRoute: OpenOrgRepoChangesVersionRoute,
   OpenOrgRepoTreeSplatRoute: OpenOrgRepoTreeSplatRoute,
+  OpenOrgRepoWhyVersionRoute: OpenOrgRepoWhyVersionRoute,
   OpenOrgRepoChangesIndexRoute: OpenOrgRepoChangesIndexRoute,
 }
 
@@ -852,6 +893,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiVersionsOrgRepoRoute: ApiVersionsOrgRepoRoute,
   ApiChangesOrgRepoVersionRoute: ApiChangesOrgRepoVersionRoute,
   ApiRawOrgRepoSplatRoute: ApiRawOrgRepoSplatRoute,
+  ApiWhyOrgRepoVersionRoute: ApiWhyOrgRepoVersionRoute,
   ApiOrgsOrgReposRepoVisibilityRoute: ApiOrgsOrgReposRepoVisibilityRoute,
   ApiTrustedOrgRepoMigrateStepRoute: ApiTrustedOrgRepoMigrateStepRoute,
 }

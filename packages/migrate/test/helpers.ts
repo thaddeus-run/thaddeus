@@ -11,8 +11,10 @@ import {
 } from '@thaddeus.run/authority';
 import { Client } from '@thaddeus.run/client';
 import { Identity, ready } from '@thaddeus.run/identity';
+import type { Op } from '@thaddeus.run/log';
 import { FileBackend, MemoryBackend } from '@thaddeus.run/persist';
 import type { Repo } from '@thaddeus.run/platform';
+import { type Provenance, ProvenanceLog } from '@thaddeus.run/provenance';
 import { createServer } from '@thaddeus.run/server';
 import { expect } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -54,6 +56,20 @@ export function keyless(url = 'http://keyless.test'): Keyless {
   return { url, fetch: server.fetch.bind(server) };
 }
 
+/**
+ * The "why" `push -m` signs for each operation it publishes: what it says,
+ * the actor kind (human by default), an optional task and prompt, and the
+ * actor who signs it (the pushing author by default).
+ */
+export interface Why {
+  readonly intent: string;
+  readonly reasoning?: string;
+  readonly actorKind?: string;
+  readonly task?: string;
+  readonly prompt?: Uint8Array;
+  readonly actor?: Identity;
+}
+
 /** One identity's view of a source repository: its client and a clone. */
 export class Author {
   readonly identity: Identity;
@@ -93,17 +109,20 @@ export class Author {
   /**
    * Commits `files` (null deletes) on a fresh view forked from `base` and
    * uploads them. `shareWith` also gets a capability for each new file, as
-   * the CLI does for the owner when a delegate pushes.
+   * the CLI does for the owner when a delegate pushes. `why` attaches a
+   * signed provenance claim to every operation, as `push -m` does: by this
+   * author unless it names another actor.
    */
   async commit(
     files: Record<string, string | null>,
-    options: { base?: string; shareWith?: Identity } = {}
+    options: { base?: string; shareWith?: Identity; why?: Why } = {}
   ): Promise<string[]> {
     const view = `work/${this.#work++}`;
     this.repo.log.fork(view, options.base ?? 'main');
+    const ops: Op[] = [];
     for (const [path, content] of Object.entries(files)) {
       if (content === null) {
-        await this.repo.log.remove(view, path, this.identity);
+        ops.push(await this.repo.log.remove(view, path, this.identity));
         continue;
       }
       const op = await this.repo.log.write(
@@ -112,6 +131,7 @@ export class Author {
         bytes(content),
         this.identity
       );
+      ops.push(op);
       if (options.shareWith !== undefined && op.payload !== null) {
         await this.repo.store.grant(
           op.payload,
@@ -120,8 +140,28 @@ export class Author {
         );
       }
     }
+    const provenance: Provenance[] = [];
+    const { why } = options;
+    if (why !== undefined) {
+      const log = new ProvenanceLog(this.repo.store);
+      for (const op of ops) {
+        provenance.push(
+          await log.record(
+            op,
+            {
+              intent: why.intent,
+              reasoning: why.reasoning ?? why.intent,
+              actorKind: why.actorKind ?? 'human',
+              ...(why.task === undefined ? {} : { task: why.task }),
+              ...(why.prompt === undefined ? {} : { prompt: why.prompt }),
+            },
+            why.actor ?? this.identity
+          )
+        );
+      }
+    }
     const heads = [...this.repo.log.heads(view)];
-    await this.client.push(this.name, this.repo, heads);
+    await this.client.push(this.name, this.repo, heads, provenance);
     return heads;
   }
 
@@ -133,9 +173,13 @@ export class Author {
 
   async publish(
     files: Record<string, string | null>,
-    into = 'main'
+    into = 'main',
+    why?: Why
   ): Promise<string[]> {
-    const heads = await this.commit(files, { base: into });
+    const heads = await this.commit(files, {
+      base: into,
+      ...(why === undefined ? {} : { why }),
+    });
     await this.land(heads, into);
     await this.client.pull(this.name, this.repo, new MemoryBackend(), into);
     return heads;

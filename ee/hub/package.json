@@ -16,6 +16,7 @@
     "@thaddeus.run/log": "workspace:*",
     "@thaddeus.run/migrate": "workspace:*",
     "@thaddeus.run/persist": "workspace:*",
+    "@thaddeus.run/provenance": "workspace:*",
     "@thaddeus.run/store": "workspace:*",
     "aws4fetch": "catalog:",
     "better-auth": "catalog:",
