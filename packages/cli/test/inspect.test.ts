@@ -1,7 +1,9 @@
 import { ready } from '@thaddeus.run/identity';
 import { FileBackend, MemoryBackend } from '@thaddeus.run/persist';
 import { Platform } from '@thaddeus.run/platform';
+import type { Provenance } from '@thaddeus.run/provenance';
 import { createServer } from '@thaddeus.run/server';
+import { decodeRecord, encodeRecord, scoped } from '@thaddeus.run/store';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import {
   existsSync,
@@ -14,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { run } from '../src/run';
+import { loadConfig, storePath } from '../src/workcopy';
 
 beforeAll(async () => {
   await ready();
@@ -129,6 +132,63 @@ describe('thaddeus diff / status --json / log filters', () => {
     out.length = 0;
     await run(['log', '--since', '2999-01-01T00:00:00Z', '--json'], e(a));
     expect(JSON.parse(out.join(''))).toEqual([]);
+  });
+
+  test('log marks a why whose signature does not check out', async () => {
+    const srv = createServer({ backend: new MemoryBackend() });
+    const fetchImpl = srv.fetch.bind(srv);
+    const home = await clientHome(fetchImpl, 'marks');
+    const out: string[] = [];
+    const e = (cwd: string) => ({
+      cwd,
+      home,
+      fetchImpl,
+      out: (l: string) => out.push(l),
+    });
+    await run(['create', 'http://t', 'marked'], e(home));
+    const a = mkdtempSync(join(tmp, 'marked-'));
+    await run(['clone', 'http://t', 'marked', a], e(a));
+    writeFileSync(join(a, 'auth.rs'), 'fn one() {}\n');
+    expect(await run(['push', '-m', 'initial import'], e(a))).toBe(0);
+
+    out.length = 0;
+    expect(await run(['log'], e(a))).toBe(0);
+    expect(out).toContain('    initial import');
+
+    // Rewrite the stored why's intent, as a tampered copy would hold it.
+    const cfg = loadConfig(a);
+    const stored = scoped(
+      new FileBackend(storePath(a, cfg)),
+      `repo/${cfg.repo}/`
+    );
+    const keys = await stored.list('prov/');
+    expect(keys.length).toBe(1);
+    for (const key of keys) {
+      const bytes = await stored.get(key);
+      if (bytes === undefined) throw new Error(`no record at ${key}`);
+      const record = decodeRecord(bytes) as Provenance;
+      await stored.put(
+        key,
+        encodeRecord({ ...record, intent: 'nothing to see' })
+      );
+    }
+
+    out.length = 0;
+    expect(await run(['log'], e(a))).toBe(0);
+    expect(out).toContain('    [unverified] nothing to see');
+    expect(out.join('\n')).not.toContain('initial import');
+
+    out.length = 0;
+    await run(['log', '--json'], e(a));
+    const log = JSON.parse(out.join('')) as {
+      why: { status: string; intent: string }[];
+    }[];
+    expect(log[0]?.why).toEqual([
+      expect.objectContaining({
+        status: 'unverified',
+        intent: 'nothing to see',
+      }),
+    ]);
   });
 
   test('show, cross-branch diff, and land dry-run are read-only branch views', async () => {

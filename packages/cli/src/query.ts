@@ -6,6 +6,7 @@ import { Platform, type Repo } from '@thaddeus.run/platform';
 import { ProvenanceLog } from '@thaddeus.run/provenance';
 import { CodeDB } from '@thaddeus.run/query';
 import { type Backend, scoped } from '@thaddeus.run/store';
+import { trustMark } from '@thaddeus.run/trust';
 import { parseArgs } from 'node:util';
 
 import { loadIdentity } from './identity';
@@ -225,7 +226,7 @@ async function whyQuery(
     return 0;
   }
   for (const record of records) {
-    out(`  [${record.status}] ${record.actor_kind}: ${record.intent}`);
+    out(`  ${trustMark(record.status)} ${record.actor_kind}: ${record.intent}`);
     if (record.reasoning.length > 0 && record.reasoning !== record.intent) {
       out(`    reasoning: ${record.reasoning}`);
     }

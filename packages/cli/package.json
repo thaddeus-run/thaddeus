@@ -62,6 +62,7 @@
     "@thaddeus.run/review": "workspace:*",
     "@thaddeus.run/server": "workspace:*",
     "@thaddeus.run/store": "workspace:*",
+    "@thaddeus.run/trust": "workspace:*",
     "@thaddeus.run/watch": "workspace:*"
   },
   "devDependencies": {

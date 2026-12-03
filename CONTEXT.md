@@ -160,6 +160,13 @@ actor's signature. _Avoid_: Attestation by the agent, signed by the agent.
 record. Only actor claims are presented as signatures by the actor. _Avoid_:
 Service record.
 
+**Trust mark**: The bracketed word the CLI and ThadHub show next to a signed
+record, naming its verification state: `[verified]`, `[attributed]`, `[stale]`,
+`[revoked]`, `[unverified]`, `[unverifiable]` or `[omitted]`. Only `[verified]`
+says the signature checks out. `[attributed]` marks who a service record says
+asked, which is never that person's signature. _Avoid_: Badge or check mark,
+which suggest a pass whatever the state.
+
 **Migration consent**: A repository owner's signed authorization to move one
 keyless repository into one trusted service. It names the service, the target
 tenant and repository, the exact source history and an expiry. _Avoid_:

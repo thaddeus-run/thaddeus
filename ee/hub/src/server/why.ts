@@ -2,6 +2,7 @@ import type { PrincipalKind } from '@thaddeus.run/authority';
 import { decodeHeadRecord, type Op, verifyOp } from '@thaddeus.run/log';
 import type { VersionWhy } from '@thaddeus.run/migrate';
 import { type Provenance, verifyProvenance } from '@thaddeus.run/provenance';
+import { checked } from '@thaddeus.run/trust';
 import { and, eq, inArray } from 'drizzle-orm';
 
 import { db } from './context';
@@ -17,8 +18,11 @@ import { type OpenRepo, readWhy } from './repo';
 // as their signature (ADR 0006): only actor claims that verify are listed as
 // signatures.
 
-/** Whether a signature checks out against the record it signs. */
-export type Trust = 'verified' | 'unverified';
+/**
+ * Whether a signature checks out against the record it signs, in the
+ * states of @thaddeus.run/trust that a check that ran can end in.
+ */
+export type Trust = ReturnType<typeof checked>;
 
 /**
  * A key as the hub knows it. `role` says what it is to ThadHub: a member's
@@ -99,7 +103,7 @@ export interface WhyPage {
 
 function claimOf(p: Provenance, names: Names): WhyClaim {
   return {
-    status: verifyProvenance(p) ? 'verified' : 'unverified',
+    status: checked(verifyProvenance(p)),
     actor: names(p.actor),
     actorKind: String(p.actor_kind),
     intent: String(p.intent),
@@ -119,7 +123,7 @@ function operationOf(
 ): WhyOperation {
   let status: Trust = 'unverified';
   try {
-    status = verifyOp(op) ? 'verified' : 'unverified';
+    status = checked(verifyOp(op));
   } catch {
     // A malformed operation is one whose signature does not hold.
   }

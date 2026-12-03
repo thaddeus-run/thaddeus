@@ -62,6 +62,7 @@ import {
   resolveQuotas,
 } from '@thaddeus.run/server';
 import { type Backend, scoped } from '@thaddeus.run/store';
+import { checked, trustMark } from '@thaddeus.run/trust';
 import type { EventKind } from '@thaddeus.run/watch';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -2265,7 +2266,7 @@ export async function run(
         }
         for (const op of chain) {
           out(
-            `  ${op.from} → ${op.to}  [${symopLog.verify(op) ? 'verified' : 'unverified'}]  by ${op.author}`
+            `  ${op.from} → ${op.to}  ${trustMark(checked(symopLog.verify(op)))}  by ${op.author}`
           );
         }
         return 0;
@@ -2354,9 +2355,15 @@ export async function run(
           out(
             `${op.id.slice(0, 10)}  ${op.at}  ${op.path}${isVetoed(op) ? '  ⛔ vetoed' : ''}`
           );
-          out(
-            `    ${why.length > 0 ? why.map((p) => p.intent).join('; ') : '(no why)'}`
-          );
+          // A why whose signature does not check out keeps its mark, so it
+          // never reads as signed.
+          const intents = why.map((p) => {
+            const status = provLog.status(p);
+            return status === 'verified'
+              ? p.intent
+              : `${trustMark(status)} ${p.intent}`;
+          });
+          out(`    ${intents.length > 0 ? intents.join('; ') : '(no why)'}`);
         }
         return 0;
       }
@@ -2651,7 +2658,7 @@ export async function run(
               reviewState: 'last-synced',
               vetoes: records.map((v) => ({
                 id: vetoId(v),
-                status: verifyVeto(v) ? 'verified' : 'unverified',
+                status: checked(verifyVeto(v)),
                 lifecycle: reviews.status(v, op),
                 reviewer: v.reviewer,
                 reason: v.reason,
@@ -2669,7 +2676,7 @@ export async function run(
         out(`op ${op.id.slice(0, 10)}  ${op.path}`);
         for (const v of records) {
           out(
-            `  [${verifyVeto(v) ? 'verified' : 'unverified'}] [${reviews.status(v, op)}] ${vetoId(v)} ${v.reviewer}: ${v.reason}`
+            `  ${trustMark(checked(verifyVeto(v)))} [${reviews.status(v, op)}] ${vetoId(v)} ${v.reviewer}: ${v.reason}`
           );
         }
         return 0;

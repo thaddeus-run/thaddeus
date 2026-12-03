@@ -74,3 +74,30 @@ html {
 .appear-late {
   animation: appear 200ms ease-out 150ms both;
 }
+
+/* The card a trust mark opens (components/trust.tsx). A popover is fixed
+ * in place, so a card taller than the screen scrolls inside itself. On a
+ * narrow screen it opens in the middle, as the browser places a popover;
+ * Tailwind's reset sets every margin to 0, so the centring margin is set
+ * again here. On a wider screen it sits under or over the mark that opened
+ * it, where the browser can anchor a popover to its invoker. */
+.trust-card {
+  margin: auto;
+  width: min(32rem, calc(100vw - 2rem));
+  max-height: calc(100vh - 2rem);
+  overflow-y: auto;
+}
+
+@media (width >= 40rem) {
+  @supports (position-area: block-end) {
+    .trust-card {
+      inset: auto;
+      margin: 0.25rem 0;
+      position-area: block-end span-inline-end;
+      position-try-fallbacks:
+        flip-block,
+        flip-inline,
+        flip-block flip-inline;
+    }
+  }
+}
