@@ -105,6 +105,7 @@
         "@thaddeus.run/persist": "workspace:*",
         "@thaddeus.run/provenance": "workspace:*",
         "@thaddeus.run/store": "workspace:*",
+        "@thaddeus.run/trust": "workspace:*",
         "aws4fetch": "catalog:",
         "better-auth": "catalog:",
         "drizzle-orm": "catalog:",
@@ -415,6 +416,7 @@
         "@thaddeus.run/review": "workspace:*",
         "@thaddeus.run/server": "workspace:*",
         "@thaddeus.run/store": "workspace:*",
+        "@thaddeus.run/trust": "workspace:*",
         "@thaddeus.run/watch": "workspace:*",
       },
       "devDependencies": {
@@ -683,6 +685,16 @@
       "name": "@thaddeus.run/theme",
       "version": "0.1.13-alpha",
       "devDependencies": {
+        "@typescript/native-preview": "catalog:",
+        "tsdown": "catalog:",
+        "typescript": "catalog:",
+      },
+    },
+    "packages/trust": {
+      "name": "@thaddeus.run/trust",
+      "version": "0.1.13-alpha",
+      "devDependencies": {
+        "@types/bun": "catalog:",
         "@typescript/native-preview": "catalog:",
         "tsdown": "catalog:",
         "typescript": "catalog:",
@@ -1453,6 +1465,8 @@
     "@thaddeus.run/store": ["@thaddeus.run/store@workspace:packages/store"],
 
     "@thaddeus.run/theme": ["@thaddeus.run/theme@workspace:packages/theme"],
+
+    "@thaddeus.run/trust": ["@thaddeus.run/trust@workspace:packages/trust"],
 
     "@thaddeus.run/watch": ["@thaddeus.run/watch@workspace:packages/watch"],
 

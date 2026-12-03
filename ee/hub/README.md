@@ -122,11 +122,34 @@ The page has three parts:
   claim is never shown. Operations with no why and operations on paths the
   viewer may not read are only counted.
 
-Every signature is checked in the Worker against the record it signs, with
+The Worker checks every signature against the record it signs, with
 `@thaddeus.run/provenance`, `@thaddeus.run/log` and `@thaddeus.run/authority`.
-One that does not check out is shown marked `[unverified]`, with its text, and
-never dropped. The page has a loading note while its data loads, an error with
-"Try again" when the data cannot be read, and a line for a version with no why.
+One that does not check out is shown marked `[unverified]`, with its text and a
+caution under it, and never dropped. The page has a loading note while its data
+loads, an error with "Try again" when the data cannot be read, and a line for a
+version with no why.
+
+## Trust marks
+
+Every signed record a page shows carries a mark from
+[`@thaddeus.run/trust`](../../packages/trust/README.md), the same words the CLI
+prints: `[verified]`, `[attributed]`, `[stale]`, `[revoked]`, `[unverified]`,
+`[unverifiable]` or `[omitted]`.
+[`src/components/trust.tsx`](./src/components/trust.tsx) is the only place in
+the hub that renders one. A page passes it the state, the kind of record, its
+id, the signer and who checked it. The mark is a button that opens a card naming
+the signer, who checked it, what the signature covers and what the reader still
+has to trust. The text a record carries, such as a why or an owner's record,
+gets the state's caution under it unless it is `verified`.
+
+On the why page, ThadHub's own record is `[verified]`, checked by the tenant
+object. Who asked for the version is `[attributed]`: ThadHub signed that, and
+the person did not, so they never appear under "Signed by". Operations hidden by
+a grant are `[omitted]`. A verification that does not name its signer and its
+checker shows as `[unverifiable]`, never `[verified]`.
+[`test/trust.test.tsx`](./test/trust.test.tsx) snapshots every state, opens each
+card from the keyboard in Chromium, checks the tone colours' contrast and fails
+if another hub source writes a mark itself.
 
 Keys are named as the hub knows them: a member's web session, a member's linked
 machine, the organization's public reader, or a key ThadHub does not know, such

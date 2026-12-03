@@ -8,8 +8,16 @@ import { type ReactNode, useState } from 'react';
 
 import { Loading, Spinner } from '@/components/loading';
 import { RepoHeader } from '@/components/repo-header';
+import { Caution, CHECKED_BY, type Shown, TrustMark } from '@/components/trust';
+import {
+  Claim,
+  Key,
+  RecordedBy,
+  SECTION_TITLE,
+  SignedByOwner,
+} from '@/components/why-records';
 import { getWhy } from '@/server/fns';
-import type { KeyName, Trust, WhyClaim, WhyOperation } from '@/server/why';
+import type { WhyOperation } from '@/server/why';
 
 // Why one version changed. ThadHub's record says who asked for the version;
 // the owner's record from the keyless server stands behind a version that
@@ -17,7 +25,9 @@ import type { KeyName, Trust, WhyClaim, WhyOperation } from '@/server/why';
 // claims by the people and agents who made it. Every signature is checked
 // by the hub before the page shows it, and one that does not check out is
 // shown marked unverified rather than left out. ThadHub's record is never
-// shown as the requester's signature (ADR 0006).
+// shown as the requester's signature (ADR 0006). Every mark comes from
+// @/components/trust, which says who signed, who checked and what is left
+// to trust.
 export const Route = createFileRoute('/_open/$org/$repo/why/$version')({
   head: () => ({ meta: [{ title: 'Why · ThadHub' }] }),
   loader: ({ params }) =>
@@ -101,8 +111,8 @@ function Why(): ReactNode {
         </Link>
       </div>
       <main className="mx-auto max-w-3xl space-y-10 px-6 py-8">
-        <RecordedBy page={page} />
-        <SignedByOwner page={page} />
+        <RecordedBy recorded={page.recorded} version={page.version} />
+        <SignedByOwner source={page.source} version={page.version} />
         {/* One list per repository, version and count of operations, so
             another page, or fresh page data after the viewer's grant
             changed, starts its own list. */}
@@ -117,162 +127,15 @@ function Why(): ReactNode {
   );
 }
 
-const SECTION_TITLE = 'mb-3 flex items-baseline gap-3';
-
-// [verified] or [unverified], with what the mark means on hover.
-function Mark(props: {
-  readonly status: Trust;
-  readonly of: string;
-}): ReactNode {
-  return props.status === 'verified' ? (
-    <span
-      className="text-accent"
-      data-trust="verified"
-      title={`The ${props.of} checks out against the record it signs.`}
-    >
-      [verified]
-    </span>
-  ) : (
-    <span
-      className="text-refuse"
-      data-trust="unverified"
-      title={`The ${props.of} does not check out against the record it signs.`}
-    >
-      [unverified]
-    </span>
-  );
-}
-
-// A did:key cut to its start and end, the whole of it on hover.
-function shortDid(did: string): string {
-  return did.length > 24 ? `${did.slice(0, 14)}…${did.slice(-6)}` : did;
-}
-
-// What the hub knows a key as, then the key itself.
-function keyLabel(k: KeyName): string {
-  if (k.name !== null) {
-    if (k.role === 'web') return `${k.name}, web session`;
-    if (k.role === 'machine') return `${k.name}, machine ${k.machine ?? ''}`;
-    return k.name;
-  }
-  switch (k.role) {
-    case 'web':
-      return 'a member’s web session';
-    case 'machine':
-      return 'a member’s linked machine';
-    case 'public':
-      return 'the public reader';
-    default:
-      return 'a key ThadHub does not know';
-  }
-}
-
-function Key(props: { readonly k: KeyName }): ReactNode {
-  return (
-    <span title={props.k.did} data-did={props.k.did}>
-      {keyLabel(props.k)}{' '}
-      <span className="text-muted">{shortDid(props.k.did)}</span>
-    </span>
-  );
-}
-
-function RecordedBy(props: { readonly page: Page }): ReactNode {
-  const { recorded, version } = props.page;
-  return (
-    <section data-testid="recorded">
-      <h2 className={SECTION_TITLE}>
-        <span>Recorded by ThadHub</span>
-        <span
-          className="text-accent"
-          data-trust="verified"
-          title="ThadHub checks its own signature on this record before it reads it, and refuses a record whose signature does not hold."
-        >
-          [verified]
-        </span>
-      </h2>
-      <p className="text-muted mb-4">
-        {`ThadHub signed this record when it made version ${version} the newest version of main. It names who asked for it. It is not their signature.`}
-      </p>
-      <dl className="grid grid-cols-[9rem_1fr] gap-y-2">
-        <dt className="text-muted">Requested by</dt>
-        <dd data-testid="requested-by">
-          <Key k={recorded.requestedBy} />
-          <span className="text-muted">{` · ${recorded.kind}`}</span>
-        </dd>
-        {recorded.onBehalfOf !== null && (
-          <>
-            <dt className="text-muted">On behalf of</dt>
-            <dd>
-              <Key k={recorded.onBehalfOf} />
-            </dd>
-          </>
-        )}
-        <dt className="text-muted">Signed by</dt>
-        <dd data-testid="signed-by">
-          {recorded.signedBy.length === 0 ? (
-            <span>Nobody. No person or agent signed this version.</span>
-          ) : (
-            <ul>
-              {recorded.signedBy.map((k) => (
-                <li key={k.did}>
-                  <Mark status="verified" of="actor’s signature" />{' '}
-                  <Key k={k} />
-                </li>
-              ))}
-            </ul>
-          )}
-        </dd>
-        <dt className="text-muted">Recorded</dt>
-        <dd>{new Date(recorded.at).toLocaleString()}</dd>
-        <dt className="text-muted">Record</dt>
-        <dd className="text-muted" title={recorded.id}>
-          {recorded.id.slice(0, 16)}
-        </dd>
-      </dl>
-    </section>
-  );
-}
-
-function SignedByOwner(props: { readonly page: Page }): ReactNode {
-  const { source, version } = props.page;
-  if (source === null) {
-    return (
-      <section data-testid="source">
-        <h2 className={SECTION_TITLE}>Signed by the owner</h2>
-        <p className="text-muted">
-          ThadHub recorded this version after the repository moved in. No
-          owner-signed record stands behind it.
-        </p>
-      </section>
-    );
-  }
-  return (
-    <section data-testid="source">
-      <h2 className={SECTION_TITLE}>
-        <span>Signed by the owner</span>
-        <Mark status={source.status} of="owner’s signature" />
-      </h2>
-      <p className="text-muted mb-4">
-        {`The record of version ${version} on the server the repository moved in from, signed by its owner.`}
-      </p>
-      {source.status === 'unverified' && (
-        <p className="text-refuse mb-4" role="alert">
-          The owner’s signature on this record does not check out.
-        </p>
-      )}
-      <dl className="grid grid-cols-[9rem_1fr] gap-y-2">
-        <dt className="text-muted">Owner</dt>
-        <dd>
-          <Key k={source.owner} />
-        </dd>
-        <dt className="text-muted">Record</dt>
-        <dd className="text-muted" title={source.id}>
-          {source.id.slice(0, 16)}
-        </dd>
-      </dl>
-    </section>
-  );
-}
+// Operations on paths the viewer may not read never leave the tenant
+// object, so neither they nor their signatures are shown.
+const HIDDEN: Shown = {
+  state: 'omitted',
+  record: 'operation',
+  id: null,
+  signer: null,
+  verifier: null,
+};
 
 const plural = (n: number, one: string, many: string): string =>
   `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
@@ -349,8 +212,11 @@ function Operations(props: {
           </p>
         )}
         {page.hidden > 0 && (
-          <p data-testid="why-hidden">
-            {`${plural(page.hidden, 'operation', 'operations')} on paths you cannot read ${page.hidden === 1 ? 'is' : 'are'} hidden.`}
+          <p className="flex items-baseline gap-2">
+            <TrustMark v={HIDDEN} of="the operations you cannot read" />
+            <span data-testid="why-hidden">
+              {`${plural(page.hidden, 'operation', 'operations')} on paths you cannot read ${page.hidden === 1 ? 'is' : 'are'} hidden.`}
+            </span>
           </p>
         )}
       </div>
@@ -386,6 +252,13 @@ function Operation(props: {
   readonly op: WhyOperation;
 }): ReactNode {
   const { org, repo, version, op } = props;
+  const signed: Shown = {
+    state: op.status,
+    record: 'operation',
+    id: op.id,
+    signer: <Key k={op.author} />,
+    verifier: CHECKED_BY.server,
+  };
   return (
     <article className="py-4" data-testid="operation" data-path={op.path}>
       <div>
@@ -406,49 +279,13 @@ function Operation(props: {
       <p className="text-muted" data-testid="author">
         {op.removed ? 'removed by ' : 'written by '}
         <Key k={op.author} />{' '}
-        <Mark status={op.status} of="author’s signature" />
+        <TrustMark v={signed} of={`the author’s signature on ${op.path}`} />
         {` · ${new Date(op.at).toLocaleString()}`}
       </p>
+      <Caution v={signed} />
       {op.claims.map((claim, i) => (
-        <Claim key={i} claim={claim} />
+        <Claim key={i} claim={claim} path={op.path} />
       ))}
     </article>
-  );
-}
-
-function Claim(props: { readonly claim: WhyClaim }): ReactNode {
-  const { claim } = props;
-  const verified = claim.status === 'verified';
-  return (
-    <div
-      className={`mt-3 border-l-2 pl-3 ${verified ? 'border-accent' : 'border-refuse'}`}
-      data-testid="claim"
-      data-trust={claim.status}
-    >
-      <div className="text-muted flex flex-wrap items-baseline gap-x-2">
-        <Mark status={claim.status} of="signature on this why" />
-        <span>{claim.actorKind}</span>
-        <Key k={claim.actor} />
-      </div>
-      <p className="mt-1" data-testid="intent">
-        {claim.intent}
-      </p>
-      {claim.reasoning !== null && (
-        <p className="text-muted mt-1">{claim.reasoning}</p>
-      )}
-      {claim.task !== null && (
-        <p className="text-muted mt-1">{`task ${claim.task}`}</p>
-      )}
-      {claim.prompt && (
-        <p className="text-muted mt-1">
-          A prompt is bound to this why. ThadHub does not show prompts.
-        </p>
-      )}
-      {!verified && (
-        <p className="text-refuse mt-1" role="alert">
-          This signature does not check out. Nobody vouches for the text above.
-        </p>
-      )}
-    </div>
   );
 }

@@ -458,9 +458,38 @@ describe('the why page in a browser', () => {
     expect(await recorded.getByTestId('signed-by').innerText()).toBe(
       'Nobody. No person or agent signed this version.'
     );
+    // Who asked is ThadHub's attribution, marked as such, never a signature.
+    const asked = recorded.getByTestId('requested-by').locator('[data-trust]');
+    expect(await asked.getAttribute('data-trust')).toBe('attributed');
+    expect(await asked.innerText()).toBe('[attributed]');
     expect(
       await tab.getByTestId('source').locator('[data-trust]').innerText()
     ).toBe('[verified]');
+    // The owner's mark opens a card that names the signer, who checked it,
+    // the evidence and what is left to trust.
+    await tab
+      .getByRole('button', {
+        name: '[verified] the owner’s signature: details',
+      })
+      .click();
+    const card = tab.getByRole('dialog', {
+      name: '[verified] the owner’s signature',
+    });
+    await card.waitFor();
+    const facts = await card.innerText();
+    for (const line of [
+      'Signed by',
+      'Checked by',
+      'ThadHub, on its server, when it built this page',
+      'Evidence',
+      'The owner’s signature over the version',
+      'You still trust',
+      'The server the record came from could have held back newer records.',
+    ]) {
+      expect(facts).toContain(line);
+    }
+    await tab.keyboard.press('Escape');
+    await card.waitFor({ state: 'hidden' });
     const claims = tab.getByTestId('claim');
     expect(await claims.count()).toBe(2);
     for (const claim of await claims.all()) {
@@ -486,6 +515,14 @@ describe('the why page in a browser', () => {
     expect(await tab.getByTestId('why-hidden').innerText()).toBe(
       '2 operations on paths you cannot read are hidden.'
     );
+    // The hidden operations are marked omitted: whether they verify is
+    // unknown to Bob.
+    expect(
+      await tab
+        .locator('[data-trust="omitted"]')
+        .getByRole('button')
+        .innerText()
+    ).toBe('[omitted]');
     expect(await tab.content()).not.toContain('secret/key.txt');
     await tab.goto(`${dev.base}/${org}/app/why/4`);
     expect(await tab.getByTestId('why-empty').innerText()).toBe(
@@ -523,7 +560,7 @@ describe('the why page in a browser', () => {
       const text = await claim.innerText();
       expect(text).toContain('[unverified]');
       expect(text).toContain(
-        'This signature does not check out. Nobody vouches for the text above.'
+        'This signature does not check out. Nobody vouches for what this record says.'
       );
       await tab.context().close();
     } finally {

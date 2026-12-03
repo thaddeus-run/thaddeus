@@ -262,7 +262,8 @@ thaddeus diff [--from <branch>] [--to <branch>] [path...] [--json]
   log: `thaddeus log [--since <ISO>] [--until <ISO>] [--json]
 
   Show 'main' history newest-first with the signed why per change and a ⛔
-  marker for a vetoed op. --since/--until filter by the op's signed timestamp
+  marker for a vetoed op. A why whose signature does not check out is shown
+  quoted, after [unverified]. --since/--until filter by the op's signed timestamp
   (op.at), inclusive, compared as instants (any ISO 8601 form, e.g.
   2026-07-01 or 2026-07-01T12:00:00+02:00).`,
 
