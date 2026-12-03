@@ -1617,6 +1617,28 @@ describe('reading stored patches', () => {
       left: 0,
     });
     expect(await stats()).toEqual(linesOnly);
+    // A file that cannot be counted, the side before the change gone from
+    // storage, still spends the call's bytes: its other side was opened to
+    // learn its facts. The call ends after it and hands the rest back.
+    const { changed } = await s.migrator.changes(st.read, 'main', 2);
+    const guide = changed.find((c) => c.path === 'docs/guide.md');
+    const gone = (await s.backend.list('trusted/acme/')).filter(
+      (k) => k.includes('/content/') && k.endsWith(`/${guide?.before}`)
+    );
+    expect(gone.length).toBe(1);
+    await s.backend.delete(gone[0] ?? '');
+    for (const path of paths) await s.backend.delete(sizeKey(path));
+    expect(await count({ patches: 10, bytes: 1 })).toEqual({
+      counted: 0,
+      left: 2,
+    });
+    expect(
+      await s.migrator.countPatchLines(st.read, 'main', 2, paths.slice(1), {
+        patches: 10,
+        bytes: wide,
+      })
+    ).toEqual({ counted: 2, left: 0 });
+    expect(await stats()).toEqual([null, linesOnly[1], linesOnly[2]]);
     // A path the version did not change has nothing to count.
     expect(
       await s.migrator.countPatchLines(st.read, 'main', 2, ['README.md'], {

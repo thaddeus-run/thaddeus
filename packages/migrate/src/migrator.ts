@@ -1672,12 +1672,14 @@ export class Migrator {
    * a file without one gets none, so the parts a page cut from the sizes do
    * not move under a reader.
    *
-   * A call counts at most `limit.patches` files, and ends once the bytes it
-   * opened (patch text, the sides of a diff, and files opened to learn
-   * facts they were uploaded without) add up to `limit.bytes`, or its
-   * diffs to PATCH_EDIT_BUDGET of work, counting at least one. `left` is how many of `paths` it did not
-   * reach: call again with those until it is 0. A path the version did not
-   * change, or with a side that is not sealed, is passed over. Refused as
+   * A call looks into at most `limit.patches` files that have no lines, and
+   * ends once the bytes it opened (patch text, the sides of a diff, and
+   * files opened to learn facts they were uploaded without) add up to
+   * `limit.bytes`, or its diffs to PATCH_EDIT_BUDGET of work, after at
+   * least one such file. `left` is how many of `paths` it did not reach:
+   * call again with those until it is 0. A path the version did not
+   * change, or with a side that is not sealed, is passed over; what was
+   * opened for it counts toward the call's limits all the same. Refused as
    * `patchStats` is, before anything is opened. It runs under the
    * repository's migration lock, so it never writes into a repository that
    * a rollback is withdrawing.
@@ -1720,17 +1722,22 @@ export class Migrator {
         return sides.get(path);
       };
       let counted = 0;
+      // The files without lines this call looked into, counted or passed
+      // over: the limits go by them, since a file passed over may have been
+      // opened first.
+      let tried = 0;
       // The bytes this call opened: patch text, the sides of a diff, and
       // any file opened to learn the facts it was uploaded without.
       const opened = { bytes: 0 };
       let work = 0;
       for (const [i, path] of paths.entries()) {
         const spent = opened.bytes >= limit.bytes || work >= PATCH_EDIT_BUDGET;
-        if (counted >= limit.patches || (counted > 0 && spent)) {
+        if (tried >= limit.patches || (tried > 0 && spent)) {
           return { counted, left: paths.length - i };
         }
         const record = await this.#patchSize(tenant, repo, at, path);
         if (record !== undefined && recordLines(record) !== null) continue;
+        tried += 1;
         const patch = await this.#openPatch(
           tenant,
           repo,
