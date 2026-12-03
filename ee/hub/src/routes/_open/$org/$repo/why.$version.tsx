@@ -103,8 +103,15 @@ function Why(): ReactNode {
       <main className="mx-auto max-w-3xl space-y-10 px-6 py-8">
         <RecordedBy page={page} />
         <SignedByOwner page={page} />
-        {/* One list per version, so another version starts with its own. */}
-        <Operations key={page.version} org={org} repo={repo} page={page} />
+        {/* One list per repository, version and count of operations, so
+            another page, or fresh page data after the viewer's grant
+            changed, starts its own list. */}
+        <Operations
+          key={`${org}/${repo}/${page.version}/${page.total}`}
+          org={org}
+          repo={repo}
+          page={page}
+        />
       </main>
     </div>
   );
@@ -273,20 +280,21 @@ const plural = (n: number, one: string, many: string): string =>
 // The operations with a why, a page at a time: the page data brings the
 // first, and "Show more" reads the next from the why route. A page that
 // fails to load says so and offers to try again, and what was shown stays.
+// An answer that counts another total means the viewer's grant changed
+// since the list began, so the offsets no longer line up: the page data is
+// loaded again and the list starts over.
 function Operations(props: {
   readonly org: string;
   readonly repo: string;
   readonly page: Page;
 }): ReactNode {
   const { org, repo, page } = props;
+  const router = useRouter();
   const [more, setMore] = useState<WhyOperation[]>([]);
-  // How many there are, as the latest answer counted them: a grant that
-  // narrowed since the page loaded makes it fewer.
-  const [total, setTotal] = useState(page.total);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
   const shown = [...page.operations, ...more];
-  const left = total - shown.length;
+  const left = page.total - shown.length;
 
   async function showMore(): Promise<void> {
     setLoading(true);
@@ -300,8 +308,11 @@ function Operations(props: {
         operations: WhyOperation[];
         total: number;
       }>();
+      if (next.total !== page.total) {
+        await router.invalidate();
+        return;
+      }
       setMore((before) => [...before, ...next.operations]);
-      setTotal(next.total);
     } catch {
       setFailed(true);
     } finally {

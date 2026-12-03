@@ -97,7 +97,9 @@ a version changed, and the web API is `/api/tree`, `/api/raw`, `/api/versions`,
 `/:org/:repo/why/:version` shows who asked for a version and why its changes
 were made. The change page and the changes list link to it as "Why".
 `GET /api/why/:org/:repo/:version` answers the same data as JSON, and `?from=n`
-answers the operations from the nth on, 200 at a time.
+answers the operations from the nth on: up to 200 at a time, fewer once their
+claims hold 1 MiB of text, so a page stays far inside what one Workers RPC value
+carries.
 
 The page has three parts:
 

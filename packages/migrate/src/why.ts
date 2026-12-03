@@ -25,7 +25,8 @@ export interface VersionWhy {
   readonly recorded: Recorded;
   // Null for a version the service recorded after the migration.
   readonly source: HeadRecordWire | null;
-  // The readable operations with a why, from `from`, oldest first.
+  // The readable operations with a why, from `from`, oldest first: at most
+  // WHY_PAGE of them, fewer once their claims hold WHY_BYTES of text.
   readonly ops: readonly WhyOp[];
   // How many readable operations with a why the version added in all.
   readonly total: number;
@@ -60,6 +61,19 @@ export interface WhyOp {
 
 /** The most operations one `why` call answers. */
 export const WHY_PAGE = 200;
+
+/**
+ * The bytes of claim text (intent, reasoning and task) after which one
+ * `why` call stops adding operations, once it has one.
+ */
+export const WHY_BYTES: number = 1024 * 1024;
+
+/** How many bytes of text one claim carries, as WHY_BYTES counts them. */
+export function claimText(p: Provenance): number {
+  const size = (s: unknown) =>
+    typeof s === 'string' ? Buffer.byteLength(s, 'utf8') : 0;
+  return size(p.intent) + size(p.reasoning) + size(p.task);
+}
 
 // The index the why of a version is read from, written once per consent
 // the first time any version's why is asked for. A migration stores the

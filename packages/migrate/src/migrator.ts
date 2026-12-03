@@ -72,6 +72,7 @@ import {
 } from './summary';
 import {
   buildWhy,
+  claimText,
   forgetWhy,
   readOp,
   readProvenance,
@@ -79,6 +80,7 @@ import {
   readWhyVersion,
   recordedOf,
   type VersionWhy,
+  WHY_BYTES,
   WHY_PAGE,
   whyBuilt,
 } from './why';
@@ -228,6 +230,9 @@ export interface MigratorOptions {
   // The plaintext bytes after which a patches slice ends; PATCH_BYTES
   // unless a test sets a smaller budget.
   readonly patchBytes?: number;
+  // The bytes of claim text after which a `why` page ends; WHY_BYTES
+  // unless a test sets a smaller budget.
+  readonly whyBytes?: number;
   // Whether `seedPatches` may run. Only a host that serves test hooks sets
   // it, as the hub does on its test stages; any other migrator refuses.
   readonly testHooks?: boolean;
@@ -661,6 +666,7 @@ export class Migrator {
   readonly #now: () => number;
   readonly #verifyBytes: number;
   readonly #patchBytes: number;
+  readonly #whyBytes: number;
   readonly #testHooks: boolean;
   readonly #locks = new Map<string, Promise<unknown>>();
 
@@ -674,6 +680,7 @@ export class Migrator {
     this.#now = options.now ?? Date.now;
     this.#verifyBytes = options.verifyBytes ?? VERIFY_BYTES;
     this.#patchBytes = options.patchBytes ?? PATCH_BYTES;
+    this.#whyBytes = options.whyBytes ?? WHY_BYTES;
     this.#testHooks = options.testHooks === true;
   }
 
@@ -1554,10 +1561,11 @@ export class Migrator {
    * Why one version of a cut-over view changed (see `VersionWhy`): how the
    * service recorded it (`Recorded`, from its service head record, without
    * the paths that record names), the owner-signed source head record it
-   * reproduces,
-   * and, from the `from`th on and at most `limit` (up to WHY_PAGE) of them,
-   * the operations it added on paths `authorization` may read that carry a
-   * provenance claim, each with its claims. An operation on a path the
+   * reproduces, and, from the `from`th on, the operations it added on paths
+   * `authorization` may read that carry a provenance claim, each with its
+   * claims. A page holds at most `limit` (up to WHY_PAGE) of them, and ends
+   * early once their claims hold WHY_BYTES of text, after at least one; the
+   * reader asks for the next page from where it ended. An operation on a path the
    * authorization may not read is only counted in `hidden`, so neither its
    * path nor its claims leave the service. A version the service recorded
    * after the migration has no source record and no operations.
@@ -1622,7 +1630,13 @@ export class Migrator {
     const explained = readable.filter((op) => op.provenance.length > 0);
     const page = explained.slice(from, from + Math.min(limit, WHY_PAGE));
     const ops = [];
+    // The claim text this page holds. A page ends once it passes the
+    // budget, after at least one operation, so a page of long claims stays
+    // far inside what one Workers RPC value carries (32 MiB); the reader
+    // asks for the next page from where this one ended.
+    let text = 0;
     for (const entry of page) {
+      if (ops.length > 0 && text >= this.#whyBytes) break;
       const op = await readOp(this.#backend, base, entry.id);
       // The path the index filtered on must be the operation's own.
       if (op.path !== entry.path) {
@@ -1641,6 +1655,7 @@ export class Migrator {
           );
         }
         provenance.push(p);
+        text += claimText(p);
       }
       ops.push({ op, provenance });
     }

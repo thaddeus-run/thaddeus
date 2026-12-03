@@ -4,7 +4,7 @@ import { signProvenance, verifyProvenance } from '@thaddeus.run/provenance';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { describe, expect, test } from 'bun:test';
 
-import { transfer, WHY_PAGE } from '../src';
+import { Migrator, transfer, WHY_PAGE } from '../src';
 import {
   Author,
   buildPatches,
@@ -212,6 +212,28 @@ describe('why a migrated version changed', () => {
     ).toHaveLength(3);
     await refused(s.migrator.why(st.read, 'main', 1, -1), 'malformed');
     await refused(s.migrator.why(st.read, 'main', 1, 0, 0), 'malformed');
+  });
+
+  test('a page ends once its claims pass the text budget, and the next goes on', async () => {
+    const { s, st } = await migrated();
+    // A budget of one byte: every page ends after its first operation.
+    const small = new Migrator({
+      authority: s.authority,
+      custody: s.custody,
+      backend: s.backend,
+      now: s.clock.now,
+      whyBytes: 1,
+    });
+    const all = await s.migrator.why(st.read, 'main', 1);
+    const read = [];
+    for (let from = 0; from < all.total; ) {
+      const page = await small.why(st.read, 'main', 1, from);
+      expect(page.ops).toHaveLength(1);
+      expect(page.total).toBe(3);
+      read.push(...page.ops);
+      from += page.ops.length;
+    }
+    expect(read).toEqual([...all.ops]);
   });
 
   test('a version the view does not have is refused', async () => {

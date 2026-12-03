@@ -90,7 +90,7 @@ export type {
 export { buildReport, evidenceDigest, REPORT_FORMAT } from './report';
 export type { Report, ReportVersion } from './report';
 export { boundTarget, Source, transfer, transferTo } from './source';
-export { WHY_PAGE } from './why';
+export { WHY_BYTES, WHY_PAGE } from './why';
 export type { VersionWhy, WhyOp } from './why';
 export type {
   MigrationTarget,
