@@ -132,15 +132,6 @@ export function checked(ok: boolean): 'verified' | 'unverified' {
   return ok ? 'verified' : 'unverified';
 }
 
-/**
- * A state read from data a surface did not make itself, such as JSON from an
- * older server. Anything that is not a known state is `unverifiable`, never
- * `verified`.
- */
-export function readTrustState(value: unknown): TrustState {
-  return isState(value) ? value : 'unverifiable';
-}
-
 /** The kinds of signed record a surface shows. */
 export const RECORD_KINDS: readonly [
   'operation',
@@ -277,7 +268,8 @@ const UNKNOWN_RECORD: RecordFacts = {
 
 // Whether `v` holds what its state needs. A `verified`, `stale`, `revoked`
 // or `attributed` record was checked by someone, so it names its signer and
-// who checked it, and a reader is told what the check leaves to trust.
+// who checked it, and a reader is told what the check leaves to trust. An
+// `unverified` one names who ran the check that failed.
 function wellFormed<Signer>(v: Verification<Signer>): boolean {
   if (!isState(v.state) || !isRecord(v.record)) return false;
   switch (v.state) {
@@ -292,6 +284,7 @@ function wellFormed<Signer>(v: Verification<Signer>): boolean {
         v.verifier.assumption.trim() !== ''
       );
     case 'unverified':
+      return v.verifier != null && v.verifier.name.trim() !== '';
     case 'unverifiable':
     case 'omitted':
       return true;
@@ -339,9 +332,7 @@ export function present<Signer>(v: Verification<Signer>): Presentation<Signer> {
     state,
     record,
     signer: v.signer ?? null,
-    verifier:
-      verifier?.name ??
-      (state === 'omitted' ? 'Not shown to you.' : 'Nobody, here.'),
+    verifier: verifier?.name ?? 'Nobody, here.',
     evidence: omitted
       ? 'None. The record was left out of what you can see.'
       : record.covers,

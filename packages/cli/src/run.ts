@@ -2355,13 +2355,14 @@ export async function run(
           out(
             `${op.id.slice(0, 10)}  ${op.at}  ${op.path}${isVetoed(op) ? '  ⛔ vetoed' : ''}`
           );
-          // A why whose signature does not check out keeps its mark, so it
-          // never reads as signed.
+          // A why whose signature does not check out keeps its mark, and its
+          // text is quoted, so nothing in it (a "; ", a newline) can pass
+          // for a signed why after it.
           const intents = why.map((p) => {
             const status = provLog.status(p);
             return status === 'verified'
               ? p.intent
-              : `${trustMark(status)} ${p.intent}`;
+              : `${trustMark(status)} ${JSON.stringify(p.intent)}`;
           });
           out(`    ${intents.length > 0 ? intents.join('; ') : '(no why)'}`);
         }

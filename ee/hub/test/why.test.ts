@@ -469,11 +469,11 @@ describe('the why page in a browser', () => {
     // the evidence and what is left to trust.
     await tab
       .getByRole('button', {
-        name: '[verified] the owner’s signature: how this was checked',
+        name: '[verified] the owner’s signature: details',
       })
       .click();
     const card = tab.getByRole('dialog', {
-      name: 'How the owner’s signature was checked',
+      name: '[verified] the owner’s signature',
     });
     await card.waitFor();
     const facts = await card.innerText();

@@ -139,8 +139,8 @@ prints: `[verified]`, `[attributed]`, `[stale]`, `[revoked]`, `[unverified]`,
 the hub that renders one. A page passes it the state, the kind of record, its
 id, the signer and who checked it. The mark is a button that opens a card naming
 the signer, who checked it, what the signature covers and what the reader still
-has to trust. Content in any state but `verified` gets the state's caution under
-it.
+has to trust. The text a record carries, such as a why or an owner's record,
+gets the state's caution under it unless it is `verified`.
 
 On the why page, ThadHub's own record is `[verified]`, checked by the tenant
 object. Who asked for the version is `[attributed]`: ThadHub signed that, and

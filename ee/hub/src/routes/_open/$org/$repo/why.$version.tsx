@@ -279,12 +279,12 @@ function Operation(props: {
       <p className="text-muted" data-testid="author">
         {op.removed ? 'removed by ' : 'written by '}
         <Key k={op.author} />{' '}
-        <TrustMark v={signed} of="the author’s signature" />
+        <TrustMark v={signed} of={`the author’s signature on ${op.path}`} />
         {` · ${new Date(op.at).toLocaleString()}`}
       </p>
       <Caution v={signed} />
       {op.claims.map((claim, i) => (
-        <Claim key={i} claim={claim} />
+        <Claim key={i} claim={claim} path={op.path} />
       ))}
     </article>
   );

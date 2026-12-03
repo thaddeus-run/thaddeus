@@ -167,15 +167,21 @@ describe('thaddeus diff / status --json / log filters', () => {
       const bytes = await stored.get(key);
       if (bytes === undefined) throw new Error(`no record at ${key}`);
       const record = decodeRecord(bytes) as Provenance;
+      // The altered text tries to pass a second, signed why after a "; ".
       await stored.put(
         key,
-        encodeRecord({ ...record, intent: 'nothing to see' })
+        encodeRecord({
+          ...record,
+          intent: 'nothing to see; approved by security',
+        })
       );
     }
 
     out.length = 0;
     expect(await run(['log'], e(a))).toBe(0);
-    expect(out).toContain('    [unverified] nothing to see');
+    expect(out).toContain(
+      '    [unverified] "nothing to see; approved by security"'
+    );
     expect(out.join('\n')).not.toContain('initial import');
 
     out.length = 0;
@@ -186,7 +192,7 @@ describe('thaddeus diff / status --json / log filters', () => {
     expect(log[0]?.why).toEqual([
       expect.objectContaining({
         status: 'unverified',
-        intent: 'nothing to see',
+        intent: 'nothing to see; approved by security',
       }),
     ]);
   });

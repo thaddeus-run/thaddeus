@@ -3,7 +3,6 @@ import { describe, expect, test } from 'bun:test';
 import {
   checked,
   present,
-  readTrustState,
   RECORD_KINDS,
   STATES,
   TRUST_STATES,
@@ -58,14 +57,6 @@ describe('the states', () => {
     expect(trustMark(checked(true))).toBe('[verified]');
     expect(trustMark(checked(false))).toBe('[unverified]');
   });
-
-  test('a state read from outside is never verified unless it says so', () => {
-    expect(readTrustState('verified')).toBe('verified');
-    expect(readTrustState('revoked')).toBe('revoked');
-    for (const odd of ['Verified', 'ok', '', null, undefined, true, 1, {}]) {
-      expect(readTrustState(odd)).toBe('unverifiable');
-    }
-  });
 });
 
 describe('present', () => {
@@ -103,6 +94,7 @@ describe('present', () => {
       { ...inState('verified'), verifier: { name: 'x', assumption: '' } },
       { ...inState('revoked'), verifier: null },
       { ...inState('attributed'), signer: null },
+      { ...inState('unverified'), verifier: null },
     ]) {
       const shown = present(v);
       expect(shown.state).toBe('unverifiable');
@@ -113,12 +105,14 @@ describe('present', () => {
   });
 
   test('an unknown state or record kind is shown as unverifiable', () => {
-    const unknownState = present({
-      ...inState('verified'),
-      state: 'trusted' as TrustState,
-    });
-    expect(unknownState.state).toBe('unverifiable');
-    expect(unknownState.trusted).toBe(false);
+    for (const odd of ['trusted', 'Verified', '', null, undefined, 1]) {
+      const shown = present({
+        ...inState('verified'),
+        state: odd as TrustState,
+      });
+      expect(shown.state).toBe('unverifiable');
+      expect(shown.trusted).toBe(false);
+    }
     const unknownRecord = present({
       ...inState('verified'),
       record: 'release' as Verification['record'],
@@ -131,7 +125,7 @@ describe('present', () => {
     const shown = present(inState('omitted'));
     expect(shown).toMatchObject({
       signer: null,
-      verifier: 'Not shown to you.',
+      verifier: 'Nobody, here.',
       evidence: 'None. The record was left out of what you can see.',
       id: null,
       assumption:

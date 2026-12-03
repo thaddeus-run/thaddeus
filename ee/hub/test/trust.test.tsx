@@ -1,141 +1,124 @@
-import { STATES, TRUST_STATES, type TrustState } from '@thaddeus.run/trust';
+import { present, STATES, TRUST_STATES } from '@thaddeus.run/trust';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { type Browser, chromium, type Page } from 'playwright';
 import type { ReactNode } from 'react';
-import { renderToStaticMarkup } from 'react-dom/server';
+import { renderToStaticMarkup, renderToString } from 'react-dom/server';
 
+import { TrustDetails } from '../src/components/trust';
 import {
-  Attested,
-  CHECKED_BY,
-  type Shown,
-  TrustMark,
-} from '../src/components/trust';
-import { RecordedBy } from '../src/components/why-records';
-import type { WhyPage } from '../src/server/why';
+  BROKEN,
+  Gallery,
+  sample,
+  WEB_KEY,
+  WebSessionRecord,
+  Why,
+} from './support/trust-gallery';
 
 // The shared trust marks, in every state: the markup each renders, how a
-// keyboard and a screen reader meet them in Chromium, their colours'
-// contrast, and that no other hub source marks a record by itself. None of
-// this needs the Worker, so it runs without `alchemy dev`.
+// keyboard and a screen reader meet them in Chromium once React has
+// hydrated them, their colours' contrast, and that no other hub source
+// marks a record by itself. None of this needs the Worker, so it runs
+// without `alchemy dev`.
 
 const SRC = join(import.meta.dir, '..', 'src');
-const SIGNER = 'did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK';
-const SERVICE = 'did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH';
-const WEB_KEY = 'did:key:z6MkjchhfUsD6mmvni8mCdXHw216Xrm9bQe2mBH1P5RDjVJG';
 
-// A record in `state` as the why page would hand it over: a why signed by
-// a member's machine and checked by the Worker, or, for `attributed`,
-// ThadHub's record of who asked.
-function sample(state: TrustState): Shown {
-  const omitted = state === 'omitted';
-  const unchecked = omitted || state === 'unverifiable';
-  return {
-    state,
-    record: state === 'attributed' ? 'service-record' : 'provenance-claim',
-    id: omitted ? null : 'b3f1c2d4e5f60718',
-    signer: omitted ? null : (
-      <span>
-        {state === 'attributed' ? 'ThadHub’s service key ' : 'alice, machine '}
-        {SIGNER}
-      </span>
-    ),
-    verifier: unchecked ? null : CHECKED_BY.server,
-  };
-}
+let browser: Browser;
+// test/support/trust-view.tsx, bundled for the browser.
+let bundle = '';
 
-// One why in `v`'s state: its mark, its text and, unless verified, its
-// caution.
-function Why(props: { readonly v: Shown }): ReactNode {
-  return (
-    <Attested v={props.v} testId="claim">
-      <p>
-        <TrustMark v={props.v} of="the signature on this why" /> human
-      </p>
-      <p>rotate the key</p>
-    </Attested>
+beforeAll(async () => {
+  browser = await chromium.launch();
+  const built = await Bun.build({
+    entrypoints: [join(import.meta.dir, 'support', 'trust-view.tsx')],
+    target: 'browser',
+    define: { 'process.env.NODE_ENV': '"development"' },
+  });
+  if (!built.success) throw new AggregateError(built.logs, 'bundle failed');
+  bundle = (await built.outputs[0]?.text()) ?? '';
+});
+
+afterAll(async () => {
+  await browser?.close();
+});
+
+// A page holding `view` rendered on the server and then hydrated, as a hub
+// page is, with every console error and page error it raised. It renders
+// with `renderToString`, which keeps the markers between adjacent text that
+// hydration needs, as the hub's streamed pages do. The browser gets this
+// process's locale and time zone, so dates render the same on both sides.
+async function hydrated(
+  view: 'gallery' | 'recorded',
+  node: ReactNode
+): Promise<{ tab: Page; errors: string[] }> {
+  const { locale, timeZone } = Intl.DateTimeFormat().resolvedOptions();
+  const tab = await browser.newPage({ locale, timezoneId: timeZone });
+  const errors: string[] = [];
+  tab.on('console', (m) => {
+    if (m.type() === 'error') errors.push(m.text());
+  });
+  tab.on('pageerror', (e) => errors.push(e.message));
+  await tab.setContent(
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>trust</title></head><body><div id="root" data-view="${view}">${renderToString(node)}</div></body></html>`
   );
-}
-
-// A verified record that names nobody as its checker, as a page that
-// forgot the checker would build it.
-const BROKEN: Shown = { ...sample('verified'), verifier: null };
-
-function Gallery(): ReactNode {
-  return (
-    <main>
-      {TRUST_STATES.map((state) => (
-        <section key={state} data-gallery={state} aria-label={state}>
-          <Why v={sample(state)} />
-        </section>
-      ))}
-      <section data-gallery="broken" aria-label="broken">
-        <Why v={BROKEN} />
-      </section>
-    </main>
+  await tab.addScriptTag({ content: bundle });
+  // Each mark gains its popover target once its effect has run.
+  const marks = await tab.locator('[data-trust] > button').count();
+  await tab.waitForFunction(
+    (n) => document.querySelectorAll('button[popovertarget]').length === n,
+    marks
   );
+  return { tab, errors };
 }
-
-const page = (body: string): string =>
-  `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>trust</title></head><body>${body}</body></html>`;
 
 describe('the trust marks, rendered', () => {
   for (const state of TRUST_STATES) {
-    test(`${state} renders its mark, its card and its caution`, () => {
-      const html = renderToStaticMarkup(<Why v={sample(state)} />);
+    test(`${state} renders its mark, its caution and its card`, () => {
+      const html = renderToStaticMarkup(
+        <Why v={sample(state)} of={`the ${state} why`} />
+      );
       expect(html).toMatchSnapshot();
       expect(html).toContain(`data-trust="${state}"`);
       expect(html).toContain(`>${STATES[state].mark}</button>`);
+      // Only a verified record looks like a pass and goes without caution.
+      expect(html.includes('text-accent')).toBe(state === 'verified');
+      expect(html.includes('data-caution')).toBe(state !== 'verified');
+      // The card is empty until it opens.
+      expect(html).not.toContain('Signed by');
+      const card = renderToStaticMarkup(
+        <TrustDetails of={`the ${state} why`} shown={present(sample(state))} />
+      );
+      expect(card).toMatchSnapshot();
       for (const term of [
         'Signed by',
         'Checked by',
         'Evidence',
         'You still trust',
       ]) {
-        expect(html).toContain(`>${term}</span>`);
+        expect(card).toContain(`>${term}</span>`);
       }
-      // Only a verified record looks like a pass and goes without caution.
-      expect(html.includes('text-accent')).toBe(state === 'verified');
-      expect(html.includes('data-caution')).toBe(state !== 'verified');
     });
   }
 
   test('a verified record with nobody named as its checker shows as unverifiable', () => {
-    const html = renderToStaticMarkup(<Why v={BROKEN} />);
+    const html = renderToStaticMarkup(<Why v={BROKEN} of="the broken why" />);
     expect(html).toMatchSnapshot();
     expect(html).toContain('data-trust="unverifiable"');
     expect(html).not.toContain('[verified]');
     expect(html).not.toContain('text-accent');
-    expect(html).toContain(
-      'This page got a verification without a signer or a checker'
+    const card = renderToStaticMarkup(
+      <TrustDetails of="the broken why" shown={present(BROKEN)} />
+    );
+    expect(card).toContain(
+      'This page got a verification it cannot show as given'
     );
   });
 });
 
 describe('a record ThadHub made for a web session', () => {
-  // A version recorded for a member's web session: ThadHub names the web
-  // key under requestedBy and nobody signed (ADR 0006, ADR 0007).
-  const recorded: WhyPage['recorded'] = {
-    id: 'c0ffee'.repeat(10),
-    at: Date.UTC(2026, 11, 3, 12),
-    service: SERVICE,
-    kind: 'human',
-    requestedBy: {
-      did: WEB_KEY,
-      role: 'web',
-      name: 'alice@hub.test',
-      machine: null,
-    },
-    onBehalfOf: null,
-    signedBy: [],
-  };
-
   test('names who asked as attributed and never as a signer', async () => {
-    const tab = await browser.newPage();
-    await tab.setContent(
-      page(renderToStaticMarkup(<RecordedBy recorded={recorded} version={7} />))
-    );
+    const { tab, errors } = await hydrated('recorded', <WebSessionRecord />);
     const asked = tab.getByTestId('requested-by');
     expect(await asked.innerText()).toContain('alice@hub.test, web session');
     expect(await asked.locator('[data-trust]').getAttribute('data-trust')).toBe(
@@ -150,7 +133,7 @@ describe('a record ThadHub made for a web session', () => {
     expect(await verified.count()).toBe(1);
     await verified.getByRole('button').click();
     const card = tab.getByRole('dialog', {
-      name: 'How ThadHub’s signature on its record was checked',
+      name: '[verified] ThadHub’s signature on its record',
     });
     expect(await card.innerText()).toContain(`ThadHub’s service key`);
     expect(await card.locator(`[data-did="${WEB_KEY}"]`).count()).toBe(0);
@@ -158,36 +141,33 @@ describe('a record ThadHub made for a web session', () => {
     // The requester's card says ThadHub signed, and who asked did not.
     await asked.getByRole('button').click();
     const why = tab.getByRole('dialog', {
-      name: 'How who asked for this version was checked',
+      name: '[attributed] who asked for this version',
     });
     const text = await why.innerText();
     expect(text).toContain('[attributed]');
     expect(text).toContain(STATES.attributed.meaning);
     expect(text).toContain('for a web session this is its word alone');
+    expect(errors).toEqual([]);
     await tab.close();
   });
 });
 
-let browser: Browser;
-
-beforeAll(async () => {
-  browser = await chromium.launch();
-});
-
-afterAll(async () => {
-  await browser?.close();
-});
-
 describe('the trust marks in a browser', () => {
   let tab: Page;
+  let errors: string[];
 
   beforeAll(async () => {
-    tab = await browser.newPage();
-    await tab.setContent(page(renderToStaticMarkup(<Gallery />)));
+    ({ tab, errors } = await hydrated('gallery', <Gallery />));
   });
 
   afterAll(async () => {
     await tab?.close();
+  });
+
+  test('hydrate without an error', () => {
+    // React reports a hydration mismatch and a <div> inside a <p> as
+    // console errors.
+    expect(errors).toEqual([]);
   });
 
   for (const state of [...TRUST_STATES, 'broken'] as const) {
@@ -211,6 +191,8 @@ describe('the trust marks in a browser', () => {
       expect(await popover.evaluate((el) => el.matches(':popover-open'))).toBe(
         false
       );
+      // A closed card holds nothing.
+      expect(await popover.evaluate((el) => el.childElementCount)).toBe(0);
       expect(await mark.evaluate((el) => el === document.activeElement)).toBe(
         true
       );
@@ -228,16 +210,17 @@ describe('the trust marks in a browser', () => {
   test('the marks are reached in order with Tab', async () => {
     // A fresh page, so Tab starts at the top rather than at the last mark
     // the tests above focused.
-    const fresh = await browser.newPage();
-    await fresh.setContent(page(renderToStaticMarkup(<Gallery />)));
+    const fresh = await hydrated('gallery', <Gallery />);
     const reached: string[] = [];
     for (let i = 0; i <= TRUST_STATES.length; i++) {
-      await fresh.keyboard.press('Tab');
+      await fresh.tab.keyboard.press('Tab');
       reached.push(
-        await fresh.evaluate(() => document.activeElement?.textContent ?? '')
+        await fresh.tab.evaluate(
+          () => document.activeElement?.textContent ?? ''
+        )
       );
     }
-    await fresh.close();
+    await fresh.tab.close();
     expect(reached).toEqual([
       ...TRUST_STATES.map((s) => STATES[s].mark),
       '[unverifiable]',

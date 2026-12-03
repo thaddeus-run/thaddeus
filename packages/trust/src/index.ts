@@ -3,7 +3,6 @@ export {
   present,
   RECORD_KINDS,
   RECORDS,
-  readTrustState,
   STATES,
   TRUST_STATES,
   trustMark,

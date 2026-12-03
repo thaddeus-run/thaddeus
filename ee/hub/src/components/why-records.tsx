@@ -186,9 +186,15 @@ export function SignedByOwner(props: {
   );
 }
 
-/** One signed why on an operation, with its mark and, when it fails, its caution. */
-export function Claim(props: { readonly claim: WhyClaim }): ReactNode {
-  const { claim } = props;
+/**
+ * One signed why on the operation on `path`, with its mark and, when it
+ * fails, its caution.
+ */
+export function Claim(props: {
+  readonly claim: WhyClaim;
+  readonly path: string;
+}): ReactNode {
+  const { claim, path } = props;
   const v: Shown = {
     state: claim.status,
     record: 'provenance-claim',
@@ -200,7 +206,10 @@ export function Claim(props: { readonly claim: WhyClaim }): ReactNode {
     <div className="mt-3">
       <Attested v={v} testId="claim">
         <div className="text-muted flex flex-wrap items-baseline gap-x-2">
-          <TrustMark v={v} of="the signature on this why" />
+          <TrustMark
+            v={v}
+            of={`the signature on ${claim.actorKind}’s why for ${path}`}
+          />
           <span>{claim.actorKind}</span>
           <Key k={claim.actor} />
         </div>
