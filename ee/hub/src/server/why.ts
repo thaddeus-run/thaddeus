@@ -148,10 +148,11 @@ function sourceTrust(source: NonNullable<VersionWhy['source']>): Trust {
 type Names = (did: string) => KeyName;
 
 /**
- * What the hub knows of each key in `dids`: whose web key or linked machine
- * it is, or whether it is the organization's public reader. Names and
- * machine labels are only looked up for a member of the organization, and
- * only for users who are members of it too; emails only for an admin.
+ * What the hub knows of each key in `dids`: which member's web key or
+ * linked machine it is, or whether it is the organization's public
+ * reader. Names and machine labels are only looked up for a member of the
+ * organization, and only for users who are members of it too; emails only
+ * for an admin.
  */
 async function nameKeys(
   dids: readonly string[],
@@ -198,17 +199,24 @@ async function nameKeys(
       known.set(k.did, { role: 'public', userId: null, machine: null });
     }
   }
+  // Which of those users are members of this organization. The web key or
+  // linked machine of anyone else is a key ThadHub does not know here, so
+  // the page never calls it a member's, nor tells a visitor that the key
+  // belongs to a ThadHub account.
+  const inOrg = new Set<string>();
   const userNames = new Map<string, string>();
   const userIds = [...known.values()].flatMap((k) =>
     k.userId === null ? [] : [k.userId]
   );
-  if (viewer.member && userIds.length > 0) {
+  if (userIds.length > 0) {
     const rows = await db()
       .select({ id: user.id, name: user.name, email: user.email })
       .from(members)
       .innerJoin(user, eq(user.id, members.userId))
       .where(and(eq(members.orgId, orgId), inArray(members.userId, userIds)));
     for (const row of rows) {
+      inOrg.add(row.id);
+      if (!viewer.member) continue;
       const name = row.name.trim() !== '' ? row.name : null;
       const shown = name ?? (viewer.admin ? row.email : null);
       if (shown !== null) userNames.set(row.id, shown);
@@ -216,10 +224,18 @@ async function nameKeys(
   }
   return (did) => {
     const k = known.get(did);
-    const name = k?.userId == null ? null : (userNames.get(k.userId) ?? null);
+    const userId = k?.userId ?? null;
+    const role =
+      k === undefined
+        ? null
+        : k.role === 'public' || (userId !== null && inOrg.has(userId))
+          ? k.role
+          : null;
+    const name =
+      role === null || userId === null ? null : (userNames.get(userId) ?? null);
     return {
       did,
-      role: k?.role ?? null,
+      role,
       name,
       machine: name === null ? null : (k?.machine ?? null),
     };

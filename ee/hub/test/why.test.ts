@@ -14,6 +14,7 @@ import { createOrg, linkKeyByHook, setMember, tenantIdOf } from './support/hub';
 import { migrateFrom, migrateRepo } from './support/migrate';
 import { startProd } from './support/prod';
 import { sourceAuthor } from './support/source';
+import { evict } from './support/trusted';
 
 // The why page and /api/why against the production build in workerd: a
 // repository moved in from a keyless server whose pushes carried signed
@@ -35,6 +36,8 @@ let bob: CookieJar;
 let carol: CookieJar;
 let aliceKey: Identity;
 let agentKey: Identity;
+// Carol's linked machine, in her own organization only.
+const carolKey = Identity.create();
 let tenant = '';
 const org = `acme-${crypto.randomUUID().slice(0, 6)}`;
 const beta = `beta-${crypto.randomUUID().slice(0, 6)}`;
@@ -70,8 +73,11 @@ beforeAll(async () => {
     }
   );
   await author.publish({ 'README.md': '# app, again\n' });
+  // Signed by Carol's key, which she links to ThadHub in her own
+  // organization only.
   await author.publish({ 'secret/key.txt': 'k4\n' }, 'main', {
     intent: 'secret rotation note',
+    actor: carolKey,
   });
   const many: Record<string, string> = {};
   for (let i = 0; i < MANY; i++) {
@@ -91,7 +97,6 @@ beforeAll(async () => {
   // A second organization with its own repository, which Bob is not in.
   carol = await signInByMagicLink(dev.base, 'carol@hub.test');
   expect((await createOrg(carol, beta)).status).toBe(201);
-  const carolKey = Identity.create();
   await linkKeyByHook(dev, 'carol@hub.test', carolKey.did);
   await migrateRepo(dev, carolKey, beta, 'app', [{ 'src/a.ts': 'beta\n' }]);
 }, 400_000);
@@ -201,6 +206,20 @@ describe('/api/why', () => {
     }
   });
 
+  test("a key linked by someone outside the organization is not called a member's", async () => {
+    // Carol linked the key that signed version 4's why, but she is not in
+    // this organization: to it, hers is a key ThadHub does not know.
+    const { page } = await why(alice, 4);
+    expect(page?.operations[0]?.claims[0]?.actor).toEqual({
+      did: carolKey.did,
+      role: null,
+      name: null,
+      machine: null,
+    });
+    // The operation's author is Alice, a member, as before.
+    expect(page?.operations[0]?.author.role).toBe('machine');
+  });
+
   test('a version without a why lists nothing and counts what it added', async () => {
     const { page } = await why(alice, 3);
     expect(page?.operations).toEqual([]);
@@ -301,6 +320,17 @@ describe('a repository migrated before the why index', () => {
     const after = await why(alice, 2);
     expect(after.page).toEqual(before.page);
     expect((await keysUnder('/why/')).sort()).toEqual(index.sort());
+  });
+
+  test('keeps its index when the tenant object restarts', async () => {
+    const before = await why(alice, 2);
+    const index = (await keysUnder('/why/')).sort();
+    // Thrown away and built again from storage, as after Cloudflare evicts
+    // an idle object or restarts it.
+    await evict(dev, tenant);
+    const after = await why(alice, 2);
+    expect(after.page).toEqual(before.page);
+    expect((await keysUnder('/why/')).sort()).toEqual(index);
   });
 });
 

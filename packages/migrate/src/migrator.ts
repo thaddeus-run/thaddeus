@@ -72,6 +72,7 @@ import {
 } from './summary';
 import {
   buildWhy,
+  forgetWhy,
   readOp,
   readProvenance,
   readSourceHead,
@@ -2483,6 +2484,9 @@ export class Migrator {
     // the files it checked and the patches it built, so both start over.
     await this.#backend.delete(cursorKey(base, consent.id));
     await this.#backend.delete(patchCursorKey(base, consent.id));
+    // Evidence received again may hold claims the why index lacks, so the
+    // next read builds it again.
+    await forgetWhy(this.#backend, base, consent.id);
     await writeSummary(
       this.#backend,
       summaryPrefix(base, consent.id),

@@ -205,6 +205,18 @@ export async function whyBuilt(
 }
 
 /**
+ * Marks the why index of `consent` incomplete, so the next read builds it
+ * again: evidence received again under it may hold more claims.
+ */
+export async function forgetWhy(
+  backend: Backend,
+  base: string,
+  consent: string
+): Promise<void> {
+  await backend.delete(`${whyPrefix(base, consent)}built`);
+}
+
+/**
  * Writes the why index of a cut-over consent: for each version of each
  * pinned view, the source head it reproduces and the operations it added,
  * oldest first by Lamport clock and then id, each with the keys of the

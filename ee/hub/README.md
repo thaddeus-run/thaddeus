@@ -128,11 +128,12 @@ never dropped. The page has a loading note while its data loads, an error with
 
 Keys are named as the hub knows them: a member's web session, a member's linked
 machine, the organization's public reader, or a key ThadHub does not know, such
-as an agent's. Members of the organization also see the member's name and the
-machine's label. Someone who signed in by email link has no name: an admin then
-sees their email, which the members page already shows admins, and other members
-see the role and the key. Anyone outside the organization sees only the role and
-the key.
+as an agent's. The web key or linked machine of someone outside the organization
+counts as a key ThadHub does not know. Members of the organization also see the
+member's name and the machine's label. Someone who signed in by email link has
+no name: an admin then sees their email, which the members page already shows
+admins, and other members see the role and the key. Anyone outside the
+organization sees only the role and the key.
 
 Reads are signed and filtered as every other read is. A path a grant leaves out
 is counted in `hidden`, and its operation and claims never leave the tenant

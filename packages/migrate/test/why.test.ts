@@ -1,6 +1,6 @@
 import { Identity } from '@thaddeus.run/identity';
 import { decodeHeadRecord } from '@thaddeus.run/log';
-import { verifyProvenance } from '@thaddeus.run/provenance';
+import { signProvenance, verifyProvenance } from '@thaddeus.run/provenance';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { describe, expect, test } from 'bun:test';
 
@@ -67,7 +67,7 @@ async function migrated() {
   await buildPatches(s.migrator, st);
   await s.migrator.verify(st.read);
   await s.migrator.cutover(st.integrate, await source.latest());
-  return { owner, agent, s, st, source };
+  return { owner, agent, s, st, source, token };
 }
 
 const paths = (why: { ops: readonly { op: { path: string } }[] }) =>
@@ -265,6 +265,43 @@ describe('why a migrated version changed', () => {
     const again = await steps(reopened, owner, 'acme', 'web');
     expect(await reopened.migrator.why(again.read, 'main', 2)).toEqual(first);
     expect(await whyKeys()).toEqual(keys);
+  });
+
+  test('a migration run again under its consent indexes the claims it gained', async () => {
+    const { owner, s, st, source, token } = await migrated();
+    expect((await s.migrator.why(st.read, 'main', 3)).total).toBe(0);
+    await s.migrator.rollback(st.integrate);
+    // A claim the source gained since, on the guide version 3 changed.
+    const guide = source.evidence.ops
+      .filter((op) => op.path === 'docs/guide.md')
+      .sort((a, b) => b.lamport - a.lamport)[0];
+    if (guide === undefined) throw new Error('no operation on the guide');
+    const claim = signProvenance(
+      {
+        op: guide.id,
+        actor_kind: 'human',
+        intent: 'explain the guide',
+        reasoning: 'explain the guide',
+        task: null,
+        prompt_ref: null,
+        prompt: null,
+      },
+      owner
+    );
+    const evidence = {
+      ...source.evidence,
+      provenance: [...source.evidence.provenance, claim],
+    };
+    await s.migrator.begin(st.edit, token, evidence);
+    await transfer(source, owner, s.migrator, st.edit, token);
+    await buildPatches(s.migrator, st);
+    await s.migrator.verify(st.read);
+    await s.migrator.cutover(st.integrate, await source.latest());
+    const three = await s.migrator.why(st.read, 'main', 3);
+    expect(paths(three)).toEqual(['docs/guide.md']);
+    expect(three.ops[0]?.provenance.map((p) => p.intent)).toEqual([
+      'explain the guide',
+    ]);
   });
 
   test('two first reads at once build one index', async () => {

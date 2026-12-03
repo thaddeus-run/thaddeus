@@ -280,10 +280,13 @@ function Operations(props: {
 }): ReactNode {
   const { org, repo, page } = props;
   const [more, setMore] = useState<WhyOperation[]>([]);
+  // How many there are, as the latest answer counted them: a grant that
+  // narrowed since the page loaded makes it fewer.
+  const [total, setTotal] = useState(page.total);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
   const shown = [...page.operations, ...more];
-  const left = page.total - shown.length;
+  const left = total - shown.length;
 
   async function showMore(): Promise<void> {
     setLoading(true);
@@ -293,8 +296,12 @@ function Operations(props: {
         `/api/why/${org}/${repo}/${page.version}?from=${shown.length}`
       );
       if (!res.ok) throw new Error(`the why route answered ${res.status}`);
-      const next = await res.json<{ operations: WhyOperation[] }>();
+      const next = await res.json<{
+        operations: WhyOperation[];
+        total: number;
+      }>();
       setMore((before) => [...before, ...next.operations]);
+      setTotal(next.total);
     } catch {
       setFailed(true);
     } finally {

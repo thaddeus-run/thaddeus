@@ -727,6 +727,9 @@ describe('every route checks access', () => {
     'versions/$org/$repo.ts': [
       { method: 'GET', path: () => `/api/versions/${acme}/web`, status: 401 },
     ],
+    'why/$org/$repo/$version.ts': [
+      { method: 'GET', path: () => `/api/why/${acme}/web/2`, status: 401 },
+    ],
   };
 
   function routeFiles(dir: string): string[] {
