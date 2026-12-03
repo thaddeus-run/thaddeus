@@ -1595,6 +1595,28 @@ describe('reading stored patches', () => {
       null,
       null,
     ]);
+    // A repository that old has no facts records either. Each side is then
+    // opened to learn its facts, and those bytes count toward the call's
+    // bytes: with a budget of one byte a call ends after its first file.
+    for (const key of await s.backend.list('trusted/acme/')) {
+      if (key.includes('/content-facts/')) await s.backend.delete(key);
+    }
+    for (const path of paths) await s.backend.delete(sizeKey(path));
+    const before = await audited(s, 'plaintext.read');
+    expect(await count({ patches: 10, bytes: 1 })).toEqual({
+      counted: 1,
+      left: 2,
+    });
+    expect(await audited(s, 'plaintext.read')).toBeGreaterThan(before);
+    expect(await count({ patches: 10, bytes: 1 })).toEqual({
+      counted: 1,
+      left: 1,
+    });
+    expect(await count({ patches: 10, bytes: 1 })).toEqual({
+      counted: 1,
+      left: 0,
+    });
+    expect(await stats()).toEqual(linesOnly);
     // A path the version did not change has nothing to count.
     expect(
       await s.migrator.countPatchLines(st.read, 'main', 2, ['README.md'], {

@@ -415,6 +415,8 @@ describe('the parts of a change', () => {
   test('a change stored without lines is counted on request, each reader over the files they may read', async () => {
     const before = await page(alice, 'app', 2);
     const member = await page(bob, 'app', 2);
+    const one = await page(alice, 'app', 1);
+    expect(one.lines).not.toBeNull();
     expect(before.lines).toEqual({ additions: 4, deletions: 3, lines: 13 });
     // Versions 1 and 2 of app: every changed file of each has a record.
     expect(await forgetLines(org, 'app')).toBeGreaterThanOrEqual(6);
@@ -467,20 +469,17 @@ describe('the parts of a change', () => {
     expect((await count(alice, 'app', 2, org, '-1')).status).toBe(400);
     // Version 1 lost its lines with version 2, and gets them back too.
     expect((await page(alice, 'app', 1)).lines).toBeNull();
-    const first = await count(alice, 'app', 1);
-    const again = await page(alice, 'app', 1);
-    expect(again.lines).not.toBeNull();
-    expect(first).toEqual({
+    expect(await count(alice, 'app', 1)).toEqual({
       status: 200,
-      body: { lines: again.lines, left: 0 },
+      body: { lines: one.lines, left: 0 },
     });
+    expect(await page(alice, 'app', 1)).toEqual(one);
 
     // Counting is refused as reading is: a visitor is asked to sign in,
     // and a version that does not exist is the shared 404.
     const visitor = new CookieJar(dev.base);
-    expect((await count(visitor, 'app', 2)).status).toBe(
-      (await visitor.fetch(`/api/changes/${org}/app/2`)).status
-    );
+    expect((await visitor.fetch(`/api/changes/${org}/app/2`)).status).toBe(401);
+    expect((await count(visitor, 'app', 2)).status).toBe(401);
     expect(await count(alice, 'app', 99)).toEqual({
       status: 404,
       body: { error: 'not_found' },

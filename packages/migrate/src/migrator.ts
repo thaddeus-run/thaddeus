@@ -1673,8 +1673,9 @@ export class Migrator {
    * not move under a reader.
    *
    * A call counts at most `limit.patches` files, and ends once the bytes it
-   * opened add up to `limit.bytes` or its diffs to PATCH_EDIT_BUDGET of
-   * work, counting at least one. `left` is how many of `paths` it did not
+   * opened (patch text, the sides of a diff, and files opened to learn
+   * facts they were uploaded without) add up to `limit.bytes`, or its
+   * diffs to PATCH_EDIT_BUDGET of work, counting at least one. `left` is how many of `paths` it did not
    * reach: call again with those until it is 0. A path the version did not
    * change, or with a side that is not sealed, is passed over. Refused as
    * `patchStats` is, before anything is opened. It runs under the
@@ -1719,10 +1720,12 @@ export class Migrator {
         return sides.get(path);
       };
       let counted = 0;
-      let opened = 0;
+      // The bytes this call opened: patch text, the sides of a diff, and
+      // any file opened to learn the facts it was uploaded without.
+      const opened = { bytes: 0 };
       let work = 0;
       for (const [i, path] of paths.entries()) {
-        const spent = opened >= limit.bytes || work >= PATCH_EDIT_BUDGET;
+        const spent = opened.bytes >= limit.bytes || work >= PATCH_EDIT_BUDGET;
         if (counted >= limit.patches || (counted > 0 && spent)) {
           return { counted, left: paths.length - i };
         }
@@ -1738,12 +1741,12 @@ export class Migrator {
         let lines: PatchLines;
         if (patch !== null && !patch.whole) {
           lines = patchLines(patch, null, null);
-          opened += Buffer.byteLength(patch.text ?? '', 'utf8');
+          opened.bytes += Buffer.byteLength(patch.text ?? '', 'utf8');
         } else {
           const change = await changeOf(path);
           if (change === undefined) continue;
           if (patch !== null) {
-            const of = { tenant, repo, read: authorization, path };
+            const of = { tenant, repo, read: authorization, path, opened };
             const before = await this.#factsOrOpen(of, change.before);
             const after = await this.#factsOrOpen(of, change.after);
             if (before === undefined || after === undefined) continue;
@@ -1753,13 +1756,14 @@ export class Migrator {
               tenant,
               repo,
               authorization,
-              change
+              change,
+              opened
             );
             if (built === undefined) continue;
             lines = built.lines;
-            // Only a diff opens the sides; facts settle the rest.
+            // A diff opens both sides, after any opened for their facts.
             if (built.work > 0) {
-              opened += (built.before ?? 0) + (built.after ?? 0);
+              opened.bytes += (built.before ?? 0) + (built.after ?? 0);
             }
             work += built.work;
           }
@@ -2741,14 +2745,16 @@ export class Migrator {
   // them and released before the other side is opened. When the facts
   // settle a binary or whole patch, that is all. A change of two text
   // sides within both bounds is then opened, both sides at once, for the
-  // diff. Undefined when a side is not sealed yet.
+  // diff. Undefined when a side is not sealed yet. `opened`, when given,
+  // grows by the bytes of each file opened to learn its facts.
   async #buildPatch(
     tenant: string,
     repo: string,
     read: Authorization,
-    change: FileChange
+    change: FileChange,
+    opened?: { bytes: number }
   ): Promise<BuiltPatch | undefined> {
-    const of = { tenant, repo, read, path: change.path };
+    const of = { tenant, repo, read, path: change.path, opened };
     const before = await this.#factsOrOpen(of, change.before);
     const after = await this.#factsOrOpen(of, change.after);
     if (before === undefined || after === undefined) return undefined;
@@ -2788,13 +2794,14 @@ export class Migrator {
   // The facts of one side of a change: null when the file is absent on
   // that side, and undefined when it is not sealed yet. They come from the
   // facts record; a file uploaded before facts were recorded is opened to
-  // learn them.
+  // learn them, and its bytes are added to `of.opened` when one is given.
   async #factsOrOpen(
     of: {
       readonly tenant: string;
       readonly repo: string;
       readonly read: Authorization;
       readonly path: string;
+      readonly opened?: { bytes: number };
     },
     contentId: string | null
   ): Promise<FileFacts | null | undefined> {
@@ -2803,7 +2810,9 @@ export class Migrator {
     const stored = await this.#facts(of.tenant, of.repo, file);
     if (stored !== undefined) return stored;
     const bytes = await this.#openFile(of.tenant, of.repo, of.read, file);
-    return bytes === undefined ? undefined : fileFacts(bytes);
+    if (bytes === undefined) return undefined;
+    if (of.opened !== undefined) of.opened.bytes += bytes.length;
+    return fileFacts(bytes);
   }
 
   // Opens both sides of a change within the text bounds and works out its

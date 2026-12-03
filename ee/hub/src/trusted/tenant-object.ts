@@ -855,9 +855,10 @@ const PATCH_BATCH = 50;
 // the sizes stored with the patches.
 const BATCH_TEXT_BYTES = 16 * 1024 * 1024;
 
-// The most files one countLines call counts, and the most bytes of patch
-// text and file content it opens for them, so one call's work is bounded
-// whatever the size of the change.
+// The most files one countLines call counts, and the bytes of patch text
+// and file content after which it ends, so one call's work is bounded
+// whatever the size of the change. The file that passes the bytes is still
+// opened whole, and a file is at most 16 MiB.
 const COUNT_PATCHES = 500;
 const COUNT_BYTES = 4 * 1024 * 1024;
 
