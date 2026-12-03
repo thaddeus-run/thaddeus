@@ -1477,4 +1477,185 @@ describe('reading stored patches', () => {
     );
     expect(await audited(s, 'plaintext.read')).toBe(reads);
   });
+
+  test('countPatchLines counts the patches stored without lines, a slice a call, and stores what the patches step stores', async () => {
+    const { owner, s, st } = await migrated();
+    const sizeKey = (path: string) =>
+      patchKey('main', 2, path).replace('/patch/', '/patch-size/');
+    // A text patch, a binary one and a whole one.
+    const paths = ['docs/guide.md', 'img/logo.png', 'src/lib.rs'];
+    const stored = async () => {
+      const out: unknown[] = [];
+      for (const path of paths) {
+        const bytes = await s.backend.get(sizeKey(path));
+        out.push(bytes === undefined ? null : decodeRecord(bytes));
+      }
+      return out;
+    };
+    // As a repository migrated before lines were stored holds its records.
+    const forget = async () => {
+      for (const path of paths) {
+        const bytes = await s.backend.get(sizeKey(path));
+        if (bytes === undefined) throw new Error('size record missing');
+        const {
+          additions: _additions,
+          deletions: _deletions,
+          lines: _lines,
+          ...sized
+        } = decodeRecord(bytes) as Record<string, unknown>;
+        await s.backend.put(sizeKey(path), encodeRecord(sized));
+      }
+    };
+    const stats = () => s.migrator.patchStats(st.read, 'main', 2, paths);
+    const count = (limit: { patches: number; bytes: number }) =>
+      s.migrator.countPatchLines(st.read, 'main', 2, paths, limit);
+    const built = { records: await stored(), stats: await stats() };
+
+    await forget();
+    expect((await stats()).map((p) => p?.lines)).toEqual([null, null, null]);
+    // One patch a call: each call counts the next one and says what is left.
+    const wide = 1024 * 1024;
+    expect(await count({ patches: 1, bytes: wide })).toEqual({
+      counted: 1,
+      left: 2,
+    });
+    expect((await stats()).map((p) => p?.lines ?? null)).toEqual([
+      built.stats[0]?.lines ?? null,
+      null,
+      null,
+    ]);
+    expect(await count({ patches: 1, bytes: wide })).toEqual({
+      counted: 1,
+      left: 1,
+    });
+    expect(await count({ patches: 1, bytes: wide })).toEqual({
+      counted: 1,
+      left: 0,
+    });
+    // The counts, and the whole record, are what the patches step stored.
+    expect(await stats()).toEqual(built.stats);
+    expect(await stored()).toEqual(built.records);
+
+    // Counted patches are not opened again.
+    const reads = await audited(s, 'plaintext.read');
+    expect(await count({ patches: 10, bytes: wide })).toEqual({
+      counted: 0,
+      left: 0,
+    });
+    expect(await audited(s, 'plaintext.read')).toBe(reads);
+
+    // A call ends once the text it opened passes its bytes, after at least
+    // one patch: the text patch is first and holds more than a byte.
+    await forget();
+    expect(await count({ patches: 10, bytes: 1 })).toEqual({
+      counted: 1,
+      left: 2,
+    });
+    expect(await count({ patches: 10, bytes: wide })).toEqual({
+      counted: 2,
+      left: 0,
+    });
+    expect(await stats()).toEqual(built.stats);
+
+    // A patch with no size record, as one built before sizes were stored,
+    // is counted too. Its record gets lines and no size, so a page that cut
+    // its parts without the size cuts them the same way afterwards.
+    const linesOnly = built.stats.map((p) => ({
+      bytes: null,
+      lines: p?.lines ?? null,
+    }));
+    for (const path of paths) await s.backend.delete(sizeKey(path));
+    expect(await stats()).toEqual([null, null, null]);
+    expect(await count({ patches: 10, bytes: wide })).toEqual({
+      counted: 3,
+      left: 0,
+    });
+    expect(await stats()).toEqual(linesOnly);
+    expect(await s.migrator.patchSizes(st.read, 'main', 2, paths)).toEqual([
+      null,
+      null,
+      null,
+    ]);
+
+    // So is a file with no stored patch at all, as before patches were
+    // built: it gets the lines of the patch the patches step would build.
+    // No patch is stored for it.
+    for (const path of paths) {
+      await s.backend.delete(sizeKey(path));
+      await s.backend.delete(patchKey('main', 2, path));
+    }
+    expect(await stats()).toEqual([null, null, null]);
+    expect(await count({ patches: 10, bytes: wide })).toEqual({
+      counted: 3,
+      left: 0,
+    });
+    expect(await stats()).toEqual(linesOnly);
+    expect(await s.migrator.patchesAt(st.read, 'main', 2, paths)).toEqual([
+      null,
+      null,
+      null,
+    ]);
+    // A repository that old has no facts records either. Each side is then
+    // opened to learn its facts, and those bytes count toward the call's
+    // bytes: with a budget of one byte a call ends after its first file.
+    for (const key of await s.backend.list('trusted/acme/')) {
+      if (key.includes('/content-facts/')) await s.backend.delete(key);
+    }
+    for (const path of paths) await s.backend.delete(sizeKey(path));
+    const before = await audited(s, 'plaintext.read');
+    expect(await count({ patches: 10, bytes: 1 })).toEqual({
+      counted: 1,
+      left: 2,
+    });
+    expect(await audited(s, 'plaintext.read')).toBeGreaterThan(before);
+    expect(await count({ patches: 10, bytes: 1 })).toEqual({
+      counted: 1,
+      left: 1,
+    });
+    expect(await count({ patches: 10, bytes: 1 })).toEqual({
+      counted: 1,
+      left: 0,
+    });
+    expect(await stats()).toEqual(linesOnly);
+    // A file that cannot be counted, the side before the change gone from
+    // storage, still spends the call's bytes: its other side was opened to
+    // learn its facts. The call ends after it and hands the rest back.
+    const { changed } = await s.migrator.changes(st.read, 'main', 2);
+    const guide = changed.find((c) => c.path === 'docs/guide.md');
+    const gone = (await s.backend.list('trusted/acme/')).filter(
+      (k) => k.includes('/content/') && k.endsWith(`/${guide?.before}`)
+    );
+    expect(gone.length).toBe(1);
+    await s.backend.delete(gone[0] ?? '');
+    for (const path of paths) await s.backend.delete(sizeKey(path));
+    expect(await count({ patches: 10, bytes: 1 })).toEqual({
+      counted: 0,
+      left: 2,
+    });
+    expect(
+      await s.migrator.countPatchLines(st.read, 'main', 2, paths.slice(1), {
+        patches: 10,
+        bytes: wide,
+      })
+    ).toEqual({ counted: 2, left: 0 });
+    expect(await stats()).toEqual([null, linesOnly[1], linesOnly[2]]);
+    // A path the version did not change has nothing to count.
+    expect(
+      await s.migrator.countPatchLines(st.read, 'main', 2, ['README.md'], {
+        patches: 10,
+        bytes: wide,
+      })
+    ).toEqual({ counted: 0, left: 0 });
+
+    // Refused as patchStats is, and for a limit that is no count.
+    const narrow = await readOnly(s, owner, ['src/**']);
+    await refused(
+      s.migrator.countPatchLines(narrow, 'main', 2, ['docs/guide.md'], {
+        patches: 10,
+        bytes: wide,
+      }),
+      'scope_denied'
+    );
+    await refused(count({ patches: 0, bytes: wide }), 'malformed');
+  });
 });

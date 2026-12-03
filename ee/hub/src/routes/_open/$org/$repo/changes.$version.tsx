@@ -135,7 +135,13 @@ function ChangePage(props: {
                   )}
                 </ClientOnly>
               </div>
-              <ChangeStats files={change.files.length} lines={change.lines} />
+              <ChangeStats
+                org={org}
+                repo={repo}
+                version={change.version}
+                files={change.files.length}
+                lines={change.lines}
+              />
             </aside>
             <section className="min-w-0 flex-1" data-testid="diff">
               <ClientOnly>

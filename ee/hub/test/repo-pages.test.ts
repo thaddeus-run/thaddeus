@@ -1,5 +1,5 @@
 import { Identity, ready } from '@thaddeus.run/identity';
-import { decodeRecord } from '@thaddeus.run/store';
+import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { type Browser, chromium, type Page } from 'playwright';
 
@@ -1092,6 +1092,136 @@ describe('the change page in a browser', () => {
     ]);
     await tab.context().close();
   }, 180_000);
+
+  test('a change stored without lines shows them once the page has counted them', async () => {
+    // The patch-size records of every repository of the organization lose
+    // their lines, as a repository migrated before lines were stored holds
+    // them. They go back at the end, for the tests that read their lines.
+    const tenant = await tenantIdOf(dev, org);
+    const keys = (
+      (await probe(tenant, {
+        op: 'list',
+        prefix: `trusted/${tenant}/`,
+      })) as string[]
+    ).filter((key) => key.includes('/patch-size/'));
+    const saved = new Map<string, string>();
+    try {
+      for (const key of keys) {
+        const { value } = (await probe(tenant, { op: 'get', key })) as {
+          value: string;
+        };
+        saved.set(key, value);
+        const {
+          additions: _additions,
+          deletions: _deletions,
+          lines: _lines,
+          ...sized
+        } = decodeRecord(Buffer.from(value, 'base64')) as Record<
+          string,
+          unknown
+        >;
+        await probe(tenant, {
+          op: 'put',
+          key,
+          value: Buffer.from(encodeRecord(sized)).toString('base64'),
+        });
+      }
+      const data = () =>
+        alice
+          .fetch(`/api/changes/${org}/flow/2`)
+          .then((res) => res.json<{ lines: unknown }>());
+      expect((await data()).lines).toBeNull();
+      const rowsOf = (tab: Page) =>
+        tab
+          .getByTestId('change-stats')
+          .locator('div')
+          .evaluateAll((all) =>
+            all.map((row) => [
+              row.querySelector('dt')?.textContent,
+              row.querySelector('dd')?.textContent,
+              row.querySelector('dd .animate-spin') !== null,
+            ])
+          );
+      const counting = [
+        ['Files', '6', false],
+        ['Additions', '', true],
+        ['Deletions', '', true],
+        ['Lines', '', true],
+      ];
+      const counted = [
+        ['Files', '6', false],
+        ['Additions', '2,702', false],
+        ['Deletions', '2,702', false],
+        ['Lines', '5,410', false],
+      ];
+
+      // A change that takes several slices, answered here in place of the
+      // hub: the page asks again from where each slice ended, and stops
+      // with a dash when a slice says a file could not be counted.
+      const slices = await asAlice();
+      const asked: string[] = [];
+      const answers = [
+        { lines: null, left: 4 },
+        { lines: null, left: 1 },
+        { lines: null, left: 0 },
+      ];
+      await slices.route(/\/api\/changes\//, async (route) => {
+        if (route.request().method() !== 'POST') return route.continue();
+        asked.push(new URL(route.request().url()).search);
+        await route.fulfill({ json: answers[asked.length - 1] });
+      });
+      await slices.goto(`${dev.base}${page}`);
+      const dash = slices.getByTestId('change-stats').getByText('–');
+      await dash.first().waitFor({ timeout: 60_000 });
+      expect(asked).toEqual(['?from=0', '?from=2', '?from=5']);
+      expect(await rowsOf(slices)).toEqual([
+        ['Files', '6', false],
+        ['Additions', '–', false],
+        ['Deletions', '–', false],
+        ['Lines', '–', false],
+      ]);
+      await slices.context().close();
+      // Nothing was counted by those answers.
+      expect((await data()).lines).toBeNull();
+
+      // The hub's own count, held back so the rows can be read while it
+      // runs: each row of lines turns a spinner, with no number or dash.
+      const tab = await asAlice();
+      let release = (): void => undefined;
+      const held = new Promise<void>((resolve) => (release = resolve));
+      let counts = 0;
+      await tab.route(/\/api\/changes\//, async (route) => {
+        if (route.request().method() !== 'POST') return route.continue();
+        counts += 1;
+        await held;
+        await route.continue();
+      });
+      await tab.goto(`${dev.base}${page}`);
+      await lineOnScreen(tab, /^export const v15 = -1;/, { timeout: 60_000 });
+      expect(await rowsOf(tab)).toEqual(counting);
+      release();
+      const stats = tab.getByTestId('change-stats');
+      await stats.getByText('5,410').waitFor({ timeout: 30_000 });
+      expect(await rowsOf(tab)).toEqual(counted);
+      expect(counts).toBe(1);
+      // The counts are stored: the page data carries them, and the page
+      // opened again shows them without counting.
+      expect((await data()).lines).toEqual({
+        additions: 2_702,
+        deletions: 2_702,
+        lines: 5_410,
+      });
+      await tab.reload();
+      await stats.getByText('5,410').waitFor({ timeout: 60_000 });
+      expect(await rowsOf(tab)).toEqual(counted);
+      expect(counts).toBe(1);
+      await tab.context().close();
+    } finally {
+      for (const [key, value] of saved) {
+        await probe(tenant, { op: 'put', key, value });
+      }
+    }
+  }, 240_000);
 
   test('scrolling to the end loads the next part', async () => {
     const tab = await asAlice();

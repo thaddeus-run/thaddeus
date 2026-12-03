@@ -213,6 +213,53 @@ async function forgetPatches(handle: string): Promise<number> {
   return patches.length;
 }
 
+// Takes the lines out of every patch-size record of `handle`/`repo`, as a
+// repository migrated before lines were stored holds them. Returns how many
+// records it changed.
+async function forgetLines(handle: string, repo: string): Promise<number> {
+  const under = `/${digest('thaddeus.migrate.name', repo)}/patch-size/`;
+  const keys = (await storedKeys(handle, '/patch-size/')).filter((k) =>
+    k.includes(under)
+  );
+  for (const key of keys) {
+    const found = (await probe(handle, { op: 'get', key })) as {
+      value?: string;
+    } | null;
+    if (found?.value === undefined) throw new Error(`no record at ${key}`);
+    const {
+      additions: _additions,
+      deletions: _deletions,
+      lines: _lines,
+      ...sized
+    } = decodeRecord(Buffer.from(found.value, 'base64')) as Record<
+      string,
+      unknown
+    >;
+    await probe(handle, {
+      op: 'put',
+      key,
+      value: Buffer.from(encodeRecord(sized)).toString('base64'),
+    });
+  }
+  return keys.length;
+}
+
+// One slice of counting a change's lines, as the change page asks for it,
+// from file `from` of the reader's changed files.
+async function count(
+  jar: CookieJar,
+  repo: string,
+  version: number,
+  o = org,
+  from: number | string = 0
+): Promise<{ status: number; body: unknown }> {
+  const res = await jar.fetch(
+    `/api/changes/${o}/${repo}/${version}?from=${from}`,
+    { method: 'POST' }
+  );
+  return { status: res.status, body: await res.json() };
+}
+
 // Changes the clear size of one file's stored patch at main `version` in
 // `handle`/`repo`, so opening it is refused as a record changed in storage.
 async function corruptPatch(
@@ -364,6 +411,80 @@ describe('the parts of a change', () => {
     expect(html).toContain('3 files hidden');
     expect(html).not.toContain('secret/');
   });
+
+  test('a change stored without lines is counted on request, each reader over the files they may read', async () => {
+    const before = await page(alice, 'app', 2);
+    const member = await page(bob, 'app', 2);
+    const one = await page(alice, 'app', 1);
+    expect(one.lines).not.toBeNull();
+    expect(before.lines).toEqual({ additions: 4, deletions: 3, lines: 13 });
+    // Versions 1 and 2 of app: every changed file of each has a record.
+    expect(await forgetLines(org, 'app')).toBeGreaterThanOrEqual(6);
+    // The sizes are untouched, so the parts are cut as before.
+    expect(await page(alice, 'app', 2)).toEqual({ ...before, lines: null });
+    expect(await page(bob, 'app', 2)).toEqual({ ...member, lines: null });
+
+    // Bob may read src/** only: his count covers his three files and
+    // stores them, and leaves the three he may not read uncounted.
+    expect(await count(bob, 'app', 2)).toEqual({
+      status: 200,
+      body: { lines: member.lines, left: 0 },
+    });
+    expect(await page(bob, 'app', 2)).toEqual(member);
+    expect((await page(alice, 'app', 2)).lines).toBeNull();
+
+    // Alice's count takes the rest. The page data is then what it was
+    // when the migration stored the lines.
+    expect(await count(alice, 'app', 2)).toEqual({
+      status: 200,
+      body: { lines: before.lines, left: 0 },
+    });
+    expect(await page(alice, 'app', 2)).toEqual(before);
+    // A counted change answers the same, and the parts still stream.
+    expect(await count(alice, 'app', 2)).toEqual({
+      status: 200,
+      body: { lines: before.lines, left: 0 },
+    });
+    expect((await part(alice, 'app', 2, 0)).lines.length).toBe(6);
+
+    // A slice starts where the page says the one before it ended: from
+    // the fourth of six files it counts the last three, and the first
+    // three stay uncounted until a slice from the start takes them.
+    await forgetLines(org, 'app');
+    expect(await count(alice, 'app', 2, org, 3)).toEqual({
+      status: 200,
+      body: { lines: null, left: 0 },
+    });
+    expect((await page(bob, 'app', 2)).lines).toEqual(member.lines);
+    expect(await count(alice, 'app', 2, org, 0)).toEqual({
+      status: 200,
+      body: { lines: before.lines, left: 0 },
+    });
+    // A place past the last file counts nothing, and one that is no whole
+    // number is refused.
+    expect(await count(alice, 'app', 2, org, 7)).toEqual({
+      status: 200,
+      body: { lines: before.lines, left: 0 },
+    });
+    expect((await count(alice, 'app', 2, org, '-1')).status).toBe(400);
+    // Version 1 lost its lines with version 2, and gets them back too.
+    expect((await page(alice, 'app', 1)).lines).toBeNull();
+    expect(await count(alice, 'app', 1)).toEqual({
+      status: 200,
+      body: { lines: one.lines, left: 0 },
+    });
+    expect(await page(alice, 'app', 1)).toEqual(one);
+
+    // Counting is refused as reading is: a visitor is asked to sign in,
+    // and a version that does not exist is the shared 404.
+    const visitor = new CookieJar(dev.base);
+    expect((await visitor.fetch(`/api/changes/${org}/app/2`)).status).toBe(401);
+    expect((await count(visitor, 'app', 2)).status).toBe(401);
+    expect(await count(alice, 'app', 99)).toEqual({
+      status: 404,
+      body: { error: 'not_found' },
+    });
+  }, 120_000);
 
   test('page data lists start and count per part matching the lines each part streams', async () => {
     // One rewrite of about 280 KB, past the first part's 256 KiB alone, then
@@ -667,10 +788,17 @@ describe('the parts of a change', () => {
       parts: [{ start: 0, count: 4 }],
       lines: null,
     });
-    const html = await (await alice.fetch(`/${old}/web/changes/2`)).text();
-    expect(html).toContain(
-      'This repository was migrated before line counts were stored.'
-    );
+    // Counting builds each file's patch as the migration would have and
+    // stores its lines. No size is stored, so the parts stay as they were
+    // cut, and the files are served as before.
+    expect(await count(alice, 'web', 2, old)).toEqual({
+      status: 200,
+      body: { lines: stored.lines, left: 0 },
+    });
+    expect(await page(alice, 'web', 2, old)).toEqual({
+      ...computed,
+      lines: stored.lines,
+    });
     const [lines] = await allParts(alice, 'web', 2, old);
     expect(lines).toEqual([
       want[0],
