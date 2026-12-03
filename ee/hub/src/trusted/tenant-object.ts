@@ -38,6 +38,7 @@ import {
   type StoredFilePatch,
   type VerifyProgress,
   type VersionChanges,
+  type VersionWhy,
   wholeFilePatch,
 } from '@thaddeus.run/migrate';
 import { decodeRecord } from '@thaddeus.run/store';
@@ -493,6 +494,21 @@ export class TenantObject extends DurableObject<HubEnv> {
         stats: left > 0 ? null : await m.patchStats(a, view, version, paths),
       };
     });
+  }
+
+  // Why one version changed (Migrator.why): how the service recorded it,
+  // the owner-signed record it reproduces, and the page from `from` of the
+  // operations it added on paths the authorization reads that carry a why,
+  // each with its provenance claims exactly as stored. The Worker checks
+  // every signature itself. The first call for a migration builds the index
+  // this reads from the stored evidence.
+  async why(
+    signed: Signed,
+    view: string,
+    version: number,
+    from: number
+  ): Promise<Outcome<VersionWhy>> {
+    return this.#read(signed, (m, a) => m.why(a, view, version, from));
   }
 
   // One part of a change: the files of `version` that changed, limited to

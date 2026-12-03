@@ -70,6 +70,17 @@ import {
   type SummaryMeta,
   writeSummary,
 } from './summary';
+import {
+  buildWhy,
+  readOp,
+  readProvenance,
+  readSourceHead,
+  readWhyVersion,
+  recordedOf,
+  type VersionWhy,
+  WHY_PAGE,
+  whyBuilt,
+} from './why';
 
 /** The trusted-service repository format a migration writes. */
 export const TRUSTED_FORMAT = 'thaddeus.trusted-repo.v1';
@@ -1536,6 +1547,118 @@ export class Migrator {
       out.push((await this.#facts(tenant, repo, file)) ?? null);
     }
     return out;
+  }
+
+  /**
+   * Why one version of a cut-over view changed (see `VersionWhy`): how the
+   * service recorded it (`Recorded`, from its service head record, without
+   * the paths that record names), the owner-signed source head record it
+   * reproduces,
+   * and, from the `from`th on and at most `limit` (up to WHY_PAGE) of them,
+   * the operations it added on paths `authorization` may read that carry a
+   * provenance claim, each with its claims. An operation on a path the
+   * authorization may not read is only counted in `hidden`, so neither its
+   * path nor its claims leave the service. A version the service recorded
+   * after the migration has no source record and no operations.
+   *
+   * Nothing is verified here beyond what every read checks: the records are
+   * returned as stored, and the reader checks each signature. The first
+   * call for a migration builds the index this reads (`buildWhy`), under
+   * the repository's migration lock; what it writes holds operation ids,
+   * paths and record keys, which the evidence already holds in the clear.
+   */
+  async why(
+    authorization: Authorization,
+    view: string,
+    version: number,
+    from = 0,
+    limit: number = WHY_PAGE
+  ): Promise<VersionWhy> {
+    checkLimit(limit);
+    if (!Number.isSafeInteger(from) || from < 0) {
+      throw new MigrationError('malformed', 'from is a whole number from 0');
+    }
+    const { tenant, repo, head } = await this.#served(authorization, view);
+    this.#has(view, head, version);
+    const records = await this.#chain(tenant, repo, view, head, version);
+    const record = records.at(-1);
+    if (record?.version !== version) {
+      throw new MigrationError(
+        'incomplete',
+        `the service head record for ${view} version ${version} is missing`
+      );
+    }
+    const state = await this.#require(tenant, repo, ['cutover']);
+    const base = migratePrefix(tenant, repo);
+    if (!(await whyBuilt(this.#backend, base, state.consent))) {
+      await this.#lock(tenant, repo, async () => {
+        if (await whyBuilt(this.#backend, base, state.consent)) return;
+        // A rollback since the state was read leaves nothing to index.
+        await this.#require(tenant, repo, ['cutover']);
+        const consent = await this.#consent(tenant, repo, state.consent);
+        await buildWhy(this.#backend, base, consent);
+      });
+    }
+    const indexed = await readWhyVersion(
+      this.#backend,
+      base,
+      state.consent,
+      view,
+      version
+    );
+    if (indexed === undefined) {
+      return {
+        version,
+        recorded: recordedOf(record),
+        source: null,
+        ops: [],
+        total: 0,
+        unexplained: 0,
+        hidden: 0,
+      };
+    }
+    const readable = indexed.ops.filter((op) => authorization.allows(op.path));
+    const explained = readable.filter((op) => op.provenance.length > 0);
+    const page = explained.slice(from, from + Math.min(limit, WHY_PAGE));
+    const ops = [];
+    for (const entry of page) {
+      const op = await readOp(this.#backend, base, entry.id);
+      // The path the index filtered on must be the operation's own.
+      if (op.path !== entry.path) {
+        throw new MigrationError(
+          'invalid_evidence',
+          `the why index files operation ${entry.id} under another path`
+        );
+      }
+      const provenance = [];
+      for (const key of entry.provenance) {
+        const p = await readProvenance(this.#backend, base, key);
+        if (p.op !== entry.id) {
+          throw new MigrationError(
+            'invalid_evidence',
+            `the why index files a claim on ${p.op} under ${entry.id}`
+          );
+        }
+        provenance.push(p);
+      }
+      ops.push({ op, provenance });
+    }
+    const source = await readSourceHead(this.#backend, base, indexed.head);
+    if (source.view !== view || source.version !== version) {
+      throw new MigrationError(
+        'invalid_evidence',
+        `the why index files ${source.view} version ${source.version} under ${view} version ${version}`
+      );
+    }
+    return {
+      version,
+      recorded: recordedOf(record),
+      source,
+      ops,
+      total: explained.length,
+      unexplained: readable.length - explained.length,
+      hidden: indexed.ops.length - readable.length,
+    };
   }
 
   /**

@@ -1,0 +1,295 @@
+import type { PrincipalKind } from '@thaddeus.run/authority';
+import { decodeHeadRecord, type Op, verifyOp } from '@thaddeus.run/log';
+import type { VersionWhy } from '@thaddeus.run/migrate';
+import { type Provenance, verifyProvenance } from '@thaddeus.run/provenance';
+import { and, eq, inArray } from 'drizzle-orm';
+
+import { db } from './context';
+import { linkedKeys, members, publicReaders, user, webKeys } from './db/schema';
+import { type OpenRepo, readWhy } from './repo';
+
+// The why page: who asked for a version and why its changes were made, with
+// every signature checked here, in the Worker, against the record it signs.
+// A record that does not verify is still shown, marked unverified, so a
+// reader sees a claim nobody vouches for instead of losing it (as
+// @thaddeus.run/provenance keeps and labels such claims). A version ThadHub
+// recorded for a request is attributed to the requester and never presented
+// as their signature (ADR 0006): only actor claims that verify are listed as
+// signatures.
+
+/** Whether a signature checks out against the record it signs. */
+export type Trust = 'verified' | 'unverified';
+
+/**
+ * A key as the hub knows it. `role` says what it is to ThadHub: a member's
+ * web key, a machine key a member linked, the organization's public reader,
+ * or null for a key it does not know, such as one that only ever signed on
+ * the keyless server. `name` and `machine` are shown to members of the
+ * organization only; anyone else sees the role and the key. `name` is the
+ * user's name. A user who signs in by email link has none, and then an
+ * admin sees their email, as the members page already shows it to admins,
+ * and any other member sees no name.
+ */
+export interface KeyName {
+  readonly did: string;
+  readonly role: 'web' | 'machine' | 'public' | null;
+  readonly name: string | null;
+  readonly machine: string | null;
+}
+
+/** One provenance claim: who signed what, and whether the signature holds. */
+export interface WhyClaim {
+  readonly status: Trust;
+  readonly actor: KeyName;
+  // `human`, or `agent:<name>@<version>` as the signer declared it.
+  readonly actorKind: string;
+  readonly intent: string;
+  // Null when it says the same as the intent, as `push -m` signs it.
+  readonly reasoning: string | null;
+  readonly task: string | null;
+  // A prompt is bound to the claim. Its text is never shown here.
+  readonly prompt: boolean;
+}
+
+/** One operation a version added, with its author and every claim on it. */
+export interface WhyOperation {
+  readonly id: string;
+  readonly path: string;
+  readonly at: string;
+  readonly removed: boolean;
+  readonly author: KeyName;
+  // Whether the author's signature on the operation holds.
+  readonly status: Trust;
+  readonly claims: WhyClaim[];
+}
+
+/** What the why page and `/api/why` carry for one version. */
+export interface WhyPage {
+  readonly version: number;
+  // ThadHub's record of the version. The tenant object refuses to read one
+  // whose signature does not hold, so every record shown here verified.
+  readonly recorded: {
+    readonly id: string;
+    readonly at: number;
+    readonly service: string;
+    readonly kind: PrincipalKind;
+    readonly requestedBy: KeyName;
+    // The principal the requester acted for, when it is another key.
+    readonly onBehalfOf: KeyName | null;
+    // Actors whose own signatures over the version verify. Usually none.
+    readonly signedBy: KeyName[];
+  };
+  // The owner-signed record from the keyless server this version
+  // reproduces; null for a version ThadHub recorded after the move.
+  readonly source: {
+    readonly status: Trust;
+    readonly id: string;
+    readonly version: number;
+    readonly owner: KeyName;
+  } | null;
+  readonly operations: WhyOperation[];
+  // Readable operations with a why in all, and where this page starts.
+  readonly total: number;
+  readonly from: number;
+  // Readable operations the version added with no why.
+  readonly unexplained: number;
+  // Operations on paths the viewer may not read: counted, never named.
+  readonly hidden: number;
+}
+
+function claimOf(p: Provenance, names: Names): WhyClaim {
+  return {
+    status: verifyProvenance(p) ? 'verified' : 'unverified',
+    actor: names(p.actor),
+    actorKind: String(p.actor_kind),
+    intent: String(p.intent),
+    reasoning:
+      p.reasoning === p.intent || p.reasoning === ''
+        ? null
+        : String(p.reasoning),
+    task: p.task ?? null,
+    prompt: p.prompt !== null || p.prompt_ref !== null,
+  };
+}
+
+function operationOf(
+  op: Op,
+  claims: readonly Provenance[],
+  names: Names
+): WhyOperation {
+  let status: Trust = 'unverified';
+  try {
+    status = verifyOp(op) ? 'verified' : 'unverified';
+  } catch {
+    // A malformed operation is one whose signature does not hold.
+  }
+  return {
+    id: op.id,
+    path: op.path,
+    at: op.at,
+    removed: op.payload === null,
+    author: names(op.author),
+    status,
+    claims: claims.map((p) => claimOf(p, names)),
+  };
+}
+
+// Whether an owner-signed head record verifies: its signature by its owner
+// and its id over its content.
+function sourceTrust(source: NonNullable<VersionWhy['source']>): Trust {
+  try {
+    decodeHeadRecord(source);
+    return 'verified';
+  } catch {
+    return 'unverified';
+  }
+}
+
+type Names = (did: string) => KeyName;
+
+/**
+ * What the hub knows of each key in `dids`: whose web key or linked machine
+ * it is, or whether it is the organization's public reader. Names and
+ * machine labels are only looked up for a member of the organization, and
+ * only for users who are members of it too; emails only for an admin.
+ */
+async function nameKeys(
+  dids: readonly string[],
+  orgId: string,
+  viewer: { readonly member: boolean; readonly admin: boolean }
+): Promise<Names> {
+  const known = new Map<
+    string,
+    { role: KeyName['role']; userId: string | null; machine: string | null }
+  >();
+  const wanted = [...new Set(dids)];
+  if (wanted.length > 0) {
+    // One after another, like every other read here: the database is
+    // shared and short of connections.
+    const web = await db()
+      .select({ did: webKeys.did, userId: webKeys.userId })
+      .from(webKeys)
+      .where(inArray(webKeys.did, wanted));
+    const machines = await db()
+      .select({
+        did: linkedKeys.did,
+        userId: linkedKeys.userId,
+        machine: linkedKeys.machine,
+      })
+      .from(linkedKeys)
+      .where(inArray(linkedKeys.did, wanted));
+    const readers = await db()
+      .select({ did: publicReaders.did })
+      .from(publicReaders)
+      .where(
+        and(eq(publicReaders.orgId, orgId), inArray(publicReaders.did, wanted))
+      );
+    for (const k of web) {
+      known.set(k.did, { role: 'web', userId: k.userId, machine: null });
+    }
+    for (const k of machines) {
+      known.set(k.did, {
+        role: 'machine',
+        userId: k.userId,
+        machine: k.machine,
+      });
+    }
+    for (const k of readers) {
+      known.set(k.did, { role: 'public', userId: null, machine: null });
+    }
+  }
+  const userNames = new Map<string, string>();
+  const userIds = [...known.values()].flatMap((k) =>
+    k.userId === null ? [] : [k.userId]
+  );
+  if (viewer.member && userIds.length > 0) {
+    const rows = await db()
+      .select({ id: user.id, name: user.name, email: user.email })
+      .from(members)
+      .innerJoin(user, eq(user.id, members.userId))
+      .where(and(eq(members.orgId, orgId), inArray(members.userId, userIds)));
+    for (const row of rows) {
+      const name = row.name.trim() !== '' ? row.name : null;
+      const shown = name ?? (viewer.admin ? row.email : null);
+      if (shown !== null) userNames.set(row.id, shown);
+    }
+  }
+  return (did) => {
+    const k = known.get(did);
+    const name = k?.userId == null ? null : (userNames.get(k.userId) ?? null);
+    return {
+      did,
+      role: k?.role ?? null,
+      name,
+      machine: name === null ? null : (k?.machine ?? null),
+    };
+  };
+}
+
+/**
+ * The why page for one version, from what the tenant object stored: every
+ * owner, author and actor signature checked here, and each key named as
+ * the hub knows it.
+ */
+export async function presentWhy(
+  open: OpenRepo,
+  why: VersionWhy,
+  from: number
+): Promise<WhyPage> {
+  const { recorded, source } = why;
+  const dids = [
+    recorded.requestedBy.subject,
+    recorded.requestedBy.principal,
+    ...recorded.signedBy,
+    ...(source === null ? [] : [source.owner]),
+    ...why.ops.flatMap(({ op, provenance }) => [
+      op.author,
+      ...provenance.map((p) => p.actor),
+    ]),
+  ];
+  const names = await nameKeys(dids, open.orgId, open);
+  const { requestedBy } = recorded;
+  return {
+    version: why.version,
+    recorded: {
+      id: recorded.id,
+      at: recorded.at,
+      service: recorded.service,
+      kind: requestedBy.kind,
+      requestedBy: names(requestedBy.subject),
+      onBehalfOf:
+        requestedBy.principal === requestedBy.subject
+          ? null
+          : names(requestedBy.principal),
+      signedBy: recorded.signedBy.map(names),
+    },
+    source:
+      source === null
+        ? null
+        : {
+            status: sourceTrust(source),
+            id: source.id,
+            version: source.version,
+            owner: names(source.owner),
+          },
+    operations: why.ops.map(({ op, provenance }) =>
+      operationOf(op, provenance, names)
+    ),
+    total: why.total,
+    from,
+    unexplained: why.unexplained,
+    hidden: why.hidden,
+  };
+}
+
+/**
+ * The why page of one version for whoever opened the repository, from the
+ * `from`th operation with a why on.
+ */
+export async function loadWhy(
+  open: OpenRepo,
+  versionText: string,
+  from: number
+): Promise<WhyPage> {
+  return presentWhy(open, await readWhy(open, versionText, from), from);
+}

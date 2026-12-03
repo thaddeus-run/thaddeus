@@ -46,6 +46,13 @@ function Versions(): ReactNode {
             >
               Files
             </Link>
+            <Link
+              to="/$org/$repo/why/$version"
+              params={{ org, repo, version: String(v.version) }}
+              className="text-muted hover:text-ink"
+            >
+              Why
+            </Link>
           </li>
         ))}
       </ul>

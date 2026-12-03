@@ -49,8 +49,9 @@ read code and what each store holds;
 
 [`src/server/repo.ts`](./src/server/repo.ts) opens a repository for whoever asks
 and reads it through the tenant object. The pages are `/:org/:repo/tree/…` for
-files and `/:org/:repo/changes` for versions, and the web API is `/api/tree`,
-`/api/raw`, `/api/versions` and `/api/changes`.
+files, `/:org/:repo/changes` for versions and `/:org/:repo/why/:version` for why
+a version changed, and the web API is `/api/tree`, `/api/raw`, `/api/versions`,
+`/api/changes` and `/api/why`.
 
 - **Versions.** The file page names the version it shows and its revision.
   `?at=<version>` on the page, on `/api/tree` and on `/api/raw` reads that
@@ -90,6 +91,71 @@ files and `/:org/:repo/changes` for versions, and the web API is `/api/tree`,
   ([`src/server/public-limit.ts`](./src/server/public-limit.ts)), counted in
   `RateLimiter` objects. Over a limit the web API answers 429 and the pages send
   the visitor to sign in.
+
+## Why a version changed
+
+`/:org/:repo/why/:version` shows who asked for a version and why its changes
+were made. The change page and the changes list link to it as "Why".
+`GET /api/why/:org/:repo/:version` answers the same data as JSON, and `?from=n`
+answers the operations from the nth on, 200 at a time.
+
+The page has three parts:
+
+- **Recorded by ThadHub.** The service head record that made the version the
+  newest version of `main`: when, which key asked for it (`requestedBy`) and
+  which actors signed its content themselves (`signedBy`). The tenant object
+  refuses a record whose signature does not hold, so this part is always
+  verified. `requestedBy` is ThadHub's attribution and never the person's
+  signature
+  ([ADR 0006](../../docs/adr/0006-the-service-records-actors-may-sign.md)). For
+  a migrated version it is the linked machine that ran the cutover, and "Signed
+  by" says nobody.
+- **Signed by the owner.** The owner-signed head record on the keyless server
+  that the version reproduces, checked against the owner's key. A version
+  ThadHub recorded after the move has none, and the page says so.
+- **Why.** Each operation the version added that carries a signed "why"
+  (`thaddeus push -m`), with the author's signature on the operation and every
+  claim on it: the actor and the kind it declared (`human` or
+  `agent:<name>@<version>`), intent, reasoning and task. A prompt bound to a
+  claim is never shown. Operations with no why and operations on paths the
+  viewer may not read are only counted.
+
+Every signature is checked in the Worker against the record it signs, with
+`@thaddeus.run/provenance`, `@thaddeus.run/log` and `@thaddeus.run/authority`.
+One that does not check out is shown marked `[unverified]`, with its text, and
+never dropped. The page has a loading note while its data loads, an error with
+"Try again" when the data cannot be read, and a line for a version with no why.
+
+Keys are named as the hub knows them: a member's web session, a member's linked
+machine, the organization's public reader, or a key ThadHub does not know, such
+as an agent's. Members of the organization also see the member's name and the
+machine's label. Someone who signed in by email link has no name: an admin then
+sees their email, which the members page already shows admins, and other members
+see the role and the key. Anyone outside the organization sees only the role and
+the key.
+
+Reads are signed and filtered as every other read is. A path a grant leaves out
+is counted in `hidden`, and its operation and claims never leave the tenant
+object. The service head record names every path a version changed, so the page
+gets only its attribution, not the record itself.
+
+**The index.** The migration stores operations by id and claims by content hash,
+so nothing in it says which version added an operation. The first read of any
+version's why builds an index from the stored consent and evidence, under the
+repository's migration lock: one record per version under
+`migrate/<tenant>/<repo digest>/why/<consent>/` and a `built` marker last. It
+works for repositories migrated before it existed. That first read reads every
+operation the views reach and every claim once, less than the migration read in
+one call when it checked the evidence. Later reads read one record and the
+page's operations. Deleting the keys under that prefix makes the next read build
+it again. A rollback leaves it in place with the evidence it came from.
+
+Not built: a why for versions recorded after the move, which needs edits through
+ThadHub (THA-89); links from a key to its reputation (THA-40); the shared
+verified and unverified marks across ThadHub (THA-90); and a way to download the
+signed records from ThadHub. The archive `Migrator.export` writes holds them,
+but no route serves it yet. The owner's keyless server still holds every record
+it signed.
 
 ## Run it locally
 

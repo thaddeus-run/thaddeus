@@ -1,5 +1,5 @@
 import type { Action, Grant } from '@thaddeus.run/authority';
-import type { FileFacts, Snapshot } from '@thaddeus.run/migrate';
+import type { FileFacts, Snapshot, VersionWhy } from '@thaddeus.run/migrate';
 import { and, eq, isNotNull, isNull } from 'drizzle-orm';
 
 import { type Outcome, type Signed, tenantOf } from '../trusted/client';
@@ -44,6 +44,10 @@ export interface OpenRepo {
   readonly repo: string;
   // An admin made the repository public: anyone may read all of it.
   readonly public: boolean;
+  // The viewer is a member of the organization, whatever they may read, and
+  // whether they are one of its admins.
+  readonly member: boolean;
+  readonly admin: boolean;
   readonly paths: readonly string[];
   readonly except: readonly string[];
   sign(paths: readonly string[], except?: readonly string[]): Promise<Signed>;
@@ -97,12 +101,20 @@ async function publicRepo(
   return row?.orgId ?? null;
 }
 
+// Someone outside the organization: a visitor or another user.
+const OUTSIDER = { member: false, admin: false } as const;
+
 // A public repository, read as the organization's public reader.
-function asPublic(orgId: string, repo: string): OpenRepo {
+function asPublic(
+  orgId: string,
+  repo: string,
+  viewer: { readonly member: boolean; readonly admin: boolean }
+): OpenRepo {
   return {
     orgId,
     repo,
     public: true,
+    ...viewer,
     paths: ['**'],
     except: [],
     sign: (paths, except = []) =>
@@ -138,13 +150,13 @@ export async function openRepo(
     const orgId = await publicRepo(handle, repo);
     if (orgId === null) throw signInFirst();
     await countPublicRead(orgId);
-    return asPublic(orgId, repo);
+    return asPublic(orgId, repo, OUTSIDER);
   }
   const mine = await membershipOrMoved(handle, viewer.user.id);
   if (mine === null) {
     const orgId = await publicRepo(handle, repo);
     if (orgId === null) throw notFound();
-    return asPublic(orgId, repo);
+    return asPublic(orgId, repo, OUTSIDER);
   }
   const [row] = await db()
     .select()
@@ -152,7 +164,9 @@ export async function openRepo(
     .where(and(eq(repositories.orgId, mine.id), eq(repositories.name, repo)));
   if (row === undefined || row.cutoverAt === null || row.withdrawnAt !== null)
     throw notFound();
-  if (row.publicAt !== null) return asPublic(mine.id, repo);
+  if (row.publicAt !== null) {
+    return asPublic(mine.id, repo, { member: true, admin: mine.admin });
+  }
   const grants = mine.grants.filter(
     (g: Grant) => g.repo === repo && g.scopes.includes('read')
   );
@@ -162,6 +176,8 @@ export async function openRepo(
     orgId: mine.id,
     repo,
     public: false,
+    member: true,
+    admin: mine.admin,
     paths: patterns.includes('**') ? ['**'] : [...new Set(patterns)].sort(),
     except: [...new Set(grants.flatMap((g) => g.except ?? []))].sort(),
     sign: (paths, except = []) => {
@@ -524,6 +540,32 @@ export async function changePart(
   return value(
     open,
     await tenant.changePart(await open.sign(paths), VIEW, version)
+  );
+}
+
+/**
+ * Why one version changed, as the tenant object stores it (Migrator.why):
+ * how ThadHub recorded the version, the owner-signed record it reproduces,
+ * and the page from `from` of the operations it added on paths the viewer
+ * may read that carry a why, each with its provenance claims. Signed over
+ * everything the viewer may read, so an operation on a path their grant
+ * leaves out is only counted. Nothing is verified here; `presentWhy` checks
+ * every signature.
+ */
+export async function readWhy(
+  open: OpenRepo,
+  versionText: string,
+  from: number
+): Promise<VersionWhy> {
+  if (!/^[1-9][0-9]{0,8}$/.test(versionText)) throw notFound();
+  return value(
+    open,
+    await tenantOf(hubEnv(), open.orgId).why(
+      await overAll(open),
+      VIEW,
+      Number(versionText),
+      from
+    )
   );
 }
 
