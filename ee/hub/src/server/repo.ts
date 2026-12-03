@@ -310,7 +310,8 @@ export interface ChangeLines {
  * its kind, a count of the ones they may not, the parts the patches come
  * in, and the lines of those patches added up. `lines` is null when any
  * readable file's patch was stored without its lines, as in a repository
- * migrated before they were recorded. No file text.
+ * migrated before they were recorded, until `countChange` has counted them.
+ * No file text.
  */
 export interface ChangePage {
   readonly version: number;
@@ -371,12 +372,11 @@ export function cutParts(sizes: readonly (number | null)[]): PartRange[] {
   }));
 }
 
-// A version's readable changed paths, the count of hidden ones, its parts,
-// cut from the stored patch sizes, and its lines, added up from the same
-// records. The changes and the records are each signed over everything the
-// viewer may read, less what their grant leaves out, so a path it leaves
-// out is only counted in `hidden` and never named, sized or counted.
-async function changeParts(open: OpenRepo, versionText: string) {
+// A version's readable changed paths and the count of hidden ones. The
+// changes are signed over everything the viewer may read, less what their
+// grant leaves out, so a path it leaves out is only counted in `hidden` and
+// never named.
+async function changedFiles(open: OpenRepo, versionText: string) {
   if (!/^[1-9][0-9]{0,8}$/.test(versionText)) throw notFound();
   const version = Number(versionText);
   const tenant = tenantOf(hubEnv(), open.orgId);
@@ -389,6 +389,18 @@ async function changeParts(open: OpenRepo, versionText: string) {
     kind:
       c.before === null ? 'added' : c.after === null ? 'deleted' : 'modified',
   }));
+  return { tenant, version, files, hidden: changes.hidden };
+}
+
+// What `changedFiles` gives, with the version's parts, cut from the stored
+// patch sizes, and its lines, added up from the same records. The records
+// are signed as the changes are, so a path the grant leaves out is never
+// sized or counted.
+async function changeParts(open: OpenRepo, versionText: string) {
+  const { tenant, version, files, hidden } = await changedFiles(
+    open,
+    versionText
+  );
   const stats =
     files.length === 0
       ? []
@@ -405,7 +417,7 @@ async function changeParts(open: OpenRepo, versionText: string) {
     tenant,
     version,
     files,
-    hidden: changes.hidden,
+    hidden,
     parts: cutParts(stats.map((s) => s?.bytes ?? null)),
     lines: sumLines(stats.map((s) => s?.lines ?? null)),
   };
@@ -440,6 +452,48 @@ export async function loadChange(
     versionText
   );
   return { version, files, hidden, parts, lines };
+}
+
+/**
+ * What one slice of counting a change's lines left: `lines` once every
+ * readable patch has its lines, and `left`, the files a later slice still
+ * has to look at.
+ */
+export interface ChangeCount {
+  readonly lines: ChangeLines | null;
+  readonly left: number;
+}
+
+/**
+ * Counts the lines of a change whose files were stored without them, a
+ * bounded slice a call, and stores them, so the change's page data carries
+ * `lines` from then on. A slice starts at file `from` of the viewer's
+ * changed files: the page calls with 0, then with where the slice before
+ * ended, while `left` is above 0. Only lines are stored, never a size, so
+ * the parts the page was cut into stay as they are. `lines` stays null
+ * with `left` 0 only when a file could not be counted.
+ */
+export async function countChange(
+  open: OpenRepo,
+  versionText: string,
+  from: number
+): Promise<ChangeCount> {
+  const { tenant, version, files } = await changedFiles(open, versionText);
+  if (files.length === 0) return { lines: sumLines([]), left: 0 };
+  const { left, stats } = value(
+    open,
+    await tenant.countLines(
+      await overAll(open),
+      VIEW,
+      version,
+      files.map((f) => f.path),
+      Math.min(from, files.length)
+    )
+  );
+  return {
+    left,
+    lines: stats === null ? null : sumLines(stats.map((s) => s?.lines ?? null)),
+  };
 }
 
 /**

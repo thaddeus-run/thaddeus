@@ -194,11 +194,13 @@ export interface VersionChanges {
 }
 
 /**
- * What is stored about one patch beside it: the bytes of text it serves and
- * its lines, null for a patch stored before lines were.
+ * What is stored about one changed file beside its patch: the bytes of text
+ * the patch serves and its lines. `lines` is null for a patch stored before
+ * lines were. `bytes` is null for a file whose lines `countPatchLines`
+ * counted where the migration had stored no size.
  */
 export interface PatchStats {
-  readonly bytes: number;
+  readonly bytes: number | null;
   readonly lines: PatchLines | null;
 }
 
@@ -316,7 +318,9 @@ interface PatchRecord {
 // `wholePatchBytes` gives from both sides' facts, or 0 for a binary file.
 // `additions`, `deletions` and `lines` are the patch's PatchLines, so the
 // page can also say how much a version changed; a record written before
-// they were stored has none. `revision` and `previous` are the PatchHeader's,
+// they were stored has none until `countPatchLines` adds them. A record
+// that `countPatchLines` wrote for a file with no size stored has lines and
+// no `bytes`. `revision` and `previous` are the PatchHeader's,
 // so a record left from an earlier consent's history is not used. Nothing in
 // it is sealed: it holds no text, and revisions are in the clear in head
 // records already.
@@ -324,7 +328,7 @@ interface PatchSizeRecord {
   readonly v: 1;
   readonly revision: string;
   readonly previous: string | null;
-  readonly bytes: number;
+  readonly bytes?: number;
   readonly additions?: number;
   readonly deletions?: number;
   readonly lines?: number;
@@ -547,6 +551,19 @@ function checkLimit(limit: number): void {
   if (!Number.isSafeInteger(limit) || limit <= 0) {
     throw new MigrationError('malformed', 'a limit is a positive whole number');
   }
+}
+
+// A count a record may hold: a whole number from 0.
+const isCount = (n: unknown): n is number =>
+  typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+
+// The lines a patch-size record holds, or null for one written before lines
+// were stored or whose lines are not counts.
+function recordLines(record: PatchSizeRecord): PatchLines | null {
+  const { additions, deletions, lines } = record;
+  return isCount(additions) && isCount(deletions) && isCount(lines)
+    ? { additions, deletions, lines }
+    : null;
 }
 
 // One pair's PatchHeader and what is sealed for it: the header line, then
@@ -1609,8 +1626,10 @@ export class Migrator {
    * What `patchSizes` reads, with each patch's lines beside its bytes: how
    * many it adds, deletes and holds in all, so a page can say how much a
    * version changed without reading any patch. `lines` is null for a patch
-   * whose record was written before lines were stored. Null and refused
-   * exactly as `patchSizes` is.
+   * whose record was written before lines were stored, until
+   * `countPatchLines` counts it. `bytes` is null where `patchSizes` answers
+   * null and `countPatchLines` has stored lines. Null where neither is
+   * stored, and refused exactly as `patchSizes` is.
    */
   async patchStats(
     authorization: Authorization,
@@ -1624,48 +1643,176 @@ export class Migrator {
       version,
       paths
     );
-    const count = (n: unknown): n is number =>
-      typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
     const out: (PatchStats | null)[] = [];
     for (const path of paths) {
-      const record = await this.#read<PatchSizeRecord>(
-        patchSizeKey(tenant, repo, view, version, path)
-      );
-      if (record !== undefined && record.v !== 1) {
-        unsupported('patch size version', record.v);
-      }
-      if (
-        record === undefined ||
-        record.revision !== at.revision ||
-        record.previous !== at.previous ||
-        !count(record.bytes)
-      ) {
-        out.push(null);
-        continue;
-      }
-      const { additions, deletions, lines } = record;
-      out.push({
-        bytes: record.bytes,
-        lines:
-          count(additions) && count(deletions) && count(lines)
-            ? { additions, deletions, lines }
-            : null,
-      });
+      const record = await this.#patchSize(tenant, repo, at, path);
+      const bytes =
+        record !== undefined && isCount(record.bytes) ? record.bytes : null;
+      const lines = record === undefined ? null : recordLines(record);
+      out.push(bytes === null && lines === null ? null : { bytes, lines });
     }
     return out;
   }
 
+  /**
+   * Counts the lines of the changed files of `paths` whose record holds
+   * none, as a repository migrated before lines were stored holds them,
+   * and writes them into the record, so `patchStats` answers them from then
+   * on. Each file is counted as the patches step counts it:
+   *
+   * - a stored patch with text is opened through key custody and its text
+   *   counted;
+   * - a stored whole patch is counted from the facts of its two sides;
+   * - a file with no stored patch, as before patches were built, gets the
+   *   patch the patches step would build, from facts where they settle it
+   *   and from a diff of both sides otherwise. The patch is counted and not
+   *   stored: sealing one needs the owner's edit authorization.
+   *
+   * Only lines are written. A size the migration stored stays as it is and
+   * a file without one gets none, so the parts a page cut from the sizes do
+   * not move under a reader.
+   *
+   * A call counts at most `limit.patches` files, and ends once the bytes it
+   * opened add up to `limit.bytes` or its diffs to PATCH_EDIT_BUDGET of
+   * work, counting at least one. `left` is how many of `paths` it did not
+   * reach: call again with those until it is 0. A path the version did not
+   * change, or with a side that is not sealed, is passed over. Refused as
+   * `patchStats` is, before anything is opened. It runs under the
+   * repository's migration lock, so it never writes into a repository that
+   * a rollback is withdrawing.
+   */
+  async countPatchLines(
+    authorization: Authorization,
+    view: string,
+    version: number,
+    paths: readonly string[],
+    limit: { readonly patches: number; readonly bytes: number }
+  ): Promise<{ counted: number; left: number }> {
+    checkLimit(limit.patches);
+    const target = this.#target(authorization, 'read', false);
+    return this.#lock(target.tenant, target.repo, async () => {
+      const { tenant, repo, at, records } = await this.#patchesOf(
+        authorization,
+        view,
+        version,
+        paths
+      );
+      // The content ids of each changed path, read once and only when a
+      // file needs the facts or the bytes of its sides.
+      let sides: Map<string, FileChange> | undefined;
+      const changeOf = async (
+        path: string
+      ): Promise<FileChange | undefined> => {
+        if (sides === undefined) {
+          const entriesAt = (v: number) =>
+            this.#entries(
+              tenant,
+              repo,
+              records.find((r) => r.version === v)
+            );
+          const all = fileChanges(
+            version === 0 ? [] : await entriesAt(version - 1),
+            await entriesAt(version)
+          );
+          sides = new Map(all.map((c) => [c.path, c]));
+        }
+        return sides.get(path);
+      };
+      let counted = 0;
+      let opened = 0;
+      let work = 0;
+      for (const [i, path] of paths.entries()) {
+        const spent = opened >= limit.bytes || work >= PATCH_EDIT_BUDGET;
+        if (counted >= limit.patches || (counted > 0 && spent)) {
+          return { counted, left: paths.length - i };
+        }
+        const record = await this.#patchSize(tenant, repo, at, path);
+        if (record !== undefined && recordLines(record) !== null) continue;
+        const patch = await this.#openPatch(
+          tenant,
+          repo,
+          authorization,
+          at,
+          path
+        );
+        let lines: PatchLines;
+        if (patch !== null && !patch.whole) {
+          lines = patchLines(patch, null, null);
+          opened += Buffer.byteLength(patch.text ?? '', 'utf8');
+        } else {
+          const change = await changeOf(path);
+          if (change === undefined) continue;
+          if (patch !== null) {
+            const of = { tenant, repo, read: authorization, path };
+            const before = await this.#factsOrOpen(of, change.before);
+            const after = await this.#factsOrOpen(of, change.after);
+            if (before === undefined || after === undefined) continue;
+            lines = patchLines(patch, before, after);
+          } else {
+            const built = await this.#buildPatch(
+              tenant,
+              repo,
+              authorization,
+              change
+            );
+            if (built === undefined) continue;
+            lines = built.lines;
+            // Only a diff opens the sides; facts settle the rest.
+            if (built.work > 0) {
+              opened += (built.before ?? 0) + (built.after ?? 0);
+            }
+            work += built.work;
+          }
+        }
+        const size: PatchSizeRecord = {
+          ...(record ?? { v: 1, revision: at.revision, previous: at.previous }),
+          ...lines,
+        };
+        await this.#backend.put(
+          patchSizeKey(tenant, repo, view, version, path),
+          encodeRecord(size)
+        );
+        counted += 1;
+      }
+      return { counted, left: 0 };
+    });
+  }
+
+  // The record stored beside one patch, or undefined when there is none for
+  // this version's revisions: none was stored, or the one stored is left
+  // from an earlier consent's history.
+  async #patchSize(
+    tenant: string,
+    repo: string,
+    at: PatchAt,
+    path: string
+  ): Promise<PatchSizeRecord | undefined> {
+    const record = await this.#read<PatchSizeRecord>(
+      patchSizeKey(tenant, repo, at.view, at.version, path)
+    );
+    if (record === undefined) return undefined;
+    if (record.v !== 1) unsupported('patch size version', record.v);
+    return record.revision === at.revision && record.previous === at.previous
+      ? record
+      : undefined;
+  }
+
   // Where the patches of one version of a cut-over view belong, for
-  // `patchesAt` and `patchStats`: the version must exist, and every path
-  // must be one `authorization` may read, or the call is refused with
-  // `scope_denied` before anything is read. The revisions come from the
-  // service head records.
+  // `patchesAt`, `patchStats` and `countPatchLines`: the version must
+  // exist, and every path must be one `authorization` may read, or the call
+  // is refused with `scope_denied` before anything is read. The revisions
+  // come from the service head records, which are returned with them.
   async #patchesOf(
     authorization: Authorization,
     view: string,
     version: number,
     paths: readonly string[]
-  ): Promise<{ tenant: string; repo: string; at: PatchAt }> {
+  ): Promise<{
+    tenant: string;
+    repo: string;
+    at: PatchAt;
+    records: ServiceHeadRecord[];
+  }> {
     const { tenant, repo, head } = await this.#served(authorization, view);
     this.#has(view, head, version);
     if (!Array.isArray(paths) || paths.some((p) => typeof p !== 'string')) {
@@ -1679,8 +1826,14 @@ export class Migrator {
         );
       }
     }
-    const { at } = await this.#versionAt(tenant, repo, view, head, version);
-    return { tenant, repo, at };
+    const { at, records } = await this.#versionAt(
+      tenant,
+      repo,
+      view,
+      head,
+      version
+    );
+    return { tenant, repo, at, records };
   }
 
   // Where one version of a view stands in its service history: the
@@ -2595,18 +2748,9 @@ export class Migrator {
     read: Authorization,
     change: FileChange
   ): Promise<BuiltPatch | undefined> {
-    const factsOf = async (
-      contentId: string | null
-    ): Promise<FileFacts | null | undefined> => {
-      if (contentId === null) return null;
-      const file = { path: change.path, contentId };
-      const stored = await this.#facts(tenant, repo, file);
-      if (stored !== undefined) return stored;
-      const bytes = await this.#openFile(tenant, repo, read, file);
-      return bytes === undefined ? undefined : fileFacts(bytes);
-    };
-    const before = await factsOf(change.before);
-    const after = await factsOf(change.after);
+    const of = { tenant, repo, read, path: change.path };
+    const before = await this.#factsOrOpen(of, change.before);
+    const after = await this.#factsOrOpen(of, change.after);
     if (before === undefined || after === undefined) return undefined;
     const sizes = { before: before?.size ?? null, after: after?.size ?? null };
     // The bytes of text the patch serves: none for a binary file, the
@@ -2639,6 +2783,27 @@ export class Migrator {
       bytes: served(patch),
       lines: patchLines(patch, before, after),
     };
+  }
+
+  // The facts of one side of a change: null when the file is absent on
+  // that side, and undefined when it is not sealed yet. They come from the
+  // facts record; a file uploaded before facts were recorded is opened to
+  // learn them.
+  async #factsOrOpen(
+    of: {
+      readonly tenant: string;
+      readonly repo: string;
+      readonly read: Authorization;
+      readonly path: string;
+    },
+    contentId: string | null
+  ): Promise<FileFacts | null | undefined> {
+    if (contentId === null) return null;
+    const file = { path: of.path, contentId };
+    const stored = await this.#facts(of.tenant, of.repo, file);
+    if (stored !== undefined) return stored;
+    const bytes = await this.#openFile(of.tenant, of.repo, of.read, file);
+    return bytes === undefined ? undefined : fileFacts(bytes);
   }
 
   // Opens both sides of a change within the text bounds and works out its

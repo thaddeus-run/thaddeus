@@ -466,6 +466,35 @@ export class TenantObject extends DurableObject<HubEnv> {
     return this.#read(signed, (m, a) => m.patchStats(a, view, version, paths));
   }
 
+  // Counts the lines of the changed files of `paths` that were stored
+  // without them, as a repository migrated before lines were recorded holds
+  // them, and stores each count beside its patch (Migrator.countPatchLines).
+  // One call does a bounded slice, COUNT_PATCHES files or COUNT_BYTES
+  // opened, starting at path `from`, where the slice before it ended;
+  // `left` is how many paths it did not reach. Once it is 0, `stats` is
+  // what patchStats now answers for all of `paths`, and null before that.
+  // It needs only read: every patch and file is opened as a read of it is,
+  // and what is written holds counts, in the clear as the sizes are.
+  async countLines(
+    signed: Signed,
+    view: string,
+    version: number,
+    paths: string[],
+    from: number
+  ): Promise<Outcome<{ left: number; stats: (PatchStats | null)[] | null }>> {
+    return this.#read(signed, async (m, a) => {
+      const rest = paths.slice(from);
+      const { left } = await m.countPatchLines(a, view, version, rest, {
+        patches: COUNT_PATCHES,
+        bytes: COUNT_BYTES,
+      });
+      return {
+        left,
+        stats: left > 0 ? null : await m.patchStats(a, view, version, paths),
+      };
+    });
+  }
+
   // One part of a change: the files of `version` that changed, limited to
   // exactly the paths the signed action names, each as one NDJSON line (see
   // changeLines). The lines are streamed as they are built, never returned
@@ -825,6 +854,12 @@ const PATCH_BATCH = 50;
 // The most bytes of stored patch text one patchesAt call opens, going by
 // the sizes stored with the patches.
 const BATCH_TEXT_BYTES = 16 * 1024 * 1024;
+
+// The most files one countLines call counts, and the most bytes of patch
+// text and file content it opens for them, so one call's work is bounded
+// whatever the size of the change.
+const COUNT_PATCHES = 500;
+const COUNT_BYTES = 4 * 1024 * 1024;
 
 // The most characters of patch text in one streamed chunk.
 const CHUNK_CHARS = 1024 * 1024;

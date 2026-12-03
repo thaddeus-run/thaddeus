@@ -12,9 +12,18 @@ All notable changes to Thaddeus. Format follows
   every patch with the context around each edit. The migration stores each
   patch's line counts beside its size, `Migrator.patchStats` in
   `@thaddeus.run/migrate` reads them, and `/api/changes/:org/:repo/:version`
-  answers them added up as `lines`, over the files the viewer may read. A change
-  with a patch stored before the counts were answers `lines: null`, and the page
-  shows a dash in their place.
+  answers them added up as `lines`, over the files the viewer may read.
+
+- ThadHub counts the lines of a change that was migrated before line counts were
+  stored, the first time someone opens it. Such a change answers `lines: null`;
+  its page then asks `POST /api/changes/:org/:repo/:version`, which counts a
+  bounded slice of the changed files a call with `Migrator.countPatchLines` and
+  stores each count beside its patch, until none is left. The three rows turn a
+  spinner meanwhile. A stored patch is counted from its text or from the facts
+  of its sides; a file with no stored patch gets the lines of the patch the
+  migration would build. A reader counts only the files they may read. Only
+  lines are stored, so `PatchStats.bytes` is null for a file that had no size,
+  and the parts of the change stay as they were.
 
 - ThadHub's change page shows one loading screen from the click that opens it
   until its first files are drawn. The bars, the tree and the first diff then
