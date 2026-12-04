@@ -46,3 +46,34 @@ export async function evict(dev: Dev, tenant: string): Promise<void> {
   });
   if (res.status !== 200) throw new Error(`evict answered ${res.status}`);
 }
+
+/**
+ * Runs one backend operation inside the tenant object named `tenant`
+ * through the /__test/backend hook, in workerd against the object's SQLite
+ * storage and the local R2, and returns its result.
+ */
+export async function probe(
+  dev: Dev,
+  tenant: string,
+  body: Record<string, unknown>
+): Promise<unknown> {
+  const res = await fetch(`${dev.base}/__test/backend/${tenant}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (res.status !== 200) {
+    throw new Error(`the backend hook answered ${res.status}`);
+  }
+  const out = JSON.parse(await res.text()) as {
+    ok: boolean;
+    result?: unknown;
+    error?: string;
+  };
+  if (!out.ok) throw new Error(out.error);
+  return out.result;
+}
+
+/** Text as base64, as a backend probe carries a value. */
+export const b64 = (text: string): string =>
+  Buffer.from(text).toString('base64');

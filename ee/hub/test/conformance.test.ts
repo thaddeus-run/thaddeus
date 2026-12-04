@@ -46,6 +46,7 @@ import {
 import { migrateRepo, migrateSteps } from './support/migrate';
 import { readSource, sourceRepo } from './support/source';
 import { call, codeOf, evict, type Outcome, value } from './support/trusted';
+import { meter, settled } from './support/usage';
 
 // THA-91: the trusted-host boundary, checked against a running ThadHub. The
 // service may read code for a request it authorized. These tests check who
@@ -724,6 +725,13 @@ describe('every route checks access', () => {
         status: 400,
       },
     ],
+    'trusted/$org/usage-check.ts': [
+      {
+        method: 'POST',
+        path: () => `/api/trusted/${acme}/usage-check`,
+        status: 400,
+      },
+    ],
     'versions/$org/$repo.ts': [
       { method: 'GET', path: () => `/api/versions/${acme}/web`, status: 401 },
     ],
@@ -1384,6 +1392,51 @@ describe('what the service stores', () => {
         l.startsWith('HUB_')
     );
     expect(leaked(dump, labels)).toEqual([]);
+  });
+
+  test('a usage meter holds counts per user, key and route group, and no path, file name or file text', async () => {
+    const bobId = await userIdOf(dev, 'bob@hub.test');
+    const before = await meter(dev, `user|${bobId}`, 'report');
+    // Bob reads two files inside the grant, by API and by page, and the
+    // tree that lists every file Bob may see.
+    for (const path of [
+      `/api/raw/${acme}/web/src/app.ts`,
+      `/api/raw/${acme}/web/src/big.ts`,
+      `/api/tree/${acme}/web`,
+      `/${acme}/web/tree/src/app.ts`,
+    ]) {
+      const res = await bob.fetch(path);
+      expect(res.status).toBe(200);
+      await res.arrayBuffer();
+    }
+    await settled(async () => {
+      const now = await meter(dev, `user|${bobId}`, 'report');
+      const requests = (r: typeof now) =>
+        r.rows.reduce((n, row) => n + row.requests, 0);
+      return requests(now) >= requests(before) + 4 ? now : undefined;
+    });
+    const files = ['src/app.ts', 'src/big.ts', 'secrets/prod.env', 'README.md'];
+    const needles = [
+      ...files,
+      ...files.map((f) => f.split('/').at(-1) ?? f),
+      ...Object.values(MARK),
+    ].flatMap((n) => forms(utf8(n)).map((form) => ({ n, form })));
+    for (const [name, holds] of [
+      [`org|${acmeId}`, `user:${bobId}`],
+      [`user|${bobId}`, `org:${acmeId}`],
+    ] as const) {
+      const lines = await meter<string[]>(dev, name, 'testDump');
+      const stored = utf8(lines.join('\n'));
+      console.log(
+        `[meter ${name.split('|')[0]}] ${lines.length} stored rows searched for ${needles.length} needles`
+      );
+      // The dump reads what the meter holds: the payer of Bob's reads.
+      expect(lines.some((l) => l.startsWith('transfer '))).toBe(true);
+      expect(contains(stored, utf8(holds))).toBe(true);
+      expect(
+        needles.filter(({ form }) => contains(stored, form)).map((x) => x.n)
+      ).toEqual([]);
+    }
   });
 });
 

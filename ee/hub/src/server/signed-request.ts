@@ -1,7 +1,15 @@
-import type { Proof } from '@thaddeus.run/authority';
+import {
+  type Action,
+  checkActionProof,
+  type CredentialClaims,
+  decodeCredential,
+  type Proof,
+  PROOF_SKEW_MS,
+} from '@thaddeus.run/authority';
 import { PublicIdentity, ready } from '@thaddeus.run/identity';
 
 import { HubError } from './errors';
+import { noteReceived } from './usage';
 
 // How a machine signs a request to the trusted routes. It never sends a
 // bearer secret: the credential token travels with a single-use proof from
@@ -16,6 +24,9 @@ export const PREPARE_DOMAIN = 'thaddeus.hub.prepare.v1';
 // The signature over a resolve request, which also comes before any
 // credential.
 export const RESOLVE_DOMAIN = 'thaddeus.hub.resolve.v1';
+// The signature over a storage check or recount, which `moonx
+// hub:usage-check` sends from an admin's linked key (scripts/usage-check.ts).
+export const USAGE_CHECK_DOMAIN = 'thaddeus.hub.usage-check.v1';
 export const TOKEN_HEADER = 'x-thaddeus-token';
 export const PROOF_HEADER = 'x-thaddeus-proof';
 export const SIGNATURE_HEADER = 'x-thaddeus-signature';
@@ -87,6 +98,50 @@ export function signedHeaders(request: Request): {
 }
 
 /**
+ * The claims of a signed request's credential when its caller shows it
+ * holds the credential's key, and null otherwise. The token must be signed
+ * by `service`, be for `tenant` and not be expired at `now`, and its subject
+ * must have signed the proof over exactly `action`, no longer ago than the
+ * proof window.
+ *
+ * This check must never refuse what the tenant object would accept, or a
+ * step could run charged to nobody. The tenant object checks the same times
+ * later, on a later clock. So a proof or a token dated ahead of `now` passes
+ * here: by the time the tenant object looks, it may be inside the window,
+ * and if it is not, the tenant object refuses it as stale.
+ *
+ * The Worker uses this to decide who pays for a request, and whether a
+ * transfer limit may refuse it, before the tenant object sees it. A token
+ * is not a secret, so it names a payer only with its key's signature. This
+ * spends no nonce and knows nothing of revocation: a replayed request or a
+ * revoked credential passes here, and the tenant object refuses it when it
+ * authorizes. Call `ready()` from @thaddeus.run/identity first.
+ */
+export function provenHolder(
+  signed: { token: string; action: Action; proof: Proof },
+  service: string,
+  tenant: string,
+  now: number = Date.now()
+): CredentialClaims | null {
+  let claims: CredentialClaims;
+  try {
+    claims = decodeCredential(signed.token, service);
+  } catch {
+    return null;
+  }
+  if (claims.tenant !== tenant) return null;
+  if (now >= claims.expiresAt) return null;
+  const at = (signed.proof as { timestamp?: unknown } | null)?.timestamp;
+  if (typeof at !== 'number' || now - at > PROOF_SKEW_MS) return null;
+  try {
+    checkActionProof(claims.subject, signed.token, signed.action, signed.proof);
+  } catch {
+    return null;
+  }
+  return claims;
+}
+
+/**
  * Checks a domain-tagged signature by a did:key over a request body, for the
  * requests that come before the signer holds a credential.
  */
@@ -106,7 +161,10 @@ export async function verifyBodySignature(
   }
 }
 
-/** Reads a request body, refusing one larger than `limit` bytes with 413. */
+/**
+ * Reads a request body, refusing one larger than `limit` bytes with 413.
+ * The bytes read, a refused body's too, count as the request's transfer.
+ */
 export async function boundedBody(
   request: Request,
   limit: number
@@ -127,12 +185,14 @@ export async function boundedBody(
       if (done) break;
       size += value.byteLength;
       if (size > limit) {
+        noteReceived(size);
         await reader.cancel();
         throw tooLarge();
       }
       chunks.push(value);
     }
   }
+  noteReceived(size);
   const body = new Uint8Array(size);
   let offset = 0;
   for (const chunk of chunks) {

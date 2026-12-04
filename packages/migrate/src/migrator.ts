@@ -486,7 +486,13 @@ export const PATCH_BYTES: number = 64 * 1024 * 1024;
 // A content id: the hex blake3 address of a file's bytes.
 const CONTENT_ID = /^[0-9a-f]{64}$/;
 
-const repoKey = (repo: string): string => digest('thaddeus.migrate.name', repo);
+/**
+ * The digest a repository's records are filed under, from its name: the
+ * third segment of every key under `trusted/<tenant>/` and
+ * `migrate/<tenant>/`. ThadHub's usage page names a storage count by it.
+ */
+export const repositoryKey = (repo: string): string =>
+  digest('thaddeus.migrate.name', repo);
 const fileKey = (f: FileRef): string => `${f.path}\0${f.contentId}`;
 
 // `trusted/` holds the repository in the trusted-service format: sealed
@@ -515,9 +521,9 @@ const fileKey = (f: FileRef): string => `${f.path}\0${f.contentId}`;
 //   patches/<consent>/cursor          how far building patches has got
 //   state/<seq>                       the state log
 const trustedPrefix = (tenant: string, repo: string): string =>
-  `trusted/${tenant}/${repoKey(repo)}/`;
+  `trusted/${tenant}/${repositoryKey(repo)}/`;
 const migratePrefix = (tenant: string, repo: string): string =>
-  `migrate/${tenant}/${repoKey(repo)}/`;
+  `migrate/${tenant}/${repositoryKey(repo)}/`;
 const contentKey = (tenant: string, repo: string, f: FileRef): string =>
   `${trustedPrefix(tenant, repo)}content/${digest('thaddeus.migrate.path', f.path)}/${f.contentId}`;
 const factsKey = (tenant: string, repo: string, f: FileRef): string =>

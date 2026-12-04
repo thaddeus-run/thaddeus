@@ -17,6 +17,7 @@ import {
   type Viewer,
 } from './repo';
 import { listWebSessions, webSession } from './session';
+import { myUsage, orgUsage } from './usage-pages';
 import { loadWhy } from './why';
 
 // Server functions the pages call. Each runs in the Worker, inside the
@@ -81,6 +82,33 @@ export const getOrgSettings = createServerFn({ method: 'GET' })
     )
   );
 
+/**
+ * An organization's storage, transfer and requests, for its admins; anyone
+ * else gets a 404.
+ */
+export const getOrgUsage = createServerFn({ method: 'GET' })
+  .validator((org: string) => org)
+  .handler(async ({ data: org }) =>
+    asPage(
+      (signedIn) => orgUsage(signedIn.user.id, org),
+      (handle) =>
+        redirect({
+          to: '/$org/settings/usage',
+          params: { org: handle },
+          ...MOVED,
+        })
+    )
+  );
+
+/** The signed-in user's own transfer, against their limit. */
+export const getMyUsage = createServerFn({ method: 'GET' }).handler(
+  async () => {
+    const found = await webSession();
+    if (found === null) throw notFound();
+    return myUsage(found.user.id);
+  }
+);
+
 /** The live link request behind a user code, for the approve page. */
 export const getPendingLink = createServerFn({ method: 'GET' })
   .validator((code: string) => code)
@@ -119,14 +147,16 @@ async function asPage<T>(
   }
 }
 
-// Runs the loader of a page that reads a repository, for whoever asks. A
-// public repository answers a visitor with no session. For anything else
-// that visitor is sent to sign in, as every page sent them before a
-// repository could be public, so a private repository and a missing one
-// look the same from outside. The shared 404 becomes the not-found page,
-// and a member whose organization left the handle gets the redirect `moved`
-// builds.
+// Runs the loader of a page that reads a repository of the organization
+// `org`, for whoever asks. A public repository answers a visitor with no
+// session. For anything else that visitor is sent to sign in, as every page
+// sent them before a repository could be public, so a private repository
+// and a missing one look the same from outside. The shared 404 becomes the
+// not-found page, and a member whose organization left the handle gets the
+// redirect `moved` builds. A signed-in reader over a transfer limit goes
+// to /limit, which names the limit and when it eases.
 async function asReader<T>(
+  org: string,
   run: (viewer: Viewer) => Promise<T>,
   moved: (handle: string) => AnyRedirect
 ): Promise<T> {
@@ -136,6 +166,20 @@ async function asReader<T>(
   } catch (error) {
     if (error instanceof OrgMoved) throw moved(error.handle);
     if (error instanceof HubError && error.status === 404) throw notFound();
+    if (
+      viewer !== null &&
+      error instanceof HubError &&
+      (error.code === 'transfer_limit' || error.code === 'user_transfer_limit')
+    ) {
+      throw redirect({
+        to: '/limit',
+        search: {
+          which: error.code === 'transfer_limit' ? 'organization' : 'user',
+          retry: error.retryAfter ?? 0,
+          org,
+        },
+      });
+    }
     // A visitor who must sign in, or who is over the request limit: signing
     // in lifts that limit too. The web API answers them 401 and 429.
     if (
@@ -163,6 +207,7 @@ export const getTreePage = createServerFn({ method: 'GET' })
   )
   .handler(async ({ data }) =>
     asReader(
+      data.org,
       async (viewer) => {
         const open = await openRepo(viewer, data.org, data.repo);
         const tree = await listTree(open, pinnedVersion(data.at));
@@ -217,6 +262,7 @@ export const getVersions = createServerFn({ method: 'GET' })
   .validator((input: { org: string; repo: string }) => input)
   .handler(async ({ data }) =>
     asReader(
+      data.org,
       async (viewer) => {
         const open = await openRepo(viewer, data.org, data.repo);
         return { public: open.public, versions: await listVersions(open) };
@@ -238,6 +284,7 @@ export const getChange = createServerFn({ method: 'GET' })
   .validator((input: { org: string; repo: string; version: string }) => input)
   .handler(async ({ data }) =>
     asReader(
+      data.org,
       async (viewer) => {
         const open = await openRepo(viewer, data.org, data.repo);
         return {
@@ -263,6 +310,7 @@ export const getWhy = createServerFn({ method: 'GET' })
   .validator((input: { org: string; repo: string; version: string }) => input)
   .handler(async ({ data }) =>
     asReader(
+      data.org,
       async (viewer) => {
         const open = await openRepo(viewer, data.org, data.repo);
         return {

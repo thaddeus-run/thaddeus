@@ -38,6 +38,10 @@ test('test hooks are absent without HUB_TEST_HOOKS', async () => {
       { method: 'POST' }
     );
     expect(seed.status).toBe(404);
+    const meter = await fetch(`${plain.base}/__test/meter/org%7Cacme/report`, {
+      method: 'POST',
+    });
+    expect(meter.status).toBe(404);
   } finally {
     await plain.stop();
   }

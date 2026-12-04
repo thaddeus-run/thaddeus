@@ -6,6 +6,15 @@ import type { HubEnv } from '../env';
 export const PUT_LIMIT = 16 * 1024 * 1024;
 
 /**
+ * The `sql.databaseSize` at which a tenant object refuses every writing
+ * migration step, whatever the organization's storage limit. Cloudflare
+ * caps a SQLite Durable Object at 10 GB; the 2 GB left are for the audit
+ * records and nonces reads write, so reads keep working. No setting raises
+ * it.
+ */
+export const STORAGE_CEILING = 8_000_000_000;
+
+/**
  * The most bytes of one upload body, or of an evidence part that holds one
  * record: a file of PUT_LIMIT or its encrypted object, or a batch the
  * migrator bounds at BATCH_BYTES, with room for the header.

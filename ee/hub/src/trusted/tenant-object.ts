@@ -45,10 +45,31 @@ import { decodeRecord } from '@thaddeus.run/store';
 import { DurableObject } from 'cloudflare:workers';
 
 import type { HubEnv } from '../env';
-import { type Outcome, PUT_LIMIT, type Signed, TrustedError } from './client';
-import { DurableBackend } from './durable-backend';
+import { formatBytes } from '../lib/bytes';
+import { MAILBOX } from '../server/email';
+import {
+  type Outcome,
+  PUT_LIMIT,
+  type Signed,
+  STORAGE_CEILING,
+  TrustedError,
+} from './client';
+import {
+  type BucketCheck,
+  DurableBackend,
+  type RowsCheck,
+  type StorageUsage,
+} from './durable-backend';
 import { rootKey, serviceSigner } from './keys';
 import { SEED_SIDE_LINES, seededSides, seedFiles } from './seeded';
+import {
+  dateOf,
+  nextRun,
+  organizationExists,
+  pruneDays,
+  withDatabase,
+  writeStorageDay,
+} from './usage-days';
 
 // One request to the backend, sent by the /__test/backend hook. Values travel
 // as base64, or as `fill` to have the object generate `size` bytes itself so
@@ -67,7 +88,8 @@ export interface BackendProbe {
     | 'find'
     | 'objects'
     | 'watchReads'
-    | 'reads';
+    | 'reads'
+    | 'indexes';
   readonly key?: string;
   readonly value?: string;
   readonly fill?: { readonly size: number; readonly seed: number };
@@ -81,6 +103,25 @@ export interface BackendProbe {
     readonly now: number;
     readonly capacity: number;
   };
+}
+
+/**
+ * One call of the storage check: which pass, and where it goes on from (null
+ * for the first slice). The rows pass comes first, then the bucket's.
+ */
+export interface CheckStep {
+  readonly phase: 'rows' | 'bucket';
+  readonly cursor: string | null;
+}
+
+/**
+ * What one call of the storage check answers: the counted totals as they
+ * are now, beside one slice of the pass it was asked for.
+ */
+export interface CheckSlice {
+  readonly counted: { sized: boolean; bytes: number; records: number };
+  readonly rows?: RowsCheck;
+  readonly bucket?: BucketCheck;
 }
 
 interface Service {
@@ -151,6 +192,9 @@ export class TenantObject extends DurableObject<HubEnv> {
   // A method the /__test/ fail hook makes throw once, to test recovery,
   // after letting `after` calls of it through.
   #failNext: { method: string; after: number } | undefined;
+  // Replaces STORAGE_CEILING while the /__test/ ceiling hook sets it, so a
+  // test can reach the ceiling without storing gigabytes.
+  #ceiling: number | undefined;
 
   constructor(ctx: DurableObjectState, env: HubEnv) {
     super(ctx, env);
@@ -184,12 +228,107 @@ export class TenantObject extends DurableObject<HubEnv> {
         testHooks: env.HUB_TEST_HOOKS === '1',
       });
       this.#service = { backend, authority, custody, migrator };
+      // An organization from before the storage count sizes its rows in the
+      // alarm, a slice at a time (see alarm). Otherwise the alarm copies the
+      // day's counts to Postgres; it is armed here, where the object has its
+      // name, so the alarm has it too.
+      if (!backend.usage().sized && !backend.sizingIsManual()) {
+        await ctx.storage.setAlarm(Date.now());
+      } else if ((await ctx.storage.getAlarm()) === null) {
+        await ctx.storage.setAlarm(nextRun(name, Date.now()));
+      }
     });
+  }
+
+  /**
+   * While rows written before the storage count are unsized, sizes one
+   * slice of them and arms itself again a second later until every row is
+   * counted; until then the totals are too low, and the writing steps wait.
+   * Once sized, and in the run that finishes the sizing, copies today's
+   * storage per scope to Postgres, deletes the organization's daily rows
+   * older than 400 days, and arms the next daily run, in the hour after the
+   * next 00:00 UTC.
+   */
+  override async alarm(): Promise<void> {
+    // Should an alarm wake this object without its name, there is no
+    // tenant to size or copy, and an alarm armed from here would have no
+    // name either; the next request, which carries the name, arms it.
+    if (this.#tenant === '') return;
+    const backend = this.#svc().backend;
+    if (!backend.usage().sized) {
+      if (backend.sizingIsManual()) return;
+      if (!(await backend.sizeSlice())) {
+        await this.ctx.storage.setAlarm(Date.now() + 1000);
+        return;
+      }
+    }
+    await this.#copyDay();
+    await this.ctx.storage.setAlarm(nextRun(this.#tenant, Date.now()));
+  }
+
+  // Today's storage per scope into Postgres, on one connection. The mailbox
+  // object and a tenant whose organization has no row write nothing. A
+  // failure is logged, not thrown, so Cloudflare does not retry the alarm
+  // over and over; that day's row is then missing.
+  async #copyDay(): Promise<void> {
+    if (this.#tenant === MAILBOX) return;
+    const orgId = this.#tenant;
+    const today = Math.floor(Date.now() / 86_400_000);
+    const { scopes } = this.#svc().backend.usage();
+    try {
+      await withDatabase(this.env, async (sql) => {
+        if (!(await organizationExists(sql, orgId))) return;
+        await writeStorageDay(sql, orgId, dateOf(today), scopes);
+        await pruneDays(sql, orgId, today);
+      });
+    } catch (error) {
+      console.error(`the daily storage copy of ${orgId} failed`, error);
+    }
   }
 
   /** The service DID that signs this tenant's credentials. */
   async did(): Promise<string> {
     return this.#svc().authority.did;
+  }
+
+  /**
+   * What this organization stores, in total and per repository, and
+   * `databaseSize`, the bytes of the object's SQLite storage that
+   * Cloudflare's per-object cap applies to. The usage page and the limit
+   * checks read it.
+   */
+  async storageUsage(): Promise<StorageUsage & { databaseSize: number }> {
+    return {
+      ...this.#svc().backend.usage(),
+      databaseSize: this.ctx.storage.sql.databaseSize,
+    };
+  }
+
+  /**
+   * One slice of the storage check (spec section 10): the counted totals
+   * beside what the rows hold or what R2 holds under this tenant's prefix.
+   * It changes nothing. `moonx hub:usage-check` calls it slice by slice
+   * through a signed route that has checked the caller is an admin.
+   */
+  async storageCheck(step: CheckStep): Promise<CheckSlice> {
+    const backend = this.#svc().backend;
+    const { sized, bytes, records } = backend.usage();
+    const counted = { sized, bytes, records };
+    return step.phase === 'rows'
+      ? { counted, rows: backend.checkRows(step.cursor) }
+      : { counted, bucket: await backend.checkBucket(step.cursor) };
+  }
+
+  /**
+   * Clears the storage totals and sizes every row again from its stored
+   * size, in the alarm, a slice at a time (DurableBackend.recount). The
+   * repair for a count that drifted. While it runs, the writing steps
+   * answer usage_sizing and reads go on. The signed route has checked the
+   * caller is an admin.
+   */
+  async storageRecount(): Promise<void> {
+    this.#svc().backend.recount();
+    await this.ctx.storage.setAlarm(Date.now());
   }
 
   /** Creates this tenant with its first policy, version 0. */
@@ -264,16 +403,38 @@ export class TenantObject extends DurableObject<HubEnv> {
     });
   }
 
+  /**
+   * Whether this organization may store more, checked as a writing step
+   * checks it (see #gate), for prepare, which reserves a repository before
+   * any credential exists. The route has already checked that the caller
+   * is an admin.
+   */
+  async storageGate(limit: number): Promise<Outcome<null>> {
+    return this.#run(async () => {
+      await this.#gate(limit);
+      return null;
+    });
+  }
+
   // Migration, step by step, each under its own signed authorization. The
   // routes check that the action names the step's scope over the whole
   // repository; the authority checks the signature, the credential and the
-  // current policy; the migrator checks the consent and the evidence.
+  // current policy; the migrator checks the consent and the evidence. The
+  // steps that store a repository's data (open, evidence, upload and
+  // patches) also take the organization's storage limit, in bytes, and are
+  // refused at it (see #gate).
 
   async migrateOpen(
     signed: Signed,
-    consent: string
+    consent: string,
+    storageLimit: number
   ): Promise<Outcome<EvidenceProgress>> {
-    return this.#step(signed, 'open', (m, a) => m.openEvidence(a, consent));
+    return this.#step(
+      signed,
+      'open',
+      (m, a) => m.openEvidence(a, consent),
+      storageLimit
+    );
   }
 
   // The evidence and upload bodies arrive as byte streams and are read here,
@@ -281,10 +442,14 @@ export class TenantObject extends DurableObject<HubEnv> {
   // (see unframe).
   async migrateEvidence(
     signed: Signed,
-    body: ReadableStream<Uint8Array>
+    body: ReadableStream<Uint8Array>,
+    storageLimit: number
   ): Promise<Outcome<EvidenceProgress>> {
-    return this.#step(signed, 'evidence', async (m, a) =>
-      m.addEvidence(a, evidenceOf(await readStream(body)))
+    return this.#step(
+      signed,
+      'evidence',
+      async (m, a) => m.addEvidence(a, evidenceOf(await readStream(body))),
+      storageLimit
     );
   }
 
@@ -309,10 +474,14 @@ export class TenantObject extends DurableObject<HubEnv> {
   // before the migrator sees the batch.
   async migrateUpload(
     signed: Signed,
-    body: ReadableStream<Uint8Array>
+    body: ReadableStream<Uint8Array>,
+    storageLimit: number
   ): Promise<Outcome<{ stored: number; present: number }>> {
-    return this.#step(signed, 'upload', async (m, a) =>
-      m.putMany(a, uploadFiles(await readStream(body)))
+    return this.#step(
+      signed,
+      'upload',
+      async (m, a) => m.putMany(a, uploadFiles(await readStream(body))),
+      storageLimit
     );
   }
 
@@ -323,28 +492,34 @@ export class TenantObject extends DurableObject<HubEnv> {
   async migratePatches(
     signed: Signed,
     read: ReadProof,
-    limit: number
+    limit: number,
+    storageLimit: number
   ): Promise<Outcome<PatchProgress>> {
-    return this.#step(signed, 'patches', async (m, edit) => {
-      const action = read?.action;
-      if (
-        action?.scope !== 'read' ||
-        action.tenant !== signed.action.tenant ||
-        action.repo !== signed.action.repo ||
-        !isWhole(action)
-      ) {
-        throw new AuthorityError(
-          'scope_denied',
-          'patches needs a read proof over the whole repository'
-        );
-      }
-      const reader = await this.#authorize({
-        token: signed.token,
-        action,
-        proof: read.proof,
-      });
-      return m.patches(reader, edit, limit);
-    });
+    return this.#step(
+      signed,
+      'patches',
+      async (m, edit) => {
+        const action = read?.action;
+        if (
+          action?.scope !== 'read' ||
+          action.tenant !== signed.action.tenant ||
+          action.repo !== signed.action.repo ||
+          !isWhole(action)
+        ) {
+          throw new AuthorityError(
+            'scope_denied',
+            'patches needs a read proof over the whole repository'
+          );
+        }
+        const reader = await this.#authorize({
+          token: signed.token,
+          action,
+          proof: read.proof,
+        });
+        return m.patches(reader, edit, limit);
+      },
+      storageLimit
+    );
   }
 
   async migrateVerify(
@@ -538,10 +713,14 @@ export class TenantObject extends DurableObject<HubEnv> {
     });
   }
 
+  // One migration step: checks its scope and authorizes it, then, for a
+  // step given `storageLimit`, checks the organization may store more, so a
+  // caller without a credential learns nothing about its storage.
   async #step<T>(
     signed: Signed,
     step: string,
-    run: (migrator: Migrator, authorization: Authorization) => Promise<T>
+    run: (migrator: Migrator, authorization: Authorization) => Promise<T>,
+    storageLimit?: number
   ): Promise<Outcome<T>> {
     return this.#run(async () => {
       const scope = STEP_SCOPE[step];
@@ -552,8 +731,55 @@ export class TenantObject extends DurableObject<HubEnv> {
           `${step} needs ${String(scope)} over the whole repository`
         );
       }
-      return run(this.#svc().migrator, await this.#authorize(signed));
+      const authorization = await this.#authorize(signed);
+      if (storageLimit !== undefined) await this.#gate(storageLimit);
+      return run(this.#svc().migrator, authorization);
     });
+  }
+
+  /**
+   * Refuses a step that would store more, in this order: while rows written
+   * before the storage count are still being sized, since the totals are
+   * too low then (usage_sizing); once the object's SQLite storage reaches
+   * the fixed ceiling, whatever the limit (storage_full); once the
+   * organization stores `limit` bytes or more (storage_limit). A step that
+   * starts under the limit finishes, so one step's writes can pass it.
+   * The refusals say what a rollback frees: it deletes a repository's
+   * sealed files, revisions and patches and keeps the evidence, which
+   * holds most of its bytes (Migrator.rollback).
+   */
+  async #gate(limit: number): Promise<void> {
+    const backend = this.#svc().backend;
+    const usage = backend.usage();
+    if (!usage.sized) {
+      // The alarm sizes the rows. Should it have stopped, as after an
+      // alarm that failed every retry, or wait for its next daily run,
+      // this starts it again now.
+      const armed = await this.ctx.storage.getAlarm();
+      if (
+        !backend.sizingIsManual() &&
+        (armed === null || armed > Date.now() + 1000)
+      ) {
+        await this.ctx.storage.setAlarm(Date.now());
+      }
+      throw new TrustedError(
+        'usage_sizing',
+        'ThadHub is still counting what this organization stores; try again in a few seconds'
+      );
+    }
+    const ceiling = this.#ceiling ?? STORAGE_CEILING;
+    if (this.ctx.storage.sql.databaseSize >= ceiling) {
+      throw new TrustedError(
+        'storage_full',
+        "this organization holds as much as ThadHub can store for one organization. A rollback frees only a repository's sealed files and patches, not its evidence"
+      );
+    }
+    if (usage.bytes >= limit) {
+      throw new TrustedError(
+        'storage_limit',
+        `this organization has reached its storage limit of ${formatBytes(limit)}; ask for a higher limit. A rollback frees only a repository's sealed files and patches, not its evidence`
+      );
+    }
   }
 
   async #read<T>(
@@ -648,6 +874,20 @@ export class TenantObject extends DurableObject<HubEnv> {
     throw new Error(`${method} failed on purpose`);
   }
 
+  // Test hook: sets the fixed ceiling to `bytes` of SQLite storage in place
+  // of STORAGE_CEILING, or puts it back with null. It lasts until the object
+  // is evicted.
+  async testCeiling(bytes: number | null): Promise<void> {
+    this.#ceiling = bytes ?? undefined;
+  }
+
+  // Test hook: runs the alarm now, as Cloudflare would, and answers when
+  // the next one is armed.
+  async testAlarm(): Promise<{ next: number | null }> {
+    await this.alarm();
+    return { next: await this.ctx.storage.getAlarm() };
+  }
+
   // Test hook: moves this object's clock, for expiry checks.
   async testClock(offsetMs: number): Promise<void> {
     this.#clockOffset = offsetMs;
@@ -657,6 +897,50 @@ export class TenantObject extends DurableObject<HubEnv> {
   // from storage, as after Cloudflare evicts an idle object.
   async testEvict(): Promise<void> {
     this.ctx.abort('evicted by a test');
+  }
+
+  // Test hook: puts the object in the state of one written before the
+  // storage count (DurableBackend.testUnsize). Unless `manual`, the alarm
+  // sizes it again from a second from now, as when such an object opens;
+  // the delay lets a test see it unsized first.
+  async testUnsize(manual: boolean): Promise<void> {
+    this.#svc().backend.testUnsize(manual);
+    if (!manual) await this.ctx.storage.setAlarm(Date.now() + 1000);
+  }
+
+  // Test hook: a recount (storageRecount). With `manual`, the alarm leaves
+  // the scan alone, so a test sees the recount under way and drives it a
+  // slice at a time.
+  async testRecount(manual: boolean): Promise<void> {
+    if (!manual) return this.storageRecount();
+    const backend = this.#svc().backend;
+    backend.recount();
+    backend.testHoldSizing();
+  }
+
+  // Test hook: deletes one row as a Worker from before the storage count
+  // would (DurableBackend.testDropOne). The hook then evicts the object, so
+  // it opens again as after a rollback and a new deploy.
+  async testDropOne(key: string): Promise<void> {
+    await this.#svc().backend.testDropOne(key);
+  }
+
+  // Test hook: one slice of the sizing scan, of at most `maxRows` rows.
+  // Answers whether sizing is done.
+  async testSizeSlice(maxRows: number): Promise<boolean> {
+    return this.#svc().backend.sizeSlice(maxRows);
+  }
+
+  // Test hook: writes one row as a Worker from before the storage count
+  // would (DurableBackend.testUnsizeOne). The hook then evicts the object in
+  // a call of its own, since an abort in this one could drop the write
+  // before it is stored, so the object opens again as after a rollback and
+  // a new deploy.
+  async testUnsizeOne(key: string, value?: string): Promise<void> {
+    await this.#svc().backend.testUnsizeOne(
+      key,
+      value === undefined ? undefined : new TextEncoder().encode(value)
+    );
   }
 
   #svc(): Service {
@@ -748,6 +1032,14 @@ export class TenantObject extends DurableObject<HubEnv> {
         });
         return { r2: row?.r2 ?? null, r2Objects: objects.objects.length };
       }
+      // The names of the kv table's indexes.
+      case 'indexes':
+        return this.ctx.storage.sql
+          .exec<{ name: string }>(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'kv' ORDER BY name"
+          )
+          .toArray()
+          .map((r) => r.name);
       case 'find':
         return this.#find(
           (probe.needles ?? []).map((n) =>

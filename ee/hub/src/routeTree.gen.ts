@@ -13,6 +13,7 @@ import { Route as AppRouteImport } from './routes/_app'
 import { Route as OpenRouteImport } from './routes/_open'
 import { Route as SignInRouteImport } from './routes/sign-in'
 import { Route as AppIndexRouteImport } from './routes/_app/index'
+import { Route as AppLimitRouteImport } from './routes/_app/limit'
 import { Route as AppLinkRouteImport } from './routes/_app/link'
 import { Route as AppNewRouteImport } from './routes/_app/new'
 import { Route as ApiHealthRouteImport } from './routes/api/health'
@@ -20,6 +21,7 @@ import { Route as ApiLogoutRouteImport } from './routes/api/logout'
 import { Route as ApiMeRouteImport } from './routes/api/me'
 import { Route as AppSettingsKeysRouteImport } from './routes/_app/settings/keys'
 import { Route as AppSettingsSessionsRouteImport } from './routes/_app/settings/sessions'
+import { Route as AppSettingsUsageRouteImport } from './routes/_app/settings/usage'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
 import { Route as ApiKeysIndexRouteImport } from './routes/api/keys/index'
 import { Route as ApiOrgsIndexRouteImport } from './routes/api/orgs/index'
@@ -27,6 +29,7 @@ import { Route as ApiSessionsIndexRouteImport } from './routes/api/sessions/inde
 import { Route as AppOrgRepoSettingsRouteImport } from './routes/_app/$org/$repo/settings'
 import { Route as AppOrgSettingsGeneralRouteImport } from './routes/_app/$org/settings/general'
 import { Route as AppOrgSettingsMembersRouteImport } from './routes/_app/$org/settings/members'
+import { Route as AppOrgSettingsUsageRouteImport } from './routes/_app/$org/settings/usage'
 import { Route as OpenOrgRepoIndexRouteImport } from './routes/_open/$org/$repo/index'
 import { Route as ApiHubLinkApproveRouteImport } from './routes/api/hub/link/approve'
 import { Route as ApiHubLinkCompleteRouteImport } from './routes/api/hub/link/complete'
@@ -38,6 +41,7 @@ import { Route as ApiSessionsIdRevokeRouteImport } from './routes/api/sessions/$
 import { Route as ApiTreeOrgRepoRouteImport } from './routes/api/tree/$org/$repo'
 import { Route as ApiTrustedOrgIssueRouteImport } from './routes/api/trusted/$org/issue'
 import { Route as ApiTrustedOrgResolveRouteImport } from './routes/api/trusted/$org/resolve'
+import { Route as ApiTrustedOrgUsageCheckRouteImport } from './routes/api/trusted/$org/usage-check'
 import { Route as ApiVersionsOrgRepoRouteImport } from './routes/api/versions/$org/$repo'
 import { Route as OpenOrgRepoChangesIndexRouteImport } from './routes/_open/$org/$repo/changes.index'
 import { Route as OpenOrgRepoChangesVersionRouteImport } from './routes/_open/$org/$repo/changes.$version'
@@ -66,6 +70,11 @@ const SignInRoute = SignInRouteImport.update({
 const AppIndexRoute = AppIndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppLimitRoute = AppLimitRouteImport.update({
+  id: '/limit',
+  path: '/limit',
   getParentRoute: () => AppRoute,
 } as any)
 const AppLinkRoute = AppLinkRouteImport.update({
@@ -103,6 +112,11 @@ const AppSettingsSessionsRoute = AppSettingsSessionsRouteImport.update({
   path: '/settings/sessions',
   getParentRoute: () => AppRoute,
 } as any)
+const AppSettingsUsageRoute = AppSettingsUsageRouteImport.update({
+  id: '/settings/usage',
+  path: '/settings/usage',
+  getParentRoute: () => AppRoute,
+} as any)
 const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
   id: '/api/auth/$',
   path: '/api/auth/$',
@@ -136,6 +150,11 @@ const AppOrgSettingsGeneralRoute = AppOrgSettingsGeneralRouteImport.update({
 const AppOrgSettingsMembersRoute = AppOrgSettingsMembersRouteImport.update({
   id: '/$org/settings/members',
   path: '/$org/settings/members',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppOrgSettingsUsageRoute = AppOrgSettingsUsageRouteImport.update({
+  id: '/$org/settings/usage',
+  path: '/$org/settings/usage',
   getParentRoute: () => AppRoute,
 } as any)
 const OpenOrgRepoIndexRoute = OpenOrgRepoIndexRouteImport.update({
@@ -191,6 +210,11 @@ const ApiTrustedOrgIssueRoute = ApiTrustedOrgIssueRouteImport.update({
 const ApiTrustedOrgResolveRoute = ApiTrustedOrgResolveRouteImport.update({
   id: '/api/trusted/$org/resolve',
   path: '/api/trusted/$org/resolve',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiTrustedOrgUsageCheckRoute = ApiTrustedOrgUsageCheckRouteImport.update({
+  id: '/api/trusted/$org/usage-check',
+  path: '/api/trusted/$org/usage-check',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiVersionsOrgRepoRoute = ApiVersionsOrgRepoRouteImport.update({
@@ -257,6 +281,7 @@ const ApiTrustedOrgRepoMigrateStepRoute =
 export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
   '/sign-in': typeof SignInRoute
+  '/limit': typeof AppLimitRoute
   '/link': typeof AppLinkRoute
   '/new': typeof AppNewRoute
   '/api/health': typeof ApiHealthRoute
@@ -264,6 +289,7 @@ export interface FileRoutesByFullPath {
   '/api/me': typeof ApiMeRoute
   '/settings/keys': typeof AppSettingsKeysRoute
   '/settings/sessions': typeof AppSettingsSessionsRoute
+  '/settings/usage': typeof AppSettingsUsageRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/keys/': typeof ApiKeysIndexRoute
   '/api/orgs/': typeof ApiOrgsIndexRoute
@@ -271,6 +297,7 @@ export interface FileRoutesByFullPath {
   '/$org/$repo/settings': typeof AppOrgRepoSettingsRoute
   '/$org/settings/general': typeof AppOrgSettingsGeneralRoute
   '/$org/settings/members': typeof AppOrgSettingsMembersRoute
+  '/$org/settings/usage': typeof AppOrgSettingsUsageRoute
   '/api/hub/link/approve': typeof ApiHubLinkApproveRoute
   '/api/hub/link/complete': typeof ApiHubLinkCompleteRoute
   '/api/hub/link/start': typeof ApiHubLinkStartRoute
@@ -281,6 +308,7 @@ export interface FileRoutesByFullPath {
   '/api/tree/$org/$repo': typeof ApiTreeOrgRepoRoute
   '/api/trusted/$org/issue': typeof ApiTrustedOrgIssueRoute
   '/api/trusted/$org/resolve': typeof ApiTrustedOrgResolveRoute
+  '/api/trusted/$org/usage-check': typeof ApiTrustedOrgUsageCheckRoute
   '/api/versions/$org/$repo': typeof ApiVersionsOrgRepoRoute
   '/$org/$repo/': typeof OpenOrgRepoIndexRoute
   '/$org/$repo/changes/$version': typeof OpenOrgRepoChangesVersionRoute
@@ -297,6 +325,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof AppIndexRoute
   '/sign-in': typeof SignInRoute
+  '/limit': typeof AppLimitRoute
   '/link': typeof AppLinkRoute
   '/new': typeof AppNewRoute
   '/api/health': typeof ApiHealthRoute
@@ -304,6 +333,7 @@ export interface FileRoutesByTo {
   '/api/me': typeof ApiMeRoute
   '/settings/keys': typeof AppSettingsKeysRoute
   '/settings/sessions': typeof AppSettingsSessionsRoute
+  '/settings/usage': typeof AppSettingsUsageRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/keys': typeof ApiKeysIndexRoute
   '/api/orgs': typeof ApiOrgsIndexRoute
@@ -311,6 +341,7 @@ export interface FileRoutesByTo {
   '/$org/$repo/settings': typeof AppOrgRepoSettingsRoute
   '/$org/settings/general': typeof AppOrgSettingsGeneralRoute
   '/$org/settings/members': typeof AppOrgSettingsMembersRoute
+  '/$org/settings/usage': typeof AppOrgSettingsUsageRoute
   '/api/hub/link/approve': typeof ApiHubLinkApproveRoute
   '/api/hub/link/complete': typeof ApiHubLinkCompleteRoute
   '/api/hub/link/start': typeof ApiHubLinkStartRoute
@@ -321,6 +352,7 @@ export interface FileRoutesByTo {
   '/api/tree/$org/$repo': typeof ApiTreeOrgRepoRoute
   '/api/trusted/$org/issue': typeof ApiTrustedOrgIssueRoute
   '/api/trusted/$org/resolve': typeof ApiTrustedOrgResolveRoute
+  '/api/trusted/$org/usage-check': typeof ApiTrustedOrgUsageCheckRoute
   '/api/versions/$org/$repo': typeof ApiVersionsOrgRepoRoute
   '/$org/$repo': typeof OpenOrgRepoIndexRoute
   '/$org/$repo/changes/$version': typeof OpenOrgRepoChangesVersionRoute
@@ -339,6 +371,7 @@ export interface FileRoutesById {
   '/_app': typeof AppRouteWithChildren
   '/_open': typeof OpenRouteWithChildren
   '/sign-in': typeof SignInRoute
+  '/_app/limit': typeof AppLimitRoute
   '/_app/link': typeof AppLinkRoute
   '/_app/new': typeof AppNewRoute
   '/api/health': typeof ApiHealthRoute
@@ -347,6 +380,7 @@ export interface FileRoutesById {
   '/_app/': typeof AppIndexRoute
   '/_app/settings/keys': typeof AppSettingsKeysRoute
   '/_app/settings/sessions': typeof AppSettingsSessionsRoute
+  '/_app/settings/usage': typeof AppSettingsUsageRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/keys/': typeof ApiKeysIndexRoute
   '/api/orgs/': typeof ApiOrgsIndexRoute
@@ -354,6 +388,7 @@ export interface FileRoutesById {
   '/_app/$org/$repo/settings': typeof AppOrgRepoSettingsRoute
   '/_app/$org/settings/general': typeof AppOrgSettingsGeneralRoute
   '/_app/$org/settings/members': typeof AppOrgSettingsMembersRoute
+  '/_app/$org/settings/usage': typeof AppOrgSettingsUsageRoute
   '/api/hub/link/approve': typeof ApiHubLinkApproveRoute
   '/api/hub/link/complete': typeof ApiHubLinkCompleteRoute
   '/api/hub/link/start': typeof ApiHubLinkStartRoute
@@ -364,6 +399,7 @@ export interface FileRoutesById {
   '/api/tree/$org/$repo': typeof ApiTreeOrgRepoRoute
   '/api/trusted/$org/issue': typeof ApiTrustedOrgIssueRoute
   '/api/trusted/$org/resolve': typeof ApiTrustedOrgResolveRoute
+  '/api/trusted/$org/usage-check': typeof ApiTrustedOrgUsageCheckRoute
   '/api/versions/$org/$repo': typeof ApiVersionsOrgRepoRoute
   '/_open/$org/$repo/': typeof OpenOrgRepoIndexRoute
   '/_open/$org/$repo/changes/$version': typeof OpenOrgRepoChangesVersionRoute
@@ -382,6 +418,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/sign-in'
+    | '/limit'
     | '/link'
     | '/new'
     | '/api/health'
@@ -389,6 +426,7 @@ export interface FileRouteTypes {
     | '/api/me'
     | '/settings/keys'
     | '/settings/sessions'
+    | '/settings/usage'
     | '/api/auth/$'
     | '/api/keys/'
     | '/api/orgs/'
@@ -396,6 +434,7 @@ export interface FileRouteTypes {
     | '/$org/$repo/settings'
     | '/$org/settings/general'
     | '/$org/settings/members'
+    | '/$org/settings/usage'
     | '/api/hub/link/approve'
     | '/api/hub/link/complete'
     | '/api/hub/link/start'
@@ -406,6 +445,7 @@ export interface FileRouteTypes {
     | '/api/tree/$org/$repo'
     | '/api/trusted/$org/issue'
     | '/api/trusted/$org/resolve'
+    | '/api/trusted/$org/usage-check'
     | '/api/versions/$org/$repo'
     | '/$org/$repo/'
     | '/$org/$repo/changes/$version'
@@ -422,6 +462,7 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/sign-in'
+    | '/limit'
     | '/link'
     | '/new'
     | '/api/health'
@@ -429,6 +470,7 @@ export interface FileRouteTypes {
     | '/api/me'
     | '/settings/keys'
     | '/settings/sessions'
+    | '/settings/usage'
     | '/api/auth/$'
     | '/api/keys'
     | '/api/orgs'
@@ -436,6 +478,7 @@ export interface FileRouteTypes {
     | '/$org/$repo/settings'
     | '/$org/settings/general'
     | '/$org/settings/members'
+    | '/$org/settings/usage'
     | '/api/hub/link/approve'
     | '/api/hub/link/complete'
     | '/api/hub/link/start'
@@ -446,6 +489,7 @@ export interface FileRouteTypes {
     | '/api/tree/$org/$repo'
     | '/api/trusted/$org/issue'
     | '/api/trusted/$org/resolve'
+    | '/api/trusted/$org/usage-check'
     | '/api/versions/$org/$repo'
     | '/$org/$repo'
     | '/$org/$repo/changes/$version'
@@ -463,6 +507,7 @@ export interface FileRouteTypes {
     | '/_app'
     | '/_open'
     | '/sign-in'
+    | '/_app/limit'
     | '/_app/link'
     | '/_app/new'
     | '/api/health'
@@ -471,6 +516,7 @@ export interface FileRouteTypes {
     | '/_app/'
     | '/_app/settings/keys'
     | '/_app/settings/sessions'
+    | '/_app/settings/usage'
     | '/api/auth/$'
     | '/api/keys/'
     | '/api/orgs/'
@@ -478,6 +524,7 @@ export interface FileRouteTypes {
     | '/_app/$org/$repo/settings'
     | '/_app/$org/settings/general'
     | '/_app/$org/settings/members'
+    | '/_app/$org/settings/usage'
     | '/api/hub/link/approve'
     | '/api/hub/link/complete'
     | '/api/hub/link/start'
@@ -488,6 +535,7 @@ export interface FileRouteTypes {
     | '/api/tree/$org/$repo'
     | '/api/trusted/$org/issue'
     | '/api/trusted/$org/resolve'
+    | '/api/trusted/$org/usage-check'
     | '/api/versions/$org/$repo'
     | '/_open/$org/$repo/'
     | '/_open/$org/$repo/changes/$version'
@@ -523,6 +571,7 @@ export interface RootRouteChildren {
   ApiTreeOrgRepoRoute: typeof ApiTreeOrgRepoRoute
   ApiTrustedOrgIssueRoute: typeof ApiTrustedOrgIssueRoute
   ApiTrustedOrgResolveRoute: typeof ApiTrustedOrgResolveRoute
+  ApiTrustedOrgUsageCheckRoute: typeof ApiTrustedOrgUsageCheckRoute
   ApiVersionsOrgRepoRoute: typeof ApiVersionsOrgRepoRoute
   ApiChangesOrgRepoVersionRoute: typeof ApiChangesOrgRepoVersionRoute
   ApiRawOrgRepoSplatRoute: typeof ApiRawOrgRepoSplatRoute
@@ -559,6 +608,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof AppIndexRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/limit': {
+      id: '/_app/limit'
+      path: '/limit'
+      fullPath: '/limit'
+      preLoaderRoute: typeof AppLimitRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/link': {
@@ -610,6 +666,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppSettingsSessionsRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/settings/usage': {
+      id: '/_app/settings/usage'
+      path: '/settings/usage'
+      fullPath: '/settings/usage'
+      preLoaderRoute: typeof AppSettingsUsageRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/api/auth/$': {
       id: '/api/auth/$'
       path: '/api/auth/$'
@@ -657,6 +720,13 @@ declare module '@tanstack/react-router' {
       path: '/$org/settings/members'
       fullPath: '/$org/settings/members'
       preLoaderRoute: typeof AppOrgSettingsMembersRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/$org/settings/usage': {
+      id: '/_app/$org/settings/usage'
+      path: '/$org/settings/usage'
+      fullPath: '/$org/settings/usage'
+      preLoaderRoute: typeof AppOrgSettingsUsageRouteImport
       parentRoute: typeof AppRoute
     }
     '/_open/$org/$repo/': {
@@ -734,6 +804,13 @@ declare module '@tanstack/react-router' {
       path: '/api/trusted/$org/resolve'
       fullPath: '/api/trusted/$org/resolve'
       preLoaderRoute: typeof ApiTrustedOrgResolveRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/trusted/$org/usage-check': {
+      id: '/api/trusted/$org/usage-check'
+      path: '/api/trusted/$org/usage-check'
+      fullPath: '/api/trusted/$org/usage-check'
+      preLoaderRoute: typeof ApiTrustedOrgUsageCheckRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/versions/$org/$repo': {
@@ -817,25 +894,31 @@ declare module '@tanstack/react-router' {
 }
 
 interface AppRouteChildren {
+  AppLimitRoute: typeof AppLimitRoute
   AppLinkRoute: typeof AppLinkRoute
   AppNewRoute: typeof AppNewRoute
   AppIndexRoute: typeof AppIndexRoute
   AppSettingsKeysRoute: typeof AppSettingsKeysRoute
   AppSettingsSessionsRoute: typeof AppSettingsSessionsRoute
+  AppSettingsUsageRoute: typeof AppSettingsUsageRoute
   AppOrgRepoSettingsRoute: typeof AppOrgRepoSettingsRoute
   AppOrgSettingsGeneralRoute: typeof AppOrgSettingsGeneralRoute
   AppOrgSettingsMembersRoute: typeof AppOrgSettingsMembersRoute
+  AppOrgSettingsUsageRoute: typeof AppOrgSettingsUsageRoute
 }
 
 const AppRouteChildren: AppRouteChildren = {
+  AppLimitRoute: AppLimitRoute,
   AppLinkRoute: AppLinkRoute,
   AppNewRoute: AppNewRoute,
   AppIndexRoute: AppIndexRoute,
   AppSettingsKeysRoute: AppSettingsKeysRoute,
   AppSettingsSessionsRoute: AppSettingsSessionsRoute,
+  AppSettingsUsageRoute: AppSettingsUsageRoute,
   AppOrgRepoSettingsRoute: AppOrgRepoSettingsRoute,
   AppOrgSettingsGeneralRoute: AppOrgSettingsGeneralRoute,
   AppOrgSettingsMembersRoute: AppOrgSettingsMembersRoute,
+  AppOrgSettingsUsageRoute: AppOrgSettingsUsageRoute,
 }
 
 const AppRouteWithChildren = AppRoute._addFileChildren(AppRouteChildren)
@@ -890,6 +973,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiTreeOrgRepoRoute: ApiTreeOrgRepoRoute,
   ApiTrustedOrgIssueRoute: ApiTrustedOrgIssueRoute,
   ApiTrustedOrgResolveRoute: ApiTrustedOrgResolveRoute,
+  ApiTrustedOrgUsageCheckRoute: ApiTrustedOrgUsageCheckRoute,
   ApiVersionsOrgRepoRoute: ApiVersionsOrgRepoRoute,
   ApiChangesOrgRepoVersionRoute: ApiChangesOrgRepoVersionRoute,
   ApiRawOrgRepoSplatRoute: ApiRawOrgRepoSplatRoute,

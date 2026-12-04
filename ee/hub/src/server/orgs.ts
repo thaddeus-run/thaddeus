@@ -25,6 +25,7 @@ import {
 import { HubError, notFound, OrgMoved } from './errors';
 import { derivePolicy, type MemberKeys, samePolicy } from './policy';
 import { publicReaderOf } from './public-reader';
+import { charge } from './usage';
 import { webDidOf, webKeyOf } from './web-key';
 
 // An organization handle is the first part of every repository address, so
@@ -330,14 +331,32 @@ export async function membershipOrMoved(
   return null;
 }
 
+/**
+ * Charges a request to an organization's settings or its API to the member
+ * who made it, in route group `manage`. A transfer limit never refuses one.
+ */
+export async function chargeManage(
+  orgId: string,
+  userId: string
+): Promise<void> {
+  await charge({
+    orgId,
+    who: 'member',
+    userId,
+    group: 'manage',
+    limited: false,
+  });
+}
+
 // The admin's membership. The 404 for anyone outside the organization, 403
-// for a member who is not an admin.
+// for a member who is not an admin. A member's request is counted.
 async function requireAdmin(
   handle: string,
   userId: string
 ): Promise<Membership> {
   const mine = await membershipOrMoved(handle, userId);
   if (mine === null) throw notFound();
+  await chargeManage(mine.id, userId);
   if (!mine.admin) {
     throw new HubError(403, 'not_an_admin', 'only an admin may do this');
   }
@@ -929,6 +948,7 @@ export async function syncUserOrgs(userId: string): Promise<void> {
  */
 export async function listMembers(actorId: string, handle: string) {
   const mine = await membershipOrMoved(handle, actorId);
+  if (mine !== null) await chargeManage(mine.id, actorId);
   // A member who is not an admin sees the same 404 as a stranger.
   if (mine === null || !mine.admin) throw notFound();
   const rows = await db()
@@ -965,6 +985,7 @@ export async function orgSettings(
   handle: string
 ): Promise<{ org: string; name: string }> {
   const mine = await membershipOrMoved(handle, actorId);
+  if (mine !== null) await chargeManage(mine.id, actorId);
   if (mine === null || !mine.admin) throw notFound();
   return { org: mine.org, name: mine.name };
 }

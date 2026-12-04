@@ -44,6 +44,12 @@ read code and what each store holds;
 - **Web keys** ([`src/server/web-key.ts`](./src/server/web-key.ts)): one key per
   user, wrapped by the root key, that signs the authority requests a browser
   makes. The browser holds only the session cookie.
+- **UsageMeter** ([`src/trusted/usage-meter.ts`](./src/trusted/usage-meter.ts)):
+  the Durable Objects behind the `USAGE` binding that count transfer, one named
+  `org|<tenant ID>` per organization and one named `user|<user ID>` per user,
+  each on its own SQLite storage. Each keeps a total per day of the bytes a
+  limit counts, so checking a limit reads at most 30 rows. The tenant object
+  counts storage itself. See [Usage and limits](#usage-and-limits).
 
 ## Reading a repository
 
@@ -257,6 +263,208 @@ gets that answer and not a closed connection.
 [The scale verification record](../../docs/thadhub-scale-verification.md) has a
 15,000-file migration on the KVM host and what it did not show.
 
+## Usage and limits
+
+ThadHub counts what each organization stores and what each organization and each
+user transfers, and refuses work past a limit.
+[ADR 0009](../../docs/adr/0009-usage-is-counted-where-the-bytes-move.md) says
+why the counts live in Durable Objects and not in Postgres.
+[The verification record](../../docs/tha-165-verification.md) has what a run
+showed.
+
+Storage is every record a tenant object holds, in SQLite or in R2, by the bytes
+of the stored value. Keys, SQLite page overhead and replay nonces are not
+counted. `DurableBackend` changes a record and the totals in one synchronous
+transaction, so a restart or an eviction neither loses a change nor counts it
+twice. A repository's count is the sum of its `trusted/` and `migrate/` records,
+and everything else is the organization's own. A rollback keeps a repository's
+evidence, so its count stays, marked withdrawn.
+
+Transfer is the bytes of request bodies the hub read and response bodies it
+sent, on requests under an organization. One `UsageMeter` object per
+organization and one per user count them per UTC day, payer, linked key and
+route group (`read`, `raw`, `migrate`, `machine`, `manage`), with the number of
+requests. The window is the current UTC day and the 29 before it, so a day's
+bytes leave at 00:00 UTC thirty days later. Static assets, sign-in, linking and
+`/settings/…` belong to no organization and are not counted. A request that
+fails authentication is counted as a request under `none`, against no limit.
+
+A credential token is not a secret: it does nothing without its holder's key. So
+a signed migration step is charged to the user behind its credential's key only
+once the Worker has checked that the caller holds that key. The token must be
+this service's, for this organization and not expired, and the proof must be its
+subject's signature over exactly this request, made no more than 5 minutes ago.
+A proof or token dated ahead of the hub's clock passes this check and is left to
+the tenant object, which reads the clock later; refusing it here would let a
+step run charged to nobody. The key's user must still be a member of the
+organization: a removed member's key is charged to nobody and checked against no
+limit, so it learns nothing of the organization's limits. Until then, and for a
+body or query the Worker refuses itself, the request is under `none` and no
+limit is checked, so a token alone spends nobody's transfer and gets the same
+answer whatever its holder's limits. A request the tenant object then refuses
+for its credential or proof, or that gets no answer from it, moves to `none`
+too. Resolve, prepare and the usage check verify the signature over their body
+before anyone is charged. The issue route charges the user behind the key only
+once the tenant object has issued the credential.
+
+A limited request reads its organization's and its user's limits in one Postgres
+query. The storing migration steps reuse that query's storage limit.
+
+### The limits
+
+| Limit                     | Default           | Counts                                                                           |
+| ------------------------- | ----------------- | -------------------------------------------------------------------------------- |
+| Storage per organization  | 5 GiB             | Everything the organization's tenant object stores                               |
+| Transfer per organization | 50 GiB in 30 days | Its members' requests and its worker keys' requests, not public reads            |
+| Transfer per user         | 25 GiB in 30 days | Everything one user transfers, in every organization and in others' public reads |
+
+The defaults are in [`src/server/limits.ts`](./src/server/limits.ts). They are
+guesses with no usage data behind them, and there is no unlimited value. The
+Worker reads an organization's or a user's limits from Postgres in the request
+that needs them, uncached, so `moonx hub:limits` changes one for the next
+request, without a deploy.
+
+Apart from the limits, a tenant object refuses writes once its SQLite storage
+(`sql.databaseSize`) reaches 8,000,000,000 bytes, whatever the organization's
+storage limit. Cloudflare caps a SQLite Durable Object at 10 GB, and at the cap
+every write fails, including the nonce and audit record each read writes. The 2
+GB left keep reads working. No setting raises this ceiling.
+[THA-171](https://linear.app/thaddeus-run/issue/THA-171) tracks storing more
+than one object holds.
+
+### What each limit refuses
+
+| Refusal                                    | Status | Code                  | `Retry-After`                              |
+| ------------------------------------------ | ------ | --------------------- | ------------------------------------------ |
+| Organization at or over its storage limit  | 403    | `storage_limit`       | none                                       |
+| Tenant object at the fixed ceiling         | 403    | `storage_full`        | none                                       |
+| Organization at or over its transfer limit | 429    | `transfer_limit`      | seconds until enough days leave the window |
+| User at or over their transfer limit       | 429    | `user_transfer_limit` | seconds until enough days leave the window |
+| Rows written before the count being sized  | 503    | `usage_sizing`        | 5                                          |
+
+The storage limit and the ceiling refuse the migration steps that store data:
+`prepare`, `open`, `evidence`, `upload` and `patches`. The tenant object checks
+when a step starts, after it has authorized the request, so a caller without a
+credential learns nothing. They never refuse a read, `status`, `missing`,
+`finish`, `verify`, `cutover` or `rollback`. Writes that a read causes, such as
+audit records, the why index and line counts, are counted and never refused.
+
+The two storage refusals read, after `refused:` in the CLI:
+
+```
+this organization has reached its storage limit of 5 GiB; ask for a higher limit. A rollback frees only a repository's sealed files and patches, not its evidence
+this organization holds as much as ThadHub can store for one organization. A rollback frees only a repository's sealed files and patches, not its evidence
+```
+
+A rollback deletes a repository's sealed files, revisions and patches, its
+`trusted/` records, and keeps its evidence under `migrate/`, which holds most of
+its bytes. So a rollback frees less than the repository's row on the usage page
+shows, and rolling back a migration refused at its first storing step frees
+nothing.
+
+The transfer limits refuse repository reads on the pages and the web API, and
+every migration step except `rollback` and `status`. They never refuse
+`rollback`, `status`, resolve, issue, the usage check, sign-in, linking, a
+settings page or `/api/orgs/…`. A member is checked against the organization's
+limit and their own, a worker key against the organization's, and a signed-in
+user reading another organization's public repository against their own only. On
+a repository page, a signed-in reader over a limit is sent to `/limit`, which
+names the limit and when it eases, not to the shared 404. A request a transfer
+limit refuses is counted under `none`, so asking again while over a limit does
+not push the limit further out. If a meter cannot be reached, a limited request
+fails, as the sign-in limiter does; an exempt one goes ahead and the failed
+count is logged.
+
+No limit blocks `thaddeus hub rollback`. The hub has no export route yet.
+Whoever adds one must leave it out of every limit, as rollback is, so an
+organization at a limit can still take its data out.
+
+Both kinds of limit can be passed by a little:
+
+- Storage, by one step's writes. A step that starts under the limit finishes,
+  and an `evidence` or `upload` body is at most 17 MiB.
+- Transfer, by the requests in flight when the limit is reached. The check runs
+  when a request starts, and its bytes are added when its response ends.
+
+### Public reads
+
+Reads of a public repository by anyone outside the organization are signed by
+its public reader key and counted on a "Public reads" line, against no limit of
+the organization. A signed-in user's public reads count against their own
+transfer limit. A visitor without a session has no byte limit. The 120 requests
+a minute per address and 600 a minute per organization under "Visitors" above
+are their only bound.
+
+### How far a count may lag
+
+| Count                   | Lag                                                                                                                      |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| Storage, rows in SQLite | None. The count changes in the transaction that changes the row.                                                         |
+| Storage, objects in R2  | An object no row points at, left by a write or delete that failed partway, is not counted. `hub:usage-check` reports it. |
+| Transfer                | A request's bytes are added when its response ends. If the Worker dies first, they are lost. Nothing is added twice.     |
+| Organization and user   | The two meters can differ by one request's bytes when one of the two adds fails.                                         |
+| Daily copy in Postgres  | At most a day and an hour behind.                                                                                        |
+
+### Older organizations
+
+An organization whose records were written before the count existed sizes them
+itself. When its tenant object opens and finds rows with no size, its alarm
+reads them in slices of at most 5,000 rows, or 200 rows whose value is in R2,
+one second apart, until every row is counted. Until then the storage steps
+answer 503 `usage_sizing` and reads go on. Transfer has no past to recover, so
+both pages say "Counted since" with the date of the first request a meter
+counted.
+
+### The pages
+
+`/:org/settings/usage` is for the organization's admins; anyone else gets the
+404 the other settings pages give. It shows a storage meter, storage per
+repository with its records (a withdrawn one marked, and the organization's own
+records on a row of their own), a transfer meter, transfer per member and each
+of their keys with a "Public reads" and an "Other keys" row, and requests per
+route group. Someone who left the organization is listed as "removed member".
+While storage is being sized, a note says the numbers are low and migrations
+wait.
+
+`/settings/usage` is for every signed-in user. It shows their transfer meter
+against their own limit, with their transfer by organization and by key, a
+browser as "browser". An organization is named by its handle only while the user
+is a member of it. Any other, such as one whose public repository they read or
+one they left, is "another organization", and those share one row, so nobody
+outside an organization learns its handle after a rename. The keys, sessions and
+`/limit` pages link to it.
+
+Neither page's loader data holds a tenant ID, a user ID or a key DID: rows are
+keyed by their place in the table. A key that belongs to no user is shown on the
+organization's page cut to its start and end, as the keys page shows a key.
+
+Each meter shows how much of the limit is left and a bar. A transfer meter also
+says what comes back at the next 00:00 UTC, such as "1.2 GiB back in 9h", when
+anything does.
+
+### The daily copy
+
+Each tenant object's alarm writes today's storage per repository digest and for
+the organization to `usage_storage_day`, and each organization meter's alarm
+writes yesterday's transfer per payer to `usage_transfer_day`. Each alarm runs
+once a day, in the hour after 00:00 UTC at a minute set by a hash of the
+object's name, because Hyperdrive has five connections. It overwrites its own
+day's rows and deletes the organization's rows older than 400 days. A failed
+copy is logged and that day's rows are missing. Nothing in the hub reads these
+tables yet.
+
+A recount, like the first sizing of an older organization, replaces the object's
+alarm. The run that finishes the scan copies that day's storage rows before it
+arms the next day's run.
+
+One behaviour to know about:
+
+- The usage-check request is signed as resolve and prepare are, with the time it
+  was made and no nonce, so the hub accepts it for 5 minutes either side of that
+  time. Someone who captured a `--recount` request can send it again in that
+  window and start the sizing again, which makes the organization's storage
+  steps wait until it ends.
+
 ## Environment
 
 Alchemy reads these when it starts and binds them to the Worker.
@@ -350,6 +558,19 @@ no public repository to visitors, and drops the public reader from an
 organization's policy the next time that policy is saved. Before such a
 rollback, clear every "except" field on the members pages.
 
+`0004_usage` adds four tables, `organization_limit`, `user_limit`,
+`usage_storage_day` and `usage_transfer_day`, and changes none, so the Worker
+from before it keeps working. It sets the same five second lock timeout as
+`0002_tenant_id`. The same deploy adds the `UsageMeter` class, its `USAGE`
+binding and a size column on each tenant object's `kv` table, which the new
+Worker adds when an object opens. Rolling the Worker back to one from before the
+counts leaves the tables, the meters and the size column unused and loses no
+data. That Worker writes rows with no size, so when the new Worker is back, each
+object it touched sizes its rows again from the start, and its storage steps
+answer `usage_sizing` until that ends. A row the old Worker deleted leaves
+nothing to find, so the count stays too high by that row's bytes until
+`moonx hub:usage-check -- <origin> <handle> --recount`.
+
 Release the hub before the CLI. A CLI built before tenant IDs keeps working on
 an organization whose tenant ID is its handle. On a new or renamed organization
 it gets `426 update_cli` until the user installs a CLI built after tenant IDs. A
@@ -371,6 +592,32 @@ so it needs a hub that has that route.
   address and path keeps the count in its storage, so every isolate and location
   shares it and an eviction does not reset it. If the object cannot be reached,
   the request fails.
+- **Usage limits.** `moonx hub:limits` reads and changes the limits in the
+  database named by the `HUB_DB_*` variables and prints each value before and
+  after. The next request uses the new value. A value is a positive whole number
+  of bytes, a number with `MiB` or `GiB`, or `default`, which clears it.
+
+  ```bash
+  moonx hub:limits -- acme
+  moonx hub:limits -- acme --storage 20GiB --transfer 100GiB
+  moonx hub:limits -- --user ada@example.com --transfer 50GiB
+  moonx hub:limits -- acme --storage default
+  ```
+
+- **Storage check.** `moonx hub:usage-check -- https://hub.thaddeus.run acme`
+  compares the organization's storage count with what its rows and its R2
+  objects hold, over the signed route `POST /api/trusted/:org/usage-check`, and
+  deletes nothing. It signs with this machine's `thaddeus` key, or with the key
+  in the home `--home <dir>` names. That key must be linked to an admin of the
+  organization. There is no operator role, so an operator checks an organization
+  they administer or asks its admin to run it. It exits 0 when everything
+  agrees, 1 when anything differs, storage is still being sized or the hub
+  refuses. Run it while the organization is quiet. The first check of an
+  organization builds an index from R2 object names to records, which takes a
+  moment for a large one. `--recount` makes the tenant object clear its totals
+  and size its rows again from their stored sizes, which repairs a count that
+  drifted, such as after a rolled-back Worker's deletes. A later check shows the
+  result.
 
 ## Tests
 
@@ -391,21 +638,30 @@ Stages whose name starts with `test` get `HUB_TEST_HOOKS=1`, which switches on
 routes under `/__test/`. On any other stage those paths are a plain 404, and
 `test/health.test.ts` checks that.
 
-| Hook                                 | Does                                                   |
-| ------------------------------------ | ------------------------------------------------------ |
-| `/__test/email?to=`                  | The last email sent to an address                      |
-| `/__test/oauth/authorize`            | The fake GitHub's sign-in page (`github-fake`)         |
-| `/__test/tenant/:id/{put,get,evict}` | Raw storage in a tenant object; eviction               |
-| `/__test/ratelimit/evict?k=`         | Evicts the limiter object for one key                  |
-| `/__test/ratelimit/reset?k=`         | Forgets the limiter's count for one key                |
-| `/__test/trusted/:id/:method`        | One tenant object method                               |
-| `/__test/backend/:id`                | One storage backend operation                          |
-| `/__test/authorize/:org`             | Signs an action for the browser's session              |
-| `/__test/seed-patches/:org`          | Seeds one version's stored patches with generated text |
-| `/__test/replay/:id`                 | Uses a stored credential again with a fresh proof      |
-| `/__test/next-tenant-id/:id`         | Gives the next organization created this tenant ID     |
-| `/__test/webkey/*`                   | Web key checks next to the root key                    |
-| `/__test/link-key`                   | Links a machine key without the device flow            |
-| `/__test/db/roundtrip`               | Writes and reads Postgres through Hyperdrive           |
+| Hook                                 | Does                                                                                        |
+| ------------------------------------ | ------------------------------------------------------------------------------------------- |
+| `/__test/email?to=`                  | The last email sent to an address                                                           |
+| `/__test/oauth/authorize`            | The fake GitHub's sign-in page (`github-fake`)                                              |
+| `/__test/tenant/:id/{put,get,evict}` | Raw storage in a tenant object; eviction                                                    |
+| `/__test/ratelimit/evict?k=`         | Evicts the limiter object for one key                                                       |
+| `/__test/ratelimit/reset?k=`         | Forgets the limiter's count for one key                                                     |
+| `/__test/trusted/:id/:method`        | One tenant object method                                                                    |
+| `/__test/backend/:id`                | One storage backend operation                                                               |
+| `/__test/authorize/:org`             | Signs an action for the browser's session                                                   |
+| `/__test/seed-patches/:org`          | Seeds one version's stored patches with generated text                                      |
+| `/__test/replay/:id`                 | Uses a stored credential again with a fresh proof                                           |
+| `/__test/next-tenant-id/:id`         | Gives the next organization created this tenant ID                                          |
+| `/__test/webkey/*`                   | Web key checks next to the root key                                                         |
+| `/__test/link-key`                   | Links a machine key without the device flow                                                 |
+| `/__test/db/roundtrip`               | Writes and reads Postgres through Hyperdrive                                                |
+| `/__test/meter/:name/:method`        | One usage meter method; `:name` is `org\|<tenant ID>` or `user\|<user ID>`, percent-encoded |
+| `/__test/tenant/:id/unsize`          | Clears every record's size and the totals, as before the count; `?manual=1` holds the alarm |
+| `/__test/tenant/:id/size?rows=`      | Runs one slice of the sizing scan                                                           |
+| `/__test/tenant/:id/recount`         | Starts a recount; `?manual=1` holds the alarm                                               |
+| `/__test/tenant/:id/unsize-one`      | Writes one row as a Worker from before the count would                                      |
+| `/__test/tenant/:id/drop-one`        | Deletes one row as a Worker from before the count would                                     |
+| `/__test/tenant/:id/orphan?size=`    | Puts an R2 object no row points at                                                          |
+| `/__test/tenant/:id/ceiling?bytes=`  | Lowers the fixed storage ceiling; without `bytes`, puts it back                             |
+| `/__test/tenant/:id/alarm`           | Runs the tenant object's alarm now                                                          |
 
 `:id` is a tenant ID and `:org` a handle.

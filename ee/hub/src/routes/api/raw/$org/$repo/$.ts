@@ -15,12 +15,15 @@ export const Route = createFileRoute('/api/raw/$org/$repo/$')({
         withViewer(async (viewer) => {
           const path = params._splat ?? '';
           const at = pinnedVersion(new URL(request.url).searchParams.get('at'));
-          const open = await openRepo(viewer, params.org, params.repo);
+          const open = await openRepo(viewer, params.org, params.repo, 'raw');
           const bytes = await readFile(open, path, at);
           const name = path.split('/').at(-1) ?? 'file';
           return new Response(bytes.slice(), {
             headers: {
               'content-type': 'application/octet-stream',
+              // Declared so it is still sent once the transfer count
+              // wraps the body (server/usage.ts settle).
+              'content-length': String(bytes.byteLength),
               'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
               'x-content-type-options': 'nosniff',
               'cache-control': 'private, no-store',

@@ -188,6 +188,26 @@ export async function testHook(
     ).testReset();
     return new Response('ok');
   }
+  // One usage meter method, with its arguments as a JSON array. The path
+  // names the meter, such as org|<tenant ID>, percent-encoded.
+  if (
+    area === 'meter' &&
+    tenant !== undefined &&
+    op !== undefined &&
+    request.method === 'POST'
+  ) {
+    if (!(METER_METHODS as readonly string[]).includes(op)) return unknown();
+    const args = await request.json<unknown[]>();
+    const stub = env.USAGE.getByName(
+      decodeURIComponent(tenant)
+    ) as unknown as Record<MeterMethod, (...a: unknown[]) => Promise<unknown>>;
+    if (op === 'testEvict' || op === 'testForgetTotals') {
+      // The object resets itself, so the call fails by design.
+      await stub[op]().catch(() => undefined);
+      return new Response('null');
+    }
+    return Response.json((await stub[op as MeterMethod](...args)) ?? null);
+  }
   if (tenant === undefined) return unknown();
   const object = env.TENANT.getByName(tenant);
 
@@ -220,6 +240,61 @@ export async function testHook(
       Number(url.searchParams.get('after') ?? '0')
     );
     return new Response('ok');
+  }
+  // The storage count's sizing scan (TenantObject.testUnsize and the two
+  // after it). `unsize-one` ends by throwing the object away, so the evict
+  // call fails by design.
+  if (area === 'tenant' && op === 'unsize' && request.method === 'POST') {
+    await object.testUnsize(url.searchParams.get('manual') === '1');
+    return new Response('ok');
+  }
+  if (area === 'tenant' && op === 'size' && request.method === 'POST') {
+    const done = await object.testSizeSlice(
+      Number(url.searchParams.get('rows') ?? '5000')
+    );
+    return Response.json({ done });
+  }
+  if (area === 'tenant' && op === 'unsize-one' && request.method === 'POST') {
+    await object.testUnsizeOne(
+      url.searchParams.get('k') ?? '',
+      url.searchParams.get('v') ?? undefined
+    );
+    await object.testEvict().catch(() => undefined);
+    return new Response('ok');
+  }
+  // A recount of the storage count; with manual=1 the test drives its scan.
+  if (area === 'tenant' && op === 'recount' && request.method === 'POST') {
+    await object.testRecount(url.searchParams.get('manual') === '1');
+    return new Response('ok');
+  }
+  // Deletes a row as a Worker from before the count would, then throws the
+  // object away, so the evict call fails by design.
+  if (area === 'tenant' && op === 'drop-one' && request.method === 'POST') {
+    await object.testDropOne(url.searchParams.get('k') ?? '');
+    await object.testEvict().catch(() => undefined);
+    return new Response('ok');
+  }
+  // Puts an object of `size` bytes under the tenant's prefix in R2 with no
+  // row pointing at it, as a put that died between its object and its row
+  // would leave behind.
+  if (area === 'tenant' && op === 'orphan' && request.method === 'POST') {
+    const size = Number(url.searchParams.get('size') ?? '0');
+    await env.CONTENT.put(
+      `${tenant}/orphan-${crypto.randomUUID()}`,
+      new Uint8Array(size)
+    );
+    return new Response('ok');
+  }
+  // Sets the fixed storage ceiling to `bytes`, or back to STORAGE_CEILING
+  // without it.
+  if (area === 'tenant' && op === 'ceiling' && request.method === 'POST') {
+    const bytes = url.searchParams.get('bytes');
+    await object.testCeiling(bytes === null ? null : Number(bytes));
+    return new Response('ok');
+  }
+  // Runs the tenant object's alarm now and answers when the next is armed.
+  if (area === 'tenant' && op === 'alarm' && request.method === 'POST') {
+    return Response.json(await object.testAlarm());
   }
   if (area === 'tenant' && op === 'clock' && request.method === 'POST') {
     await object.testClock(Number(url.searchParams.get('ms') ?? '0'));
@@ -278,8 +353,23 @@ const TRUSTED_METHODS = [
   // Reads, so a test can act as a worker that holds its own credential.
   'tree',
   'read',
+  // What the object stores, for the usage tests.
+  'storageUsage',
+  'storageCheck',
 ] as const;
 type TrustedMethod = (typeof TRUSTED_METHODS)[number];
+
+const METER_METHODS = [
+  'check',
+  'add',
+  'report',
+  'testClock',
+  'testEvict',
+  'testForgetTotals',
+  'testAlarm',
+  'testDump',
+] as const;
+type MeterMethod = (typeof METER_METHODS)[number];
 
 // Writes a user, an organization and a membership through the Worker's
 // Hyperdrive binding and reads the membership back.

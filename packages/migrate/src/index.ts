@@ -52,6 +52,7 @@ export {
   MISSING_LIMIT,
   PATCH_BYTES,
   PATCH_FILES,
+  repositoryKey,
   TRUSTED_FORMAT,
   VERIFY_BYTES,
   VERIFY_FILES,

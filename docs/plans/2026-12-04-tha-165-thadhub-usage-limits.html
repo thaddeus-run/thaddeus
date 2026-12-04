@@ -1,0 +1,3016 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>ThadHub usage limits: implementation plan</title>
+    <style>
+      :root {
+        /* Near-black editorial palette. Dark-only by design — do not add a light theme. */
+        --bg: #000000;
+        --surface: #0c0c0c; /* cards */
+        --rule: #232323; /* hairlines, card borders */
+        --fg: #ededed; /* body text */
+        --fg-strong: #ffffff; /* headings */
+        --muted: #8b8b8b; /* secondary text, table heads */
+        --code-bg: #242424; /* inline code chip */
+        --block-bg: #0e0e0e; /* pre blocks */
+        --accent: #6fdc8c; /* links, skill names, checked state */
+        --s: #5ee08a;
+        --a: #a8e05f;
+        --b: #e0c95e;
+        --c: #e0a35e;
+        --d: #e06f6f;
+        --x: #7a7a7a;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        -webkit-text-size-adjust: 100%;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font:
+          17px/1.7 system-ui,
+          -apple-system,
+          'Helvetica Neue',
+          'Segoe UI',
+          Arial,
+          sans-serif;
+        font-synthesis-weight: none;
+        -webkit-font-smoothing: antialiased;
+      }
+      .wrap {
+        max-width: 900px;
+        margin: 0 auto;
+        padding: 4rem 1.5rem 8rem;
+      }
+
+      /* ---------- Type ---------- */
+      h1,
+      h2,
+      h3 {
+        color: var(--fg-strong);
+        font-weight: 700;
+        letter-spacing: -0.021em;
+      }
+      h1 {
+        font-size: 2.25rem;
+        line-height: 1.15;
+        margin: 0 0 1rem;
+      }
+      h2 {
+        font-size: 1.4rem;
+        line-height: 1.25;
+        margin: 0 0 1.25rem;
+      }
+      h3 {
+        font-size: 1.05rem;
+        line-height: 1.4;
+        margin: 2rem 0 0.5rem;
+      }
+      p {
+        margin: 0 0 1.1rem;
+      }
+      a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      .lede {
+        color: var(--muted);
+        font-size: 1.05rem;
+        margin: 0;
+      }
+      .muted {
+        color: var(--muted);
+      }
+
+      /* Sections are separated by a hairline and a lot of air — no boxes around prose. */
+      section.block {
+        border-top: 1px solid var(--rule);
+        padding-top: 2.5rem;
+        margin-top: 2.5rem;
+      }
+      header {
+        padding-bottom: 1.75rem;
+      }
+
+      /* ---------- Code ---------- */
+      code {
+        font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, monospace;
+        font-size: 0.855em;
+        background: var(--code-bg);
+        color: #e8e8e8;
+        padding: 0.12em 0.42em;
+        border-radius: 4px;
+        white-space: nowrap;
+      }
+      pre {
+        background: var(--block-bg);
+        border: 1px solid var(--rule);
+        border-radius: 8px;
+        padding: 1rem 1.1rem;
+        overflow-x: auto;
+        font-size: 0.875rem;
+        line-height: 1.6;
+        margin: 0.9rem 0;
+      }
+      pre code {
+        background: none;
+        padding: 0;
+        font-size: inherit;
+        white-space: pre;
+        color: var(--fg);
+      }
+
+      /* ---------- Stat cards ---------- */
+      .stats {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+        gap: 0.9rem;
+        margin: 1.75rem 0;
+      }
+      .stat {
+        background: var(--surface);
+        border: 1px solid var(--rule);
+        border-radius: 10px;
+        padding: 1.2rem 1.3rem 1.35rem;
+      }
+      .stat b {
+        display: block;
+        color: var(--fg-strong);
+        font-size: 2rem;
+        font-weight: 500;
+        letter-spacing: -0.02em;
+        line-height: 1.1;
+        margin-bottom: 0.5rem;
+      }
+      .stat span {
+        color: var(--muted);
+        font-size: 0.95rem;
+        line-height: 1.45;
+      }
+
+      /* ---------- Tables: uppercase muted heads, hairline rows, no vertical rules ---------- */
+      .table-scroll {
+        overflow-x: auto;
+        margin: 1.5rem 0;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+      }
+      th {
+        text-align: left;
+        vertical-align: bottom;
+        color: var(--muted);
+        font-size: 0.74rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.1em;
+        padding: 0 1.5rem 0.8rem 0;
+        border-bottom: 1px solid var(--rule);
+        white-space: nowrap;
+      }
+      td {
+        text-align: left;
+        vertical-align: top;
+        padding: 0.95rem 1.5rem 0.95rem 0;
+        border-bottom: 1px solid var(--rule);
+      }
+      th:last-child,
+      td:last-child {
+        padding-right: 0;
+      }
+      tbody tr:last-child td {
+        border-bottom: 0;
+      }
+      td.num {
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* ---------- Tier / status legend ---------- */
+      .legend {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1.25rem;
+        color: var(--muted);
+        font-size: 0.95rem;
+        margin: 0 0 0.75rem;
+      }
+      .tier {
+        font-weight: 700;
+      }
+      .tier-s {
+        color: var(--s);
+      }
+      .tier-a {
+        color: var(--a);
+      }
+      .tier-b {
+        color: var(--b);
+      }
+      .tier-c {
+        color: var(--c);
+      }
+      .tier-d {
+        color: var(--d);
+      }
+      .tier-x {
+        color: var(--x);
+      }
+      .name {
+        color: var(--accent);
+        font-weight: 600;
+      }
+
+      /* ---------- Callout ---------- */
+      .callout {
+        background: var(--surface);
+        border: 1px solid var(--rule);
+        border-radius: 10px;
+        padding: 1.15rem 1.35rem;
+        margin: 1.5rem 0;
+      }
+      .callout > :last-child {
+        margin-bottom: 0;
+      }
+      .callout strong {
+        color: var(--fg-strong);
+      }
+      .callout ul {
+        margin: 0.6rem 0 0;
+        padding-left: 1.15rem;
+      }
+      .callout li {
+        margin: 0.3rem 0;
+      }
+
+      /* ---------- Tasks ---------- */
+      section.task {
+        background: var(--surface);
+        border: 1px solid var(--rule);
+        border-radius: 10px;
+        padding: 1.4rem 1.6rem;
+        margin: 1.25rem 0;
+      }
+      .files {
+        font-size: 0.92rem;
+        color: var(--muted);
+        margin: 0 0 1rem;
+      }
+      .files code {
+        color: var(--fg);
+        white-space: normal;
+      }
+      .io {
+        margin: 0 0 1.25rem;
+        font-size: 0.95rem;
+      }
+      .io dt {
+        color: var(--muted);
+        font-size: 0.74rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.1em;
+      }
+      .io dd {
+        margin: 0.2rem 0 0.75rem;
+      }
+      ol.steps {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+      }
+      ol.steps > li {
+        display: flex;
+        gap: 0.7rem;
+        align-items: flex-start;
+        padding: 0.7rem 0;
+        border-top: 1px solid var(--rule);
+      }
+      ol.steps > li:first-child {
+        border-top: 0;
+        padding-top: 0;
+      }
+      ol.steps input {
+        margin: 0.42rem 0 0;
+        flex: none;
+        width: 1rem;
+        height: 1rem;
+        accent-color: var(--accent);
+      }
+      ol.steps input:checked + .label {
+        color: var(--muted);
+      }
+      ol.steps input:checked + .label strong {
+        color: var(--muted);
+        text-decoration: line-through;
+      }
+      .label {
+        flex: 1;
+        min-width: 0;
+      }
+      .label strong {
+        color: var(--fg-strong);
+        font-weight: 600;
+      }
+
+      .progress {
+        color: var(--muted);
+        font-size: 0.95rem;
+        margin-top: 3rem;
+        border-top: 1px solid var(--rule);
+        padding-top: 1.5rem;
+      }
+      .progress b {
+        color: var(--accent);
+      }
+
+      @media (max-width: 620px) {
+        body {
+          font-size: 16px;
+        }
+        h1 {
+          font-size: 1.8rem;
+        }
+        .wrap {
+          padding: 2.5rem 1.1rem 5rem;
+        }
+        section.task {
+          padding: 1.1rem 1.15rem;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <h1>ThadHub usage limits: implementation plan</h1>
+        <p class="lede">
+          Counts of storage and transfer, three usage limits, and a usage page
+          for an organization's admins and for each user. Implements
+          <code
+            >docs/superpowers/specs/2026-12-04-tha-165-thadhub-usage-limits-design.md</code
+          >
+          for THA-165 on branch <code>tha-165-thadhub-usage-limits</code>, from
+          <code>main</code> at <code>7db1a55</code>.
+        </p>
+      </header>
+
+      <section class="block">
+        <h2>Goal and shape</h2>
+        <p>
+          <strong>Goal:</strong> An organization's admin sees how much storage
+          and transfer the organization and each member used, each user sees
+          their own, and ThadHub refuses work past a limit. A storage limit
+          never blocks a read, and no limit blocks an export or a rollback.
+        </p>
+        <p>
+          <strong>Architecture:</strong> The tenant object counts stored bytes
+          in the transaction that writes each row of its SQLite storage. A new
+          <code>UsageMeter</code> Durable Object, one per organization and one
+          per user, counts body bytes per UTC day over a rolling 30 days; the
+          Worker charges a request once it knows who is asking and adds its
+          bytes when the response ends. Limits sit in Postgres and are read per
+          request, and each object's alarm copies its day's totals to Postgres.
+          ADR 0009 says why the counts are not in Postgres.
+        </p>
+        <p>
+          <strong>Tech stack:</strong> Cloudflare Workers, SQLite Durable
+          Objects and R2 under Alchemy, TanStack Start, Drizzle on Postgres
+          through Hyperdrive, <code>bun test</code> against
+          <code>alchemy dev</code>.
+        </p>
+
+        <div class="stats">
+          <div class="stat">
+            <b>12</b><span>tasks, each committed on its own</span>
+          </div>
+          <div class="stat">
+            <b>24</b><span>files created, 29 modified</span>
+          </div>
+          <div class="stat"><b>0</b><span>new dependencies</span></div>
+        </div>
+
+        <div class="callout">
+          <strong>Written before the work</strong>
+          <p>
+            This plan is the starting point, kept as it was. The build and two
+            reviews changed parts of it: who a machine request is charged to,
+            what the user's page names, the sizing scan, the refusal texts.
+            Where it differs from the code, the code and the spec are right.
+          </p>
+        </div>
+
+        <div class="callout">
+          <strong>Global constraints</strong>
+          <ul>
+            <li>
+              Branch <code>tha-165-thadhub-usage-limits</code>. Start every
+              shell with <code>export AGENT=1</code>.
+            </li>
+            <li>
+              Work under <code>ee/hub</code>. The one change outside it is
+              exporting <code>repositoryKey</code> from
+              <code>packages/migrate</code> (Task 10).
+            </li>
+            <li>
+              Tests run in workerd through <code>startDev()</code>. Never
+              replace a store with a fake to make a count come out.
+            </li>
+            <li>
+              After each task: <code>moon run root:format root:lint</code> and
+              <code>moonx hub:typecheck</code>.
+            </li>
+            <li>
+              Refusals, exactly: 403 <code>storage_limit</code>, 403
+              <code>storage_full</code>, 429 <code>transfer_limit</code>, 429
+              <code>user_transfer_limit</code>, 503
+              <code>usage_sizing</code> with <code>Retry-After: 5</code>.
+            </li>
+            <li>
+              The storage limit never refuses a read. No limit refuses
+              <code>rollback</code>, <code>status</code>, resolve, issue,
+              sign-in, linking or a settings page.
+            </li>
+            <li>
+              The storage limit refuses only <code>prepare</code>,
+              <code>open</code>, <code>evidence</code>, <code>upload</code> and
+              <code>patches</code>, checked when the step starts.
+            </li>
+            <li>
+              Defaults: 5 GiB storage, 50 GiB transfer per organization, 25 GiB
+              per user, over the current UTC day and the 29 before it. Fixed
+              ceiling 8,000,000,000 bytes of <code>sql.databaseSize</code>.
+            </li>
+            <li>
+              Migration <code>0004_usage</code> only adds tables, so the Worker
+              from before it keeps working.
+            </li>
+            <li>
+              Do not dispatch a production deploy. The owner handles production.
+            </li>
+            <li>
+              Commits follow Conventional Commits with the scope
+              <code>hub</code>.
+            </li>
+          </ul>
+        </div>
+      </section>
+
+      <section class="block">
+        <h2>What the code says today</h2>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Signal</th>
+                <th>Evidence</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>One class writes every stored record</td>
+                <td>
+                  <code>ee/hub/src/trusted/durable-backend.ts:57-153</code>:
+                  <code>put</code>, <code>putIfAbsent</code> and
+                  <code>delete</code> on the <code>kv</code> table. Values over
+                  32 KiB go to R2 as
+                  <code>&lt;tenant&gt;/&lt;uuid&gt;</code>
+                  (<code>:204-209</code>).
+                </td>
+              </tr>
+              <tr>
+                <td>A repository's records sit under two prefixes</td>
+                <td>
+                  <code>packages/migrate/src/migrator.ts:517-520</code>:
+                  <code>trusted/&lt;tenant&gt;/&lt;digest&gt;/</code> and
+                  <code>migrate/&lt;tenant&gt;/&lt;digest&gt;/</code>. Rollback
+                  deletes the first and keeps the second
+                  (<code>:1253-1277</code>).
+                </td>
+              </tr>
+              <tr>
+                <td>Reading writes</td>
+                <td>
+                  <code>packages/authority/src/authority.ts:1211-1220</code>
+                  writes an audit record under
+                  <code>authority/audit/&lt;tenant&gt;/</code> for every
+                  authorization.
+                </td>
+              </tr>
+              <tr>
+                <td>Every response leaves through one function</td>
+                <td>
+                  <code>ee/hub/src/worker.ts:33-38</code>:
+                  <code>inRequest(env, ctx, request, …)</code> around
+                  <code>handler.fetch</code>.
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  Every repository read opens through <code>openRepo</code>
+                </td>
+                <td>
+                  <code>ee/hub/src/server/repo.ts:143-193</code>, which already
+                  tells a visitor, a signed-in outsider and a member apart.
+                </td>
+              </tr>
+              <tr>
+                <td>A refusal has no <code>Retry-After</code> today</td>
+                <td>
+                  <code>ee/hub/src/server/errors.ts:48-57</code> sets only
+                  <code>content-type</code>.
+                  <code>public-limit.ts:19-23</code> throws 429 without it.
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  The CLI prints a refusal as
+                  <code>refused: &lt;message&gt; (&lt;code&gt;)</code>
+                </td>
+                <td>
+                  <code>packages/cli/src/hub.ts:368-377</code>, followed by "Run
+                  the same command again to pick up where it stopped." when the
+                  run can resume.
+                </td>
+              </tr>
+              <tr>
+                <td>Settings pages answer 404 to a non-admin</td>
+                <td>
+                  <code>ee/hub/src/server/fns.ts:54-82</code> through
+                  <code>asPage</code>.
+                </td>
+              </tr>
+              <tr>
+                <td>No object has an alarm</td>
+                <td><code>grep -rn alarm ee/hub/src</code> finds nothing.</td>
+              </tr>
+              <tr>
+                <td>Lint is red on this worktree before any change</td>
+                <td>
+                  <code>moon run root:lint</code> on 2026-12-04: 152 errors, all
+                  type-aware rules in files this plan does not touch.
+                  <code>node_modules</code> at the root has 10 entries. Run
+                  <code>bun install</code> and lint again before Task 1, and
+                  record the baseline.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="block">
+        <h2>Task 1: Limits in Postgres and <code>hub:limits</code></h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/drizzle/0004_usage.sql</code>,
+            <code>ee/hub/src/server/limits.ts</code>,
+            <code>ee/hub/src/lib/bytes.ts</code>,
+            <code>ee/hub/scripts/limits.ts</code> · Modify
+            <code>ee/hub/src/server/db/schema.ts</code>,
+            <code>ee/hub/moon.yml</code> · Test
+            <code>ee/hub/test/limits.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Produces</dt>
+            <dd>
+              Tables <code>organization_limit</code>, <code>user_limit</code>,
+              <code>usage_storage_day</code>,
+              <code>usage_transfer_day</code>.<br />From
+              <code>src/server/limits.ts</code>:
+              <code>DEFAULT_STORAGE_BYTES</code> (5 GiB),
+              <code>DEFAULT_ORG_TRANSFER_BYTES</code> (50 GiB),
+              <code>DEFAULT_USER_TRANSFER_BYTES</code> (25 GiB),
+              <code>WINDOW_DAYS = 30</code>,
+              <code
+                >orgLimits(orgId: string): Promise&lt;{ storage: number;
+                transfer: number }&gt;</code
+              >,
+              <code
+                >userTransferLimit(userId: string): Promise&lt;number&gt;</code
+              >.<br />From <code>src/lib/bytes.ts</code>, which imports nothing
+              so pages can use it:
+              <code>parseBytes(text: string): number | null | undefined</code>
+              and <code>formatBytes(bytes: number): string</code>.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t1s1" /><span class="label">
+                <strong>Add the four tables to the schema</strong><br />Below
+                <code>retiredHandles</code> in
+                <code>src/server/db/schema.ts</code>. Import
+                <code>bigint</code> and <code>date</code> from
+                <code>drizzle-orm/pg-core</code>.
+                <pre><code>// One organization's usage limits. A missing row or a null column means the
+// default in src/server/limits.ts. `moonx hub:limits` writes these.
+export const organizationLimits = pgTable('organization_limit', {
+  orgId: text('org')
+    .primaryKey()
+    .references(() =&gt; organizations.id, { onDelete: 'cascade' }),
+  storageBytes: bigint('storage_bytes', { mode: 'number' }),
+  transferBytes: bigint('transfer_bytes', { mode: 'number' }),
+  updatedAt: time('updated_at').notNull().defaultNow(),
+});
+
+// One user's transfer limit, across every organization they reach.
+export const userLimits = pgTable('user_limit', {
+  userId: text('user_id')
+    .primaryKey()
+    .references(() =&gt; user.id, { onDelete: 'cascade' }),
+  transferBytes: bigint('transfer_bytes', { mode: 'number' }),
+  updatedAt: time('updated_at').notNull().defaultNow(),
+});
+
+// A day's copy of what a tenant object counted. `scope` is 'org' for the
+// organization's own records, otherwise a repository's key digest.
+export const usageStorageDays = pgTable(
+  'usage_storage_day',
+  {
+    orgId: text('org')
+      .notNull()
+      .references(() =&gt; organizations.id, { onDelete: 'cascade' }),
+    day: date('day').notNull(),
+    scope: text('scope').notNull(),
+    bytes: bigint('bytes', { mode: 'number' }).notNull(),
+    records: bigint('records', { mode: 'number' }).notNull(),
+  },
+  (t) =&gt; [primaryKey({ columns: [t.orgId, t.day, t.scope] })]
+);
+
+// A day's copy of what an organization's meter counted, per payer.
+export const usageTransferDays = pgTable(
+  'usage_transfer_day',
+  {
+    orgId: text('org')
+      .notNull()
+      .references(() =&gt; organizations.id, { onDelete: 'cascade' }),
+    day: date('day').notNull(),
+    who: text('who').notNull(),
+    received: bigint('received', { mode: 'number' }).notNull(),
+    sent: bigint('sent', { mode: 'number' }).notNull(),
+    requests: bigint('requests', { mode: 'number' }).notNull(),
+  },
+  (t) =&gt; [primaryKey({ columns: [t.orgId, t.day, t.who] })]
+);</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t1s2" /><span class="label">
+                <strong>Generate the migration</strong><br />Run
+                <code>CI= moonx hub:db-generate</code> and rename the new file
+                to <code>drizzle/0004_usage.sql</code> (update its tag in
+                <code>drizzle/meta/_journal.json</code>). Put this comment at
+                its top, as <code>0003</code> has one: "Adds four tables and
+                changes none, so the Worker that runs before this deploy keeps
+                working." Keep
+                <code>SET LOCAL lock_timeout = '5s';</code> before the first
+                statement, because the foreign keys take short locks on
+                <code>organization</code> and <code>user</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t1s3" /><span class="label">
+                <strong>Write the failing test</strong><br /><code
+                  >test/limits.test.ts</code
+                >
+                starts <code>startDev()</code>, signs alice in and creates an
+                organization the way <code>test/orgs.test.ts</code> does, then
+                runs the script against the test Postgres.
+                <pre><code>const run = (...args: string[]) =&gt;
+  spawnSync('bun', ['scripts/limits.ts', ...args], {
+    cwd: join(import.meta.dir, '..'),
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      HUB_DB_HOST: '127.0.0.1',
+      HUB_DB_PORT: String(dev.postgres.port),
+      HUB_DB_NAME: dev.postgres.database,
+      HUB_DB_USER: dev.postgres.user,
+      HUB_DB_PASSWORD: dev.postgres.password,
+    },
+  });
+
+test('prints the defaults for an organization with no row', () =&gt; {
+  const out = run(org);
+  expect(out.status).toBe(0);
+  expect(out.stdout).toContain('storage   5 GiB (default)');
+  expect(out.stdout).toContain('transfer  50 GiB (default)');
+});
+
+test('sets one limit, prints before and after, and leaves the other', () =&gt; {
+  const out = run(org, '--storage', '20GiB');
+  expect(out.stdout).toContain('storage   5 GiB (default) -&gt; 20 GiB');
+  expect(run(org).stdout).toContain('transfer  50 GiB (default)');
+});
+
+test('sets a user limit by email and clears it with default', () =&gt; {
+  expect(run('--user', 'alice@hub.test', '--transfer', '1MiB').stdout).toContain(
+    'transfer  25 GiB (default) -&gt; 1 MiB'
+  );
+  expect(run('--user', 'alice@hub.test', '--transfer', 'default').stdout).toContain(
+    'transfer  1 MiB -&gt; 25 GiB (default)'
+  );
+});
+
+test('refuses zero, a fraction and an unknown handle without writing', () =&gt; {
+  expect(run(org, '--storage', '0').status).toBe(2);
+  expect(run(org, '--storage', '1.5GiB').status).toBe(2);
+  expect(run('no-such-org', '--storage', '1GiB').status).toBe(1);
+});</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t1s4" /><span class="label">
+                <strong>Run it and watch it fail</strong><br /><code
+                  >moonx hub:test -- test/limits.test.ts</code
+                >. Expect every test to fail because
+                <code>scripts/limits.ts</code> does not exist.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t1s5" /><span class="label">
+                <strong
+                  >Write <code>src/lib/bytes.ts</code> and
+                  <code>src/server/limits.ts</code></strong
+                ><br />In <code>bytes.ts</code>, <code>parseBytes</code> answers
+                a positive safe integer for <code>1048576</code>,
+                <code>20MiB</code> or <code>20GiB</code>, <code>null</code> for
+                <code>default</code>, and <code>undefined</code> for anything
+                else. <code>formatBytes</code> prints whole <code>GiB</code> or
+                <code>MiB</code> where the value divides evenly, else bytes.
+                <pre><code>export const DEFAULT_STORAGE_BYTES = 5 * 1024 ** 3;
+export const DEFAULT_ORG_TRANSFER_BYTES = 50 * 1024 ** 3;
+export const DEFAULT_USER_TRANSFER_BYTES = 25 * 1024 ** 3;
+// The transfer window: today in UTC and the 29 days before it.
+export const WINDOW_DAYS = 30;
+
+/** One organization's limits, read for the request that needs them. */
+export async function orgLimits(
+  orgId: string
+): Promise&lt;{ storage: number; transfer: number }&gt; {
+  const [row] = await db()
+    .select()
+    .from(organizationLimits)
+    .where(eq(organizationLimits.orgId, orgId));
+  return {
+    storage: row?.storageBytes ?? DEFAULT_STORAGE_BYTES,
+    transfer: row?.transferBytes ?? DEFAULT_ORG_TRANSFER_BYTES,
+  };
+}
+
+/** One user's transfer limit across every organization they reach. */
+export async function userTransferLimit(userId: string): Promise&lt;number&gt; {
+  const [row] = await db()
+    .select()
+    .from(userLimits)
+    .where(eq(userLimits.userId, userId));
+  return row?.transferBytes ?? DEFAULT_USER_TRANSFER_BYTES;
+}</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t1s6" /><span class="label">
+                <strong
+                  >Write <code>scripts/limits.ts</code> and the moon
+                  task</strong
+                ><br />Connect as <code>scripts/db-migrate.ts</code> does, with
+                <code>ssl: 'verify-full'</code> unless
+                <code>HUB_DB_HOST</code> is <code>127.0.0.1</code> or
+                <code>localhost</code>. Parse
+                <code>&lt;handle&gt; [--storage v] [--transfer v]</code> or
+                <code>--user &lt;email&gt; [--transfer v]</code>. Exit 2 on a
+                bad value before connecting, exit 1 when the handle or email
+                matches no row. With no flag, print and exit 0. With a flag,
+                upsert only the named column, then print each line as the name
+                padded to 10 characters, the value before,
+                <code> -&gt; </code> and the value after. A value from no row
+                prints with <code> (default)</code> after it. Add task
+                <code>limits</code> to <code>moon.yml</code> with
+                <code>command: 'bun scripts/limits.ts'</code>,
+                <code>cache: false</code>, <code>runInCI: 'always'</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t1s7" /><span class="label">
+                <strong>Run it and watch it pass</strong><br /><code
+                  >moonx hub:test -- test/limits.test.ts</code
+                >, then <code>moonx hub:test -- test/db.test.ts</code> to see
+                the older Worker queries still pass against the new schema, then
+                <code>moon run root:format root:lint</code> and
+                <code>moonx hub:typecheck</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t1s8" /><span class="label">
+                <strong>Commit</strong>
+                <pre><code>git add ee/hub &amp;&amp; git commit -m "feat(hub): keep usage limits in Postgres and change them with hub:limits"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 2: Count stored bytes in the tenant object</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/test/storage-usage.test.ts</code>,
+            <code>ee/hub/test/support/usage.ts</code> · Modify
+            <code>ee/hub/src/trusted/durable-backend.ts</code>,
+            <code>ee/hub/src/trusted/tenant-object.ts</code>,
+            <code>ee/hub/src/server/test-hooks.ts</code>,
+            <code>ee/hub/test/support/trusted.ts</code>,
+            <code>ee/hub/test/durable-backend.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Produces</dt>
+            <dd>
+              From <code>durable-backend.ts</code>:
+              <code>scopeOf(key: string): string</code>,
+              <code
+                >interface StorageUsage { sized: boolean; bytes: number;
+                records: number; scopes: { scope: string; bytes: number;
+                records: number }[] }</code
+              >, <code>DurableBackend.usage(): StorageUsage</code>.<br /><code
+                >TenantObject.storageUsage(): Promise&lt;StorageUsage &amp; {
+                databaseSize: number }&gt;</code
+              >, added to <code>TRUSTED_METHODS</code> in
+              <code>test-hooks.ts</code>.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t2s1" /><span class="label">
+                <strong>Write the failing test</strong><br />Move the
+                <code>probe</code> helper from
+                <code>test/durable-backend.test.ts</code> to
+                <code>test/support/trusted.ts</code> as
+                <code>probe(dev, tenant, body)</code>. Start
+                <code>test/support/usage.ts</code> with
+                <code>usage(dev, tenant)</code>, which is
+                <code>call(dev, tenant, 'storageUsage')</code>, and
+                <code>hook(dev, path)</code>, which posts to
+                <code>/__test/&lt;path&gt;</code> and expects 200. Later tasks
+                add their helpers to the same file. <code>R</code> stands for a
+                repository's digest.
+                <pre><code>const R = 'a'.repeat(64);
+const scope = (u: Usage, name: string) =&gt;
+  u.scopes.find((s) =&gt; s.scope === name) ?? { scope: name, bytes: 0, records: 0 };
+// Opening the authority may store records of its own, so the organization's
+// scope and the total are compared with what they were before the test wrote.
+let base: Usage;
+const sinceBase = async () =&gt; {
+  const u = await usage(dev, tenant);
+  return {
+    bytes: u.bytes - base.bytes,
+    org: scope(u, 'org').bytes - scope(base, 'org').bytes,
+    repo: scope(u, R),
+  };
+};
+
+test('counts a small value, a large one and the organization scope', async () =&gt; {
+  base = await usage(dev, tenant);
+  expect(base.sized).toBe(true);
+  await probe(dev, tenant, { op: 'put', key: `trusted/${tenant}/${R}/content/a`, value: b64('hello') });
+  await probe(dev, tenant, { op: 'put', key: `migrate/${tenant}/${R}/state/1`, fill: { size: 100_000, seed: 1 } });
+  await probe(dev, tenant, { op: 'put', key: 'authority/audit/x', value: b64('abc') });
+  expect(await sinceBase()).toEqual({
+    bytes: 100_008,
+    org: 3,
+    repo: { scope: R, bytes: 100_005, records: 2 },
+  });
+});
+
+test('a replaced value counts once, at its new size', async () =&gt; {
+  await probe(dev, tenant, { op: 'put', key: `trusted/${tenant}/${R}/content/a`, value: b64('hi') });
+  expect((await sinceBase()).repo).toEqual({ scope: R, bytes: 100_002, records: 2 });
+});
+
+test('putIfAbsent on an existing key adds nothing', async () =&gt; {
+  const before = await usage(dev, tenant);
+  expect(await probe(dev, tenant, { op: 'putIfAbsent', key: 'authority/audit/x', fill: { size: 50_000, seed: 2 } })).toBe(false);
+  expect(await usage(dev, tenant)).toEqual(before);
+});
+
+test('a delete takes the bytes and the record away', async () =&gt; {
+  await probe(dev, tenant, { op: 'delete', key: `migrate/${tenant}/${R}/state/1` });
+  expect((await sinceBase()).repo).toEqual({ scope: R, bytes: 2, records: 1 });
+  await probe(dev, tenant, { op: 'delete', key: 'never/stored' });
+  expect((await sinceBase()).bytes).toBe(5);
+});
+
+test('an eviction and a restart leave the count as it was', async () =&gt; {
+  const before = await usage(dev, tenant);
+  await evict(dev, tenant);
+  expect(await usage(dev, tenant)).toEqual(before);
+  await dev.restart();
+  expect(await usage(dev, tenant)).toEqual(before);
+});</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t2s2" /><span class="label">
+                <strong>Run it and watch it fail</strong><br /><code
+                  >moonx hub:test -- test/storage-usage.test.ts</code
+                >. Expect <code>storageUsage answered 404</code>, since the
+                method is not in <code>TRUSTED_METHODS</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t2s3" /><span class="label">
+                <strong
+                  >Add the column, the tables and <code>scopeOf</code></strong
+                ><br />In the <code>DurableBackend</code> constructor, after the
+                existing <code>CREATE TABLE</code> statements.
+                <code>PRAGMA table_info</code> tells whether
+                <code>n</code> exists, because SQLite has no
+                <code>ADD COLUMN IF NOT EXISTS</code>.
+                <pre><code>// The repository a key belongs to, by the digest in its third segment, or
+// 'org' for everything that belongs to no repository, such as policy versions
+// and audit records. The migrator files a repository's records
+// under trusted/&lt;tenant&gt;/&lt;digest&gt;/ and migrate/&lt;tenant&gt;/&lt;digest&gt;/.
+export function scopeOf(key: string): string {
+  const [area, , digest, rest] = key.split('/', 4);
+  return (area === 'trusted' || area === 'migrate') &amp;&amp;
+    rest !== undefined &amp;&amp;
+    digest !== undefined &amp;&amp;
+    digest !== ''
+    ? digest
+    : 'org';
+}
+
+// in the constructor:
+const columns = this.#sql
+  .exec&lt;{ name: string }&gt;('PRAGMA table_info(kv)')
+  .toArray()
+  .map((c) =&gt; c.name);
+// kv.n is the byte length of the stored value, wherever it lives.
+if (!columns.includes('n')) this.#sql.exec('ALTER TABLE kv ADD COLUMN n INTEGER');
+this.#sql.exec(
+  'CREATE TABLE IF NOT EXISTS usage (scope TEXT PRIMARY KEY, bytes INTEGER NOT NULL, records INTEGER NOT NULL) WITHOUT ROWID'
+);
+this.#sql.exec(
+  'CREATE TABLE IF NOT EXISTS usage_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID'
+);
+// An object with no rows has nothing to size.
+if (this.#sql.exec('SELECT 1 FROM kv LIMIT 1').toArray().length === 0) {
+  this.#sql.exec("INSERT OR IGNORE INTO usage_meta (k, v) VALUES ('sized', '1')");
+}</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t2s4" /><span class="label">
+                <strong>Count in the same transaction as the row</strong
+                ><br />Change <code>put</code>, <code>putIfAbsent</code> and
+                <code>delete</code>. The R2 write stays before the transaction
+                and the R2 delete after it, as today. <code>Row</code> gains
+                <code>n: number | null</code>, and <code>#row</code> selects it.
+                <pre><code>async put(key: string, bytes: Uint8Array): Promise&lt;void&gt; {
+  const r2 = await this.#stage(bytes);
+  const before = this.#storage.transactionSync(() =&gt; {
+    const old = this.#row(key);
+    this.#sql.exec(
+      'INSERT OR REPLACE INTO kv (k, v, r2, n) VALUES (?, ?, ?, ?)',
+      key,
+      r2 === null ? copy(bytes) : null,
+      r2,
+      bytes.byteLength
+    );
+    this.#add(key, bytes.byteLength - (old?.n ?? 0), old === undefined ? 1 : 0);
+    return old;
+  });
+  if (before?.r2 != null) await this.#bucket.delete(before.r2);
+}
+
+async delete(key: string): Promise&lt;void&gt; {
+  const row = this.#storage.transactionSync(() =&gt; {
+    const old = this.#row(key);
+    if (old === undefined) return undefined;
+    this.#sql.exec('DELETE FROM kv WHERE k = ?', key);
+    this.#add(key, -(old.n ?? 0), -1);
+    return old;
+  });
+  if (row?.r2 != null) await this.#bucket.delete(row.r2);
+}
+
+// Adds to a scope's totals. Task 3 makes this skip keys the sizing scan has
+// not reached yet.
+#add(key: string, bytes: number, records: number): void {
+  this.#sql.exec(
+    'INSERT INTO usage (scope, bytes, records) VALUES (?, ?, ?) ON CONFLICT (scope) DO UPDATE SET bytes = bytes + excluded.bytes, records = records + excluded.records',
+    scopeOf(key),
+    bytes,
+    records
+  );
+}</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t2s5" /><span class="label">
+                <strong
+                  >Finish <code>putIfAbsent</code>, <code>usage()</code> and
+                  <code>storageUsage()</code></strong
+                ><br /><code>putIfAbsent</code> runs its
+                <code>INSERT OR IGNORE</code> with <code>n</code> and calls
+                <code>#add(key, bytes.byteLength, 1)</code> inside one
+                <code>transactionSync</code>, only when
+                <code>rowsWritten &gt; 0</code>. <code>usage()</code> reads the
+                <code>usage</code> table, drops scopes whose records are 0, sums
+                the rest and reads <code>sized</code> from
+                <code>usage_meta</code>.
+                <code>TenantObject.storageUsage()</code> returns
+                <code
+                  >{ ...this.#svc().backend.usage(), databaseSize:
+                  this.ctx.storage.sql.databaseSize }</code
+                >. Add <code>'storageUsage'</code> to
+                <code>TRUSTED_METHODS</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t2s6" /><span class="label">
+                <strong>Run it and watch it pass</strong><br /><code
+                  >moonx hub:test -- test/storage-usage.test.ts</code
+                >, then
+                <code
+                  >moonx hub:test -- test/durable-backend.test.ts
+                  test/tenant-object.test.ts
+                  test/migration-recovery.test.ts</code
+                >
+                for the paths that worked before, then
+                <code>moon run root:format root:lint</code> and
+                <code>moonx hub:typecheck</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t2s7" /><span class="label">
+                <strong>Commit</strong>
+                <pre><code>git add ee/hub &amp;&amp; git commit -m "feat(hub): count stored bytes per repository inside the tenant object"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 3: Size the rows written before the count existed</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/test/storage-sizing.test.ts</code> · Modify
+            <code>ee/hub/src/trusted/durable-backend.ts</code>,
+            <code>ee/hub/src/trusted/tenant-object.ts</code>,
+            <code>ee/hub/src/server/test-hooks.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>DurableBackend.usage()</code>, <code>#add</code> and
+              <code>scopeOf</code> from Task 2.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              <code
+                >DurableBackend.sizeSlice(maxRows = 5000, maxObjects = 200):
+                Promise&lt;boolean&gt;</code
+              >, true when the scan is done.<br /><code
+                >TenantObject.alarm()</code
+              >, which runs slices one second apart until sized.<br />Test hooks
+              <code>TenantObject.testUnsize(manual: boolean)</code> and
+              <code>testSizeSlice(maxRows: number)</code>, reached as
+              <code>/__test/tenant/:id/unsize?manual=1</code> and
+              <code>/__test/tenant/:id/size?rows=n</code>.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t3s1" /><span class="label">
+                <strong>Write the failing test</strong><br /><code
+                  >testUnsize</code
+                >
+                puts the object in the state production objects are in: every
+                <code>n</code> null, no totals, no <code>sized</code> marker.
+                With <code>manual</code>, the alarm does not run, so the test
+                drives the scan one slice at a time.
+                <pre><code>// Keys under a/ sort before every key the authority writes, so the test
+// knows which of its rows the first slice of four has passed.
+const key = (i: number) =&gt; `a/${String(i).padStart(2, '0')}`;
+const size = (i: number) =&gt; (i % 3 === 0 ? 40_000 : 100);
+
+test('an object written before the count is sized to the same totals', async () =&gt; {
+  for (let i = 0; i &lt; 12; i++) {
+    await probe(dev, tenant, { op: 'put', key: key(i), fill: { size: size(i), seed: i } });
+  }
+  const before = await usage(dev, tenant);
+  await hook(dev, `tenant/${tenant}/unsize`);
+  expect((await usage(dev, tenant)).sized).toBe(false);
+  await eventually(async () =&gt; expect((await usage(dev, tenant)).sized).toBe(true));
+  expect(await usage(dev, tenant)).toEqual(before);
+});
+
+test('writes on both sides of the cursor are counted once', async () =&gt; {
+  const before = await usage(dev, tenant);
+  await hook(dev, `tenant/${tenant}/unsize?manual=1`);
+  await hook(dev, `tenant/${tenant}/size?rows=4`);
+  // Behind the cursor, which is at a/03: these change the totals at once.
+  await probe(dev, tenant, { op: 'put', key: key(0), value: b64('x') });
+  await probe(dev, tenant, { op: 'delete', key: key(1) });
+  // Ahead of it: the scan has to pick these up itself.
+  await probe(dev, tenant, { op: 'put', key: key(10), value: b64('yy') });
+  await probe(dev, tenant, { op: 'delete', key: key(11) });
+  await probe(dev, tenant, { op: 'put', key: 'a/zz', value: b64('zzz') });
+  while (!(await usage(dev, tenant)).sized) await hook(dev, `tenant/${tenant}/size?rows=4`);
+  const after = await usage(dev, tenant);
+  expect(after.bytes).toBe(before.bytes - size(0) + 1 - size(1) - size(10) + 2 - size(11) + 3);
+  expect(after.records).toBe(before.records - 1);
+});
+
+test('a row with no size, as a rolled-back Worker writes one, starts the scan again', async () =&gt; {
+  const before = await usage(dev, tenant);
+  await hook(dev, `tenant/${tenant}/unsize-one?k=${encodeURIComponent(key(5))}`);
+  await eventually(async () =&gt; expect((await usage(dev, tenant)).sized).toBe(true));
+  expect(await usage(dev, tenant)).toEqual(before);
+});</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t3s2" /><span class="label">
+                <strong>Run it and watch it fail</strong><br /><code
+                  >moonx hub:test -- test/storage-sizing.test.ts</code
+                >. Expect 404 from the <code>unsize</code> hook.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t3s3" /><span class="label">
+                <strong>Implement the scan</strong><br />The cursor is the last
+                key scanned, stored in <code>usage_meta</code> as
+                <code>cursor</code>. <code>#counted(key)</code> is true when
+                <code>sized</code> is set or <code>key &lt;= cursor</code>.
+                <code>#add(key, bytes, records, scanning = false)</code> returns
+                early when <code>scanning</code> is false and
+                <code>#counted(key)</code> is false. R2 sizes are read with
+                <code>head</code> before the transaction, which then reads the
+                range again.
+                <pre><code>async sizeSlice(maxRows = 5000, maxObjects = 200): Promise&lt;boolean&gt; {
+  if (this.#meta('sized') !== undefined) return true;
+  const after = this.#meta('cursor') ?? '';
+  const rows = this.#sql
+    .exec&lt;{ k: string; r2: string | null; n: number | null }&gt;(
+      'SELECT k, r2, n FROM kv WHERE k &gt; ? ORDER BY k LIMIT ?',
+      after,
+      maxRows
+    )
+    .toArray();
+  // The slice ends before the row that would need one R2 lookup too many.
+  const batch: typeof rows = [];
+  let objects = 0;
+  for (const row of rows) {
+    if (row.n === null &amp;&amp; row.r2 !== null &amp;&amp; ++objects &gt; maxObjects) break;
+    batch.push(row);
+  }
+  const heads = new Map&lt;string, number&gt;();
+  await Promise.all(
+    batch.map(async ({ r2, n }) =&gt; {
+      if (n === null &amp;&amp; r2 !== null) {
+        heads.set(r2, (await this.#bucket.head(r2))?.size ?? 0);
+      }
+    })
+  );
+  const last = batch.at(-1)?.k;
+  this.#storage.transactionSync(() =&gt; {
+    if (last !== undefined) {
+      // Read the range again: a write during the lookups above may have
+      // added, replaced or removed a key in it, and each such write left the
+      // totals alone because its key was past the cursor.
+      const range = this.#sql
+        .exec&lt;{ k: string; r2: string | null; n: number | null; len: number | null }&gt;(
+          'SELECT k, r2, n, length(v) AS len FROM kv WHERE k &gt; ? AND k &lt;= ? ORDER BY k',
+          after,
+          last
+        )
+        .toArray();
+      for (const row of range) {
+        const size = row.n ?? (row.r2 === null ? (row.len ?? 0) : (heads.get(row.r2) ?? 0));
+        if (row.n === null) this.#sql.exec('UPDATE kv SET n = ? WHERE k = ?', size, row.k);
+        this.#add(row.k, size, 1, true);
+      }
+      this.#setMeta('cursor', last);
+    }
+    if (batch.length === rows.length &amp;&amp; rows.length &lt; maxRows) this.#setMeta('sized', '1');
+  });
+  return this.#meta('sized') !== undefined;
+}</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t3s4" /><span class="label">
+                <strong>Decide at open whether to size again</strong><br />In
+                the constructor, after the tables exist: when
+                <code>sized</code> is set but
+                <code>SELECT 1 FROM kv WHERE n IS NULL LIMIT 1</code> finds a
+                row, delete every row of <code>usage</code> and the
+                <code>sized</code> and <code>cursor</code> rows of
+                <code>usage_meta</code>. Create
+                <code
+                  >CREATE INDEX IF NOT EXISTS kv_unsized ON kv (k) WHERE n IS
+                  NULL</code
+                >
+                first, so that check reads one index entry. The index is empty
+                once sizing is done.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t3s5" /><span class="label">
+                <strong>Run the scan from the alarm</strong><br /><code
+                  >TenantObject.alarm()</code
+                >
+                calls <code>backend.sizeSlice()</code> and, when it answers
+                false, <code>ctx.storage.setAlarm(Date.now() + 1000)</code>. At
+                the end of <code>blockConcurrencyWhile</code> in the
+                constructor, when <code>backend.usage().sized</code> is false
+                and no <code>manual</code> marker is in <code>usage_meta</code>,
+                set an alarm for now. Task 8 extends the same alarm. Add the
+                three test hooks; <code>unsize-one</code> sets one row's
+                <code>n</code> to null and evicts the object.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t3s6" /><span class="label">
+                <strong>Run it and watch it pass</strong><br /><code
+                  >moonx hub:test -- test/storage-sizing.test.ts
+                  test/storage-usage.test.ts</code
+                >, then <code>moon run root:format root:lint</code> and
+                <code>moonx hub:typecheck</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t3s7" /><span class="label">
+                <strong>Commit</strong>
+                <pre><code>git add ee/hub &amp;&amp; git commit -m "feat(hub): size the records of organizations that predate the storage count"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>
+          Task 4: Refuse writes past the storage limit and the fixed ceiling
+        </h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/test/storage-limit.test.ts</code> · Modify
+            <code>ee/hub/src/server/errors.ts</code>,
+            <code>ee/hub/src/trusted/client.ts</code>,
+            <code>ee/hub/src/trusted/tenant-object.ts</code>,
+            <code>ee/hub/src/server/machine.ts</code>,
+            <code>ee/hub/src/server/test-hooks.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>orgLimits</code> from Task 1,
+              <code>DurableBackend.usage()</code> from Task 2, sizing from Task
+              3.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              <code>HubError(status, code, message, retryAfter?: number)</code>;
+              <code>errorResponse</code> sends <code>retry-after</code> when it
+              is set.<br /><code>STORAGE_CEILING = 8_000_000_000</code> in
+              <code>trusted/client.ts</code>.<br /><code
+                >TenantObject.storageGate(limit: number):
+                Promise&lt;Outcome&lt;null&gt;&gt;</code
+              >. <code>migrateOpen</code>, <code>migrateEvidence</code>,
+              <code>migrateUpload</code> and <code>migratePatches</code> take
+              <code>limit: number</code> as their last argument.<br />Refusal
+              codes <code>storage_limit</code>, <code>storage_full</code>,
+              <code>usage_sizing</code>. Test hook
+              <code>TenantObject.testCeiling(bytes: number | null)</code> at
+              <code>/__test/tenant/:id/ceiling?bytes=n</code>.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t4s1" /><span class="label">
+                <strong>Write the failing test</strong><br />Alice is an admin
+                of <code>org</code> with a linked key <code>owner</code>. Add to
+                <code>test/support/usage.ts</code>:
+                <code>setLimit(dev, handle, limits)</code> and
+                <code>setUserLimit(dev, userId, bytes)</code>, which write the
+                limit tables with <code>postgres(dev.postgres.url)</code>;
+                <code>usageOf(handle)</code>, which is <code>usage</code> for
+                the handle's tenant ID; <code>files(n, size)</code>, one version
+                of <code>n</code> files named <code>f0.txt</code> onward, each
+                <code>size</code> bytes of random text;
+                <code>migrationOf(key, org, repo)</code>, a
+                <code>HubMigration</code> made as <code>migrateFrom</code> makes
+                one; and <code>prepareRaw</code>, which signs a prepare request
+                and returns the raw <code>Response</code>. The test binds
+                <code>dev</code> in local wrappers.
+                <pre><code>test('a migration that crosses the storage limit partway is refused', async () =&gt; {
+  await migrateRepo(dev, owner, org, 'first', [files(4, 2_000)]);
+  const used = (await usageOf(org)).bytes;
+  await setLimit(org, { storage: used + 64 * 1024 });
+  const refused = await migrateRepo(dev, owner, org, 'second', [files(40, 8_000)]).catch((e) =&gt; e);
+  expect(refused).toBeInstanceOf(HubRefusal);
+  expect(refused.status).toBe(403);
+  expect(refused.code).toBe('storage_limit');
+  // It got past prepare and open: the limit was crossed by its own writes.
+  expect((await usageOf(org)).bytes).toBeGreaterThan(used + 64 * 1024);
+  expect((await usageOf(org)).bytes).toBeLessThan(used + 64 * 1024 + 17 * 1024 * 1024);
+});
+
+test('reading still works at the limit', async () =&gt; {
+  const res = await alice.fetch(`/api/tree/${org}/first`);
+  expect(res.status).toBe(200);
+  expect((await alice.fetch(`/api/raw/${org}/first/f0.txt`)).status).toBe(200);
+});
+
+test('status and rollback still work at the limit', async () =&gt; {
+  const migration = await migrationOf(owner, org, 'second');
+  expect(await migration.status()).not.toBeNull();
+  expect((await migration.rollback()).state).toBe('rolled_back');
+});
+
+test('a new migration is refused at prepare, and goes through once the limit is raised', async () =&gt; {
+  await setLimit(org, { storage: 1 });
+  const refused = await migrateRepo(dev, owner, org, 'third', [files(2, 100)]).catch((e) =&gt; e);
+  expect([refused.status, refused.code]).toEqual([403, 'storage_limit']);
+  await setLimit(org, { storage: 1024 ** 3 });
+  await migrateRepo(dev, owner, org, 'third', [files(2, 100)]);
+  expect((await alice.fetch(`/api/tree/${org}/third`)).status).toBe(200);
+});
+
+test('the fixed ceiling wins over any limit', async () =&gt; {
+  await hook(`tenant/${await tenantIdOf(dev, org)}/ceiling?bytes=1`);
+  const refused = await migrateRepo(dev, owner, org, 'fourth', [files(2, 100)]).catch((e) =&gt; e);
+  expect([refused.status, refused.code]).toEqual([403, 'storage_full']);
+  expect((await alice.fetch(`/api/tree/${org}/first`)).status).toBe(200);
+});
+
+test('writes wait while existing rows are sized', async () =&gt; {
+  await hook(`tenant/${await tenantIdOf(dev, org)}/ceiling`);
+  await hook(`tenant/${await tenantIdOf(dev, org)}/unsize?manual=1`);
+  const res = await prepareRaw(owner, org, 'fifth');
+  expect(res.status).toBe(503);
+  expect(res.headers.get('retry-after')).toBe('5');
+  expect((await res.json()).error).toBe('usage_sizing');
+  expect((await alice.fetch(`/api/tree/${org}/first`)).status).toBe(200);
+});</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t4s2" /><span class="label">
+                <strong>Run it and watch it fail</strong><br /><code
+                  >moonx hub:test -- test/storage-limit.test.ts</code
+                >. Expect the first test to fail with the migration succeeding.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t4s3" /><span class="label">
+                <strong>Give a refusal its <code>Retry-After</code></strong
+                ><br /><code>HubError</code> takes an optional fourth argument
+                <code>retryAfter</code> in whole seconds.
+                <code>errorResponse</code> adds the header when it is set.
+                Nothing else in <code>errors.ts</code> changes.
+                <pre><code>export function errorResponse(error: HubError): Response {
+  const body =
+    error.status === 404
+      ? NOT_FOUND_BODY
+      : JSON.stringify({ error: error.code, message: error.message });
+  const headers: Record&lt;string, string&gt; = { 'content-type': 'application/json' };
+  if (error.retryAfter !== undefined) headers['retry-after'] = String(error.retryAfter);
+  return new Response(body, { status: error.status, headers });
+}</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t4s4" /><span class="label">
+                <strong>Gate the writing steps in the tenant object</strong
+                ><br /><code>#gate(limit)</code> runs after
+                <code>#authorize</code>, so a caller with no credential learns
+                nothing. <code>UsageRefusal</code> is a small
+                <code>Error</code> subclass with a <code>code</code>, so
+                <code>#run</code> turns it into an <code>Outcome</code>.
+                <code>#step</code> takes an optional <code>limit</code> and
+                calls <code>#gate</code> when it is given. The messages are what
+                the CLI prints after <code>refused:</code>.
+                <pre><code>#gate(limit: number): void {
+  const usage = this.#svc().backend.usage();
+  if (!usage.sized) {
+    throw new UsageRefusal('usage_sizing', 'ThadHub is still counting what this organization stores; try again in a few seconds');
+  }
+  const ceiling = this.#ceiling ?? STORAGE_CEILING;
+  if (this.ctx.storage.sql.databaseSize &gt;= ceiling) {
+    throw new UsageRefusal('storage_full', 'this organization holds as much as ThadHub can store for one organization; roll a repository back to make room');
+  }
+  if (usage.bytes &gt;= limit) {
+    throw new UsageRefusal('storage_limit', `this organization has reached its storage limit of ${formatBytes(limit)}; ask for a higher limit or roll a repository back, then run the command again`);
+  }
+}
+
+/** For prepare, which reserves a repository before any credential exists. */
+async storageGate(limit: number): Promise&lt;Outcome&lt;null&gt;&gt; {
+  return this.#run(() =&gt; {
+    this.#gate(limit);
+    return null;
+  });
+}</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t4s5" /><span class="label">
+                <strong>Pass the limit from the machine routes</strong><br />In
+                <code>migrateStep</code>, read
+                <code>const limits = await orgLimits(orgId)</code> once for the
+                steps <code>open</code>, <code>evidence</code>,
+                <code>upload</code> and <code>patches</code> and pass
+                <code>limits.storage</code> to the tenant call. In
+                <code>prepare</code>, call <code>storageGate</code> after the
+                admin check and before the repository row is reserved, and throw
+                its refusal through <code>answer</code>. In
+                <code>statusFor</code>, map <code>usage_sizing</code> to 503. In
+                <code>answer</code>, build the <code>HubError</code> with
+                <code>retryAfter</code> 5 for <code>usage_sizing</code>.
+                <code>storage_limit</code> and <code>storage_full</code> already
+                fall to the default 403.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t4s6" /><span class="label">
+                <strong>Run it and watch it pass</strong><br /><code
+                  >moonx hub:test -- test/storage-limit.test.ts</code
+                >, then
+                <code
+                  >moonx hub:test -- test/trusted-routes.test.ts
+                  test/migration-recovery.test.ts test/e2e/matrix.test.ts</code
+                >
+                for migrations that worked before, then
+                <code>moon run root:format root:lint</code> and
+                <code>moonx hub:typecheck</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t4s7" /><span class="label">
+                <strong>Commit</strong>
+                <pre><code>git add ee/hub &amp;&amp; git commit -m "feat(hub): refuse migration writes past the storage limit and before the tenant object fills"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 5: The <code>UsageMeter</code> object</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/trusted/usage-meter.ts</code>,
+            <code>ee/hub/test/usage-meter.test.ts</code> · Modify
+            <code>ee/hub/src/env.ts</code>, <code>ee/hub/src/worker.ts</code>,
+            <code>ee/hub/alchemy.run.ts</code>,
+            <code>ee/hub/src/server/test-hooks.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd><code>WINDOW_DAYS</code> from Task 1.</dd>
+            <dt>Produces</dt>
+            <dd>
+              Binding
+              <code>USAGE: DurableObjectNamespace&lt;UsageMeter&gt;</code
+              >.<br /><code
+                >type RouteGroup = 'read' | 'raw' | 'migrate' | 'machine' |
+                'manage'</code
+              >.<br /><code
+                >interface TransferEntry { who: string; key: string; group:
+                RouteGroup; received: number; sent: number }</code
+              >.<br /><code
+                >interface TransferDecision { allowed: boolean; used: number;
+                retryAfter: number | null }</code
+              >.<br /><code
+                >interface TransferReport { since: number | null; used: number;
+                backAtMidnight: number; secondsToMidnight: number; rows:
+                (TransferEntry &amp; { requests: number })[] }</code
+              >.<br /><code>class UsageMeter</code> with
+              <code>check(limit: number): Promise&lt;TransferDecision&gt;</code
+              >, <code>add(entry: TransferEntry): Promise&lt;void&gt;</code>,
+              <code>report(): Promise&lt;TransferReport&gt;</code>,
+              <code>testClock(offsetMs: number)</code> and
+              <code>testEvict()</code>.<br />Test hook
+              <code>/__test/meter/:name/:method</code> with a JSON array of
+              arguments.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t5s1" /><span class="label">
+                <strong>Write the failing test</strong><br /><code
+                  >meter(name, method, ...args)</code
+                >
+                posts to the hook. Day arithmetic uses the clock hook, never
+                real waiting.
+                <pre><code>const DAY = 86_400_000;
+const entry = (who: string, bytes: number) =&gt; ({ who, key: 'web', group: 'read', received: 0, sent: bytes });
+
+test('adds requests to one row per day, payer, key and group', async () =&gt; {
+  await meter(name, 'add', entry('user:a', 100));
+  await meter(name, 'add', entry('user:a', 50));
+  await meter(name, 'add', { ...entry('user:a', 7), key: 'did:key:z1', group: 'migrate', received: 3 });
+  const report = await meter(name, 'report');
+  expect(report.used).toBe(160);
+  expect(report.rows).toContainEqual({ who: 'user:a', key: 'web', group: 'read', received: 0, sent: 150, requests: 2 });
+  expect(report.rows).toContainEqual({ who: 'user:a', key: 'did:key:z1', group: 'migrate', received: 3, sent: 7, requests: 1 });
+});
+
+test('public reads and failed authentication never count toward the limit', async () =&gt; {
+  await meter(name, 'add', entry('public', 10_000));
+  await meter(name, 'add', entry('none', 10_000));
+  expect(await meter(name, 'check', 161)).toEqual({ allowed: true, used: 160, retryAfter: null });
+});
+
+test('at the limit it refuses until the day that holds the bytes leaves the window', async () =&gt; {
+  const refused = await meter(name, 'check', 160);
+  expect(refused.allowed).toBe(false);
+  expect(refused.retryAfter).toBeGreaterThan(29 * 86_400);
+  expect(refused.retryAfter).toBeLessThanOrEqual(30 * 86_400);
+  await meter(name, 'testClock', 29 * DAY);
+  expect((await meter(name, 'check', 160)).allowed).toBe(false);
+  await meter(name, 'testClock', 30 * DAY);
+  expect(await meter(name, 'check', 160)).toEqual({ allowed: true, used: 0, retryAfter: null });
+});
+
+test('retryAfter names the first midnight that brings the sum under the limit', async () =&gt; {
+  const two = `org|${crypto.randomUUID()}`;
+  await meter(two, 'add', entry('user:a', 100));
+  await meter(two, 'testClock', 10 * DAY);
+  await meter(two, 'add', entry('user:a', 100));
+  // Limit 150: day 0 has to leave, which happens 20 midnights from day 10.
+  const refused = await meter(two, 'check', 150);
+  expect(Math.ceil(refused.retryAfter / 86_400)).toBe(20);
+});
+
+test('an evicted meter keeps its count', async () =&gt; {
+  const before = await meter(name, 'report');
+  await meter(name, 'testEvict').catch(() =&gt; undefined);
+  expect(await meter(name, 'report')).toEqual(before);
+});</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t5s2" /><span class="label">
+                <strong>Run it and watch it fail</strong><br /><code
+                  >moonx hub:test -- test/usage-meter.test.ts</code
+                >. Expect 404 from <code>/__test/meter</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t5s3" /><span class="label">
+                <strong>Write the object</strong><br /><code>#today()</code> is
+                <code
+                  >Math.floor((Date.now() + this.#clockOffset) /
+                  86_400_000)</code
+                >. The clock offset is kept in storage so it survives the
+                eviction test. <code>report()</code> reads the same window,
+                <code>backAtMidnight</code> is the sum for day
+                <code>today - WINDOW_DAYS + 1</code>, and <code>since</code> is
+                the first day with a row, in milliseconds.
+                <pre><code>export class UsageMeter extends DurableObject&lt;HubEnv&gt; {
+  constructor(ctx: DurableObjectState, env: HubEnv) {
+    super(ctx, env);
+    ctx.storage.sql.exec(
+      'CREATE TABLE IF NOT EXISTS transfer (day INTEGER NOT NULL, who TEXT NOT NULL, key TEXT NOT NULL, grp TEXT NOT NULL, received INTEGER NOT NULL, sent INTEGER NOT NULL, requests INTEGER NOT NULL, PRIMARY KEY (day, who, key, grp)) WITHOUT ROWID'
+    );
+  }
+
+  // Whether the window's bytes are under `limit`. Public reads and requests
+  // that failed authentication are counted but charged to nobody.
+  async check(limit: number): Promise&lt;TransferDecision&gt; {
+    const today = this.#today();
+    const days = this.ctx.storage.sql
+      .exec&lt;{ day: number; bytes: number }&gt;(
+        "SELECT day, SUM(received + sent) AS bytes FROM transfer WHERE day &gt; ? AND who NOT IN ('public', 'none') GROUP BY day",
+        today - WINDOW_DAYS
+      )
+      .toArray();
+    const used = days.reduce((sum, d) =&gt; sum + d.bytes, 0);
+    if (used &lt; limit) return { allowed: true, used, retryAfter: null };
+    // Each midnight drops the oldest day still in the window.
+    let left = used;
+    let nights = 0;
+    for (let leaving = today - WINDOW_DAYS + 1; left &gt;= limit; leaving++) {
+      left -= days.find((d) =&gt; d.day === leaving)?.bytes ?? 0;
+      nights++;
+    }
+    return {
+      allowed: false,
+      used,
+      retryAfter: this.#secondsToMidnight() + (nights - 1) * 86_400,
+    };
+  }
+
+  async add(entry: TransferEntry): Promise&lt;void&gt; {
+    this.ctx.storage.sql.exec(
+      'INSERT INTO transfer (day, who, key, grp, received, sent, requests) VALUES (?, ?, ?, ?, ?, ?, 1) ON CONFLICT (day, who, key, grp) DO UPDATE SET received = received + excluded.received, sent = sent + excluded.sent, requests = requests + 1',
+      this.#today(),
+      entry.who,
+      entry.key,
+      entry.group,
+      entry.received,
+      entry.sent
+    );
+  }
+}</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t5s4" /><span class="label">
+                <strong>Bind and export it</strong><br />In
+                <code>alchemy.run.ts</code>, add
+                <code
+                  >USAGE:
+                  Cloudflare.DurableObject&lt;UsageMeter&gt;('UsageMeter')</code
+                >
+                beside <code>RATE_LIMITER</code>. Add <code>USAGE</code> to
+                <code>HubEnv</code>, export <code>UsageMeter</code> from
+                <code>worker.ts</code>, and add the
+                <code>/__test/meter/:name/:method</code> hook for
+                <code>check</code>, <code>add</code>, <code>report</code>,
+                <code>testClock</code> and <code>testEvict</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t5s5" /><span class="label">
+                <strong>Run it and watch it pass</strong><br /><code
+                  >moonx hub:test -- test/usage-meter.test.ts</code
+                >, then <code>moonx hub:test -- test/health.test.ts</code> to
+                see the hook answers 404 on a stage without hooks, then
+                <code>moon run root:format root:lint</code> and
+                <code>moonx hub:typecheck</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t5s6" /><span class="label">
+                <strong>Commit</strong>
+                <pre><code>git add ee/hub &amp;&amp; git commit -m "feat(hub): count transfer in a rolling 30 days, one meter per organization and per user"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 6: Charge a request and count its bytes</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/server/usage.ts</code>,
+            <code>ee/hub/test/transfer.test.ts</code> · Modify
+            <code>ee/hub/src/server/context.ts</code>,
+            <code>ee/hub/src/worker.ts</code>,
+            <code>ee/hub/src/server/signed-request.ts</code>,
+            <code>ee/hub/src/server/repo.ts</code>,
+            <code>ee/hub/src/routes/api/raw/$org/$repo/$.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>UsageMeter</code>, <code>RouteGroup</code>,
+              <code>TransferEntry</code> from Task 5. <code>orgLimits</code>,
+              <code>userTransferLimit</code> from Task 1.
+              <code>HubError</code> with <code>retryAfter</code> from Task 4.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              From <code>src/server/usage.ts</code>:<br /><code
+                >interface Payer { orgId: string; who: 'member' | 'public' |
+                'other' | 'none'; userId?: string; key?: string; group:
+                RouteGroup; limited: boolean }</code
+              >,<br /><code>charge(payer: Payer): Promise&lt;void&gt;</code>,
+              <code>unauthenticated(): void</code>,
+              <code>noteReceived(bytes: number): void</code>,
+              <code>settle(response: Response): Response</code>.<br /><code
+                >openRepo(viewer, handle, repo, group: RouteGroup =
+                'read')</code
+              >.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t6s1" /><span class="label">
+                <strong>Write the failing test</strong><br />Alice and Bob are
+                members of <code>org</code> with read on <code>app</code>. Carol
+                is signed in and belongs to no organization. <code>pub</code> is
+                a public repository of <code>org</code>.
+                <code>orgMeter()</code> and <code>userMeter(email)</code> read
+                <code>report</code> through the meter hook.
+                <code>settled</code> waits until the meter's request count stops
+                changing, because the add runs after the response ends.
+                <pre><code>test("a member's download is on their row in the organization and on their own meter", async () =&gt; {
+  const res = await alice.fetch(`/api/raw/${org}/app/big.txt`);
+  const bytes = (await res.arrayBuffer()).byteLength;
+  const row = await settled(() =&gt; rowOf(orgMeter(), `user:${aliceId}`, 'raw'));
+  expect(row).toMatchObject({ key: 'web', received: 0, sent: bytes, requests: 1 });
+  expect(await rowOf(userMeter(aliceId), `org:${orgId}`, 'raw')).toMatchObject({ sent: bytes, requests: 1 });
+});
+
+test('a second member has their own row', async () =&gt; {
+  await (await bob.fetch(`/api/tree/${org}/app`)).arrayBuffer();
+  expect(await settled(() =&gt; rowOf(orgMeter(), `user:${bobId}`, 'read'))).toMatchObject({ requests: 1 });
+  expect(await rowOf(orgMeter(), `user:${aliceId}`, 'read')).toBeUndefined();
+});
+
+test("a visitor's read of a public repository is a public read", async () =&gt; {
+  const res = await fetch(`${dev.base}/api/raw/${org}/pub/a.txt`);
+  const bytes = (await res.arrayBuffer()).byteLength;
+  expect(await settled(() =&gt; rowOf(orgMeter(), 'public', 'raw'))).toMatchObject({ sent: bytes, requests: 1 });
+});
+
+test('a signed-in outsider pays for a public read from their own limit', async () =&gt; {
+  await (await carol.fetch(`/api/raw/${org}/pub/a.txt`)).arrayBuffer();
+  expect(await settled(() =&gt; rowOf(orgMeter(), 'public', 'raw'))).toMatchObject({ requests: 2 });
+  expect(await rowOf(userMeter(carolId), `org:${orgId}`, 'raw')).toMatchObject({ requests: 1 });
+});
+
+test('a user over their limit is refused with Retry-After, and others read on', async () =&gt; {
+  await setUserLimit(bobId, 1);
+  const res = await bob.fetch(`/api/tree/${org}/app`);
+  expect(res.status).toBe(429);
+  expect((await res.json()).error).toBe('user_transfer_limit');
+  expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(0);
+  expect((await alice.fetch(`/api/tree/${org}/app`)).status).toBe(200);
+});
+
+test('an organization over its limit refuses members and still serves public reads', async () =&gt; {
+  await setLimit(org, { transfer: 1 });
+  const res = await alice.fetch(`/api/tree/${org}/app`);
+  expect([res.status, (await res.json()).error]).toEqual([429, 'transfer_limit']);
+  expect((await fetch(`${dev.base}/api/raw/${org}/pub/a.txt`)).status).toBe(200);
+  expect((await carol.fetch(`/api/raw/${org}/pub/a.txt`)).status).toBe(200);
+});
+
+test('a download the reader abandons is counted for what was sent', async () =&gt; {
+  await setLimit(org, { transfer: 1024 ** 3 });
+  const before = (await rowOf(orgMeter(), `user:${aliceId}`, 'raw'))!.sent;
+  const res = await alice.fetch(`/api/raw/${org}/app/big.txt`);
+  const reader = res.body!.getReader();
+  await reader.read();
+  await reader.cancel();
+  const row = await settled(() =&gt; rowOf(orgMeter(), `user:${aliceId}`, 'raw'));
+  expect(row!.sent).toBeGreaterThan(before);
+  expect(row!.requests).toBe(2);
+});
+
+test('two organizations never share a count', async () =&gt; {
+  const other = await meter(`org|${otherOrgId}`, 'report');
+  expect(other.rows).toEqual([]);
+});</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t6s2" /><span class="label">
+                <strong>Run it and watch it fail</strong><br /><code
+                  >moonx hub:test -- test/transfer.test.ts</code
+                >. Expect the first test to time out in <code>settled</code>,
+                since nothing adds to a meter.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t6s3" /><span class="label">
+                <strong
+                  >Keep the payer and the bytes read in the request's
+                  scope</strong
+                ><br />In <code>context.ts</code>, <code>Scope</code> gains
+                <code>payer?: Payer</code> and <code>received: number</code> (0
+                at the start), with <code>usageScope()</code> exported for
+                <code>usage.ts</code>. In <code>signed-request.ts</code>,
+                <code>boundedBody</code> calls
+                <code>noteReceived(bytes.byteLength)</code> before it returns,
+                and so does the drain loop in <code>cliTooOld</code> (Task 7).
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t6s4" /><span class="label">
+                <strong
+                  >Write <code>charge</code> and <code>settle</code></strong
+                ><br />The first <code>charge</code> in a request sets the payer
+                and checks limits. Later calls return at once, because one page
+                load runs several server functions.
+                <pre><code>export async function charge(payer: Payer): Promise&lt;void&gt; {
+  const scope = usageScope();
+  if (scope.payer !== undefined) return;
+  scope.payer = payer;
+  if (!payer.limited) return;
+  const env = hubEnv();
+  const { orgId, userId } = payer;
+  const [org, user] = await Promise.all([
+    payer.who === 'member' || payer.who === 'other'
+      ? orgLimits(orgId).then((l) =&gt; env.USAGE.getByName(`org|${orgId}`).check(l.transfer))
+      : null,
+    userId === undefined
+      ? null
+      : userTransferLimit(userId).then((l) =&gt; env.USAGE.getByName(`user|${userId}`).check(l)),
+  ]);
+  if (org !== null &amp;&amp; !org.allowed) {
+    throw new HubError(429, 'transfer_limit', 'this organization has reached its transfer limit for the last 30 days', org.retryAfter ?? undefined);
+  }
+  if (user !== null &amp;&amp; !user.allowed) {
+    throw new HubError(429, 'user_transfer_limit', 'you have reached your transfer limit for the last 30 days', user.retryAfter ?? undefined);
+  }
+}
+
+/** Wraps a response so its body's bytes are added to the meters when it ends. */
+export function settle(response: Response): Response {
+  const scope = usageScope();
+  const payer = scope.payer;
+  if (payer === undefined || response.status === 101) return response;
+  let sent = 0;
+  let done = false;
+  const finish = (): void =&gt; {
+    if (done) return;
+    done = true;
+    scope.ctx.waitUntil(record(scope.env, scope.payer ?? payer, scope.received, sent));
+  };
+  if (response.body === null) {
+    finish();
+    return response;
+  }
+  const reader = response.body.getReader();
+  const counted = new ReadableStream&lt;Uint8Array&gt;({
+    async pull(controller) {
+      const { done: ended, value } = await reader.read();
+      if (ended) {
+        controller.close();
+        finish();
+        return;
+      }
+      sent += value.byteLength;
+      controller.enqueue(value);
+    },
+    async cancel(reason) {
+      await reader.cancel(reason);
+      finish();
+    },
+  });
+  return new Response(counted, response);
+}
+
+// Adds one finished request to the organization's meter and, when a user
+// pays, to theirs. A failed add is logged; the request is already answered.
+async function record(env: HubEnv, payer: Payer, received: number, sent: number): Promise&lt;void&gt; {
+  const key = payer.key ?? 'web';
+  const who = payer.who === 'member' ? `user:${payer.userId}` : payer.who;
+  const { group } = payer;
+  const adds = [env.USAGE.getByName(`org|${payer.orgId}`).add({ who, key, group, received, sent })];
+  if (payer.userId !== undefined &amp;&amp; payer.who !== 'none') {
+    adds.push(env.USAGE.getByName(`user|${payer.userId}`).add({ who: `org:${payer.orgId}`, key, group, received, sent }));
+  }
+  for (const result of await Promise.allSettled(adds)) {
+    if (result.status === 'rejected') logUnexpected('a usage meter', result.reason);
+  }
+}</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t6s5" /><span class="label">
+                <strong>Wrap every response and charge repository reads</strong
+                ><br />In <code>worker.ts</code>, the
+                <code>inRequest</code> callback returns
+                <code>settle(await handler.fetch(request))</code>. In
+                <code>openRepo</code>, charge as soon as the organization and
+                the viewer's place in it are known: a visitor of a public
+                repository with <code>{ who: 'public', limited: false }</code>,
+                a signed-in outsider with
+                <code>{ who: 'public', userId, limited: true }</code>, a member
+                with <code>{ who: 'member', userId, limited: true }</code>, each
+                with <code>orgId</code> and <code>group</code>. The raw route
+                passes <code>'raw'</code>.
+                <code>unauthenticated()</code> replaces the scope's payer with
+                <code>{ ...payer, who: 'none', userId: undefined }</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t6s6" /><span class="label">
+                <strong>Run it and watch it pass</strong><br /><code
+                  >moonx hub:test -- test/transfer.test.ts</code
+                >, then
+                <code
+                  >moonx hub:test -- test/repo-pages.test.ts test/browse.test.ts
+                  test/change-parts.test.ts test/change-stream.test.ts</code
+                >
+                because every response now passes through <code>settle</code>,
+                then <code>moon run root:format root:lint</code> and
+                <code>moonx hub:typecheck</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t6s7" /><span class="label">
+                <strong>Commit</strong>
+                <pre><code>git add ee/hub &amp;&amp; git commit -m "feat(hub): count transfer per member and refuse reads past a transfer limit"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>
+          Task 7: Machine routes, settings routes and what a limit never blocks
+        </h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/routes/_app/limit.tsx</code> · Modify
+            <code>ee/hub/src/server/machine.ts</code>,
+            <code>ee/hub/src/server/orgs.ts</code>,
+            <code>ee/hub/src/server/fns.ts</code> · Test
+            <code>ee/hub/test/transfer.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>charge</code>, <code>unauthenticated</code>,
+              <code>noteReceived</code> from Task 6.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              <code
+                >payerOf(orgId: string, token: string):
+                Promise&lt;Pick&lt;Payer, 'who' | 'userId' | 'key'&gt;&gt;</code
+              >
+              in <code>machine.ts</code>.<br />Page
+              <code
+                >/limit?which=organization|user&amp;retry=&lt;seconds&gt;&amp;org=&lt;handle&gt;</code
+              >.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t7s1" /><span class="label">
+                <strong>Add the failing tests</strong><br />Append to
+                <code>test/transfer.test.ts</code>. <code>owner</code> is
+                Alice's linked key, <code>ownerDid</code> its DID.
+                <pre><code>test('a migration is counted under the linked key that ran it', async () =&gt; {
+  await migrateRepo(dev, owner, org, 'moved', [files(3, 5_000)]);
+  const rows = (await settled(() =&gt; orgMeter())).rows.filter((r) =&gt; r.group === 'migrate');
+  expect(rows.every((r) =&gt; r.who === `user:${aliceId}` &amp;&amp; r.key === ownerDid)).toBe(true);
+  expect(rows.reduce((n, r) =&gt; n + r.received, 0)).toBeGreaterThan(15_000);
+  expect((await userMeter(aliceId)).rows.some((r) =&gt; r.key === ownerDid)).toBe(true);
+});
+
+test('over the transfer limit, a step is refused and status and rollback are not', async () =&gt; {
+  await setUserLimit(aliceId, 1);
+  const migration = await migrationOf(owner, org, 'moved');
+  const refused = await migration.missing().catch((e) =&gt; e);
+  expect([refused.status, refused.code]).toEqual([429, 'user_transfer_limit']);
+  expect((await migration.status())?.state).toBe('cutover');
+  expect((await migration.rollback()).state).toBe('rolled_back');
+});
+
+test('a request with a forged proof is counted against nobody', async () =&gt; {
+  const before = await orgMeter();
+  const res = await stepRaw(stranger, org, 'moved', 'status');
+  expect(res.status).toBe(403);
+  const after = await settled(() =&gt; orgMeter());
+  expect(rowsOf(after, 'none', 'migrate').requests).toBe(rowsOf(before, 'none', 'migrate').requests + 1);
+  expect(after.used).toBe(before.used);
+});
+
+test('a settings page is counted and never refused', async () =&gt; {
+  await setLimit(org, { transfer: 1 });
+  expect((await alice.fetch(`/${org}/settings/members`)).status).toBe(200);
+  expect(await settled(() =&gt; rowOf(orgMeter(), `user:${aliceId}`, 'manage'))).toBeDefined();
+});
+
+test('a page over a limit says so instead of the shared 404', async () =&gt; {
+  // The organization's limit is still 1 byte, and it is checked first.
+  const res = await alice.fetch(`/${org}/app/tree/`, { redirect: 'manual' });
+  expect(res.headers.get('location')).toContain('/limit?which=organization');
+});</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t7s2" /><span class="label">
+                <strong>Run them and watch them fail</strong><br /><code
+                  >moonx hub:test -- test/transfer.test.ts</code
+                >. Expect the migration test to find no
+                <code>migrate</code> rows.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t7s3" /><span class="label">
+                <strong>Name the payer of a machine request</strong><br />The
+                service DID is the same for every tenant of a deployment, so it
+                is read once per isolate. A token that does not verify gives
+                <code>{ who: 'none' }</code>. A key that is neither linked nor a
+                web key gives <code>{ who: 'other', key }</code>.
+                <pre><code>let serviceDid: string | undefined;
+
+// Who a signed machine request is charged to: the user behind the key its
+// credential names. The token's signature is checked against the service
+// here, so a caller cannot charge someone else by inventing a token.
+export async function payerOf(
+  orgId: string,
+  token: string
+): Promise&lt;Pick&lt;Payer, 'who' | 'userId' | 'key'&gt;&gt; {
+  serviceDid ??= await tenantOf(hubEnv(), orgId).did();
+  let principal: string;
+  try {
+    principal = decodeCredential(token, serviceDid).principal;
+  } catch {
+    return { who: 'none' };
+  }
+  const [linked] = await db().select().from(linkedKeys).where(eq(linkedKeys.did, principal));
+  if (linked !== undefined) return { who: 'member', userId: linked.userId, key: principal };
+  const [web] = await db().select().from(webKeys).where(eq(webKeys.did, principal));
+  if (web !== undefined) return { who: 'member', userId: web.userId, key: 'web' };
+  return { who: 'other', key: principal };
+}</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t7s4" /><span class="label">
+                <strong>Charge the machine routes</strong><br />In
+                <code>migrateStep</code>, after <code>signedHeaders</code>:
+                <code
+                  >await charge({ orgId, ...(await payerOf(orgId, token)),
+                  group: 'migrate', limited: step !== 'rollback' &amp;&amp; step
+                  !== 'status' })</code
+                >. A retired step charges
+                <code>{ who: 'none', limited: false }</code> before
+                <code>cliTooOld</code>. In <code>prepare</code> and
+                <code>resolveForMachine</code>, charge after
+                <code>fromLinkedKey</code> with the user it found and the body's
+                <code>did</code> as the key: <code>prepare</code> limited in
+                group <code>migrate</code>, resolve unlimited in group
+                <code>machine</code>. <code>issueForMachine</code> charges
+                unlimited in group <code>machine</code> with the user behind
+                <code>body.request.principal</code> when the tenant issued, else
+                <code>{ who: 'none' }</code>. In <code>answer</code>, call
+                <code>unauthenticated()</code> when the refusal code is one of
+                <code>bad_credential</code>, <code>bad_proof</code>,
+                <code>stale_proof</code>, <code>replayed</code>,
+                <code>expired</code>, <code>revoked</code>,
+                <code>not_yet_valid</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t7s5" /><span class="label">
+                <strong
+                  >Charge settings requests and send a page to
+                  <code>/limit</code></strong
+                ><br />In <code>requireAdmin</code> (<code>orgs.ts</code>),
+                after the membership is found:
+                <code
+                  >await charge({ orgId: mine.id, who: 'member', userId, group:
+                  'manage', limited: false })</code
+                >. In <code>asReader</code> (<code>fns.ts</code>), a signed-in
+                viewer's <code>HubError</code> with code
+                <code>transfer_limit</code> or
+                <code>user_transfer_limit</code> becomes
+                <code
+                  >redirect({ to: '/limit', search: { which, retry:
+                  error.retryAfter ?? 0, org } })</code
+                >. <code>/_app/limit</code> shows one sentence naming the limit,
+                when it eases as days and hours, and a link to
+                <code>/settings/usage</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t7s6" /><span class="label">
+                <strong>Run it and watch it pass</strong><br /><code
+                  >moonx hub:test -- test/transfer.test.ts</code
+                >, then
+                <code
+                  >moonx hub:test -- test/trusted-routes.test.ts
+                  test/link.test.ts test/orgs.test.ts test/rename.test.ts
+                  test/e2e/matrix.test.ts</code
+                >, then <code>moon run root:format root:lint</code> and
+                <code>moonx hub:typecheck</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t7s7" /><span class="label">
+                <strong>Commit</strong>
+                <pre><code>git add ee/hub &amp;&amp; git commit -m "feat(hub): count machine and settings requests, and keep rollback outside every limit"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 8: Copy each day's totals to Postgres</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/trusted/usage-days.ts</code>,
+            <code>ee/hub/test/usage-days.test.ts</code> · Modify
+            <code>ee/hub/src/trusted/tenant-object.ts</code>,
+            <code>ee/hub/src/trusted/usage-meter.ts</code>,
+            <code>ee/hub/src/server/test-hooks.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              Tables from Task 1, <code>DurableBackend.usage()</code> from Task
+              2, the alarm from Task 3, <code>UsageMeter</code> from Task 5.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              From <code>usage-days.ts</code>: <code>KEEP_DAYS = 400</code>,
+              <code>nextRun(name: string, now: number): number</code>,
+              <code>writeStorageDay(env, orgId, day, scopes)</code>,
+              <code>writeTransferDay(env, orgId, day, rows)</code>,
+              <code>pruneDays(env, orgId, today)</code>.<br /><code
+                >UsageMeter.alarm()</code
+              >. Test hooks <code>/__test/tenant/:id/alarm</code> and
+              <code>/__test/meter/:name/testAlarm</code>.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t8s1" /><span class="label">
+                <strong>Write the failing test</strong><br />The organization is
+                a real one, because both tables reference
+                <code>organization</code>. <code>sql</code> is
+                <code>postgres(dev.postgres.url)</code>.
+                <pre><code>test("the tenant object's alarm writes one storage row per scope", async () =&gt; {
+  await hook(`tenant/${orgId}/alarm`);
+  const rows = await sql`select scope, bytes, records from usage_storage_day where org = ${orgId}`;
+  const usage = await call&lt;Usage&gt;(dev, orgId, 'storageUsage');
+  expect(rows.map((r) =&gt; [r.scope, Number(r.bytes), Number(r.records)]).sort()).toEqual(
+    usage.scopes.map((s) =&gt; [s.scope, s.bytes, s.records]).sort()
+  );
+});
+
+test('running it again the same day overwrites and adds nothing', async () =&gt; {
+  await probe(dev, orgId, { op: 'put', key: 'authority/extra', value: b64('12345') });
+  await hook(`tenant/${orgId}/alarm`);
+  const [row] = await sql`select count(*)::int as n, sum(bytes)::int as bytes from usage_storage_day where org = ${orgId}`;
+  const usage = await call&lt;Usage&gt;(dev, orgId, 'storageUsage');
+  expect(row).toEqual({ n: usage.scopes.length, bytes: usage.bytes });
+});
+
+test("the meter's alarm writes yesterday per payer and drops days out of the window", async () =&gt; {
+  await meter(`org|${orgId}`, 'add', { who: 'user:a', key: 'web', group: 'read', received: 1, sent: 9 });
+  await meter(`org|${orgId}`, 'add', { who: 'public', key: 'web', group: 'raw', received: 0, sent: 5 });
+  await meter(`org|${orgId}`, 'testClock', 86_400_000);
+  await meter(`org|${orgId}`, 'testAlarm');
+  const rows = await sql`select who, received, sent, requests from usage_transfer_day where org = ${orgId} and who in ('public', 'user:a') order by who`;
+  expect(rows.map((r) =&gt; [r.who, Number(r.received), Number(r.sent), Number(r.requests)])).toEqual([
+    ['public', 0, 5, 1],
+    ['user:a', 1, 9, 1],
+  ]);
+  await meter(`org|${orgId}`, 'testClock', 31 * 86_400_000);
+  await meter(`org|${orgId}`, 'testAlarm');
+  expect((await meter(`org|${orgId}`, 'report')).rows).toEqual([]);
+});
+
+test('rows older than 400 days are deleted', async () =&gt; {
+  await sql`insert into usage_storage_day (org, day, scope, bytes, records) values (${orgId}, current_date - 401, 'org', 1, 1)`;
+  await hook(`tenant/${orgId}/alarm`);
+  expect(await sql`select 1 from usage_storage_day where org = ${orgId} and day &lt; current_date - 400`).toHaveLength(0);
+});</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t8s2" /><span class="label">
+                <strong>Run it and watch it fail</strong><br /><code
+                  >moonx hub:test -- test/usage-days.test.ts</code
+                >. Expect 404 from the alarm hook.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t8s3" /><span class="label">
+                <strong>Write <code>usage-days.ts</code></strong
+                ><br />Each function opens
+                <code
+                  >postgres(env.DB.connectionString, { max: 1, fetch_types:
+                  false })</code
+                >, runs one statement and ends the connection in
+                <code>finally</code>. The upserts use
+                <code
+                  >on conflict (org, day, scope) do update set bytes =
+                  excluded.bytes, records = excluded.records</code
+                >, and the transfer one the same over
+                <code>(org, day, who)</code>. An organization deleted from
+                Postgres makes the insert fail on its foreign key; catch that
+                and log it once.
+                <pre><code>export const KEEP_DAYS = 400;
+
+// When an object's next daily run is due: the next 00:00 UTC plus up to an
+// hour that depends on the object's name, so the objects do not all open a
+// database connection in the same second. Hyperdrive has five.
+export function nextRun(name: string, now: number): number {
+  let hash = 0;
+  for (const char of name) hash = (hash * 31 + char.charCodeAt(0)) &gt;&gt;&gt; 0;
+  const midnight = (Math.floor(now / 86_400_000) + 1) * 86_400_000;
+  return midnight + (hash % 3600) * 1000;
+}</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t8s4" /><span class="label">
+                <strong>Extend both alarms</strong><br /><code
+                  >TenantObject.alarm()</code
+                >: while sizing, run a slice and re-arm in one second, as in
+                Task 3. Once sized, call <code>writeStorageDay</code> with
+                today's date and <code>pruneDays</code>, then
+                <code>setAlarm(nextRun(this.#tenant, now))</code>. The
+                constructor arms the alarm when <code>getAlarm()</code> is null.
+                <code>UsageMeter.alarm()</code>: delete rows with
+                <code>day &lt;= today - WINDOW_DAYS</code>; when the object's
+                name starts with <code>org|</code>, sum yesterday's rows by
+                <code>who</code> and call <code>writeTransferDay</code>; then
+                <code>setAlarm(nextRun(name, now))</code>.
+                <code>UsageMeter.add</code> arms the alarm when none is set. The
+                mailbox object named <code>MAILBOX</code> and a tenant with no
+                organization row write nothing.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t8s5" /><span class="label">
+                <strong>Run it and watch it pass</strong><br /><code
+                  >moonx hub:test -- test/usage-days.test.ts
+                  test/storage-sizing.test.ts test/usage-meter.test.ts</code
+                >, then <code>moon run root:format root:lint</code> and
+                <code>moonx hub:typecheck</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t8s6" /><span class="label">
+                <strong>Commit</strong>
+                <pre><code>git add ee/hub &amp;&amp; git commit -m "feat(hub): copy each day's storage and transfer totals to Postgres"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>
+          Task 9: <code>storageCheck</code> and <code>hub:usage-check</code>
+        </h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/scripts/usage-check.ts</code>,
+            <code>ee/hub/src/routes/api/trusted/$org/usage-check.ts</code>,
+            <code>ee/hub/test/e2e/usage-check.test.ts</code> · Modify
+            <code>ee/hub/src/trusted/durable-backend.ts</code>,
+            <code>ee/hub/src/trusted/tenant-object.ts</code>,
+            <code>ee/hub/src/server/machine.ts</code>,
+            <code>ee/hub/src/server/signed-request.ts</code>,
+            <code>ee/hub/moon.yml</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>DurableBackend.usage()</code> from Task 2,
+              <code>fromLinkedKey</code> in <code>machine.ts</code>.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              <code
+                >DurableBackend.checkRows(after: string | null): { bytes:
+                number; records: number; inlineBytes: number; inlineCounted:
+                number; objectRows: number; next: string | null }</code
+              >
+              over at most 5,000 rows.<br /><code
+                >DurableBackend.checkBucket(cursor: string | null): Promise&lt;{
+                objects: number; bytes: number; orphans: number; orphanBytes:
+                number; next: string | null }&gt;</code
+              >
+              over at most 1,000 objects.<br /><code
+                >TenantObject.storageCheck(step: { phase: 'rows' | 'bucket';
+                cursor: string | null })</code
+              >.<br /><code
+                >USAGE_CHECK_DOMAIN = 'thaddeus.hub.usage-check.v1'</code
+              >
+              and <code>POST /api/trusted/:org/usage-check</code>.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t9s1" /><span class="label">
+                <strong>Write the failing test</strong><br />The file sits in
+                <code>test/e2e/</code> because the script reads a CLI home:
+                <code>ownerHome</code> and <code>bobHome</code> are made as
+                <code>test/e2e/matrix.test.ts</code> makes them, each with a
+                linked key. Add <code>check(dev, tenantId)</code> to
+                <code>test/support/usage.ts</code>: it loops
+                <code>storageCheck</code> through the trusted hook until both
+                phases answer <code>next: null</code> and sums the parts.
+                <pre><code>test('after a migration the count agrees with the rows and the bucket', async () =&gt; {
+  await migrateRepo(dev, owner, org, 'app', [files(30, 50_000), files(30, 50_100)]);
+  const usage = await call&lt;Usage&gt;(dev, orgId, 'storageUsage');
+  const seen = await check(orgId);
+  expect(seen.rows).toEqual({ bytes: usage.bytes, records: usage.records });
+  expect(seen.inlineBytes).toBe(seen.inlineCounted);
+  expect(seen.bucket.objects).toBe(seen.objectRows);
+  expect(seen.bucket.orphans).toBe(0);
+});
+
+test('an object no row points at is reported and not counted', async () =&gt; {
+  const before = await call&lt;Usage&gt;(dev, orgId, 'storageUsage');
+  await hook(`tenant/${orgId}/orphan?size=70000`);
+  const seen = await check(orgId);
+  expect(seen.bucket.orphans).toBe(1);
+  expect(seen.bucket.orphanBytes).toBe(70_000);
+  expect(await call&lt;Usage&gt;(dev, orgId, 'storageUsage')).toEqual(before);
+});
+
+test('the script prints the table and exits 1 when something differs', () =&gt; {
+  const out = spawnSync('bun', ['scripts/usage-check.ts', dev.base, org, '--home', ownerHome], { cwd: hubDir, encoding: 'utf8' });
+  expect(out.status).toBe(1);
+  expect(out.stdout).toContain('objects no row points at  1  70000 bytes');
+});
+
+test("a key that is not an admin's is refused", () =&gt; {
+  const out = spawnSync('bun', ['scripts/usage-check.ts', dev.base, org, '--home', bobHome], { cwd: hubDir, encoding: 'utf8' });
+  expect(out.status).toBe(1);
+  expect(out.stderr).toContain('refused');
+});</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t9s2" /><span class="label">
+                <strong>Run it and watch it fail</strong><br /><code
+                  >moonx hub:test -- test/e2e/usage-check.test.ts</code
+                >. Expect 404 for <code>storageCheck</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t9s3" /><span class="label">
+                <strong>Implement both phases</strong><br /><code
+                  >checkRows</code
+                >
+                reads
+                <code
+                  >SELECT k, n, r2, length(v) AS len FROM kv WHERE k &gt; ?
+                  ORDER BY k LIMIT 5000</code
+                >
+                and sums <code>n</code>, the real inline lengths, the
+                <code>n</code> of inline rows and the number of R2 rows.
+                <code>checkBucket</code> calls <code>bucket.list</code> with the
+                prefix <code>&lt;tenant&gt;/</code>, the cursor and a limit of
+                1000 and, for each object,
+                <code>SELECT 1 FROM kv WHERE r2 = ?</code>. Create
+                <code
+                  >CREATE INDEX IF NOT EXISTS kv_r2 ON kv (r2) WHERE r2 IS NOT
+                  NULL</code
+                >
+                in the constructor so that lookup does not scan the table. Add
+                <code>'storageCheck'</code> to <code>TRUSTED_METHODS</code> and
+                the <code>orphan</code> test hook, which puts an object under
+                the tenant's prefix with no row.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t9s4" /><span class="label">
+                <strong>Add the signed route and the script</strong><br /><code
+                  >usageCheckForMachine(handle, request)</code
+                >
+                follows <code>resolveForMachine</code>:
+                <code>fromLinkedKey</code> under
+                <code>USAGE_CHECK_DOMAIN</code> with a body of
+                <code>{ did, org, at, phase, cursor }</code>, then the
+                membership, the shared 404 for anyone who is not an admin, a
+                charge in group <code>machine</code> with
+                <code>limited: false</code>, and the tenant's
+                <code>storageCheck</code>. The script loads the machine key with
+                <code>loadIdentity</code> from
+                <code>packages/cli/src/identity.ts</code>, taking
+                <code>--home</code> or the directory the CLI's entry point
+                passes as <code>env.home</code>, signs with
+                <code>signBody</code> from
+                <code>packages/cli/src/hub-client.ts</code>, loops both phases,
+                prints one line per number as a label, two spaces and the values
+                (the orphan line is
+                <code
+                  >objects no row points at &lt;n&gt; &lt;bytes&gt; bytes</code
+                >), and exits 1 when the counted totals differ from the rows,
+                when inline lengths differ, or when any orphan exists. Add the
+                moon task <code>usage-check</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t9s5" /><span class="label">
+                <strong>Run it and watch it pass</strong><br /><code
+                  >moonx hub:test -- test/e2e/usage-check.test.ts</code
+                >, then <code>moon run root:format root:lint</code> and
+                <code>moonx hub:typecheck</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t9s6" /><span class="label">
+                <strong>Commit</strong>
+                <pre><code>git add ee/hub &amp;&amp; git commit -m "feat(hub): compare the storage count with the rows and the bucket"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 10: The organization's usage page</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/components/usage-meter.tsx</code>,
+            <code>ee/hub/src/routes/_app/$org/settings/usage.tsx</code>,
+            <code>ee/hub/test/usage-pages.test.ts</code> · Modify
+            <code>packages/migrate/src/migrator.ts</code>,
+            <code>packages/migrate/src/index.ts</code>,
+            <code>ee/hub/src/server/usage.ts</code>,
+            <code>ee/hub/src/server/fns.ts</code>,
+            <code>ee/hub/src/routes/_app/$org/settings/general.tsx</code>,
+            <code>ee/hub/src/routes/_app/$org/settings/members.tsx</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>storageUsage</code> (Task 2),
+              <code>UsageMeter.report</code> (Task 5),
+              <code>orgLimits</code> and <code>formatBytes</code> (Task 1),
+              <code>STORAGE_CEILING</code> (Task 4).
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              <code>repositoryKey(name: string): string</code> exported from
+              <code>@thaddeus.run/migrate</code>.<br /><code
+                >orgUsage(actorId: string, handle: string):
+                Promise&lt;OrgUsage&gt;</code
+              >
+              in <code>usage.ts</code> and <code>getOrgUsage</code> in
+              <code>fns.ts</code>.<br /><code
+                >&lt;Meter name used limit back? /&gt;</code
+              >
+              in <code>components/usage-meter.tsx</code>, where
+              <code>back</code> is
+              <code>{ bytes: number; seconds: number }</code>.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t10s1" /><span class="label">
+                <strong>Write the failing test</strong><br />Setup: Alice, an
+                admin, migrates <code>app</code> and <code>gone</code> with her
+                linked key and rolls <code>gone</code> back. Bob and Dave are
+                members with read on <code>app</code>, and <code>pub</code> is
+                public. Alice downloads a file, Bob lists the tree, Carol (in no
+                organization) reads <code>pub</code>.
+                <code>pageData(jar, path)</code> reads a page's loader data the
+                way <code>test/repo-pages.test.ts</code> does.
+                <pre><code>test('an admin sees storage per repository and transfer per member', async () =&gt; {
+  const usage = await pageData(alice, `/${org}/settings/usage`);
+  const check = await call&lt;Usage&gt;(dev, orgId, 'storageUsage');
+  expect(usage.storage.used).toBe(check.bytes);
+  expect(usage.storage.limit).toBe(5 * 1024 ** 3);
+  expect(usage.storage.rows.map((r) =&gt; r.name).sort()).toEqual(['Organization records', 'app', 'gone'].sort());
+  expect(usage.storage.rows.find((r) =&gt; r.name === 'gone')?.withdrawn).toBe(true);
+  expect(usage.storage.rows.reduce((n, r) =&gt; n + r.bytes, 0)).toBe(check.bytes);
+  const members = usage.transfer.rows.map((r) =&gt; r.name);
+  expect(members).toContain('alice@hub.test');
+  expect(members).toContain('bob@hub.test');
+  expect(members).toContain('Public reads');
+  expect(usage.transfer.rows.find((r) =&gt; r.name === 'alice@hub.test')?.keys.map((k) =&gt; k.name)).toContain('browser');
+  expect(usage.requests.map((g) =&gt; g.group).sort()).toEqual(['machine', 'manage', 'migrate', 'raw', 'read']);
+});
+
+test('a member who is not an admin gets the 404 the other settings pages give', async () =&gt; {
+  expect((await bob.fetch(`/${org}/settings/usage`)).status).toBe(404);
+  expect((await carol.fetch(`/${org}/settings/usage`)).status).toBe(404);
+});
+
+test('a removed member stays in the window as "removed member"', async () =&gt; {
+  await alice.json(`/api/orgs/${org}/members/${bobId}/remove`, {});
+  const usage = await pageData(alice, `/${org}/settings/usage`);
+  expect(usage.transfer.rows.map((r) =&gt; r.name)).toContain('removed member');
+  expect(usage.transfer.rows.map((r) =&gt; r.name)).not.toContain('bob@hub.test');
+});
+
+test('the page renders a meter per limit', async () =&gt; {
+  const html = await (await alice.fetch(`/${org}/settings/usage`)).text();
+  expect(html).toContain('Storage');
+  expect(html).toContain('Transfer');
+  expect(html).toMatch(/\d+% left/);
+});</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t10s2" /><span class="label">
+                <strong>Run it and watch it fail</strong><br /><code
+                  >moonx hub:test -- test/usage-pages.test.ts</code
+                >. Expect 404 for the admin too.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t10s3" /><span class="label">
+                <strong
+                  >Export the repository key and build
+                  <code>orgUsage</code></strong
+                ><br />In <code>packages/migrate/src/migrator.ts</code>, rename
+                the private <code>repoKey</code> to an exported
+                <code>repositoryKey</code> with a doc comment ("The digest a
+                repository's records are filed under, from its name.") and
+                export it from <code>index.ts</code>. Run
+                <code>moonx migrate:test</code> and
+                <code>moonx migrate:typecheck</code>.
+                <code>orgUsage</code> calls <code>requireAdmin</code>, then in
+                parallel: <code>storageUsage()</code> on the tenant,
+                <code>report()</code> on <code>org|&lt;id&gt;</code>,
+                <code>orgLimits</code>, every <code>repository</code> row of the
+                organization, and its members with their emails and linked keys.
+                A scope whose digest matches no repository row is named "removed
+                repository". A <code>user:&lt;id&gt;</code> payer with no member
+                row is "removed member", a key with no
+                <code>linked_key</code> row "removed key",
+                <code>public</code> is "Public reads" and <code>other</code> is
+                "Other keys". The storage block also carries
+                <code>sized</code> and
+                <code
+                  >ceiling: { used: databaseSize, limit: STORAGE_CEILING }</code
+                >.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t10s4" /><span class="label">
+                <strong>Write the meter</strong><br />One row per limit, after
+                the layout in the screenshot the owner supplied: the name, a
+                large number with "left", a bar, and a chip at the right end
+                when <code>back</code> is given. No marker and no icon.
+                <code>formatBytes</code> comes from <code>@/lib/bytes</code>;
+                add <code>duration(seconds)</code> there, which prints
+                <code>9h</code> or <code>3d 4h</code>. Use the colour tokens
+                <code>styles.css</code> already defines; where a class below
+                does not exist, take the one the members page uses for the same
+                job.
+                <pre><code>// One usage limit as a row: its name, how much is left, a bar, and for a
+// transfer limit what comes back at the next midnight UTC.
+export function Meter(props: {
+  name: string;
+  used: number;
+  limit: number;
+  back?: { bytes: number; seconds: number };
+}): ReactNode {
+  const left = Math.max(0, Math.floor(((props.limit - props.used) / props.limit) * 100));
+  const { back } = props;
+  return (
+    &lt;section className="flex items-center gap-8 rounded border border-line px-6 py-5"&gt;
+      &lt;div className="w-40 shrink-0"&gt;
+        &lt;h2&gt;{props.name}&lt;/h2&gt;
+        &lt;p&gt;
+          &lt;span className="text-3xl"&gt;{left}%&lt;/span&gt; &lt;span className="text-muted"&gt;left&lt;/span&gt;
+        &lt;/p&gt;
+        &lt;p className="text-muted"&gt;
+          {formatBytes(props.used)} of {formatBytes(props.limit)}
+        &lt;/p&gt;
+      &lt;/div&gt;
+      &lt;div
+        className="relative h-8 grow rounded bg-line"
+        role="meter"
+        aria-label={props.name}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={left}
+      &gt;
+        &lt;div className="h-full rounded bg-ink" style={{ width: `${left}%` }} /&gt;
+        {back !== undefined &amp;&amp; back.bytes &gt; 0 ? (
+          &lt;span className="absolute top-1 right-2 rounded bg-paper px-2"&gt;
+            {formatBytes(back.bytes)} back in {duration(back.seconds)}
+          &lt;/span&gt;
+        ) : null}
+      &lt;/div&gt;
+    &lt;/section&gt;
+  );
+}</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t10s5" /><span class="label">
+                <strong>Write the page and link it</strong><br /><code
+                  >/_app/$org/settings/usage.tsx</code
+                >
+                loads <code>getOrgUsage</code>, which wraps
+                <code>orgUsage</code> in <code>asPage</code> like
+                <code>getOrgSettings</code>. It shows the storage meter and its
+                table, the transfer meter and its table with each member's keys
+                indented under them, the requests table, "Counted since
+                &lt;date&gt;", and "Storage is still being counted" while
+                <code>sized</code> is false. Add a "Usage" link beside the
+                existing links on <code>general.tsx</code> and
+                <code>members.tsx</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t10s6" /><span class="label">
+                <strong>Run it and watch it pass</strong><br /><code
+                  >moonx hub:test -- test/usage-pages.test.ts</code
+                >, then open <code>/&lt;org&gt;/settings/usage</code> in a
+                browser against
+                <code>CI= moonx hub:dev -- --stage dev_$USER</code> at 1440 and
+                390 pixels wide and compare it with the screenshot. Then
+                <code>moon run root:format root:lint</code> and
+                <code>moonx hub:typecheck</code> and
+                <code>moonx migrate:typecheck</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t10s7" /><span class="label">
+                <strong>Commit</strong>
+                <pre><code>git add ee/hub packages/migrate &amp;&amp; git commit -m "feat(hub): show an organization's storage and transfer to its admins"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 11: The user's usage page</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/src/routes/_app/settings/usage.tsx</code> ·
+            Modify <code>ee/hub/src/server/usage.ts</code>,
+            <code>ee/hub/src/server/fns.ts</code>,
+            <code>ee/hub/src/routes/_app/settings/keys.tsx</code>,
+            <code>ee/hub/src/routes/_app/settings/sessions.tsx</code>,
+            <code>ee/hub/src/routes/_app/limit.tsx</code> · Test
+            <code>ee/hub/test/usage-pages.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>
+              <code>Meter</code> from Task 10,
+              <code>UsageMeter.report</code> from Task 5,
+              <code>userTransferLimit</code> from Task 1.
+            </dd>
+            <dt>Produces</dt>
+            <dd>
+              <code>myUsage(userId: string): Promise&lt;MyUsage&gt;</code> in
+              <code>usage.ts</code> and <code>getMyUsage</code> in
+              <code>fns.ts</code>.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t11s1" /><span class="label">
+                <strong>Add the failing tests</strong><br />Append to
+                <code>test/usage-pages.test.ts</code>. Dave is still a member;
+                Bob was removed in Task 10's test.
+                <pre><code>test('a user sees their own transfer by organization and by key', async () =&gt; {
+  const mine = await pageData(dave, '/settings/usage');
+  expect(mine.transfer.limit).toBe(25 * 1024 ** 3);
+  expect(mine.transfer.used).toBe((await meter(`user|${daveId}`, 'report')).used);
+  expect(mine.byOrganization.map((r) =&gt; r.name)).toEqual([org]);
+  expect(mine.byKey.map((r) =&gt; r.name)).toContain('browser');
+});
+
+test('it names an organization whose public repository they read', async () =&gt; {
+  const mine = await pageData(carol, '/settings/usage');
+  expect(mine.byOrganization.map((r) =&gt; r.name)).toEqual([org]);
+});
+
+test("nobody else's numbers are on it", async () =&gt; {
+  const html = await (await dave.fetch('/settings/usage')).text();
+  expect(html).not.toContain('alice@hub.test');
+  expect(html).not.toContain('Public reads');
+});
+
+test('a visitor is sent to sign in', async () =&gt; {
+  const res = await fetch(`${dev.base}/settings/usage`, { redirect: 'manual' });
+  expect(res.headers.get('location')).toContain('/sign-in');
+});</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t11s2" /><span class="label">
+                <strong>Run them and watch them fail</strong><br /><code
+                  >moonx hub:test -- test/usage-pages.test.ts</code
+                >. Expect 404 for <code>/settings/usage</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t11s3" /><span class="label">
+                <strong>Implement</strong><br /><code>myUsage</code> reads
+                <code>report()</code> from <code>user|&lt;id&gt;</code> and
+                <code>userTransferLimit</code>. It groups the rows by
+                <code>who</code> (an organization's tenant ID, shown as its
+                current handle, or "an organization that no longer exists" when
+                Postgres has no row) and by key ("browser" for <code>web</code>,
+                the machine label for a linked key, "removed key" otherwise).
+                The page shows one transfer meter with its chip and the two
+                tables, and "Counted since &lt;date&gt;". Add a "Usage" link on
+                the keys and sessions pages, and point the link on
+                <code>/limit</code> here.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t11s4" /><span class="label">
+                <strong>Run it and watch it pass</strong><br /><code
+                  >moonx hub:test -- test/usage-pages.test.ts
+                  test/session.test.ts</code
+                >, then look at <code>/settings/usage</code> in the browser at
+                both widths. Then
+                <code>moon run root:format root:lint</code> and
+                <code>moonx hub:typecheck</code>.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t11s5" /><span class="label">
+                <strong>Commit</strong>
+                <pre><code>git add ee/hub &amp;&amp; git commit -m "feat(hub): show each user their own transfer and limit"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Task 12: Acceptance run, docs and the verification record</h2>
+        <section class="task">
+          <p class="files">
+            Create <code>ee/hub/test/e2e/usage.test.ts</code>,
+            <code>docs/tha-165-verification.md</code> · Modify
+            <code>ee/hub/README.md</code>,
+            <code>docs/thadhub-trust-boundary.md</code>,
+            <code>ee/hub/test/conformance.test.ts</code>
+          </p>
+          <dl class="io">
+            <dt>Consumes</dt>
+            <dd>Everything above.</dd>
+            <dt>Produces</dt>
+            <dd>
+              The record the pull request links, and the last acceptance
+              criterion of THA-165.
+            </dd>
+          </dl>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="t12s1" /><span class="label">
+                <strong>Write the acceptance test</strong><br /><code
+                  >test/e2e/usage.test.ts</code
+                >
+                drives the compiled CLI, as
+                <code>test/e2e/matrix.test.ts</code> does (<code
+                  >CI= moon run cli:compile</code
+                >
+                first). One test, in the order the issue names.
+                <pre><code>test('a migration across the limit, two organizations, a second member and a restart', async () =&gt; {
+  // Two organizations, each with one migrated repository.
+  await cli(aliceHome, 'hub', 'migrate', source.url, 'src/one', '--to', `${acme}/one`);
+  await cli(daveHome, 'hub', 'migrate', source.url, 'src/two', '--to', `${beta}/two`);
+  const acmeBefore = await usageOf(acme);
+  const betaBefore = await usageOf(beta);
+
+  // A migration that crosses acme's storage limit partway.
+  await limits(acme, '--storage', String(acmeBefore.bytes + 64 * 1024));
+  const refused = await cli(aliceHome, 'hub', 'migrate', source.url, 'src/large', '--to', `${acme}/large`);
+  expect(refused.code).toBe(1);
+  expect(refused.stderr).toContain('(storage_limit)');
+  expect(refused.stderr).toContain('has reached its storage limit');
+
+  // A restart between writes: nothing is lost or counted twice.
+  const partway = await usageOf(acme);
+  await dev.restart();
+  expect(await usageOf(acme)).toEqual(partway);
+  expect(await usageOf(beta)).toEqual(betaBefore);
+
+  // Reading and rollback still work at the limit.
+  expect((await alice.fetch(`/api/tree/${acme}/one`)).status).toBe(200);
+  expect((await cli(aliceHome, 'hub', 'rollback', `${acme}/large`)).code).toBe(0);
+
+  // The operator raises the limit without a deploy and the same command finishes.
+  await limits(acme, '--storage', '1GiB');
+  expect((await cli(aliceHome, 'hub', 'migrate', source.url, 'src/large', '--to', `${acme}/large`)).code).toBe(0);
+
+  // A second member's transfer is theirs alone.
+  const before = await meter(`org|${acmeId}`, 'report');
+  const body = await (await bob.fetch(`/api/raw/${acme}/large/f0.txt`)).arrayBuffer();
+  const after = await settled(() =&gt; meter(`org|${acmeId}`, 'report'));
+  expect(sentBy(after, `user:${bobId}`) - sentBy(before, `user:${bobId}`)).toBe(body.byteLength);
+  expect(sentBy(after, `user:${aliceId}`)).toBe(sentBy(before, `user:${aliceId}`));
+  expect((await meter(`org|${betaId}`, 'report')).rows.every((r) =&gt; !r.who.includes(bobId))).toBe(true);
+
+  // Every count against what the stores hold.
+  for (const id of [acmeId, betaId]) {
+    const usage = await call&lt;Usage&gt;(dev, id, 'storageUsage');
+    const seen = await check(id);
+    expect(seen.rows).toEqual({ bytes: usage.bytes, records: usage.records });
+    expect(seen.inlineBytes).toBe(seen.inlineCounted);
+    expect(seen.bucket.objects).toBe(seen.objectRows);
+    expect(seen.bucket.orphans).toBe(0);
+  }
+}, 600_000);</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t12s2" /><span class="label">
+                <strong>Run it</strong><br /><code
+                  >CI= moon run cli:compile</code
+                >, then <code>moonx hub:test -- test/e2e/usage.test.ts</code>.
+                If the refusal's text reads badly after the CLI's "Run the same
+                command again to pick up where it stopped.", change the hub's
+                message, not the CLI. If rolling the partial migration back
+                leaves orphans, that is a finding: record it and fix the delete
+                path before going on.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t12s3" /><span class="label">
+                <strong>Run the whole suite</strong><br /><code
+                  >moonx hub:test</code
+                >, <code>moonx hub:typecheck</code>,
+                <code>moon run root:format root:lint</code>. A failure in
+                <code>test/e2e/browser.test.ts</code> or an
+                <code>ECONNRESET</code> at start is checked against the known
+                flakes by running that file alone twice before it is called a
+                regression.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t12s4" /><span class="label">
+                <strong>Update the README</strong><br />In
+                <code>ee/hub/README.md</code>: a "Usage and limits" section with
+                the three limits and their defaults, the fixed ceiling and
+                THA-171, what each limit refuses and never refuses, the refusal
+                table, the two overshoot bounds (17 MiB for storage, requests in
+                flight for transfer), the lag table from the spec, the rule that
+                no limit may block an export route when one is added, and both
+                pages. Add <code>hub:limits</code> and
+                <code>hub:usage-check</code> to "Operating it", with the note
+                that <code>usage-check</code> needs a key linked to an admin.
+                Add the new hooks to the test hooks table and
+                <code>0004_usage</code> to the deploy notes. Link ADR 0009.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t12s5" /><span class="label">
+                <strong>Update the trust boundary</strong><br />In
+                <code>docs/thadhub-trust-boundary.md</code>, add to "What each
+                store holds": Postgres now holds limits and daily totals per
+                repository digest and per member; tenant object storage holds
+                the size of every record and the totals; a new row for the
+                <code>UsageMeter</code> objects, which hold bytes and request
+                counts per user ID, linked key DID and route group, and no file
+                text. Add a check to <code>test/conformance.test.ts</code> that
+                a meter's storage holds no path and no file name after a read.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t12s6" /><span class="label">
+                <strong>Write the verification record</strong><br /><code
+                  >docs/tha-165-verification.md</code
+                >, in the form of <code>docs/tha-146-verification.md</code>: the
+                commit, the machine, each command run and what it printed, for
+                every bullet in section 12 of the spec. Include the CLI's
+                refusal output word for word, both usage pages as screenshots
+                from the local stage, and a list of what was not exercised:
+                Cloudflare's real 10 GB cap, production's existing
+                organizations, and Hyperdrive's connection limit under many
+                alarms.
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="t12s7" /><span class="label">
+                <strong>Commit and open the pull request</strong><br />One pull
+                request, titled
+                <code
+                  >feat(hub): count storage and transfer, enforce usage limits
+                  and show both on usage pages</code
+                >. The body follows
+                <code>.github/pull_request_template.md</code>, names the two
+                departures from the issue, and says that the production check of
+                an existing organization's page is still to be done by the
+                owner.
+                <pre><code>git add ee/hub docs &amp;&amp; git commit -m "docs(hub): record the usage limits and what was verified"</code></pre>
+              </span>
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <section class="block">
+        <h2>Where each requirement lands</h2>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Acceptance criterion</th>
+                <th>Tasks</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>
+                  Stored bytes per organization and repository, across records
+                  and R2
+                </td>
+                <td class="num">2, 3, 9</td>
+              </tr>
+              <tr>
+                <td>
+                  Bytes per organization, member and linked key, requests per
+                  route group
+                </td>
+                <td class="num">5, 6, 7</td>
+              </tr>
+              <tr>
+                <td>Counts survive a restart and an eviction; lag is stated</td>
+                <td class="num">2, 3, 5, 12</td>
+              </tr>
+              <tr>
+                <td>
+                  Usage page with totals, breakdowns and limits; a non-admin
+                  sees only their own
+                </td>
+                <td class="num">10, 11</td>
+              </tr>
+              <tr>
+                <td>
+                  Storage and transfer limits with stable codes and
+                  <code>Retry-After</code>
+                </td>
+                <td class="num">4, 6, 7</td>
+              </tr>
+              <tr>
+                <td>Storage never blocks reading; nothing blocks rollback</td>
+                <td class="num">4, 7, 12</td>
+              </tr>
+              <tr>
+                <td>
+                  An operator changes one organization's limits without a deploy
+                </td>
+                <td class="num">1</td>
+              </tr>
+              <tr>
+                <td>
+                  The crossing migration, two organizations, a second member, a
+                  restart
+                </td>
+                <td class="num">12</td>
+              </tr>
+              <tr>
+                <td>Organizations already on production are counted</td>
+                <td class="num">3</td>
+              </tr>
+              <tr>
+                <td>Daily copy for later charts</td>
+                <td class="num">8</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout">
+          <strong>Not proven by this plan</strong>
+          <ul>
+            <li>
+              Cloudflare's real 10 GB cap. The ceiling is tested with an
+              override of a few bytes.
+            </li>
+            <li>
+              Sizing on production's organizations. I cannot sign in to
+              hub.thaddeus.run, so the owner checks their organization's page
+              after the deploy.
+            </li>
+            <li>
+              Many alarms against Hyperdrive's five connections. The spread over
+              an hour is a guess.
+            </li>
+            <li>
+              The three default limits. No usage data exists yet to set them
+              from.
+            </li>
+          </ul>
+        </div>
+      </section>
+
+      <p class="progress">
+        <b><span id="done">0</span></b> of <span id="total">80</span> steps
+        complete
+      </p>
+    </div>
+    <script>
+      // Progress counter. Inline only — external script src is rejected by postplan.
+      var boxes = document.querySelectorAll('ol.steps input[type=checkbox]');
+      var doneEl = document.getElementById('done');
+      document.getElementById('total').textContent = String(boxes.length);
+      function refresh() {
+        var n = 0;
+        boxes.forEach(function (b) {
+          if (b.checked) n++;
+        });
+        doneEl.textContent = String(n);
+      }
+      boxes.forEach(function (b) {
+        b.addEventListener('change', refresh);
+      });
+      refresh();
+    </script>
+  </body>
+</html>

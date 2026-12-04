@@ -1,13 +1,21 @@
 // A refusal the hub sends to the browser or a machine, with an HTTP status.
+// `retryAfter`, in whole seconds, is sent as Retry-After when it is set.
 export class HubError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly retryAfter: number | undefined;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    retryAfter?: number
+  ) {
     super(message);
     this.name = 'HubError';
     this.status = status;
     this.code = code;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -50,10 +58,13 @@ export function errorResponse(error: HubError): Response {
     error.status === 404
       ? NOT_FOUND_BODY
       : JSON.stringify({ error: error.code, message: error.message });
-  return new Response(body, {
-    status: error.status,
-    headers: { 'content-type': 'application/json' },
-  });
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+  };
+  if (error.retryAfter !== undefined) {
+    headers['retry-after'] = String(error.retryAfter);
+  }
+  return new Response(body, { status: error.status, headers });
 }
 
 /**
