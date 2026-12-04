@@ -3,6 +3,7 @@ import { encodeRecord } from '@thaddeus.run/store';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 
 import { HubClient, HubRefusal } from '../../../packages/cli/src/hub-client';
+import { formatBytes } from '../src/lib/bytes';
 import { type CookieJar, signInByMagicLink } from './support/browser';
 import { type Dev, startDev } from './support/dev';
 import { createOrg, linkKeyByHook, tenantIdOf } from './support/hub';
@@ -62,7 +63,11 @@ describe('storage limit', () => {
     expect(refused).toBeInstanceOf(HubRefusal);
     expect((refused as HubRefusal).status).toBe(403);
     expect((refused as HubRefusal).code).toBe('storage_limit');
-    expect((refused as HubRefusal).message).toContain('storage limit');
+    // The CLI prints this, then "Run the same command again to pick up
+    // where it stopped.", so the message says what to do besides that.
+    expect((refused as HubRefusal).message).toBe(
+      `this organization has reached its storage limit of ${formatBytes(used + 64 * 1024)}; ask for a higher limit or roll a repository back`
+    );
     // It got past prepare and open: the limit was crossed by its own writes.
     const after = (await usageOf(org)).bytes;
     expect(after).toBeGreaterThan(used + 64 * 1024);

@@ -773,7 +773,7 @@ export class TenantObject extends DurableObject<HubEnv> {
     if (usage.bytes >= limit) {
       throw new TrustedError(
         'storage_limit',
-        `this organization has reached its storage limit of ${formatBytes(limit)}; ask for a higher limit or roll a repository back, then run the command again`
+        `this organization has reached its storage limit of ${formatBytes(limit)}; ask for a higher limit or roll a repository back`
       );
     }
   }

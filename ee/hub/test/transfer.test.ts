@@ -2,6 +2,7 @@ import { Identity, ready } from '@thaddeus.run/identity';
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from 'bun:test';
 import { connect } from 'node:net';
 
+import { duration } from '../src/lib/bytes';
 import { type CookieJar, signInByMagicLink } from './support/browser';
 import { type Dev, startDev } from './support/dev';
 import {
@@ -172,11 +173,20 @@ test('a signed-in outsider pays for a public read from their own limit', async (
   });
 });
 
+// The message a transfer refusal carries after its first half: when the
+// limit eases, as Retry-After says, and the other way out. The CLI prints
+// it as it is.
+const eases = (res: Response) =>
+  `wait ${duration(Number(res.headers.get('retry-after')))} for the oldest days to leave the window, or ask for a higher limit`;
+
 test('a user over their limit is refused with Retry-After, and others read on', async () => {
   await setUserLimit(bobId, 1);
   const res = await bob.fetch(`/api/tree/${org}/app`);
   expect(res.status).toBe(429);
-  expect(await res.json()).toMatchObject({ error: 'user_transfer_limit' });
+  expect(await res.json<Record<string, string>>()).toEqual({
+    error: 'user_transfer_limit',
+    message: `you have reached your transfer limit of 1 bytes for the last 30 days; ${eases(res)}`,
+  });
   expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(0);
   const other = await alice.fetch(`/api/tree/${org}/app`);
   expect(other.status).toBe(200);
@@ -187,7 +197,10 @@ test('an organization over its limit refuses members and still serves public rea
   await setLimit(org, { transfer: 1 });
   const res = await alice.fetch(`/api/tree/${org}/app`);
   expect(res.status).toBe(429);
-  expect(await res.json()).toMatchObject({ error: 'transfer_limit' });
+  expect(await res.json<Record<string, string>>()).toEqual({
+    error: 'transfer_limit',
+    message: `this organization has reached its transfer limit of 1 bytes for the last 30 days; ${eases(res)}`,
+  });
   expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(0);
   const visitor = await fetch(`${dev.base}/api/raw/${org}/pub/a.txt`);
   expect(visitor.status).toBe(200);

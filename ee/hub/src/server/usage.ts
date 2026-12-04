@@ -1,4 +1,5 @@
 import type { HubEnv } from '../env';
+import { duration, formatBytes } from '../lib/bytes';
 import type { RouteGroup } from '../trusted/usage-meter';
 import { usageScope } from './context';
 import { HubError, logUnexpected } from './errors';
@@ -47,21 +48,23 @@ export async function charge(payer: Payer): Promise<void> {
   const { orgId, userId } = payer;
   const [org, user] = await Promise.all([
     payer.who === 'member' || payer.who === 'other'
-      ? orgLimits(orgId).then((l) =>
-          env.USAGE.getByName(`org|${orgId}`).check(l.transfer)
-        )
+      ? orgLimits(orgId).then(async (l) => ({
+          limit: l.transfer,
+          ...(await env.USAGE.getByName(`org|${orgId}`).check(l.transfer)),
+        }))
       : null,
     userId === undefined
       ? null
-      : userTransferLimit(userId).then((l) =>
-          env.USAGE.getByName(`user|${userId}`).check(l)
-        ),
+      : userTransferLimit(userId).then(async (limit) => ({
+          limit,
+          ...(await env.USAGE.getByName(`user|${userId}`).check(limit)),
+        })),
   ]);
   if (org !== null && !org.allowed) {
     throw new HubError(
       429,
       'transfer_limit',
-      'this organization has reached its transfer limit for the last 30 days',
+      `this organization has reached its transfer limit of ${formatBytes(org.limit)} for the last 30 days; ${whatToDo(org.retryAfter)}`,
       org.retryAfter ?? undefined
     );
   }
@@ -69,10 +72,18 @@ export async function charge(payer: Payer): Promise<void> {
     throw new HubError(
       429,
       'user_transfer_limit',
-      'you have reached your transfer limit for the last 30 days',
+      `you have reached your transfer limit of ${formatBytes(user.limit)} for the last 30 days; ${whatToDo(user.retryAfter)}`,
       user.retryAfter ?? undefined
     );
   }
+}
+
+// The second half of a transfer refusal: how long until enough days leave
+// the window, rounded up to the hour as the /limit page says it, and the
+// other way out. The CLI prints the message as it is, so it has to say
+// what to do on its own.
+function whatToDo(retryAfter: number | null): string {
+  return `wait ${duration(retryAfter ?? 0)} for the oldest days to leave the window, or ask for a higher limit`;
 }
 
 /**
