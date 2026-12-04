@@ -232,6 +232,61 @@ test('a download the reader abandons is counted for what was sent', async () => 
   expect(row?.requests).toBe((before?.requests ?? 0) + 1);
 });
 
+// The raw route's file reaches the counting stream in chunks of a few KiB,
+// and the stream takes one only when workerd asks for it to send. A reader
+// who closes the connection before any byte arrives is charged what workerd
+// had sent by then, never the whole file.
+test('a download closed before any byte arrives is charged far less than the file', async () => {
+  const path = `/api/raw/${org}/app/big.txt`;
+  const before = await settled(() =>
+    rowOf(orgMeter(), `user:${aliceId}`, 'raw')
+  );
+  const url = new URL(dev.base);
+  const got = await new Promise<number>((resolve, reject) => {
+    let bytes = 0;
+    const socket = connect(Number(url.port), url.hostname, () => {
+      socket.write(
+        `GET ${path} HTTP/1.1\r\nHost: ${url.host}\r\nCookie: ${alice.header()}\r\nConnection: close\r\n\r\n`
+      );
+      // Long enough for the Worker to answer, and closed without reading.
+      setTimeout(() => {
+        socket.destroy();
+        resolve(bytes);
+      }, 500);
+    });
+    socket.on('data', (d: Buffer) => {
+      bytes += d.length;
+    });
+    socket.once('error', reject);
+  });
+  const row = await settled(async () => {
+    const found = await rowOf(orgMeter(), `user:${aliceId}`, 'raw');
+    return found?.requests === before?.requests ? undefined : found;
+  });
+  expect(row?.requests).toBe((before?.requests ?? 0) + 1);
+  const sent = (row?.sent ?? 0) - (before?.sent ?? 0);
+  expect(sent).toBeLessThan(BIG.length / 4);
+  expect(got).toBeLessThan(BIG.length / 4);
+});
+
+test('a HEAD request for a file is counted with no bytes sent', async () => {
+  const before = await settled(() =>
+    rowOf(orgMeter(), `user:${aliceId}`, 'raw')
+  );
+  const res = await alice.fetch(`/api/raw/${org}/app/big.txt`, {
+    method: 'HEAD',
+  });
+  expect(res.status).toBe(200);
+  expect(res.headers.get('content-length')).toBe(String(BIG.length));
+  await res.arrayBuffer();
+  const row = await settled(async () => {
+    const found = await rowOf(orgMeter(), `user:${aliceId}`, 'raw');
+    return found?.requests === before?.requests ? undefined : found;
+  });
+  expect(row?.requests).toBe((before?.requests ?? 0) + 1);
+  expect(row?.sent).toBe(before?.sent ?? 0);
+});
+
 test('a streamed change the reader abandons partway is counted for what was sent', async () => {
   // Version 2 rewrites 32 files of 100 kB, so part 1 of its change streams
   // about 6 MiB of patches from the tenant object, a file at a time. When

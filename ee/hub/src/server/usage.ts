@@ -146,32 +146,39 @@ export function settle(response: Response): Response {
   const reader: ReadableStreamDefaultReader<Uint8Array> =
     response.body.getReader();
   const declared = response.headers.get('content-length');
-  const counted = new ReadableStream<Uint8Array>({
-    // workerd's own field: the stream's length, sent as Content-Length.
-    ...(declared !== null && /^[0-9]{1,15}$/.test(declared)
-      ? { expectedLength: Number(declared) }
-      : {}),
-    async pull(controller) {
-      let chunk: Awaited<ReturnType<typeof reader.read>>;
-      try {
-        chunk = await reader.read();
-      } catch (error) {
+  // With a high-water mark of 0 the stream reads a chunk only when the
+  // runtime asks for one to send. The default of 1 would read and count a
+  // chunk ahead, so a reader who closed the connection early would be
+  // charged a chunk that never went out.
+  const counted = new ReadableStream<Uint8Array>(
+    {
+      // workerd's own field: the stream's length, sent as Content-Length.
+      ...(declared !== null && /^[0-9]{1,15}$/.test(declared)
+        ? { expectedLength: Number(declared) }
+        : {}),
+      async pull(controller) {
+        let chunk: Awaited<ReturnType<typeof reader.read>>;
+        try {
+          chunk = await reader.read();
+        } catch (error) {
+          finish();
+          throw error;
+        }
+        if (chunk.done) {
+          controller.close();
+          finish();
+          return;
+        }
+        sent += chunk.value.byteLength;
+        controller.enqueue(chunk.value);
+      },
+      async cancel(reason) {
         finish();
-        throw error;
-      }
-      if (chunk.done) {
-        controller.close();
-        finish();
-        return;
-      }
-      sent += chunk.value.byteLength;
-      controller.enqueue(chunk.value);
+        await reader.cancel(reason);
+      },
     },
-    async cancel(reason) {
-      finish();
-      await reader.cancel(reason);
-    },
-  });
+    { highWaterMark: 0 }
+  );
   return new Response(counted, response);
 }
 
