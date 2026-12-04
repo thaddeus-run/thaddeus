@@ -6,6 +6,7 @@ import * as Redacted from 'effect/Redacted';
 
 import type { RateLimiter } from './src/trusted/rate-limiter';
 import type { TenantObject } from './src/trusted/tenant-object';
+import type { UsageMeter } from './src/trusted/usage-meter';
 
 // The ThadHub stack: one Worker that serves the TanStack Start app and hosts
 // one TenantObject Durable Object per organization, an R2 bucket for sealed
@@ -98,6 +99,8 @@ export default Alchemy.Stack(
     const bindings = {
       TENANT: Cloudflare.DurableObject<TenantObject>('TenantObject'),
       RATE_LIMITER: Cloudflare.DurableObject<RateLimiter>('RateLimiter'),
+      // Transfer counts, one object per organization and one per user.
+      USAGE: Cloudflare.DurableObject<UsageMeter>('UsageMeter'),
       CONTENT: content,
       DB: database,
       // Test hook routes exist only on stages whose name starts with test.

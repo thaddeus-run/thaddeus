@@ -188,6 +188,26 @@ export async function testHook(
     ).testReset();
     return new Response('ok');
   }
+  // One usage meter method, with its arguments as a JSON array. The path
+  // names the meter, such as org|<tenant ID>, percent-encoded.
+  if (
+    area === 'meter' &&
+    tenant !== undefined &&
+    op !== undefined &&
+    request.method === 'POST'
+  ) {
+    if (!(METER_METHODS as readonly string[]).includes(op)) return unknown();
+    const args = await request.json<unknown[]>();
+    const stub = env.USAGE.getByName(
+      decodeURIComponent(tenant)
+    ) as unknown as Record<MeterMethod, (...a: unknown[]) => Promise<unknown>>;
+    if (op === 'testEvict') {
+      // The object resets itself, so the call fails by design.
+      await stub.testEvict().catch(() => undefined);
+      return new Response('null');
+    }
+    return Response.json((await stub[op as MeterMethod](...args)) ?? null);
+  }
   if (tenant === undefined) return unknown();
   const object = env.TENANT.getByName(tenant);
 
@@ -310,6 +330,15 @@ const TRUSTED_METHODS = [
   'storageUsage',
 ] as const;
 type TrustedMethod = (typeof TRUSTED_METHODS)[number];
+
+const METER_METHODS = [
+  'check',
+  'add',
+  'report',
+  'testClock',
+  'testEvict',
+] as const;
+type MeterMethod = (typeof METER_METHODS)[number];
 
 // Writes a user, an organization and a membership through the Worker's
 // Hyperdrive binding and reads the membership back.

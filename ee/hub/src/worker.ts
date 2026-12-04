@@ -1,6 +1,6 @@
 // The Worker entry. Alchemy deploys this module instead of TanStack Start's
 // own server entry because the Worker must also export the Durable Object
-// class.
+// classes.
 //
 // The first import hands libsodium its precompiled WebAssembly module. It has
 // to run before anything else loads libsodium, so it stays first.
@@ -14,6 +14,7 @@ import { testHook } from './server/test-hooks';
 
 export { RateLimiter } from './trusted/rate-limiter';
 export { TenantObject } from './trusted/tenant-object';
+export { UsageMeter } from './trusted/usage-meter';
 
 export default {
   async fetch(

@@ -172,3 +172,49 @@ export async function prepareRaw(
     body,
   });
 }
+
+/** One day of a meter's rows, summed over the transfer window. */
+export interface TransferRow {
+  readonly who: string;
+  readonly key: string;
+  readonly group: string;
+  readonly received: number;
+  readonly sent: number;
+  readonly requests: number;
+}
+
+/** What `UsageMeter.report` answers. */
+export interface TransferReport {
+  readonly since: number | null;
+  readonly used: number;
+  readonly backAtMidnight: number;
+  readonly secondsToMidnight: number;
+  readonly rows: TransferRow[];
+}
+
+/**
+ * Calls one method of the usage meter named `name` (`org|<tenant ID>` or
+ * `user|<user ID>`) through the /__test/meter hook, with its arguments as a
+ * JSON array, and answers its JSON result.
+ */
+export async function meter<T = TransferReport>(
+  dev: Dev,
+  name: string,
+  method: string,
+  ...args: unknown[]
+): Promise<T> {
+  const res = await fetch(
+    `${dev.base}/__test/meter/${encodeURIComponent(name)}/${method}`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(args),
+    }
+  );
+  if (res.status !== 200) {
+    throw new Error(
+      `meter ${method} answered ${res.status}: ${await res.text()}`
+    );
+  }
+  return JSON.parse(await res.text()) as T;
+}

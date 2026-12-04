@@ -1,6 +1,7 @@
 import type { KeyEnv } from './trusted/keys';
 import type { RateLimiter } from './trusted/rate-limiter';
 import type { TenantObject } from './trusted/tenant-object';
+import type { UsageMeter } from './trusted/usage-meter';
 
 // The bindings alchemy.run.ts gives the Worker. Server code reads them through
 // `env` from `cloudflare:workers`.
@@ -14,6 +15,8 @@ export interface HubEnv extends KeyEnv {
   // On for every stage except test stages, which turn it on per test.
   HUB_RATE_LIMIT?: string;
   RATE_LIMITER: DurableObjectNamespace<RateLimiter>;
+  // Transfer counts: one object per organization and one per user.
+  USAGE: DurableObjectNamespace<UsageMeter>;
   // The site's own origin, such as http://localhost:1337 under alchemy dev.
   HUB_ORIGIN?: string;
   // Comma-separated emails that may sign in.
