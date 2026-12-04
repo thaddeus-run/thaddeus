@@ -703,9 +703,10 @@ All from the repository root with `AGENT=1`, at `3d258c1`:
 - A replayed migration step. The Worker's check spends no nonce, so a request
   copied off the wire passes it within the 5-minute proof window and is checked
   against its holder's limits. Under the limits, the tenant object refuses it as
-  `replayed` and its bytes move to `none`. Over a limit, it gets the holder's
-  429 and its bytes count against the holder, as any refused request of theirs
-  does. Copying one needs the TLS connection. Resolve, prepare and the usage
+  `replayed` and its bytes move to `none`. Over a limit, it gets the
+  holder's 429. At the commit this section describes its bytes then counted
+  against the holder; since `eb1bbf5` they go to `none`, as the last section
+  says. Copying one needs the TLS connection. Resolve, prepare and the usage
   check have no nonce at all, as before. No test sends a replay.
 - A revoked credential with a good signature. The Worker cannot see revocation,
   so such a request is checked against the holder's limits and then moves to
@@ -747,3 +748,42 @@ to `none`, not to the holder. No test sends a replay.
 `moon run root:format root:lint` exits 0 with 70 warnings and 0 errors, and
 `moonx hub:typecheck` passes. The whole hub suite was not run again on this
 commit; the four files above are the ones that exercise a transfer refusal.
+
+## After the second review
+
+A second review read only the fix commits. It found one thing to fix and five
+smaller ones. Commits `612f299` and `3d2a825`, on the same machine.
+
+| Finding                                                                                             | Test, from `ee/hub`                           | Before the fix                             | After           |
+| --------------------------------------------------------------------------------------------------- | --------------------------------------------- | ------------------------------------------ | --------------- |
+| A proof dated just over 5 minutes ahead named nobody in the Worker and could pass the tenant object | `bun --smol test test/signed-request.test.ts` | 8 pass, 1 fail: the holder was `undefined` | 10 pass, 0 fail |
+| A removed member's key got the organization's 429                                                   | `bun --smol test test/machine-payer.test.ts`  | 4 pass, 1 fail: status 429                 | 5 pass, 0 fail  |
+| A meter's daily totals went stale after a Worker rollback                                           | `bun --smol test test/usage-meter.test.ts`    | 7 pass, 1 fail: the totals stayed empty    | 8 pass, 0 fail  |
+
+The first run of `machine-payer.test.ts` after the fix timed out in its setup
+after 241 s, the known start hang. The second run passed 5 of 5.
+
+Suites rerun on `3d2a825` because they drive the machine routes:
+
+| File           | Pass | Fail |
+| -------------- | ---: | ---: |
+| transfer       |   18 |    0 |
+| trusted-routes |   27 |    0 |
+| e2e/usage      |   12 |    0 |
+| e2e/matrix     |   14 |    0 |
+
+`moon run root:format root:lint` exits 0 with 70 warnings and 0 errors, and
+`moon run hub:typecheck --force` passes. The whole hub suite was not run again
+after `3d258c1`.
+
+Left as they are:
+
+- A key linked to no user is still checked against the organization's limit, as
+  a worker key is. A member's key that was unlinked keeps that until its
+  credential runs out, 12 hours at most, and learns the limit and when it eases.
+  Its bytes go to `none`.
+- A step the tenant object answers with an exception is charged to nobody, even
+  though the caller proved its key. No caller can cause that on demand.
+- The future-dated proof was shown with the Worker's check and a real authority
+  in a unit test. The gap between the two clocks on a deployed hub was not
+  measured.
