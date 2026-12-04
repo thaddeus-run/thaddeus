@@ -110,10 +110,12 @@ html {
    * words and the strip are part of the "?" to the pointer, so it can move
    * from one onto the other at any speed without leaving the button. */
   top: calc(100% - 1.5rem);
-  left: 0;
+  /* From the cell's left edge, or further right under a "?" that a long
+   * name pushed past 22rem (components/hint.tsx sets --hint-left). One
+   * fixed width, so the words always reach across the "?". */
+  left: var(--hint-left, 0);
   z-index: 10;
-  width: max-content;
-  max-width: min(22rem, calc(100vw - 3rem));
+  width: min(22rem, calc(100vw - 3rem));
   padding: 0.5rem 0.75rem;
   border-top: 1.25rem solid transparent;
   background: var(--surface) padding-box;

@@ -44,20 +44,49 @@ afterAll(async () => {
   await browser?.close();
 });
 
-// A page with the table rendered on the server and hydrated, and its "?".
-async function hydrated(): Promise<{ tab: Page; hint: Locator }> {
+// A page with the tables rendered on the server and hydrated, the "?" of
+// the short name and the "?" of the long one.
+async function hydrated(): Promise<{
+  tab: Page;
+  hint: Locator;
+  far: Locator;
+}> {
   const tab = await browser.newPage();
   await tab.setContent(
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>hint</title><style>${css}</style></head><body><div id="root">${renderToString(<HintTable />)}</div></body></html>`
   );
   await tab.addScriptTag({ content: bundle });
-  // Hydration is done once React has attached to the button.
+  // Hydration is done once React has attached to every button.
   await tab.waitForFunction(() =>
-    Object.keys(document.querySelector('.hint') ?? {}).some((k) =>
-      k.startsWith('__reactProps')
+    [...document.querySelectorAll('.hint')].every((b) =>
+      Object.keys(b).some((k) => k.startsWith('__reactProps'))
     )
   );
-  return { tab, hint: tab.locator('.hint') };
+  return {
+    tab,
+    hint: tab.locator('.hint').first(),
+    far: tab.locator('.hint').nth(1),
+  };
+}
+
+// Moves the pointer from the "?" of `hint` straight down into its words,
+// which open under the cell, in ten steps with a pause at each, so no step
+// is quick enough to outrun a closing delay. The words must stay open all
+// the way.
+async function slowlyInto(tab: Page, hint: Locator): Promise<void> {
+  const button = await hint.boundingBox();
+  const cell = await hint.locator('..').boundingBox();
+  if (button === null || cell === null) throw new Error('not laid out');
+  const x = button.x + 4;
+  const from = button.y + 4;
+  const to = cell.y + cell.height + 12;
+  await tab.mouse.move(x, from);
+  expect(await open(hint)).toBe(true);
+  for (let i = 1; i <= 10; i++) {
+    await tab.mouse.move(x, from + ((to - from) * i) / 10);
+    await tab.waitForTimeout(150);
+    expect(await open(hint)).toBe(true);
+  }
 }
 
 // Whether the hint's words are showing.
@@ -67,27 +96,27 @@ const open = (hint: Locator): Promise<boolean> =>
 describe('a usage hint', () => {
   test('its words stay open while the pointer moves slowly from the "?" onto them', async () => {
     const { tab, hint } = await hydrated();
-    const button = await hint.boundingBox();
-    const cell = await tab.locator('th').boundingBox();
-    if (button === null || cell === null) throw new Error('not laid out');
-    const from = { x: button.x + 4, y: button.y + 4 };
-    const to = { x: cell.x + 24, y: cell.y + cell.height + 12 };
-    await tab.mouse.move(from.x, from.y);
-    expect(await open(hint)).toBe(true);
-    // Into the words, which open under the cell, in ten steps with a pause
-    // at each, so no step is quick enough to outrun a closing delay.
-    for (let i = 1; i <= 10; i++) {
-      await tab.mouse.move(
-        from.x + ((to.x - from.x) * i) / 10,
-        from.y + ((to.y - from.y) * i) / 10
-      );
-      await tab.waitForTimeout(150);
-      expect(await open(hint)).toBe(true);
-    }
+    await slowlyInto(tab, hint);
     // And away from both, past the words, which then close.
-    await tab.mouse.move(cell.x + 600, cell.y + 400);
+    await tab.mouse.move(1000, 700);
     await tab.waitForTimeout(400);
     expect(await open(hint)).toBe(false);
+    await tab.close();
+  });
+
+  test('a "?" after a long name in a wide cell keeps its words open on the way down too', async () => {
+    const { tab, far } = await hydrated();
+    // The "?" sits past where the words would open from the cell's edge.
+    const button = await far.boundingBox();
+    const cell = await far.locator('..').boundingBox();
+    if (button === null || cell === null) throw new Error('not laid out');
+    expect(button.x - cell.x).toBeGreaterThan(22 * 16);
+    await slowlyInto(tab, far);
+    // The words stay on the screen.
+    const overflow = await tab.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth
+    );
+    expect(overflow).toBeLessThanOrEqual(0);
     await tab.close();
   });
 
