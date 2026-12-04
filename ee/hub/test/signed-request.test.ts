@@ -122,7 +122,7 @@ describe('provenHolder', () => {
     ).toBeNull();
   });
 
-  test('an expired token, or one not valid yet, names nobody', async () => {
+  test('an expired token names nobody', async () => {
     const expired = await credential(START - 20 * MINUTE, 15 * MINUTE);
     expect(
       provenHolder(
@@ -138,6 +138,11 @@ describe('provenHolder', () => {
         START
       )
     ).toBeNull();
+  });
+
+  // As with a proof dated ahead: the tenant object reads the token's start
+  // on a later clock, so the Worker leaves that refusal to it.
+  test('a token dated ahead of the clock still names its holder', async () => {
     const early = await credential(START + 60 * MINUTE);
     expect(
       provenHolder(
@@ -149,8 +154,8 @@ describe('provenHolder', () => {
         early.service,
         TENANT,
         START
-      )
-    ).toBeNull();
+      )?.principal
+    ).toBe(early.alice.did);
   });
 
   test('a token for another tenant or from another service names nobody', async () => {
@@ -177,6 +182,21 @@ describe('provenHolder', () => {
     expect(
       provenHolder({ token, action, proof }, service, TENANT, START)
     ).toBeNull();
+  });
+
+  // The tenant object runs the same window check later, with a later clock.
+  // A proof the Worker refused as too far ahead could then pass there, and
+  // the step would run charged to nobody. So only a proof that is too old is
+  // refused here; one dated ahead names its holder, and the tenant object
+  // refuses it as stale if it is still ahead by then.
+  test('a proof dated ahead of the clock still names its holder', async () => {
+    const { service, alice, token } = await credential();
+    const proof = proveAction(alice, token, action, {
+      now: START + 5 * MINUTE + 1,
+    });
+    expect(
+      provenHolder({ token, action, proof }, service, TENANT, START)?.principal
+    ).toBe(alice.did);
   });
 
   test('a token that is not a credential names nobody', async () => {

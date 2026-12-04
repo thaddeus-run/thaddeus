@@ -100,8 +100,15 @@ export function signedHeaders(request: Request): {
 /**
  * The claims of a signed request's credential when its caller shows it
  * holds the credential's key, and null otherwise. The token must be signed
- * by `service`, be for `tenant` and be live at `now`, and its subject must
- * have signed the proof over exactly `action`, inside the proof window.
+ * by `service`, be for `tenant` and not be expired at `now`, and its subject
+ * must have signed the proof over exactly `action`, no longer ago than the
+ * proof window.
+ *
+ * This check must never refuse what the tenant object would accept, or a
+ * step could run charged to nobody. The tenant object checks the same times
+ * later, on a later clock. So a proof or a token dated ahead of `now` passes
+ * here: by the time the tenant object looks, it may be inside the window,
+ * and if it is not, the tenant object refuses it as stale.
  *
  * The Worker uses this to decide who pays for a request, and whether a
  * transfer limit may refuse it, before the tenant object sees it. A token
@@ -123,13 +130,9 @@ export function provenHolder(
     return null;
   }
   if (claims.tenant !== tenant) return null;
-  if (now >= claims.expiresAt || claims.issuedAt > now + PROOF_SKEW_MS) {
-    return null;
-  }
+  if (now >= claims.expiresAt) return null;
   const at = (signed.proof as { timestamp?: unknown } | null)?.timestamp;
-  if (typeof at !== 'number' || Math.abs(now - at) > PROOF_SKEW_MS) {
-    return null;
-  }
+  if (typeof at !== 'number' || now - at > PROOF_SKEW_MS) return null;
   try {
     checkActionProof(claims.subject, signed.token, signed.action, signed.proof);
   } catch {

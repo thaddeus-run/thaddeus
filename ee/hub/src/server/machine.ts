@@ -196,27 +196,45 @@ async function payerOf(
   await ready();
   const claims = provenHolder(signed, serviceDid, orgId);
   if (claims === null) return { who: 'none' };
-  return payerOfKey(claims.principal);
+  return payerOfKey(orgId, claims.principal);
 }
 
-// The payer behind a key: the user it is linked to, or whose web key it is,
-// and otherwise `other`, as for a worker's key, which belongs to no user.
+// The payer behind a key in one organization: the member it is linked to, or
+// whose web key it is, and otherwise `other`, as for a worker's key, which
+// belongs to no user. A key whose user is no longer a member gives `none`:
+// the Worker cannot see that the tenant object revoked their credential, and
+// a limit check would tell someone who has left what the organization's
+// limit is and when it eases.
 async function payerOfKey(
+  orgId: string,
   did: string
 ): Promise<Pick<Payer, 'who' | 'userId' | 'key'>> {
   const [linked] = await db()
-    .select({ userId: linkedKeys.userId })
+    .select({ userId: linkedKeys.userId, member: members.userId })
     .from(linkedKeys)
+    .leftJoin(
+      members,
+      and(eq(members.userId, linkedKeys.userId), eq(members.orgId, orgId))
+    )
     .where(eq(linkedKeys.did, did));
   if (linked !== undefined) {
-    return { who: 'member', userId: linked.userId, key: did };
+    return linked.member === null
+      ? { who: 'none' }
+      : { who: 'member', userId: linked.userId, key: did };
   }
   const [web] = await db()
-    .select({ userId: webKeys.userId })
+    .select({ userId: webKeys.userId, member: members.userId })
     .from(webKeys)
+    .leftJoin(
+      members,
+      and(eq(members.userId, webKeys.userId), eq(members.orgId, orgId))
+    )
     .where(eq(webKeys.did, did));
-  if (web !== undefined)
-    return { who: 'member', userId: web.userId, key: 'web' };
+  if (web !== undefined) {
+    return web.member === null
+      ? { who: 'none' }
+      : { who: 'member', userId: web.userId, key: 'web' };
+  }
   return { who: 'other', key: did };
 }
 
@@ -466,7 +484,7 @@ export async function issueForMachine(
     outcome.ok
       ? {
           orgId,
-          ...(await payerOfKey(body.request.principal)),
+          ...(await payerOfKey(orgId, body.request.principal)),
           group: 'machine',
           limited: false,
         }
@@ -705,7 +723,8 @@ export async function migrateStep(
   try {
     outcome = await runStep(step, orgId, signed, input, storage);
   } catch (error) {
-    // The tenant object gave no answer, so it authorized nothing.
+    // The tenant object gave no answer. Whatever it did, the caller got no
+    // result from the request, so its bytes are charged to nobody.
     unauthenticated();
     throw error;
   }

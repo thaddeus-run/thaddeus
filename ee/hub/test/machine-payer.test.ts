@@ -8,9 +8,15 @@ import {
   HubClient,
   type HubTarget,
 } from '../../../packages/cli/src/hub-client';
-import { signInByMagicLink } from './support/browser';
+import { type CookieJar, signInByMagicLink } from './support/browser';
 import { type Dev, startDev } from './support/dev';
-import { createOrg, linkKeyByHook, tenantIdOf, userIdOf } from './support/hub';
+import {
+  createOrg,
+  linkKeyByHook,
+  setMember,
+  tenantIdOf,
+  userIdOf,
+} from './support/hub';
 import { migrateRepo } from './support/migrate';
 import { call } from './support/trusted';
 import {
@@ -31,6 +37,7 @@ import {
 setDefaultTimeout(60_000);
 
 let dev: Dev;
+let alice: CookieJar;
 let owner: Identity;
 let aliceId = '';
 let orgId = '';
@@ -41,7 +48,7 @@ const org = `acme-${crypto.randomUUID().slice(0, 6)}`;
 beforeAll(async () => {
   await ready();
   dev = await startDev();
-  const alice = await signInByMagicLink(dev.base, 'alice@hub.test');
+  alice = await signInByMagicLink(dev.base, 'alice@hub.test');
   expect((await createOrg(alice, org)).status).toBe(201);
   owner = Identity.create();
   await linkKeyByHook(dev, 'alice@hub.test', owner.did);
@@ -223,4 +230,52 @@ test("a step signed by Alice's key is still charged to her", async () => {
   const now = await alicesMigrate();
   expect(now.org.requests).toBe(mine.org.requests + 1);
   expect(now.own.requests).toBe(mine.own.requests + 1);
+});
+
+// The Worker cannot see a revocation, so a removed member's key still proves
+// it holds its credential until the credential runs out. It must not be
+// checked against the organization's limit: the 429 would tell someone who
+// no longer belongs what the limit is and when it eases.
+test("a removed member's key learns nothing of the organization's limit", async () => {
+  await signInByMagicLink(dev.base, 'bob@hub.test');
+  expect(
+    // Every scope, as a migration's credential asks for.
+    (
+      await setMember(alice, org, 'bob@hub.test', [
+        {
+          repo: 'app',
+          scopes: ['edit', 'execute', 'integrate', 'read', 'review'],
+          paths: ['**'],
+        },
+      ])
+    ).status
+  ).toBe(204);
+  const bobKey = Identity.create();
+  await linkKeyByHook(dev, 'bob@hub.test', bobKey.did);
+  const token = await new HubClient(dev.base, bobKey).issue(target, service);
+  const bobId = await userIdOf(dev, 'bob@hub.test');
+  const removed = await alice.json(
+    `/api/orgs/${org}/members/${bobId}/remove`,
+    {},
+    { keepalive: false }
+  );
+  expect(removed.status).toBe(204);
+  await setLimit(dev, org, { transfer: 1 });
+  try {
+    const before = await settled(() => orgMeter());
+    const res = await sendStep(token, bobKey, 'finish', 'edit');
+    const answer = await res.json<{ error?: string }>();
+    expect(res.status).not.toBe(429);
+    expect(answer.error).not.toBe('transfer_limit');
+    const after = await settled(async () => {
+      const report = await orgMeter();
+      return rowsOf(report, 'none', 'migrate').requests ===
+        rowsOf(before, 'none', 'migrate').requests + 1
+        ? report
+        : undefined;
+    });
+    expect(rowsOf(after, `user:${bobId}`, 'migrate').requests).toBe(0);
+  } finally {
+    await setLimit(dev, org, { transfer: null });
+  }
 });

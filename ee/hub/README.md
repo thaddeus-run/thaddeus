@@ -292,16 +292,20 @@ fails authentication is counted as a request under `none`, against no limit.
 A credential token is not a secret: it does nothing without its holder's key. So
 a signed migration step is charged to the user behind its credential's key only
 once the Worker has checked that the caller holds that key. The token must be
-this service's, for this organization and live, and the proof must be its
-subject's signature over exactly this request, made within 5 minutes of the
-hub's clock. Until then, and for a body or query the Worker refuses itself, the
-request is under `none` and no limit is checked, so a token alone spends
-nobody's transfer and gets the same answer whatever its holder's limits. A
-request the tenant object then refuses for its credential or proof, or that gets
-no answer from it, moves to `none` too. Resolve, prepare and the usage check
-verify the signature over their body before anyone is charged. The issue route
-charges the user behind the key only once the tenant object has issued the
-credential.
+this service's, for this organization and not expired, and the proof must be its
+subject's signature over exactly this request, made no more than 5 minutes ago.
+A proof or token dated ahead of the hub's clock passes this check and is left to
+the tenant object, which reads the clock later; refusing it here would let a
+step run charged to nobody. The key's user must still be a member of the
+organization: a removed member's key is charged to nobody and checked against no
+limit, so it learns nothing of the organization's limits. Until then, and for a
+body or query the Worker refuses itself, the request is under `none` and no
+limit is checked, so a token alone spends nobody's transfer and gets the same
+answer whatever its holder's limits. A request the tenant object then refuses
+for its credential or proof, or that gets no answer from it, moves to `none`
+too. Resolve, prepare and the usage check verify the signature over their body
+before anyone is charged. The issue route charges the user behind the key only
+once the tenant object has issued the credential.
 
 A limited request reads its organization's and its user's limits in one Postgres
 query. The storing migration steps reuse that query's storage limit.
