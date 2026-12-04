@@ -329,6 +329,10 @@ function payerRows(
 ): PayerRow[] {
   const machine = new Map(keys.map((k) => [k.did, k]));
   const rows = new Map<string, Omit<PayerRow, 'id'>>();
+  // Each payer's key rows by the key itself, since two machines may share a
+  // label and a machine may be labelled "browser". The key never leaves
+  // this function; a row shows only its name.
+  const keyRows = new Map<string, Map<string, PayerRow['keys'][number]>>();
   // Every member has a row, the ones who transferred nothing too.
   for (const p of people) {
     rows.set(`user:${p.userId}`, {
@@ -366,9 +370,14 @@ function payerRows(
           : linked !== undefined && `user:${linked.userId}` === r.who
             ? linked.machine
             : 'removed key';
-    let key = row.keys.find((k) => k.name === keyName);
+    const mine = keyRows.get(r.who) ?? new Map();
+    keyRows.set(r.who, mine);
+    // A member's removed keys share one row; every other key has its own.
+    const identity = keyName === 'removed key' ? '' : r.key;
+    let key = mine.get(identity);
     if (key === undefined) {
       key = { name: keyName, received: 0, sent: 0 };
+      mine.set(identity, key);
       row.keys.push(key);
     }
     key.received += r.received;

@@ -94,4 +94,21 @@ describe('hub:limits', () => {
     );
     expect(run(org).stdout).toContain('storage   20 GiB');
   });
+
+  // The second --user would win, and the limit would land on someone the
+  // operator did not mean.
+  test('refuses a second --user without writing', () => {
+    const out = run(
+      '--user',
+      'alice@hub.test',
+      '--transfer',
+      '1MiB',
+      '--user',
+      'bob@hub.test'
+    );
+    expect(out.status).toBe(2);
+    expect(run('--user', 'alice@hub.test').stdout).toContain(
+      'transfer  25 GiB (default)'
+    );
+  });
 });

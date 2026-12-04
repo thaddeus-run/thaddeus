@@ -453,12 +453,12 @@ day's rows and deletes the organization's rows older than 400 days. A failed
 copy is logged and that day's rows are missing. Nothing in the hub reads these
 tables yet.
 
-Two behaviours to know about:
+A recount, like the first sizing of an older organization, replaces the object's
+alarm. The run that finishes the scan copies that day's storage rows before it
+arms the next day's run.
 
-- A recount, like the first sizing of an older organization, replaces the
-  object's alarm. If it starts between 00:00 UTC and that object's copy time,
-  the alarm that follows the scan is the next day's, so that day gets no storage
-  rows.
+One behaviour to know about:
+
 - The usage-check request is signed as resolve and prepare are, with the time it
   was made and no nonce, so the hub accepts it for 5 minutes either side of that
   time. Someone who captured a `--recount` request can send it again in that

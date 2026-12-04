@@ -227,7 +227,12 @@ test("a step signed by Alice's key is still charged to her", async () => {
     expect(res.status).toBe(200);
     await res.arrayBuffer();
   });
-  const now = await alicesMigrate();
+  // The two meters are written side by side, so her own may land after her
+  // organization's: wait for both.
+  const now = await settled(async () => {
+    const seen = await alicesMigrate();
+    return seen.own.requests === mine.own.requests + 1 ? seen : undefined;
+  });
   expect(now.org.requests).toBe(mine.org.requests + 1);
   expect(now.own.requests).toBe(mine.own.requests + 1);
 });

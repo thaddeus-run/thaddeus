@@ -56,6 +56,8 @@ function parseArgs(args: readonly string[]): Request {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i] ?? '';
     if (arg === '--user') {
+      // A second one would replace the first without a word.
+      if (user !== undefined) fail('name one --user');
       user = args[++i];
       if (user === undefined || user === '') fail('--user takes an email');
     } else if (arg === '--storage') {

@@ -9,7 +9,9 @@ import { migrateRepo } from './support/migrate';
 import { b64, probe } from './support/trusted';
 import {
   alarm as alarmIn,
+  eventually,
   files,
+  hook as hookIn,
   meter as meterIn,
   type TransferReport,
   usage as usageIn,
@@ -211,3 +213,23 @@ test('an object with no organization row writes nothing and still arms its next 
   );
   expect(user.next).not.toBeNull();
 });
+
+// An organization from before the count is sized by the alarm, which then
+// arms the next day's run. Without a copy when the scan ends, its first day
+// would have no rows, and a recount would leave that day's rows stale.
+test('when sizing ends, the alarm copies the day', async () => {
+  await sql`delete from usage_storage_day where org = ${orgId}`;
+  await hookIn(dev, `tenant/${orgId}/unsize`);
+  await eventually(
+    async () => expect((await usage()).sized).toBe(true),
+    30_000
+  );
+  await eventually(async () => {
+    const rows = await sql<{ scope: string; bytes: string }[]>`
+      select scope, bytes from usage_storage_day where org = ${orgId}`;
+    const now = await usage();
+    expect(rows.map((r) => `${r.scope} ${Number(r.bytes)}`).sort()).toEqual(
+      now.scopes.map((s) => `${s.scope} ${s.bytes}`).sort()
+    );
+  }, 20_000);
+}, 90_000);

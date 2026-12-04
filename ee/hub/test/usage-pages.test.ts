@@ -8,6 +8,7 @@ import {
   test,
 } from 'bun:test';
 
+import { HubClient } from '../../../packages/cli/src/hub-client';
 import { type CookieJar, signInByMagicLink } from './support/browser';
 import { type Dev, startDev } from './support/dev';
 import { createOrg, setMember, tenantIdOf, userIdOf } from './support/hub';
@@ -212,6 +213,34 @@ describe("an organization's usage page", () => {
     expect(bytesOf(row?.[1])).toBe(pub.reduce((n, r) => n + r.received, 0));
     expect(bytesOf(row?.[2])).toBe(pub.reduce((n, r) => n + r.sent, 0));
     expect(bytesOf(row?.[2])).toBeGreaterThan(0);
+  });
+
+  // Nothing stops a member from giving two machines one label. Each key is
+  // still its own row; the label is only its name.
+  test('two linked keys with the same label each have their own row', async () => {
+    const second = Identity.create();
+    const linked = await fetch(`${dev.base}/__test/link-key`, {
+      method: 'POST',
+      body: JSON.stringify({
+        userId: aliceId,
+        did: second.did,
+        machine: 'alice-laptop',
+      }),
+    });
+    expect(linked.status).toBe(200);
+    await new HubClient(dev.base, second).resolve(org);
+    await settled(() => meter(dev, `org|${orgId}`, 'report'));
+    const rows = await tableRows(
+      await page(alice, `/${org}/settings/usage`),
+      'Transfer by member'
+    );
+    const names = rows.map((r) => r[0]?.text);
+    const at = names.indexOf('alice@hub.test');
+    const next = rows.findIndex((r, i) => i > at && r[0]?.header === true);
+    const keys = rows
+      .slice(at + 1, next === -1 ? rows.length : next)
+      .map((r) => r[0]?.text);
+    expect(keys.filter((k) => k === 'alice-laptop')).toHaveLength(2);
   });
 
   test('it counts requests per route group and says since when', async () => {

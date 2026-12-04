@@ -244,9 +244,10 @@ export class TenantObject extends DurableObject<HubEnv> {
    * While rows written before the storage count are unsized, sizes one
    * slice of them and arms itself again a second later until every row is
    * counted; until then the totals are too low, and the writing steps wait.
-   * Once sized, copies today's storage per scope to Postgres, deletes the
-   * organization's daily rows older than 400 days, and arms the next daily
-   * run, in the hour after the next 00:00 UTC.
+   * Once sized, and in the run that finishes the sizing, copies today's
+   * storage per scope to Postgres, deletes the organization's daily rows
+   * older than 400 days, and arms the next daily run, in the hour after the
+   * next 00:00 UTC.
    */
   override async alarm(): Promise<void> {
     // Should an alarm wake this object without its name, there is no
@@ -260,9 +261,8 @@ export class TenantObject extends DurableObject<HubEnv> {
         await this.ctx.storage.setAlarm(Date.now() + 1000);
         return;
       }
-    } else {
-      await this.#copyDay();
     }
+    await this.#copyDay();
     await this.ctx.storage.setAlarm(nextRun(this.#tenant, Date.now()));
   }
 
