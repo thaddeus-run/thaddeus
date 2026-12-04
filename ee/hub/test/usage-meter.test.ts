@@ -129,3 +129,85 @@ test('the report says since when it counts', async () => {
   const fresh = await meter(`user|${crypto.randomUUID()}`, 'report');
   expect(fresh).toMatchObject({ since: null, used: 0, rows: [] });
 });
+
+// The meter keeps one total a day of the bytes a limit counts, so a check
+// reads at most 30 rows however many payers, keys and groups a day holds.
+// testDump shows the totals as `charged {"day":…,"bytes":…}` lines.
+const totalsOf = async (object: string): Promise<Map<number, number>> => {
+  const lines = await meter<string[]>(object, 'testDump');
+  const totals = new Map<number, number>();
+  for (const line of lines) {
+    if (!line.startsWith('charged ')) continue;
+    const row = JSON.parse(line.slice('charged '.length)) as {
+      day: number;
+      bytes: number;
+    };
+    totals.set(row.day, row.bytes);
+  }
+  return totals;
+};
+
+test('the daily totals hold what each day charged, and the alarm drops old days with their rows', async () => {
+  const user = `user|${crypto.randomUUID()}`;
+  const today = Math.floor(Date.now() / DAY);
+  const day = (offset: number) => async () => {
+    await meter(user, 'testClock', offset * DAY);
+  };
+  await day(-40)();
+  await meter(user, 'add', entry('org:a', 1_000));
+  await day(-5)();
+  await meter(user, 'add', entry('org:a', 200));
+  await meter(user, 'add', { ...entry('org:b', 30), received: 7 });
+  await day(0)();
+  await meter(user, 'add', entry('org:a', 4));
+  // Counted but charged to nobody, so in no total.
+  await meter(user, 'add', entry('public', 50_000));
+  await meter(user, 'add', entry('none', 50_000));
+  expect(await totalsOf(user)).toEqual(
+    new Map([
+      [today - 40, 1_000],
+      [today - 5, 237],
+      [today, 4],
+    ])
+  );
+  expect((await meter(user, 'report')).used).toBe(241);
+  expect((await meter<Decision>(user, 'check', 241)).used).toBe(241);
+  await meter(user, 'testAlarm');
+  expect(await totalsOf(user)).toEqual(
+    new Map([
+      [today - 5, 237],
+      [today, 4],
+    ])
+  );
+  const dump = await meter<string[]>(user, 'testDump');
+  expect(
+    dump.filter(
+      (l) => l.startsWith('transfer ') && l.includes(`"day":${today - 40}`)
+    )
+  ).toEqual([]);
+});
+
+test('a meter that has rows and no daily totals rebuilds them when it opens', async () => {
+  const user = `user|${crypto.randomUUID()}`;
+  await meter(user, 'testClock', -3 * DAY);
+  await meter(user, 'add', entry('org:a', 500));
+  await meter(user, 'add', entry('public', 9_000));
+  await meter(user, 'testClock', 0);
+  await meter(user, 'add', { ...entry('org:b', 20), received: 5 });
+  const before = await meter(user, 'report');
+  expect(before.used).toBe(525);
+  const totals = await totalsOf(user);
+  expect(totals.size).toBe(2);
+  // A meter from before the totals: the rows stay, the totals go. The
+  // marker is written with the drop, so it shows the drop happened.
+  await meter(user, 'testForgetTotals');
+  const dump = await meter<string[]>(user, 'testDump');
+  expect(dump).toContain('meta {"k":"forgot","v":1}');
+  expect(dump.some((l) => l.startsWith('transfer '))).toBe(true);
+  expect(await totalsOf(user)).toEqual(totals);
+  expect((await meter(user, 'report')).used).toBe(525);
+  expect(await meter<Decision>(user, 'check', 525)).toMatchObject({
+    allowed: false,
+    used: 525,
+  });
+});

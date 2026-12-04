@@ -77,7 +77,33 @@ export class UsageMeter extends DurableObject<HubEnv> {
     sql.exec(
       'CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL) WITHOUT ROWID'
     );
+    this.#openTotals();
     this.#clockOffset = this.#meta('clock') ?? 0;
+  }
+
+  // `charged` holds one row per day: the bytes received and sent that day
+  // by every payer but `public` and `none`, which is what a limit counts.
+  // add keeps it in step with `transfer`, so check reads at most 30 rows
+  // however many payers, keys and groups a day holds. A meter made before
+  // the table has rows and no totals; the table is filled from those rows
+  // when it is created, in the same transaction, so it never counts less.
+  #openTotals(): void {
+    const sql = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => {
+      const exists =
+        sql
+          .exec(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'charged'"
+          )
+          .toArray().length > 0;
+      if (exists) return;
+      sql.exec(
+        'CREATE TABLE charged (day INTEGER PRIMARY KEY, bytes INTEGER NOT NULL) WITHOUT ROWID'
+      );
+      sql.exec(
+        `INSERT INTO charged (day, bytes) SELECT day, SUM(received + sent) FROM transfer WHERE who NOT IN ${UNCHARGED} GROUP BY day`
+      );
+    });
   }
 
   /**
@@ -89,7 +115,7 @@ export class UsageMeter extends DurableObject<HubEnv> {
     const today = this.#today();
     const days = this.ctx.storage.sql
       .exec<{ day: number; bytes: number }>(
-        `SELECT day, SUM(received + sent) AS bytes FROM transfer WHERE day > ? AND who NOT IN ${UNCHARGED} GROUP BY day`,
+        'SELECT day, bytes FROM charged WHERE day > ?',
         today - WINDOW_DAYS
       )
       .toArray();
@@ -132,19 +158,29 @@ export class UsageMeter extends DurableObject<HubEnv> {
     }
     const today = this.#today();
     const sql = this.ctx.storage.sql;
-    sql.exec(
-      'INSERT INTO transfer (day, who, key, grp, received, sent, requests) VALUES (?, ?, ?, ?, ?, ?, 1) ON CONFLICT (day, who, key, grp) DO UPDATE SET received = received + excluded.received, sent = sent + excluded.sent, requests = requests + 1',
-      today,
-      who,
-      key,
-      group,
-      received,
-      sent
-    );
-    sql.exec(
-      "INSERT OR IGNORE INTO meta (k, v) VALUES ('since', ?)",
-      today * DAY_MS
-    );
+    // The row, the day's total and `since` change in one transaction.
+    this.ctx.storage.transactionSync(() => {
+      sql.exec(
+        'INSERT INTO transfer (day, who, key, grp, received, sent, requests) VALUES (?, ?, ?, ?, ?, ?, 1) ON CONFLICT (day, who, key, grp) DO UPDATE SET received = received + excluded.received, sent = sent + excluded.sent, requests = requests + 1',
+        today,
+        who,
+        key,
+        group,
+        received,
+        sent
+      );
+      if (who !== 'public' && who !== 'none') {
+        sql.exec(
+          'INSERT INTO charged (day, bytes) VALUES (?, ?) ON CONFLICT (day) DO UPDATE SET bytes = bytes + excluded.bytes',
+          today,
+          received + sent
+        );
+      }
+      sql.exec(
+        "INSERT OR IGNORE INTO meta (k, v) VALUES ('since', ?)",
+        today * DAY_MS
+      );
+    });
     // Armed from a call that has the object's name, so the alarm has it.
     const name = this.ctx.id.name;
     if (!this.#armed && name !== undefined) {
@@ -166,10 +202,11 @@ export class UsageMeter extends DurableObject<HubEnv> {
     const name = this.ctx.id.name;
     if (name === undefined) return;
     const today = this.#today();
-    this.ctx.storage.sql.exec(
-      'DELETE FROM transfer WHERE day <= ?',
-      today - WINDOW_DAYS
-    );
+    const sql = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => {
+      sql.exec('DELETE FROM transfer WHERE day <= ?', today - WINDOW_DAYS);
+      sql.exec('DELETE FROM charged WHERE day <= ?', today - WINDOW_DAYS);
+    });
     if (name.startsWith('org|')) await this.#copyYesterday(name.slice(4));
     await this.ctx.storage.setAlarm(nextRun(name, Date.now()));
   }
@@ -233,12 +270,16 @@ export class UsageMeter extends DurableObject<HubEnv> {
         sent: r.sent,
         requests: r.requests,
       }));
-    const used = rows
-      .filter((r) => r.who !== 'public' && r.who !== 'none')
-      .reduce((sum, r) => sum + r.received + r.sent, 0);
+    const [counted] = sql
+      .exec<{ bytes: number | null }>(
+        'SELECT SUM(bytes) AS bytes FROM charged WHERE day > ?',
+        today - WINDOW_DAYS
+      )
+      .toArray();
+    const used = counted?.bytes ?? 0;
     const [leaving] = sql
       .exec<{ bytes: number | null }>(
-        `SELECT SUM(received + sent) AS bytes FROM transfer WHERE day = ? AND who NOT IN ${UNCHARGED}`,
+        'SELECT bytes FROM charged WHERE day = ?',
         today - WINDOW_DAYS + 1
       )
       .toArray();
@@ -265,6 +306,20 @@ export class UsageMeter extends DurableObject<HubEnv> {
   // from storage, as after Cloudflare evicts an idle object.
   testEvict(): void {
     this.ctx.abort('evicted by a test');
+  }
+
+  // Test hook: drops the daily totals, as a meter made before them has
+  // none, and throws the object away, so the next call opens it again and
+  // rebuilds them from its rows. The `forgot` marker is written in the
+  // same transaction as the drop, so a test can see the drop happened.
+  async testForgetTotals(): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => {
+      sql.exec('DROP TABLE charged');
+      sql.exec("INSERT OR REPLACE INTO meta (k, v) VALUES ('forgot', 1)");
+    });
+    await this.ctx.storage.sync();
+    this.ctx.abort('forgot its daily totals in a test');
   }
 
   /**

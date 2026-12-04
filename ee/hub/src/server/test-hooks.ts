@@ -201,9 +201,9 @@ export async function testHook(
     const stub = env.USAGE.getByName(
       decodeURIComponent(tenant)
     ) as unknown as Record<MeterMethod, (...a: unknown[]) => Promise<unknown>>;
-    if (op === 'testEvict') {
+    if (op === 'testEvict' || op === 'testForgetTotals') {
       // The object resets itself, so the call fails by design.
-      await stub.testEvict().catch(() => undefined);
+      await stub[op]().catch(() => undefined);
       return new Response('null');
     }
     return Response.json((await stub[op as MeterMethod](...args)) ?? null);
@@ -365,6 +365,7 @@ const METER_METHODS = [
   'report',
   'testClock',
   'testEvict',
+  'testForgetTotals',
   'testAlarm',
   'testDump',
 ] as const;
