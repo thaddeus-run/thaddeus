@@ -371,6 +371,8 @@ export interface CheckTotals {
     orphans: number;
     orphanBytes: number;
   };
+  // How many slices each phase took.
+  readonly slices: { rows: number; bucket: number };
 }
 
 /**
@@ -384,10 +386,12 @@ export async function check(dev: Dev, tenant: string): Promise<CheckTotals> {
   let inlineCounted = 0;
   let objectRows = 0;
   const bucket = { objects: 0, bytes: 0, orphans: 0, orphanBytes: 0 };
+  const slices = { rows: 0, bucket: 0 };
   let counted: CheckSlice['counted'] | undefined;
   for (const phase of ['rows', 'bucket'] as const) {
     let cursor: string | null = null;
     do {
+      slices[phase] += 1;
       const slice: CheckSlice = await call<CheckSlice>(
         dev,
         tenant,
@@ -414,5 +418,13 @@ export async function check(dev: Dev, tenant: string): Promise<CheckTotals> {
     } while (cursor !== null);
   }
   if (counted === undefined) throw new Error('storageCheck answered nothing');
-  return { counted, rows, inlineBytes, inlineCounted, objectRows, bucket };
+  return {
+    counted,
+    rows,
+    inlineBytes,
+    inlineCounted,
+    objectRows,
+    bucket,
+    slices,
+  };
 }
