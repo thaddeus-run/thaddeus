@@ -17,11 +17,11 @@ import {
   tenantOf,
   UPLOAD_LIMIT,
 } from '../trusted/client';
-import type { ReadProof } from '../trusted/tenant-object';
+import type { CheckStep, ReadProof } from '../trusted/tenant-object';
 import type { RouteGroup } from '../trusted/usage-meter';
 import { db, hubEnv } from './context';
 import { linkedKeys, members, repositories, webKeys } from './db/schema';
-import { errorResponse, HubError, logUnexpected } from './errors';
+import { errorResponse, HubError, logUnexpected, notFound } from './errors';
 import { orgLimits } from './limits';
 import {
   findOrg,
@@ -39,6 +39,7 @@ import {
   RESOLVE_DOMAIN,
   SIGNATURE_HEADER,
   signedHeaders,
+  USAGE_CHECK_DOMAIN,
   verifyBodySignature,
 } from './signed-request';
 import { charge, noteReceived, type Payer, unauthenticated } from './usage';
@@ -368,6 +369,61 @@ export async function resolveForMachine(
   if (moved === null) throw new HubError(404, 'not_found', 'not found');
   await resolved(moved.id);
   return record({ tenant: moved.id, handle: moved.handle });
+}
+
+// What `moonx hub:usage-check` signs: one slice of the storage check, by
+// its phase and the cursor to go on from, or `recount: true` and neither.
+interface UsageCheckBody extends SignedBody {
+  readonly phase?: unknown;
+  readonly cursor?: unknown;
+  readonly recount?: unknown;
+}
+
+/**
+ * POST /api/trusted/:org/usage-check: one slice of the organization's
+ * storage check (TenantObject.storageCheck), or the start of a recount of
+ * its storage (TenantObject.storageRecount), for a linked key whose user is
+ * an admin of it. Signed as resolve is. Anyone else, a member who is not an
+ * admin too, gets the 404 a handle that never existed gets. Counted in
+ * group `machine` and never refused by a limit.
+ */
+export async function usageCheckForMachine(
+  handle: string,
+  request: Request
+): Promise<Response> {
+  const { body, userId } = await fromLinkedKey<UsageCheckBody>(
+    handle,
+    request,
+    USAGE_CHECK_DOMAIN,
+    (b) =>
+      b.recount === true
+        ? b.phase === undefined && b.cursor === undefined
+        : b.recount === undefined &&
+          (b.phase === 'rows' || b.phase === 'bucket') &&
+          (b.cursor === null || typeof b.cursor === 'string'),
+    'the body must name this organization and a phase with its cursor, or a recount'
+  );
+  const mine = await membership(handle, userId);
+  if (mine === null) throw notFound();
+  await charge({
+    orgId: mine.id,
+    who: 'member',
+    userId,
+    key: body.did,
+    group: 'machine',
+    limited: false,
+  });
+  if (!mine.admin) throw notFound();
+  const tenant = tenantOf(hubEnv(), mine.id);
+  if (body.recount === true) {
+    await tenant.storageRecount();
+    return record({ recount: 'started' });
+  }
+  const step: CheckStep = {
+    phase: body.phase as CheckStep['phase'],
+    cursor: body.cursor as string | null,
+  };
+  return record(await tenant.storageCheck(step));
 }
 
 /** Runs one machine route and turns a HubError into its response. */

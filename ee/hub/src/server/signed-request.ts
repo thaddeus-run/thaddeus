@@ -17,6 +17,9 @@ export const PREPARE_DOMAIN = 'thaddeus.hub.prepare.v1';
 // The signature over a resolve request, which also comes before any
 // credential.
 export const RESOLVE_DOMAIN = 'thaddeus.hub.resolve.v1';
+// The signature over a storage check or recount, which `moonx
+// hub:usage-check` sends from an admin's linked key (scripts/usage-check.ts).
+export const USAGE_CHECK_DOMAIN = 'thaddeus.hub.usage-check.v1';
 export const TOKEN_HEADER = 'x-thaddeus-token';
 export const PROOF_HEADER = 'x-thaddeus-proof';
 export const SIGNATURE_HEADER = 'x-thaddeus-signature';

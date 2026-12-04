@@ -54,7 +54,12 @@ import {
   STORAGE_CEILING,
   TrustedError,
 } from './client';
-import { DurableBackend, type StorageUsage } from './durable-backend';
+import {
+  type BucketCheck,
+  DurableBackend,
+  type RowsCheck,
+  type StorageUsage,
+} from './durable-backend';
 import { rootKey, serviceSigner } from './keys';
 import { SEED_SIDE_LINES, seededSides, seedFiles } from './seeded';
 import {
@@ -97,6 +102,25 @@ export interface BackendProbe {
     readonly now: number;
     readonly capacity: number;
   };
+}
+
+/**
+ * One call of the storage check: which pass, and where it goes on from (null
+ * for the first slice). The rows pass comes first, then the bucket's.
+ */
+export interface CheckStep {
+  readonly phase: 'rows' | 'bucket';
+  readonly cursor: string | null;
+}
+
+/**
+ * What one call of the storage check answers: the counted totals as they
+ * are now, beside one slice of the pass it was asked for.
+ */
+export interface CheckSlice {
+  readonly counted: { sized: boolean; bytes: number; records: number };
+  readonly rows?: RowsCheck;
+  readonly bucket?: BucketCheck;
 }
 
 interface Service {
@@ -277,6 +301,33 @@ export class TenantObject extends DurableObject<HubEnv> {
       ...this.#svc().backend.usage(),
       databaseSize: this.ctx.storage.sql.databaseSize,
     };
+  }
+
+  /**
+   * One slice of the storage check (spec section 10): the counted totals
+   * beside what the rows hold or what R2 holds under this tenant's prefix.
+   * It changes nothing. `moonx hub:usage-check` calls it slice by slice
+   * through a signed route that has checked the caller is an admin.
+   */
+  async storageCheck(step: CheckStep): Promise<CheckSlice> {
+    const backend = this.#svc().backend;
+    const { sized, bytes, records } = backend.usage();
+    const counted = { sized, bytes, records };
+    return step.phase === 'rows'
+      ? { counted, rows: backend.checkRows(step.cursor) }
+      : { counted, bucket: await backend.checkBucket(step.cursor) };
+  }
+
+  /**
+   * Clears the storage totals and sizes every row again from its stored
+   * size, in the alarm, a slice at a time (DurableBackend.recount). The
+   * repair for a count that drifted. While it runs, the writing steps
+   * answer usage_sizing and reads go on. The signed route has checked the
+   * caller is an admin.
+   */
+  async storageRecount(): Promise<void> {
+    this.#svc().backend.recount();
+    await this.ctx.storage.setAlarm(Date.now());
   }
 
   /** Creates this tenant with its first policy, version 0. */
@@ -851,6 +902,23 @@ export class TenantObject extends DurableObject<HubEnv> {
   async testUnsize(manual: boolean): Promise<void> {
     this.#svc().backend.testUnsize(manual);
     if (!manual) await this.ctx.storage.setAlarm(Date.now() + 1000);
+  }
+
+  // Test hook: a recount (storageRecount). With `manual`, the alarm leaves
+  // the scan alone, so a test sees the recount under way and drives it a
+  // slice at a time.
+  async testRecount(manual: boolean): Promise<void> {
+    if (!manual) return this.storageRecount();
+    const backend = this.#svc().backend;
+    backend.recount();
+    backend.testHoldSizing();
+  }
+
+  // Test hook: deletes one row as a Worker from before the storage count
+  // would (DurableBackend.testDropOne). The hook then evicts the object, so
+  // it opens again as after a rollback and a new deploy.
+  async testDropOne(key: string): Promise<void> {
+    await this.#svc().backend.testDropOne(key);
   }
 
   // Test hook: one slice of the sizing scan, of at most `maxRows` rows.

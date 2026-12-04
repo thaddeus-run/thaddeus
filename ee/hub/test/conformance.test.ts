@@ -724,6 +724,13 @@ describe('every route checks access', () => {
         status: 400,
       },
     ],
+    'trusted/$org/usage-check.ts': [
+      {
+        method: 'POST',
+        path: () => `/api/trusted/${acme}/usage-check`,
+        status: 400,
+      },
+    ],
     'versions/$org/$repo.ts': [
       { method: 'GET', path: () => `/api/versions/${acme}/web`, status: 401 },
     ],

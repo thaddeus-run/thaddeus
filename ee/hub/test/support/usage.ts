@@ -337,3 +337,82 @@ export async function alarm(
   }
   return JSON.parse(await res.text()) as { next: number | null };
 }
+
+/** What `TenantObject.storageCheck` answers for one slice of one phase. */
+export interface CheckSlice {
+  readonly counted: { sized: boolean; bytes: number; records: number };
+  readonly rows?: {
+    bytes: number;
+    records: number;
+    inlineBytes: number;
+    inlineCounted: number;
+    objectRows: number;
+    next: string | null;
+  };
+  readonly bucket?: {
+    objects: number;
+    bytes: number;
+    orphans: number;
+    orphanBytes: number;
+    next: string | null;
+  };
+}
+
+/** Both phases of a storage check, summed over their slices. */
+export interface CheckTotals {
+  readonly counted: { sized: boolean; bytes: number; records: number };
+  readonly rows: { bytes: number; records: number };
+  readonly inlineBytes: number;
+  readonly inlineCounted: number;
+  readonly objectRows: number;
+  readonly bucket: {
+    objects: number;
+    bytes: number;
+    orphans: number;
+    orphanBytes: number;
+  };
+}
+
+/**
+ * Runs `TenantObject.storageCheck` through the trusted hook, both phases
+ * until each answers `next: null`, and sums the slices, as
+ * `moonx hub:usage-check` does over its signed route.
+ */
+export async function check(dev: Dev, tenant: string): Promise<CheckTotals> {
+  const rows = { bytes: 0, records: 0 };
+  let inlineBytes = 0;
+  let inlineCounted = 0;
+  let objectRows = 0;
+  const bucket = { objects: 0, bytes: 0, orphans: 0, orphanBytes: 0 };
+  let counted: CheckSlice['counted'] | undefined;
+  for (const phase of ['rows', 'bucket'] as const) {
+    let cursor: string | null = null;
+    do {
+      const slice: CheckSlice = await call<CheckSlice>(
+        dev,
+        tenant,
+        'storageCheck',
+        { phase, cursor }
+      );
+      counted = slice.counted;
+      if (slice.rows !== undefined) {
+        rows.bytes += slice.rows.bytes;
+        rows.records += slice.rows.records;
+        inlineBytes += slice.rows.inlineBytes;
+        inlineCounted += slice.rows.inlineCounted;
+        objectRows += slice.rows.objectRows;
+        cursor = slice.rows.next;
+      } else if (slice.bucket !== undefined) {
+        bucket.objects += slice.bucket.objects;
+        bucket.bytes += slice.bucket.bytes;
+        bucket.orphans += slice.bucket.orphans;
+        bucket.orphanBytes += slice.bucket.orphanBytes;
+        cursor = slice.bucket.next;
+      } else {
+        throw new Error(`storageCheck answered no ${phase}`);
+      }
+    } while (cursor !== null);
+  }
+  if (counted === undefined) throw new Error('storageCheck answered nothing');
+  return { counted, rows, inlineBytes, inlineCounted, objectRows, bucket };
+}

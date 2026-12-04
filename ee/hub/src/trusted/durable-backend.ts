@@ -33,6 +33,39 @@ export interface StorageUsage {
 }
 
 /**
+ * One slice of the storage check's pass over the rows: the sum of `n` and
+ * the number of rows, the real length of the inline values beside the `n`
+ * counted for them, and how many rows point at an object in R2. `next` is
+ * the key to go on after, or null once the last row is read.
+ */
+export interface RowsCheck {
+  bytes: number;
+  records: number;
+  inlineBytes: number;
+  inlineCounted: number;
+  objectRows: number;
+  next: string | null;
+}
+
+/**
+ * One slice of the storage check's pass over the tenant's objects in R2:
+ * how many there are and their bytes, and of those the ones no row points
+ * at. `next` is R2's cursor for the next slice, or null after the last.
+ */
+export interface BucketCheck {
+  objects: number;
+  bytes: number;
+  orphans: number;
+  orphanBytes: number;
+  next: string | null;
+}
+
+// The most rows and R2 objects one slice of the storage check reads, so a
+// large organization is checked in several calls.
+const CHECK_ROWS = 5000;
+const CHECK_OBJECTS = 1000;
+
+/**
  * The scope a key's bytes count toward: the repository a key belongs to, by
  * the digest in its third segment, or 'org' for everything that belongs to
  * no repository, such as policy versions and audit records. The migrator
@@ -110,16 +143,26 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
     this.#sql.exec(
       'CREATE INDEX IF NOT EXISTS kv_unsized ON kv (k) WHERE n IS NULL'
     );
+    // The row that points at an R2 object, so the storage check finds the
+    // objects no row points at without reading the whole table per object.
+    this.#sql.exec(
+      'CREATE INDEX IF NOT EXISTS kv_r2 ON kv (r2) WHERE r2 IS NOT NULL'
+    );
     this.#storage.transactionSync(() => {
       // An object with no rows has nothing to size.
       if (this.#sql.exec('SELECT 1 FROM kv LIMIT 1').toArray().length === 0) {
         this.#setMeta('sized', '1');
       }
-      if (this.#staleTotals()) {
-        this.#sql.exec('DELETE FROM usage');
-        this.#sql.exec("DELETE FROM usage_meta WHERE k IN ('sized', 'cursor')");
-      }
+      if (this.#staleTotals()) this.#clearTotals();
     });
+  }
+
+  // Forgets the totals and where the sizing scan got to, so the scan counts
+  // every row again from the first key. Rows keep their `n`. Callers run it
+  // in a transaction.
+  #clearTotals(): void {
+    this.#sql.exec('DELETE FROM usage');
+    this.#sql.exec("DELETE FROM usage_meta WHERE k IN ('sized', 'cursor')");
   }
 
   // The row and its scope's totals change in one synchronous transaction,
@@ -283,6 +326,11 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
     );
     const last = batch.at(-1)?.k;
     return this.#storage.transactionSync(() => {
+      // Another slice or a recount may have moved the scan during the
+      // lookups above. This slice then counts nothing; the scan goes on
+      // from where it is now.
+      if (this.#meta('sized') !== undefined) return true;
+      if ((this.#meta('cursor') ?? '') !== after) return false;
       if (last !== undefined) {
         // Read the range again: a write during the lookups above may have
         // added, replaced or removed a key in it, and each such write left
@@ -326,6 +374,105 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
   /** Whether a test has taken over the sizing scan (see testUnsize). */
   sizingIsManual(): boolean {
     return this.#meta('manual') !== undefined;
+  }
+
+  /**
+   * Clears the totals and starts the sizing scan over, as when the object
+   * opens and finds its totals stale. Rows keep their `n`, so the scan adds
+   * those as stored and asks R2 only for a row without one. This repairs a
+   * count that no row can show is wrong, such as one a rolled-back Worker
+   * left too high when it deleted a row. Until the scan ends, `usage()` is
+   * not sized and the writing steps wait. The caller arms the alarm.
+   */
+  recount(): void {
+    this.#storage.transactionSync(() => {
+      this.#clearTotals();
+      this.#sql.exec("DELETE FROM usage_meta WHERE k = 'manual'");
+    });
+  }
+
+  /**
+   * One slice of the storage check over the rows after `after` (from the
+   * first when null), in key order: what the rows say they hold, to set
+   * beside the totals. Reads at most CHECK_ROWS rows.
+   */
+  checkRows(after: string | null): RowsCheck {
+    const rows = this.#sql
+      .exec<{ k: string; n: number | null; r2: string | null; len: number }>(
+        'SELECT k, n, r2, length(v) AS len FROM kv WHERE k > ? ORDER BY k LIMIT ?',
+        after ?? '',
+        CHECK_ROWS
+      )
+      .toArray();
+    const out: RowsCheck = {
+      bytes: 0,
+      records: rows.length,
+      inlineBytes: 0,
+      inlineCounted: 0,
+      objectRows: 0,
+      next: null,
+    };
+    for (const row of rows) {
+      out.bytes += row.n ?? 0;
+      if (row.r2 === null) {
+        out.inlineBytes += row.len ?? 0;
+        out.inlineCounted += row.n ?? 0;
+      } else {
+        out.objectRows++;
+      }
+    }
+    if (rows.length === CHECK_ROWS) out.next = rows.at(-1)?.k ?? null;
+    return out;
+  }
+
+  /**
+   * One slice of the storage check over this tenant's objects in R2, from
+   * R2's `cursor` (from the first when null): their count and bytes, and
+   * which of them no row points at. Such an object is not counted; a put
+   * writes its object before its row, so one can show here for a moment
+   * while a write is under way. Reads at most CHECK_OBJECTS objects.
+   */
+  async checkBucket(cursor: string | null): Promise<BucketCheck> {
+    const listed = await this.#bucket.list({
+      prefix: `${this.#tenant}/`,
+      limit: CHECK_OBJECTS,
+      ...(cursor === null ? {} : { cursor }),
+    });
+    const out: BucketCheck = {
+      objects: 0,
+      bytes: 0,
+      orphans: 0,
+      orphanBytes: 0,
+      next: listed.truncated ? listed.cursor : null,
+    };
+    for (const object of listed.objects) {
+      out.objects++;
+      out.bytes += object.size;
+      const pointed = this.#sql
+        .exec('SELECT 1 FROM kv WHERE r2 = ? LIMIT 1', object.key)
+        .toArray();
+      if (pointed.length === 0) {
+        out.orphans++;
+        out.orphanBytes += object.size;
+      }
+    }
+    return out;
+  }
+
+  /** Test hook: hands the sizing scan to a test (see testUnsize). */
+  testHoldSizing(): void {
+    this.#setMeta('manual', '1');
+  }
+
+  /**
+   * Test hook: deletes one row as a Worker from before the storage count
+   * would: the row and its R2 object go, and the totals stay as they were.
+   * Nothing is left that shows the count is now too high.
+   */
+  async testDropOne(key: string): Promise<void> {
+    const old = this.#row(key);
+    this.#sql.exec('DELETE FROM kv WHERE k = ?', key);
+    if (old?.r2 != null) await this.#bucket.delete(old.r2);
   }
 
   /**

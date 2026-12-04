@@ -262,6 +262,29 @@ export async function testHook(
     await object.testEvict().catch(() => undefined);
     return new Response('ok');
   }
+  // A recount of the storage count; with manual=1 the test drives its scan.
+  if (area === 'tenant' && op === 'recount' && request.method === 'POST') {
+    await object.testRecount(url.searchParams.get('manual') === '1');
+    return new Response('ok');
+  }
+  // Deletes a row as a Worker from before the count would, then throws the
+  // object away, so the evict call fails by design.
+  if (area === 'tenant' && op === 'drop-one' && request.method === 'POST') {
+    await object.testDropOne(url.searchParams.get('k') ?? '');
+    await object.testEvict().catch(() => undefined);
+    return new Response('ok');
+  }
+  // Puts an object of `size` bytes under the tenant's prefix in R2 with no
+  // row pointing at it, as a put that died between its object and its row
+  // would leave behind.
+  if (area === 'tenant' && op === 'orphan' && request.method === 'POST') {
+    const size = Number(url.searchParams.get('size') ?? '0');
+    await env.CONTENT.put(
+      `${tenant}/orphan-${crypto.randomUUID()}`,
+      new Uint8Array(size)
+    );
+    return new Response('ok');
+  }
   // Sets the fixed storage ceiling to `bytes`, or back to STORAGE_CEILING
   // without it.
   if (area === 'tenant' && op === 'ceiling' && request.method === 'POST') {
@@ -332,6 +355,7 @@ const TRUSTED_METHODS = [
   'read',
   // What the object stores, for the usage tests.
   'storageUsage',
+  'storageCheck',
 ] as const;
 type TrustedMethod = (typeof TRUSTED_METHODS)[number];
 
