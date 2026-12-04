@@ -267,6 +267,32 @@ export class UsageMeter extends DurableObject<HubEnv> {
     this.ctx.abort('evicted by a test');
   }
 
+  /**
+   * Test hook: everything this object stores, as text, so a test can check
+   * what a meter holds. One line per row of every table it can read, as
+   * `<table> <row as JSON>`, and one per key of its key-value storage. The
+   * tables workerd keeps for itself (`_cf_` and `sqlite_`) cannot be read
+   * from here; the key-value storage is the one of them that holds data.
+   */
+  async testDump(): Promise<string[]> {
+    const sql = this.ctx.storage.sql;
+    const tables = sql
+      .exec<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '_cf_%' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+      )
+      .toArray();
+    const lines: string[] = [];
+    for (const { name } of tables) {
+      for (const row of sql.exec(`SELECT * FROM "${name}"`).toArray()) {
+        lines.push(`${name} ${JSON.stringify(row)}`);
+      }
+    }
+    for (const [key, value] of await this.ctx.storage.list()) {
+      lines.push(`kv ${key} ${JSON.stringify(value)}`);
+    }
+    return lines;
+  }
+
   #now(): number {
     return Date.now() + this.#clockOffset;
   }

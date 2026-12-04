@@ -366,6 +366,7 @@ const METER_METHODS = [
   'testClock',
   'testEvict',
   'testAlarm',
+  'testDump',
 ] as const;
 type MeterMethod = (typeof METER_METHODS)[number];
 
