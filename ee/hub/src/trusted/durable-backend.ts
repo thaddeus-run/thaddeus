@@ -14,6 +14,39 @@ export const INLINE_LIMIT = 32 * 1024;
 interface Row extends Record<string, SqlStorageValue> {
   v: ArrayBuffer | null;
   r2: string | null;
+  // The byte length of the stored value, wherever it lives; null on a row
+  // written before the storage count existed.
+  n: number | null;
+}
+
+/**
+ * What one tenant object stores, by the bytes of its values: in total, and
+ * per scope, where a scope is a repository's key digest or 'org' for the
+ * organization's own records. `sized` is false while rows written before the
+ * count existed are still being sized, and the totals are then too low.
+ */
+export interface StorageUsage {
+  sized: boolean;
+  bytes: number;
+  records: number;
+  scopes: { scope: string; bytes: number; records: number }[];
+}
+
+/**
+ * The scope a key's bytes count toward: the repository a key belongs to, by
+ * the digest in its third segment, or 'org' for everything that belongs to
+ * no repository, such as policy versions and audit records. The migrator
+ * files a repository's records under trusted/<tenant>/<digest>/ and
+ * migrate/<tenant>/<digest>/.
+ */
+export function scopeOf(key: string): string {
+  const [area, , digest, rest] = key.split('/', 4);
+  return (area === 'trusted' || area === 'migrate') &&
+    rest !== undefined &&
+    digest !== undefined &&
+    digest !== ''
+    ? digest
+    : 'org';
 }
 
 /**
@@ -52,29 +85,71 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
     this.#sql.exec(
       'CREATE INDEX IF NOT EXISTS nonce_exp ON nonce (expires_at)'
     );
+    // kv.n is the byte length of the stored value, wherever it lives. SQLite
+    // has no ADD COLUMN IF NOT EXISTS, so the table's columns say whether an
+    // object made before the count still needs it.
+    const columns = this.#sql
+      .exec<{ name: string }>('PRAGMA table_info(kv)')
+      .toArray()
+      .map((c) => c.name);
+    if (!columns.includes('n')) {
+      this.#sql.exec('ALTER TABLE kv ADD COLUMN n INTEGER');
+    }
+    // usage holds the totals per scope (see scopeOf); usage_meta holds
+    // markers about them, such as `sized` once every row is counted.
+    this.#sql.exec(
+      'CREATE TABLE IF NOT EXISTS usage (scope TEXT PRIMARY KEY, bytes INTEGER NOT NULL, records INTEGER NOT NULL) WITHOUT ROWID'
+    );
+    this.#sql.exec(
+      'CREATE TABLE IF NOT EXISTS usage_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID'
+    );
+    // An object with no rows has nothing to size.
+    if (this.#sql.exec('SELECT 1 FROM kv LIMIT 1').toArray().length === 0) {
+      this.#sql.exec(
+        "INSERT OR IGNORE INTO usage_meta (k, v) VALUES ('sized', '1')"
+      );
+    }
   }
 
+  // The row and its scope's totals change in one synchronous transaction,
+  // which a Durable Object commits whole, so no eviction can come between
+  // them. A large value is in R2 before its row, and a replaced one leaves
+  // R2 after.
   async put(key: string, bytes: Uint8Array): Promise<void> {
     const r2 = await this.#stage(bytes);
-    const before = this.#row(key);
-    this.#sql.exec(
-      'INSERT OR REPLACE INTO kv (k, v, r2) VALUES (?, ?, ?)',
-      key,
-      r2 === null ? copy(bytes) : null,
-      r2
-    );
+    const before = this.#storage.transactionSync(() => {
+      const old = this.#row(key);
+      this.#sql.exec(
+        'INSERT OR REPLACE INTO kv (k, v, r2, n) VALUES (?, ?, ?, ?)',
+        key,
+        r2 === null ? copy(bytes) : null,
+        r2,
+        bytes.byteLength
+      );
+      this.#add(
+        key,
+        bytes.byteLength - (old?.n ?? 0),
+        old === undefined ? 1 : 0
+      );
+      return old;
+    });
     if (before?.r2 != null) await this.#bucket.delete(before.r2);
   }
 
   async putIfAbsent(key: string, bytes: Uint8Array): Promise<boolean> {
     const r2 = await this.#stage(bytes);
-    const cursor = this.#sql.exec(
-      'INSERT OR IGNORE INTO kv (k, v, r2) VALUES (?, ?, ?)',
-      key,
-      r2 === null ? copy(bytes) : null,
-      r2
-    );
-    const created = cursor.rowsWritten > 0;
+    const created = this.#storage.transactionSync(() => {
+      const cursor = this.#sql.exec(
+        'INSERT OR IGNORE INTO kv (k, v, r2, n) VALUES (?, ?, ?, ?)',
+        key,
+        r2 === null ? copy(bytes) : null,
+        r2,
+        bytes.byteLength
+      );
+      if (cursor.rowsWritten === 0) return false;
+      this.#add(key, bytes.byteLength, 1);
+      return true;
+    });
     if (!created && r2 !== null) await this.#bucket.delete(r2);
     return created;
   }
@@ -147,9 +222,30 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
   }
 
   async delete(key: string): Promise<void> {
-    const row = this.#row(key);
-    this.#sql.exec('DELETE FROM kv WHERE k = ?', key);
+    const row = this.#storage.transactionSync(() => {
+      const old = this.#row(key);
+      if (old === undefined) return undefined;
+      this.#sql.exec('DELETE FROM kv WHERE k = ?', key);
+      this.#add(key, -(old.n ?? 0), -1);
+      return old;
+    });
     if (row?.r2 != null) await this.#bucket.delete(row.r2);
+  }
+
+  /** The stored bytes and records, in total and per scope. */
+  usage(): StorageUsage {
+    const scopes = this.#sql
+      .exec<{ scope: string; bytes: number; records: number }>(
+        'SELECT scope, bytes, records FROM usage WHERE records > 0 ORDER BY scope'
+      )
+      .toArray()
+      .map(({ scope, bytes, records }) => ({ scope, bytes, records }));
+    return {
+      sized: this.#meta('sized') !== undefined,
+      bytes: scopes.reduce((sum, s) => sum + s.bytes, 0),
+      records: scopes.reduce((sum, s) => sum + s.records, 0),
+      scopes,
+    };
   }
 
   // Same state machine as @thaddeus.run/persist's MemoryBackend: a nonce is
@@ -194,8 +290,26 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
 
   #row(key: string): Row | undefined {
     return this.#sql
-      .exec<Row>('SELECT v, r2 FROM kv WHERE k = ?', key)
+      .exec<Row>('SELECT v, r2, n FROM kv WHERE k = ?', key)
       .toArray()[0];
+  }
+
+  // Adds to the totals of the scope `key` belongs to. Callers run it in the
+  // transaction that changes the row.
+  #add(key: string, bytes: number, records: number): void {
+    this.#sql.exec(
+      'INSERT INTO usage (scope, bytes, records) VALUES (?, ?, ?) ON CONFLICT (scope) DO UPDATE SET bytes = bytes + excluded.bytes, records = records + excluded.records',
+      scopeOf(key),
+      bytes,
+      records
+    );
+  }
+
+  // One marker from usage_meta, or undefined when it is not set.
+  #meta(k: string): string | undefined {
+    return this.#sql
+      .exec<{ v: string }>('SELECT v FROM usage_meta WHERE k = ?', k)
+      .toArray()[0]?.v;
   }
 
   // Writes a large value to R2 first and returns its object key, so the row

@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 
 import { type Dev, startDev } from './support/dev';
+import { b64, probe as probeIn } from './support/trusted';
 
 // The backend runs inside a TenantObject, so every operation goes through the
 // /__test/backend hook and executes in workerd against Durable Object SQLite
@@ -17,23 +18,10 @@ afterAll(async () => {
   await dev?.stop();
 }, 30_000);
 
-async function probe(body: Record<string, unknown>): Promise<unknown> {
-  const res = await fetch(`${dev.base}/__test/backend/${tenant}`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  expect(res.status).toBe(200);
-  const out = JSON.parse(await res.text()) as {
-    ok: boolean;
-    result?: unknown;
-    error?: string;
-  };
-  if (!out.ok) throw new Error(out.error);
-  return out.result;
-}
+// Every operation in this file goes to the same tenant object.
+const probe = (body: Record<string, unknown>): Promise<unknown> =>
+  probeIn(dev, tenant, body);
 
-const b64 = (text: string): string => Buffer.from(text).toString('base64');
 const fillHash = (size: number, seed: number): string => {
   const bytes = new Uint8Array(size);
   for (let i = 0; i < size; i++) bytes[i] = (i * 31 + seed) & 0xff;

@@ -46,7 +46,7 @@ import { DurableObject } from 'cloudflare:workers';
 
 import type { HubEnv } from '../env';
 import { type Outcome, PUT_LIMIT, type Signed, TrustedError } from './client';
-import { DurableBackend } from './durable-backend';
+import { DurableBackend, type StorageUsage } from './durable-backend';
 import { rootKey, serviceSigner } from './keys';
 import { SEED_SIDE_LINES, seededSides, seedFiles } from './seeded';
 
@@ -190,6 +190,19 @@ export class TenantObject extends DurableObject<HubEnv> {
   /** The service DID that signs this tenant's credentials. */
   async did(): Promise<string> {
     return this.#svc().authority.did;
+  }
+
+  /**
+   * What this organization stores, in total and per repository, and
+   * `databaseSize`, the bytes of the object's SQLite storage that
+   * Cloudflare's per-object cap applies to. The usage page and the limit
+   * checks read it.
+   */
+  async storageUsage(): Promise<StorageUsage & { databaseSize: number }> {
+    return {
+      ...this.#svc().backend.usage(),
+      databaseSize: this.ctx.storage.sql.databaseSize,
+    };
   }
 
   /** Creates this tenant with its first policy, version 0. */

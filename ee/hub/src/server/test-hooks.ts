@@ -278,6 +278,8 @@ const TRUSTED_METHODS = [
   // Reads, so a test can act as a worker that holds its own credential.
   'tree',
   'read',
+  // What the object stores, for the usage tests.
+  'storageUsage',
 ] as const;
 type TrustedMethod = (typeof TRUSTED_METHODS)[number];
 
