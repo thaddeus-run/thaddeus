@@ -1,0 +1,489 @@
+# THA-165 verification record
+
+What ran for [THA-165](https://linear.app/thaddeus-run/issue/THA-165), the usage
+counts, usage limits and usage pages of ThadHub, and what each run printed.
+Section 12 of
+[the design](superpowers/specs/2026-12-04-tha-165-thadhub-usage-limits-design.md)
+lists what this record has to show.
+[ADR 0009](adr/0009-usage-is-counted-where-the-bytes-move.md) says where the
+counts live, and [the hub README](../ee/hub/README.md#usage-and-limits) says
+what was built.
+
+## Where it ran
+
+The KVM dev host, on 2026-12-04:
+
+```
+$ uname -a
+Linux kvm 7.0.0-27-generic #27-Ubuntu SMP PREEMPT_DYNAMIC Thu Jun 18 19:13:49 UTC 2026 x86_64 GNU/Linux
+$ nproc
+4
+$ free -m
+               total        used        free      shared  buff/cache   available
+Mem:            7746        6332         382        1607        3418        1413
+Swap:              0           0           0
+```
+
+`free` was taken while a hub test ran. Bun 1.3.14, moon 2.3.3 and Node 24.11.1,
+as `.prototools` pins them, with `AGENT=1`. Each hub test file starts its own
+`alchemy dev` on a fresh local stage with its own Postgres from
+`embedded-postgres`. Nothing ran against hub.thaddeus.run or any deployed stage.
+
+The code is `a84919b` on `tha-165-thadhub-usage-limits`. The commit after it
+adds this file and changes only README wording and comments in two test files.
+
+## The acceptance run
+
+[`ee/hub/test/e2e/usage.test.ts`](../ee/hub/test/e2e/usage.test.ts) runs every
+bullet of section 12 in one run, against one stage:
+
+```bash
+export AGENT=1
+CI= moon run cli:compile
+cd ee/hub && bun --smol test test/e2e/usage.test.ts
+```
+
+Like `test/e2e/matrix.test.ts`, it builds a `thaddeus` binary from
+`packages/cli/src` in its setup and starts a keyless server from that binary.
+Alice and Dave each get a HOME whose key `thaddeus hub login` links through the
+device flow. Alice is the admin of `acme`, Dave the admin of `beta`, and Bob a
+member of `acme` who only reads, in a browser session. The test changes limits
+with `bun scripts/limits.ts`, the command `moonx hub:limits` runs, and checks
+storage with `bun scripts/usage-check.ts`, the command `moonx hub:usage-check`
+runs. On the keyless server, `alice/large` holds 1,200 files of 300 bytes and 3
+of 40,000 bytes.
+
+At the end of each of its 12 tests the run checks two things. For both tenant
+objects, `storageCheck` must find the counted total equal to the sum over the
+rows, every inline value as long as its recorded size, one R2 object for every
+row that points at R2, and no object that no row points at. And Bob's transfer,
+in acme's meter and in Bob's own meter, must equal the bytes the test received
+for Bob.
+
+In the full suite run at `a84919b` the file passed 12 of 12 tests, with 286
+`expect()` calls, in 155.65 s. The quotes below come from that run. Handles and
+ports are random per run. `<keyless>` stands for the keyless server's address
+and `<hub>` for the hub's.
+
+### A migration that crosses the storage limit partway
+
+After its first repository, `acme` stored 136,971 bytes. The test set its
+storage limit 64 KiB above that:
+
+```
+$ bun scripts/limits.ts acme-60c88e --storage 202507
+org       acme-60c88e (org-8e2dd09f0320ba217fa8671563ea35fd64ad)
+storage   5 GiB (default) -> 202507 bytes
+transfer  50 GiB (default)
+```
+
+Then Alice moved `alice/large` in:
+
+```
+$ thaddeus hub migrate <keyless> alice/large --to acme-60c88e/large
+reading alice/large from <keyless>
+opened the migration into acme-60c88e/large
+sent evidence part 1 of 2
+refused: this organization has reached its storage limit of 202507 bytes; ask for a higher limit or roll a repository back (storage_limit)
+Run the same command again to pick up where it stopped.
+exit 1
+```
+
+The first evidence part started under the limit and finished. It took the count
+from 136,971 to 3,356,494 bytes, 3,153,987 bytes over the limit. That is one
+step's overshoot, under the 17 MiB bound the README states. The second part
+started over the limit and was refused.
+
+At the limit, Alice read `/api/tree/acme-60c88e/one` and the 40,000-byte
+`assets/big.txt` from `/api/raw` (both 200), and Bob read `docs/guide.md` (200).
+Status and rollback worked:
+
+```
+$ thaddeus hub status acme-60c88e/large
+acme-60c88e/large: receiving evidence since 2026-12-04T13:09:39.285Z
+$ thaddeus hub rollback acme-60c88e/large --yes
+withdrew acme-60c88e/large from <hub>; the keyless source is the only copy again
+```
+
+After the rollback, `storageCheck` counted 3,359,199 bytes in 8,094 records, and
+the rows held the same. Of the 5 rows that point at R2, each had its object, and
+no object lacked a row. The count did not drop. Rollback deletes the sealed copy
+under `trusted/` and keeps the evidence under `migrate/`, and evidence was all
+this migration had stored. The reads above added audit records.
+
+The same command, still at the limit, stopped at `prepare` and stored nothing.
+The count was the same before and after:
+
+```
+$ thaddeus hub migrate <keyless> alice/large --to acme-60c88e/large
+reading alice/large from <keyless>
+refused: this organization has reached its storage limit of 202507 bytes; ask for a higher limit or roll a repository back (storage_limit)
+exit 1
+```
+
+### The limit raised without a deploy, and the same command finishing
+
+```
+$ bun scripts/limits.ts acme-60c88e --storage 1GiB
+org       acme-60c88e (org-8e2dd09f0320ba217fa8671563ea35fd64ad)
+storage   202507 bytes -> 1 GiB
+transfer  50 GiB (default)
+```
+
+The test then ran the same command again and, once it printed
+`opened the migration`, lowered acme's transfer limit to 1 MiB. The run's next
+step was refused:
+
+```
+$ thaddeus hub migrate <keyless> alice/large --to acme-60c88e/large
+reading alice/large from <keyless>
+opened the migration into acme-60c88e/large
+refused: this organization has reached its transfer limit of 1 MiB for the last 30 days; wait 29d 11h for the oldest days to leave the window, or ask for a higher limit (transfer_limit)
+Run the same command again to pick up where it stopped.
+exit 1
+```
+
+With `--transfer default`, the same command went on under the consent it had
+saved and finished:
+
+```
+$ thaddeus hub migrate <keyless> alice/large --to acme-60c88e/large
+reading alice/large from <keyless>
+opened the migration into acme-60c88e/large
+continuing under the consent signed at 2026-12-04T13:10:31.963Z
+sent evidence part 1 of 2
+sent evidence part 2 of 2
+checked the evidence of 1203 files
+uploaded 200 of 1203 files
+...
+uploaded 1203 of 1203 files
+built 200 of 1203 patches
+...
+built 1203 of 1203 patches
+verified 500 of 1203 files
+verified 1000 of 1203 files
+verified 1203 of 1203 files
+migrated 1203 files, cut over at version 1
+exit 0
+```
+
+Alice's raw read of `files/f0.txt` then answered its 300 bytes.
+
+### Two organizations
+
+- While Alice's crossing migration ran and Alice and Bob read, beta's storage
+  count (bytes, records and every scope), beta's meter and Dave's meter did not
+  change.
+- While Dave moved `dave/three` into beta and read `beta/two/big.txt`, acme's
+  storage count, acme's meter, Alice's meter and Bob's meter did not change.
+- Bob's own meter had rows for acme only, and beta's meter had no row of Bob's.
+
+### A second member
+
+Bob got read on `large` and read its tree and three files: 4 requests and
+111,787 bytes as the test received them. Bob's row in acme's meter and Bob's own
+meter each grew by exactly that, and Alice's row in acme's meter did not move.
+Bob's `/settings/usage` page showed a transfer meter with `data-used` equal to
+that meter's total, named acme, and did not contain `alice@hub.test`.
+
+Then the operator set Bob's limit to exactly what Bob had used:
+
+```
+$ bun scripts/limits.ts --user bob@hub.test --transfer 111817
+user      bob@hub.test
+transfer  25 GiB (default) -> 111817 bytes
+```
+
+Bob's next raw read was refused, and Alice's read of the same file answered 200:
+
+```
+GET /api/raw/acme-60c88e/large/files/f8.txt (Bob)
+429, retry-after: 2544545
+{"error":"user_transfer_limit","message":"you have reached your transfer limit of 111817 bytes for the last 30 days; wait 29d 11h for the oldest days to leave the window, or ask for a higher limit"}
+```
+
+The repository page for the same file sent Bob to `/limit?…which=user…` with
+a 307. All of Bob's bytes were from the same UTC day, so they leave the window
+at the 30th midnight from now: 2,544,545 seconds, which the message rounds up to
+"29d 11h".
+
+### A restart and an eviction
+
+Right after the crossing run, the test read both tenant objects' counts (bytes,
+records and every scope) and the reports of five meters: acme's, beta's,
+Alice's, Bob's and Dave's. It read them again after `dev.restart()`, which stops
+`alchemy dev` and starts it on the same state, and again after evicting both
+tenant objects and all five meters through the test hooks. All three readings
+were equal. At that point acme stored 3,356,494 bytes in 8,089 records, and
+acme's meter counted 3,068,683 bytes. The comparison leaves out the SQLite file
+size, which a nonce moves without a counted write, and the seconds to midnight.
+
+### The refusals as the CLI prints them
+
+Each of these is
+`thaddeus hub migrate <keyless> alice/one --to acme-60c88e/again`, which printed
+`reading alice/one from <keyless>`, then the refusal on stderr, and exited 1.
+Each stopped at `prepare`, so the CLI had nothing to resume and printed no
+second line.
+
+With Alice's own limit at 1 MiB (`--user alice@hub.test --transfer 1MiB`):
+
+```
+refused: you have reached your transfer limit of 1 MiB for the last 30 days; wait 29d 11h for the oldest days to leave the window, or ask for a higher limit (user_transfer_limit)
+```
+
+`thaddeus hub status acme-60c88e/one` still exited 0 at that limit.
+
+With acme's transfer limit at 1 MiB:
+
+```
+refused: this organization has reached its transfer limit of 1 MiB for the last 30 days; wait 29d 11h for the oldest days to leave the window, or ask for a higher limit (transfer_limit)
+```
+
+With the fixed ceiling lowered to 1 byte through `/__test/tenant/:id/ceiling`:
+
+```
+refused: this organization holds as much as ThadHub can store for one organization; roll a repository back to make room (storage_full)
+```
+
+With acme's storage limit at 1 MiB:
+
+```
+refused: this organization has reached its storage limit of 1 MiB; ask for a higher limit or roll a repository back (storage_limit)
+```
+
+While storage was being sized, after `/__test/tenant/:id/unsize?manual=1`:
+
+```
+refused: ThadHub is still counting what this organization stores; try again in a few seconds (usage_sizing)
+```
+
+The two refusals that came partway through a run, each followed by the CLI's
+"Run the same command again to pick up where it stopped.", are quoted above.
+
+The first run of this test, on `b6e7649` with the test and the meter dump hook
+added but not committed, printed two refusals that read wrong next to that line:
+
+```
+refused: this organization has reached its transfer limit for the last 30 days (transfer_limit)
+Run the same command again to pick up where it stopped.
+```
+
+```
+refused: this organization has reached its storage limit of 202507 bytes; ask for a higher limit or roll a repository back, then run the command again (storage_limit)
+Run the same command again to pick up where it stopped.
+```
+
+The first says neither when the limit eases nor what else to do, and the second
+says "run the command again" twice. `b8afb1f` changed the hub's messages, not
+the CLI. Both transfer refusals now name the limit, the wait that `Retry-After`
+gives rounded up to the hour, and asking for a higher limit. The storage refusal
+drops its last clause. `test/transfer.test.ts` and `test/storage-limit.test.ts`
+assert the new messages exactly, so they fail on the old ones.
+
+The `storage_full` and `storage_limit` refusals advise rolling a repository
+back. As the crossing run showed, a rollback frees only the sealed copy, since
+the evidence stays. Rolling back the partial migration above freed nothing.
+
+### An organization sized from rows that had no sizes
+
+The `unsize` hook clears every row's size and the totals, which is the state a
+tenant object written before the count opens in. With `?manual=1` the alarm
+leaves it alone. `storageUsage` answered `sized: false` and 0 bytes, and the CLI
+got the `usage_sizing` refusal above. The hook without `manual` then let the
+alarm size the rows on its own, 5,000 rows a slice, a second apart. Before and
+after:
+
+```
+before  8715827 bytes  22178 records
+after   8715827 bytes  22178 records
+```
+
+`storageCheck` found the rows holding the same 8,715,827 bytes in 22,178
+records. These are the rows of a repository migrated through the CLI, not probe
+rows.
+
+### Every count against what the stores hold
+
+At the end, for both organizations, `storageCheck` and the usage-check script,
+signed by each admin's linked key:
+
+```
+$ bun scripts/usage-check.ts <hub> acme-60c88e --home <alice>
+organization  acme-60c88e
+sized  yes
+counted  8715827 bytes  22178 records
+rows  8715827 bytes  22178 records
+inline values  7622722 bytes  7622722 bytes counted
+rows pointing at R2  12  1093105 bytes counted
+objects in R2  12  1093105 bytes
+objects no row points at  0  0 bytes
+agrees  yes
+$ bun scripts/usage-check.ts <hub> beta-f921a0 --home <dave>
+organization  beta-f921a0
+sized  yes
+counted  145421 bytes  109 records
+rows  145421 bytes  109 records
+inline values  38088 bytes  38088 bytes counted
+rows pointing at R2  2  107333 bytes counted
+objects in R2  2  107333 bytes
+objects no row points at  0  0 bytes
+agrees  yes
+```
+
+acme's check read its rows in 5 slices of at most 5,000 and its bucket in 1.
+Bob's transfer, as the test received it and as both meters count it:
+
+```
+test saw    {"requests":8,"received":0,"sent":112015}
+acme meter  {"requests":8,"received":0,"sent":112015}
+bob meter   {"requests":8,"received":0,"sent":112015}
+```
+
+### Beyond section 12
+
+- Sizing a real migrated repository rather than probe rows, compared with
+  `storageCheck`: above.
+- A check across more than one slice: acme's rows phase took 5 slices. The
+  bucket phase took one, since acme had 12 R2 objects.
+- After the partial migration was rolled back, the check found no R2 object that
+  no row points at.
+
+## A usage meter holds no path
+
+`test/conformance.test.ts` has a new check. Bob, a member of acme with read on
+`src/**`, reads two files by API, the tree, and one file page. The test then
+reads every row of every table of Bob's meter and of acme's meter, and their
+key-value storage, through `UsageMeter.testDump`. It searches them for the
+paths, the file names and the file text of the repository, as is and as hex,
+base64 and base64url. It first checks that the dump holds the payer it should,
+so a dump that read nothing would fail.
+
+```
+[meter org] 13 stored rows searched for 96 needles
+[meter user] 3 stored rows searched for 96 needles
+```
+
+No needle was found.
+
+## Screenshots
+
+These were taken on a local stage by the commits that added them, `93fe54c` and
+`b6e7649`, not by this run:
+
+- [`tha-165/org-usage-1440.png`](tha-165/org-usage-1440.png) and
+  [`tha-165/org-usage-390.png`](tha-165/org-usage-390.png): an admin's
+  `/:org/settings/usage` at 1,440 and 390 pixels wide.
+- [`tha-165/my-usage-1440.png`](tha-165/my-usage-1440.png) and
+  [`tha-165/my-usage-390.png`](tha-165/my-usage-390.png): a user's
+  `/settings/usage`.
+- [`tha-165/limit-page.png`](tha-165/limit-page.png): `/limit` for a user over
+  their transfer limit.
+
+Their "back in" chips, such as "1.3 GiB back in 13h", come from a meter row
+written through the `/__test/meter` hook with the meter's clock moved back 29
+days, because a fresh stage has no traffic old enough to leave the window.
+`test/usage-pages.test.ts` makes its chip the same way.
+
+## The hub suite
+
+Every hub test file at `a84919b`, one at a time, from `ee/hub`, waiting before
+each for 2.3 GB of free memory:
+
+```bash
+export AGENT=1
+bun --smol test test/<file>
+```
+
+| File                          | Pass | Fail | Time |
+| ----------------------------- | ---: | ---: | ---: |
+| `authorize.test.ts`           |    7 |    0 |  16s |
+| `browse.test.ts`              |   31 |    0 |  53s |
+| `change-parts.test.ts`        |   11 |    0 |  69s |
+| `change-stream.test.ts`       |   22 |    0 |   1s |
+| `change-window.test.ts`       |    0 |    2 | 331s |
+| `conformance.test.ts`         |   29 |    0 |  40s |
+| `db.test.ts`                  |    1 |    0 |  15s |
+| `durable-backend.test.ts`     |    8 |    0 |  29s |
+| `e2e/browser.test.ts`         |   14 |    0 |  44s |
+| `e2e/matrix.test.ts`          |   14 |    0 |  79s |
+| `e2e/rename.test.ts`          |    7 |    0 |  42s |
+| `e2e/usage-check.test.ts`     |    6 |    0 |  25s |
+| `e2e/usage.test.ts`           |   12 |    0 | 156s |
+| `health.test.ts`              |    3 |    0 |  60s |
+| `kms.test.ts`                 |    5 |    0 |   0s |
+| `limits.test.ts`              |    6 |    0 |  19s |
+| `link.test.ts`                |   13 |    0 |  34s |
+| `migration-recovery.test.ts`  |    9 |    0 |  29s |
+| `orgs.test.ts`                |   13 |    0 |  19s |
+| `origin.test.ts`              |    7 |    0 |   0s |
+| `policy.test.ts`              |    6 |    0 |   0s |
+| `prod.test.ts`                |    3 |    0 |  28s |
+| `rate-limit.test.ts`          |    3 |    0 |   0s |
+| `rename.test.ts`              |   25 |    0 |  46s |
+| `repo-pages.test.ts`          |   32 |    0 | 218s |
+| `session.test.ts`             |   11 |    0 |  31s |
+| `sign-in-limit.test.ts`       |    3 |    0 |  16s |
+| `sign-in.test.ts`             |    9 |    0 |  17s |
+| `signed-request.test.ts`      |    1 |    0 |   0s |
+| `storage-limit.test.ts`       |    6 |    0 |  19s |
+| `storage-sizing.test.ts`      |    4 |    0 |  17s |
+| `storage-usage.test.ts`       |    7 |    0 |  29s |
+| `tenant-id-migration.test.ts` |   10 |    0 |   7s |
+| `tenant-id.test.ts`           |    8 |    0 |  19s |
+| `tenant-object.test.ts`       |    7 |    0 |  29s |
+| `transfer.test.ts`            |   16 |    0 |  48s |
+| `trust.test.tsx`              |   22 |    0 |   3s |
+| `trusted-routes.test.ts`      |   27 |    0 |  43s |
+| `usage-days.test.ts`          |    5 |    0 |  16s |
+| `usage-meter.test.ts`         |    6 |    0 |  18s |
+| `usage-pages.test.ts`         |   13 |    0 |  22s |
+| `web-key.test.ts`             |    6 |    0 |  28s |
+| `why.test.ts`                 |   19 |    0 |  29s |
+| `with-handles.test.ts`        |   15 |    0 |   0s |
+
+That is 482 tests passed and 2 failed, in one file. 43 of the 44 files passed on
+the first pass. `change-window.test.ts` failed both its tests with a 300 s hook
+timeout, after `ECONNRESET` on
+`POST /__test/seed-patches/…?…&offset=182&limit=50` in its setup, one of the
+known flakes on this host. Run alone twice more, it passed 4 of 4 both times, in
+166 s and 168 s. During those reruns the working tree held the comment and
+README edits of the next commit; `change-window.test.ts` and `src/` were as at
+`a84919b`.
+
+## Other checks
+
+All from the repository root with `AGENT=1`:
+
+| Command                              | Result                                                                      |
+| ------------------------------------ | --------------------------------------------------------------------------- |
+| `moon run root:format root:lint`     | Exit 0. Lint: 70 warnings, 0 errors, none of them on a line this task added |
+| `moon run hub:typecheck --force`     | Passed, 2.4 s                                                               |
+| `moon run migrate:typecheck --force` | Passed                                                                      |
+| `moonx migrate:test`                 | 136 pass, 0 fail, 1,929 `expect()` calls, 8 files                           |
+
+`--force` skips moon's cache, so both typechecks ran on the code as it is.
+
+## Not exercised
+
+- Cloudflare's real 10 GB cap. The fixed ceiling was tested with the hook
+  lowering it to 1 byte.
+- Sizing on production's existing organizations. Sizing ran here on rows whose
+  sizes a hook cleared. I cannot sign in to hub.thaddeus.run, so checking an
+  existing organization's page after the deploy stays with the owner.
+- The daily alarms firing on their own at 00:00 UTC. `test/usage-days.test.ts`
+  runs them through the alarm hooks.
+- Many alarms at once against Hyperdrive's five connections. The spread over the
+  hour after midnight is not measured.
+- The daily copy's failure path, a Postgres write that fails. An object whose
+  organization has no row is tested in `test/usage-days.test.ts`.
+- A limited request whose meter cannot be reached.
+- The bucket phase of a check across more than one slice, which needs more than
+  1,000 R2 objects.
+- The 17 MiB storage overshoot bound itself. The largest overshoot seen was
+  3,153,987 bytes, from one evidence part.
+- Passing a transfer limit by the requests in flight. No test sends requests in
+  parallel at a limit.
+- Anything on a deployed stage, including the deploy of `0004_usage`, the new
+  `UsageMeter` class, and a rollback of the Worker past it.
+- The three default limits against real usage.

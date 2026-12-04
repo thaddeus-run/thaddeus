@@ -34,8 +34,8 @@ import {
 // identity, and the operator scripts `hub:limits` and `hub:usage-check`.
 //
 // Alice is an admin of `acme` and Dave of `beta`. Bob is a member of
-// `acme` who only reads, through his browser. Every request Bob makes goes
-// through `bobGet`, which sums the bytes he received, so his meters can be
+// `acme` who only reads, through a browser. Every request Bob makes goes
+// through `bobGet`, which sums the bytes Bob received, so Bob's meters can be
 // compared with bytes the test counted itself. docs/tha-165-verification.md
 // records a run; `show` prints what it quotes.
 setDefaultTimeout(120_000);
@@ -230,7 +230,7 @@ function usageCheck(home: string, handle: string): Run {
 }
 
 // A GET by Bob under acme, with the bytes of its body added to what the
-// test saw him receive from the hub.
+// test saw Bob receive from the hub.
 async function bobGet(path: string): Promise<{ status: number; body: string }> {
   const res = await bob.fetch(path);
   const bytes = new Uint8Array(await res.arrayBuffer());
@@ -279,9 +279,9 @@ function totalOf(r: TransferReport, who: string) {
 }
 
 // What the run checks at the end of every scenario: each tenant object's
-// count agrees with its rows and its R2 objects, and Bob's transfer, as his
-// row in acme's meter and his own meter count it, equals the bytes the test
-// received for him.
+// count agrees with its rows and its R2 objects, and Bob's transfer, as
+// Bob's row in acme's meter and Bob's own meter count it, equals the bytes
+// the test received for Bob.
 async function agrees(): Promise<void> {
   for (const id of [acmeId, betaId]) {
     const seen = await check(dev, id);
@@ -583,7 +583,7 @@ describe('THA-165 acceptance run', () => {
     );
     expect(await report(`org|${betaId}`)).toEqual(betaBefore);
     expect(bobAfter.rows.every((r) => r.who === `org:${acmeId}`)).toBe(true);
-    // His own page shows his meter, and names acme.
+    // Bob's own page shows that meter, and names acme.
     const page = await bob.fetch('/settings/usage');
     expect(page.status).toBe(200);
     const html = await page.text();
@@ -760,7 +760,7 @@ describe('THA-165 acceptance run', () => {
     const slices = (await check(dev, acmeId)).slices;
     show('check slices of acme', JSON.stringify(slices));
     expect(slices.rows).toBeGreaterThan(1);
-    // Bob's transfer, as both his meters count it, against the bytes the
+    // Bob's transfer, as both of Bob's meters count it, against the bytes the
     // test received for him.
     const org = totalOf(await report(`org|${acmeId}`), `user:${bobId}`);
     const own = totalOf(await report(`user|${bobId}`), `org:${acmeId}`);

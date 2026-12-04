@@ -1397,8 +1397,8 @@ describe('what the service stores', () => {
   test('a usage meter holds counts per user, key and route group, and no path, file name or file text', async () => {
     const bobId = await userIdOf(dev, 'bob@hub.test');
     const before = await meter(dev, `user|${bobId}`, 'report');
-    // Bob reads two files inside his grant, by API and by page, and the
-    // tree that lists every file he may see.
+    // Bob reads two files inside the grant, by API and by page, and the
+    // tree that lists every file Bob may see.
     for (const path of [
       `/api/raw/${acme}/web/src/app.ts`,
       `/api/raw/${acme}/web/src/big.ts`,

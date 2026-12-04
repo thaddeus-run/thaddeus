@@ -271,15 +271,15 @@ why the counts live in Durable Objects and not in Postgres.
 [The verification record](../../docs/tha-165-verification.md) has what a run
 showed.
 
-**Storage** is every record a tenant object holds, in SQLite or in R2, by the
-bytes of the stored value. Keys, SQLite page overhead and replay nonces are not
+Storage is every record a tenant object holds, in SQLite or in R2, by the bytes
+of the stored value. Keys, SQLite page overhead and replay nonces are not
 counted. `DurableBackend` changes a record and the totals in one synchronous
 transaction, so a restart or an eviction neither loses a change nor counts it
 twice. A repository's count is the sum of its `trusted/` and `migrate/` records,
 and everything else is the organization's own. A rollback keeps a repository's
 evidence, so its count stays, marked withdrawn.
 
-**Transfer** is the bytes of request bodies the hub read and response bodies it
+Transfer is the bytes of request bodies the hub read and response bodies it
 sent, on requests under an organization. One `UsageMeter` object per
 organization and one per user count them per UTC day, payer, linked key and
 route group (`read`, `raw`, `migrate`, `machine`, `manage`), with the number of
@@ -354,7 +354,7 @@ Both kinds of limit can be passed by a little:
 Reads of a public repository by anyone outside the organization are signed by
 its public reader key and counted on a "Public reads" line, against no limit of
 the organization. A signed-in user's public reads count against their own
-transfer limit. A visitor without a session has no byte limit: the 120 requests
+transfer limit. A visitor without a session has no byte limit. The 120 requests
 a minute per address and 600 a minute per organization under "Visitors" above
 are their only bound.
 
@@ -562,15 +562,15 @@ so it needs a hub that has that route.
 - **Storage check.** `moonx hub:usage-check -- https://hub.thaddeus.run acme`
   compares the organization's storage count with what its rows and its R2
   objects hold, over the signed route `POST /api/trusted/:org/usage-check`, and
-  deletes nothing. It signs with this machine's `thaddeus` key (`--home <dir>`
-  reads another home's), which must be linked to an admin of the organization:
-  there is no operator role, so an operator checks an organization they
-  administer or asks its admin to run it. It exits 0 when everything agrees, 1
-  when anything differs, storage is still being sized or the hub refuses. Run it
-  while the organization is quiet. `--recount` makes the tenant object clear its
-  totals and size its rows again from their stored sizes, which repairs a count
-  that drifted, such as after a rolled-back Worker's deletes. A later check
-  shows the result.
+  deletes nothing. It signs with this machine's `thaddeus` key, or with the key
+  in the home `--home <dir>` names. That key must be linked to an admin of the
+  organization. There is no operator role, so an operator checks an organization
+  they administer or asks its admin to run it. It exits 0 when everything
+  agrees, 1 when anything differs, storage is still being sized or the hub
+  refuses. Run it while the organization is quiet. `--recount` makes the tenant
+  object clear its totals and size its rows again from their stored sizes, which
+  repairs a count that drifted, such as after a rolled-back Worker's deletes. A
+  later check shows the result.
 
 ## Tests
 
