@@ -3,7 +3,7 @@ import { duration, formatBytes } from '../lib/bytes';
 import type { RouteGroup } from '../trusted/usage-meter';
 import { usageScope } from './context';
 import { HubError, logUnexpected } from './errors';
-import { orgLimits, userTransferLimit } from './limits';
+import { requestLimits } from './limits';
 
 // Transfer, counted at the Worker (ADR 0009). Server code names who pays for
 // a request with `charge` once it knows the organization and who is asking;
@@ -37,28 +37,34 @@ export interface Payer {
  * the first call in a request counts: one page load runs several server
  * functions, and later calls return at once. A meter that cannot be
  * reached fails a limited request, as the sign-in limiter does.
+ *
+ * A limited request reads its limits in one Postgres query (requestLimits)
+ * and answers the organization's limits, so a caller that needs the
+ * storage limit too does not read it again. Undefined when nothing was
+ * read: the request is not limited, or an earlier call named the payer.
  */
-export async function charge(payer: Payer): Promise<void> {
+export async function charge(
+  payer: Payer
+): Promise<{ storage: number; transfer: number } | undefined> {
   const scope = usageScope();
   if (scope === undefined) throw new Error('server code ran outside a request');
-  if (scope.payer !== undefined) return;
+  if (scope.payer !== undefined) return undefined;
   scope.payer = payer;
-  if (!payer.limited) return;
+  if (!payer.limited) return undefined;
   const env = scope.env;
   const { orgId, userId } = payer;
+  const limits = await requestLimits(orgId, userId);
   const [org, user] = await Promise.all([
     payer.who === 'member' || payer.who === 'other'
-      ? orgLimits(orgId).then(async (l) => ({
-          limit: l.transfer,
-          ...(await env.USAGE.getByName(`org|${orgId}`).check(l.transfer)),
-        }))
+      ? env.USAGE.getByName(`org|${orgId}`)
+          .check(limits.transfer)
+          .then((d) => ({ limit: limits.transfer, ...d }))
       : null,
     userId === undefined
       ? null
-      : userTransferLimit(userId).then(async (limit) => ({
-          limit,
-          ...(await env.USAGE.getByName(`user|${userId}`).check(limit)),
-        })),
+      : env.USAGE.getByName(`user|${userId}`)
+          .check(limits.user)
+          .then((d) => ({ limit: limits.user, ...d })),
   ]);
   if (org !== null && !org.allowed) {
     throw new HubError(
@@ -76,6 +82,7 @@ export async function charge(payer: Payer): Promise<void> {
       user.retryAfter ?? undefined
     );
   }
+  return { storage: limits.storage, transfer: limits.transfer };
 }
 
 // The second half of a transfer refusal: how long until enough days leave

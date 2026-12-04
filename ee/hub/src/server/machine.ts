@@ -689,15 +689,17 @@ export async function migrateStep(
   // their limits. The transfer limits refuse every step but rollback and
   // status, which always go ahead.
   const payer = await payerOf(orgId, signed);
-  await charge({
+  const limits = await charge({
     orgId,
     ...payer,
     group: 'migrate',
     limited: payer.who !== 'none' && step !== 'rollback' && step !== 'status',
   });
-  // Read from Postgres for this request, so a changed limit applies at once.
+  // Read from Postgres for this request, so a changed limit applies at once:
+  // by charge along with the transfer limits, or here for a request charged
+  // to nobody.
   const storage = STORING_STEPS.has(step)
-    ? (await orgLimits(orgId)).storage
+    ? (limits ?? (await orgLimits(orgId))).storage
     : 0;
   let outcome: Outcome<unknown>;
   try {
@@ -823,7 +825,7 @@ async function prepare(
     throw new HubError(404, 'not_found', 'not found');
   }
   // A member's key from here on, checked against both transfer limits.
-  await charge({
+  const limits = await charge({
     orgId,
     who: 'member',
     userId,
@@ -873,7 +875,7 @@ async function prepare(
   // Nothing is reserved for an organization at its storage limit, at the
   // fixed ceiling, or whose stored rows are still being sized.
   const gate = await tenantOf(hubEnv(), orgId).storageGate(
-    (await orgLimits(orgId)).storage
+    (limits ?? (await orgLimits(orgId))).storage
   );
   if (!gate.ok) return answer(gate, org);
   // Records the repository and its source in one statement. An existing row

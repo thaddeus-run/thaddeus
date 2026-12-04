@@ -1,7 +1,7 @@
 import { eq } from 'drizzle-orm';
 
 import { db } from './context';
-import { organizationLimits, userLimits } from './db/schema';
+import { organizationLimits, organizations, userLimits } from './db/schema';
 
 // The usage limits that apply when an operator has set none. They are
 // guesses with no usage data behind them; `moonx hub:limits` changes one
@@ -27,6 +27,39 @@ export async function orgLimits(
   return {
     storage: row?.storageBytes ?? DEFAULT_STORAGE_BYTES,
     transfer: row?.transferBytes ?? DEFAULT_ORG_TRANSFER_BYTES,
+  };
+}
+
+/**
+ * What a limited request is checked against, read in one statement so the
+ * request runs one query for its limits: the organization's storage and
+ * transfer limits, and the transfer limit of `userId`, the default when no
+ * user is given. Each missing row or null column is the default, as in
+ * orgLimits and userTransferLimit. The storing migration steps reuse the
+ * storage limit from here instead of reading it again.
+ */
+export async function requestLimits(
+  orgId: string,
+  userId: string | undefined
+): Promise<{ storage: number; transfer: number; user: number }> {
+  const [row] = await db()
+    .select({
+      storage: organizationLimits.storageBytes,
+      transfer: organizationLimits.transferBytes,
+      user: userLimits.transferBytes,
+    })
+    .from(organizations)
+    .leftJoin(
+      organizationLimits,
+      eq(organizationLimits.orgId, organizations.id)
+    )
+    // No user ID is the empty string, so no user's row joins.
+    .leftJoin(userLimits, eq(userLimits.userId, userId ?? ''))
+    .where(eq(organizations.id, orgId));
+  return {
+    storage: row?.storage ?? DEFAULT_STORAGE_BYTES,
+    transfer: row?.transfer ?? DEFAULT_ORG_TRANSFER_BYTES,
+    user: row?.user ?? DEFAULT_USER_TRANSFER_BYTES,
   };
 }
 
