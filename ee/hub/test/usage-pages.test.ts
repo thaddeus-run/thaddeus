@@ -27,7 +27,9 @@ let carol: CookieJar;
 let dave: CookieJar;
 let aliceKey: Identity;
 let orgId = '';
+let aliceId = '';
 let bobId = '';
+let carolId = '';
 let daveId = '';
 const org = `acme-${crypto.randomUUID().slice(0, 6)}`;
 const DAY = 86_400_000;
@@ -42,13 +44,15 @@ beforeAll(async () => {
   );
   expect((await createOrg(alice, org)).status).toBe(201);
   orgId = await tenantIdOf(dev, org);
+  aliceId = await userIdOf(dev, 'alice@hub.test');
   bobId = await userIdOf(dev, 'bob@hub.test');
+  carolId = await userIdOf(dev, 'carol@hub.test');
   daveId = await userIdOf(dev, 'dave@hub.test');
   aliceKey = Identity.create();
   const linked = await fetch(`${dev.base}/__test/link-key`, {
     method: 'POST',
     body: JSON.stringify({
-      userId: await userIdOf(dev, 'alice@hub.test'),
+      userId: aliceId,
       did: aliceKey.did,
       machine: 'alice-laptop',
     }),
@@ -144,6 +148,12 @@ async function page(jar: CookieJar, path: string): Promise<string> {
   expect(res.status).toBe(200);
   return res.text();
 }
+
+// Every signed-in page carries the viewer's session from the _app layout,
+// `me`, with the viewer's own user ID. That is not a usage loader's data, so
+// a page is searched for IDs without it.
+const withoutSession = (html: string): string =>
+  html.replace(/me:\$R\[\d+\]=\{id:"[^"]*"/g, 'me:{');
 
 // The exact bytes a cell's title holds, as `12345 bytes`.
 const bytesOf = (cell: Cell | undefined): number =>
@@ -247,6 +257,15 @@ describe("an organization's usage page", () => {
     expect(html).not.toContain('bob@hub.test');
   });
 
+  test('the page, its loader data too, holds no user ID, key DID or tenant ID', async () => {
+    const html = withoutSession(await page(alice, `/${org}/settings/usage`));
+    // Alice's machine is named on it; its key is not.
+    expect(html).toContain('alice-laptop');
+    for (const id of [aliceId, bobId, carolId, daveId, aliceKey.did, orgId]) {
+      expect(html).not.toContain(id);
+    }
+  });
+
   test('each meter says how much is left and, for transfer, what comes back at midnight', async () => {
     // A request 29 days ago, the last day still in the window.
     await meter(dev, `org|${orgId}`, 'testClock', -29 * DAY);
@@ -302,10 +321,28 @@ describe("a user's usage page", () => {
     expect(keys).toContain('alice-laptop');
   });
 
-  test('it names an organization whose public repository they read', async () => {
+  test('an organization whose public repository they read is "another organization"', async () => {
     const html = await page(carol, '/settings/usage');
     const orgs = await tableRows(html, 'Transfer by organization');
-    expect(orgs.map((r) => r[0]?.text)).toEqual([org]);
+    expect(orgs.map((r) => r[0]?.text)).toEqual(['another organization']);
+    expect(bytesOf(orgs[0]?.[2])).toBeGreaterThan(0);
+    expect(html).not.toContain(org);
+  });
+
+  test('an organization they have left is "another organization"', async () => {
+    // Bob was removed from `org` on the organization's page above.
+    const html = await page(bob, '/settings/usage');
+    const orgs = await tableRows(html, 'Transfer by organization');
+    expect(orgs.map((r) => r[0]?.text)).toEqual(['another organization']);
+    expect(html).not.toContain(org);
+  });
+
+  test('the page, its loader data too, holds no tenant ID, user ID or key DID', async () => {
+    const html = withoutSession(await page(alice, '/settings/usage'));
+    expect(html).toContain('alice-laptop');
+    for (const id of [orgId, aliceId, aliceKey.did]) {
+      expect(html).not.toContain(id);
+    }
   });
 
   test("nobody else's numbers are on it", async () => {
@@ -346,6 +383,30 @@ describe("a user's usage page", () => {
       '/limit?which=user&retry=3600',
     ]) {
       expect(await page(dave, path)).toContain('href="/settings/usage"');
+    }
+  });
+
+  test('after a rename, a member sees the new handle and an outsider neither', async () => {
+    const renamed = `renamed-${crypto.randomUUID().slice(0, 6)}`;
+    const res = await alice.json(`/api/orgs/${org}/rename`, {
+      handle: renamed,
+    });
+    expect(res.ok).toBe(true);
+    const member = await page(dave, '/settings/usage');
+    expect(
+      (await tableRows(member, 'Transfer by organization')).map(
+        (r) => r[0]?.text
+      )
+    ).toEqual([renamed]);
+    expect(member).not.toContain(orgId);
+    const outsider = withoutSession(await page(carol, '/settings/usage'));
+    expect(
+      (await tableRows(outsider, 'Transfer by organization')).map(
+        (r) => r[0]?.text
+      )
+    ).toEqual(['another organization']);
+    for (const text of [org, renamed, orgId, carolId]) {
+      expect(outsider).not.toContain(text);
     }
   });
 });

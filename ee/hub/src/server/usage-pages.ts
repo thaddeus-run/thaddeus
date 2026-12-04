@@ -1,5 +1,5 @@
 import { repositoryKey } from '@thaddeus.run/migrate';
-import { eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 
 import { STORAGE_CEILING, tenantOf } from '../trusted/client';
 import type { RouteGroup, TransferReport } from '../trusted/usage-meter';
@@ -40,7 +40,8 @@ export interface KeyRow {
 
 /**
  * One payer's transfer over the window: a member with their keys, a removed
- * member, the public reads, or the keys that belong to no user.
+ * member, the public reads, or the keys that belong to no user. `id` is the
+ * row's place in the table, so no user ID reaches the browser.
  */
 export interface PayerRow {
   id: string;
@@ -83,7 +84,10 @@ export interface OrgUsage {
   requests: GroupRow[];
 }
 
-/** A user's transfer in one organization, or through one key. */
+/**
+ * A user's transfer in one organization, or through one key. `id` is the
+ * row's place in its table, so no tenant ID or key DID reaches the browser.
+ */
 export interface MyRow {
   id: string;
   name: string;
@@ -185,10 +189,13 @@ export async function orgUsage(
  * The signed-in user's own transfer over the window, against their limit,
  * by organization and by key, from their meter (`user|<id>`). It holds
  * only their requests, so nothing about anyone else is on the page. An
- * organization is named by its current handle, or as one that no longer
- * exists; a key as "browser", by its machine label while it is linked to
- * this user, or as "removed key". Not charged: /settings belongs to no
- * organization.
+ * organization is named by its current handle only while the user is a
+ * member of it. Any other, one whose public repository they read, one they
+ * left or one that no longer exists, is "another organization", and those
+ * share one row, so nobody outside an organization learns its handle after
+ * a rename. A key is "browser", its machine label while it is linked to
+ * this user, or "removed key". No tenant ID, user ID or key DID is in what
+ * this answers. Not charged: /settings belongs to no organization.
  */
 export async function myUsage(userId: string): Promise<MyUsage> {
   const env = hubEnv();
@@ -208,14 +215,17 @@ export async function myUsage(userId: string): Promise<MyUsage> {
         .map((who) => who.slice('org:'.length))
     ),
   ];
-  const orgs =
+  const mine =
     tenants.length === 0
       ? []
       : await db()
           .select({ id: organizations.id, handle: organizations.handle })
-          .from(organizations)
-          .where(inArray(organizations.id, tenants));
-  const handle = new Map(orgs.map((o) => [o.id, o.handle]));
+          .from(members)
+          .innerJoin(organizations, eq(organizations.id, members.orgId))
+          .where(
+            and(eq(members.userId, userId), inArray(members.orgId, tenants))
+          );
+  const handle = new Map(mine.map((o) => [o.id, o.handle]));
   const machine = new Map(keys.map((k) => [k.did, k.machine]));
   return {
     since: report.since,
@@ -225,11 +235,10 @@ export async function myUsage(userId: string): Promise<MyUsage> {
       back: { bytes: report.backAtMidnight, seconds: report.secondsToMidnight },
     },
     byOrganization: sumBy(report, (r) => {
-      const tenant = r.who.slice('org:'.length);
-      return [
-        r.who,
-        handle.get(tenant) ?? 'an organization that no longer exists',
-      ];
+      const name = handle.get(r.who.slice('org:'.length));
+      return name === undefined
+        ? ['another', 'another organization']
+        : [r.who, name];
     }),
     byKey: sumBy(report, (r) => [
       r.key,
@@ -238,26 +247,29 @@ export async function myUsage(userId: string): Promise<MyUsage> {
   };
 }
 
-// Sums a meter's rows into one row per id that `label` gives a row, with
-// the name it gives, largest first.
+// Sums a meter's rows into one row per group that `label` gives a row, with
+// the name it gives, largest first. The group stays here; each row's id is
+// its place in the answer.
 function sumBy(
   report: TransferReport,
   label: (row: TransferReport['rows'][number]) => [string, string]
 ): MyRow[] {
-  const rows = new Map<string, MyRow>();
+  const rows = new Map<string, Omit<MyRow, 'id'>>();
   for (const r of report.rows) {
-    const [id, name] = label(r);
-    const row = rows.get(id) ?? { id, name, received: 0, sent: 0 };
+    const [group, name] = label(r);
+    const row = rows.get(group) ?? { name, received: 0, sent: 0 };
     row.received += r.received;
     row.sent += r.sent;
-    rows.set(id, row);
+    rows.set(group, row);
   }
-  return [...rows.values()].sort((a, b) =>
-    inOrder(
-      b.received + b.sent - a.received - a.sent,
-      a.name.localeCompare(b.name)
+  return [...rows.values()]
+    .sort((a, b) =>
+      inOrder(
+        b.received + b.sent - a.received - a.sent,
+        a.name.localeCompare(b.name)
+      )
     )
-  );
+    .map((row, i) => ({ id: String(i), ...row }));
 }
 
 // Names each storage scope: the repository whose key digest it is, with
@@ -308,18 +320,18 @@ function storageRows(
 // linked machines; a payer who is no longer a member as "removed member",
 // without their keys; then the public reads and the keys of no user.
 // Requests that failed authentication are left out here, and counted in
-// the requests per group.
+// the requests per group. Rows are found by payer here, and each row's id
+// is its place in the answer, so no user ID leaves this function.
 function payerRows(
   report: TransferReport,
   people: readonly { userId: string; email: string }[],
   keys: readonly { did: string; userId: string; machine: string }[]
 ): PayerRow[] {
   const machine = new Map(keys.map((k) => [k.did, k]));
-  const rows = new Map<string, PayerRow>();
+  const rows = new Map<string, Omit<PayerRow, 'id'>>();
   // Every member has a row, the ones who transferred nothing too.
   for (const p of people) {
     rows.set(`user:${p.userId}`, {
-      id: `user:${p.userId}`,
       name: p.email,
       kind: 'member',
       received: 0,
@@ -337,7 +349,7 @@ function payerRows(
           : r.who === 'other'
             ? { name: 'Other keys', kind: 'other' as const }
             : { name: 'removed member', kind: 'removed' as const };
-      row = { id: r.who, ...special, received: 0, sent: 0, keys: [] };
+      row = { ...special, received: 0, sent: 0, keys: [] };
       rows.set(r.who, row);
     }
     row.received += r.received;
@@ -369,13 +381,15 @@ function payerRows(
       inOrder(total(b) - total(a), a.name.localeCompare(b.name))
     );
   }
-  return [...rows.values()].sort((a, b) =>
-    inOrder(
-      order[a.kind] - order[b.kind],
-      total(b) - total(a),
-      a.name.localeCompare(b.name)
+  return [...rows.values()]
+    .sort((a, b) =>
+      inOrder(
+        order[a.kind] - order[b.kind],
+        total(b) - total(a),
+        a.name.localeCompare(b.name)
+      )
     )
-  );
+    .map((row, i) => ({ id: String(i), ...row }));
 }
 
 // The requests and bytes per route group, every group listed, the ones
