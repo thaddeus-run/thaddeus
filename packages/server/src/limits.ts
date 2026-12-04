@@ -1,4 +1,4 @@
-// The most bytes one request body may hold, 16 MiB unless configured.
+// The most bytes one request body may hold: 16 MiB unless configured.
 export const DEFAULT_MAX_REQUEST_BODY_BYTES: number = 16 * 1024 * 1024;
 export const DEFAULT_MAX_REPUTATION_ARCHIVE_BYTES: number = 4 * 1024 * 1024;
 export const DEFAULT_MAX_REPUTATION_CONTRIBUTIONS: number = 4_096;
