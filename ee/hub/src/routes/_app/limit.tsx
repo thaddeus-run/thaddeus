@@ -1,4 +1,4 @@
-import { createFileRoute } from '@tanstack/react-router';
+import { createFileRoute, Link } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
 
 import { duration } from '@/lib/bytes';
@@ -46,9 +46,9 @@ function Limit(): ReactNode {
     <main className="mx-auto max-w-3xl px-6 py-10">
       <h1 className="mb-6 text-lg">Transfer limit</h1>
       <p className="mb-6">{`${reached} ${eases}`}</p>
-      <a href="/settings/usage" className="text-accent underline">
+      <Link to="/settings/usage" className="text-accent underline">
         See your usage
-      </a>
+      </Link>
     </main>
   );
 }

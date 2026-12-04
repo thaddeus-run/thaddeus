@@ -21,6 +21,7 @@ import { Route as ApiLogoutRouteImport } from './routes/api/logout'
 import { Route as ApiMeRouteImport } from './routes/api/me'
 import { Route as AppSettingsKeysRouteImport } from './routes/_app/settings/keys'
 import { Route as AppSettingsSessionsRouteImport } from './routes/_app/settings/sessions'
+import { Route as AppSettingsUsageRouteImport } from './routes/_app/settings/usage'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
 import { Route as ApiKeysIndexRouteImport } from './routes/api/keys/index'
 import { Route as ApiOrgsIndexRouteImport } from './routes/api/orgs/index'
@@ -109,6 +110,11 @@ const AppSettingsKeysRoute = AppSettingsKeysRouteImport.update({
 const AppSettingsSessionsRoute = AppSettingsSessionsRouteImport.update({
   id: '/settings/sessions',
   path: '/settings/sessions',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppSettingsUsageRoute = AppSettingsUsageRouteImport.update({
+  id: '/settings/usage',
+  path: '/settings/usage',
   getParentRoute: () => AppRoute,
 } as any)
 const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
@@ -283,6 +289,7 @@ export interface FileRoutesByFullPath {
   '/api/me': typeof ApiMeRoute
   '/settings/keys': typeof AppSettingsKeysRoute
   '/settings/sessions': typeof AppSettingsSessionsRoute
+  '/settings/usage': typeof AppSettingsUsageRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/keys/': typeof ApiKeysIndexRoute
   '/api/orgs/': typeof ApiOrgsIndexRoute
@@ -326,6 +333,7 @@ export interface FileRoutesByTo {
   '/api/me': typeof ApiMeRoute
   '/settings/keys': typeof AppSettingsKeysRoute
   '/settings/sessions': typeof AppSettingsSessionsRoute
+  '/settings/usage': typeof AppSettingsUsageRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/keys': typeof ApiKeysIndexRoute
   '/api/orgs': typeof ApiOrgsIndexRoute
@@ -372,6 +380,7 @@ export interface FileRoutesById {
   '/_app/': typeof AppIndexRoute
   '/_app/settings/keys': typeof AppSettingsKeysRoute
   '/_app/settings/sessions': typeof AppSettingsSessionsRoute
+  '/_app/settings/usage': typeof AppSettingsUsageRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/keys/': typeof ApiKeysIndexRoute
   '/api/orgs/': typeof ApiOrgsIndexRoute
@@ -417,6 +426,7 @@ export interface FileRouteTypes {
     | '/api/me'
     | '/settings/keys'
     | '/settings/sessions'
+    | '/settings/usage'
     | '/api/auth/$'
     | '/api/keys/'
     | '/api/orgs/'
@@ -460,6 +470,7 @@ export interface FileRouteTypes {
     | '/api/me'
     | '/settings/keys'
     | '/settings/sessions'
+    | '/settings/usage'
     | '/api/auth/$'
     | '/api/keys'
     | '/api/orgs'
@@ -505,6 +516,7 @@ export interface FileRouteTypes {
     | '/_app/'
     | '/_app/settings/keys'
     | '/_app/settings/sessions'
+    | '/_app/settings/usage'
     | '/api/auth/$'
     | '/api/keys/'
     | '/api/orgs/'
@@ -652,6 +664,13 @@ declare module '@tanstack/react-router' {
       path: '/settings/sessions'
       fullPath: '/settings/sessions'
       preLoaderRoute: typeof AppSettingsSessionsRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/settings/usage': {
+      id: '/_app/settings/usage'
+      path: '/settings/usage'
+      fullPath: '/settings/usage'
+      preLoaderRoute: typeof AppSettingsUsageRouteImport
       parentRoute: typeof AppRoute
     }
     '/api/auth/$': {
@@ -881,6 +900,7 @@ interface AppRouteChildren {
   AppIndexRoute: typeof AppIndexRoute
   AppSettingsKeysRoute: typeof AppSettingsKeysRoute
   AppSettingsSessionsRoute: typeof AppSettingsSessionsRoute
+  AppSettingsUsageRoute: typeof AppSettingsUsageRoute
   AppOrgRepoSettingsRoute: typeof AppOrgRepoSettingsRoute
   AppOrgSettingsGeneralRoute: typeof AppOrgSettingsGeneralRoute
   AppOrgSettingsMembersRoute: typeof AppOrgSettingsMembersRoute
@@ -894,6 +914,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppIndexRoute: AppIndexRoute,
   AppSettingsKeysRoute: AppSettingsKeysRoute,
   AppSettingsSessionsRoute: AppSettingsSessionsRoute,
+  AppSettingsUsageRoute: AppSettingsUsageRoute,
   AppOrgRepoSettingsRoute: AppOrgRepoSettingsRoute,
   AppOrgSettingsGeneralRoute: AppOrgSettingsGeneralRoute,
   AppOrgSettingsMembersRoute: AppOrgSettingsMembersRoute,

@@ -17,7 +17,7 @@ import {
   type Viewer,
 } from './repo';
 import { listWebSessions, webSession } from './session';
-import { orgUsage } from './usage-pages';
+import { myUsage, orgUsage } from './usage-pages';
 import { loadWhy } from './why';
 
 // Server functions the pages call. Each runs in the Worker, inside the
@@ -99,6 +99,15 @@ export const getOrgUsage = createServerFn({ method: 'GET' })
         })
     )
   );
+
+/** The signed-in user's own transfer, against their limit. */
+export const getMyUsage = createServerFn({ method: 'GET' }).handler(
+  async () => {
+    const found = await webSession();
+    if (found === null) throw notFound();
+    return myUsage(found.user.id);
+  }
+);
 
 /** The live link request behind a user code, for the approve page. */
 export const getPendingLink = createServerFn({ method: 'GET' })

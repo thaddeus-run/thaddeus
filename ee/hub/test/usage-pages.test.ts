@@ -272,3 +272,80 @@ describe("an organization's usage page", () => {
     expect(storage?.['aria-valuetext']).not.toContain('back in');
   });
 });
+
+describe("a user's usage page", () => {
+  test('a user sees their own transfer against their limit, by organization and by key', async () => {
+    const report = await settled(() => meter(dev, `user|${daveId}`, 'report'));
+    const html = await page(dave, '/settings/usage');
+    const [transfer] = await meters(html);
+    expect(transfer?.['aria-label']).toBe('Transfer');
+    expect(Number(transfer?.['data-used'])).toBe(report.used);
+    expect(report.used).toBeGreaterThan(0);
+    expect(Number(transfer?.['data-limit'])).toBe(25 * 1024 ** 3);
+    const orgs = await tableRows(html, 'Transfer by organization');
+    expect(orgs.map((r) => r[0]?.text)).toEqual([org]);
+    expect(bytesOf(orgs[0]?.[2])).toBe(
+      report.rows.reduce((n, r) => n + r.sent, 0)
+    );
+    const keys = await tableRows(html, 'Transfer by key');
+    expect(keys.map((r) => r[0]?.text)).toEqual(['browser']);
+    const since = new Date(report.since ?? 0).toISOString().slice(0, 10);
+    expect(html).toContain(`Counted since ${since}`);
+  });
+
+  test('a linked machine is named by its label', async () => {
+    const html = await page(alice, '/settings/usage');
+    const keys = (await tableRows(html, 'Transfer by key')).map(
+      (r) => r[0]?.text
+    );
+    expect(keys).toContain('browser');
+    expect(keys).toContain('alice-laptop');
+  });
+
+  test('it names an organization whose public repository they read', async () => {
+    const html = await page(carol, '/settings/usage');
+    const orgs = await tableRows(html, 'Transfer by organization');
+    expect(orgs.map((r) => r[0]?.text)).toEqual([org]);
+  });
+
+  test("nobody else's numbers are on it", async () => {
+    const html = await page(dave, '/settings/usage');
+    expect(html).not.toContain('alice@hub.test');
+    expect(html).not.toContain('alice-laptop');
+    expect(html).not.toContain('Public reads');
+    expect(await meters(html)).toHaveLength(1);
+  });
+
+  test('the meter says what comes back at midnight', async () => {
+    await meter(dev, `user|${daveId}`, 'testClock', -29 * DAY);
+    await meter(dev, `user|${daveId}`, 'add', {
+      who: `org:${orgId}`,
+      key: 'web',
+      group: 'read',
+      received: 0,
+      sent: 2 * 1024 ** 2,
+    });
+    await meter(dev, `user|${daveId}`, 'testClock', 0);
+    const html = await page(dave, '/settings/usage');
+    const [transfer] = await meters(html);
+    expect(transfer?.['aria-valuetext']).toContain('2 MiB back in');
+    expect(html).toContain('2 MiB back in');
+  });
+
+  test('a visitor is sent to sign in', async () => {
+    const res = await fetch(`${dev.base}/settings/usage`, {
+      redirect: 'manual',
+    });
+    expect(res.headers.get('location')).toContain('/sign-in');
+  });
+
+  test('the keys and sessions pages, and the limit page, link to it', async () => {
+    for (const path of [
+      '/settings/keys',
+      '/settings/sessions',
+      '/limit?which=user&retry=3600',
+    ]) {
+      expect(await page(dave, path)).toContain('href="/settings/usage"');
+    }
+  });
+});

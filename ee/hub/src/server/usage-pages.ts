@@ -4,9 +4,15 @@ import { eq, inArray } from 'drizzle-orm';
 import { STORAGE_CEILING, tenantOf } from '../trusted/client';
 import type { RouteGroup, TransferReport } from '../trusted/usage-meter';
 import { db, hubEnv } from './context';
-import { linkedKeys, members, repositories, user } from './db/schema';
+import {
+  linkedKeys,
+  members,
+  organizations,
+  repositories,
+  user,
+} from './db/schema';
 import { notFound } from './errors';
-import { orgLimits } from './limits';
+import { orgLimits, userTransferLimit } from './limits';
 import { chargeManage, membershipOrMoved } from './orgs';
 
 // What the two usage pages show (spec section 7): an organization's storage
@@ -75,6 +81,27 @@ export interface OrgUsage {
     rows: PayerRow[];
   };
   requests: GroupRow[];
+}
+
+/** A user's transfer in one organization, or through one key. */
+export interface MyRow {
+  id: string;
+  name: string;
+  received: number;
+  sent: number;
+}
+
+/** Everything `/settings/usage` shows a user about themselves. */
+export interface MyUsage {
+  // When the user's meter counted their first request, or null.
+  since: number | null;
+  transfer: {
+    used: number;
+    limit: number;
+    back: { bytes: number; seconds: number };
+  };
+  byOrganization: MyRow[];
+  byKey: MyRow[];
 }
 
 // The route groups in the order the page lists them.
@@ -152,6 +179,85 @@ export async function orgUsage(
     },
     requests: groupRows(report),
   };
+}
+
+/**
+ * The signed-in user's own transfer over the window, against their limit,
+ * by organization and by key, from their meter (`user|<id>`). It holds
+ * only their requests, so nothing about anyone else is on the page. An
+ * organization is named by its current handle, or as one that no longer
+ * exists; a key as "browser", by its machine label while it is linked to
+ * this user, or as "removed key". Not charged: /settings belongs to no
+ * organization.
+ */
+export async function myUsage(userId: string): Promise<MyUsage> {
+  const env = hubEnv();
+  const [report, limit, keys] = await Promise.all([
+    env.USAGE.getByName(`user|${userId}`).report(),
+    userTransferLimit(userId),
+    db()
+      .select({ did: linkedKeys.did, machine: linkedKeys.machine })
+      .from(linkedKeys)
+      .where(eq(linkedKeys.userId, userId)),
+  ]);
+  const tenants = [
+    ...new Set(
+      report.rows
+        .map((r) => r.who)
+        .filter((who) => who.startsWith('org:'))
+        .map((who) => who.slice('org:'.length))
+    ),
+  ];
+  const orgs =
+    tenants.length === 0
+      ? []
+      : await db()
+          .select({ id: organizations.id, handle: organizations.handle })
+          .from(organizations)
+          .where(inArray(organizations.id, tenants));
+  const handle = new Map(orgs.map((o) => [o.id, o.handle]));
+  const machine = new Map(keys.map((k) => [k.did, k.machine]));
+  return {
+    since: report.since,
+    transfer: {
+      used: report.used,
+      limit,
+      back: { bytes: report.backAtMidnight, seconds: report.secondsToMidnight },
+    },
+    byOrganization: sumBy(report, (r) => {
+      const tenant = r.who.slice('org:'.length);
+      return [
+        r.who,
+        handle.get(tenant) ?? 'an organization that no longer exists',
+      ];
+    }),
+    byKey: sumBy(report, (r) => [
+      r.key,
+      r.key === 'web' ? 'browser' : (machine.get(r.key) ?? 'removed key'),
+    ]),
+  };
+}
+
+// Sums a meter's rows into one row per id that `label` gives a row, with
+// the name it gives, largest first.
+function sumBy(
+  report: TransferReport,
+  label: (row: TransferReport['rows'][number]) => [string, string]
+): MyRow[] {
+  const rows = new Map<string, MyRow>();
+  for (const r of report.rows) {
+    const [id, name] = label(r);
+    const row = rows.get(id) ?? { id, name, received: 0, sent: 0 };
+    row.received += r.received;
+    row.sent += r.sent;
+    rows.set(id, row);
+  }
+  return [...rows.values()].sort((a, b) =>
+    inOrder(
+      b.received + b.sent - a.received - a.sent,
+      a.name.localeCompare(b.name)
+    )
+  );
 }
 
 // Names each storage scope: the repository whose key digest it is, with
