@@ -269,6 +269,10 @@ export async function testHook(
     await object.testCeiling(bytes === null ? null : Number(bytes));
     return new Response('ok');
   }
+  // Runs the tenant object's alarm now and answers when the next is armed.
+  if (area === 'tenant' && op === 'alarm' && request.method === 'POST') {
+    return Response.json(await object.testAlarm());
+  }
   if (area === 'tenant' && op === 'clock' && request.method === 'POST') {
     await object.testClock(Number(url.searchParams.get('ms') ?? '0'));
     return new Response('ok');
@@ -337,6 +341,7 @@ const METER_METHODS = [
   'report',
   'testClock',
   'testEvict',
+  'testAlarm',
 ] as const;
 type MeterMethod = (typeof METER_METHODS)[number];
 

@@ -46,6 +46,7 @@ import { DurableObject } from 'cloudflare:workers';
 
 import type { HubEnv } from '../env';
 import { formatBytes } from '../lib/bytes';
+import { MAILBOX } from '../server/email';
 import {
   type Outcome,
   PUT_LIMIT,
@@ -56,6 +57,14 @@ import {
 import { DurableBackend, type StorageUsage } from './durable-backend';
 import { rootKey, serviceSigner } from './keys';
 import { SEED_SIDE_LINES, seededSides, seedFiles } from './seeded';
+import {
+  dateOf,
+  nextRun,
+  organizationExists,
+  pruneDays,
+  withDatabase,
+  writeStorageDay,
+} from './usage-days';
 
 // One request to the backend, sent by the /__test/backend hook. Values travel
 // as base64, or as `fill` to have the object generate `size` bytes itself so
@@ -195,27 +204,60 @@ export class TenantObject extends DurableObject<HubEnv> {
       });
       this.#service = { backend, authority, custody, migrator };
       // An organization from before the storage count sizes its rows in the
-      // alarm, a slice at a time (see alarm).
+      // alarm, a slice at a time (see alarm). Otherwise the alarm copies the
+      // day's counts to Postgres; it is armed here, where the object has its
+      // name, so the alarm has it too.
       if (!backend.usage().sized && !backend.sizingIsManual()) {
         await ctx.storage.setAlarm(Date.now());
+      } else if ((await ctx.storage.getAlarm()) === null) {
+        await ctx.storage.setAlarm(nextRun(name, Date.now()));
       }
     });
   }
 
   /**
-   * Sizes one slice of the rows written before the storage count existed,
-   * and arms itself again a second later until every row is counted. Until
-   * then the totals are too low, and the writing steps wait.
+   * While rows written before the storage count are unsized, sizes one
+   * slice of them and arms itself again a second later until every row is
+   * counted; until then the totals are too low, and the writing steps wait.
+   * Once sized, copies today's storage per scope to Postgres, deletes the
+   * organization's daily rows older than 400 days, and arms the next daily
+   * run, in the hour after the next 00:00 UTC.
    */
   override async alarm(): Promise<void> {
     // Should an alarm wake this object without its name, there is no
-    // tenant to size; the next request, which carries the name, arms the
-    // alarm again.
+    // tenant to size or copy, and an alarm armed from here would have no
+    // name either; the next request, which carries the name, arms it.
     if (this.#tenant === '') return;
     const backend = this.#svc().backend;
-    if (backend.sizingIsManual()) return;
-    if (!(await backend.sizeSlice())) {
-      await this.ctx.storage.setAlarm(Date.now() + 1000);
+    if (!backend.usage().sized) {
+      if (backend.sizingIsManual()) return;
+      if (!(await backend.sizeSlice())) {
+        await this.ctx.storage.setAlarm(Date.now() + 1000);
+        return;
+      }
+    } else {
+      await this.#copyDay();
+    }
+    await this.ctx.storage.setAlarm(nextRun(this.#tenant, Date.now()));
+  }
+
+  // Today's storage per scope into Postgres, on one connection. The mailbox
+  // object and a tenant whose organization has no row write nothing. A
+  // failure is logged, not thrown, so Cloudflare does not retry the alarm
+  // over and over; that day's row is then missing.
+  async #copyDay(): Promise<void> {
+    if (this.#tenant === MAILBOX) return;
+    const orgId = this.#tenant;
+    const today = Math.floor(Date.now() / 86_400_000);
+    const { scopes } = this.#svc().backend.usage();
+    try {
+      await withDatabase(this.env, async (sql) => {
+        if (!(await organizationExists(sql, orgId))) return;
+        await writeStorageDay(sql, orgId, dateOf(today), scopes);
+        await pruneDays(sql, orgId, today);
+      });
+    } catch (error) {
+      console.error(`the daily storage copy of ${orgId} failed`, error);
     }
   }
 
@@ -656,10 +698,12 @@ export class TenantObject extends DurableObject<HubEnv> {
     const usage = backend.usage();
     if (!usage.sized) {
       // The alarm sizes the rows. Should it have stopped, as after an
-      // alarm that failed every retry, this starts it again.
+      // alarm that failed every retry, or wait for its next daily run,
+      // this starts it again now.
+      const armed = await this.ctx.storage.getAlarm();
       if (
         !backend.sizingIsManual() &&
-        (await this.ctx.storage.getAlarm()) === null
+        (armed === null || armed > Date.now() + 1000)
       ) {
         await this.ctx.storage.setAlarm(Date.now());
       }
@@ -780,6 +824,13 @@ export class TenantObject extends DurableObject<HubEnv> {
   // is evicted.
   async testCeiling(bytes: number | null): Promise<void> {
     this.#ceiling = bytes ?? undefined;
+  }
+
+  // Test hook: runs the alarm now, as Cloudflare would, and answers when
+  // the next one is armed.
+  async testAlarm(): Promise<{ next: number | null }> {
+    await this.alarm();
+    return { next: await this.ctx.storage.getAlarm() };
   }
 
   // Test hook: moves this object's clock, for expiry checks.

@@ -319,3 +319,21 @@ export async function forgedStep(
       },
     });
 }
+
+/**
+ * Runs an object's alarm now through a test hook at /__test/<path>, such as
+ * `tenant/<id>/alarm`, and answers when its next alarm is armed, in
+ * milliseconds, or null.
+ */
+export async function alarm(
+  dev: Dev,
+  path: string
+): Promise<{ next: number | null }> {
+  const res = await fetch(`${dev.base}/__test/${path}`, { method: 'POST' });
+  if (res.status !== 200) {
+    throw new Error(
+      `/__test/${path} answered ${res.status}: ${await res.text()}`
+    );
+  }
+  return JSON.parse(await res.text()) as { next: number | null };
+}

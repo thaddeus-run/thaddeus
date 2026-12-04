@@ -2,6 +2,14 @@ import { DurableObject } from 'cloudflare:workers';
 
 import type { HubEnv } from '../env';
 import { WINDOW_DAYS } from '../server/limits';
+import {
+  dateOf,
+  nextRun,
+  organizationExists,
+  pruneDays,
+  withDatabase,
+  writeTransferDay,
+} from './usage-days';
 
 // What the hub transfers, counted at the Worker (ADR 0009). One object per
 // organization, named `org|<tenant ID>`, and one per user, named
@@ -57,6 +65,8 @@ export class UsageMeter extends DurableObject<HubEnv> {
   // Added to the clock by the /__test/ clock hook, and kept in storage so
   // it survives an eviction. Always 0 otherwise.
   #clockOffset: number;
+  // Whether this instance has seen the daily alarm armed.
+  #armed = false;
 
   constructor(ctx: DurableObjectState, env: HubEnv) {
     super(ctx, env);
@@ -105,8 +115,11 @@ export class UsageMeter extends DurableObject<HubEnv> {
     };
   }
 
-  /** Adds one finished request to today's row for its payer, key and group. */
-  add(entry: TransferEntry): void {
+  /**
+   * Adds one finished request to today's row for its payer, key and group,
+   * and arms the daily alarm if none is set.
+   */
+  async add(entry: TransferEntry): Promise<void> {
     const { who, key, group, received, sent } = entry;
     if (
       typeof who !== 'string' ||
@@ -132,6 +145,64 @@ export class UsageMeter extends DurableObject<HubEnv> {
       "INSERT OR IGNORE INTO meta (k, v) VALUES ('since', ?)",
       today * DAY_MS
     );
+    // Armed from a call that has the object's name, so the alarm has it.
+    const name = this.ctx.id.name;
+    if (!this.#armed && name !== undefined) {
+      if ((await this.ctx.storage.getAlarm()) === null) {
+        await this.ctx.storage.setAlarm(nextRun(name, Date.now()));
+      }
+      this.#armed = true;
+    }
+  }
+
+  /**
+   * Once a day: deletes the days that left the window and, for an
+   * organization's meter, copies yesterday's transfer per payer to
+   * Postgres. Arms the next run, in the hour after the next 00:00 UTC.
+   */
+  override async alarm(): Promise<void> {
+    // Without its name the meter cannot tell whose it is, and an alarm
+    // armed from here would have no name either; its next add arms one.
+    const name = this.ctx.id.name;
+    if (name === undefined) return;
+    const today = this.#today();
+    this.ctx.storage.sql.exec(
+      'DELETE FROM transfer WHERE day <= ?',
+      today - WINDOW_DAYS
+    );
+    if (name.startsWith('org|')) await this.#copyYesterday(name.slice(4));
+    await this.ctx.storage.setAlarm(nextRun(name, Date.now()));
+  }
+
+  // Yesterday's transfer per payer into Postgres, on one connection, when
+  // there was any. An organization with no row writes nothing. A failure
+  // is logged, not thrown, so Cloudflare does not retry the alarm over and
+  // over; that day's rows are then missing.
+  async #copyYesterday(orgId: string): Promise<void> {
+    const today = this.#today();
+    const rows = this.ctx.storage.sql
+      .exec<{ who: string; received: number; sent: number; requests: number }>(
+        'SELECT who, SUM(received) AS received, SUM(sent) AS sent, SUM(requests) AS requests FROM transfer WHERE day = ? GROUP BY who ORDER BY who',
+        today - 1
+      )
+      .toArray();
+    if (rows.length === 0) return;
+    try {
+      await withDatabase(this.env, async (sql) => {
+        if (!(await organizationExists(sql, orgId))) return;
+        await writeTransferDay(sql, orgId, dateOf(today - 1), rows);
+        await pruneDays(sql, orgId, today);
+      });
+    } catch (error) {
+      console.error(`the daily transfer copy of ${orgId} failed`, error);
+    }
+  }
+
+  // Test hook: runs the alarm now, as Cloudflare would, and answers when
+  // the next one is armed.
+  async testAlarm(): Promise<{ next: number | null }> {
+    await this.alarm();
+    return { next: await this.ctx.storage.getAlarm() };
   }
 
   /**
