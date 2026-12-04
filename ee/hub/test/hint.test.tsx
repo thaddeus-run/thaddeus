@@ -20,13 +20,21 @@ let css = '';
 
 beforeAll(async () => {
   browser = await chromium.launch();
-  const built = await Bun.build({
-    entrypoints: [join(import.meta.dir, 'support', 'hint-view.tsx')],
-    target: 'browser',
-    define: { 'process.env.NODE_ENV': '"development"' },
-  });
-  if (!built.success) throw new AggregateError(built.logs, 'bundle failed');
-  bundle = (await built.outputs[0]?.text()) ?? '';
+  // Bundled by `bun build` in its own process: a second `Bun.build` in the
+  // test process makes trust.test.tsx's own bundle fail with EISDIR on
+  // React's files when the two files run in one `bun test`.
+  const built = Bun.spawnSync([
+    process.execPath,
+    'build',
+    join(import.meta.dir, 'support', 'hint-view.tsx'),
+    '--target=browser',
+    '--define',
+    'process.env.NODE_ENV="development"',
+  ]);
+  if (built.exitCode !== 0) {
+    throw new Error(`bundle failed: ${built.stderr.toString()}`);
+  }
+  bundle = built.stdout.toString();
   const styles = readFileSync(
     join(import.meta.dir, '..', 'src', 'styles.css'),
     'utf8'
