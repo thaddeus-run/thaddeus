@@ -1,4 +1,4 @@
-import { createFileRoute, Link, useRouter } from '@tanstack/react-router';
+import { createFileRoute, useRouter } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
 
 import { getLinkedKeys } from '@/server/fns';
@@ -22,12 +22,7 @@ function Keys(): ReactNode {
 
   return (
     <main className="mx-auto max-w-3xl px-6 py-10">
-      <div className="mb-6 flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2">
-        <h1 className="text-lg">Linked machine keys</h1>
-        <Link to="/settings/usage" className="text-muted hover:text-ink">
-          Usage
-        </Link>
-      </div>
+      <h1 className="mb-6 text-lg">Linked machine keys</h1>
       <p className="text-muted mb-6">
         Each machine keeps its own key. Link one with{' '}
         <code>thaddeus hub login</code>. Removing a key revokes everything it

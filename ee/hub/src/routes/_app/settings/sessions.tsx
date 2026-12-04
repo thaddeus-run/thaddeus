@@ -1,4 +1,4 @@
-import { createFileRoute, Link, useRouter } from '@tanstack/react-router';
+import { createFileRoute, useRouter } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
 
 import { getSessions } from '@/server/fns';
@@ -24,12 +24,7 @@ function Sessions(): ReactNode {
 
   return (
     <main className="mx-auto max-w-3xl px-6 py-10">
-      <div className="mb-6 flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2">
-        <h1 className="text-lg">Web sessions</h1>
-        <Link to="/settings/usage" className="text-muted hover:text-ink">
-          Usage
-        </Link>
-      </div>
+      <h1 className="mb-6 text-lg">Web sessions</h1>
       <p className="text-muted mb-6">
         Each browser you signed in from. A session ends 8 hours after sign-in,
         or after an hour without use.

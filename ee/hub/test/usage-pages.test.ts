@@ -87,14 +87,15 @@ afterAll(async () => {
 }, 30_000);
 
 /**
- * One table cell: its text, its `title`, which holds exact bytes, and
- * whether it is a row header (`th`), as a member's row starts and the rows
- * of their keys do not.
+ * One table cell: its text, its `title`, which holds exact bytes, whether
+ * it is a row header (`th`), as a member's row starts and the rows of their
+ * keys do not, and the name of its "?" button, which says what the row is.
  */
 interface Cell {
   text: string;
   title: string | null;
   header: boolean;
+  hint: string | null;
 }
 
 /**
@@ -117,11 +118,17 @@ async function tableRows(html: string, label: string): Promise<Cell[][]> {
           text: '',
           title: e.getAttribute('title'),
           header: e.tagName === 'th',
+          hint: null,
         };
         rows.at(-1)?.push(cell);
       },
       text(t) {
         if (cell !== undefined) cell.text += t.text;
+      },
+    })
+    .on(`${table} button.hint`, {
+      element(e) {
+        if (cell !== undefined) cell.hint = e.getAttribute('aria-label');
       },
     })
     .transform(new Response(html))
@@ -177,6 +184,12 @@ describe("an organization's usage page", () => {
     expect(rows.find((r) => r[0]?.text.startsWith('app'))?.[0]?.text).toBe(
       'app'
     );
+    // A repository is named by its name; the organization's own records
+    // say what they are.
+    expect(rows.find((r) => r[0]?.text === 'app')?.[0]?.hint).toBeNull();
+    expect(
+      rows.find((r) => r[0]?.text === 'Organization records')?.[0]?.hint
+    ).toContain('audit records and policy versions');
     expect(rows.reduce((n, r) => n + bytesOf(r[1]), 0)).toBe(stored.bytes);
     expect(rows.reduce((n, r) => n + Number(r[2]?.text), 0)).toBe(
       stored.records
@@ -207,9 +220,20 @@ describe("an organization's usage page", () => {
     expect(rows[at]?.[0]?.header).toBe(true);
     expect(keys).toContain('browser');
     expect(keys).toContain('alice-laptop');
+    // Each key says what it is: the browser, or a machine she linked.
+    const hintOf = (name: string) =>
+      rows.slice(at + 1).find((r) => r[0]?.text === name)?.[0]?.hint;
+    expect(hintOf('browser')).toBe(
+      'What browser is: What this member transferred while signed in to ThadHub in a browser.'
+    );
+    expect(hintOf('alice-laptop')).toStartWith(
+      'What alice-laptop is: What the CLI or an agent transferred with the key this member linked'
+    );
+    expect(rows[at]?.[0]?.hint).toBeNull();
     // Public reads: what the meter holds for `public`, and no limit's.
     const pub = report.rows.filter((r) => r.who === 'public');
     const row = rows.find((r) => r[0]?.text === 'Public reads');
+    expect(row?.[0]?.hint).toContain('They count against none of its limits.');
     expect(bytesOf(row?.[1])).toBe(pub.reduce((n, r) => n + r.received, 0));
     expect(bytesOf(row?.[2])).toBe(pub.reduce((n, r) => n + r.sent, 0));
     expect(bytesOf(row?.[2])).toBeGreaterThan(0);
@@ -244,6 +268,16 @@ describe("an organization's usage page", () => {
       .map((r) => r[0]?.text);
     expect(keys.filter((k) => k === 'alice-laptop')).toHaveLength(2);
     expect(keys.filter((k) => k === 'removed key')).toHaveLength(2);
+    // A machine called "removed key" is still a linked machine, and its
+    // "?" says so: the page goes by what the key is, not by its name.
+    const named = rows
+      .slice(at + 1, next === -1 ? rows.length : next)
+      .filter((r) => r[0]?.text === 'removed key');
+    for (const r of named) {
+      expect(r[0]?.hint).toStartWith(
+        'What removed key is: What the CLI or an agent transferred'
+      );
+    }
   });
 
   test('it counts requests per route group and says since when', async () => {
@@ -256,6 +290,9 @@ describe("an organization's usage page", () => {
       'Machine requests',
       'Settings',
     ]);
+    for (const r of rows) {
+      expect(r[0]?.hint).toStartWith(`What ${r[0]?.text} is: `);
+    }
     const report = await meter(dev, `org|${orgId}`, 'report');
     const migrate = report.rows
       .filter((r) => r.group === 'migrate')
@@ -346,17 +383,29 @@ describe("a user's usage page", () => {
 
   test('a linked machine is named by its label', async () => {
     const html = await page(alice, '/settings/usage');
-    const keys = (await tableRows(html, 'Transfer by key')).map(
-      (r) => r[0]?.text
-    );
+    const rows = await tableRows(html, 'Transfer by key');
+    const keys = rows.map((r) => r[0]?.text);
     expect(keys).toContain('browser');
     expect(keys).toContain('alice-laptop');
+    const hintOf = (name: string) =>
+      rows.find((r) => r[0]?.text === name)?.[0]?.hint;
+    expect(hintOf('browser')).toBe(
+      'What browser is: What you transferred while signed in to ThadHub in a browser.'
+    );
+    expect(hintOf('alice-laptop')).toStartWith(
+      'What alice-laptop is: What the CLI or an agent transferred with the key you linked'
+    );
+    // The key table's heading says what a key is.
+    expect(html).toContain(
+      'aria-label="What Key is: Where your transfer came from'
+    );
   });
 
   test('an organization whose public repository they read is "another organization"', async () => {
     const html = await page(carol, '/settings/usage');
     const orgs = await tableRows(html, 'Transfer by organization');
     expect(orgs.map((r) => r[0]?.text)).toEqual(['another organization']);
+    expect(orgs[0]?.[0]?.hint).toContain('you are not a member of');
     expect(bytesOf(orgs[0]?.[2])).toBeGreaterThan(0);
     expect(html).not.toContain(org);
   });
@@ -408,14 +457,21 @@ describe("a user's usage page", () => {
     expect(res.headers.get('location')).toContain('/sign-in');
   });
 
-  test('the keys and sessions pages, and the limit page, link to it', async () => {
-    for (const path of [
-      '/settings/keys',
-      '/settings/sessions',
-      '/limit?which=user&retry=3600',
-    ]) {
-      expect(await page(dave, path)).toContain('href="/settings/usage"');
+  test('the top bar links to it once on every signed-in page, and the limit page too', async () => {
+    const links = (html: string) =>
+      html.split('href="/settings/usage"').length - 1;
+    // The top bar is the page's one <header>.
+    const topBar = (html: string) =>
+      /<header[^>]*>.*?<\/header>/s.exec(html)?.[0] ?? '';
+    for (const path of ['/settings/keys', '/settings/sessions']) {
+      const html = await page(dave, path);
+      expect(links(topBar(html))).toBe(1);
+      expect(links(html)).toBe(1);
     }
+    // The limit page has its own link besides the top bar's.
+    const limit = await page(dave, '/limit?which=user&retry=3600');
+    expect(links(limit)).toBe(2);
+    expect(limit).toContain('See your usage');
   });
 
   test('after a rename, a member sees the new handle and an outsider neither', async () => {

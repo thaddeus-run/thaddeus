@@ -31,9 +31,18 @@ export interface StorageRow {
   withdrawn: boolean;
 }
 
+/**
+ * What a key row is, so the page can say so without reading its name: a
+ * machine may be labelled "browser". `browser` is the user's web key,
+ * `machine` a key still linked to them, `removed` the keys they unlinked,
+ * and `unlinked` a key of no user, named by its DID.
+ */
+export type KeyKind = 'browser' | 'machine' | 'removed' | 'unlinked';
+
 /** One key's transfer within a payer's row. */
 export interface KeyRow {
   name: string;
+  kind: KeyKind;
   received: number;
   sent: number;
 }
@@ -91,6 +100,9 @@ export interface OrgUsage {
 export interface MyRow {
   id: string;
   name: string;
+  // An organization the user is a member of, or 'another' for the rest; a
+  // key by its KeyKind.
+  kind: 'organization' | 'another' | KeyKind;
   received: number;
   sent: number;
 }
@@ -237,27 +249,32 @@ export async function myUsage(userId: string): Promise<MyUsage> {
     byOrganization: sumBy(report, (r) => {
       const name = handle.get(r.who.slice('org:'.length));
       return name === undefined
-        ? ['another', 'another organization']
-        : [r.who, name];
+        ? ['another', 'another organization', 'another']
+        : [r.who, name, 'organization'];
     }),
-    byKey: sumBy(report, (r) => [
-      r.key,
-      r.key === 'web' ? 'browser' : (machine.get(r.key) ?? 'removed key'),
-    ]),
+    byKey: sumBy(report, (r) => {
+      if (r.key === 'web') return [r.key, 'browser', 'browser'];
+      const label = machine.get(r.key);
+      return label === undefined
+        ? [r.key, 'removed key', 'removed']
+        : [r.key, label, 'machine'];
+    }),
   };
 }
 
 // Sums a meter's rows into one row per group that `label` gives a row, with
-// the name it gives, largest first. The group stays here; each row's id is
-// its place in the answer.
+// the name and kind it gives, largest first. The group stays here; each
+// row's id is its place in the answer.
 function sumBy(
   report: TransferReport,
-  label: (row: TransferReport['rows'][number]) => [string, string]
+  label: (
+    row: TransferReport['rows'][number]
+  ) => [string, string, MyRow['kind']]
 ): MyRow[] {
   const rows = new Map<string, Omit<MyRow, 'id'>>();
   for (const r of report.rows) {
-    const [group, name] = label(r);
-    const row = rows.get(group) ?? { name, received: 0, sent: 0 };
+    const [group, name, kind] = label(r);
+    const row = rows.get(group) ?? { name, kind, received: 0, sent: 0 };
     row.received += r.received;
     row.sent += r.sent;
     rows.set(group, row);
@@ -370,10 +387,18 @@ function payerRows(
     // not by the name: a machine may be labelled "removed key".
     const removed =
       row.kind === 'member' && r.key !== 'web' && theirs === undefined;
-    const keyName =
+    const keyKind: KeyKind =
       row.kind === 'other'
-        ? shortDid(r.key)
+        ? 'unlinked'
         : r.key === 'web'
+          ? 'browser'
+          : removed
+            ? 'removed'
+            : 'machine';
+    const keyName =
+      keyKind === 'unlinked'
+        ? shortDid(r.key)
+        : keyKind === 'browser'
           ? 'browser'
           : (theirs?.machine ?? 'removed key');
     const mine = keyRows.get(r.who) ?? new Map();
@@ -382,7 +407,7 @@ function payerRows(
     const identity = removed ? '' : r.key;
     let key = mine.get(identity);
     if (key === undefined) {
-      key = { name: keyName, received: 0, sent: 0 };
+      key = { name: keyName, kind: keyKind, received: 0, sent: 0 };
       mine.set(identity, key);
       row.keys.push(key);
     }

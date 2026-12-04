@@ -1,8 +1,15 @@
 import { createFileRoute, Link } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
 
-import { BytesCell, Meter, utcDay } from '@/components/usage-meter';
+import { Hint } from '@/components/hint';
+import {
+  BytesCell,
+  Meter,
+  UsageColumns,
+  utcDay,
+} from '@/components/usage-meter';
 import { getOrgUsage } from '@/server/fns';
+import type { KeyKind, PayerRow, StorageRow } from '@/server/usage-pages';
 
 // An organization's usage, for its admins (spec section 7): storage per
 // repository against the storage limit, transfer per member against the
@@ -13,13 +20,55 @@ export const Route = createFileRoute('/_app/$org/settings/usage')({
   component: OrgUsagePage,
 });
 
-// What each route group counts, in plain words.
-const GROUP_NAMES: Record<string, string> = {
-  read: 'Repository pages',
-  raw: 'Raw files',
-  migrate: 'Migration steps',
-  machine: 'Machine requests',
-  manage: 'Settings',
+// What each route group counts: its name, and what its "?" says.
+const GROUPS: Record<string, { name: string; hint: string }> = {
+  read: {
+    name: 'Repository pages',
+    hint: 'Opening a repository: its files, versions, changes and the why of each change.',
+  },
+  raw: {
+    name: 'Raw files',
+    hint: 'Whole files sent as they are stored. The file page loads large files this way, and so does a script.',
+  },
+  migrate: {
+    name: 'Migration steps',
+    hint: 'Each step of moving a repository into ThadHub with thaddeus hub migrate.',
+  },
+  machine: {
+    name: 'Machine requests',
+    hint: 'The CLI or an agent on a linked machine finding this organization, or asking for a credential to work in it.',
+  },
+  manage: {
+    name: 'Settings',
+    hint: "Opening or changing this organization's settings, members and usage pages.",
+  },
+};
+
+// What the "?" of a storage row that is not a repository says.
+const STORAGE_HINTS: Partial<Record<StorageRow['kind'], string>> = {
+  organization:
+    "The organization's own records, such as its audit records and policy versions. They belong to no repository.",
+  removed: 'Records of a repository that no longer exists, still stored.',
+};
+
+// What the "?" of a payer row that is not a member says.
+const PAYER_HINTS: Partial<Record<PayerRow['kind'], string>> = {
+  removed:
+    'Someone who is no longer a member. What they transferred counts until it leaves the 30-day window.',
+  public:
+    "Reads of this organization's public repositories by anyone outside it. They count against none of its limits.",
+  other:
+    "Keys that belong to no member, such as the organization's worker keys.",
+};
+
+// What the "?" of a member's key row says. A key of no user has none: the
+// row above it says what it is.
+const KEY_HINTS: Partial<Record<KeyKind, string>> = {
+  browser:
+    'What this member transferred while signed in to ThadHub in a browser.',
+  machine:
+    'What the CLI or an agent transferred with the key this member linked on this machine, under the name it was linked with.',
+  removed: 'Keys this member has unlinked since.',
 };
 
 function OrgUsagePage(): ReactNode {
@@ -67,7 +116,11 @@ function OrgUsagePage(): ReactNode {
             organization. Migrations stop there, whatever the limit.
           </p>
         )}
-        <table aria-label="Storage by repository" className="w-full">
+        <table
+          aria-label="Storage by repository"
+          className="w-full table-fixed"
+        >
+          <UsageColumns />
           <thead className="text-muted">
             <tr className="border-rule border-b">
               <th scope="col" className="py-2 text-left font-normal">
@@ -86,7 +139,7 @@ function OrgUsagePage(): ReactNode {
               <tr key={r.id}>
                 <th
                   scope="row"
-                  className={`py-2 text-left font-normal break-all ${r.kind === 'repository' ? '' : 'text-muted'}`}
+                  className={`relative py-2 text-left font-normal wrap-anywhere ${r.kind === 'repository' ? '' : 'text-muted'}`}
                 >
                   {r.name}
                   {r.withdrawn && (
@@ -94,6 +147,9 @@ function OrgUsagePage(): ReactNode {
                       {' '}
                       <span className="text-muted">withdrawn</span>
                     </>
+                  )}
+                  {STORAGE_HINTS[r.kind] !== undefined && (
+                    <Hint name={r.name} text={STORAGE_HINTS[r.kind] ?? ''} />
                   )}
                 </th>
                 <BytesCell bytes={r.bytes} />
@@ -114,11 +170,16 @@ function OrgUsagePage(): ReactNode {
           limit={transfer.limit}
           back={transfer.back}
         />
-        <table aria-label="Transfer by member" className="w-full">
+        <table aria-label="Transfer by member" className="w-full table-fixed">
+          <UsageColumns />
           <thead className="text-muted">
             <tr className="border-rule border-b">
-              <th scope="col" className="py-2 text-left font-normal">
+              <th scope="col" className="relative py-2 text-left font-normal">
                 Member or key
+                <Hint
+                  name="Member or key"
+                  text="Each member's transfer, then the same bytes split by the key they came through: the browser, or each machine the member linked."
+                />
               </th>
               <th scope="col" className="py-2 pl-3 text-right font-normal">
                 Uploaded
@@ -128,14 +189,24 @@ function OrgUsagePage(): ReactNode {
               </th>
             </tr>
           </thead>
-          {transfer.rows.map((r) => (
-            <tbody key={r.id} className="border-rule-soft border-b">
+          {/* One body per payer: their row, then their keys under it, each
+              key marked as a branch of the row above. A rule runs between
+              payers, as between the rows of the other tables, and not
+              between a payer and their keys. */}
+          {transfer.rows.map((r, at) => (
+            <tbody
+              key={r.id}
+              className={at === 0 ? '' : 'border-rule-soft border-t'}
+            >
               <tr>
                 <th
                   scope="row"
-                  className={`py-2 text-left font-normal break-all ${r.kind === 'member' ? '' : 'text-muted'}`}
+                  className={`relative py-2 text-left font-normal wrap-anywhere ${r.kind === 'member' ? '' : 'text-muted'}`}
                 >
                   {r.name}
+                  {PAYER_HINTS[r.kind] !== undefined && (
+                    <Hint name={r.name} text={PAYER_HINTS[r.kind] ?? ''} />
+                  )}
                 </th>
                 <BytesCell bytes={r.received} />
                 <BytesCell bytes={r.sent} />
@@ -144,7 +215,12 @@ function OrgUsagePage(): ReactNode {
                 // By position: two keys may share a name, and a row carries
                 // nothing else that tells them apart.
                 <tr key={`${i} ${k.name}`} className="text-muted">
-                  <td className="py-1 pl-4 break-all">{k.name}</td>
+                  <td className="relative py-2 pl-2 wrap-anywhere before:mr-2 before:content-['└']">
+                    {k.name}
+                    {KEY_HINTS[k.kind] !== undefined && (
+                      <Hint name={k.name} text={KEY_HINTS[k.kind] ?? ''} />
+                    )}
+                  </td>
                   <BytesCell bytes={k.received} />
                   <BytesCell bytes={k.sent} />
                 </tr>
@@ -161,8 +237,9 @@ function OrgUsagePage(): ReactNode {
       </section>
 
       <section className="flex flex-col gap-3">
-        <h2>Requests</h2>
-        <table aria-label="Requests by kind" className="w-full">
+        <h2 className="text-lg">Requests</h2>
+        <table aria-label="Requests by kind" className="w-full table-fixed">
+          <UsageColumns />
           <thead className="text-muted">
             <tr className="border-rule border-b">
               <th scope="col" className="py-2 text-left font-normal">
@@ -179,8 +256,14 @@ function OrgUsagePage(): ReactNode {
           <tbody className="divide-rule-soft divide-y">
             {requests.map((g) => (
               <tr key={g.group}>
-                <th scope="row" className="py-2 text-left font-normal">
-                  {GROUP_NAMES[g.group] ?? g.group}
+                <th scope="row" className="relative py-2 text-left font-normal">
+                  {GROUPS[g.group]?.name ?? g.group}
+                  {GROUPS[g.group] !== undefined && (
+                    <Hint
+                      name={GROUPS[g.group]?.name ?? g.group}
+                      text={GROUPS[g.group]?.hint ?? ''}
+                    />
+                  )}
                 </th>
                 <td className="py-2 pl-3 text-right">{g.requests}</td>
                 <BytesCell bytes={g.received + g.sent} />
