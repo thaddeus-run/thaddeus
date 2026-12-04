@@ -101,7 +101,10 @@ itself, without a second migration:
 
 A Worker from before this change writes rows without `n`. If the Worker is
 rolled back and deployed again, the next open finds such rows and sizes again
-from the start, so the count cannot double.
+from the start, so a row it wrote or replaced is not counted twice. A row it
+only deleted leaves nothing to find, and the count stays too high by that row's
+bytes. `hub:usage-check` shows the difference, and its `--recount` flag clears
+the totals and sizes again (section 10).
 
 Transfer has no past to recover. Both pages say "counted since" with the date of
 the meter's first request.
@@ -305,7 +308,9 @@ reads these tables.
 `TenantObject.storageCheck()` runs in bounded slices and reports four numbers
 beside the counted totals: the sum of `n` over all rows, the sum of the real
 lengths of inline values, the bytes R2 lists under the tenant's prefix, and the
-objects in R2 that no row points at. It repairs nothing.
+objects in R2 that no row points at. It deletes nothing. With `--recount` the
+tenant object clears its totals and sizes its rows again from their stored
+sizes, which is the repair for a count that drifted.
 
 `moonx hub:usage-check -- <hub origin> <handle>` calls it through a signed
 machine route, `POST /api/trusted/:org/usage-check`, as resolve is signed. The
