@@ -1,10 +1,12 @@
-import type {
-  Action,
-  Grant,
-  IssueRequest,
-  Proof,
-  Scope,
+import {
+  type Action,
+  decodeCredential,
+  type Grant,
+  type IssueRequest,
+  type Proof,
+  type Scope,
 } from '@thaddeus.run/authority';
+import { ready } from '@thaddeus.run/identity';
 import type { HeadRecord } from '@thaddeus.run/log';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { and, eq, isNotNull, isNull, or } from 'drizzle-orm';
@@ -16,8 +18,9 @@ import {
   UPLOAD_LIMIT,
 } from '../trusted/client';
 import type { ReadProof } from '../trusted/tenant-object';
+import type { RouteGroup } from '../trusted/usage-meter';
 import { db, hubEnv } from './context';
-import { linkedKeys, members, repositories } from './db/schema';
+import { linkedKeys, members, repositories, webKeys } from './db/schema';
 import { errorResponse, HubError, logUnexpected } from './errors';
 import { orgLimits } from './limits';
 import {
@@ -38,6 +41,7 @@ import {
   signedHeaders,
   verifyBodySignature,
 } from './signed-request';
+import { charge, noteReceived, type Payer, unauthenticated } from './usage';
 
 // The routes a linked machine calls with its own key: learning an
 // organization's tenant ID, getting a credential, and every step of moving a
@@ -84,6 +88,21 @@ const STORING_STEPS = new Set(['open', 'evidence', 'upload', 'patches']);
 // object sizes the rows it held before the storage count.
 const SIZING_RETRY_AFTER = 5;
 
+// Refusals from a tenant object that mean the request did not prove who sent
+// it: its credential or its proof. Such a request is counted under `none`,
+// with no user.
+const UNAUTHENTICATED = new Set([
+  'bad_credential',
+  'wrong_tenant',
+  'wrong_service',
+  'not_yet_valid',
+  'expired',
+  'revoked',
+  'bad_proof',
+  'stale_proof',
+  'replayed',
+]);
+
 // How a refusal from the tenant answers a machine.
 function statusFor(code: string): number {
   if (code === 'too_large') return 413;
@@ -104,6 +123,7 @@ function statusFor(code: string): number {
 // names the organization `org` by handle, never by tenant ID.
 function answer<T>(outcome: Outcome<T>, org: Org, status = 200): Response {
   if (!outcome.ok) {
+    if (UNAUTHENTICATED.has(outcome.code)) unauthenticated();
     return errorResponse(
       new HubError(
         statusFor(outcome.code),
@@ -151,6 +171,74 @@ async function requireOrg(handle: string): Promise<Org> {
   const found = await findOrg(handle);
   if (found === null) throw new HubError(404, 'not_found', 'not found');
   return found;
+}
+
+// The service DID that signs every tenant's credentials. It is the same for
+// every tenant of a deployment, so an isolate asks a tenant object once.
+let serviceDid: string | undefined;
+
+/**
+ * Who a signed machine request is charged to: the user behind the key its
+ * credential names. The token's signature is checked against the service
+ * here, and its tenant against this organization, so a caller cannot charge
+ * someone else by inventing a token. A token that does not verify gives
+ * `none`; whether the credential is still good is the tenant object's to
+ * decide, and `answer` moves a request it refuses to `none`.
+ */
+export async function payerOf(
+  orgId: string,
+  token: string
+): Promise<Pick<Payer, 'who' | 'userId' | 'key'>> {
+  serviceDid ??= await tenantOf(hubEnv(), orgId).did();
+  await ready();
+  let principal: string;
+  try {
+    const claims = decodeCredential(token, serviceDid);
+    if (claims.tenant !== orgId) return { who: 'none' };
+    principal = claims.principal;
+  } catch {
+    return { who: 'none' };
+  }
+  return payerOfKey(principal);
+}
+
+// The payer behind a key: the user it is linked to, or whose web key it is,
+// and otherwise `other`, as for a worker's key, which belongs to no user.
+async function payerOfKey(
+  did: string
+): Promise<Pick<Payer, 'who' | 'userId' | 'key'>> {
+  const [linked] = await db()
+    .select({ userId: linkedKeys.userId })
+    .from(linkedKeys)
+    .where(eq(linkedKeys.did, did));
+  if (linked !== undefined) {
+    return { who: 'member', userId: linked.userId, key: did };
+  }
+  const [web] = await db()
+    .select({ userId: webKeys.userId })
+    .from(webKeys)
+    .where(eq(webKeys.did, did));
+  if (web !== undefined)
+    return { who: 'member', userId: web.userId, key: 'web' };
+  return { who: 'other', key: did };
+}
+
+/**
+ * Runs one check of a machine request whose payer is not known yet, such as
+ * reading its body or its signature. A request it refuses is counted under
+ * `none`, so its bytes count against no limit.
+ */
+async function orNone<T>(
+  orgId: string,
+  group: RouteGroup,
+  run: () => T | Promise<T>
+): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    await charge({ orgId, who: 'none', group, limited: false });
+    throw error;
+  }
 }
 
 // The refusal for a CLI from before tenant IDs, which signs an
@@ -254,17 +342,31 @@ export async function resolveForMachine(
   handle: string,
   request: Request
 ): Promise<Response> {
-  const { userId } = await fromLinkedKey<SignedBody>(
+  const { body, userId } = await fromLinkedKey<SignedBody>(
     handle,
     request,
     RESOLVE_DOMAIN,
     () => true,
     'the body must name this organization'
   );
+  // Counted once the organization is found, never refused by a limit.
+  const resolved = (orgId: string) =>
+    charge({
+      orgId,
+      who: 'member',
+      userId,
+      key: body.did,
+      group: 'machine',
+      limited: false,
+    });
   const mine = await membership(handle, userId);
-  if (mine !== null) return record({ tenant: mine.id, handle: mine.org });
+  if (mine !== null) {
+    await resolved(mine.id);
+    return record({ tenant: mine.id, handle: mine.org });
+  }
   const moved = await movedTo(handle, userId);
   if (moved === null) throw new HubError(404, 'not_found', 'not found');
+  await resolved(moved.id);
   return record({ tenant: moved.id, handle: moved.handle });
 }
 
@@ -281,23 +383,42 @@ export async function machineRoute(
   }
 }
 
-/** POST /api/trusted/:org/issue: a credential for a signed issue request. */
+/**
+ * POST /api/trusted/:org/issue: a credential for a signed issue request.
+ * Counted for the user behind the key the credential is issued to once the
+ * tenant issues it, and under `none` otherwise. No limit refuses it.
+ */
 export async function issueForMachine(
   handle: string,
   request: Request
 ): Promise<Response> {
   const org = await requireOrg(handle);
   const orgId = org.id;
-  const body = decodeBody<{ request: IssueRequest; proof: Proof }>(
-    await boundedBody(request, 1024 * 1024)
-  );
-  if (!isObject(body.request) || !isObject(body.proof)) {
-    throw new HubError(400, 'malformed', 'the body needs request and proof');
-  }
-  if (body.request.tenant === handle && orgId !== handle) throw updateCli();
+  const body = await orNone(orgId, 'machine', async () => {
+    const decoded = decodeBody<{ request: IssueRequest; proof: Proof }>(
+      await boundedBody(request, 1024 * 1024)
+    );
+    if (!isObject(decoded.request) || !isObject(decoded.proof)) {
+      throw new HubError(400, 'malformed', 'the body needs request and proof');
+    }
+    if (decoded.request.tenant === handle && orgId !== handle) {
+      throw updateCli();
+    }
+    return decoded as { request: IssueRequest; proof: Proof };
+  });
   const outcome = await tenantOf(hubEnv(), orgId).issue(
     body.request,
     body.proof
+  );
+  await charge(
+    outcome.ok
+      ? {
+          orgId,
+          ...(await payerOfKey(body.request.principal)),
+          group: 'machine',
+          limited: false,
+        }
+      : { orgId, who: 'none', group: 'machine', limited: false }
   );
   return answer(
     outcome.ok
@@ -326,6 +447,7 @@ async function cliTooOld(request: Request): Promise<Response> {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
+      noteReceived(value.byteLength);
       if (size > RETIRED_BODY_LIMIT) {
         await reader.cancel();
         break;
@@ -428,12 +550,26 @@ export async function migrateStep(
   const orgId = org.id;
   if (!REPO.test(repo)) throw new HubError(404, 'not_found', 'not found');
   if (step === 'prepare') return prepare(handle, org, repo, request);
-  if (RETIRED_STEPS.has(step)) return cliTooOld(request);
+  if (RETIRED_STEPS.has(step)) {
+    await charge({ orgId, who: 'none', group: 'migrate', limited: false });
+    return cliTooOld(request);
+  }
   const scope = STEPS[step];
   if (scope === undefined) throw new HubError(404, 'not_found', 'not found');
-  const body = await boundedBody(request, bodyLimit(step));
+  const { body, token, proof } = await orNone(orgId, 'migrate', async () => ({
+    body: await boundedBody(request, bodyLimit(step)),
+    ...signedHeaders(request),
+  }));
+  // Charged to the user behind the credential's key. The transfer limits
+  // refuse every step but rollback and status, which always go ahead.
+  const payer = await payerOf(orgId, token);
+  await charge({
+    orgId,
+    ...payer,
+    group: 'migrate',
+    limited: payer.who !== 'none' && step !== 'rollback' && step !== 'status',
+  });
   const url = new URL(request.url);
-  const { token, proof } = signedHeaders(request);
   const action: Action = {
     scope,
     tenant: orgId,
@@ -562,21 +698,36 @@ async function prepare(
   request: Request
 ): Promise<Response> {
   const orgId = org.id;
-  const { body, userId } = await fromLinkedKey<PrepareBody>(
-    handle,
-    request,
-    PREPARE_DOMAIN,
-    (b) =>
-      b.repo === repo &&
-      typeof b.source?.server === 'string' &&
-      typeof b.source.repo === 'string',
-    'the body must name this organization and repository'
+  const { body, userId } = await orNone(orgId, 'migrate', () =>
+    fromLinkedKey<PrepareBody>(
+      handle,
+      request,
+      PREPARE_DOMAIN,
+      (b) =>
+        b.repo === repo &&
+        typeof b.source?.server === 'string' &&
+        typeof b.source.repo === 'string',
+      'the body must name this organization and repository'
+    )
   );
   const [member] = await db()
     .select()
     .from(members)
     .where(and(eq(members.orgId, orgId), eq(members.userId, userId)));
-  if (member === undefined) throw new HubError(404, 'not_found', 'not found');
+  if (member === undefined) {
+    // A key whose user is not a member is charged to nobody here.
+    await charge({ orgId, who: 'none', group: 'migrate', limited: false });
+    throw new HubError(404, 'not_found', 'not found');
+  }
+  // A member's key from here on, checked against both transfer limits.
+  await charge({
+    orgId,
+    who: 'member',
+    userId,
+    key: body.did,
+    group: 'migrate',
+    limited: true,
+  });
   if (!member.admin) {
     throw new HubError(
       403,

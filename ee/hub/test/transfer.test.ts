@@ -14,8 +14,11 @@ import {
 import { migrateRepo } from './support/migrate';
 import {
   files,
+  forgedStep as forgedStepIn,
   meter as meterIn,
+  migrationOf as migrationIn,
   rowOf,
+  rowsOf,
   setLimit as setLimitIn,
   settled,
   setUserLimit as setUserLimitIn,
@@ -29,6 +32,7 @@ import {
 // migration here.
 let dev: Dev;
 let owner: Identity;
+let ownerDid: string;
 let alice: CookieJar;
 let bob: CookieJar;
 let carol: CookieJar;
@@ -51,6 +55,7 @@ beforeAll(async () => {
   alice = await signInByMagicLink(dev.base, 'alice@hub.test');
   expect((await createOrg(alice, org)).status).toBe(201);
   owner = Identity.create();
+  ownerDid = owner.did;
   await linkKeyByHook(dev, 'alice@hub.test', owner.did);
   await migrateRepo(dev, owner, org, 'app', [
     { 'big.txt': BIG, 'small.txt': 'small\n' },
@@ -94,6 +99,8 @@ const setLimit = (handle: string, limits: { transfer?: number | null }) =>
   setLimitIn(dev, handle, limits);
 const setUserLimit = (userId: string, bytes: number | null) =>
   setUserLimitIn(dev, userId, bytes);
+const migrationOf = (key: Identity, handle: string, repo: string) =>
+  migrationIn(dev, key, handle, repo);
 
 test("a member's download is on their row in the organization and on their own meter", async () => {
   const res = await alice.fetch(`/api/raw/${org}/app/big.txt`);
@@ -257,4 +264,96 @@ test('a streamed change the reader abandons partway is counted for what was sent
 test('two organizations never share a count', async () => {
   const other = await meter(`org|${otherOrgId}`, 'report');
   expect(other.rows).toEqual([]);
+});
+
+test('a migration is counted under the linked key that ran it', async () => {
+  await migrateRepo(dev, owner, org, 'moved', [files(3, 5_000)]);
+  const rows = (await settled(() => orgMeter())).rows.filter(
+    (r) => r.group === 'migrate'
+  );
+  expect(rows.length).toBeGreaterThan(0);
+  expect(
+    rows.every((r) => r.who === `user:${aliceId}` && r.key === ownerDid)
+  ).toBe(true);
+  expect(rows.reduce((n, r) => n + r.received, 0)).toBeGreaterThan(15_000);
+  const mine = (await userMeter(aliceId)).rows;
+  expect(mine.some((r) => r.group === 'migrate' && r.key === ownerDid)).toBe(
+    true
+  );
+  // Resolving the organization and getting a credential are machine
+  // requests, by the same key.
+  expect(
+    (await orgMeter()).rows.some(
+      (r) => r.group === 'machine' && r.key === ownerDid
+    )
+  ).toBe(true);
+});
+
+test('over the transfer limit, a step is refused and status and rollback are not', async () => {
+  await setUserLimit(aliceId, 1);
+  const migration = await migrationOf(owner, org, 'moved');
+  const refused = (await migration.missing().catch((e: unknown) => e)) as {
+    status?: number;
+    code?: string;
+  };
+  expect([refused.status, refused.code]).toEqual([429, 'user_transfer_limit']);
+  expect((await migration.status())?.state).toBe('cutover');
+  expect((await migration.rollback())?.state).toBe('rolled_back');
+});
+
+test('a request with a forged proof is counted against nobody', async () => {
+  // Alice's credential, with a proof signed by a key that is not hers.
+  const send = await forgedStepIn(
+    dev,
+    owner,
+    Identity.create(),
+    org,
+    'moved',
+    'status'
+  );
+  const before = await settled(() => orgMeter());
+  const res = await send();
+  expect(res.status).toBe(403);
+  expect(await res.json()).toMatchObject({ error: 'bad_proof' });
+  const after = await settled(async () => {
+    const report = await orgMeter();
+    return rowsOf(report, 'none', 'migrate').requests ===
+      rowsOf(before, 'none', 'migrate').requests
+      ? undefined
+      : report;
+  });
+  expect(rowsOf(after, 'none', 'migrate').requests).toBe(
+    rowsOf(before, 'none', 'migrate').requests + 1
+  );
+  expect(after.used).toBe(before.used);
+});
+
+test('a settings page is counted and never refused', async () => {
+  await setLimit(org, { transfer: 1 });
+  const before = await settled(() =>
+    rowOf(orgMeter(), `user:${aliceId}`, 'manage')
+  );
+  const res = await alice.fetch(`/${org}/settings/members`);
+  expect(res.status).toBe(200);
+  await res.arrayBuffer();
+  const row = await settled(async () => {
+    const found = await rowOf(orgMeter(), `user:${aliceId}`, 'manage');
+    return found?.requests === before?.requests ? undefined : found;
+  });
+  expect(row?.requests).toBe((before?.requests ?? 0) + 1);
+});
+
+test('a page over a limit says so instead of the shared 404', async () => {
+  // The organization's limit is still 1 byte, and it is checked first.
+  const res = await alice.fetch(`/${org}/app/tree/small.txt`);
+  expect(res.status).toBe(307);
+  const location = res.headers.get('location') ?? '';
+  expect(location).toContain('/limit?');
+  const search = new URL(location, dev.base).searchParams;
+  expect(search.get('which')).toBe('organization');
+  expect(search.get('org')).toBe(org);
+  expect(Number(search.get('retry'))).toBeGreaterThan(0);
+  const page = await alice.fetch(location);
+  expect(page.status).toBe(200);
+  expect(await page.text()).toContain('has reached its transfer limit');
 });

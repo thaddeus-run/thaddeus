@@ -29,3 +29,15 @@ export function formatBytes(bytes: number): string {
   if (bytes !== 0 && bytes % MIB === 0) return `${bytes / MIB} MiB`;
   return `${bytes} bytes`;
 }
+
+/**
+ * A wait in whole hours, rounded up, as pages print when a limit eases:
+ * `9h`, or `3d 4h` from a day on.
+ */
+export function duration(seconds: number): string {
+  const hours = Math.max(1, Math.ceil(seconds / 3600));
+  if (hours < 24) return `${hours}h`;
+  const days = Math.floor(hours / 24);
+  const rest = hours % 24;
+  return rest === 0 ? `${days}d` : `${days}d ${rest}h`;
+}

@@ -2,6 +2,7 @@ import type { Identity } from '@thaddeus.run/identity';
 import postgres from 'postgres';
 
 import {
+  base64url,
   HubClient,
   type HubMigration,
   PREPARE_DOMAIN,
@@ -263,7 +264,7 @@ const sameText = (value: unknown): string =>
 export async function settled<T>(
   read: () => Promise<T>,
   timeout = 20_000
-): Promise<T> {
+): Promise<Exclude<T, undefined>> {
   const deadline = Date.now() + timeout;
   let last = await read();
   let since = Date.now();
@@ -274,10 +275,47 @@ export async function settled<T>(
       last = next;
       since = Date.now();
     } else if (Date.now() - since >= 1000) {
-      return next;
+      return next as Exclude<T, undefined>;
     }
     if (Date.now() > deadline) {
       throw new Error(`no settled value in ${timeout} ms: ${String(last)}`);
     }
   }
+}
+
+/**
+ * A migration step of `org/repo` sent with a credential issued to `holder`
+ * and a proof signed by `signer`. With a signer other than the holder the
+ * proof is forged, and the tenant refuses it. The credential is got first;
+ * the answer is a function that sends the step and answers the raw
+ * Response, so a test can read the meters between the two.
+ */
+export async function forgedStep(
+  dev: Dev,
+  holder: Identity,
+  signer: Identity,
+  org: string,
+  repo: string,
+  step: string
+): Promise<() => Promise<Response>> {
+  const hub = new HubClient(dev.base, holder);
+  const { tenant, handle } = await hub.resolve(org);
+  const target = { org: handle, tenant, repo };
+  const token = await hub.issue(target, await call<string>(dev, tenant, 'did'));
+  const { proof } = await new HubClient(dev.base, signer).prove(
+    target,
+    token,
+    step,
+    'read'
+  );
+  return () =>
+    fetch(`${dev.base}/api/trusted/${handle}/${repo}/migrate/${step}`, {
+      method: 'POST',
+      headers: {
+        'x-thaddeus-token': token,
+        'x-thaddeus-proof': base64url(
+          new TextEncoder().encode(JSON.stringify(proof))
+        ),
+      },
+    });
 }

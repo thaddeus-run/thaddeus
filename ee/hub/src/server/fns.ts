@@ -119,14 +119,16 @@ async function asPage<T>(
   }
 }
 
-// Runs the loader of a page that reads a repository, for whoever asks. A
-// public repository answers a visitor with no session. For anything else
-// that visitor is sent to sign in, as every page sent them before a
-// repository could be public, so a private repository and a missing one
-// look the same from outside. The shared 404 becomes the not-found page,
-// and a member whose organization left the handle gets the redirect `moved`
-// builds.
+// Runs the loader of a page that reads a repository of the organization
+// `org`, for whoever asks. A public repository answers a visitor with no
+// session. For anything else that visitor is sent to sign in, as every page
+// sent them before a repository could be public, so a private repository
+// and a missing one look the same from outside. The shared 404 becomes the
+// not-found page, and a member whose organization left the handle gets the
+// redirect `moved` builds. A signed-in reader over a transfer limit goes
+// to /limit, which names the limit and when it eases.
 async function asReader<T>(
+  org: string,
   run: (viewer: Viewer) => Promise<T>,
   moved: (handle: string) => AnyRedirect
 ): Promise<T> {
@@ -136,6 +138,20 @@ async function asReader<T>(
   } catch (error) {
     if (error instanceof OrgMoved) throw moved(error.handle);
     if (error instanceof HubError && error.status === 404) throw notFound();
+    if (
+      viewer !== null &&
+      error instanceof HubError &&
+      (error.code === 'transfer_limit' || error.code === 'user_transfer_limit')
+    ) {
+      throw redirect({
+        to: '/limit',
+        search: {
+          which: error.code === 'transfer_limit' ? 'organization' : 'user',
+          retry: error.retryAfter ?? 0,
+          org,
+        },
+      });
+    }
     // A visitor who must sign in, or who is over the request limit: signing
     // in lifts that limit too. The web API answers them 401 and 429.
     if (
@@ -163,6 +179,7 @@ export const getTreePage = createServerFn({ method: 'GET' })
   )
   .handler(async ({ data }) =>
     asReader(
+      data.org,
       async (viewer) => {
         const open = await openRepo(viewer, data.org, data.repo);
         const tree = await listTree(open, pinnedVersion(data.at));
@@ -217,6 +234,7 @@ export const getVersions = createServerFn({ method: 'GET' })
   .validator((input: { org: string; repo: string }) => input)
   .handler(async ({ data }) =>
     asReader(
+      data.org,
       async (viewer) => {
         const open = await openRepo(viewer, data.org, data.repo);
         return { public: open.public, versions: await listVersions(open) };
@@ -238,6 +256,7 @@ export const getChange = createServerFn({ method: 'GET' })
   .validator((input: { org: string; repo: string; version: string }) => input)
   .handler(async ({ data }) =>
     asReader(
+      data.org,
       async (viewer) => {
         const open = await openRepo(viewer, data.org, data.repo);
         return {
@@ -263,6 +282,7 @@ export const getWhy = createServerFn({ method: 'GET' })
   .validator((input: { org: string; repo: string; version: string }) => input)
   .handler(async ({ data }) =>
     asReader(
+      data.org,
       async (viewer) => {
         const open = await openRepo(viewer, data.org, data.repo);
         return {

@@ -13,6 +13,7 @@ import { Route as AppRouteImport } from './routes/_app'
 import { Route as OpenRouteImport } from './routes/_open'
 import { Route as SignInRouteImport } from './routes/sign-in'
 import { Route as AppIndexRouteImport } from './routes/_app/index'
+import { Route as AppLimitRouteImport } from './routes/_app/limit'
 import { Route as AppLinkRouteImport } from './routes/_app/link'
 import { Route as AppNewRouteImport } from './routes/_app/new'
 import { Route as ApiHealthRouteImport } from './routes/api/health'
@@ -66,6 +67,11 @@ const SignInRoute = SignInRouteImport.update({
 const AppIndexRoute = AppIndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppLimitRoute = AppLimitRouteImport.update({
+  id: '/limit',
+  path: '/limit',
   getParentRoute: () => AppRoute,
 } as any)
 const AppLinkRoute = AppLinkRouteImport.update({
@@ -257,6 +263,7 @@ const ApiTrustedOrgRepoMigrateStepRoute =
 export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
   '/sign-in': typeof SignInRoute
+  '/limit': typeof AppLimitRoute
   '/link': typeof AppLinkRoute
   '/new': typeof AppNewRoute
   '/api/health': typeof ApiHealthRoute
@@ -297,6 +304,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof AppIndexRoute
   '/sign-in': typeof SignInRoute
+  '/limit': typeof AppLimitRoute
   '/link': typeof AppLinkRoute
   '/new': typeof AppNewRoute
   '/api/health': typeof ApiHealthRoute
@@ -339,6 +347,7 @@ export interface FileRoutesById {
   '/_app': typeof AppRouteWithChildren
   '/_open': typeof OpenRouteWithChildren
   '/sign-in': typeof SignInRoute
+  '/_app/limit': typeof AppLimitRoute
   '/_app/link': typeof AppLinkRoute
   '/_app/new': typeof AppNewRoute
   '/api/health': typeof ApiHealthRoute
@@ -382,6 +391,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/sign-in'
+    | '/limit'
     | '/link'
     | '/new'
     | '/api/health'
@@ -422,6 +432,7 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/sign-in'
+    | '/limit'
     | '/link'
     | '/new'
     | '/api/health'
@@ -463,6 +474,7 @@ export interface FileRouteTypes {
     | '/_app'
     | '/_open'
     | '/sign-in'
+    | '/_app/limit'
     | '/_app/link'
     | '/_app/new'
     | '/api/health'
@@ -559,6 +571,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof AppIndexRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/limit': {
+      id: '/_app/limit'
+      path: '/limit'
+      fullPath: '/limit'
+      preLoaderRoute: typeof AppLimitRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/link': {
@@ -817,6 +836,7 @@ declare module '@tanstack/react-router' {
 }
 
 interface AppRouteChildren {
+  AppLimitRoute: typeof AppLimitRoute
   AppLinkRoute: typeof AppLinkRoute
   AppNewRoute: typeof AppNewRoute
   AppIndexRoute: typeof AppIndexRoute
@@ -828,6 +848,7 @@ interface AppRouteChildren {
 }
 
 const AppRouteChildren: AppRouteChildren = {
+  AppLimitRoute: AppLimitRoute,
   AppLinkRoute: AppLinkRoute,
   AppNewRoute: AppNewRoute,
   AppIndexRoute: AppIndexRoute,

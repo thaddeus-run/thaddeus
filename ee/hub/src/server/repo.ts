@@ -12,7 +12,7 @@ import {
 import { db, hubEnv } from './context';
 import { organizations, repositories } from './db/schema';
 import { HubError, notFound, signInFirst } from './errors';
-import { membershipOrMoved } from './orgs';
+import { chargeManage, membershipOrMoved } from './orgs';
 import { countPublicRead, countVisitor } from './public-limit';
 import type { User, WebSession } from './session';
 import { charge } from './usage';
@@ -600,6 +600,7 @@ export async function repoSettings(
   repo: string
 ) {
   const mine = await membershipOrMoved(handle, signedIn.user.id);
+  if (mine !== null) await chargeManage(mine.id, signedIn.user.id);
   if (mine === null || !mine.admin) throw notFound();
   const [row] = await db()
     .select()
