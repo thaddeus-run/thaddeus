@@ -117,8 +117,13 @@ the trusted service. _Avoid_: Session on its own, which no longer says whether
 the credential or the web session is meant.
 
 **User**: A person's ThadHub profile, reached by signing in. A user can belong
-to several tenants and can link several keys. _Avoid_: Member, which names one
-key in one tenant's policy; account.
+to several tenants and can link several keys. _Avoid_: Member, which names a
+user's place in one organization; account.
+
+**Member**: A user's place in one organization, with its admin flag and its
+grants. A user in two organizations is two members. _Avoid_: User, which names
+the person across organizations; policy member, which names one key's entry in a
+tenant's policy.
 
 **Organization**: The space in ThadHub that owns repositories and decides who
 may do what in them. Its handle is the first part of every repository address,
@@ -184,6 +189,20 @@ _Avoid_: Switch-over or move, which suggest the source is gone.
 **Rollback**: Withdrawing a migrated copy so the keyless source is the only copy
 again. It is possible only while no trusted history goes past what was migrated.
 _Avoid_: Revert, which names undoing a change in history.
+
+**Storage**: The bytes ThadHub holds for one organization, as stored: each
+repository's sealed content and migration records, and the organization's own
+records such as audit records and policy versions. _Avoid_: Size, which names
+the plaintext length of one file.
+
+**Transfer**: The bytes of request and response bodies that travel between
+ThadHub and a caller, on any address under one organization. _Avoid_: Bandwidth,
+which is a rate; upload, which names sending proposed operations to a remote.
+
+**Usage limit**: A ceiling on an organization's storage or transfer, or on one
+user's transfer across every organization they reach, past which ThadHub refuses
+new work. _Avoid_: Quota, which names the keyless server's per-owner ceilings;
+rate limit, which bounds requests per minute.
 
 **Performance target**: A number a build is held to, as distinct from a
 measurement, which names the environment and the run that observed it. _Avoid_:
