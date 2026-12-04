@@ -88,7 +88,9 @@ Organizations on production hold rows with no `n`. A tenant object sizes them
 itself, without a second migration:
 
 - When the object opens and its `sized` marker is missing, or any row lacks `n`,
-  it clears its totals and scans `kv` in key order from a stored cursor.
+  it clears its totals and its scan cursor and scans `kv` in key order from the
+  first key. The cursor is stored between slices, so an eviction mid-scan
+  resumes where the last slice ended.
 - One slice covers at most 5,000 rows or 200 R2 rows. An inline row's size is
   `length(v)`. An R2 row's size comes from `head` on its object.
 - A slice runs in the object's alarm, which arms itself again in one second

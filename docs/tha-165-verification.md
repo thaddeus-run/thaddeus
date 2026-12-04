@@ -787,3 +787,29 @@ Left as they are:
 - The future-dated proof was shown with the Worker's check and a real authority
   in a unit test. The gap between the two clocks on a deployed hub was not
   measured.
+
+## After CodeRabbit's review
+
+Commit `33351ca`. Three of its findings were real and are fixed, each with a
+test that failed first:
+
+| Finding                                                           | Test, from `ee/hub`                        | Before the fix                                    | After           |
+| ----------------------------------------------------------------- | ------------------------------------------ | ------------------------------------------------- | --------------- |
+| The run that finishes sizing did not copy that day's storage rows | `bun --smol test test/usage-days.test.ts`  | 5 pass, 1 fail: no rows for the day appeared      | 6 pass, 0 fail  |
+| Two linked keys with one machine label were summed into one row   | `bun --smol test test/usage-pages.test.ts` | 17 pass, 1 fail: one row, expected two            | 18 pass, 0 fail |
+| `hub:limits` took the second of two `--user` flags without a word | `bun --smol test test/limits.test.ts`      | 6 pass, 1 fail: exit 1 for the second user, not 2 | 7 pass, 0 fail  |
+
+Also rerun on `33351ca`: `machine-payer` 5 pass, `storage-sizing` 4 pass,
+`e2e/usage-check` 6 pass. `moon run root:format root:lint` exits 0 with 70
+warnings and 0 errors, and `moon run hub:typecheck --force` passes.
+
+CI ran the whole hub suite on `9b5da7b`, the commit before these: 512 tests in
+46 files, 509 pass, 2 skip, 1 fail. The failure was "a body over the limit is
+cut off while it streams in" in `trusted-routes.test.ts`, which expects under
+100 one-MiB chunks to be sent and saw 125. It has failed the same way on `main`
+and passes locally, 27 of 27 in every run on this branch.
+
+Declined, with the reason on each review thread: retrying a daily copy that
+failed, since nothing reads those tables yet and the README says a failed day is
+missing; and printing the exact transition when two operators run `hub:limits`
+at once.
