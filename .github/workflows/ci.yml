@@ -78,12 +78,22 @@ jobs:
   # ThadHub's tests start a local Cloudflare runtime through alchemy dev, a
   # Postgres from the embedded-postgres binaries and Playwright's Chromium,
   # and drive the compiled CLI, so they get a job of their own.
+  #
+  # Most test files start their own stage, one after another, which took
+  # about 20 minutes in one job. `bun test --shard` deals the files out in
+  # turn across four jobs, on the same runners as the jobs above. fail-fast
+  # is off so every shard reports, and `CI passed` fails if any shard does.
   hub:
+    name: hub (${{ matrix.shard }}/4)
     runs-on:
       ${{ (github.event_name != 'pull_request' ||
       contains(github.event.pull_request.labels.*.name, 'vouch:trusted')) &&
       'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -106,7 +116,7 @@ jobs:
       - name: Test ThadHub
         run: |
           export AGENT=1
-          moon run hub:test
+          moon run hub:test -- --shard=${{ matrix.shard }}/4
 
   # The lazythad TUI (lazythad/) is a standalone Rust crate outside the moon/bun
   # graph, so it gets its own job: format, lint, and test with the toolchain
