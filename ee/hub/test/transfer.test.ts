@@ -249,7 +249,7 @@ test('a download whose reader cancels is counted once', async () => {
 // and the stream takes one only when workerd asks for it to send. A reader
 // who closes the connection before any byte arrives is charged what workerd
 // had sent by then, never the whole file.
-test('a download closed before any byte arrives is charged far less than the file', async () => {
+test('a download closed early is charged far less than the file', async () => {
   const path = `/api/raw/${org}/app/big.txt`;
   const before = await settled(() =>
     rowOf(orgMeter(), `user:${aliceId}`, 'raw')

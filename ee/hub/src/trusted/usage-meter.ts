@@ -84,22 +84,19 @@ export class UsageMeter extends DurableObject<HubEnv> {
   // `charged` holds one row per day: the bytes received and sent that day
   // by every payer but `public` and `none`, which is what a limit counts.
   // add keeps it in step with `transfer`, so check reads at most 30 rows
-  // however many payers, keys and groups a day holds. A meter made before
-  // the table has rows and no totals; the table is filled from those rows
-  // when it is created, in the same transaction, so it never counts less.
+  // however many payers, keys and groups a day holds.
+  //
+  // The totals are built again from the rows each time the object opens. A
+  // Worker from before the totals adds rows and no totals, so after a
+  // rollback and a second deploy the table would count less than the rows
+  // hold. One GROUP BY per open costs far less than that per check.
   #openTotals(): void {
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {
-      const exists =
-        sql
-          .exec(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'charged'"
-          )
-          .toArray().length > 0;
-      if (exists) return;
       sql.exec(
-        'CREATE TABLE charged (day INTEGER PRIMARY KEY, bytes INTEGER NOT NULL) WITHOUT ROWID'
+        'CREATE TABLE IF NOT EXISTS charged (day INTEGER PRIMARY KEY, bytes INTEGER NOT NULL) WITHOUT ROWID'
       );
+      sql.exec('DELETE FROM charged');
       sql.exec(
         `INSERT INTO charged (day, bytes) SELECT day, SUM(received + sent) FROM transfer WHERE who NOT IN ${UNCHARGED} GROUP BY day`
       );
@@ -308,14 +305,14 @@ export class UsageMeter extends DurableObject<HubEnv> {
     this.ctx.abort('evicted by a test');
   }
 
-  // Test hook: drops the daily totals, as a meter made before them has
-  // none, and throws the object away, so the next call opens it again and
-  // rebuilds them from its rows. The `forgot` marker is written in the
-  // same transaction as the drop, so a test can see the drop happened.
+  // Test hook: empties the daily totals, as a Worker from before them
+  // leaves them behind, and throws the object away, so the next call opens
+  // it again and rebuilds them from its rows. The `forgot` marker is
+  // written in the same transaction, so a test can see it happened.
   async testForgetTotals(): Promise<void> {
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {
-      sql.exec('DROP TABLE charged');
+      sql.exec('DELETE FROM charged');
       sql.exec("INSERT OR REPLACE INTO meta (k, v) VALUES ('forgot', 1)");
     });
     await this.ctx.storage.sync();
