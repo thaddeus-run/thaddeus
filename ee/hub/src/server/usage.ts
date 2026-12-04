@@ -38,6 +38,10 @@ export interface Payer {
  * functions, and later calls return at once. A meter that cannot be
  * reached fails a limited request, as the sign-in limiter does.
  *
+ * A request a limit refuses is counted under `none`, like one that failed
+ * authentication. Its bytes count against no limit, so asking again while
+ * over a limit never pushes that limit further out.
+ *
  * A limited request reads its limits in one Postgres query (requestLimits)
  * and answers the organization's limits, so a caller that needs the
  * storage limit too does not read it again. Undefined when nothing was
@@ -67,6 +71,7 @@ export async function charge(
           .then((d) => ({ limit: limits.user, ...d })),
   ]);
   if (org !== null && !org.allowed) {
+    scope.payer = uncharged(payer);
     throw new HubError(
       429,
       'transfer_limit',
@@ -75,6 +80,7 @@ export async function charge(
     );
   }
   if (user !== null && !user.allowed) {
+    scope.payer = uncharged(payer);
     throw new HubError(
       429,
       'user_transfer_limit',
@@ -93,6 +99,12 @@ function whatToDo(retryAfter: number | null): string {
   return `wait ${duration(retryAfter ?? 0)} for the oldest days to leave the window, or ask for a higher limit`;
 }
 
+// The same request charged to nobody: under `none`, with no user.
+function uncharged(payer: Payer): Payer {
+  const { userId: _, ...rest } = payer;
+  return { ...rest, who: 'none' };
+}
+
 /**
  * Records the current request under `none`, with no user, once the tenant
  * object refused its credential or proof: its bytes count against no limit.
@@ -100,8 +112,7 @@ function whatToDo(retryAfter: number | null): string {
 export function unauthenticated(): void {
   const scope = usageScope();
   if (scope?.payer === undefined) return;
-  const { userId: _, ...rest } = scope.payer;
-  scope.payer = { ...rest, who: 'none' };
+  scope.payer = uncharged(scope.payer);
 }
 
 /**

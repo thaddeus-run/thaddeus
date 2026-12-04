@@ -170,11 +170,15 @@ bytes `boundedBody` read, so a chunked body with no `Content-Length` is counted
 too.
 
 On a migration step the payer is the user behind the key the credential names. A
-token is not a secret: it does nothing without its holder's key. So a request is
-recorded under `none` until the tenant object has authorized it, which proves
-the caller holds that key. A request the Worker refuses itself, such as a
-malformed body, and one the tenant refuses for its proof or credential, stay
-under `none`. An expired token names no payer.
+token is not a secret: it does nothing without its holder's key. So the Worker
+charges and limit-checks a step only after it has checked, without spending the
+nonce, that the token is this service's, live and for this organization, and
+that its subject signed the proof over this exact request. A request the Worker
+refuses before that, such as a malformed body, is recorded under `none`. So is
+one the tenant object then refuses for its proof or credential.
+
+A request a transfer limit refuses is recorded under `none` as well. Asking
+again while over a limit must not push the limit further out.
 
 A visitor's request for a repository that is not public is not counted. The hub
 answers it 401 without resolving the handle, and counting it would need that
@@ -280,7 +284,9 @@ limit's name, a large "N% left", a bar, and a chip.
   "browser".
 - An organization is named only while the user is a member of it. Any other is
   "another organization", so nobody outside an organization learns its handle
-  after a rename. No tenant ID, user ID or key DID reaches the browser.
+  after a rename. The usage data carries no tenant ID, no user ID and no key
+  DID. Every signed-in page already carries the viewer's own user ID in the
+  layout's session data, and that is unchanged.
 
 An admin sees a member's name or email and machine labels, as the members page
 already shows them.

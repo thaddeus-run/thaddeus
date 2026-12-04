@@ -365,9 +365,11 @@ settings page or `/api/orgs/…`. A member is checked against the organization's
 limit and their own, a worker key against the organization's, and a signed-in
 user reading another organization's public repository against their own only. On
 a repository page, a signed-in reader over a limit is sent to `/limit`, which
-names the limit and when it eases, not to the shared 404. If a meter cannot be
-reached, a limited request fails, as the sign-in limiter does; an exempt one
-goes ahead and the failed count is logged.
+names the limit and when it eases, not to the shared 404. A request a transfer
+limit refuses is counted under `none`, so asking again while over a limit does
+not push the limit further out. If a meter cannot be reached, a limited request
+fails, as the sign-in limiter does; an exempt one goes ahead and the failed
+count is logged.
 
 No limit blocks `thaddeus hub rollback`. The hub has no export route yet.
 Whoever adds one must leave it out of every limit, as rollback is, so an

@@ -181,6 +181,8 @@ const eases = (res: Response) =>
 
 test('a user over their limit is refused with Retry-After, and others read on', async () => {
   await setUserLimit(bobId, 1);
+  const before = await settled(() => orgMeter());
+  const mine = await userMeter(bobId);
   const res = await bob.fetch(`/api/tree/${org}/app`);
   expect(res.status).toBe(429);
   expect(await res.json<Record<string, string>>()).toEqual({
@@ -188,6 +190,17 @@ test('a user over their limit is refused with Retry-After, and others read on', 
     message: `you have reached your transfer limit of 1 byte for the last 30 days; ${eases(res)}`,
   });
   expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(0);
+  // The refused request is counted, against nobody: a refusal must not push
+  // the limit further out for the person it refused.
+  const after = await settled(() => orgMeter());
+  expect(rowsOf(after, 'none', 'read').requests).toBe(
+    rowsOf(before, 'none', 'read').requests + 1
+  );
+  expect(rowsOf(after, `user:${bobId}`, 'read')).toEqual(
+    rowsOf(before, `user:${bobId}`, 'read')
+  );
+  expect(after.used).toBe(before.used);
+  expect((await userMeter(bobId)).used).toBe(mine.used);
   const other = await alice.fetch(`/api/tree/${org}/app`);
   expect(other.status).toBe(200);
   await other.arrayBuffer();

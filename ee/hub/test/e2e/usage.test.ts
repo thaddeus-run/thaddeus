@@ -598,11 +598,11 @@ describe('THA-165 acceptance run', () => {
     expect(
       limits('--user', 'bob@hub.test', '--transfer', String(used)).code
     ).toBe(0);
-    const before = { ...bobSeen };
+    // A request a transfer limit refuses is counted under nobody, so it does
+    // not push Bob's limit further out. The test adds neither to his bytes.
+    const refusedBefore = totalOf(await report(`org|${acmeId}`), 'none');
     const res = await bob.fetch(`/api/raw/${acme}/large/files/f8.txt`);
     const body = new Uint8Array(await res.arrayBuffer());
-    bobSeen.requests += 1;
-    bobSeen.sent += body.byteLength;
     show(
       'bob over his limit',
       `${res.status} retry-after ${res.headers.get('retry-after')} ${new TextDecoder().decode(body)}`
@@ -611,15 +611,18 @@ describe('THA-165 acceptance run', () => {
     expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(0);
     expect(new TextDecoder().decode(body)).toContain('user_transfer_limit');
     const page = await bob.fetch(`/${acme}/large/tree/files/f8.txt`);
-    bobSeen.requests += 1;
-    bobSeen.sent += (await page.arrayBuffer()).byteLength;
+    await page.arrayBuffer();
     expect(page.status).toBe(307);
     expect(page.headers.get('location')).toContain('/limit?');
     expect(page.headers.get('location')).toContain('which=user');
     const aliceRead = await alice.fetch(`/api/raw/${acme}/large/files/f8.txt`);
     expect(aliceRead.status).toBe(200);
     await aliceRead.arrayBuffer();
-    expect(bobSeen.requests - before.requests).toBe(2);
+    await eventually(async () =>
+      expect(totalOf(await report(`org|${acmeId}`), 'none').requests).toBe(
+        refusedBefore.requests + 2
+      )
+    );
     expect(limits('--user', 'bob@hub.test', '--transfer', 'default').code).toBe(
       0
     );
