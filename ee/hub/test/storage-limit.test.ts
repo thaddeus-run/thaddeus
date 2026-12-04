@@ -66,7 +66,7 @@ describe('storage limit', () => {
     // The CLI prints this, then "Run the same command again to pick up
     // where it stopped.", so the message says what to do besides that.
     expect((refused as HubRefusal).message).toBe(
-      `this organization has reached its storage limit of ${formatBytes(used + 64 * 1024)}; ask for a higher limit or roll a repository back`
+      `this organization has reached its storage limit of ${formatBytes(used + 64 * 1024)}; ask for a higher limit. A rollback frees only a repository's sealed files and patches, not its evidence`
     );
     // It got past prepare and open: the limit was crossed by its own writes.
     const after = (await usageOf(org)).bytes;

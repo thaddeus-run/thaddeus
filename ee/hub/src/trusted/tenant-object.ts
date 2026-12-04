@@ -744,6 +744,9 @@ export class TenantObject extends DurableObject<HubEnv> {
    * the fixed ceiling, whatever the limit (storage_full); once the
    * organization stores `limit` bytes or more (storage_limit). A step that
    * starts under the limit finishes, so one step's writes can pass it.
+   * The refusals say what a rollback frees: it deletes a repository's
+   * sealed files, revisions and patches and keeps the evidence, which
+   * holds most of its bytes (Migrator.rollback).
    */
   async #gate(limit: number): Promise<void> {
     const backend = this.#svc().backend;
@@ -768,13 +771,13 @@ export class TenantObject extends DurableObject<HubEnv> {
     if (this.ctx.storage.sql.databaseSize >= ceiling) {
       throw new TrustedError(
         'storage_full',
-        'this organization holds as much as ThadHub can store for one organization; roll a repository back to make room'
+        "this organization holds as much as ThadHub can store for one organization. A rollback frees only a repository's sealed files and patches, not its evidence"
       );
     }
     if (usage.bytes >= limit) {
       throw new TrustedError(
         'storage_limit',
-        `this organization has reached its storage limit of ${formatBytes(limit)}; ask for a higher limit or roll a repository back`
+        `this organization has reached its storage limit of ${formatBytes(limit)}; ask for a higher limit. A rollback frees only a repository's sealed files and patches, not its evidence`
       );
     }
   }

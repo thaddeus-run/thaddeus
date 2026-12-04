@@ -421,7 +421,7 @@ describe('THA-165 acceptance run', () => {
     // crossed the limit was refused.
     expect(refused.out).toContain(`opened the migration into ${acme}/large`);
     expect(refused.err).toBe(
-      `refused: this organization has reached its storage limit of ${formatBytes(crossedAt)}; ask for a higher limit or roll a repository back (storage_limit)\n${RESUME}\n`
+      `refused: this organization has reached its storage limit of ${formatBytes(crossedAt)}; ask for a higher limit. A rollback frees only a repository's sealed files and patches, not its evidence (storage_limit)\n${RESUME}\n`
     );
     const after = (await usage(dev, acmeId)).bytes;
     show(
@@ -504,7 +504,7 @@ describe('THA-165 acceptance run', () => {
     show('migrate at the limit stderr', refused.err);
     expect(refused.code).toBe(1);
     expect(refused.err).toBe(
-      `refused: this organization has reached its storage limit of ${formatBytes(crossedAt)}; ask for a higher limit or roll a repository back (storage_limit)\n`
+      `refused: this organization has reached its storage limit of ${formatBytes(crossedAt)}; ask for a higher limit. A rollback frees only a repository's sealed files and patches, not its evidence (storage_limit)\n`
     );
     expect(refused.out).not.toContain('opened the migration');
     expect(counted(await usage(dev, acmeId))).toEqual(before);
@@ -691,13 +691,13 @@ describe('THA-165 acceptance run', () => {
     await hook(dev, `tenant/${acmeId}/ceiling?bytes=1`);
     await attempt(
       'storage_full',
-      'this organization holds as much as ThadHub can store for one organization; roll a repository back to make room'
+      "this organization holds as much as ThadHub can store for one organization. A rollback frees only a repository's sealed files and patches, not its evidence"
     );
     await hook(dev, `tenant/${acmeId}/ceiling`);
     expect(limits(acme, '--storage', '1MiB').code).toBe(0);
     await attempt(
       'storage_limit',
-      'this organization has reached its storage limit of 1 MiB; ask for a higher limit or roll a repository back'
+      "this organization has reached its storage limit of 1 MiB; ask for a higher limit. A rollback frees only a repository's sealed files and patches, not its evidence"
     );
     expect(limits(acme, '--storage', 'default').code).toBe(0);
     await agrees();
