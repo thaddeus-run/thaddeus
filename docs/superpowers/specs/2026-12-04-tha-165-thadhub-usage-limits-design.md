@@ -162,16 +162,19 @@ calls in the same request do nothing.
 | Worker key                                | `other`            | no         | organization       |
 | Settings page or organization API         | `user:<id>`        | yes        | none               |
 | Machine request that fails authentication | `none`             | no         | none               |
+| Admin's linked key on usage-check         | `user:<id>`        | yes        | none               |
 
 `worker.ts` wraps the response body in a counting stream. When the body ends, it
 adds the request to the meters with `ctx.waitUntil`. Bytes received are the
 bytes `boundedBody` read, so a chunked body with no `Content-Length` is counted
 too.
 
-On a migration step the payer is the key the credential names. The Worker checks
-the token's signature against the tenant's service DID before it trusts that
-name, and a request the tenant then refuses for its proof or credential is
-recorded under `none`.
+On a migration step the payer is the user behind the key the credential names. A
+token is not a secret: it does nothing without its holder's key. So a request is
+recorded under `none` until the tenant object has authorized it, which proves
+the caller holds that key. A request the Worker refuses itself, such as a
+malformed body, and one the tenant refuses for its proof or credential, stay
+under `none`. An expired token names no payer.
 
 A visitor's request for a repository that is not public is not counted. The hub
 answers it 401 without resolving the handle, and counting it would need that
@@ -275,6 +278,9 @@ limit's name, a large "N% left", a bar, and a chip.
 - Transfer meter against the user's limit.
 - A table by organization and a table by linked key, with the web key as
   "browser".
+- An organization is named only while the user is a member of it. Any other is
+  "another organization", so nobody outside an organization learns its handle
+  after a rename. No tenant ID, user ID or key DID reaches the browser.
 
 An admin sees a member's name or email and machine labels, as the members page
 already shows them.
