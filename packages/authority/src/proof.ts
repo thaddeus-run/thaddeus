@@ -200,6 +200,23 @@ export function proveBody(
   return signProof(key, domain, body, options);
 }
 
+/**
+ * Throws `bad_proof` unless `subject` signed this use of `token` for exactly
+ * `action`, as `authorize` checks the holder's signature. It checks the
+ * signature and nothing else: not the proof's age, not its nonce, and not
+ * whether the credential is the service's, live or unrevoked. A host calls
+ * it to learn that a caller holds a credential's key before the authority
+ * sees the request, without spending the nonce.
+ */
+export function checkActionProof(
+  subject: string,
+  token: string,
+  action: Action,
+  proof: Proof
+): void {
+  checkProofSignature(subject, ACTION_DOMAIN, actionBody(token, action), proof);
+}
+
 /** Throws `bad_proof` unless `did` signed `body` with this proof's inputs. */
 export function checkProofSignature(
   did: string,

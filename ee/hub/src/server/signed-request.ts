@@ -1,4 +1,11 @@
-import type { Proof } from '@thaddeus.run/authority';
+import {
+  type Action,
+  checkActionProof,
+  type CredentialClaims,
+  decodeCredential,
+  type Proof,
+  PROOF_SKEW_MS,
+} from '@thaddeus.run/authority';
 import { PublicIdentity, ready } from '@thaddeus.run/identity';
 
 import { HubError } from './errors';
@@ -88,6 +95,47 @@ export function signedHeaders(request: Request): {
       'the proof header is not base64url JSON'
     );
   }
+}
+
+/**
+ * The claims of a signed request's credential when its caller shows it
+ * holds the credential's key, and null otherwise. The token must be signed
+ * by `service`, be for `tenant` and be live at `now`, and its subject must
+ * have signed the proof over exactly `action`, inside the proof window.
+ *
+ * The Worker uses this to decide who pays for a request, and whether a
+ * transfer limit may refuse it, before the tenant object sees it. A token
+ * is not a secret, so it names a payer only with its key's signature. This
+ * spends no nonce and knows nothing of revocation: a replayed request or a
+ * revoked credential passes here, and the tenant object refuses it when it
+ * authorizes. Call `ready()` from @thaddeus.run/identity first.
+ */
+export function provenHolder(
+  signed: { token: string; action: Action; proof: Proof },
+  service: string,
+  tenant: string,
+  now: number = Date.now()
+): CredentialClaims | null {
+  let claims: CredentialClaims;
+  try {
+    claims = decodeCredential(signed.token, service);
+  } catch {
+    return null;
+  }
+  if (claims.tenant !== tenant) return null;
+  if (now >= claims.expiresAt || claims.issuedAt > now + PROOF_SKEW_MS) {
+    return null;
+  }
+  const at = (signed.proof as { timestamp?: unknown } | null)?.timestamp;
+  if (typeof at !== 'number' || Math.abs(now - at) > PROOF_SKEW_MS) {
+    return null;
+  }
+  try {
+    checkActionProof(claims.subject, signed.token, signed.action, signed.proof);
+  } catch {
+    return null;
+  }
+  return claims;
 }
 
 /**

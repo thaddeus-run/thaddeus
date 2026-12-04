@@ -40,7 +40,12 @@ export type {
   PolicyMember,
   TenantPolicy,
 } from './policy';
-export { proveAction, proveIssue, proveRevoke } from './proof';
+export {
+  checkActionProof,
+  proveAction,
+  proveIssue,
+  proveRevoke,
+} from './proof';
 export type {
   Action,
   HolderKey,

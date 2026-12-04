@@ -1,6 +1,5 @@
 import {
   type Action,
-  decodeCredential,
   type Grant,
   type IssueRequest,
   type Proof,
@@ -35,6 +34,7 @@ import {
 import {
   boundedBody,
   PREPARE_DOMAIN,
+  provenHolder,
   requestDigest,
   RESOLVE_DOMAIN,
   SIGNATURE_HEADER,
@@ -179,28 +179,24 @@ async function requireOrg(handle: string): Promise<Org> {
 let serviceDid: string | undefined;
 
 /**
- * Who a signed machine request is charged to: the user behind the key its
- * credential names. The token's signature is checked against the service
- * here, and its tenant against this organization, so a caller cannot charge
- * someone else by inventing a token. A token that does not verify gives
- * `none`; whether the credential is still good is the tenant object's to
- * decide, and `answer` moves a request it refuses to `none`.
+ * Who a signed migration step is charged to: the user behind the key its
+ * credential names, once the caller has shown it holds the credential's
+ * key (provenHolder): a live token of this service for this organization,
+ * and a proof its subject signed over exactly this request. A token is not
+ * a secret, so anything less gives `none`, and the request is charged to
+ * nobody and refused by no limit. Whether the credential is still good is
+ * the tenant object's to decide, and a request it refuses for its
+ * credential or proof moves to `none` too (see `answer`).
  */
-export async function payerOf(
+async function payerOf(
   orgId: string,
-  token: string
+  signed: Signed
 ): Promise<Pick<Payer, 'who' | 'userId' | 'key'>> {
   serviceDid ??= await tenantOf(hubEnv(), orgId).did();
   await ready();
-  let principal: string;
-  try {
-    const claims = decodeCredential(token, serviceDid);
-    if (claims.tenant !== orgId) return { who: 'none' };
-    principal = claims.principal;
-  } catch {
-    return { who: 'none' };
-  }
-  return payerOfKey(principal);
+  const claims = provenHolder(signed, serviceDid, orgId);
+  if (claims === null) return { who: 'none' };
+  return payerOfKey(claims.principal);
 }
 
 // The payer behind a key: the user it is linked to, or whose web key it is,
@@ -595,6 +591,58 @@ async function readProofOf(
   return { action, proof: read.proof };
 }
 
+// What a step takes from its body and query beside the signed request.
+interface StepInput {
+  readonly body: Uint8Array<ArrayBuffer>;
+  readonly consent?: string;
+  readonly latest?: HeadRecord[];
+  readonly limit?: number | undefined;
+  readonly read?: ReadProof;
+}
+
+/**
+ * Reads what `step` takes from its body and query, refusing a malformed
+ * one with 400 (or a read proof for another request with 403) here in the
+ * Worker, so the tenant object never sees it.
+ */
+async function stepInput(
+  step: string,
+  orgId: string,
+  repo: string,
+  request: Request,
+  url: URL,
+  body: Uint8Array<ArrayBuffer>
+): Promise<StepInput> {
+  switch (step) {
+    case 'open': {
+      const { consent } = decodeBody<{ consent: unknown }>(body);
+      if (typeof consent !== 'string') {
+        throw new HubError(400, 'malformed', 'open needs { consent }');
+      }
+      return { body, consent };
+    }
+    case 'cutover': {
+      const { latest } = decodeBody<{ latest: HeadRecord[] }>(body);
+      if (!Array.isArray(latest)) {
+        throw new HubError(400, 'malformed', 'the body needs latest');
+      }
+      return { body, latest };
+    }
+    case 'missing':
+      return { body, limit: limitOf(url, false) };
+    case 'verify':
+      return { body, limit: limitOf(url, true) };
+    case 'patches':
+      return {
+        body,
+        limit: limitOf(url, true),
+        read: await readProofOf(orgId, repo, request, url, body),
+      };
+    default:
+      return { body };
+  }
+}
+
 /** POST /api/trusted/:org/:repo/migrate/:step. */
 export async function migrateStep(
   handle: string,
@@ -612,123 +660,122 @@ export async function migrateStep(
   }
   const scope = STEPS[step];
   if (scope === undefined) throw new HubError(404, 'not_found', 'not found');
-  const { body, token, proof } = await orNone(orgId, 'migrate', async () => ({
-    body: await boundedBody(request, bodyLimit(step)),
-    ...signedHeaders(request),
-  }));
-  // Charged to the user behind the credential's key. The transfer limits
-  // refuse every step but rollback and status, which always go ahead.
-  const payer = await payerOf(orgId, token);
+  const url = new URL(request.url);
+  // Everything the Worker checks itself comes first: the body's size, the
+  // signed headers, and the step's body and query. Nothing has shown who
+  // sent the request yet, so one refused here is counted under `none`.
+  const { signed, input } = await orNone(orgId, 'migrate', async () => {
+    const body = await boundedBody(request, bodyLimit(step));
+    const { token, proof } = signedHeaders(request);
+    const action: Action = {
+      scope,
+      tenant: orgId,
+      repo,
+      paths: ['**'],
+      digest: await requestDigest(
+        request.method,
+        url.pathname + url.search,
+        body
+      ),
+    };
+    return {
+      signed: { token, action, proof },
+      input: await stepInput(step, orgId, repo, request, url, body),
+    };
+  });
+  // Charged to the user behind the credential's key once the caller has
+  // shown it holds that key, and under `none` otherwise, which no limit
+  // refuses: a token alone spends nobody's transfer and learns nothing of
+  // their limits. The transfer limits refuse every step but rollback and
+  // status, which always go ahead.
+  const payer = await payerOf(orgId, signed);
   await charge({
     orgId,
     ...payer,
     group: 'migrate',
     limited: payer.who !== 'none' && step !== 'rollback' && step !== 'status',
   });
-  const url = new URL(request.url);
-  const action: Action = {
-    scope,
-    tenant: orgId,
-    repo,
-    paths: ['**'],
-    digest: await requestDigest(
-      request.method,
-      url.pathname + url.search,
-      body
-    ),
-  };
-  const signed: Signed = { token, action, proof };
-  const tenant = tenantOf(hubEnv(), orgId);
   // Read from Postgres for this request, so a changed limit applies at once.
   const storage = STORING_STEPS.has(step)
     ? (await orgLimits(orgId)).storage
     : 0;
+  let outcome: Outcome<unknown>;
+  try {
+    outcome = await runStep(step, orgId, signed, input, storage);
+  } catch (error) {
+    // The tenant object gave no answer, so it authorized nothing.
+    unauthenticated();
+    throw error;
+  }
+  if (outcome.ok && step === 'cutover') {
+    await db()
+      .update(repositories)
+      .set({ cutoverAt: new Date(), withdrawnAt: null })
+      .where(and(eq(repositories.orgId, orgId), eq(repositories.name, repo)));
+  }
+  if (outcome.ok && step === 'rollback') {
+    const isRepo = and(
+      eq(repositories.orgId, orgId),
+      eq(repositories.name, repo)
+    );
+    if (outcome.value === null) {
+      // A reservation that no migration used: it goes, and any source may
+      // take the name again.
+      await db()
+        .delete(repositories)
+        .where(and(isRepo, isNull(repositories.cutoverAt)));
+    } else {
+      // A withdrawn repository is public to nobody, and stays private if
+      // its source moves it in again. The policy drops the public reader's
+      // grant the next time it is derived; until then the grant opens
+      // nothing, since the tenant serves no withdrawn repository.
+      await db()
+        .update(repositories)
+        .set({ withdrawnAt: new Date(), publicAt: null })
+        .where(isRepo);
+    }
+  }
+  return answer(outcome, org);
+}
+
+// Asks the organization's tenant object to run one step. The evidence and
+// upload bodies go as streams, which the tenant object reads itself, never
+// as one RPC value.
+async function runStep(
+  step: string,
+  orgId: string,
+  signed: Signed,
+  input: StepInput,
+  storage: number
+): Promise<Outcome<unknown>> {
+  const tenant = tenantOf(hubEnv(), orgId);
+  const { body } = input;
   switch (step) {
-    case 'open': {
-      const { consent } = decodeBody<{ consent: unknown }>(body);
-      if (typeof consent !== 'string') {
-        throw new HubError(400, 'malformed', 'open needs { consent }');
-      }
-      return answer(await tenant.migrateOpen(signed, consent, storage), org);
-    }
-    // As streams, which the tenant object reads itself, never one RPC
-    // value.
+    case 'open':
+      return tenant.migrateOpen(signed, input.consent ?? '', storage);
     case 'evidence':
-      return answer(
-        await tenant.migrateEvidence(
-          signed,
-          new Blob([body]).stream(),
-          storage
-        ),
-        org
-      );
+      return tenant.migrateEvidence(signed, new Blob([body]).stream(), storage);
     case 'upload':
-      return answer(
-        await tenant.migrateUpload(signed, new Blob([body]).stream(), storage),
-        org
-      );
+      return tenant.migrateUpload(signed, new Blob([body]).stream(), storage);
     case 'finish':
-      return answer(await tenant.migrateFinish(signed), org);
+      return tenant.migrateFinish(signed);
     case 'missing':
-      return answer(
-        await tenant.migrateMissing(signed, limitOf(url, false)),
-        org
+      return tenant.migrateMissing(signed, input.limit);
+    case 'patches':
+      return tenant.migratePatches(
+        signed,
+        input.read as ReadProof,
+        input.limit as number,
+        storage
       );
-    case 'patches': {
-      const limit = limitOf(url, true) as number;
-      const read = await readProofOf(orgId, repo, request, url, body);
-      return answer(
-        await tenant.migratePatches(signed, read, limit, storage),
-        org
-      );
-    }
     case 'verify':
-      return answer(
-        await tenant.migrateVerify(signed, limitOf(url, true) as number),
-        org
-      );
-    case 'cutover': {
-      const { latest } = decodeBody<{ latest: HeadRecord[] }>(body);
-      if (!Array.isArray(latest)) {
-        throw new HubError(400, 'malformed', 'the body needs latest');
-      }
-      const outcome = await tenant.migrateCutover(signed, latest);
-      if (outcome.ok) {
-        await db()
-          .update(repositories)
-          .set({ cutoverAt: new Date(), withdrawnAt: null })
-          .where(
-            and(eq(repositories.orgId, orgId), eq(repositories.name, repo))
-          );
-      }
-      return answer(outcome, org);
-    }
-    case 'rollback': {
-      const outcome = await tenant.migrateRollback(signed);
-      const isRepo = and(
-        eq(repositories.orgId, orgId),
-        eq(repositories.name, repo)
-      );
-      if (outcome.ok && outcome.value === null) {
-        // A reservation that no migration used: it goes, and any source may
-        // take the name again.
-        await db()
-          .delete(repositories)
-          .where(and(isRepo, isNull(repositories.cutoverAt)));
-      } else if (outcome.ok) {
-        // A withdrawn repository is public to nobody, and stays private if
-        // its source moves it in again. The policy drops the public reader's
-        // grant the next time it is derived; until then the grant opens
-        // nothing, since the tenant serves no withdrawn repository.
-        await db()
-          .update(repositories)
-          .set({ withdrawnAt: new Date(), publicAt: null })
-          .where(isRepo);
-      }
-      return answer(outcome, org);
-    }
+      return tenant.migrateVerify(signed, input.limit as number);
+    case 'cutover':
+      return tenant.migrateCutover(signed, input.latest ?? []);
+    case 'rollback':
+      return tenant.migrateRollback(signed);
     default:
-      return answer(await tenant.migrateStatus(signed), org);
+      return tenant.migrateStatus(signed);
   }
 }
 
