@@ -95,20 +95,31 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
     if (!columns.includes('n')) {
       this.#sql.exec('ALTER TABLE kv ADD COLUMN n INTEGER');
     }
-    // usage holds the totals per scope (see scopeOf); usage_meta holds
-    // markers about them, such as `sized` once every row is counted.
+    // usage holds the totals per scope (see scopeOf). usage_meta holds
+    // markers about them: `sized` once every row is counted, `cursor`, the
+    // last key the sizing scan counted while it runs, and `manual`, which a
+    // test sets to drive the scan itself (see testUnsize).
     this.#sql.exec(
       'CREATE TABLE IF NOT EXISTS usage (scope TEXT PRIMARY KEY, bytes INTEGER NOT NULL, records INTEGER NOT NULL) WITHOUT ROWID'
     );
     this.#sql.exec(
       'CREATE TABLE IF NOT EXISTS usage_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID'
     );
-    // An object with no rows has nothing to size.
-    if (this.#sql.exec('SELECT 1 FROM kv LIMIT 1').toArray().length === 0) {
-      this.#sql.exec(
-        "INSERT OR IGNORE INTO usage_meta (k, v) VALUES ('sized', '1')"
-      );
-    }
+    // The rows that still need a size, so finding one reads one index entry.
+    // It is empty once sizing is done.
+    this.#sql.exec(
+      'CREATE INDEX IF NOT EXISTS kv_unsized ON kv (k) WHERE n IS NULL'
+    );
+    this.#storage.transactionSync(() => {
+      // An object with no rows has nothing to size.
+      if (this.#sql.exec('SELECT 1 FROM kv LIMIT 1').toArray().length === 0) {
+        this.#setMeta('sized', '1');
+      }
+      if (this.#staleTotals()) {
+        this.#sql.exec('DELETE FROM usage');
+        this.#sql.exec("DELETE FROM usage_meta WHERE k IN ('sized', 'cursor')");
+      }
+    });
   }
 
   // The row and its scope's totals change in one synchronous transaction,
@@ -232,6 +243,131 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
     if (row?.r2 != null) await this.#bucket.delete(row.r2);
   }
 
+  /**
+   * Sizes one slice of the rows written before the storage count existed,
+   * in key order from where the last slice ended, and adds them to the
+   * totals. A slice covers at most `maxRows` rows and stops before the row
+   * that would need more than `maxObjects` lookups in R2. Answers true once
+   * every row is counted and `sized` is written.
+   *
+   * While the scan runs, a write to a key at or before the cursor changes
+   * the totals itself, and a write past it leaves them alone, since the scan
+   * counts that key when it gets there (see #add).
+   */
+  async sizeSlice(maxRows = 5000, maxObjects = 200): Promise<boolean> {
+    if (this.#meta('sized') !== undefined) return true;
+    const after = this.#meta('cursor') ?? '';
+    const rows = this.#sql
+      .exec<{ k: string; r2: string | null; n: number | null }>(
+        'SELECT k, r2, n FROM kv WHERE k > ? ORDER BY k LIMIT ?',
+        after,
+        maxRows
+      )
+      .toArray();
+    // The slice ends before the row that would need one R2 lookup too many.
+    const batch: typeof rows = [];
+    let objects = 0;
+    for (const row of rows) {
+      if (row.n === null && row.r2 !== null && ++objects > maxObjects) break;
+      batch.push(row);
+    }
+    // A large value's size is the length of its object in R2. A missing
+    // object counts as 0; the usage check reports such a row.
+    const heads = new Map<string, number>();
+    await Promise.all(
+      batch.map(async ({ r2, n }) => {
+        if (n === null && r2 !== null) {
+          heads.set(r2, (await this.#bucket.head(r2))?.size ?? 0);
+        }
+      })
+    );
+    const last = batch.at(-1)?.k;
+    return this.#storage.transactionSync(() => {
+      if (last !== undefined) {
+        // Read the range again: a write during the lookups above may have
+        // added, replaced or removed a key in it, and each such write left
+        // the totals alone because its key was past the cursor.
+        const range = this.#sql
+          .exec<{
+            k: string;
+            r2: string | null;
+            n: number | null;
+            len: number | null;
+          }>(
+            'SELECT k, r2, n, length(v) AS len FROM kv WHERE k > ? AND k <= ? ORDER BY k',
+            after,
+            last
+          )
+          .toArray();
+        for (const row of range) {
+          const size =
+            row.n ??
+            (row.r2 === null ? (row.len ?? 0) : (heads.get(row.r2) ?? 0));
+          if (row.n === null) {
+            this.#sql.exec('UPDATE kv SET n = ? WHERE k = ?', size, row.k);
+          }
+          this.#add(row.k, size, 1, true);
+        }
+        this.#setMeta('cursor', last);
+      }
+      // Done when no row is left past the cursor. This is read here, not
+      // from the slice above, because a write during the lookups may have
+      // added a key past the slice, which the next slice must count.
+      const left = this.#sql
+        .exec('SELECT 1 FROM kv WHERE k > ? LIMIT 1', last ?? after)
+        .toArray();
+      if (left.length > 0) return false;
+      this.#setMeta('sized', '1');
+      this.#sql.exec("DELETE FROM usage_meta WHERE k IN ('cursor', 'manual')");
+      return true;
+    });
+  }
+
+  /** Whether a test has taken over the sizing scan (see testUnsize). */
+  sizingIsManual(): boolean {
+    return this.#meta('manual') !== undefined;
+  }
+
+  /**
+   * Test hook: puts the object in the state of one written before the
+   * storage count existed: no row has a size, and there are no totals and no
+   * `sized` marker. With `manual`, the object's alarm leaves the scan alone,
+   * so a test drives it a slice at a time.
+   */
+  testUnsize(manual: boolean): void {
+    this.#storage.transactionSync(() => {
+      this.#sql.exec('UPDATE kv SET n = NULL');
+      this.#sql.exec('DELETE FROM usage');
+      this.#sql.exec('DELETE FROM usage_meta');
+      if (manual) this.#setMeta('manual', '1');
+    });
+  }
+
+  /**
+   * Test hook: writes one row as a Worker from before the storage count
+   * would, with no size and the totals left alone: `value` replaces its
+   * value when given (kept inline), else only its size is forgotten. Also
+   * ends a manual scan, so the object sizes itself once it opens again.
+   */
+  async testUnsizeOne(key: string, value?: Uint8Array): Promise<void> {
+    const old = this.#row(key);
+    this.#storage.transactionSync(() => {
+      if (value === undefined) {
+        this.#sql.exec('UPDATE kv SET n = NULL WHERE k = ?', key);
+      } else {
+        this.#sql.exec(
+          'INSERT OR REPLACE INTO kv (k, v, r2) VALUES (?, ?, NULL)',
+          key,
+          copy(value)
+        );
+      }
+      this.#sql.exec("DELETE FROM usage_meta WHERE k = 'manual'");
+    });
+    if (value !== undefined && old?.r2 != null) {
+      await this.#bucket.delete(old.r2);
+    }
+  }
+
   /** The stored bytes and records, in total and per scope. */
   usage(): StorageUsage {
     const scopes = this.#sql
@@ -295,8 +431,11 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
   }
 
   // Adds to the totals of the scope `key` belongs to. Callers run it in the
-  // transaction that changes the row.
-  #add(key: string, bytes: number, records: number): void {
+  // transaction that changes the row. While the sizing scan runs, a write
+  // to a key it has not reached adds nothing, because the scan adds that
+  // row with its size when it gets there; `scanning` is the scan itself.
+  #add(key: string, bytes: number, records: number, scanning = false): void {
+    if (!scanning && !this.#counted(key)) return;
     this.#sql.exec(
       'INSERT INTO usage (scope, bytes, records) VALUES (?, ?, ?) ON CONFLICT (scope) DO UPDATE SET bytes = bytes + excluded.bytes, records = records + excluded.records',
       scopeOf(key),
@@ -305,11 +444,50 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
     );
   }
 
+  // Whether the totals already hold `key`: every key once sizing is done,
+  // and during the scan the keys at or before its cursor. Keys are compared
+  // in SQL, in the order the scan reads them.
+  #counted(key: string): boolean {
+    if (this.#meta('sized') !== undefined) return true;
+    const cursor = this.#meta('cursor');
+    if (cursor === undefined) return false;
+    return (
+      this.#sql.exec<{ c: number }>('SELECT ? <= ? AS c', key, cursor).one()
+        .c === 1
+    );
+  }
+
+  // Whether the totals cannot be trusted: a row with no size sits where the
+  // count has already reached, anywhere once sizing is done, or at or before
+  // the cursor while it runs. Only a Worker from before the count writes
+  // such a row, after a rollback, and it left the totals alone. Sizing then
+  // starts again from the first key, so nothing is counted twice.
+  #staleTotals(): boolean {
+    const unsized = (sql: string, ...bindings: string[]) =>
+      this.#sql.exec(sql, ...bindings).toArray().length > 0;
+    if (this.#meta('sized') !== undefined) {
+      return unsized('SELECT 1 FROM kv WHERE n IS NULL LIMIT 1');
+    }
+    const cursor = this.#meta('cursor');
+    return (
+      cursor !== undefined &&
+      unsized('SELECT 1 FROM kv WHERE n IS NULL AND k <= ? LIMIT 1', cursor)
+    );
+  }
+
   // One marker from usage_meta, or undefined when it is not set.
   #meta(k: string): string | undefined {
     return this.#sql
       .exec<{ v: string }>('SELECT v FROM usage_meta WHERE k = ?', k)
       .toArray()[0]?.v;
+  }
+
+  #setMeta(k: string, v: string): void {
+    this.#sql.exec(
+      'INSERT OR REPLACE INTO usage_meta (k, v) VALUES (?, ?)',
+      k,
+      v
+    );
   }
 
   // Writes a large value to R2 first and returns its object key, so the row

@@ -27,3 +27,23 @@ export async function hook(dev: Dev, path: string): Promise<void> {
     );
   }
 }
+
+/**
+ * Runs `check` until it stops throwing, for state that an object's alarm
+ * reaches on its own, and throws its last error after `timeout` ms.
+ */
+export async function eventually(
+  check: () => Promise<void>,
+  timeout = 60_000
+): Promise<void> {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    try {
+      await check();
+      return;
+    } catch (error) {
+      if (Date.now() > deadline) throw error;
+      await Bun.sleep(250);
+    }
+  }
+}

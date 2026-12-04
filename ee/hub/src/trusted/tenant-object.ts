@@ -184,7 +184,29 @@ export class TenantObject extends DurableObject<HubEnv> {
         testHooks: env.HUB_TEST_HOOKS === '1',
       });
       this.#service = { backend, authority, custody, migrator };
+      // An organization from before the storage count sizes its rows in the
+      // alarm, a slice at a time (see alarm).
+      if (!backend.usage().sized && !backend.sizingIsManual()) {
+        await ctx.storage.setAlarm(Date.now());
+      }
     });
+  }
+
+  /**
+   * Sizes one slice of the rows written before the storage count existed,
+   * and arms itself again a second later until every row is counted. Until
+   * then the totals are too low, and the writing steps wait.
+   */
+  override async alarm(): Promise<void> {
+    // Should an alarm wake this object without its name, there is no
+    // tenant to size; the next request, which carries the name, arms the
+    // alarm again.
+    if (this.#tenant === '') return;
+    const backend = this.#svc().backend;
+    if (backend.sizingIsManual()) return;
+    if (!(await backend.sizeSlice())) {
+      await this.ctx.storage.setAlarm(Date.now() + 1000);
+    }
   }
 
   /** The service DID that signs this tenant's credentials. */
@@ -670,6 +692,33 @@ export class TenantObject extends DurableObject<HubEnv> {
   // from storage, as after Cloudflare evicts an idle object.
   async testEvict(): Promise<void> {
     this.ctx.abort('evicted by a test');
+  }
+
+  // Test hook: puts the object in the state of one written before the
+  // storage count (DurableBackend.testUnsize). Unless `manual`, the alarm
+  // sizes it again from a second from now, as when such an object opens;
+  // the delay lets a test see it unsized first.
+  async testUnsize(manual: boolean): Promise<void> {
+    this.#svc().backend.testUnsize(manual);
+    if (!manual) await this.ctx.storage.setAlarm(Date.now() + 1000);
+  }
+
+  // Test hook: one slice of the sizing scan, of at most `maxRows` rows.
+  // Answers whether sizing is done.
+  async testSizeSlice(maxRows: number): Promise<boolean> {
+    return this.#svc().backend.sizeSlice(maxRows);
+  }
+
+  // Test hook: writes one row as a Worker from before the storage count
+  // would (DurableBackend.testUnsizeOne). The hook then evicts the object in
+  // a call of its own, since an abort in this one could drop the write
+  // before it is stored, so the object opens again as after a rollback and
+  // a new deploy.
+  async testUnsizeOne(key: string, value?: string): Promise<void> {
+    await this.#svc().backend.testUnsizeOne(
+      key,
+      value === undefined ? undefined : new TextEncoder().encode(value)
+    );
   }
 
   #svc(): Service {

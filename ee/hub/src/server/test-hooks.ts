@@ -221,6 +221,27 @@ export async function testHook(
     );
     return new Response('ok');
   }
+  // The storage count's sizing scan (TenantObject.testUnsize and the two
+  // after it). `unsize-one` ends by throwing the object away, so the evict
+  // call fails by design.
+  if (area === 'tenant' && op === 'unsize' && request.method === 'POST') {
+    await object.testUnsize(url.searchParams.get('manual') === '1');
+    return new Response('ok');
+  }
+  if (area === 'tenant' && op === 'size' && request.method === 'POST') {
+    const done = await object.testSizeSlice(
+      Number(url.searchParams.get('rows') ?? '5000')
+    );
+    return Response.json({ done });
+  }
+  if (area === 'tenant' && op === 'unsize-one' && request.method === 'POST') {
+    await object.testUnsizeOne(
+      url.searchParams.get('k') ?? '',
+      url.searchParams.get('v') ?? undefined
+    );
+    await object.testEvict().catch(() => undefined);
+    return new Response('ok');
+  }
   if (area === 'tenant' && op === 'clock' && request.method === 'POST') {
     await object.testClock(Number(url.searchParams.get('ms') ?? '0'));
     return new Response('ok');
