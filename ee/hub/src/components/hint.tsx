@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { type ReactNode, useEffect, useState } from 'react';
 
 /**
  * A "?" beside a name that says what the name stands for, on hover and on
@@ -7,17 +7,45 @@ import type { ReactNode } from 'react';
  * screen reader hears them as the button's name. The cell it sits in needs
  * `relative`, so the words open under the cell and stay on a narrow screen
  * (`.hint` in styles.css).
+ *
+ * The words cover the rows under them, so Escape closes them without moving
+ * focus, and they stay closed until the pointer and focus have both left
+ * the "?" (WCAG 1.4.13).
  */
 export function Hint(props: {
   readonly name: string;
   readonly text: string;
 }): ReactNode {
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [dismissed, setDismissed] = useState(false);
+  const active = hovered || focused;
+  // Escape reaches the document wherever focus is, as a hover leaves it.
+  useEffect(() => {
+    if (!active) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setDismissed(true);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [active]);
   return (
     <button
       type="button"
       className="hint"
       data-hint={props.text}
+      data-dismissed={dismissed ? '' : undefined}
       aria-label={`What ${props.name} is: ${props.text}`}
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => {
+        setHovered(false);
+        if (!focused) setDismissed(false);
+      }}
+      onFocus={() => setFocused(true)}
+      onBlur={() => {
+        setFocused(false);
+        if (!hovered) setDismissed(false);
+      }}
     />
   );
 }
