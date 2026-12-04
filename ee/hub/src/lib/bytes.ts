@@ -41,3 +41,25 @@ export function duration(seconds: number): string {
   const rest = hours % 24;
   return rest === 0 ? `${days}d` : `${days}d ${rest}h`;
 }
+
+const UNITS = ['KiB', 'MiB', 'GiB', 'TiB'];
+
+/**
+ * A byte amount rounded for a page, such as `11.8 MiB`, `340 MiB` or
+ * `5 GiB`: one decimal below 100 of a unit, none from 100 on, and whole
+ * bytes below 1 KiB. Pages put the exact count in a `title` beside it.
+ */
+export function shortBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < UNITS.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  const text =
+    value < 100
+      ? value.toFixed(1).replace(/\.0$/, '')
+      : String(Math.round(value));
+  return `${text} ${UNITS[unit]}`;
+}

@@ -28,6 +28,7 @@ import { Route as ApiSessionsIndexRouteImport } from './routes/api/sessions/inde
 import { Route as AppOrgRepoSettingsRouteImport } from './routes/_app/$org/$repo/settings'
 import { Route as AppOrgSettingsGeneralRouteImport } from './routes/_app/$org/settings/general'
 import { Route as AppOrgSettingsMembersRouteImport } from './routes/_app/$org/settings/members'
+import { Route as AppOrgSettingsUsageRouteImport } from './routes/_app/$org/settings/usage'
 import { Route as OpenOrgRepoIndexRouteImport } from './routes/_open/$org/$repo/index'
 import { Route as ApiHubLinkApproveRouteImport } from './routes/api/hub/link/approve'
 import { Route as ApiHubLinkCompleteRouteImport } from './routes/api/hub/link/complete'
@@ -143,6 +144,11 @@ const AppOrgSettingsGeneralRoute = AppOrgSettingsGeneralRouteImport.update({
 const AppOrgSettingsMembersRoute = AppOrgSettingsMembersRouteImport.update({
   id: '/$org/settings/members',
   path: '/$org/settings/members',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppOrgSettingsUsageRoute = AppOrgSettingsUsageRouteImport.update({
+  id: '/$org/settings/usage',
+  path: '/$org/settings/usage',
   getParentRoute: () => AppRoute,
 } as any)
 const OpenOrgRepoIndexRoute = OpenOrgRepoIndexRouteImport.update({
@@ -284,6 +290,7 @@ export interface FileRoutesByFullPath {
   '/$org/$repo/settings': typeof AppOrgRepoSettingsRoute
   '/$org/settings/general': typeof AppOrgSettingsGeneralRoute
   '/$org/settings/members': typeof AppOrgSettingsMembersRoute
+  '/$org/settings/usage': typeof AppOrgSettingsUsageRoute
   '/api/hub/link/approve': typeof ApiHubLinkApproveRoute
   '/api/hub/link/complete': typeof ApiHubLinkCompleteRoute
   '/api/hub/link/start': typeof ApiHubLinkStartRoute
@@ -326,6 +333,7 @@ export interface FileRoutesByTo {
   '/$org/$repo/settings': typeof AppOrgRepoSettingsRoute
   '/$org/settings/general': typeof AppOrgSettingsGeneralRoute
   '/$org/settings/members': typeof AppOrgSettingsMembersRoute
+  '/$org/settings/usage': typeof AppOrgSettingsUsageRoute
   '/api/hub/link/approve': typeof ApiHubLinkApproveRoute
   '/api/hub/link/complete': typeof ApiHubLinkCompleteRoute
   '/api/hub/link/start': typeof ApiHubLinkStartRoute
@@ -371,6 +379,7 @@ export interface FileRoutesById {
   '/_app/$org/$repo/settings': typeof AppOrgRepoSettingsRoute
   '/_app/$org/settings/general': typeof AppOrgSettingsGeneralRoute
   '/_app/$org/settings/members': typeof AppOrgSettingsMembersRoute
+  '/_app/$org/settings/usage': typeof AppOrgSettingsUsageRoute
   '/api/hub/link/approve': typeof ApiHubLinkApproveRoute
   '/api/hub/link/complete': typeof ApiHubLinkCompleteRoute
   '/api/hub/link/start': typeof ApiHubLinkStartRoute
@@ -415,6 +424,7 @@ export interface FileRouteTypes {
     | '/$org/$repo/settings'
     | '/$org/settings/general'
     | '/$org/settings/members'
+    | '/$org/settings/usage'
     | '/api/hub/link/approve'
     | '/api/hub/link/complete'
     | '/api/hub/link/start'
@@ -457,6 +467,7 @@ export interface FileRouteTypes {
     | '/$org/$repo/settings'
     | '/$org/settings/general'
     | '/$org/settings/members'
+    | '/$org/settings/usage'
     | '/api/hub/link/approve'
     | '/api/hub/link/complete'
     | '/api/hub/link/start'
@@ -501,6 +512,7 @@ export interface FileRouteTypes {
     | '/_app/$org/$repo/settings'
     | '/_app/$org/settings/general'
     | '/_app/$org/settings/members'
+    | '/_app/$org/settings/usage'
     | '/api/hub/link/approve'
     | '/api/hub/link/complete'
     | '/api/hub/link/start'
@@ -691,6 +703,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppOrgSettingsMembersRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/$org/settings/usage': {
+      id: '/_app/$org/settings/usage'
+      path: '/$org/settings/usage'
+      fullPath: '/$org/settings/usage'
+      preLoaderRoute: typeof AppOrgSettingsUsageRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_open/$org/$repo/': {
       id: '/_open/$org/$repo/'
       path: '/$org/$repo'
@@ -865,6 +884,7 @@ interface AppRouteChildren {
   AppOrgRepoSettingsRoute: typeof AppOrgRepoSettingsRoute
   AppOrgSettingsGeneralRoute: typeof AppOrgSettingsGeneralRoute
   AppOrgSettingsMembersRoute: typeof AppOrgSettingsMembersRoute
+  AppOrgSettingsUsageRoute: typeof AppOrgSettingsUsageRoute
 }
 
 const AppRouteChildren: AppRouteChildren = {
@@ -877,6 +897,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppOrgRepoSettingsRoute: AppOrgRepoSettingsRoute,
   AppOrgSettingsGeneralRoute: AppOrgSettingsGeneralRoute,
   AppOrgSettingsMembersRoute: AppOrgSettingsMembersRoute,
+  AppOrgSettingsUsageRoute: AppOrgSettingsUsageRoute,
 }
 
 const AppRouteWithChildren = AppRoute._addFileChildren(AppRouteChildren)

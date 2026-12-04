@@ -17,7 +17,8 @@ export function AppFrame(props: {
 
   return (
     <div className="min-h-screen">
-      <header className="border-rule flex items-center gap-6 border-b px-6 py-3">
+      {/* Wraps on a narrow screen instead of making the page scroll sideways. */}
+      <header className="border-rule flex flex-wrap items-center gap-x-6 gap-y-1 border-b px-6 py-3">
         <Link to={me === null ? '/sign-in' : '/'} className="font-medium">
           ThadHub
         </Link>

@@ -43,13 +43,22 @@ function OrgSettings(): ReactNode {
     <main className="mx-auto max-w-md px-6 py-10">
       <div className="mb-6 flex items-baseline justify-between">
         <h1 className="text-lg">Organization settings</h1>
-        <Link
-          to="/$org/settings/members"
-          params={{ org }}
-          className="text-muted hover:text-ink"
-        >
-          Members
-        </Link>
+        <nav className="flex gap-4">
+          <Link
+            to="/$org/settings/members"
+            params={{ org }}
+            className="text-muted hover:text-ink"
+          >
+            Members
+          </Link>
+          <Link
+            to="/$org/settings/usage"
+            params={{ org }}
+            className="text-muted hover:text-ink"
+          >
+            Usage
+          </Link>
+        </nav>
       </div>
       <div className="mb-6 flex items-baseline gap-3">
         <span className="font-medium">{name}</span>

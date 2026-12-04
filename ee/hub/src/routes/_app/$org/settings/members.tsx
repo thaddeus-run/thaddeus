@@ -70,13 +70,22 @@ function Members(): ReactNode {
     <main className="mx-auto max-w-4xl px-6 py-10">
       <div className="mb-6 flex items-baseline justify-between">
         <h1 className="text-lg">Members of {org}</h1>
-        <Link
-          to="/$org/settings/general"
-          params={{ org }}
-          className="text-muted hover:text-ink"
-        >
-          Settings
-        </Link>
+        <nav className="flex gap-4">
+          <Link
+            to="/$org/settings/general"
+            params={{ org }}
+            className="text-muted hover:text-ink"
+          >
+            Settings
+          </Link>
+          <Link
+            to="/$org/settings/usage"
+            params={{ org }}
+            className="text-muted hover:text-ink"
+          >
+            Usage
+          </Link>
+        </nav>
       </div>
       {error !== null && <p className="text-refuse mb-4">{error}</p>}
       <ul className="mb-10 flex flex-col gap-4">

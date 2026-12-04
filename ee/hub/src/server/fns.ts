@@ -17,6 +17,7 @@ import {
   type Viewer,
 } from './repo';
 import { listWebSessions, webSession } from './session';
+import { orgUsage } from './usage-pages';
 import { loadWhy } from './why';
 
 // Server functions the pages call. Each runs in the Worker, inside the
@@ -75,6 +76,24 @@ export const getOrgSettings = createServerFn({ method: 'GET' })
       (handle) =>
         redirect({
           to: '/$org/settings/general',
+          params: { org: handle },
+          ...MOVED,
+        })
+    )
+  );
+
+/**
+ * An organization's storage, transfer and requests, for its admins; anyone
+ * else gets a 404.
+ */
+export const getOrgUsage = createServerFn({ method: 'GET' })
+  .validator((org: string) => org)
+  .handler(async ({ data: org }) =>
+    asPage(
+      (signedIn) => orgUsage(signedIn.user.id, org),
+      (handle) =>
+        redirect({
+          to: '/$org/settings/usage',
           params: { org: handle },
           ...MOVED,
         })
