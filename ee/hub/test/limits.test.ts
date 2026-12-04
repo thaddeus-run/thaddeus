@@ -53,6 +53,8 @@ describe('byte values', () => {
     expect(formatBytes(1024 ** 2)).toBe('1 MiB');
     expect(formatBytes(1536 * 1024 ** 2)).toBe('1536 MiB');
     expect(formatBytes(1000)).toBe('1000 bytes');
+    expect(formatBytes(1)).toBe('1 byte');
+    expect(formatBytes(0)).toBe('0 bytes');
   });
 });
 

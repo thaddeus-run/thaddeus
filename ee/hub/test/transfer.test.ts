@@ -185,7 +185,7 @@ test('a user over their limit is refused with Retry-After, and others read on', 
   expect(res.status).toBe(429);
   expect(await res.json<Record<string, string>>()).toEqual({
     error: 'user_transfer_limit',
-    message: `you have reached your transfer limit of 1 bytes for the last 30 days; ${eases(res)}`,
+    message: `you have reached your transfer limit of 1 byte for the last 30 days; ${eases(res)}`,
   });
   expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(0);
   const other = await alice.fetch(`/api/tree/${org}/app`);
@@ -199,7 +199,7 @@ test('an organization over its limit refuses members and still serves public rea
   expect(res.status).toBe(429);
   expect(await res.json<Record<string, string>>()).toEqual({
     error: 'transfer_limit',
-    message: `this organization has reached its transfer limit of 1 bytes for the last 30 days; ${eases(res)}`,
+    message: `this organization has reached its transfer limit of 1 byte for the last 30 days; ${eases(res)}`,
   });
   expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(0);
   const visitor = await fetch(`${dev.base}/api/raw/${org}/pub/a.txt`);

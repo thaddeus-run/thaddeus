@@ -27,7 +27,7 @@ export function parseBytes(text: string): number | null | undefined {
 export function formatBytes(bytes: number): string {
   if (bytes !== 0 && bytes % GIB === 0) return `${bytes / GIB} GiB`;
   if (bytes !== 0 && bytes % MIB === 0) return `${bytes / MIB} MiB`;
-  return `${bytes} bytes`;
+  return bytes === 1 ? '1 byte' : `${bytes} bytes`;
 }
 
 /**
