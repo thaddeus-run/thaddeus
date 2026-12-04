@@ -87,10 +87,13 @@ object gets a `usage` table with one row per scope: bytes and records.
 Organizations on production hold rows with no `n`. A tenant object sizes them
 itself, without a second migration:
 
-- When the object opens and its `sized` marker is missing, or any row lacks `n`,
-  it clears its totals and its scan cursor and scans `kv` in key order from the
-  first key. The cursor is stored between slices, so an eviction mid-scan
-  resumes where the last slice ended.
+- An object that is not sized scans `kv` in key order. The cursor is stored
+  between slices, so an eviction mid-scan resumes where the last slice ended,
+  and a scan with no cursor starts at the first key.
+- When the object opens, it clears its totals and its cursor, and so scans again
+  from the first key, in two cases: a finished count has a row with no `n`, or a
+  scan in progress has such a row at or before its cursor. Either means a Worker
+  from before the count wrote a row the totals do not cover.
 - One slice covers at most 5,000 rows or 200 R2 rows. An inline row's size is
   `length(v)`. An R2 row's size comes from `head` on its object.
 - A slice runs in the object's alarm, which arms itself again in one second

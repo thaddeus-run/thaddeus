@@ -362,18 +362,24 @@ function payerRows(
     // A member's linked key by its machine label while it is still linked
     // to them, a key of no user by its DID.
     const linked = machine.get(r.key);
+    const theirs =
+      linked !== undefined && `user:${linked.userId}` === r.who
+        ? linked
+        : undefined;
+    // A member's key that is no longer linked to them. Told by the link,
+    // not by the name: a machine may be labelled "removed key".
+    const removed =
+      row.kind === 'member' && r.key !== 'web' && theirs === undefined;
     const keyName =
       row.kind === 'other'
         ? shortDid(r.key)
         : r.key === 'web'
           ? 'browser'
-          : linked !== undefined && `user:${linked.userId}` === r.who
-            ? linked.machine
-            : 'removed key';
+          : (theirs?.machine ?? 'removed key');
     const mine = keyRows.get(r.who) ?? new Map();
     keyRows.set(r.who, mine);
     // A member's removed keys share one row; every other key has its own.
-    const identity = keyName === 'removed key' ? '' : r.key;
+    const identity = removed ? '' : r.key;
     let key = mine.get(identity);
     if (key === undefined) {
       key = { name: keyName, received: 0, sent: 0 };

@@ -140,8 +140,10 @@ function OrgUsagePage(): ReactNode {
                 <BytesCell bytes={r.received} />
                 <BytesCell bytes={r.sent} />
               </tr>
-              {r.keys.map((k) => (
-                <tr key={k.name} className="text-muted">
+              {r.keys.map((k, i) => (
+                // By position: two keys may share a name, and a row carries
+                // nothing else that tells them apart.
+                <tr key={`${i} ${k.name}`} className="text-muted">
                   <td className="py-1 pl-4 break-all">{k.name}</td>
                   <BytesCell bytes={k.received} />
                   <BytesCell bytes={k.sent} />

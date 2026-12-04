@@ -215,20 +215,22 @@ describe("an organization's usage page", () => {
     expect(bytesOf(row?.[2])).toBeGreaterThan(0);
   });
 
-  // Nothing stops a member from giving two machines one label. Each key is
-  // still its own row; the label is only its name.
+  // Nothing stops a member from giving two machines one label, or from
+  // calling a machine "removed key". Each linked key is still its own row;
+  // the label is only its name.
   test('two linked keys with the same label each have their own row', async () => {
-    const second = Identity.create();
-    const linked = await fetch(`${dev.base}/__test/link-key`, {
-      method: 'POST',
-      body: JSON.stringify({
-        userId: aliceId,
-        did: second.did,
-        machine: 'alice-laptop',
-      }),
-    });
-    expect(linked.status).toBe(200);
-    await new HubClient(dev.base, second).resolve(org);
+    const link = async (machine: string) => {
+      const key = Identity.create();
+      const linked = await fetch(`${dev.base}/__test/link-key`, {
+        method: 'POST',
+        body: JSON.stringify({ userId: aliceId, did: key.did, machine }),
+      });
+      expect(linked.status).toBe(200);
+      await new HubClient(dev.base, key).resolve(org);
+    };
+    await link('alice-laptop');
+    await link('removed key');
+    await link('removed key');
     await settled(() => meter(dev, `org|${orgId}`, 'report'));
     const rows = await tableRows(
       await page(alice, `/${org}/settings/usage`),
@@ -241,6 +243,7 @@ describe("an organization's usage page", () => {
       .slice(at + 1, next === -1 ? rows.length : next)
       .map((r) => r[0]?.text);
     expect(keys.filter((k) => k === 'alice-laptop')).toHaveLength(2);
+    expect(keys.filter((k) => k === 'removed key')).toHaveLength(2);
   });
 
   test('it counts requests per route group and says since when', async () => {
