@@ -48,6 +48,16 @@ tasks:
       cache: false
       runInCI: 'always'
 
+  # Reads or changes one organization's or one user's usage limits in the
+  # database in HUB_DB_*, e.g. `moonx hub:limits -- acme --storage 20GiB` or
+  # `moonx hub:limits -- --user ada@example.com --transfer default`. It prints
+  # each value before and after; the Worker reads them on the next request.
+  limits:
+    command: 'bun scripts/limits.ts'
+    options:
+      cache: false
+      runInCI: 'always'
+
   # Writes a migration into drizzle/ for schema changes in src/server/db.
   db-generate:
     command: 'drizzle-kit generate'

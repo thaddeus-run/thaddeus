@@ -1,7 +1,9 @@
 import type { Grant } from '@thaddeus.run/authority';
 import {
+  bigint,
   boolean,
   customType,
+  date,
   index,
   jsonb,
   pgTable,
@@ -206,6 +208,58 @@ export const retiredHandles = pgTable('retired_handle', {
     .references(() => organizations.id, { onDelete: 'cascade' }),
   retiredAt: time('retired_at').notNull().defaultNow(),
 });
+
+// One organization's usage limits. A missing row or a null column means the
+// default in src/server/limits.ts. `moonx hub:limits` writes these.
+export const organizationLimits = pgTable('organization_limit', {
+  orgId: text('org')
+    .primaryKey()
+    .references(() => organizations.id, { onDelete: 'cascade' }),
+  storageBytes: bigint('storage_bytes', { mode: 'number' }),
+  transferBytes: bigint('transfer_bytes', { mode: 'number' }),
+  updatedAt: time('updated_at').notNull().defaultNow(),
+});
+
+// One user's transfer limit, across every organization they reach.
+export const userLimits = pgTable('user_limit', {
+  userId: text('user_id')
+    .primaryKey()
+    .references(() => user.id, { onDelete: 'cascade' }),
+  transferBytes: bigint('transfer_bytes', { mode: 'number' }),
+  updatedAt: time('updated_at').notNull().defaultNow(),
+});
+
+// A day's copy of what a tenant object counted. `scope` is 'org' for the
+// organization's own records, otherwise a repository's key digest.
+export const usageStorageDays = pgTable(
+  'usage_storage_day',
+  {
+    orgId: text('org')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    day: date('day').notNull(),
+    scope: text('scope').notNull(),
+    bytes: bigint('bytes', { mode: 'number' }).notNull(),
+    records: bigint('records', { mode: 'number' }).notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.orgId, t.day, t.scope] })]
+);
+
+// A day's copy of what an organization's meter counted, per payer.
+export const usageTransferDays = pgTable(
+  'usage_transfer_day',
+  {
+    orgId: text('org')
+      .notNull()
+      .references(() => organizations.id, { onDelete: 'cascade' }),
+    day: date('day').notNull(),
+    who: text('who').notNull(),
+    received: bigint('received', { mode: 'number' }).notNull(),
+    sent: bigint('sent', { mode: 'number' }).notNull(),
+    requests: bigint('requests', { mode: 'number' }).notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.orgId, t.day, t.who] })]
+);
 
 // One `thaddeus hub login` in progress. The device code is stored only as its
 // SHA-256, and a code works once within ten minutes.
