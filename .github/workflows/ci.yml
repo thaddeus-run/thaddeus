@@ -7,9 +7,18 @@ on:
     branches: [main]
   pull_request:
 
+# Pushes to main run on Blacksmith. A pull request runs on Blacksmith only when
+# it already carries the vouch:trusted label (pr-vouch.yml), and on
+# GitHub-hosted runners otherwise, so untrusted PRs never spend Blacksmith
+# minutes. The labels are read from the event, so the first run on a new PR
+# usually lands on GitHub-hosted runners because pr-vouch.yml has not labelled
+# it yet; later pushes see the label.
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on:
+      ${{ (github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'vouch:trusted')) &&
+      'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -70,7 +79,10 @@ jobs:
   # Postgres from the embedded-postgres binaries and Playwright's Chromium,
   # and drive the compiled CLI, so they get a job of their own.
   hub:
-    runs-on: ubuntu-latest
+    runs-on:
+      ${{ (github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'vouch:trusted')) &&
+      'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -100,7 +112,10 @@ jobs:
   # graph, so it gets its own job: format, lint, and test with the toolchain
   # pinned in .prototools.
   lazythad:
-    runs-on: ubuntu-latest
+    runs-on:
+      ${{ (github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'vouch:trusted')) &&
+      'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust 1.95.0
@@ -131,7 +146,10 @@ jobs:
     name: CI passed
     if: ${{ always() }}
     needs: [check, lazythad, hub]
-    runs-on: ubuntu-latest
+    runs-on:
+      ${{ (github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'vouch:trusted')) &&
+      'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Require every job to pass

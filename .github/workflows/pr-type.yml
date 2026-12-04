@@ -20,7 +20,11 @@ permissions: {}
 jobs:
   label:
     name: Label PR type
-    runs-on: ubuntu-24.04
+    # Blacksmith only for PRs that already carry vouch:trusted (pr-vouch.yml);
+    # every other PR stays on GitHub-hosted runners.
+    runs-on:
+      ${{ contains(github.event.pull_request.labels.*.name, 'vouch:trusted') &&
+      'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     permissions:
       issues: write
       pull-requests: write
