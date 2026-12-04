@@ -218,3 +218,66 @@ export async function meter<T = TransferReport>(
   }
   return JSON.parse(await res.text()) as T;
 }
+
+/**
+ * The row of `who` in route group `group`, the first one when the payer
+ * used more than one key. Undefined when there is none.
+ */
+export async function rowOf(
+  report: TransferReport | Promise<TransferReport>,
+  who: string,
+  group: string
+): Promise<TransferRow | undefined> {
+  return (await report).rows.find((r) => r.who === who && r.group === group);
+}
+
+/** The rows of `who` in `group` summed over every key, zero when none. */
+export function rowsOf(
+  report: TransferReport,
+  who: string,
+  group: string
+): { received: number; sent: number; requests: number } {
+  const total = { received: 0, sent: 0, requests: 0 };
+  for (const r of report.rows) {
+    if (r.who !== who || r.group !== group) continue;
+    total.received += r.received;
+    total.sent += r.sent;
+    total.requests += r.requests;
+  }
+  return total;
+}
+
+// A value as text for `settled` to compare, without how far it is to
+// midnight, which moves with the clock.
+const sameText = (value: unknown): string =>
+  JSON.stringify(value, (k, v: unknown) =>
+    k === 'secondsToMidnight' ? undefined : v
+  );
+
+/**
+ * Reads `read` until it gives a defined value that stays the same for a
+ * second, and answers it. A request's bytes reach its meters only after
+ * its response ends, so a test waits for them here instead of reading the
+ * meter at once. Throws after `timeout` ms.
+ */
+export async function settled<T>(
+  read: () => Promise<T>,
+  timeout = 20_000
+): Promise<T> {
+  const deadline = Date.now() + timeout;
+  let last = await read();
+  let since = Date.now();
+  for (;;) {
+    await Bun.sleep(200);
+    const next = await read();
+    if (next === undefined || sameText(next) !== sameText(last)) {
+      last = next;
+      since = Date.now();
+    } else if (Date.now() - since >= 1000) {
+      return next;
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`no settled value in ${timeout} ms: ${String(last)}`);
+    }
+  }
+}

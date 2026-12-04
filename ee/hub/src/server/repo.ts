@@ -3,6 +3,7 @@ import type { FileFacts, Snapshot, VersionWhy } from '@thaddeus.run/migrate';
 import { and, eq, isNotNull, isNull } from 'drizzle-orm';
 
 import { type Outcome, type Signed, tenantOf } from '../trusted/client';
+import type { RouteGroup } from '../trusted/usage-meter';
 import {
   authorizePublic,
   authorizeWeb,
@@ -14,6 +15,7 @@ import { HubError, notFound, signInFirst } from './errors';
 import { membershipOrMoved } from './orgs';
 import { countPublicRead, countVisitor } from './public-limit';
 import type { User, WebSession } from './session';
+import { charge } from './usage';
 
 // Reading a migrated repository through the tenant object, for the file and
 // change pages. Every read is signed and checked by the authority against
@@ -139,25 +141,44 @@ function asPublic(
  * whether the repository is private or does not exist. Once a public
  * repository is open, a path or version it lacks is the shared 404 for them
  * as for anyone.
+ *
+ * The read is charged in route group `group` once the organization and the
+ * viewer's place in it are known (usage.ts): a member's to them, checked
+ * against the organization's transfer limit and their own; a signed-in
+ * outsider's as a public read, checked against their own limit only; a
+ * visitor's as a public read, checked against neither. A visitor's request
+ * for a repository that is not public is not counted, since that would take
+ * a lookup the 401 is answered without.
  */
 export async function openRepo(
   viewer: Viewer,
   handle: string,
-  repo: string
+  repo: string,
+  group: RouteGroup = 'read'
 ): Promise<OpenRepo> {
   if (viewer === null) {
     await countVisitor();
     const orgId = await publicRepo(handle, repo);
     if (orgId === null) throw signInFirst();
+    await charge({ orgId, who: 'public', group, limited: false });
     await countPublicRead(orgId);
     return asPublic(orgId, repo, OUTSIDER);
   }
-  const mine = await membershipOrMoved(handle, viewer.user.id);
+  const userId = viewer.user.id;
+  const mine = await membershipOrMoved(handle, userId);
   if (mine === null) {
     const orgId = await publicRepo(handle, repo);
     if (orgId === null) throw notFound();
+    await charge({ orgId, who: 'public', userId, group, limited: true });
     return asPublic(orgId, repo, OUTSIDER);
   }
+  await charge({
+    orgId: mine.id,
+    who: 'member',
+    userId,
+    group,
+    limited: true,
+  });
   const [row] = await db()
     .select()
     .from(repositories)

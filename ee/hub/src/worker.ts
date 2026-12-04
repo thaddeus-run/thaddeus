@@ -11,6 +11,7 @@ import type { HubEnv } from './env';
 import { inRequest } from './server/context';
 import { assertSameOrigin, needsSameOrigin } from './server/origin';
 import { testHook } from './server/test-hooks';
+import { settle } from './server/usage';
 
 export { RateLimiter } from './trusted/rate-limiter';
 export { TenantObject } from './trusted/tenant-object';
@@ -34,7 +35,8 @@ export default {
     const response = await inRequest(env, ctx, request, async () => {
       const hooked = await testHook(request, env);
       if (hooked !== null) return hooked;
-      return handler.fetch(request);
+      // A request that someone was charged for is counted as its body ends.
+      return settle(await handler.fetch(request));
     });
     return privateByDefault(response);
   },

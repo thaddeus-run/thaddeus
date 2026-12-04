@@ -2,6 +2,7 @@ import type { Proof } from '@thaddeus.run/authority';
 import { PublicIdentity, ready } from '@thaddeus.run/identity';
 
 import { HubError } from './errors';
+import { noteReceived } from './usage';
 
 // How a machine signs a request to the trusted routes. It never sends a
 // bearer secret: the credential token travels with a single-use proof from
@@ -106,7 +107,10 @@ export async function verifyBodySignature(
   }
 }
 
-/** Reads a request body, refusing one larger than `limit` bytes with 413. */
+/**
+ * Reads a request body, refusing one larger than `limit` bytes with 413.
+ * The bytes read, a refused body's too, count as the request's transfer.
+ */
 export async function boundedBody(
   request: Request,
   limit: number
@@ -127,12 +131,14 @@ export async function boundedBody(
       if (done) break;
       size += value.byteLength;
       if (size > limit) {
+        noteReceived(size);
         await reader.cancel();
         throw tooLarge();
       }
       chunks.push(value);
     }
   }
+  noteReceived(size);
   const body = new Uint8Array(size);
   let offset = 0;
   for (const chunk of chunks) {
