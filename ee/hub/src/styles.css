@@ -122,13 +122,24 @@ html {
    * between words. */
   word-break: normal;
   overflow-wrap: break-word;
+  cursor: text;
+  /* The words are part of the "?" to the pointer, so moving onto them keeps
+   * them open. They close a moment after the pointer leaves, so the few
+   * pixels between the "?" and the words do not close them on the way. */
   visibility: hidden;
-  pointer-events: none;
+  transition: visibility 0s linear 120ms;
 }
 
 .hint:hover::after,
 .hint:focus::after {
   visibility: visible;
+  transition-delay: 0s;
+}
+
+/* Escape closed them (components/hint.tsx). */
+.hint[data-dismissed]::after {
+  visibility: hidden;
+  transition: none;
 }
 
 /* The card a trust mark opens (components/trust.tsx). A popover is fixed
