@@ -88,7 +88,8 @@ export interface BackendProbe {
     | 'find'
     | 'objects'
     | 'watchReads'
-    | 'reads';
+    | 'reads'
+    | 'indexes';
   readonly key?: string;
   readonly value?: string;
   readonly fill?: { readonly size: number; readonly seed: number };
@@ -1028,6 +1029,14 @@ export class TenantObject extends DurableObject<HubEnv> {
         });
         return { r2: row?.r2 ?? null, r2Objects: objects.objects.length };
       }
+      // The names of the kv table's indexes.
+      case 'indexes':
+        return this.ctx.storage.sql
+          .exec<{ name: string }>(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'kv' ORDER BY name"
+          )
+          .toArray()
+          .map((r) => r.name);
       case 'find':
         return this.#find(
           (probe.needles ?? []).map((n) =>

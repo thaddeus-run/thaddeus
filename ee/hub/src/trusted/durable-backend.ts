@@ -101,6 +101,9 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
   // The key of every `get` since `watchReads`, for the /__test/backend
   // hook; undefined, and nothing noted, unless a test is watching.
   #reads: string[] | undefined;
+  // Whether this instance has made sure the kv_r2 index exists (see
+  // checkBucket).
+  #r2Index = false;
 
   constructor(storage: DurableObjectStorage, bucket: R2Bucket, tenant: string) {
     this.#storage = storage;
@@ -142,11 +145,6 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
     // It is empty once sizing is done.
     this.#sql.exec(
       'CREATE INDEX IF NOT EXISTS kv_unsized ON kv (k) WHERE n IS NULL'
-    );
-    // The row that points at an R2 object, so the storage check finds the
-    // objects no row points at without reading the whole table per object.
-    this.#sql.exec(
-      'CREATE INDEX IF NOT EXISTS kv_r2 ON kv (r2) WHERE r2 IS NOT NULL'
     );
     this.#storage.transactionSync(() => {
       // An object with no rows has nothing to size.
@@ -433,6 +431,17 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
    * while a write is under way. Reads at most CHECK_OBJECTS objects.
    */
   async checkBucket(cursor: string | null): Promise<BucketCheck> {
+    // The index from an R2 object's name to its row, so finding the objects
+    // no row points at reads one index entry per object instead of the
+    // whole table. Only this check uses it, so it is made the first time
+    // the check runs, not in the constructor, where every organization's
+    // object would build it in its first request after a deploy.
+    if (!this.#r2Index) {
+      this.#sql.exec(
+        'CREATE INDEX IF NOT EXISTS kv_r2 ON kv (r2) WHERE r2 IS NOT NULL'
+      );
+      this.#r2Index = true;
+    }
     const listed = await this.#bucket.list({
       prefix: `${this.#tenant}/`,
       limit: CHECK_OBJECTS,

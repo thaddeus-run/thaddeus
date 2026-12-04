@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 
 import { type Dev, startDev } from './support/dev';
-import { b64, probe as probeIn } from './support/trusted';
+import { b64, call, probe as probeIn } from './support/trusted';
 
 // The backend runs inside a TenantObject, so every operation goes through the
 // /__test/backend hook and executes in workerd against Durable Object SQLite
@@ -199,4 +199,19 @@ describe('DurableBackend', () => {
       })
     ).toMatchObject({ status: 'replayed' });
   }, 300_000);
+});
+
+// The index from an R2 object's name to its row serves only the storage
+// check's bucket phase, so an object does not build it when it opens, which
+// would run in every organization's first request after a deploy.
+test('the R2 index is made by the first bucket check, not when an object opens', async () => {
+  const other = `t${crypto.randomUUID().slice(0, 8)}`;
+  await probeIn(dev, other, {
+    op: 'put',
+    key: 'k/large',
+    fill: { size: 40_000, seed: 3 },
+  });
+  expect(await probeIn(dev, other, { op: 'indexes' })).not.toContain('kv_r2');
+  await call(dev, other, 'storageCheck', { phase: 'bucket', cursor: null });
+  expect(await probeIn(dev, other, { op: 'indexes' })).toContain('kv_r2');
 });
