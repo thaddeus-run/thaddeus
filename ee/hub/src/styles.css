@@ -75,6 +75,62 @@ html {
   animation: appear 200ms ease-out 150ms both;
 }
 
+/* The "?" beside a name (components/hint.tsx), and the words it opens under
+ * the cell it sits in, at most as wide as the screen leaves. */
+.hint {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.15rem;
+  height: 1.15rem;
+  margin-left: 0.5rem;
+  border: 1px solid var(--rule);
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1;
+  vertical-align: 0.1em;
+  cursor: help;
+}
+
+.hint::before {
+  content: '?';
+}
+
+.hint:hover,
+.hint:focus-visible {
+  border-color: var(--muted);
+  color: var(--ink);
+}
+
+.hint::after {
+  content: attr(data-hint);
+  position: absolute;
+  top: calc(100% - 0.25rem);
+  left: 0;
+  z-index: 10;
+  width: max-content;
+  max-width: min(22rem, calc(100vw - 3rem));
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--rule);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 0.857rem;
+  line-height: 1.5;
+  text-align: left;
+  white-space: normal;
+  /* The name cell may break a long name anywhere; the words here break
+   * between words. */
+  word-break: normal;
+  overflow-wrap: break-word;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.hint:hover::after,
+.hint:focus::after {
+  visibility: visible;
+}
+
 /* The card a trust mark opens (components/trust.tsx). A popover is fixed
  * in place, so a card taller than the screen scrolls inside itself. On a
  * narrow screen it opens in the middle, as the browser places a popover;

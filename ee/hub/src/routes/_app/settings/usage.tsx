@@ -1,8 +1,15 @@
 import { createFileRoute } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
 
-import { BytesCell, Meter, utcDay } from '@/components/usage-meter';
+import { Hint } from '@/components/hint';
+import {
+  BytesCell,
+  Meter,
+  UsageColumns,
+  utcDay,
+} from '@/components/usage-meter';
 import { getMyUsage } from '@/server/fns';
+import type { MyRow } from '@/server/usage-pages';
 
 // The signed-in user's own transfer (spec section 7): one meter against
 // their limit, which covers everything they transfer in every organization,
@@ -43,31 +50,48 @@ function MyUsagePage(): ReactNode {
             first="Organization"
             rows={byOrganization}
           />
-          <MyTable label="Transfer by key" first="Key" rows={byKey} />
+          <MyTable
+            label="Transfer by key"
+            first="Key"
+            hint="Where your transfer came from: the browser, or each machine you linked with thaddeus hub login. The same bytes as the table above, split by key instead of by organization."
+            rows={byKey}
+          />
         </>
       )}
     </main>
   );
 }
 
+// What the "?" of a row says. An organization the user belongs to needs
+// none: it is named by its handle.
+const ROW_HINTS: Partial<Record<MyRow['kind'], string>> = {
+  another:
+    'Organizations you are not a member of, such as one whose public repository you read.',
+  browser: 'What you transferred while signed in to ThadHub in a browser.',
+  machine:
+    'What the CLI or an agent transferred with the key you linked on this machine, under the name it was linked with.',
+  removed: 'Keys you have unlinked since.',
+};
+
 // One of the two tables: a row per organization or per key, with what the
-// user uploaded and downloaded through it.
+// user uploaded and downloaded through it. Both share their columns, so
+// their numbers line up.
 function MyTable(props: {
   readonly label: string;
   readonly first: string;
-  readonly rows: readonly {
-    id: string;
-    name: string;
-    received: number;
-    sent: number;
-  }[];
+  readonly hint?: string;
+  readonly rows: readonly MyRow[];
 }): ReactNode {
   return (
-    <table aria-label={props.label} className="mb-10 w-full">
+    <table aria-label={props.label} className="mb-10 w-full table-fixed">
+      <UsageColumns />
       <thead className="text-muted">
         <tr className="border-rule border-b">
-          <th scope="col" className="py-2 text-left font-normal">
+          <th scope="col" className="relative py-2 text-left font-normal">
             {props.first}
+            {props.hint !== undefined && (
+              <Hint name={props.first} text={props.hint} />
+            )}
           </th>
           <th scope="col" className="py-2 pl-3 text-right font-normal">
             Uploaded
@@ -80,8 +104,14 @@ function MyTable(props: {
       <tbody className="divide-rule-soft divide-y">
         {props.rows.map((r) => (
           <tr key={r.id}>
-            <th scope="row" className="py-2 text-left font-normal break-all">
+            <th
+              scope="row"
+              className="relative py-2 text-left font-normal wrap-anywhere"
+            >
               {r.name}
+              {ROW_HINTS[r.kind] !== undefined && (
+                <Hint name={r.name} text={ROW_HINTS[r.kind] ?? ''} />
+              )}
             </th>
             <BytesCell bytes={r.received} />
             <BytesCell bytes={r.sent} />
