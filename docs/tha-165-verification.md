@@ -720,3 +720,30 @@ All from the repository root with `AGENT=1`, at `3d258c1`:
   a test object with one row in R2.
 - The serialized loader data of the two usage pages on a production build. The
   tests read the HTML `alchemy dev` serves.
+
+## After the fixes: a refused request counts against nobody
+
+Commit `eb1bbf5`, on the same machine. Before it, a request that a transfer
+limit refused was recorded against the member it refused. Asking again while
+over a limit then pushed the limit further out.
+
+| Command, from `ee/hub`                       | Before the fix                                        | After           |
+| -------------------------------------------- | ----------------------------------------------------- | --------------- |
+| `bun --smol test test/transfer.test.ts`      | 17 pass, 1 fail: `none` requests stayed 0, expected 1 | 18 pass, 0 fail |
+| `bun --smol test test/e2e/usage.test.ts`     | not run                                               | 12 pass, 0 fail |
+| `bun --smol test test/machine-payer.test.ts` | not run                                               | 4 pass, 0 fail  |
+| `bun --smol test test/usage-pages.test.ts`   | not run                                               | 17 pass, 0 fail |
+
+The acceptance test first failed 5 of its 12 tests after the fix. It had added
+the second member's two refused requests to the bytes it expected on his row: 8
+requests and 112,014 bytes expected, 6 requests and 111,817 bytes counted. The
+test now leaves refused requests out of his total and checks that the
+organization's `none` row grew by 2 requests.
+
+This changes one note under "Not exercised after the review". A replayed step
+whose holder is over a limit still gets the holder's 429, but its bytes now go
+to `none`, not to the holder. No test sends a replay.
+
+`moon run root:format root:lint` exits 0 with 70 warnings and 0 errors, and
+`moonx hub:typecheck` passes. The whole hub suite was not run again on this
+commit; the four files above are the ones that exercise a transfer refusal.
