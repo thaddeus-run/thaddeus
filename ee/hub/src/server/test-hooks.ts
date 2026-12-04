@@ -242,6 +242,13 @@ export async function testHook(
     await object.testEvict().catch(() => undefined);
     return new Response('ok');
   }
+  // Sets the fixed storage ceiling to `bytes`, or back to STORAGE_CEILING
+  // without it.
+  if (area === 'tenant' && op === 'ceiling' && request.method === 'POST') {
+    const bytes = url.searchParams.get('bytes');
+    await object.testCeiling(bytes === null ? null : Number(bytes));
+    return new Response('ok');
+  }
   if (area === 'tenant' && op === 'clock' && request.method === 'POST') {
     await object.testClock(Number(url.searchParams.get('ms') ?? '0'));
     return new Response('ok');

@@ -19,6 +19,7 @@ import type { ReadProof } from '../trusted/tenant-object';
 import { db, hubEnv } from './context';
 import { linkedKeys, members, repositories } from './db/schema';
 import { errorResponse, HubError, logUnexpected } from './errors';
+import { orgLimits } from './limits';
 import {
   findOrg,
   membership,
@@ -75,9 +76,18 @@ const RETIRED_BODY_LIMIT = 64 * 1024 * 1024;
 export const CLI_TOO_OLD =
   'This hub needs a newer thaddeus to migrate: the latest nightly, or 0.1.13-alpha or newer. Update thaddeus and run the command again.';
 
+// The steps that store a repository's data, which the storage limit and the
+// fixed ceiling refuse. Every other step, rollback and status among them,
+// goes ahead at any size.
+const STORING_STEPS = new Set(['open', 'evidence', 'upload', 'patches']);
+// Seconds a machine waits before it tries a write again while the tenant
+// object sizes the rows it held before the storage count.
+const SIZING_RETRY_AFTER = 5;
+
 // How a refusal from the tenant answers a machine.
 function statusFor(code: string): number {
   if (code === 'too_large') return 413;
+  if (code === 'usage_sizing') return 503;
   if (['not_in_evidence', 'unknown_tenant'].includes(code)) return 404;
   if (['wrong_state', 'conflict', 'stale_head', 'exists'].includes(code))
     return 409;
@@ -98,7 +108,8 @@ function answer<T>(outcome: Outcome<T>, org: Org, status = 200): Response {
       new HubError(
         statusFor(outcome.code),
         outcome.code,
-        withHandles(outcome.message, [org])
+        withHandles(outcome.message, [org]),
+        outcome.code === 'usage_sizing' ? SIZING_RETRY_AFTER : undefined
       )
     );
   }
@@ -416,7 +427,7 @@ export async function migrateStep(
   const org = await requireOrg(handle);
   const orgId = org.id;
   if (!REPO.test(repo)) throw new HubError(404, 'not_found', 'not found');
-  if (step === 'prepare') return prepare(handle, orgId, repo, request);
+  if (step === 'prepare') return prepare(handle, org, repo, request);
   if (RETIRED_STEPS.has(step)) return cliTooOld(request);
   const scope = STEPS[step];
   if (scope === undefined) throw new HubError(404, 'not_found', 'not found');
@@ -436,24 +447,32 @@ export async function migrateStep(
   };
   const signed: Signed = { token, action, proof };
   const tenant = tenantOf(hubEnv(), orgId);
+  // Read from Postgres for this request, so a changed limit applies at once.
+  const storage = STORING_STEPS.has(step)
+    ? (await orgLimits(orgId)).storage
+    : 0;
   switch (step) {
     case 'open': {
       const { consent } = decodeBody<{ consent: unknown }>(body);
       if (typeof consent !== 'string') {
         throw new HubError(400, 'malformed', 'open needs { consent }');
       }
-      return answer(await tenant.migrateOpen(signed, consent), org);
+      return answer(await tenant.migrateOpen(signed, consent, storage), org);
     }
     // As streams, which the tenant object reads itself, never one RPC
     // value.
     case 'evidence':
       return answer(
-        await tenant.migrateEvidence(signed, new Blob([body]).stream()),
+        await tenant.migrateEvidence(
+          signed,
+          new Blob([body]).stream(),
+          storage
+        ),
         org
       );
     case 'upload':
       return answer(
-        await tenant.migrateUpload(signed, new Blob([body]).stream()),
+        await tenant.migrateUpload(signed, new Blob([body]).stream(), storage),
         org
       );
     case 'finish':
@@ -466,7 +485,10 @@ export async function migrateStep(
     case 'patches': {
       const limit = limitOf(url, true) as number;
       const read = await readProofOf(orgId, repo, request, url, body);
-      return answer(await tenant.migratePatches(signed, read, limit), org);
+      return answer(
+        await tenant.migratePatches(signed, read, limit, storage),
+        org
+      );
     }
     case 'verify':
       return answer(
@@ -531,14 +553,15 @@ interface PrepareBody extends SignedBody {
  * all five scopes over every path, so the credential the machine asks for
  * next fits the tenant policy, and the repository is recorded with its
  * source. Answers with the service DID the consent must name. The body names
- * the organization by `handle`, and by `orgId`, its tenant ID, in `tenant`.
+ * the organization by `handle`, and by `org.id`, its tenant ID, in `tenant`.
  */
 async function prepare(
   handle: string,
-  orgId: string,
+  org: Org,
   repo: string,
   request: Request
 ): Promise<Response> {
+  const orgId = org.id;
   const { body, userId } = await fromLinkedKey<PrepareBody>(
     handle,
     request,
@@ -593,6 +616,12 @@ async function prepare(
       `${handle}/${repo} is already in ThadHub`
     );
   }
+  // Nothing is reserved for an organization at its storage limit, at the
+  // fixed ceiling, or whose stored rows are still being sized.
+  const gate = await tenantOf(hubEnv(), orgId).storageGate(
+    (await orgLimits(orgId)).storage
+  );
+  if (!gate.ok) return answer(gate, org);
   // Records the repository and its source in one statement. An existing row
   // is taken over only by its own source, when it was withdrawn or is an
   // import still in progress: the tenant keeps a withdrawn repository's
