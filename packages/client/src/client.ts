@@ -64,7 +64,12 @@ import {
   type Store,
 } from '@thaddeus.run/store';
 
-import { bundleFor } from './bundle';
+import { bundleFor, encodeUnits, pushUnits } from './bundle';
+
+// The most bytes one push request carries. Half the server's 16 MiB default
+// body cap, so a batch fits with room to spare and the server never holds
+// more than this much of a push in memory at once.
+const PUSH_BATCH_BYTES = 8 * 1024 * 1024;
 import { reachablePids } from './share';
 
 export interface PushResult {
@@ -882,6 +887,12 @@ export class Client {
 
   // Upload the ops/objects/caps reachable from `heads`. Idempotent — the server
   // re-ingest of existing content is a no-op.
+  //
+  // A server caps each request body (16 MiB by default) and does not say its
+  // cap up front, so the push goes out in batches of at most PUSH_BATCH_BYTES.
+  // A 413 shrinks the batches: to the cap the server reports, or to half the
+  // refused batch when the 413 has no body (Bun's own answer above the cap).
+  // A single file the server still refuses ends the push with its path.
   async push(
     name: string,
     repo: Repo,
@@ -889,13 +900,75 @@ export class Client {
     provenance: readonly Provenance[] = [],
     symops: readonly SymbolOp[] = []
   ): Promise<PushResult> {
-    const { ops, objects, caps } = bundleFor(repo, heads);
-    const res = await this.#signed(
-      'POST',
-      `/repos/${encodeURIComponent(name)}/push`,
-      encodeBundle(ops, objects, caps, provenance, [], symops)
-    );
-    return (await this.#ok(res)) as PushResult;
+    const units = pushUnits(bundleFor(repo, heads), provenance, symops);
+    const total: PushResult = {
+      accepted: {
+        objects: 0,
+        ops: 0,
+        caps: 0,
+        prov: 0,
+        veto: 0,
+        symop: 0,
+        pending: 0,
+      },
+      rejected: [],
+    };
+    let maxBytes = PUSH_BATCH_BYTES;
+    let next = 0;
+    // An empty push still makes one request, so auth and missing-repo errors
+    // surface exactly as they did before batching.
+    do {
+      let count = 0;
+      let bytes = 0;
+      while (
+        next + count < units.length &&
+        (count === 0 || bytes + units[next + count].bytes <= maxBytes)
+      ) {
+        bytes += units[next + count].bytes;
+        count += 1;
+      }
+      const batch = units.slice(next, next + count);
+      try {
+        const res = await this.#signed(
+          'POST',
+          `/repos/${encodeURIComponent(name)}/push`,
+          encodeUnits(batch)
+        );
+        const outcome = (await this.#ok(res)) as PushResult;
+        for (const key of Object.keys(total.accepted) as Array<
+          keyof PushResult['accepted']
+        >) {
+          total.accepted[key] += outcome.accepted?.[key] ?? 0;
+        }
+        total.rejected.push(...(outcome.rejected ?? []));
+        next += count;
+      } catch (error) {
+        if (!(error instanceof ClientResponseError) || error.status !== 413) {
+          throw error;
+        }
+        const limit = error.details.maxBytes;
+        const reported =
+          typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0
+            ? limit
+            : undefined;
+        if (count <= 1) {
+          throw new ClientResponseError(
+            `${batch[0]?.label ?? 'the push'} is too large to push: ${
+              reported === undefined
+                ? 'the server refused it even on its own'
+                : `the server accepts at most ${reported} bytes per request`
+            }`,
+            413,
+            error.details
+          );
+        }
+        maxBytes =
+          reported !== undefined && reported < bytes
+            ? reported
+            : Math.floor(bytes / 2);
+      }
+    } while (next < units.length);
+    return total;
   }
 
   // Schedule a committed object's content key for public release. The key is
