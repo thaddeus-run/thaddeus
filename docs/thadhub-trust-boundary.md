@@ -109,7 +109,8 @@ The usage pages follow the same rule. `/settings/usage` lists a user's transfer
 under an organization's handle only while they are a member of it. An
 organization whose public repository they read, or one they left, is "another
 organization". The data either usage page sends to the browser holds no tenant
-ID, user ID or key DID.
+ID, user ID or key DID. A key that belongs to no user is named on the
+organization's page cut to its start and end, as the keys page names a key.
 
 The handle in an address only finds the organization in Postgres, so an admin
 can rename it with `POST /api/orgs/:org/rename` and nothing the tenant object

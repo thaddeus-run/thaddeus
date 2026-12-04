@@ -493,3 +493,230 @@ All from the repository root with `AGENT=1`:
 - Anything on a deployed stage, including the deploy of `0004_usage`, the new
   `UsageMeter` class, and a rollback of the Worker past it.
 - The three default limits against real usage.
+
+## After the review
+
+A code review of the branch at `27e70b1` found a way for a credential token
+alone to spend transfer, IDs in the usage pages' data, and per-request costs.
+These commits answer it:
+
+| Commit    | Change                                                                                  |
+| --------- | --------------------------------------------------------------------------------------- |
+| `cea9e33` | A migration step is charged only to a caller who holds the credential's key             |
+| `0ee7ba7` | `/settings/usage` names only the user's own organizations; no IDs in either page's data |
+| `1b19718` | One Postgres query for a request's limits, reused by the storing steps                  |
+| `7abdffa` | A daily total in each usage meter, so a limit check reads at most 30 rows               |
+| `bba3ad4` | The counting stream reads a chunk only when workerd asks for one                        |
+| `a9a2d5a` | The `kv_r2` index is made by the first bucket check, not when an object opens           |
+| `0bc4a93` | The cancelled-download test is named for what it checks                                 |
+| `b251c3a` | The storage refusals say what a rollback frees                                          |
+| `bd1aac8` | One byte prints as "1 byte"                                                             |
+| `3d258c1` | README and trust boundary updated, and the storage refusals above requoted              |
+
+The last commit that changes code is `bd1aac8`. `3d258c1` changes only docs, and
+the commit after it adds this section. Everything below ran on the same host as
+above.
+
+### Each fix, before and after
+
+Each new test that can show a fix was run on the code before it and failed, then
+on the fix and passed. Commands from `ee/hub` with `bun --smol test <file>`, or
+from `packages/authority` with `bun test <file>`.
+
+- **A token alone spent transfer** (`cea9e33`). `test/machine-payer.test.ts`,
+  run on `27e70b1` with only the test added: 1 pass, 3 fail. With Alice's token
+  and a proof signed by a stranger's key, four requests the Worker refused
+  (`open` and `cutover` with a megabyte of bytes that are not a store record,
+  `verify` without a limit, `patches` without a read proof) grew Alice's rows,
+  and the test failed on the check that they stay as they were. An expired token
+  with a proof by her real key and 256 KiB of the same bytes on `open` added 1
+  request and 262,144 received bytes to her row in the organization's meter and
+  to her own meter (2,101,973 to 2,364,117 in each). With her limit at 1 byte,
+  the forged proof and the expired token both got `429 user_transfer_limit`
+  instead of the tenant's `403 bad_proof` and `403 expired`. On the fix: 4 pass,
+  0 fail. Alice's rows do not move, the requests land under `none`, the answers
+  are the same over the limit and under it, and a step signed by her own key is
+  still charged to her and still refused at her limit.
+  `test/signed-request.test.ts` checks `provenHolder` against a real
+  `Authority`: 8 pass. `packages/authority/test/action-proof.test.ts` checks the
+  new `checkActionProof` export: 4 pass. Before the fix neither file loaded,
+  since neither export existed.
+- **IDs and other organizations on the usage pages** (`0ee7ba7`).
+  `test/usage-pages.test.ts` before the fix: 12 pass, 5 fail. The serialized
+  loader data on `/settings/usage` held `org:<tenant ID>` and the linked key's
+  DID as row ids, and the organization's page held `user:<id>` for each member
+  and the removed member. An outsider who had read a public repository, and a
+  member who had left, saw the organization's handle, the new one after a
+  rename. On the fix: 17 pass, 0 fail. Every signed-in page also carries the
+  viewer's own user ID in the `_app` layout's `me` object, which is not the
+  usage loaders' data; the tests take out that one field before they search the
+  page.
+- **One query for a request's limits** (`1b19718`). No test can see a query
+  count, so it was measured; see "What a request costs".
+- **A daily total in each meter** (`7abdffa`). `test/usage-meter.test.ts` with
+  the meter as it was before the fix: 6 pass, 2 fail. On the fix: 8 pass. One
+  test checks the totals against the rows over three days, with public and
+  failed requests left out, and that the alarm deletes a day older than the
+  window from both tables. The other drops the totals table, as a meter from
+  before it has none, and checks that the meter rebuilds the same totals when it
+  opens again.
+- **A chunk counted before anyone asked** (`bba3ad4`). Confirmed, but much
+  smaller than the review supposed. On a local stage the raw route's 4 MiB file
+  reaches the counting stream in 4 KiB chunks, not as one. A raw socket that
+  sent `GET /api/raw/…/big.txt` and closed after 50 or 300 ms without reading
+  was charged 12,288 bytes with the old stream, in two runs. With a high-water
+  mark of 0 the same request was charged 8,192 bytes, in two runs. A request
+  closed at once was not counted at all in either version, and in one of the two
+  runs with the fix neither was the one closed after 50 ms. HEAD is answered by
+  the GET handler, 200 with `content-length: 4194304`, and was counted with 0
+  bytes sent before and after. `test/settle.test.ts` checks the stream reads
+  nothing from a body until it is read: it failed on the old stream, 1 chunk
+  pulled with nobody reading, and passes on the fix. `test/transfer.test.ts`
+  adds the raw-socket download and the HEAD request and passed 18 of 18, with
+  the streamed change part closed partway among them.
+- **The `kv_r2` index** (`a9a2d5a`). `test/durable-backend.test.ts` reads the kv
+  table's indexes through a new `indexes` backend probe. Before the fix: 8 pass,
+  1 fail, `kv_r2` present right after the object opened. On the fix: 9 pass.
+- **The cancelled-download test's name** (`0bc4a93`). Renamed; the file passed
+  18 of 18.
+- **What a rollback frees** (`b251c3a`). `test/storage-limit.test.ts` asserting
+  the new text, on the old code: 5 pass, 1 fail. On the fix: 6 pass.
+  `test/e2e/usage.test.ts`, which asserts both storage refusals as the compiled
+  CLI prints them: 12 pass.
+- **"1 byte"** (`bd1aac8`). The `byte values` tests in `test/limits.test.ts`
+  before the fix: 1 pass, 1 fail, `formatBytes(1)` gave "1 bytes". On the fix: 2
+  pass; the whole file 6 pass, and `test/transfer.test.ts`, whose refusals name
+  a limit of 1 byte, 18 pass.
+
+### What a request costs
+
+A temporary patch, not committed, logged every Postgres query and every Durable
+Object call per request in the Worker, and a script read the log after a
+member's file page and after a whole migration of a second repository. It ran on
+`0ee7ba7`, before the two cost fixes, and on `bd1aac8`. Every request used one
+Postgres connection in both.
+
+| Request                                 | Postgres queries, before | after | Durable Object calls, before | after |
+| --------------------------------------- | -----------------------: | ----: | ---------------------------: | ----: |
+| A member's file page, warm              |                       14 |    13 |                            7 |     7 |
+| A member's file page, first             |                       15 |    14 |                            9 |     9 |
+| `prepare`                               |                       21 |    19 |                           11 |    11 |
+| `open`, `evidence`, `upload`, `patches` |                        5 |     3 |                            5 |     5 |
+| `finish`, `missing`, `verify`           |                        4 |     3 |                            5 |     5 |
+| `cutover`                               |                        5 |     4 |                            5 |     5 |
+
+A warm file page's 7 calls are two meter checks, `snapshot`, `facts` and `read`
+on the tenant object, and two meter adds; the first page in an isolate adds
+`did` and `issue` for the web key's credential. Its 13 queries include the
+session lookup twice and the membership with its session credential three times,
+once per server function the page runs, which this change did not touch. A
+migration step's 5 calls are two meter checks, the step, and two meter adds; its
+3 queries are the organization by handle, the linked key, and the limits. A
+meter check now reads at most 30 rows of daily totals instead of every row of
+the window; the call count does not show that.
+
+### The hub suite at 3d258c1
+
+Every hub test file at `3d258c1`, one at a time, from `ee/hub`, waiting before
+each for 2.3 GB of available memory:
+
+```bash
+export AGENT=1
+CI= moon run cli:compile
+bun --smol test test/<file>
+```
+
+| File                          | Pass | Fail | Time |
+| ----------------------------- | ---: | ---: | ---: |
+| `authorize.test.ts`           |    7 |    0 |  17s |
+| `browse.test.ts`              |   31 |    0 |  53s |
+| `change-parts.test.ts`        |   11 |    0 |  70s |
+| `change-stream.test.ts`       |   22 |    0 |   1s |
+| `change-window.test.ts`       |    4 |    0 | 171s |
+| `conformance.test.ts`         |   29 |    0 |  40s |
+| `db.test.ts`                  |    1 |    0 |  15s |
+| `durable-backend.test.ts`     |    9 |    0 |  29s |
+| `e2e/browser.test.ts`         |   14 |    0 |  47s |
+| `e2e/matrix.test.ts`          |   14 |    0 |  76s |
+| `e2e/rename.test.ts`          |    7 |    0 |  41s |
+| `e2e/usage-check.test.ts`     |    6 |    0 |  24s |
+| `e2e/usage.test.ts`           |   12 |    0 | 154s |
+| `health.test.ts`              |    2 |    1 | 270s |
+| `kms.test.ts`                 |    5 |    0 |   0s |
+| `limits.test.ts`              |    6 |    0 |  19s |
+| `link.test.ts`                |   13 |    0 |  33s |
+| `machine-payer.test.ts`       |    4 |    0 |  27s |
+| `migration-recovery.test.ts`  |    9 |    0 |  30s |
+| `orgs.test.ts`                |   13 |    0 |  22s |
+| `origin.test.ts`              |    7 |    0 |   0s |
+| `policy.test.ts`              |    6 |    0 |   0s |
+| `prod.test.ts`                |    3 |    0 |  30s |
+| `rate-limit.test.ts`          |    3 |    0 |   1s |
+| `rename.test.ts`              |   25 |    0 |  49s |
+| `repo-pages.test.ts`          |   32 |    0 |  67s |
+| `session.test.ts`             |   11 |    0 |  33s |
+| `settle.test.ts`              |    1 |    0 |   0s |
+| `sign-in-limit.test.ts`       |    3 |    0 |  16s |
+| `sign-in.test.ts`             |    9 |    0 |  17s |
+| `signed-request.test.ts`      |    8 |    0 |   1s |
+| `storage-limit.test.ts`       |    6 |    0 |  19s |
+| `storage-sizing.test.ts`      |    4 |    0 |  17s |
+| `storage-usage.test.ts`       |    7 |    0 |  30s |
+| `tenant-id-migration.test.ts` |   10 |    0 |   7s |
+| `tenant-id.test.ts`           |    8 |    0 |  20s |
+| `tenant-object.test.ts`       |    7 |    0 |  29s |
+| `transfer.test.ts`            |   18 |    0 | 204s |
+| `trust.test.tsx`              |   22 |    0 |   3s |
+| `trusted-routes.test.ts`      |   27 |    0 |  46s |
+| `usage-days.test.ts`          |    5 |    0 |  20s |
+| `usage-meter.test.ts`         |    8 |    0 |  16s |
+| `usage-pages.test.ts`         |   17 |    0 |  23s |
+| `web-key.test.ts`             |    6 |    0 |  31s |
+| `why.test.ts`                 |   19 |    0 |  32s |
+| `with-handles.test.ts`        |   15 |    0 |   1s |
+
+That is 506 tests passed and 1 failed, in one file. 45 of the 46 files passed on
+the first pass. `health.test.ts` failed its test without hooks after 241 s with
+"alchemy dev did not answer", the start hang known on this host, in the setup
+that starts a stage without test hooks. Run alone twice more on the same commit,
+it passed 3 of 3 both times, in 53 s and 70 s. The review added 21 tests: the 2
+new files `machine-payer.test.ts` and `settle.test.ts`, and new tests in
+`signed-request.test.ts`, `usage-pages.test.ts`, `usage-meter.test.ts`,
+`transfer.test.ts` and `durable-backend.test.ts`.
+
+### Other checks
+
+All from the repository root with `AGENT=1`, at `3d258c1`:
+
+| Command                                | Result                                                                                    |
+| -------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `moon run :build`                      | Exit 0, all cached                                                                        |
+| `moon run root:format root:lint`       | Exit 0. Lint: 70 warnings, 0 errors, none of them on a line this review's commits changed |
+| `moon run hub:typecheck --force`       | Passed                                                                                    |
+| `moon run authority:typecheck --force` | Passed                                                                                    |
+| `moon run authority:test --force`      | 89 pass, 0 fail, 11 files                                                                 |
+
+### Not exercised after the review
+
+- A request on a deployed stage. Everything above ran on local `alchemy dev`
+  stages.
+- A replayed migration step. The Worker's check spends no nonce, so a request
+  copied off the wire passes it within the 5-minute proof window and is checked
+  against its holder's limits. Under the limits, the tenant object refuses it as
+  `replayed` and its bytes move to `none`. Over a limit, it gets the holder's
+  429 and its bytes count against the holder, as any refused request of theirs
+  does. Copying one needs the TLS connection. Resolve, prepare and the usage
+  check have no nonce at all, as before. No test sends a replay.
+- A revoked credential with a good signature. The Worker cannot see revocation,
+  so such a request is checked against the holder's limits and then moves to
+  `none` when the tenant object refuses it as `revoked`. No test sends one.
+- How chunks reach the counting stream on Cloudflare's runtime in production.
+  The 4 KiB chunks and the 12,288 and 8,192 bytes were seen on a local stage
+  only.
+- A raw download closed before the Worker answers. On the local stage such a
+  request was sometimes not counted at all, before and after the fix; whether it
+  reached the Worker could not be told from the test.
+- The `kv_r2` index built on a large organization's first check. It was built on
+  a test object with one row in R2.
+- The serialized loader data of the two usage pages on a production build. The
+  tests read the HTML `alchemy dev` serves.
