@@ -210,10 +210,10 @@ test('an organization over its limit refuses members and still serves public rea
   await outsider.arrayBuffer();
 });
 
-// Bun's fetch goes on reading a body after its reader cancels, and the raw
-// route sends a file as one chunk, so this shows the request counted once.
-// The next test closes the connection partway and checks the bytes.
-test('a download the reader abandons is counted for what was sent', async () => {
+// Bun's fetch goes on reading a body after its reader cancels, so this
+// shows only that a cancelled download is counted once and with bytes. The
+// raw-socket tests after it close the connection and check the bytes.
+test('a download whose reader cancels is counted once', async () => {
   await setLimit(org, { transfer: 1024 ** 3 });
   const before = await settled(() =>
     rowOf(orgMeter(), `user:${aliceId}`, 'raw')
