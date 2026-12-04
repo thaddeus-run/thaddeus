@@ -47,8 +47,9 @@ read code and what each store holds;
 - **UsageMeter** ([`src/trusted/usage-meter.ts`](./src/trusted/usage-meter.ts)):
   the Durable Objects behind the `USAGE` binding that count transfer, one named
   `org|<tenant ID>` per organization and one named `user|<user ID>` per user,
-  each on its own SQLite storage. The tenant object counts storage itself. See
-  [Usage and limits](#usage-and-limits).
+  each on its own SQLite storage. Each keeps a total per day of the bytes a
+  limit counts, so checking a limit reads at most 30 rows. The tenant object
+  counts storage itself. See [Usage and limits](#usage-and-limits).
 
 ## Reading a repository
 
@@ -288,6 +289,23 @@ bytes leave at 00:00 UTC thirty days later. Static assets, sign-in, linking and
 `/settings/…` belong to no organization and are not counted. A request that
 fails authentication is counted as a request under `none`, against no limit.
 
+A credential token is not a secret: it does nothing without its holder's key. So
+a signed migration step is charged to the user behind its credential's key only
+once the Worker has checked that the caller holds that key. The token must be
+this service's, for this organization and live, and the proof must be its
+subject's signature over exactly this request, made within 5 minutes of the
+hub's clock. Until then, and for a body or query the Worker refuses itself, the
+request is under `none` and no limit is checked, so a token alone spends
+nobody's transfer and gets the same answer whatever its holder's limits. A
+request the tenant object then refuses for its credential or proof, or that gets
+no answer from it, moves to `none` too. Resolve, prepare and the usage check
+verify the signature over their body before anyone is charged. The issue route
+charges the user behind the key only once the tenant object has issued the
+credential.
+
+A limited request reads its organization's and its user's limits in one Postgres
+query. The storing migration steps reuse that query's storage limit.
+
 ### The limits
 
 | Limit                     | Default           | Counts                                                                           |
@@ -326,6 +344,19 @@ when a step starts, after it has authorized the request, so a caller without a
 credential learns nothing. They never refuse a read, `status`, `missing`,
 `finish`, `verify`, `cutover` or `rollback`. Writes that a read causes, such as
 audit records, the why index and line counts, are counted and never refused.
+
+The two storage refusals read, after `refused:` in the CLI:
+
+```
+this organization has reached its storage limit of 5 GiB; ask for a higher limit. A rollback frees only a repository's sealed files and patches, not its evidence
+this organization holds as much as ThadHub can store for one organization. A rollback frees only a repository's sealed files and patches, not its evidence
+```
+
+A rollback deletes a repository's sealed files, revisions and patches, its
+`trusted/` records, and keeps its evidence under `migrate/`, which holds most of
+its bytes. So a rollback frees less than the repository's row on the usage page
+shows, and rolling back a migration refused at its first storing step frees
+nothing.
 
 The transfer limits refuse repository reads on the pages and the web API, and
 every migration step except `rollback` and `status`. They never refuse
@@ -391,7 +422,15 @@ wait.
 
 `/settings/usage` is for every signed-in user. It shows their transfer meter
 against their own limit, with their transfer by organization and by key, a
-browser as "browser". The keys, sessions and `/limit` pages link to it.
+browser as "browser". An organization is named by its handle only while the user
+is a member of it. Any other, such as one whose public repository they read or
+one they left, is "another organization", and those share one row, so nobody
+outside an organization learns its handle after a rename. The keys, sessions and
+`/limit` pages link to it.
+
+Neither page's loader data holds a tenant ID, a user ID or a key DID: rows are
+keyed by their place in the table. A key that belongs to no user is shown on the
+organization's page cut to its start and end, as the keys page shows a key.
 
 Each meter shows how much of the limit is left and a bar. A transfer meter also
 says what comes back at the next 00:00 UTC, such as "1.2 GiB back in 9h", when
@@ -567,10 +606,12 @@ so it needs a hub that has that route.
   organization. There is no operator role, so an operator checks an organization
   they administer or asks its admin to run it. It exits 0 when everything
   agrees, 1 when anything differs, storage is still being sized or the hub
-  refuses. Run it while the organization is quiet. `--recount` makes the tenant
-  object clear its totals and size its rows again from their stored sizes, which
-  repairs a count that drifted, such as after a rolled-back Worker's deletes. A
-  later check shows the result.
+  refuses. Run it while the organization is quiet. The first check of an
+  organization builds an index from R2 object names to records, which takes a
+  moment for a large one. `--recount` makes the tenant object clear its totals
+  and size its rows again from their stored sizes, which repairs a count that
+  drifted, such as after a rolled-back Worker's deletes. A later check shows the
+  result.
 
 ## Tests
 

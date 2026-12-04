@@ -61,9 +61,13 @@ in acme's meter and in Bob's own meter, must equal the bytes the test received
 for Bob.
 
 In the full suite run at `a84919b` the file passed 12 of 12 tests, with 286
-`expect()` calls, in 155.65 s. The quotes below come from that run. Handles and
-ports are random per run. `<keyless>` stands for the keyless server's address
-and `<hub>` for the hub's.
+`expect()` calls, in 155.65 s. The quotes below come from that run, except the
+text of the two storage refusals, `storage_limit` and `storage_full`. Those
+quotes carry the text of `b251c3a`, which the same test asserted as the CLI
+printed it on the commit "After the review" names. At `a84919b` they ended in
+"ask for a higher limit or roll a repository back" and "; roll a repository back
+to make room". Handles and ports are random per run. `<keyless>` stands for the
+keyless server's address and `<hub>` for the hub's.
 
 ### A migration that crosses the storage limit partway
 
@@ -84,7 +88,7 @@ $ thaddeus hub migrate <keyless> alice/large --to acme-60c88e/large
 reading alice/large from <keyless>
 opened the migration into acme-60c88e/large
 sent evidence part 1 of 2
-refused: this organization has reached its storage limit of 202507 bytes; ask for a higher limit or roll a repository back (storage_limit)
+refused: this organization has reached its storage limit of 202507 bytes; ask for a higher limit. A rollback frees only a repository's sealed files and patches, not its evidence (storage_limit)
 Run the same command again to pick up where it stopped.
 exit 1
 ```
@@ -117,7 +121,7 @@ The count was the same before and after:
 ```
 $ thaddeus hub migrate <keyless> alice/large --to acme-60c88e/large
 reading alice/large from <keyless>
-refused: this organization has reached its storage limit of 202507 bytes; ask for a higher limit or roll a repository back (storage_limit)
+refused: this organization has reached its storage limit of 202507 bytes; ask for a higher limit. A rollback frees only a repository's sealed files and patches, not its evidence (storage_limit)
 exit 1
 ```
 
@@ -243,13 +247,13 @@ refused: this organization has reached its transfer limit of 1 MiB for the last 
 With the fixed ceiling lowered to 1 byte through `/__test/tenant/:id/ceiling`:
 
 ```
-refused: this organization holds as much as ThadHub can store for one organization; roll a repository back to make room (storage_full)
+refused: this organization holds as much as ThadHub can store for one organization. A rollback frees only a repository's sealed files and patches, not its evidence (storage_full)
 ```
 
 With acme's storage limit at 1 MiB:
 
 ```
-refused: this organization has reached its storage limit of 1 MiB; ask for a higher limit or roll a repository back (storage_limit)
+refused: this organization has reached its storage limit of 1 MiB; ask for a higher limit. A rollback frees only a repository's sealed files and patches, not its evidence (storage_limit)
 ```
 
 While storage was being sized, after `/__test/tenant/:id/unsize?manual=1`:
@@ -281,9 +285,11 @@ gives rounded up to the hour, and asking for a higher limit. The storage refusal
 drops its last clause. `test/transfer.test.ts` and `test/storage-limit.test.ts`
 assert the new messages exactly, so they fail on the old ones.
 
-The `storage_full` and `storage_limit` refusals advise rolling a repository
-back. As the crossing run showed, a rollback frees only the sealed copy, since
-the evidence stays. Rolling back the partial migration above freed nothing.
+At `a84919b` the `storage_full` and `storage_limit` refusals advised rolling a
+repository back. As the crossing run showed, a rollback frees only the sealed
+copy, since the evidence stays. Rolling back the partial migration above freed
+nothing. From `b251c3a` both refusals say so: a rollback frees only a
+repository's sealed files and patches, not its evidence.
 
 ### An organization sized from rows that had no sizes
 
