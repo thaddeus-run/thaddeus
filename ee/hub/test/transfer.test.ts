@@ -245,11 +245,15 @@ test('a download whose reader cancels is counted once', async () => {
   expect(row?.requests).toBe((before?.requests ?? 0) + 1);
 });
 
-// The raw route's file reaches the counting stream in chunks of a few KiB,
-// and the stream takes one only when workerd asks for it to send. A reader
-// who closes the connection before any byte arrives is charged what workerd
-// had sent by then, never the whole file.
-test('a download closed early is charged far less than the file', async () => {
+// A reader who closes the connection partway is counted once, for the bytes
+// the Worker had handed to the connection by then: at least what the reader
+// received, and never more than the file. How many that is depends on how
+// fast the connection drains. Here it read 8 to 12 KiB in half a second; on
+// a CI runner the whole 4 MiB arrived in that time and was rightly counted
+// in full. So this test asserts only the bounds. That a stream cut off
+// partway is counted partway is shown by the streamed change below, and
+// that a chunk is counted only when workerd takes it by settle.test.ts.
+test('a download closed early is counted once, for no more than the file', async () => {
   const path = `/api/raw/${org}/app/big.txt`;
   const before = await settled(() =>
     rowOf(orgMeter(), `user:${aliceId}`, 'raw')
@@ -261,7 +265,7 @@ test('a download closed early is charged far less than the file', async () => {
       socket.write(
         `GET ${path} HTTP/1.1\r\nHost: ${url.host}\r\nCookie: ${alice.header()}\r\nConnection: close\r\n\r\n`
       );
-      // Long enough for the Worker to answer, and closed without reading.
+      // Long enough for the Worker to answer, then closed.
       setTimeout(() => {
         socket.destroy();
         resolve(bytes);
@@ -278,8 +282,10 @@ test('a download closed early is charged far less than the file', async () => {
   });
   expect(row?.requests).toBe((before?.requests ?? 0) + 1);
   const sent = (row?.sent ?? 0) - (before?.sent ?? 0);
-  expect(sent).toBeLessThan(BIG.length / 4);
-  expect(got).toBeLessThan(BIG.length / 4);
+  expect(sent).toBeLessThanOrEqual(BIG.length);
+  // What the reader received includes the response's headers, a few
+  // hundred bytes, on top of the body bytes the Worker counted.
+  expect(sent).toBeGreaterThanOrEqual(Math.min(got, BIG.length) - 4096);
 });
 
 test('a HEAD request for a file is counted with no bytes sent', async () => {

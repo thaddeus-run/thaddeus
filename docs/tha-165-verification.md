@@ -813,3 +813,36 @@ Declined, with the reason on each review thread: retrying a daily copy that
 failed, since nothing reads those tables yet and the README says a failed day is
 missing; and printing the exact transition when two operators run `hub:limits`
 at once.
+
+## What CI showed, and one test it corrected
+
+CI's `hub` job ran the whole hub suite on three commits of this branch. Each run
+had failures. None was a failed assertion of the change itself, except one test
+that asserted more than is true.
+
+| Commit    | Tests | Pass | Fail | What failed                                                                                                  |
+| --------- | ----: | ---: | ---: | ------------------------------------------------------------------------------------------------------------ |
+| `9b5da7b` |   512 |  509 |    1 | `trusted-routes`: "a body over the limit is cut off while it streams in" sent 125 chunks, expected under 100 |
+| `0d4eecd` |   516 |  512 |    2 | A 30 s teardown hook in `machine-payer`; the second was not looked up before the next push replaced the run  |
+| `4cd5431` |   516 |  513 |    1 | A 30 s teardown hook in `authorize`                                                                          |
+| `4cd5431` |   516 |  512 |    2 | A 30 s teardown hook in `storage-limit`; "a download closed early is charged far less than the file"         |
+
+The 2 tests skipped in every run are `KMS against AWS` in `kms.test.ts`, which
+need live AWS credentials.
+
+The teardown hook is `afterAll`, which stops `alchemy dev` and its Postgres and
+has 30 s to do it. It timed out in a different file each time. The same 30 s
+hook timeout is in a CI run of another branch from 2026-12-02 (run 46991399492),
+before this work, and `main`'s own run for #273 failed on a 600 s hook. I did
+not find what makes the stop slow, and I cannot rule out that this change makes
+it more likely: the one run with no hook timeout was the first.
+
+The download test was wrong, not the code. It closed a raw connection after half
+a second and expected the charge to be under a quarter of the 4 MiB file. On
+this machine the reader got 8 to 12 KiB in that time. On the CI runner the whole
+file arrived, and the Worker counted all 4,194,304 bytes, which is what it sent.
+The test now asserts what holds anywhere: the request is counted once, for at
+least what the reader received and at most the file. `transfer.test.ts` passes
+18 of 18 here with the corrected test. That a stream cut off partway is counted
+partway is still shown by the streamed change test, which closed a 6.2 MB part
+after 118,843 bytes, and by `settle.test.ts`.
