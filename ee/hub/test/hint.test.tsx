@@ -65,16 +65,25 @@ const open = (hint: Locator): Promise<boolean> =>
   hint.evaluate((b) => getComputedStyle(b, '::after').visibility === 'visible');
 
 describe('a usage hint', () => {
-  test('its words stay open while the pointer moves from the "?" onto them', async () => {
+  test('its words stay open while the pointer moves slowly from the "?" onto them', async () => {
     const { tab, hint } = await hydrated();
     const button = await hint.boundingBox();
     const cell = await tab.locator('th').boundingBox();
     if (button === null || cell === null) throw new Error('not laid out');
-    await tab.mouse.move(button.x + 4, button.y + 4);
+    const from = { x: button.x + 4, y: button.y + 4 };
+    const to = { x: cell.x + 24, y: cell.y + cell.height + 12 };
+    await tab.mouse.move(from.x, from.y);
     expect(await open(hint)).toBe(true);
-    // Into the words, which open under the cell, step by step.
-    await tab.mouse.move(cell.x + 24, cell.y + cell.height + 12, { steps: 12 });
-    expect(await open(hint)).toBe(true);
+    // Into the words, which open under the cell, in ten steps with a pause
+    // at each, so no step is quick enough to outrun a closing delay.
+    for (let i = 1; i <= 10; i++) {
+      await tab.mouse.move(
+        from.x + ((to.x - from.x) * i) / 10,
+        from.y + ((to.y - from.y) * i) / 10
+      );
+      await tab.waitForTimeout(150);
+      expect(await open(hint)).toBe(true);
+    }
     // And away from both, past the words, which then close.
     await tab.mouse.move(cell.x + 600, cell.y + 400);
     await tab.waitForTimeout(400);

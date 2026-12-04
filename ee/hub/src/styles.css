@@ -105,14 +105,20 @@ html {
 .hint::after {
   content: attr(data-hint);
   position: absolute;
-  top: calc(100% - 0.25rem);
+  /* The words show 0.25rem above the cell's bottom edge. Above them a
+   * clear 1.25rem strip, the top border, reaches up over the "?". The
+   * words and the strip are part of the "?" to the pointer, so it can move
+   * from one onto the other at any speed without leaving the button. */
+  top: calc(100% - 1.5rem);
   left: 0;
   z-index: 10;
   width: max-content;
   max-width: min(22rem, calc(100vw - 3rem));
   padding: 0.5rem 0.75rem;
-  border: 1px solid var(--rule);
-  background: var(--surface);
+  border-top: 1.25rem solid transparent;
+  background: var(--surface) padding-box;
+  /* The frame, drawn inside the strip so the strip shows no lines. */
+  box-shadow: inset 0 0 0 1px var(--rule);
   color: var(--ink);
   font-size: 0.857rem;
   line-height: 1.5;
@@ -123,23 +129,17 @@ html {
   word-break: normal;
   overflow-wrap: break-word;
   cursor: text;
-  /* The words are part of the "?" to the pointer, so moving onto them keeps
-   * them open. They close a moment after the pointer leaves, so the few
-   * pixels between the "?" and the words do not close them on the way. */
   visibility: hidden;
-  transition: visibility 0s linear 120ms;
 }
 
 .hint:hover::after,
 .hint:focus::after {
   visibility: visible;
-  transition-delay: 0s;
 }
 
 /* Escape closed them (components/hint.tsx). */
 .hint[data-dismissed]::after {
   visibility: hidden;
-  transition: none;
 }
 
 /* The card a trust mark opens (components/trust.tsx). A popover is fixed
