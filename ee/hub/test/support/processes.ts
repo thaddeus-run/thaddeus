@@ -30,10 +30,15 @@ export function running(pids: readonly number[]): number[] {
   return answering.filter((pid) => !zombies.has(pid));
 }
 
-// Resolves once `pid` is no longer running, by `running`, or after `ms`.
-export async function gone(pid: number, ms: number): Promise<void> {
+// Resolves once `pid` is no longer running, by `running`, or after `ms`,
+// checking every `every` ms.
+export async function gone(
+  pid: number,
+  ms: number,
+  every = 100
+): Promise<void> {
   const deadline = Date.now() + ms;
   while (running([pid]).length > 0 && Date.now() < deadline) {
-    await Bun.sleep(100);
+    await Bun.sleep(every);
   }
 }
