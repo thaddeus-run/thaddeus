@@ -186,25 +186,50 @@ function signal(pids: readonly number[], name: NodeJS.Signals): void {
   }
 }
 
+// The processes of `pids` that are still running. A process that has
+// exited but that its parent has not reaped yet, a zombie (`ps` state Z),
+// still answers kill(pid, 0). Bun sometimes never reaps the `alchemy dev`
+// child, and waiting for that zombie hung the hook that stopped the stage,
+// so a zombie counts as gone.
+function running(pids: readonly number[]): number[] {
+  const answering = pids.filter((pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  if (answering.length === 0) return [];
+  const table = spawnSync(
+    'ps',
+    ['-o', 'pid=,stat=', '-p', answering.join(',')],
+    {
+      encoding: 'utf8',
+    }
+  );
+  const zombies = new Set<number>();
+  for (const line of table.stdout.split('\n')) {
+    const [pid, stat] = line.trim().split(/\s+/);
+    if (stat?.startsWith('Z') === true) zombies.add(Number(pid));
+  }
+  return answering.filter((pid) => !zombies.has(pid));
+}
+
 // Stops `alchemy dev` and every process it started, waiting until they are
-// gone so the port and the local storage are free again.
+// gone so the port and the local storage are free again. The wait after
+// SIGKILL is bounded too, so a process stuck past it cannot hold up the
+// hook that called this.
 async function terminate(child: ChildProcess): Promise<void> {
   if (child.pid === undefined) return;
   const tree = [child.pid, ...descendants(child.pid)];
   signal(tree, 'SIGTERM');
-  const alive = () =>
-    tree.filter((pid) => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    });
   const deadline = Date.now() + 10_000;
-  while (alive().length > 0 && Date.now() < deadline) await Bun.sleep(100);
-  signal(alive(), 'SIGKILL');
-  while (alive().length > 0) await Bun.sleep(50);
+  while (running(tree).length > 0 && Date.now() < deadline)
+    await Bun.sleep(100);
+  signal(running(tree), 'SIGKILL');
+  const killed = Date.now() + 5_000;
+  while (running(tree).length > 0 && Date.now() < killed) await Bun.sleep(50);
 }
 
 // Deletes what `alchemy dev` wrote for one stage: its state and the local
