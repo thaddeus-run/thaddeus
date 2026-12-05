@@ -991,15 +991,21 @@ test('one admin preparing two repositories at once keeps both grants', async () 
 
 test('a body over the limit is cut off while it streams in', async () => {
   // Up to 200 MiB with no Content-Length. The hub must stop reading at the
-  // 32 MiB limit and answer, not read everything first.
+  // 32 MiB limit and answer, not read everything first. Each MiB waits 5 ms
+  // first, at most 200 MiB/s: unpaced, a fast runner (Blacksmith) handed
+  // all 200 MiB to the dev proxy in under 100 ms, before the Worker could
+  // answer, so the count said nothing about the cutoff. Paced, the limit
+  // falls at about 160 ms and chunk 100 at about 500 ms, while a hub that
+  // read everything would still take all 200.
   const chunk = new Uint8Array(1024 * 1024);
   let sent = 0;
   const body = new ReadableStream<Uint8Array>({
-    pull(controller) {
+    async pull(controller) {
       if (sent >= 200) {
         controller.close();
         return;
       }
+      await Bun.sleep(5);
       sent += 1;
       controller.enqueue(chunk);
     },
