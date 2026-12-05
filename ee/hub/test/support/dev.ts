@@ -4,6 +4,7 @@ import { join } from 'node:path';
 
 import { freePort } from './ports';
 import { startPostgres, type TestPostgres } from './postgres';
+import { running } from './processes';
 
 export { freePort } from './ports';
 
@@ -187,24 +188,19 @@ function signal(pids: readonly number[], name: NodeJS.Signals): void {
 }
 
 // Stops `alchemy dev` and every process it started, waiting until they are
-// gone so the port and the local storage are free again.
+// gone so the port and the local storage are free again. The wait after
+// SIGKILL is bounded too, so a process stuck past it cannot hold up the
+// hook that called this.
 async function terminate(child: ChildProcess): Promise<void> {
   if (child.pid === undefined) return;
   const tree = [child.pid, ...descendants(child.pid)];
   signal(tree, 'SIGTERM');
-  const alive = () =>
-    tree.filter((pid) => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    });
   const deadline = Date.now() + 10_000;
-  while (alive().length > 0 && Date.now() < deadline) await Bun.sleep(100);
-  signal(alive(), 'SIGKILL');
-  while (alive().length > 0) await Bun.sleep(50);
+  while (running(tree).length > 0 && Date.now() < deadline)
+    await Bun.sleep(100);
+  signal(running(tree), 'SIGKILL');
+  const killed = Date.now() + 5_000;
+  while (running(tree).length > 0 && Date.now() < killed) await Bun.sleep(50);
 }
 
 // Deletes what `alchemy dev` wrote for one stage: its state and the local
