@@ -35,6 +35,9 @@ export function AppFrame(props: {
             <Link to="/settings/sessions" className="text-muted hover:text-ink">
               Sessions
             </Link>
+            <Link to="/settings/usage" className="text-muted hover:text-ink">
+              Usage
+            </Link>
             <span className="text-muted">{me.email}</span>
             <button
               type="button"

@@ -81,6 +81,21 @@ export function Meter(props: {
 }
 
 /**
+ * The columns every usage table shares: a name, then two numbers of one
+ * fixed width each, so the numbers of all the tables on a page line up.
+ * The table needs `table-fixed`, or the browser sizes columns by content.
+ */
+export function UsageColumns(): ReactNode {
+  return (
+    <colgroup>
+      <col />
+      <col className="w-30 sm:w-36" />
+      <col className="w-30 sm:w-36" />
+    </colgroup>
+  );
+}
+
+/**
  * A table cell with a byte amount, rounded, and the exact count as its
  * title.
  */
