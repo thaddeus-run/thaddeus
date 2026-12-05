@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { serialize } from 'node:v8';
 
 import { type Dev, type DevOptions, startDev } from './dev';
+import { gone } from './processes';
 
 const hubDir = join(import.meta.dir, '../..');
 
@@ -75,12 +76,30 @@ export async function buildProd(): Promise<void> {
     child.stdout.on('data', (chunk: Buffer) => (output += chunk.toString()));
     child.stderr.on('data', (chunk: Buffer) => (output += chunk.toString()));
     child.stdin.end(config);
-    const code = await new Promise<number | null>((resolve) =>
+    // Bun sometimes never emits 'exit' for a child that has exited (see
+    // processes.ts), which left this waiting until the test's hook timed
+    // out. So this also stops waiting once the child is gone or a zombie,
+    // and then judges the build by its result file, which the child writes
+    // only after a build that succeeds.
+    const exited = new Promise<number | null>((resolve) =>
       child.on('exit', resolve)
     );
-    if (code !== 0) {
+    const outcome =
+      child.pid === undefined
+        ? await exited
+        : await Promise.race([
+            exited,
+            gone(child.pid, Number.POSITIVE_INFINITY, 500).then(
+              () => 'gone' as const
+            ),
+          ]);
+    const built =
+      outcome === 'gone'
+        ? existsSync(join(scratch, 'result.v8'))
+        : outcome === 0;
+    if (!built) {
       throw new Error(
-        `the production build exited with ${code}:\n${output.slice(-4000)}`
+        `the production build ${outcome === 'gone' ? 'exited without its result' : `exited with ${outcome}`}:\n${output.slice(-4000)}`
       );
     }
     if (!existsSync(join(distDir, 'server', 'index.js'))) {
