@@ -98,7 +98,7 @@ jobs:
       matrix:
         # Diagnostic only: shard 3 three times over, the one that hung.
         shard: [3]
-        attempt: [1, 2, 3]
+        attempt: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
         with:
