@@ -119,6 +119,18 @@ function MembersOf(): ReactNode {
     }
   }
 
+  // The members a save is on its way for, by user id. It is the page's,
+  // not the pane's: a pane is made anew when the reader looks at another
+  // member and comes back, and a second save for the same member, sent
+  // while the first is still out, could land first and then be overwritten.
+  const [saving, setSaving] = useState<ReadonlySet<string>>(new Set());
+  const markSaving = (userId: string, on: boolean): void =>
+    setSaving((now) => {
+      const next = new Set(now);
+      if (on) next.add(userId);
+      else next.delete(userId);
+      return next;
+    });
   // The member the page is asking about, and whether their removal is on
   // its way.
   const [asking, setAsking] = useState<Member | null>(null);
@@ -217,6 +229,8 @@ function MembersOf(): ReactNode {
             repositories={repositories}
             draft={drafts[open.userId]}
             onDraft={(draft) => setDraft(open.userId, draft)}
+            saving={saving.has(open.userId)}
+            onSaving={(on) => markSaving(open.userId, on)}
             onSaved={async (refused, sent) => {
               setError(refused);
               await router.invalidate();
@@ -262,6 +276,9 @@ function MemberGrants(props: {
   readonly repositories: readonly string[];
   readonly draft: Draft | undefined;
   readonly onDraft: (draft: Draft) => void;
+  // Whether a save for this member is on its way, and how to say so.
+  readonly saving: boolean;
+  readonly onSaving: (on: boolean) => void;
   // `sent` is the draft the save carried, to tell it from a later one.
   readonly onSaved: (
     refused: string | null,
@@ -276,7 +293,8 @@ function MemberGrants(props: {
     props.onDraft({ admin: next, grants });
   const setGrants = (next: Grant[]): void =>
     props.onDraft({ admin, grants: next });
-  const [saving, setSaving] = useState(false);
+  const { saving } = props;
+  const setSaving = props.onSaving;
   const grantFor = (repo: string): Grant | undefined =>
     grants.find((g) => g.repo === repo);
   const unsaved = differs(member, props.draft);
