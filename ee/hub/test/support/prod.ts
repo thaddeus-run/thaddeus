@@ -93,6 +93,12 @@ export async function buildProd(): Promise<void> {
               () => 'gone' as const
             ),
           ]);
+    // Diagnostic only: says when the build ended without an 'exit' event.
+    if (outcome === 'gone') {
+      console.error(
+        `[buildProd] child ${child.pid} gone without an exit event; result file ${existsSync(join(scratch, 'result.v8')) ? 'present' : 'missing'}`
+      );
+    }
     const built =
       outcome === 'gone'
         ? existsSync(join(scratch, 'result.v8'))

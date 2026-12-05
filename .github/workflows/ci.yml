@@ -84,7 +84,7 @@ jobs:
   # turn across four jobs, on the same runners as the jobs above. fail-fast
   # is off so every shard reports, and `CI passed` fails if any shard does.
   hub:
-    name: hub (${{ matrix.shard }}/4)
+    name: hub (${{ matrix.shard }}/4, try ${{ matrix.attempt }})
     runs-on:
       ${{ (github.event_name != 'pull_request' ||
       contains(github.event.pull_request.labels.*.name, 'vouch:trusted')) &&
@@ -93,7 +93,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        # Diagnostic only: #276's shard 3, three times over.
+        shard: [3]
+        attempt: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
         with:
