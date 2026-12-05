@@ -18,7 +18,7 @@ import {
 } from './repo';
 import { listWebSessions, webSession } from './session';
 import { myUsage, orgUsage } from './usage-pages';
-import { loadWhy } from './why';
+import { BRIEF_BATCH, briefVersions, loadWhy } from './why';
 
 // Server functions the pages call. Each runs in the Worker, inside the
 // request that asked, so it sees that request's cookie.
@@ -46,10 +46,23 @@ export const getSessions = createServerFn({ method: 'GET' }).handler(
   }
 );
 
-/** The signed-in user's organizations and their repositories. */
-export const getOrgs = createServerFn({ method: 'GET' }).handler(async () => {
+/**
+ * The signed-in user's organizations and the repositories they may read in
+ * each, as the rail and the dashboard list them: names, and whether the user
+ * is an admin. Every page carries this list, so it leaves the user's grants
+ * on the server: a grant names the paths it leaves out, and a page must not
+ * tell a member the names of files they may not read.
+ */
+export const getPlaces = createServerFn({ method: 'GET' }).handler(async () => {
   const found = await webSession();
-  return found === null ? [] : myOrganizations(found.user.id);
+  if (found === null) return [];
+  const orgs = await myOrganizations(found.user.id);
+  return orgs.map((o) => ({
+    org: o.org,
+    name: o.name,
+    admin: o.admin,
+    repositories: o.repositories.map((r) => r.name),
+  }));
 });
 
 /** An organization's members, for its admins; anyone else gets a 404. */
@@ -257,7 +270,12 @@ export const getTreePage = createServerFn({ method: 'GET' })
     )
   );
 
-/** The repository's versions, newest first, and whether it is public. */
+/**
+ * The repository's versions, newest first, whether it is public, and what
+ * the list says of the newest few (`briefs`), so the first screen of the
+ * list arrives whole. The page asks for the rest as the reader scrolls
+ * (`getVersionBriefs`).
+ */
 export const getVersions = createServerFn({ method: 'GET' })
   .validator((input: { org: string; repo: string }) => input)
   .handler(async ({ data }) =>
@@ -265,7 +283,44 @@ export const getVersions = createServerFn({ method: 'GET' })
       data.org,
       async (viewer) => {
         const open = await openRepo(viewer, data.org, data.repo);
-        return { public: open.public, versions: await listVersions(open) };
+        const versions = await listVersions(open);
+        return {
+          public: open.public,
+          versions,
+          briefs: await briefVersions(
+            open,
+            versions.slice(0, BRIEF_BATCH).map((v) => v.version)
+          ),
+        };
+      },
+      (handle) =>
+        redirect({
+          to: '/$org/$repo/changes',
+          params: { org: handle, repo: data.repo },
+          ...MOVED,
+        })
+    )
+  );
+
+/**
+ * What the list of versions says of up to `BRIEF_BATCH` of them: the first
+ * why, who it is by, and how much each changed. Anything that is not a
+ * version number is dropped, and so is anything past the batch.
+ */
+export const getVersionBriefs = createServerFn({ method: 'GET' })
+  .validator(
+    (input: { org: string; repo: string; versions: number[] }) => input
+  )
+  .handler(async ({ data }) =>
+    asReader(
+      data.org,
+      async (viewer) => {
+        const open = await openRepo(viewer, data.org, data.repo);
+        const asked: unknown = data.versions;
+        const versions = [...new Set(Array.isArray(asked) ? asked : [])]
+          .filter((v): v is number => Number.isSafeInteger(v) && v > 0)
+          .slice(0, BRIEF_BATCH);
+        return briefVersions(open, versions);
       },
       (handle) =>
         redirect({

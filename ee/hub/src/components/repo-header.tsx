@@ -6,13 +6,60 @@ import { GLIDE, m } from './motion';
 
 // The raised panel behind the open section of a `seg` track. One element per
 // track (`id`), so it glides from the section the reader left to the next.
+// The id names the thing the track belongs to, such as one repository: the
+// track of another repository sits somewhere else on the page, and a marker
+// that travelled there would slide across the names between the two. The
+// key makes it a new element then, which has nowhere to come from.
 export function SegHere(props: { readonly id: string }): ReactNode {
-  return <m.span layoutId={props.id} className="seg-here" transition={GLIDE} />;
+  return (
+    <m.span
+      key={props.id}
+      layoutId={props.id}
+      className="seg-here"
+      transition={GLIDE}
+    />
+  );
 }
 
 // The attributes that mark a section link as the open one.
 export const open = (on: boolean) =>
   on ? ({ 'data-here': '', 'aria-current': 'page' } as const) : {};
+
+// The two views of one version: what it changed and why. They sit in the
+// version's bar on both pages, so the reader sees the two as one thing.
+export function VersionViews(props: {
+  readonly org: string;
+  readonly repo: string;
+  readonly version: number;
+  readonly current: 'diff' | 'why';
+}): ReactNode {
+  const params = {
+    org: props.org,
+    repo: props.repo,
+    version: String(props.version),
+  };
+  const track = `seg-version:${props.org}/${props.repo}/${props.version}`;
+  return (
+    <nav className="seg" aria-label={`Version ${props.version}`}>
+      <Link
+        to="/$org/$repo/changes/$version"
+        params={params}
+        {...open(props.current === 'diff')}
+      >
+        {props.current === 'diff' && <SegHere id={track} />}
+        Diff
+      </Link>
+      <Link
+        to="/$org/$repo/why/$version"
+        params={params}
+        {...open(props.current === 'why')}
+      >
+        {props.current === 'why' && <SegHere id={track} />}
+        Why
+      </Link>
+    </nav>
+  );
+}
 
 // The repository's name and its sections. A visitor who is not signed in
 // has no dashboard and no settings, so those two links are left out.
@@ -24,6 +71,7 @@ export function RepoHeader(props: {
   readonly visitor?: boolean;
 }): ReactNode {
   const { current } = props;
+  const track = `seg-repo:${props.org}/${props.repo}`;
   return (
     <div className="ctx">
       <span className="text-[15px] font-semibold tracking-tight">
@@ -53,7 +101,7 @@ export function RepoHeader(props: {
           params={{ org: props.org, repo: props.repo, _splat: '' }}
           {...open(current === 'files')}
         >
-          {current === 'files' && <SegHere id="seg-repo" />}
+          {current === 'files' && <SegHere id={track} />}
           Files
         </Link>
         <Link
@@ -61,7 +109,7 @@ export function RepoHeader(props: {
           params={{ org: props.org, repo: props.repo }}
           {...open(current === 'changes')}
         >
-          {current === 'changes' && <SegHere id="seg-repo" />}
+          {current === 'changes' && <SegHere id={track} />}
           Changes
         </Link>
         {props.visitor !== true && (
@@ -70,7 +118,7 @@ export function RepoHeader(props: {
             params={{ org: props.org, repo: props.repo }}
             {...open(current === 'settings')}
           >
-            {current === 'settings' && <SegHere id="seg-repo" />}
+            {current === 'settings' && <SegHere id={track} />}
             Settings
           </Link>
         )}

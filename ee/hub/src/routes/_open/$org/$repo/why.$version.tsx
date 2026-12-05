@@ -7,15 +7,14 @@ import {
 import { type ReactNode, useState } from 'react';
 
 import { Loading, Spinner } from '@/components/loading';
-import { RepoHeader } from '@/components/repo-header';
+import { RepoHeader, VersionViews } from '@/components/repo-header';
 import { Caution, CHECKED_BY, type Shown, TrustMark } from '@/components/trust';
-import { Page, Scroller } from '@/components/ui';
+import { Page } from '@/components/ui';
+import { When } from '@/components/when';
 import {
   Claim,
   Key,
   RecordedBy,
-  SECTION,
-  SECTION_TITLE,
   SignedByOwner,
 } from '@/components/why-records';
 import { getWhy } from '@/server/fns';
@@ -86,7 +85,7 @@ function Why(): ReactNode {
   const { org, repo } = Route.useParams();
   const { me } = Route.useRouteContext();
   return (
-    <Page narrow>
+    <Page>
       <RepoHeader
         org={org}
         repo={repo}
@@ -95,40 +94,46 @@ function Why(): ReactNode {
         visitor={me === null}
       />
       <div className="bar">
-        <h1>{`Version ${page.version}`}</h1>
-        <span className="text-muted">why it changed</span>
+        <div className="flex flex-wrap items-baseline gap-x-2.5">
+          <h1>{`Version ${page.version}`}</h1>
+          <span className="text-muted">why it changed</span>
+        </div>
         <span className="flex-1" />
-        <span className="-mr-2 flex">
-          <Link
-            to="/$org/$repo/changes/$version"
-            params={{ org, repo, version: String(page.version) }}
-            className="lnk"
-          >
-            Changes in this version
-          </Link>
-          <Link
-            to="/$org/$repo/tree/$"
-            params={{ org, repo, _splat: '' }}
-            search={{ at: page.version }}
-            className="lnk"
-          >
-            Files at this version
-          </Link>
-        </span>
-      </div>
-      <Scroller>
-        <RecordedBy recorded={page.recorded} version={page.version} />
-        <SignedByOwner source={page.source} version={page.version} />
-        {/* One list per repository, version and count of operations, so
-            another page, or fresh page data after the viewer's grant
-            changed, starts its own list. */}
-        <Operations
-          key={`${org}/${repo}/${page.version}/${page.total}`}
+        <VersionViews
           org={org}
           repo={repo}
-          page={page}
+          version={page.version}
+          current="why"
         />
-      </Scroller>
+        <Link
+          to="/$org/$repo/tree/$"
+          params={{ org, repo, _splat: '' }}
+          search={{ at: page.version }}
+          className="lnk"
+        >
+          Files at this version
+        </Link>
+      </div>
+      {/* The whys are the page, so they take the wide column; the two
+          records that back them stand beside it, and under it on a narrow
+          screen. */}
+      <div className="scroller">
+        <div className="grid items-start gap-2 lg:grid-cols-[minmax(0,46rem)_20rem]">
+          {/* One list per repository, version and count of operations, so
+              another page, or fresh page data after the viewer's grant
+              changed, starts its own list. */}
+          <Operations
+            key={`${org}/${repo}/${page.version}/${page.total}`}
+            org={org}
+            repo={repo}
+            page={page}
+          />
+          <div className="stack">
+            <RecordedBy recorded={page.recorded} version={page.version} />
+            <SignedByOwner source={page.source} version={page.version} />
+          </div>
+        </div>
+      </div>
     </Page>
   );
 }
@@ -190,16 +195,17 @@ function Operations(props: {
   }
 
   return (
-    <section data-testid="why" className={SECTION}>
-      <h2 className={SECTION_TITLE}>Why</h2>
+    <section data-testid="why" className="panel overflow-hidden">
+      {/* The bar over the page already says what this is. */}
+      <h2 className="sr-only">Why</h2>
       {page.total === 0 ? (
-        <p data-testid="why-empty">
+        <p className="px-5 py-4" data-testid="why-empty">
           {page.unexplained + page.hidden === 0
             ? 'This version added no operations, so nobody signed a why for it.'
             : 'Nobody signed a why for this version.'}
         </p>
       ) : (
-        <div className="divide-rule border-rule -mx-5 divide-y border-y">
+        <div className="divide-rule divide-y">
           {shown.map((op) => (
             <Operation
               key={op.id}
@@ -211,7 +217,7 @@ function Operations(props: {
           ))}
         </div>
       )}
-      <div className="text-muted mt-4 space-y-1">
+      <div className="text-muted border-rule space-y-1 border-t px-5 py-3 text-[13px] empty:hidden">
         {page.unexplained > 0 && (
           <p data-testid="unexplained">
             {`${plural(page.unexplained, 'other operation', 'other operations')} in this version ${page.unexplained === 1 ? 'carries' : 'carry'} no why.`}
@@ -227,7 +233,7 @@ function Operations(props: {
         )}
       </div>
       {left > 0 && (
-        <div className="mt-4 flex items-center gap-3">
+        <div className="border-rule flex items-center gap-3 border-t px-5 py-3">
           <button
             type="button"
             className="btn btn-quiet btn-sm"
@@ -267,26 +273,32 @@ function Operation(props: {
   };
   return (
     <article className="px-5 py-4" data-testid="operation" data-path={op.path}>
-      <div className="font-mono text-[13px]">
-        {op.removed ? (
-          <span>{op.path}</span>
-        ) : (
-          <Link
-            to="/$org/$repo/tree/$"
-            params={{ org, repo, _splat: op.path }}
-            search={{ at: version }}
-            className="inl"
-          >
-            {op.path}
-          </Link>
-        )}
+      {/* The path names the operation, with when it was made at the far
+          end of its line; who wrote it is the small print under it. */}
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+        <span className="min-w-0 flex-1 font-mono text-[13px] font-medium wrap-anywhere">
+          {op.removed ? (
+            <span>{op.path}</span>
+          ) : (
+            <Link
+              to="/$org/$repo/tree/$"
+              params={{ org, repo, _splat: op.path }}
+              search={{ at: version }}
+              className="hover:underline"
+            >
+              {op.path}
+            </Link>
+          )}
+        </span>
+        <span className="text-muted text-[12.5px]">
+          <When at={op.at} />
+        </span>
       </div>
       {/* The mark sits beside the author, whose signature it is about. */}
-      <p className="text-muted mt-1 text-[13px]" data-testid="author">
+      <p className="text-muted mt-0.5 text-[12.5px]" data-testid="author">
         {op.removed ? 'removed by ' : 'written by '}
         <Key k={op.author} />{' '}
         <TrustMark v={signed} of={`the author’s signature on ${op.path}`} />
-        {` · ${new Date(op.at).toLocaleString()}`}
       </p>
       <Caution v={signed} />
       {op.claims.map((claim, i) => (

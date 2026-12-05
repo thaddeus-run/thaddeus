@@ -6,7 +6,7 @@ import { ChangeView, type ChangeViewHandle } from '@/components/change-view';
 import { ClientOnly } from '@/components/client-only';
 import { IconLock } from '@/components/icons';
 import { LoadingCover } from '@/components/loading';
-import { RepoHeader } from '@/components/repo-header';
+import { RepoHeader, VersionViews } from '@/components/repo-header';
 import { RepoTree } from '@/components/repo-tree';
 import { HighlightPool } from '@/components/worker-pool';
 import { getChange } from '@/server/fns';
@@ -103,10 +103,12 @@ function ChangePage(props: {
             visitor={props.visitor}
           />
           <div className="bar">
-            <h1>{`Version ${change.version}`}</h1>
-            <span className="text-muted">
-              {`${change.files.length} ${change.files.length === 1 ? 'file' : 'files'} changed`}
-            </span>
+            <div className="flex flex-wrap items-baseline gap-x-2.5">
+              <h1>{`Version ${change.version}`}</h1>
+              <span className="text-muted">
+                {`${change.files.length} ${change.files.length === 1 ? 'file' : 'files'} changed`}
+              </span>
+            </div>
             {change.hidden > 0 && (
               <span className="tag" data-testid="hidden">
                 <IconLock size={12} />
@@ -114,23 +116,20 @@ function ChangePage(props: {
               </span>
             )}
             <span className="flex-1" />
-            <span className="-mr-2 flex">
-              <Link
-                to="/$org/$repo/tree/$"
-                params={{ org, repo, _splat: '' }}
-                search={{ at: change.version }}
-                className="lnk"
-              >
-                Files at this version
-              </Link>
-              <Link
-                to="/$org/$repo/why/$version"
-                params={{ org, repo, version: String(change.version) }}
-                className="lnk"
-              >
-                Why
-              </Link>
-            </span>
+            <VersionViews
+              org={org}
+              repo={repo}
+              version={change.version}
+              current="diff"
+            />
+            <Link
+              to="/$org/$repo/tree/$"
+              params={{ org, repo, _splat: '' }}
+              search={{ at: change.version }}
+              className="lnk"
+            >
+              Files at this version
+            </Link>
           </div>
           <div className="flex min-h-0 flex-1 gap-2 max-md:flex-col">
             <aside className="panel flex w-80 shrink-0 flex-col overflow-hidden max-md:h-64 max-md:w-auto">

@@ -26,7 +26,7 @@ export function OrgHeader(props: {
           params={{ org }}
           {...open(current === 'members')}
         >
-          {current === 'members' && <SegHere id="seg-org" />}
+          {current === 'members' && <SegHere id={`seg-org:${org}`} />}
           Members
         </Link>
         <Link
@@ -34,7 +34,7 @@ export function OrgHeader(props: {
           params={{ org }}
           {...open(current === 'usage')}
         >
-          {current === 'usage' && <SegHere id="seg-org" />}
+          {current === 'usage' && <SegHere id={`seg-org:${org}`} />}
           Usage
         </Link>
         <Link
@@ -42,7 +42,7 @@ export function OrgHeader(props: {
           params={{ org }}
           {...open(current === 'general')}
         >
-          {current === 'general' && <SegHere id="seg-org" />}
+          {current === 'general' && <SegHere id={`seg-org:${org}`} />}
           Settings
         </Link>
       </nav>

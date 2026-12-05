@@ -457,18 +457,18 @@ describe("a user's usage page", () => {
     expect(res.headers.get('location')).toContain('/sign-in');
   });
 
-  test('the top bar links to it once on every signed-in page, and the limit page too', async () => {
+  test('the rail links to it once on every signed-in page, and the limit page too', async () => {
     const links = (html: string) =>
       html.split('href="/settings/usage"').length - 1;
-    // The top bar is the page's one <header>.
-    const topBar = (html: string) =>
-      /<header[^>]*>.*?<\/header>/s.exec(html)?.[0] ?? '';
+    // The user's own places are the rail's first <nav>.
+    const rail = (html: string) =>
+      /<nav aria-label="ThadHub"[^>]*>.*?<\/nav>/s.exec(html)?.[0] ?? '';
     for (const path of ['/settings/keys', '/settings/sessions']) {
       const html = await page(dave, path);
-      expect(links(topBar(html))).toBe(1);
+      expect(links(rail(html))).toBe(1);
       expect(links(html)).toBe(1);
     }
-    // The limit page has its own link besides the top bar's.
+    // The limit page has its own link besides the rail's.
     const limit = await page(dave, '/limit?which=user&retry=3600');
     expect(links(limit)).toBe(2);
     expect(limit).toContain('See your usage');

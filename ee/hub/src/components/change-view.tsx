@@ -33,6 +33,7 @@ import { IconDiffSplit, IconDiffStacked } from './icons';
 import { Spinner } from './loading';
 import { SegHere } from './repo-header';
 import { THEME } from './worker-pool';
+import { useTheme } from '@/lib/theme';
 
 type Item = CodeViewItem<undefined>;
 type Viewer = NonNullable<
@@ -144,6 +145,7 @@ export function ChangeView(props: {
   readonly onShown?: () => void;
   readonly ref?: Ref<ChangeViewHandle>;
 }): ReactNode {
+  const theme = useTheme();
   const { org, repo, version, onShown } = props;
   // The files and parts this view reads, as the page data first gave them.
   // The page keys the view by org, repo and version, so another change
@@ -358,12 +360,13 @@ export function ChangeView(props: {
   const options = useMemo<CodeViewReactOptions<undefined, undefined>>(
     () => ({
       theme: THEME,
+      themeType: theme,
       preferredHighlighter: 'highlights',
       diffStyle: layout,
       overflow: 'scroll',
       loadDiffFiles,
     }),
-    [layout, loadDiffFiles]
+    [layout, loadDiffFiles, theme]
   );
 
   const total = files.length;

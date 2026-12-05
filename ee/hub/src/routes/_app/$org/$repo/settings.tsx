@@ -4,6 +4,7 @@ import { type ReactNode, useState } from 'react';
 import { PENDING, Spinner } from '@/components/loading';
 import { RepoHeader } from '@/components/repo-header';
 import { Command, Page, Scroller } from '@/components/ui';
+import { When } from '@/components/when';
 import { getRepoSettings } from '@/server/fns';
 
 // Where the repository came from, who may read it and how to withdraw it,
@@ -56,9 +57,7 @@ function Settings(): ReactNode {
       </div>
       <Scroller>
         <section className="panel p-5">
-          <h2 className="mb-3 text-[15px] font-semibold tracking-tight">
-            Where it came from
-          </h2>
+          <h2 className="mb-3 font-semibold">Where it came from</h2>
           <dl className="grid grid-cols-[10rem_1fr] items-baseline gap-y-2">
             <dt className="text-muted">Source server</dt>
             <dd className="font-mono text-[13px] wrap-anywhere">
@@ -70,18 +69,20 @@ function Settings(): ReactNode {
             </dd>
             <dt className="text-muted">State</dt>
             <dd>
-              {s.withdrawnAt !== null
-                ? 'withdrawn'
-                : s.cutoverAt !== null
-                  ? `cut over ${new Date(s.cutoverAt).toLocaleString()}`
-                  : 'being moved in'}
+              {s.withdrawnAt !== null ? (
+                'withdrawn'
+              ) : s.cutoverAt !== null ? (
+                <>
+                  cut over <When at={s.cutoverAt} />
+                </>
+              ) : (
+                'being moved in'
+              )}
             </dd>
           </dl>
         </section>
         <section className="panel p-5">
-          <h2 className="mb-2 text-[15px] font-semibold tracking-tight">
-            Who can read it
-          </h2>
+          <h2 className="mb-2 font-semibold">Who can read it</h2>
           <p className="mb-2 max-w-prose" data-testid="visibility">
             {s.public
               ? 'Public. Anyone with the address reads every file and every change, without signing in.'
@@ -109,9 +110,7 @@ function Settings(): ReactNode {
           </button>
         </section>
         <section className="panel p-5">
-          <h2 className="mb-2 text-[15px] font-semibold tracking-tight">
-            Withdraw repository
-          </h2>
+          <h2 className="mb-2 font-semibold">Withdraw repository</h2>
           <p className="text-muted mb-3 max-w-prose">
             Withdrawing makes the keyless source the only copy again. It needs
             the owner key that signed the source history, which only the

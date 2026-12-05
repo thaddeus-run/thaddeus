@@ -7,11 +7,8 @@ import {
 import { type ReactNode, useEffect } from 'react';
 
 import { MotionRoot } from '@/components/motion';
+import { themeInit } from '@/lib/theme';
 import appCss from '@/styles.css?url';
-
-// Runs before first paint: applies the OS colour preference as a class on
-// <html> so the page never flashes the wrong colours.
-const themeInit = `(function(){try{if(window.matchMedia('(prefers-color-scheme: dark)').matches)document.documentElement.classList.add('dark')}catch(e){}})();`;
 
 export const Route = createRootRoute({
   head: () => ({

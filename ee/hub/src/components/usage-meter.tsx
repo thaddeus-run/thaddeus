@@ -40,7 +40,7 @@ export function Meter(props: {
   return (
     <div className="panel flex flex-col gap-2 px-5 py-4">
       <div className="flex min-h-6 items-center gap-3">
-        <h2 className="text-[15px] font-semibold tracking-tight">{name}</h2>
+        <h2 className="font-semibold">{name}</h2>
         <span className="flex-1" />
         {chip !== null && <span className="tag">{chip}</span>}
       </div>

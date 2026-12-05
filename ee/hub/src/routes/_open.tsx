@@ -2,7 +2,10 @@ import { createFileRoute, Outlet } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
 
 import { AppFrame } from '@/components/app-frame';
-import { getMe, getOrgs } from '@/server/fns';
+import { keptFor } from '@/lib/kept';
+import { getMe, getPlaces } from '@/server/fns';
+
+const places = keptFor(30_000);
 
 // The pages that read a repository: its files and its changes. Anyone may
 // open them, signed in or not. Each page's loader decides what its viewer
@@ -11,8 +14,11 @@ import { getMe, getOrgs } from '@/server/fns';
 // a visitor has none to list.
 export const Route = createFileRoute('/_open')({
   beforeLoad: async () => ({ me: await getMe() }),
-  loader: ({ context }) => (context.me === null ? [] : getOrgs()),
-  staleTime: 30_000,
+  loader: ({ context }) => {
+    places.asked();
+    return context.me === null ? [] : getPlaces();
+  },
+  shouldReload: () => places.stale(),
   component: OpenLayout,
 });
 

@@ -285,6 +285,14 @@ describe('a grant that leaves paths out', () => {
     expect(page.status).toBe(200);
     expect(page.body).not.toContain('login.ts');
     expect(page.body).not.toContain('.env');
+    // The dashboard lists the repository by name, as the rail on every page
+    // does, and carries no grant: a grant names what it leaves out.
+    const home = await get(bob, '/');
+    expect(home.status).toBe(200);
+    expect(home.body).toContain(`/${org}/app/tree`);
+    expect(home.body).not.toContain('src/auth');
+    expect(home.body).not.toContain('login.ts');
+    expect(home.body).not.toContain('.env');
   });
 
   test('a change counts the excluded files and names none of them', async () => {
@@ -300,6 +308,14 @@ describe('a grant that leaves paths out', () => {
     const page = await get(bob, `/${org}/app/changes/3`);
     expect(page.body).toContain('2 files hidden');
     expect(page.body).not.toContain('login.ts');
+    // The list of versions counts the same way: the two files of version 3
+    // Bob may not read are a number on its line, and nothing names them.
+    const list = await get(bob, `/${org}/app/changes`);
+    expect(list.status).toBe(200);
+    expect(list.body).toContain('and 2 you may not read');
+    expect(list.body).not.toContain('login');
+    expect(list.body).not.toContain('.env');
+    expect(list.body).not.toContain('TOKEN');
     // The admin still sees all three.
     const all = JSON.parse(
       (await get(alice, `/api/changes/${org}/app/3`)).body

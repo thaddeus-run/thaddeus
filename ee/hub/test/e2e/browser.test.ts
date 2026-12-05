@@ -515,8 +515,11 @@ describe('in a browser', () => {
       .waitFor({ timeout: 60_000 });
 
     // Alice belongs to this organization alone, so the home page has one
-    // Settings link.
+    // Manage link, the gear beside the organization's name. It opens the
+    // organization's members, and the tabs there lead to its settings.
     await open(alice, '/');
+    await alice.getByRole('link', { name: /^Manage / }).click();
+    await alice.waitForURL(`${dev.base}/${org}/settings/members`);
     await alice.getByRole('link', { name: 'Settings', exact: true }).click();
     await alice.waitForURL(`${dev.base}/${org}/settings/general`);
     await alice

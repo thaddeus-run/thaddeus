@@ -6,7 +6,7 @@ import { IconCheck } from '@/components/icons';
 import { PENDING, Spinner } from '@/components/loading';
 import { AnimatePresence, m } from '@/components/motion';
 import { OrgHeader } from '@/components/org-header';
-import { Page } from '@/components/ui';
+import { Confirm, Page } from '@/components/ui';
 import { getMembers } from '@/server/fns';
 
 const SCOPES: readonly Scope[] = [
@@ -26,6 +26,38 @@ export const Route = createFileRoute('/_app/$org/settings/members')({
 });
 
 type Member = Awaited<ReturnType<typeof getMembers>>['members'][number];
+
+// What the page shows for one member while it differs from what the hub
+// holds: nothing is sent until Save.
+interface Draft {
+  readonly admin: boolean;
+  readonly grants: Grant[];
+}
+
+// A list of patterns the way the hub stores one: each once, in order.
+const patterns = (list: readonly string[] | undefined): string[] =>
+  [...new Set(list ?? [])].sort();
+
+// Grants as one string that says what they allow, not how they are written
+// down: the hub returns them in its own order of repositories, scopes and
+// patterns, and drops a pattern given twice.
+const stored = (list: readonly Grant[]): string =>
+  JSON.stringify(
+    list
+      .map((g) => [
+        g.repo,
+        [...g.scopes].sort(),
+        patterns(g.paths),
+        patterns(g.except),
+      ])
+      .sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+  );
+
+// Whether a draft says something the hub does not hold yet.
+const differs = (member: Member, draft: Draft | undefined): boolean =>
+  draft !== undefined &&
+  (draft.admin !== member.admin ||
+    stored(draft.grants) !== stored(member.grants));
 
 // Posts one member's settings and reloads the page's data.
 async function save(
@@ -52,6 +84,13 @@ function Members(): ReactNode {
   // list, or the first while none is, or when the chosen one is gone.
   const [chosen, setChosen] = useState<string | null>(null);
   const open = members.find((m) => m.email === chosen) ?? members[0];
+  // Each member's unsaved changes, by user id. They live here, not in the
+  // pane, so looking at another member does not throw them away.
+  const [drafts, setDrafts] = useState<Readonly<Record<string, Draft>>>({});
+  const setDraft = (userId: string, draft: Draft | undefined): void =>
+    setDrafts(({ [userId]: _before, ...rest }) =>
+      draft === undefined ? rest : { ...rest, [userId]: draft }
+    );
 
   async function add(event: FormEvent): Promise<void> {
     event.preventDefault();
@@ -60,8 +99,9 @@ function Members(): ReactNode {
       const refused = await save(org, { email, admin: false, grants: [] });
       setError(refused);
       if (refused === null) {
-        // Opens the person just added, whose grants are the next thing to set.
-        setChosen(email);
+        // Opens the person just added, whose grants are the next thing to
+        // set. The hub stores the address trimmed and in lower case.
+        setChosen(email.trim().toLowerCase());
         setEmail('');
         await router.invalidate();
       }
@@ -70,28 +110,41 @@ function Members(): ReactNode {
     }
   }
 
+  // The member the page is asking about, and whether their removal is on
+  // its way.
+  const [asking, setAsking] = useState<Member | null>(null);
+  const [removing, setRemoving] = useState(false);
   async function remove(member: Member): Promise<void> {
-    const res = await fetch(
-      `/api/orgs/${org}/members/${member.userId}/remove`,
-      { method: 'POST' }
-    );
-    setError(
-      res.ok
-        ? null
-        : (((await res.json().catch(() => ({}))) as { message?: string })
-            .message ?? 'Refused.')
-    );
-    await router.invalidate();
+    setRemoving(true);
+    try {
+      const res = await fetch(
+        `/api/orgs/${org}/members/${member.userId}/remove`,
+        { method: 'POST' }
+      );
+      setError(
+        res.ok
+          ? null
+          : (((await res.json().catch(() => ({}))) as { message?: string })
+              .message ?? 'Refused.')
+      );
+      await router.invalidate();
+      if (res.ok) setDraft(member.userId, undefined);
+    } finally {
+      setRemoving(false);
+      setAsking(null);
+    }
   }
 
   return (
     <Page>
       <OrgHeader org={org} current="members" />
       <form onSubmit={(e) => void add(e)} className="bar">
-        <h1>Members</h1>
-        <span className="text-muted">
-          {`${members.length} ${members.length === 1 ? 'person' : 'people'}`}
-        </span>
+        <div className="flex items-baseline gap-x-2.5">
+          <h1>Members</h1>
+          <span className="text-muted">
+            {`${members.length} ${members.length === 1 ? 'person' : 'people'}`}
+          </span>
+        </div>
         <span className="flex-1" />
         <input
           type="email"
@@ -102,7 +155,7 @@ function Members(): ReactNode {
           onChange={(e) => setEmail(e.target.value)}
           className="input h-8 max-w-72"
         />
-        <button type="submit" className="btn" disabled={adding}>
+        <button type="submit" className="btn btn-quiet" disabled={adding}>
           {adding && <Spinner className="size-3.5" />}
           Add member
         </button>
@@ -120,8 +173,8 @@ function Members(): ReactNode {
                 <button
                   type="button"
                   onClick={() => setChosen(m.email)}
-                  aria-pressed={m.email === open?.email}
-                  className="hover:bg-fill aria-pressed:bg-fill flex w-full items-center gap-2.5 rounded-lg p-2 text-left"
+                  aria-current={m.email === open?.email ? 'true' : undefined}
+                  className="hover:bg-fill aria-[current=true]:bg-fill flex w-full items-center gap-2.5 rounded-lg p-2 text-left"
                 >
                   <span
                     className="avatar size-7 text-[13px]"
@@ -137,6 +190,9 @@ function Members(): ReactNode {
                       {`${m.grants.length} of ${repositories.length} ${repositories.length === 1 ? 'repository' : 'repositories'}`}
                     </span>
                   </span>
+                  {differs(m, drafts[m.userId]) && (
+                    <span className="tag tag-accent">unsaved</span>
+                  )}
                   {m.admin && <span className="tag">admin</span>}
                 </button>
               </li>
@@ -149,40 +205,60 @@ function Members(): ReactNode {
             org={org}
             member={open}
             repositories={repositories}
+            draft={drafts[open.userId]}
+            onDraft={(draft) => setDraft(open.userId, draft)}
             onSaved={async (refused) => {
               setError(refused);
               await router.invalidate();
+              // What was saved is what the hub holds now, so the draft is
+              // done. A refused save keeps it, to correct and send again.
+              if (refused === null) setDraft(open.userId, undefined);
             }}
-            onRemove={() => void remove(open)}
+            onRemove={() => setAsking(open)}
           />
         )}
       </div>
+      <Confirm
+        open={asking !== null}
+        title={`Remove ${asking?.email ?? 'this member'}?`}
+        action="Remove member"
+        busy={removing}
+        onConfirm={() => asking !== null && void remove(asking)}
+        onCancel={() => setAsking(null)}
+      >
+        <p>
+          They leave the organization and lose every grant in it, at once. To
+          bring them back, add them again and set their grants again.
+        </p>
+      </Confirm>
     </Page>
   );
 }
 
 // One member's settings: whether they are an admin, and what they may do on
 // which paths of each repository. Nothing is sent until Save, and the bar
-// says so while what is shown differs from what is stored.
+// says so while what is shown differs from what is stored. The changes
+// themselves are the page's (`draft`), so they outlast this pane.
 function MemberGrants(props: {
   readonly org: string;
   readonly member: Member;
   readonly repositories: readonly string[];
+  readonly draft: Draft | undefined;
+  readonly onDraft: (draft: Draft) => void;
   readonly onSaved: (refused: string | null) => Promise<void>;
   readonly onRemove: () => void;
 }): ReactNode {
   const { member, repositories } = props;
-  const [admin, setAdmin] = useState(member.admin);
-  const [grants, setGrants] = useState<Grant[]>(member.grants);
+  const admin = props.draft?.admin ?? member.admin;
+  const grants = props.draft?.grants ?? member.grants;
+  const setAdmin = (next: boolean): void =>
+    props.onDraft({ admin: next, grants });
+  const setGrants = (next: Grant[]): void =>
+    props.onDraft({ admin, grants: next });
   const [saving, setSaving] = useState(false);
   const grantFor = (repo: string): Grant | undefined =>
     grants.find((g) => g.repo === repo);
-  // Whether the page shows something the hub does not hold yet, whatever
-  // order the grants are in.
-  const stored = (list: readonly Grant[]): string =>
-    JSON.stringify([...list].sort((a, b) => a.repo.localeCompare(b.repo)));
-  const unsaved =
-    admin !== member.admin || stored(grants) !== stored(member.grants);
+  const unsaved = differs(member, props.draft);
 
   function toggle(repo: string, scope: Scope): void {
     const current = grantFor(repo);
@@ -191,10 +267,15 @@ function MemberGrants(props: {
         ? current.scopes.filter((s) => s !== scope)
         : [...(current?.scopes ?? []), scope];
     const rest = grants.filter((g) => g.repo !== repo);
+    // The grant keeps its paths and what it leaves out; only an unticked
+    // last scope drops it.
     setGrants(
       scopes.length === 0
         ? rest
-        : [...rest, { repo, scopes, paths: current?.paths ?? ['**'] }]
+        : [
+            ...rest,
+            { ...current, repo, scopes, paths: current?.paths ?? ['**'] },
+          ]
     );
   }
 
@@ -232,7 +313,7 @@ function MemberGrants(props: {
 
   return (
     <section
-      className="panel flex min-h-0 min-w-0 flex-1 flex-col self-start overflow-hidden max-md:self-stretch"
+      className="panel flex max-h-full min-h-0 max-w-[62rem] min-w-0 flex-1 flex-col self-start overflow-hidden max-md:self-stretch"
       aria-label={member.email}
     >
       <div className="border-rule flex min-h-12 flex-wrap items-center gap-x-3 gap-y-1 border-b px-4 py-2">
@@ -257,7 +338,7 @@ function MemberGrants(props: {
           admin
           <input
             type="checkbox"
-            className="peer sr-only"
+            className="sr-only"
             checked={admin}
             onChange={(e) => setAdmin(e.target.checked)}
           />
@@ -272,16 +353,14 @@ function MemberGrants(props: {
               .then(props.onSaved)
               .finally(() => setSaving(false));
           }}
-          className="btn btn-sm"
+          // Save is the one thing to do once something changed, and a
+          // quiet button until then.
+          className={unsaved ? 'btn btn-sm' : 'btn btn-quiet btn-sm'}
         >
           {saving && <Spinner className="size-3" />}
           Save
         </button>
-        <button
-          type="button"
-          onClick={props.onRemove}
-          className="btn btn-quiet btn-sm btn-warn"
-        >
+        <button type="button" onClick={props.onRemove} className="lnk lnk-warn">
           Remove
         </button>
       </div>

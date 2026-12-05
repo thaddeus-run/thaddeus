@@ -15,7 +15,7 @@ export const Route = createFileRoute('/_app/$org/settings/general')({
 });
 
 function OrgSettings(): ReactNode {
-  const { org, name } = Route.useLoaderData();
+  const { org } = Route.useLoaderData();
   const router = useRouter();
   const [handle, setHandle] = useState(org);
   const [error, setError] = useState<string | null>(null);
@@ -61,12 +61,9 @@ function OrgSettings(): ReactNode {
       <Scroller>
         <form onSubmit={(e) => void rename(e)} className="panel p-5">
           <div className="flex max-w-md flex-col gap-3">
-            {name !== '' && (
-              <p className="text-[15px] font-semibold tracking-tight">{name}</p>
-            )}
             <div>
               <label htmlFor="handle" className="label">
-                Handle, the first part of every repository address
+                Handle
               </label>
               <input
                 id="handle"
@@ -79,7 +76,8 @@ function OrgSettings(): ReactNode {
                 autoComplete="off"
               />
               <p className="text-muted mt-1.5 text-[13px]">
-                The old handle keeps redirecting members here. Nobody else can
+                The first part of every repository address. After a rename the
+                old handle keeps redirecting members here, and nobody else can
                 take it.
               </p>
             </div>

@@ -1,7 +1,12 @@
 import { createFileRoute, getRouteApi, Link } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
 
-import { IconChevron, IconOrgNew, IconRepoOn } from '@/components/icons';
+import {
+  IconChevron,
+  IconOrgNew,
+  IconRepoOn,
+  IconSettings,
+} from '@/components/icons';
 import { Empty, Page, Scroller } from '@/components/ui';
 
 // The dashboard: every organization the user belongs to and the repositories
@@ -22,14 +27,18 @@ function Home(): ReactNode {
   return (
     <Page narrow>
       <div className="bar">
-        <h1>Repositories</h1>
-        {orgs.length > 0 && (
-          <span className="text-muted">
-            {`${repositories} in ${count(orgs.length, 'organization', 'organizations')}`}
-          </span>
-        )}
+        <div className="flex items-baseline gap-x-2.5">
+          <h1>Repositories</h1>
+          {orgs.length > 0 && (
+            <span className="text-muted">
+              {`${repositories} in ${count(orgs.length, 'organization', 'organizations')}`}
+            </span>
+          )}
+        </div>
         <span className="flex-1" />
-        <Link to="/new" className="btn">
+        {/* Opening a repository is what this page is for, so this is a
+            quiet button, unless there is nothing else to do here. */}
+        <Link to="/new" className={orgs.length === 0 ? 'btn' : 'btn btn-quiet'}>
           New organization
         </Link>
       </div>
@@ -40,42 +49,38 @@ function Home(): ReactNode {
             add you.
           </Empty>
         )}
+        {/* An organization is a name over the panel of its repositories. The
+            name is larger than a repository's, since it heads them. An admin
+            gets one way into the organization's own pages (its members,
+            usage and settings, which that page's tabs offer): a gear beside
+            the name, well away from the page's own button. */}
         {orgs.map((o) => (
-          <section key={o.org} className="panel overflow-hidden">
-            <header className="flex min-h-12 flex-wrap items-center gap-x-3 px-4 py-1.5">
-              <h2 className="text-[15px] font-semibold tracking-tight">
+          <section key={o.org} className="mt-3 first:mt-0">
+            <header className="flex min-h-9 flex-wrap items-center gap-x-2 gap-y-1 pb-1.5 pl-4">
+              <h2 className="text-[16px] font-semibold tracking-tight">
                 {o.name}
               </h2>
-              <span className="text-muted font-mono text-[13px]">{o.org}</span>
-              <span className="flex-1" />
+              {/* The handle is the organization's part of an address. It
+                  is only worth saying where the name does not say it. */}
+              {o.name.toLowerCase() !== o.org && (
+                <span className="text-muted font-mono text-[12.5px]">
+                  {o.org}
+                </span>
+              )}
               {o.admin && (
-                <div className="-mr-2 flex">
-                  <Link
-                    to="/$org/settings/members"
-                    params={{ org: o.org }}
-                    className="lnk"
-                  >
-                    Members
-                  </Link>
-                  <Link
-                    to="/$org/settings/usage"
-                    params={{ org: o.org }}
-                    className="lnk"
-                  >
-                    Usage
-                  </Link>
-                  <Link
-                    to="/$org/settings/general"
-                    params={{ org: o.org }}
-                    className="lnk"
-                  >
-                    Settings
-                  </Link>
-                </div>
+                <Link
+                  to="/$org/settings/members"
+                  params={{ org: o.org }}
+                  className="icon-btn"
+                  aria-label={`Manage ${o.name}`}
+                  title="Members, usage and settings"
+                >
+                  <IconSettings />
+                </Link>
               )}
             </header>
             {o.repositories.length === 0 ? (
-              <p className="text-muted border-rule border-t px-4 py-3.5">
+              <p className="panel text-muted px-4 py-3.5">
                 No repositories. An admin moves one in with{' '}
                 <code className="text-ink font-mono text-[13px]">
                   thaddeus hub migrate
@@ -83,22 +88,22 @@ function Home(): ReactNode {
                 .
               </p>
             ) : (
-              <ul>
-                {o.repositories.map((r) => (
-                  <li key={r.name} className="border-rule border-t">
+              <ul className="panel overflow-hidden">
+                {o.repositories.map((repo) => (
+                  <li
+                    key={repo}
+                    className="border-rule border-t first:border-t-0"
+                  >
                     <Link
                       to="/$org/$repo/tree/$"
-                      params={{ org: o.org, repo: r.name, _splat: '' }}
+                      params={{ org: o.org, repo, _splat: '' }}
                       className="group hover:bg-fill/70 flex items-center gap-3 px-4 py-2.5"
                     >
                       <span className="glyph text-accent">
                         <IconRepoOn />
                       </span>
                       <span className="min-w-0 flex-1 truncate font-medium">
-                        {r.name}
-                      </span>
-                      <span className="text-muted hidden font-mono text-[13px] sm:inline">
-                        {o.org}/{r.name}
+                        {repo}
                       </span>
                       <span className="text-faint group-hover:text-ink">
                         <IconChevron className="-rotate-90" />

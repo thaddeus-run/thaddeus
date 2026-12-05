@@ -1,5 +1,11 @@
 import { Link, useRouter, useRouterState } from '@tanstack/react-router';
-import { type ReactNode, useEffect, useState } from 'react';
+import {
+  type ReactNode,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 
 import {
   IconHome,
@@ -11,15 +17,19 @@ import {
   IconRepoOn,
   IconSessions,
   IconSessionsOn,
+  IconSignIn,
   IconSignOut,
+  IconThemeDark,
+  IconThemeLight,
   IconUsage,
   IconUsageOn,
   IconX,
 } from './icons';
 import { GLIDE, m } from './motion';
-import type { getOrgs } from '@/server/fns';
+import { setTheme, useTheme } from '@/lib/theme';
+import type { getPlaces } from '@/server/fns';
 
-type Orgs = Awaited<ReturnType<typeof getOrgs>>;
+type Orgs = Awaited<ReturnType<typeof getPlaces>>;
 
 // What one place in the rail holds. The current one sits on a white panel,
 // and that panel is one element shared by every link (`layoutId`), so it
@@ -43,6 +53,12 @@ function Place(props: {
   );
 }
 
+// How far down the reader had scrolled the rail's repositories. The pages
+// that need a signed-in user and the ones anyone may open are two layouts,
+// each with its own frame, so going from one to the other builds the rail
+// again; this puts it back where it was.
+let railScroll = 0;
+
 // The attributes that mark a rail link as the current place.
 const here = (on: boolean) =>
   on ? ({ 'data-here': '', 'aria-current': 'page' } as const) : {};
@@ -61,29 +77,67 @@ export function AppFrame(props: {
   // The page being opened, from the click on, so the rail never lags.
   const path = useRouterState({ select: (s) => s.location.pathname });
   const loading = useRouterState({ select: (s) => s.status === 'pending' });
+  const theme = useTheme();
+  const other = theme === 'dark' ? 'light' : 'dark';
+  // Shows the other theme. The button carries what it will do, as a sun or
+  // a moon and in words.
+  const themeSwitch = (
+    <button
+      type="button"
+      onClick={() => setTheme(other)}
+      className="icon-btn"
+      aria-label={`Use the ${other} theme`}
+      title={`Use the ${other} theme`}
+    >
+      {other === 'dark' ? <IconThemeDark /> : <IconThemeLight />}
+    </button>
+  );
   const [drawer, setDrawer] = useState(false);
-  // The drawer closes once a place in it was chosen, and on Escape.
+  const close = (): void => setDrawer(false);
+  const menu = useRef<HTMLButtonElement>(null);
+  const shut = useRef<HTMLButtonElement>(null);
+  const repositories = useRef<HTMLDivElement>(null);
+  // The drawer closes once a place in it was chosen (each link also closes
+  // it, for the place the reader is already on), and on Escape. While it is
+  // open the keyboard is in it, and goes back to the button that opened it.
   useEffect(() => setDrawer(false), [path]);
   useEffect(() => {
     if (!drawer) return;
+    const opener = menu.current;
+    shut.current?.focus();
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') setDrawer(false);
     };
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      opener?.focus();
+    };
   }, [drawer]);
+  useLayoutEffect(() => {
+    if (repositories.current !== null)
+      repositories.current.scrollTop = railScroll;
+  }, []);
 
+  // What the router kept belongs to whoever just left: their repositories
+  // must not be there for the next person who signs in on this tab.
   async function signOut(): Promise<void> {
     await fetch('/api/logout', { method: 'POST' });
     await router.navigate({ to: '/sign-in' });
+    router.clearCache();
   }
 
   const under = (prefix: string): boolean =>
     path === prefix || path.startsWith(`${prefix}/`);
-  const atHome = path === '/' || under('/new');
-  const atMachines = under('/settings/keys') || under('/link');
-  const atSessions = under('/settings/sessions');
-  const atUsage = under('/settings/usage') || under('/limit');
+  // The hub's own pages are named in full: an organization may be called
+  // `limit`, and its pages start with the same letters as /limit.
+  const atHome = path === '/' || path === '/new';
+  const atMachines = path === '/settings/keys' || path === '/link';
+  const atSessions = path === '/settings/sessions';
+  const atUsage = path === '/settings/usage' || path === '/limit';
+  // An organization's own pages. A repository may be called `settings`, and
+  // its pages are under the same prefix, so these three are named too.
+  const orgPage = /^\/[^/]+\/settings\/(members|usage|general)$/.test(path);
 
   return (
     <div className="frame">
@@ -92,33 +146,40 @@ export function AppFrame(props: {
           type="button"
           className="rail-veil"
           aria-label="Close the menu"
-          onClick={() => setDrawer(false)}
+          onClick={close}
         />
       )}
-      <aside className="rail" data-open={drawer ? '' : undefined}>
+      {/* Not an <aside>: the pages' own trees are the asides, and the rail
+          is navigation, which its <nav>s say. */}
+      <div className="rail" data-open={drawer ? '' : undefined}>
         <div className="flex items-center justify-between pr-1 pb-3 pl-2.5">
           <Link
             to={me === null ? '/sign-in' : '/'}
             className="text-base font-semibold tracking-tight"
+            onClick={close}
           >
             ThadHub
           </Link>
           <button
+            ref={shut}
             type="button"
             className="icon-btn md:hidden"
             aria-label="Close the menu"
-            onClick={() => setDrawer(false)}
+            onClick={close}
           >
             <IconX />
           </button>
         </div>
         {me === null ? (
-          <nav aria-label="ThadHub" className="flex flex-col gap-0.5">
-            <Link to="/sign-in" className="rail-link">
-              <IconSignOut />
-              Sign in
-            </Link>
-          </nav>
+          <>
+            <nav aria-label="ThadHub" className="flex flex-col gap-0.5">
+              <Link to="/sign-in" className="rail-link" onClick={close}>
+                <IconSignIn />
+                Sign in
+              </Link>
+            </nav>
+            <div className="mt-auto flex justify-end pt-3">{themeSwitch}</div>
+          </>
         ) : (
           <>
             <nav aria-label="ThadHub" className="flex flex-col gap-0.5">
@@ -126,6 +187,7 @@ export function AppFrame(props: {
                 to="/"
                 activeOptions={{ exact: true }}
                 className="rail-link"
+                onClick={close}
                 {...here(atHome)}
               >
                 <Place
@@ -139,6 +201,7 @@ export function AppFrame(props: {
               <Link
                 to="/settings/keys"
                 className="rail-link"
+                onClick={close}
                 {...here(atMachines)}
               >
                 <Place
@@ -152,6 +215,7 @@ export function AppFrame(props: {
               <Link
                 to="/settings/sessions"
                 className="rail-link"
+                onClick={close}
                 {...here(atSessions)}
               >
                 <Place
@@ -165,6 +229,7 @@ export function AppFrame(props: {
               <Link
                 to="/settings/usage"
                 className="rail-link"
+                onClick={close}
                 {...here(atUsage)}
               >
                 <Place
@@ -176,7 +241,13 @@ export function AppFrame(props: {
                 </Place>
               </Link>
             </nav>
-            <div className="-mr-2 min-h-0 flex-1 overflow-y-auto pr-2">
+            <div
+              ref={repositories}
+              className="-mr-2 min-h-0 flex-1 overflow-y-auto pr-2"
+              onScroll={(e) => {
+                railScroll = e.currentTarget.scrollTop;
+              }}
+            >
               {orgs.map((o) => (
                 <nav
                   key={o.org}
@@ -189,11 +260,12 @@ export function AppFrame(props: {
                         to="/$org/settings/members"
                         params={{ org: o.org }}
                         className={
-                          under(`/${o.org}/settings`)
+                          orgPage && under(`/${o.org}/settings`)
                             ? 'text-ink'
                             : 'hover:text-ink'
                         }
                         title="Members, usage and settings"
+                        onClick={close}
                       >
                         {o.name === '' ? o.org : o.name}
                       </Link>
@@ -203,14 +275,19 @@ export function AppFrame(props: {
                       o.name
                     )}
                   </div>
-                  {o.repositories.map((r) => {
-                    const open = under(`/${o.org}/${r.name}`);
+                  {o.repositories.map((repo) => {
+                    const open = !orgPage && under(`/${o.org}/${repo}`);
                     return (
                       <Link
-                        key={r.name}
+                        key={repo}
                         to="/$org/$repo/tree/$"
-                        params={{ org: o.org, repo: r.name, _splat: '' }}
+                        params={{ org: o.org, repo, _splat: '' }}
                         className="rail-link"
+                        // The rail is on the way to everything else, so a
+                        // repository loads ahead only under a pointer that
+                        // rests on it, not one passing over.
+                        preloadDelay={200}
+                        onClick={close}
                         {...here(open)}
                       >
                         <Place
@@ -218,7 +295,7 @@ export function AppFrame(props: {
                           icon={<IconRepo />}
                           iconHere={<IconRepoOn color="var(--accent)" />}
                         >
-                          {r.name}
+                          {repo}
                         </Place>
                       </Link>
                     );
@@ -226,13 +303,14 @@ export function AppFrame(props: {
                 </nav>
               ))}
             </div>
-            <div className="text-muted flex items-center gap-2 pt-3 pl-2.5">
-              <span className="avatar" aria-hidden="true">
+            <div className="text-muted flex items-center gap-1.5 pt-3 pl-2.5">
+              <span className="avatar mr-0.5" aria-hidden="true">
                 {me.email.slice(0, 1).toUpperCase()}
               </span>
               <span className="min-w-0 flex-1 truncate" title={me.email}>
                 {me.email}
               </span>
+              {themeSwitch}
               <button
                 type="button"
                 onClick={() => void signOut()}
@@ -245,8 +323,10 @@ export function AppFrame(props: {
             </div>
           </>
         )}
-      </aside>
-      <div className="main relative">
+      </div>
+      {/* Under the open drawer the page is out of reach, for the keyboard
+          and a screen reader as for the pointer. */}
+      <div className="main relative" inert={drawer}>
         {loading && (
           <div
             className="progress appear-late"
@@ -256,6 +336,7 @@ export function AppFrame(props: {
         )}
         <header className="flex h-11 flex-none items-center gap-2 md:hidden">
           <button
+            ref={menu}
             type="button"
             className="icon-btn"
             aria-label="Open the menu"

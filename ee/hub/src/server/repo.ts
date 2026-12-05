@@ -492,6 +492,26 @@ export async function loadChange(
 }
 
 /**
+ * How much one version changed, for a list of versions: how many files the
+ * viewer may read of it changed, how many they may not, and the lines of
+ * its patches added up (null while any of them has none stored).
+ */
+export interface ChangeSize {
+  readonly files: number;
+  readonly hidden: number;
+  readonly lines: ChangeLines | null;
+}
+
+/** `ChangeSize` of one version, from the same records as its change page. */
+export async function changeSize(
+  open: OpenRepo,
+  versionText: string
+): Promise<ChangeSize> {
+  const { files, hidden, lines } = await changeParts(open, versionText);
+  return { files: files.length, hidden, lines };
+}
+
+/**
  * What one slice of counting a change's lines left: `lines` once every
  * readable patch has its lines, and `left`, the files a later slice still
  * has to look at.

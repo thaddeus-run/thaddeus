@@ -255,6 +255,21 @@ describe('/api/why', () => {
       name: null,
       machine: null,
     });
+    // The list of versions says the same and no more. Version 2's why is on
+    // src/a.ts too, so Bob's list has it. Version 4's is only on a path
+    // outside his grant, so its line carries none, and no line names that
+    // path or the email only an admin sees.
+    const list = await bob.fetch(`/${org}/app/changes`);
+    expect(list.status).toBe(200);
+    const lines = await list.text();
+    expect(lines).toContain('rotate the key and bump a');
+    expect(lines).not.toContain('secret rotation note');
+    expect(lines).not.toContain('secret/');
+    expect(lines).not.toContain('alice@hub.test');
+    // The admin's list has both.
+    const all = await (await alice.fetch(`/${org}/app/changes`)).text();
+    expect(all).toContain('secret rotation note');
+    expect(all).toContain('alice@hub.test');
   });
 
   test('anyone who may not read the repository gets the shared refusals', async () => {

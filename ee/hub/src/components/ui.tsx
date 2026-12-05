@@ -1,6 +1,7 @@
-import { type ReactNode, useEffect, useState } from 'react';
+import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
 
-import { IconCheck, IconCopy } from './icons';
+import { IconCheck, IconCopy, IconLink } from './icons';
+import { Spinner } from './loading';
 
 // A page under the frame: what it holds, top to bottom, with the gap the
 // panels keep between them. The last thing in it takes the room that is
@@ -28,30 +29,53 @@ export function Scroller(props: { readonly children: ReactNode }): ReactNode {
   );
 }
 
-// A command to run somewhere else, with a button that copies it and says so.
-export function Command(props: { readonly children: string }): ReactNode {
+// Copies a text to the clipboard and remembers having done so for a moment,
+// so a button can say "Copied" and then be itself again.
+function useCopy(text: () => string): readonly [boolean, () => void] {
   const [copied, setCopied] = useState(false);
   useEffect(() => {
     if (!copied) return;
     const back = setTimeout(() => setCopied(false), 1600);
     return () => clearTimeout(back);
   }, [copied]);
+  return [
+    copied,
+    () => {
+      void navigator.clipboard.writeText(text()).then(() => setCopied(true));
+    },
+  ];
+}
+
+// A command to run somewhere else, with a button that copies it and says so.
+export function Command(props: { readonly children: string }): ReactNode {
+  const [copied, copy] = useCopy(() => props.children);
   return (
     <div className="cmd">
       <code>{props.children}</code>
-      <button
-        type="button"
-        className="lnk"
-        onClick={() => {
-          void navigator.clipboard
-            .writeText(props.children)
-            .then(() => setCopied(true));
-        }}
-      >
+      <button type="button" className="lnk" onClick={copy}>
         {copied ? <IconCheck /> : <IconCopy />}
         <span aria-live="polite">{copied ? 'Copied' : 'Copy'}</span>
       </button>
     </div>
+  );
+}
+
+// A button that copies an address of this hub, given as a path, and says
+// so. It stays where it is: the reader pressed it to take the address with
+// them, not to go there.
+export function CopyLink(props: {
+  readonly href: string;
+  readonly title?: string;
+  readonly children: string;
+}): ReactNode {
+  const [copied, copy] = useCopy(
+    () => new URL(props.href, window.location.origin).href
+  );
+  return (
+    <button type="button" className="lnk" title={props.title} onClick={copy}>
+      {copied ? <IconCheck /> : <IconLink />}
+      <span aria-live="polite">{copied ? 'Copied' : props.children}</span>
+    </button>
   );
 }
 
@@ -71,5 +95,63 @@ export function Empty(props: {
         )}
       </div>
     </div>
+  );
+}
+
+// Asks before something that cannot be taken back, and says what it will
+// do. On the page such an action is a small button, since it is not what
+// the page is for; here it is the one thing to do, so it is the filled one.
+// It is the browser's own modal dialog: the keyboard stays in it, Escape
+// closes it, and the focus goes back to the button that opened it.
+export function Confirm(props: {
+  readonly open: boolean;
+  readonly title: string;
+  // What the button that goes ahead says, such as "Remove key".
+  readonly action: string;
+  readonly busy?: boolean;
+  readonly onConfirm: () => void;
+  readonly onCancel: () => void;
+  readonly children: ReactNode;
+}): ReactNode {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const title = useId();
+  useEffect(() => {
+    const el = dialog.current;
+    if (el === null) return;
+    if (props.open && !el.open) el.showModal();
+    if (!props.open && el.open) el.close();
+  }, [props.open]);
+  return (
+    <dialog
+      ref={dialog}
+      className="dialog"
+      aria-labelledby={title}
+      onClose={props.onCancel}
+    >
+      <h2 id={title} className="text-base font-semibold tracking-tight">
+        {props.title}
+      </h2>
+      <div className="text-muted mt-2 flex flex-col gap-2">
+        {props.children}
+      </div>
+      <div className="mt-5 flex justify-end gap-2">
+        <button
+          type="button"
+          className="btn btn-quiet"
+          onClick={props.onCancel}
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          className="btn btn-danger"
+          disabled={props.busy}
+          onClick={props.onConfirm}
+        >
+          {props.busy === true && <Spinner className="size-3.5" />}
+          {props.action}
+        </button>
+      </div>
+    </dialog>
   );
 }

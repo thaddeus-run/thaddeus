@@ -51,7 +51,7 @@ function NewOrg(): ReactNode {
           <div className="flex max-w-md flex-col gap-4">
             <div>
               <label htmlFor="handle" className="label">
-                Handle, the first part of every repository address
+                Handle
               </label>
               <input
                 id="handle"
@@ -63,7 +63,8 @@ function NewOrg(): ReactNode {
                 autoComplete="off"
               />
               <p className="text-muted mt-1.5 text-[13px]">
-                Small letters, digits and hyphens, up to 39.
+                The first part of every repository address. Small letters,
+                digits and hyphens, up to 39.
               </p>
             </div>
             <div>

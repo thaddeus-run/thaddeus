@@ -2,8 +2,9 @@ import { createFileRoute, useRouter } from '@tanstack/react-router';
 import { type ReactNode, useState } from 'react';
 
 import { IconKey } from '@/components/icons';
-import { PENDING, Spinner } from '@/components/loading';
-import { Command, Empty, Page, Scroller } from '@/components/ui';
+import { PENDING } from '@/components/loading';
+import { Command, Confirm, Empty, Page, Scroller } from '@/components/ui';
+import { When } from '@/components/when';
 import { getLinkedKeys } from '@/server/fns';
 
 export const Route = createFileRoute('/_app/settings/keys')({
@@ -16,28 +17,32 @@ export const Route = createFileRoute('/_app/settings/keys')({
 function Keys(): ReactNode {
   const keys = Route.useLoaderData();
   const router = useRouter();
-  // The key being removed, so its row says so until the list is back.
-  const [removing, setRemoving] = useState<string | null>(null);
+  // The key the page is asking about, and whether its removal is on its way.
+  const [asking, setAsking] = useState<(typeof keys)[number] | null>(null);
+  const [removing, setRemoving] = useState(false);
   async function remove(did: string): Promise<void> {
-    setRemoving(did);
+    setRemoving(true);
     try {
       await fetch(`/api/keys/${encodeURIComponent(did)}/remove`, {
         method: 'POST',
       });
       await router.invalidate();
     } finally {
-      setRemoving(null);
+      setRemoving(false);
+      setAsking(null);
     }
   }
   return (
     <Page narrow>
       <div className="bar">
-        <h1>Linked machine keys</h1>
-        {keys.length > 0 && (
-          <span className="text-muted">
-            {`${keys.length} ${keys.length === 1 ? 'key' : 'keys'}`}
-          </span>
-        )}
+        <div className="flex items-baseline gap-x-2.5">
+          <h1>Linked machine keys</h1>
+          {keys.length > 0 && (
+            <span className="text-muted">
+              {`${keys.length} ${keys.length === 1 ? 'key' : 'keys'}`}
+            </span>
+          )}
+        </div>
       </div>
       <Scroller>
         {keys.length === 0 ? (
@@ -51,42 +56,62 @@ function Keys(): ReactNode {
                 <span className="glyph text-accent">
                   <IconKey />
                 </span>
+                {/* The machine's name is what a person knows it by; its key
+                    and the day it was linked are for telling two apart. */}
                 <div className="min-w-0 flex-1">
                   <div className="font-medium">{k.machine}</div>
-                  <div className="text-muted truncate text-[13px]">
-                    <span className="font-mono text-[12.5px]" title={k.did}>
-                      {k.did.slice(0, 14)}…{k.did.slice(-6)}
-                    </span>
-                    , linked {new Date(k.createdAt).toLocaleString()}
+                  <div
+                    className="text-muted truncate font-mono text-[12.5px]"
+                    title={k.did}
+                  >
+                    {k.did.slice(0, 14)}…{k.did.slice(-6)}
                   </div>
                 </div>
+                <span className="text-muted text-[13px] max-sm:hidden">
+                  Linked <When at={k.createdAt} />
+                </span>
                 <button
                   type="button"
-                  onClick={() => void remove(k.did)}
-                  disabled={removing !== null}
-                  className="btn btn-quiet btn-sm btn-warn"
+                  onClick={() => setAsking(k)}
+                  className="lnk lnk-warn"
                 >
-                  {removing === k.did && <Spinner className="size-3" />}
                   Remove
                 </button>
               </li>
             ))}
           </ul>
         )}
-        <p className="text-muted px-4 text-[13px]">
-          Each machine keeps its own key. Removing a key revokes everything it
-          holds at once.
-        </p>
         <section className="panel p-5">
-          <h2 className="mb-1 text-[15px] font-semibold tracking-tight">
-            Link a machine
-          </h2>
+          <h2 className="mb-1 font-semibold">Link a machine</h2>
           <p className="text-muted mb-3">
             Run this on the machine, then confirm here the code it shows.
           </p>
           <Command>thaddeus hub login</Command>
         </section>
       </Scroller>
+      <Confirm
+        open={asking !== null}
+        title={`Remove the key of ${asking?.machine ?? 'this machine'}?`}
+        action="Remove key"
+        busy={removing}
+        onConfirm={() => asking !== null && void remove(asking.did)}
+        onCancel={() => setAsking(null)}
+      >
+        <p>ThadHub takes back everything this key may do, at once.</p>
+        <p>
+          The machine itself stays logged in. Its{' '}
+          <code className="text-ink font-mono text-[13px]">thaddeus</code> still
+          points at this hub and is refused, until you run{' '}
+          <code className="text-ink font-mono text-[13px]">
+            thaddeus hub login
+          </code>{' '}
+          there again.{' '}
+          <code className="text-ink font-mono text-[13px]">
+            thaddeus hub logout
+          </code>{' '}
+          clears the login on the machine.
+        </p>
+      </Confirm>
     </Page>
   );
 }

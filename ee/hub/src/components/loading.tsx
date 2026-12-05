@@ -52,7 +52,8 @@ export function LoadingCover(props: {
 
 // The shape of a page that is on its way: a bar and a panel of rows, where
 // the real ones will be. The router shows it when a page's data takes longer
-// than a moment (router.tsx), so the frame stays and only the page waits.
+// than a moment (`PENDING`, below), so the frame stays and only the page
+// waits.
 export function PagePending(): ReactNode {
   return (
     <div

@@ -1,14 +1,19 @@
-import { createFileRoute, Link, useRouterState } from '@tanstack/react-router';
+import {
+  createFileRoute,
+  Link,
+  useRouter,
+  useRouterState,
+} from '@tanstack/react-router';
 import type { ReactNode } from 'react';
 
 import { ClientOnly } from '@/components/client-only';
 import { FileView, rawUrl } from '@/components/file-view';
-import { IconDownload, IconFile, IconLink } from '@/components/icons';
+import { IconDownload, IconFile } from '@/components/icons';
 import { Loading, LoadingCover } from '@/components/loading';
 import { rawFetchScript } from '@/components/raw-download';
 import { RepoHeader } from '@/components/repo-header';
 import { RepoTree } from '@/components/repo-tree';
-import { Page } from '@/components/ui';
+import { CopyLink, Page } from '@/components/ui';
 import { HighlightPool } from '@/components/worker-pool';
 import { getTreePage } from '@/server/fns';
 
@@ -107,6 +112,7 @@ function Files(): ReactNode {
   const { at } = Route.useSearch();
   const { me } = Route.useRouteContext();
   const opening = useOpening(org, repo);
+  const router = useRouter();
   const pinned = at !== undefined;
   const base = file === null ? '' : rawUrl(org, repo, file.path);
   // The page reads a large file from the raw route at the version it shows.
@@ -150,19 +156,30 @@ function Files(): ReactNode {
               </Link>
             </>
           )}
-          <span className="flex-1" />
-          {!pinned && (
-            <Link
-              to="/$org/$repo/tree/$"
-              params={{ org, repo, _splat: _splat ?? '' }}
-              search={{ at: version }}
-              className="lnk -mr-2"
-              title="An address that keeps showing this version"
+          {pinned && (
+            <span
+              className="tag"
+              title="This address keeps showing this version"
             >
-              <IconLink />
-              Link to this version
-            </Link>
+              pinned
+            </span>
           )}
+          <span className="flex-1" />
+          {/* The address that keeps showing this version, to take along.
+              The button copies it and stays; it used to open that address
+              and then vanish, which told the reader nothing. */}
+          <CopyLink
+            href={
+              router.buildLocation({
+                to: '/$org/$repo/tree/$',
+                params: { org, repo, _splat: _splat ?? '' },
+                search: { at: version },
+              }).href
+            }
+            title="An address that keeps showing this version"
+          >
+            Copy link to this version
+          </CopyLink>
         </div>
         <div className="flex min-h-0 flex-1 gap-2 max-md:flex-col">
           <aside
@@ -217,7 +234,7 @@ function Files(): ReactNode {
                   <span className="text-muted text-[13px] whitespace-nowrap max-sm:hidden">
                     {`${file.lines.toLocaleString('en-US')} ${file.lines === 1 ? 'line' : 'lines'}`}
                   </span>
-                  <a href={raw} className="lnk -mr-2">
+                  <a href={raw} className="lnk">
                     Raw
                   </a>
                 </div>

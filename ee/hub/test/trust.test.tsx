@@ -257,7 +257,7 @@ function contrast(a: string, b: string): number {
   return ((hi ?? 0) + 0.05) / ((lo ?? 0) + 0.05);
 }
 
-test('every tone reads at 4.5:1 or more on the page and on the card, light and dark', () => {
+test('every tone reads at 4.5:1 or more on the page, on the card and on its chip, light and dark', () => {
   const css = readFileSync(join(SRC, 'styles.css'), 'utf8');
   // The token behind each tone's text class in components/trust.tsx.
   const tone = {
@@ -267,13 +267,25 @@ test('every tone reads at 4.5:1 or more on the page and on the card, light and d
     neutral: 'muted',
   };
   const source = readFileSync(join(SRC, 'components', 'trust.tsx'), 'utf8');
+  // The ground a mark sits on, by tone: its chip in components/trust.tsx.
+  // The rule beside a record is the same colour on the page and on a panel.
+  const chip = {
+    trusted: 'tint',
+    refused: 'refuse-soft',
+    caution: 'caution-soft',
+    neutral: 'fill',
+  };
   for (const [name, token] of Object.entries(tone)) {
     expect(source).toContain(`${name}: { text: 'text-${token}'`);
   }
+  for (const [name, ground] of Object.entries(chip)) {
+    expect(source).toContain(`${name}: 'bg-${ground}'`);
+  }
   for (const selector of [':root', '.dark'] as const) {
     const colours = palette(css, selector);
-    for (const token of Object.values(tone)) {
-      for (const ground of ['paper', 'surface']) {
+    for (const [name, token] of Object.entries(tone)) {
+      const grounds = ['paper', 'surface', chip[name as keyof typeof chip]];
+      for (const ground of grounds) {
         const ratio = contrast(
           colours.get(token) ?? '',
           colours.get(ground) ?? ''

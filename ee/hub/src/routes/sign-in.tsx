@@ -1,5 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router';
-import { type FormEvent, type ReactNode, useState } from 'react';
+import { type FormEvent, type ReactNode, useEffect, useState } from 'react';
 
 import { IconEmail, IconGithub } from '@/components/icons';
 import { Spinner } from '@/components/loading';
@@ -26,6 +26,15 @@ function SignIn(): ReactNode {
   const [email, setEmail] = useState('');
   const [state, setState] = useState<State>({ kind: 'idle' });
   const busy = state.kind === 'sending' || state.kind === 'github';
+  // A reader who comes back from GitHub with the Back button may get this
+  // page as they left it, still waiting; it is ready again then.
+  useEffect(() => {
+    const onShow = (event: PageTransitionEvent): void => {
+      if (event.persisted) setState({ kind: 'idle' });
+    };
+    window.addEventListener('pageshow', onShow);
+    return () => window.removeEventListener('pageshow', onShow);
+  }, []);
 
   async function sendLink(event: FormEvent): Promise<void> {
     event.preventDefault();

@@ -4,6 +4,7 @@ import { type ReactNode, useState } from 'react';
 import { IconSessions } from '@/components/icons';
 import { PENDING, Spinner } from '@/components/loading';
 import { Page, Scroller } from '@/components/ui';
+import { When } from '@/components/when';
 import { browserName } from '@/lib/browser-name';
 import { getSessions } from '@/server/fns';
 
@@ -14,8 +15,8 @@ export const Route = createFileRoute('/_app/settings/sessions')({
   component: Sessions,
 });
 
-const when = (d: Date | string | null): string =>
-  d === null ? 'never' : new Date(d).toLocaleString();
+const seen = (d: Date | string | null): ReactNode =>
+  d === null ? 'never' : <When at={d} />;
 
 function Sessions(): ReactNode {
   const sessions = Route.useLoaderData();
@@ -25,8 +26,12 @@ function Sessions(): ReactNode {
     setRevoking(id);
     try {
       await fetch(`/api/sessions/${id}/revoke`, { method: 'POST' });
-      if (current) await router.navigate({ to: '/sign-in' });
-      else await router.invalidate();
+      if (current) {
+        // This browser is signed out now, so nothing the router kept may
+        // stay for whoever signs in next (as in the rail's sign-out).
+        await router.navigate({ to: '/sign-in' });
+        router.clearCache();
+      } else await router.invalidate();
     } finally {
       setRevoking(null);
     }
@@ -34,10 +39,12 @@ function Sessions(): ReactNode {
   return (
     <Page narrow>
       <div className="bar">
-        <h1>Web sessions</h1>
-        <span className="text-muted">
-          {`${sessions.length} ${sessions.length === 1 ? 'browser' : 'browsers'}`}
-        </span>
+        <div className="flex items-baseline gap-x-2.5">
+          <h1>Web sessions</h1>
+          <span className="text-muted">
+            {`${sessions.length} ${sessions.length === 1 ? 'browser' : 'browsers'}`}
+          </span>
+        </div>
       </div>
       <Scroller>
         <ul className="panel rows">
@@ -60,15 +67,17 @@ function Sessions(): ReactNode {
                     )}
                   </div>
                   <div className="text-muted text-[13px]">
-                    signed in {when(s.createdAt)}, last used{' '}
-                    {when(s.lastSeenAt)}
+                    Signed in {seen(s.createdAt)}
                   </div>
                 </div>
+                <span className="text-muted text-[13px] max-sm:hidden">
+                  Last used {seen(s.lastSeenAt)}
+                </span>
                 <button
                   type="button"
                   onClick={() => void revoke(s.id, s.current)}
                   disabled={revoking !== null}
-                  className="btn btn-quiet btn-sm btn-warn"
+                  className="lnk lnk-warn"
                 >
                   {revoking === s.id && <Spinner className="size-3" />}
                   Sign out
@@ -77,10 +86,6 @@ function Sessions(): ReactNode {
             );
           })}
         </ul>
-        <p className="text-muted px-4 text-[13px]">
-          Each browser you signed in from. A session ends 8 hours after sign-in,
-          or after an hour without use.
-        </p>
       </Scroller>
     </Page>
   );

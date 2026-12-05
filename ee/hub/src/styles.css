@@ -9,7 +9,7 @@
  * on white panels (--surface) on it. One ink-blue accent marks what is
  * current, verified or the one thing to do; brick (--refuse) is for anything
  * refused or deleted, green (--gain) for lines a change adds, amber
- * (--caution) for what nobody checked, violet (--agent) for an agent.
+ * (--caution) for what nobody checked.
  * --muted is the quiet text and still reads at 4.5:1 on both grounds;
  * --faint is for marks that are not text, such as line numbers and icons. */
 :root {
@@ -19,7 +19,6 @@
   --muted: #66666f;
   --faint: #9b9ba3;
   --rule: #e6e6e9;
-  --rule-soft: #efeff1;
   --rule-strong: #d6d6db;
   --fill: #f4f4f5;
   --fill-strong: #e8e8eb;
@@ -29,11 +28,8 @@
   --refuse: #b3382a;
   --refuse-soft: #fcebe8;
   --gain: #1a7f43;
-  --gain-soft: #e7f5ec;
   --caution: #8a5a00;
   --caution-soft: #fdf1d3;
-  --agent: #6d3fc4;
-  --agent-soft: #efe9fb;
   --ring: 0 0 0 1px rgb(0 0 0 / 5%), 0 1px 2px rgb(0 0 0 / 4%);
   --float: 0 0 0 1px rgb(0 0 0 / 7%), 0 10px 30px rgb(0 0 0 / 14%);
   --sans: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
@@ -50,7 +46,6 @@
   --muted: #a3a3ad;
   --faint: #6b6b75;
   --rule: #29292e;
-  --rule-soft: #212125;
   --rule-strong: #3a3a41;
   --fill: #222226;
   --fill-strong: #2e2e34;
@@ -60,11 +55,8 @@
   --refuse: #f08f80;
   --refuse-soft: #331a17;
   --gain: #63d391;
-  --gain-soft: #13291d;
   --caution: #e3b556;
   --caution-soft: #33270c;
-  --agent: #b79cff;
-  --agent-soft: #2a2145;
   --ring: 0 0 0 1px rgb(255 255 255 / 7%);
   --float: 0 0 0 1px rgb(255 255 255 / 11%), 0 14px 36px rgb(0 0 0 / 65%);
 
@@ -78,7 +70,6 @@
   --color-muted: var(--muted);
   --color-faint: var(--faint);
   --color-rule: var(--rule);
-  --color-rule-soft: var(--rule-soft);
   --color-rule-strong: var(--rule-strong);
   --color-fill: var(--fill);
   --color-fill-strong: var(--fill-strong);
@@ -88,15 +79,10 @@
   --color-refuse: var(--refuse);
   --color-refuse-soft: var(--refuse-soft);
   --color-gain: var(--gain);
-  --color-gain-soft: var(--gain-soft);
   --color-caution: var(--caution);
   --color-caution-soft: var(--caution-soft);
-  --color-agent: var(--agent);
-  --color-agent-soft: var(--agent-soft);
   --font-sans: var(--sans);
   --font-mono: var(--mono);
-  --shadow-ring: var(--ring);
-  --shadow-float: var(--float);
 }
 
 html {
@@ -132,10 +118,25 @@ diffs-container {
   --diffs-dark-bg: var(--surface);
 }
 
-:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-  border-radius: 6px;
+/* Pierre's tree follows the system's colours by itself. The hub's theme can
+ * differ from the system's (the switch in the rail), so the tree is told
+ * which one to use, here and under `.dark`. The viewer gets the same from
+ * its `themeType` option. */
+file-tree-container {
+  color-scheme: light;
+}
+
+.dark file-tree-container {
+  color-scheme: dark;
+}
+
+/* In the base layer, so a control that draws its own focus (a field's
+ * ring) wins over it. */
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
 }
 
 /* A loading note stays unseen for a moment, so something that is ready at
@@ -258,10 +259,29 @@ diffs-container {
   }
 }
 
+/* A question the page asks before it does something that cannot be taken
+ * back. The browser opens it over everything, keeps the keyboard in it and
+ * dims the page behind. Tailwind's reset sets every margin to 0, so the
+ * centring margin is set again here. */
+.dialog {
+  margin: auto;
+  width: min(27rem, calc(100vw - 2rem));
+  padding: 22px;
+  border: 0;
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--float);
+}
+
+.dialog::backdrop {
+  background: rgb(0 0 0 / 40%);
+}
+
 /* Anything that opens over the page comes in with a short fade and settles
  * a few pixels, so the eye sees where it came from. */
 .trust-card:popover-open,
-.menu:popover-open {
+.dialog[open] {
   animation: pop-in 140ms ease-out;
 }
 
@@ -385,24 +405,24 @@ diffs-container {
     box-shadow: var(--ring);
   }
 
-  /* The bar over a page: its name, then what can be done on it. */
+  /* The row that heads a page: its name, then what can be done on it. It
+   * sits on the page, not on a panel: the name says where the reader is,
+   * and the panels under it hold what is there. Its words start where a
+   * panel's do, and its buttons end where a panel does. */
   .bar {
     display: flex;
     flex: none;
     flex-wrap: wrap;
     align-items: center;
     gap: 4px 12px;
-    min-height: 48px;
-    padding: 8px 16px;
-    border-radius: 12px;
-    background: var(--surface);
-    box-shadow: var(--ring);
+    min-height: 40px;
+    padding: 2px 0 2px 16px;
   }
 
   .bar h1 {
-    font-size: 16px;
+    font-size: 20px;
     font-weight: 600;
-    letter-spacing: -0.01em;
+    letter-spacing: -0.02em;
   }
 
   /* The row over a repository's or an organization's pages: what it is,
@@ -513,6 +533,17 @@ diffs-container {
     color: var(--refuse);
   }
 
+  /* A page's heading row is on the page, where the quiet button's grey
+   * would not show, so there it is a white one with an edge. */
+  .bar .btn-quiet {
+    background: var(--surface);
+    box-shadow: inset 0 0 0 1px var(--rule-strong);
+  }
+
+  .bar .btn-quiet:hover {
+    background: var(--fill);
+  }
+
   .btn-sm {
     height: 28px;
     padding: 0 10px;
@@ -520,7 +551,17 @@ diffs-container {
     font-size: 13px;
   }
 
-  /* A link that acts like a quiet button: in a bar, beside a name. */
+  /* The button that asks before something that cannot be taken back: it
+   * is the one thing to do in its dialog, so there it is filled. */
+  .btn-danger {
+    background: var(--refuse);
+    color: var(--surface);
+  }
+
+  /* A small action beside a name or in a row, such as "Raw" or "Files". It
+   * is not what the page is for, so it is small and has no fill; it has an
+   * edge, so it still reads as something to press, on a panel and on the
+   * page alike. */
   .lnk {
     display: inline-flex;
     flex: none;
@@ -529,14 +570,21 @@ diffs-container {
     height: 28px;
     padding: 0 10px;
     border-radius: 7px;
-    color: var(--muted);
+    background: var(--surface);
+    box-shadow: inset 0 0 0 1px var(--rule-strong);
+    color: var(--ink);
+    font-size: 13px;
     font-weight: 500;
     white-space: nowrap;
+    transition: background 120ms ease;
   }
 
   .lnk:hover {
     background: var(--fill);
-    color: var(--ink);
+  }
+
+  .lnk-warn:hover {
+    color: var(--refuse);
   }
 
   .inl {
@@ -691,6 +739,109 @@ diffs-container {
     border-top: 0;
   }
 
+  /* The versions of a repository, one a line: which, why, by whom, how
+   * much and when. The columns are a grid every line shares, so they line
+   * up without a table, and a line can be one link. */
+  .vers {
+    display: grid;
+    grid-template-columns:
+      3.25rem minmax(0, 1fr) minmax(0, 24rem)
+      2.75rem 5.5rem 5.5rem;
+    align-items: center;
+    gap: 0 16px;
+    padding: 0 16px;
+  }
+
+  .vers-head {
+    height: 38px;
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+
+  /* The day the lines under it were recorded on. */
+  .vers-day {
+    padding: 14px 16px 6px;
+    border-top: 1px solid var(--rule);
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+
+  .vers-line {
+    position: relative;
+    min-height: 46px;
+    border-top: 1px solid var(--rule);
+  }
+
+  .vers-line:hover {
+    background: color-mix(in srgb, var(--fill) 70%, transparent);
+  }
+
+  .vers-v {
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* On a narrow screen a line is two rows: the version, its why and its
+   * time, then who it is by and its lines. The column names and the count
+   * of files go. */
+  @media (width < 64rem) {
+    .vers-head,
+    .vers-files {
+      display: none;
+    }
+
+    .vers-line {
+      grid-template-columns: 2.5rem minmax(0, 1fr) auto;
+      grid-template-areas:
+        'v why when'
+        'v by lines';
+      gap: 2px 12px;
+      padding-block: 10px;
+    }
+
+    .vers-v {
+      grid-area: v;
+      align-self: start;
+    }
+
+    .vers-why {
+      grid-area: why;
+    }
+
+    .vers-by {
+      grid-area: by;
+      min-width: 0;
+      font-size: 13px;
+    }
+
+    .vers-lines {
+      grid-area: lines;
+      font-size: 13px;
+    }
+
+    .vers-when {
+      grid-area: when;
+    }
+  }
+
+  /* Facts about one thing, each a quiet label over its value. */
+  .facts dt {
+    margin-top: 10px;
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+
+  .facts dt:first-child {
+    margin-top: 0;
+  }
+
+  .facts dd {
+    margin-top: 1px;
+    overflow-wrap: anywhere;
+  }
+
   /* A list of things with something to do at the end of each row. */
   .rows > li {
     display: flex;
@@ -742,6 +893,8 @@ diffs-container {
 
   /* One thing a grant allows, to tick or not. */
   .chip {
+    /* Holds its hidden checkbox, so the box scrolls with the chip. */
+    position: relative;
     display: inline-flex;
     align-items: center;
     gap: 4px;
@@ -911,7 +1064,7 @@ diffs-container {
   .meter-fill,
   .progress::after,
   .trust-card:popover-open,
-  .menu:popover-open {
+  .dialog[open] {
     animation: none;
   }
 

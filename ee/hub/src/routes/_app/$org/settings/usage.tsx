@@ -231,9 +231,7 @@ function OrgUsagePage(): ReactNode {
           </section>
         </div>
         <section className="stack">
-          <h2 className="px-4 pt-2 text-[15px] font-semibold tracking-tight">
-            Requests
-          </h2>
+          <h2 className="px-4 pt-2 font-semibold">Requests</h2>
           <table
             aria-label="Requests by kind"
             className="panel tbl table-fixed"
