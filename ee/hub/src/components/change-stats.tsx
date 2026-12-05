@@ -18,7 +18,7 @@ function Row(props: {
 }): ReactNode {
   return (
     <div
-      className="flex items-center justify-between px-4 py-2"
+      className="flex h-9 items-center justify-between px-4"
       title={props.title}
     >
       <dt className="text-muted">{props.label}</dt>
@@ -109,7 +109,7 @@ export function ChangeStats(props: {
     );
   return (
     <dl
-      className="border-rule divide-rule divide-y border-t"
+      className="border-rule divide-rule divide-y border-t text-[13px]"
       data-testid="change-stats"
       data-counting={counting ? '' : undefined}
     >

@@ -1,6 +1,8 @@
 import { createFileRoute, Link } from '@tanstack/react-router';
 import { type ReactNode, useState } from 'react';
 
+import { Spinner } from '@/components/loading';
+import { Command, Page, Scroller } from '@/components/ui';
 import { getPendingLink } from '@/server/fns';
 
 // Where `thaddeus hub login` sends the user: approve linking one machine's
@@ -22,76 +24,104 @@ function LinkMachine(): ReactNode {
   const [state, setState] = useState<'ask' | 'linked' | 'cancelled' | string>(
     'ask'
   );
+  const [linking, setLinking] = useState(false);
 
   if (pending === null) {
     return (
-      <main className="mx-auto max-w-md px-6 py-10">
-        <h1 className="mb-4 text-lg">Link a machine</h1>
-        <p className="text-muted">
-          That code is not valid any more. Run <code>thaddeus hub login</code>{' '}
-          again on the machine.
-        </p>
-      </main>
+      <Page narrow>
+        <div className="bar">
+          <h1>Link a machine</h1>
+        </div>
+        <Scroller>
+          <div className="panel p-5">
+            <p className="text-muted mb-3">
+              That code is not valid any more. Run it again on the machine:
+            </p>
+            <Command>thaddeus hub login</Command>
+          </div>
+        </Scroller>
+      </Page>
     );
   }
 
   async function approve(): Promise<void> {
-    const res = await fetch('/api/hub/link/approve', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ userCode: pending?.userCode }),
-    });
-    const body = (await res.json().catch(() => ({}))) as { message?: string };
-    setState(res.ok ? 'linked' : (body.message ?? 'Refused.'));
+    setLinking(true);
+    try {
+      const res = await fetch('/api/hub/link/approve', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ userCode: pending?.userCode }),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        message?: string;
+      };
+      setState(res.ok ? 'linked' : (body.message ?? 'Refused.'));
+    } finally {
+      setLinking(false);
+    }
   }
 
   return (
-    <main className="mx-auto max-w-md px-6 py-10">
-      <h1 className="mb-6 text-lg">Link a machine</h1>
-      <dl className="mb-6 grid grid-cols-[8rem_1fr] gap-y-2">
-        <dt className="text-muted">Code</dt>
-        <dd className="text-lg tracking-widest">{pending.userCode}</dd>
-        <dt className="text-muted">Machine</dt>
-        <dd>{pending.machine}</dd>
-        <dt className="text-muted">Key</dt>
-        <dd title={pending.did}>{short(pending.did)}</dd>
-      </dl>
-      <p className="text-muted mb-6">
-        Check that the code matches the one on your machine. Once linked, what
-        this key does in your organizations counts as yours.
-      </p>
-      {state === 'ask' && (
-        <div className="flex gap-3">
-          <button
-            type="button"
-            onClick={() => void approve()}
-            className="border-ink bg-ink text-paper border px-4 py-2"
-          >
-            Link this machine
-          </button>
-          <button
-            type="button"
-            onClick={() => setState('cancelled')}
-            className="border-rule border px-4 py-2"
-          >
-            Cancel
-          </button>
+    <Page narrow>
+      <div className="bar">
+        <h1>Link a machine</h1>
+      </div>
+      <Scroller>
+        <div className="panel p-5">
+          <dl className="mb-5 grid max-w-md grid-cols-[6rem_1fr] items-baseline gap-y-2.5">
+            <dt className="text-muted">Code</dt>
+            <dd className="font-mono text-xl font-semibold tracking-[0.14em]">
+              {pending.userCode}
+            </dd>
+            <dt className="text-muted">Machine</dt>
+            <dd>{pending.machine}</dd>
+            <dt className="text-muted">Key</dt>
+            <dd className="font-mono text-[13px]" title={pending.did}>
+              {short(pending.did)}
+            </dd>
+          </dl>
+          <p className="text-muted mb-5 max-w-prose">
+            Check that the code matches the one on your machine. Once linked,
+            what this key does in your organizations counts as yours.
+          </p>
+          {state === 'ask' && (
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => void approve()}
+                disabled={linking}
+                className="btn"
+              >
+                {linking && <Spinner className="size-3.5" />}
+                Link this machine
+              </button>
+              <button
+                type="button"
+                onClick={() => setState('cancelled')}
+                className="btn btn-quiet"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+          {state === 'linked' && (
+            <p>
+              Linked. The machine finishes on its own.{' '}
+              <Link to="/settings/keys" className="inl">
+                Your keys
+              </Link>
+            </p>
+          )}
+          {state === 'cancelled' && (
+            <p className="text-muted">Nothing was linked.</p>
+          )}
+          {state !== 'ask' && state !== 'linked' && state !== 'cancelled' && (
+            <p className="text-refuse" role="alert">
+              {state}
+            </p>
+          )}
         </div>
-      )}
-      {state === 'linked' && (
-        <p>
-          Linked. The machine finishes on its own.{' '}
-          <Link to="/settings/keys" className="text-accent hover:underline">
-            Your keys
-          </Link>
-        </p>
-      )}
-      {state === 'cancelled' && (
-        <p className="text-muted">Nothing was linked.</p>
-      )}
-      {state !== 'ask' && state !== 'linked' && state !== 'cancelled' && (
-        <p className="text-refuse">{state}</p>
-      )}
-    </main>
+      </Scroller>
+    </Page>
   );
 }

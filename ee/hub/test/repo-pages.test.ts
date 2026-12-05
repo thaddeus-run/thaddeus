@@ -284,7 +284,7 @@ describe('the file page in a browser', () => {
       'alice@hub.test'
     );
     await page.goto(link);
-    await page.getByRole('heading', { name: 'Organizations' }).waitFor();
+    await page.getByRole('heading', { name: 'Repositories' }).waitFor();
     return page;
   }
 
@@ -564,7 +564,7 @@ describe('the file page in a browser', () => {
       const member = await asAlice();
       await member.addInitScript(recordWorkers);
       await member.goto(`${dev.base}/`);
-      await member.getByRole('heading', { name: 'Organizations' }).waitFor();
+      await member.getByRole('heading', { name: 'Repositories' }).waitFor();
       await settled(member);
       expect((await workersSeen(member)).started).toEqual([]);
       await member.context().close();
@@ -892,7 +892,7 @@ describe('the change page in a browser', () => {
     await tab.goto(
       await requestMagicLink(new CookieJar(dev.base), 'alice@hub.test')
     );
-    await tab.getByRole('heading', { name: 'Organizations' }).waitFor();
+    await tab.getByRole('heading', { name: 'Repositories' }).waitFor();
     return tab;
   }
 

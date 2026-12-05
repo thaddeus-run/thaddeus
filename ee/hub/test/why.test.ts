@@ -440,7 +440,7 @@ describe('the why page in a browser', () => {
     });
     const tab = await context.newPage();
     await tab.goto(await requestMagicLink(new CookieJar(dev.base), email));
-    await tab.getByRole('heading', { name: 'Organizations' }).waitFor();
+    await tab.getByRole('heading', { name: 'Repositories' }).waitFor();
     return tab;
   }
 

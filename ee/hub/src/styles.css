@@ -1,62 +1,141 @@
 @import 'tailwindcss';
-@import '@fontsource/fragment-mono/400.css';
+@import '@fontsource-variable/geist/wght.css';
+@import '@fontsource-variable/geist-mono/wght.css';
 
 /* Dark mode is a class on <html>, set before paint by the root route. */
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* The landing's mono Ledger palette: cream paper and near-black ink, one
- * ink-blue accent, one brick for anything refused or deleted, and one green
- * for the lines a change adds. */
+/* The palette. The page is a pale grey ground (--paper) and everything sits
+ * on white panels (--surface) on it. One ink-blue accent marks what is
+ * current, verified or the one thing to do; brick (--refuse) is for anything
+ * refused or deleted, green (--gain) for lines a change adds, amber
+ * (--caution) for what nobody checked, violet (--agent) for an agent.
+ * --muted is the quiet text and still reads at 4.5:1 on both grounds;
+ * --faint is for marks that are not text, such as line numbers and icons. */
 :root {
-  --paper: #f6f3ec;
-  --ink: #17171a;
-  --muted: #6f6b63;
-  --rule: rgb(23 23 26 / 14%);
-  --rule-soft: rgb(23 23 26 / 7%);
-  --surface: #fdfbf6;
+  --paper: #f3f3f4;
+  --surface: #ffffff;
+  --ink: #18181b;
+  --muted: #66666f;
+  --faint: #9b9ba3;
+  --rule: #e6e6e9;
+  --rule-soft: #efeff1;
+  --rule-strong: #d6d6db;
+  --fill: #f4f4f5;
+  --fill-strong: #e8e8eb;
   --accent: #2b3fb5;
-  --refuse: #9a3b2e;
-  --tint: rgb(43 63 181 / 8%);
-  --added: rgb(46 125 50 / 14%);
-  --gain: #2e7d32;
-  --removed: rgb(154 59 46 / 14%);
+  --on-accent: #ffffff;
+  --tint: #eceefb;
+  --refuse: #b3382a;
+  --refuse-soft: #fcebe8;
+  --gain: #1a7f43;
+  --gain-soft: #e7f5ec;
+  --caution: #8a5a00;
+  --caution-soft: #fdf1d3;
+  --agent: #6d3fc4;
+  --agent-soft: #efe9fb;
+  --ring: 0 0 0 1px rgb(0 0 0 / 5%), 0 1px 2px rgb(0 0 0 / 4%);
+  --float: 0 0 0 1px rgb(0 0 0 / 7%), 0 10px 30px rgb(0 0 0 / 14%);
+  --sans: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
+  --mono:
+    'Geist Mono Variable', ui-monospace, 'SFMono-Regular', menlo, monospace;
 }
 
+/* Dark turns the grounds over: the page is the darkest thing and a panel
+ * is one step up from it. */
 .dark {
-  --paper: #141412;
-  --ink: #ece8df;
-  --muted: #8f8a80;
-  --rule: rgb(236 232 223 / 16%);
-  --rule-soft: rgb(236 232 223 / 7%);
-  --surface: #1a1a18;
+  --paper: #0e0e10;
+  --surface: #18181b;
+  --ink: #ececef;
+  --muted: #a3a3ad;
+  --faint: #6b6b75;
+  --rule: #29292e;
+  --rule-soft: #212125;
+  --rule-strong: #3a3a41;
+  --fill: #222226;
+  --fill-strong: #2e2e34;
   --accent: #9dadff;
-  --refuse: #e08b7b;
-  --tint: rgb(157 173 255 / 12%);
-  --added: rgb(129 199 132 / 16%);
-  --gain: #81c784;
-  --removed: rgb(224 139 123 / 16%);
+  --on-accent: #0e0e10;
+  --tint: #20254a;
+  --refuse: #f08f80;
+  --refuse-soft: #331a17;
+  --gain: #63d391;
+  --gain-soft: #13291d;
+  --caution: #e3b556;
+  --caution-soft: #33270c;
+  --agent: #b79cff;
+  --agent-soft: #2a2145;
+  --ring: 0 0 0 1px rgb(255 255 255 / 7%);
+  --float: 0 0 0 1px rgb(255 255 255 / 11%), 0 14px 36px rgb(0 0 0 / 65%);
+
+  color-scheme: dark;
 }
 
 @theme inline {
   --color-paper: var(--paper);
+  --color-surface: var(--surface);
   --color-ink: var(--ink);
   --color-muted: var(--muted);
+  --color-faint: var(--faint);
   --color-rule: var(--rule);
   --color-rule-soft: var(--rule-soft);
-  --color-surface: var(--surface);
+  --color-rule-strong: var(--rule-strong);
+  --color-fill: var(--fill);
+  --color-fill-strong: var(--fill-strong);
   --color-accent: var(--accent);
-  --color-refuse: var(--refuse);
-  --color-gain: var(--gain);
+  --color-on-accent: var(--on-accent);
   --color-tint: var(--tint);
-  --font-mono: 'Fragment Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --color-refuse: var(--refuse);
+  --color-refuse-soft: var(--refuse-soft);
+  --color-gain: var(--gain);
+  --color-gain-soft: var(--gain-soft);
+  --color-caution: var(--caution);
+  --color-caution-soft: var(--caution-soft);
+  --color-agent: var(--agent);
+  --color-agent-soft: var(--agent-soft);
+  --font-sans: var(--sans);
+  --font-mono: var(--mono);
+  --shadow-ring: var(--ring);
+  --shadow-float: var(--float);
 }
 
 html {
   background: var(--paper);
   color: var(--ink);
-  font-family: var(--font-mono);
+  font-family: var(--sans);
   font-size: 14px;
+  line-height: 1.45;
   -webkit-font-smoothing: antialiased;
+
+  /* Pierre's file and diff viewers and its tree draw in the hub's own
+   * faces and on the hub's panel, so a pane reads as one surface. */
+  --diffs-font-family: var(--mono);
+  --diffs-header-font-family: var(--sans);
+  --diffs-font-size: 13px;
+  --trees-font-family-override: var(--sans);
+  --trees-search-bg-override: var(--fill);
+  --diffs-bg-context-override: var(--surface);
+  --diffs-bg-buffer-override: var(--surface);
+  --trees-bg-override: var(--surface);
+  --trees-fg-override: var(--ink);
+  --trees-fg-muted-override: var(--muted);
+  --trees-bg-muted-override: var(--fill);
+  --trees-border-color-override: var(--rule);
+  --trees-accent-override: var(--accent);
+  --trees-border-radius-override: 7px;
+}
+
+/* Pierre's viewer takes its ground from its theme, which is a shade off the
+ * hub's panel in dark; this puts it on the panel. */
+diffs-container {
+  --diffs-light-bg: var(--surface);
+  --diffs-dark-bg: var(--surface);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: 6px;
 }
 
 /* A loading note stays unseen for a moment, so something that is ready at
@@ -84,7 +163,8 @@ html {
   width: 1.15rem;
   height: 1.15rem;
   margin-left: 0.5rem;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--rule-strong);
+  border-radius: 50%;
   color: var(--muted);
   font-size: 0.75rem;
   line-height: 1;
@@ -116,14 +196,16 @@ html {
   left: var(--hint-left, 0);
   z-index: 10;
   width: min(22rem, calc(100vw - 3rem));
-  padding: 0.5rem 0.75rem;
+  padding: 0.6rem 0.8rem;
   border-top: 1.25rem solid transparent;
+  border-radius: 0 0 10px 10px;
   background: var(--surface) padding-box;
   /* The frame, drawn inside the strip so the strip shows no lines. */
   box-shadow: inset 0 0 0 1px var(--rule);
   color: var(--ink);
-  font-size: 0.857rem;
-  line-height: 1.5;
+  font-size: 0.93rem;
+  font-weight: 400;
+  line-height: 1.45;
   text-align: left;
   white-space: normal;
   /* The name cell may break a long name anywhere; the words here break
@@ -152,21 +234,692 @@ html {
  * it, where the browser can anchor a popover to its invoker. */
 .trust-card {
   margin: auto;
-  width: min(32rem, calc(100vw - 2rem));
+  width: min(26rem, calc(100vw - 2rem));
   max-height: calc(100vh - 2rem);
   overflow-y: auto;
+  border: 0;
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--float);
 }
 
 @media (width >= 40rem) {
   @supports (position-area: block-end) {
     .trust-card {
       inset: auto;
-      margin: 0.25rem 0;
+      margin: 0.35rem 0;
       position-area: block-end span-inline-end;
       position-try-fallbacks:
         flip-block,
         flip-inline,
         flip-block flip-inline;
     }
+  }
+}
+
+/* Anything that opens over the page comes in with a short fade and settles
+ * a few pixels, so the eye sees where it came from. */
+.trust-card:popover-open,
+.menu:popover-open {
+  animation: pop-in 140ms ease-out;
+}
+
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.985);
+  }
+
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@layer components {
+  /* The frame: the places down the left, the pages beside them. Each pane
+   * of a page scrolls by itself and the window never does. */
+  .frame {
+    display: grid;
+    grid-template-columns: 232px minmax(0, 1fr);
+    height: 100dvh;
+  }
+
+  .rail {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    padding: 14px 8px 8px 12px;
+  }
+
+  .rail-link {
+    position: relative;
+    isolation: isolate;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: 8px;
+    color: var(--muted);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .rail-link:hover {
+    color: var(--ink);
+    background: rgb(0 0 0 / 4%);
+  }
+
+  .dark .rail-link:hover {
+    background: rgb(255 255 255 / 6%);
+  }
+
+  .rail-link[data-here] {
+    color: var(--ink);
+  }
+
+  .rail-link[data-here]:hover {
+    background: none;
+  }
+
+  /* A button that is only an icon. */
+  .icon-btn {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    color: var(--muted);
+  }
+
+  .icon-btn:hover {
+    background: var(--fill-strong);
+    color: var(--ink);
+  }
+
+  /* A person, as the first letter of their email. */
+  .avatar {
+    display: inline-grid;
+    flex: none;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: var(--fill-strong);
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .rail-veil {
+    display: none;
+  }
+
+  /* The panel behind the current place. One element moves between the
+   * links (components/app-frame.tsx), so the eye follows it. */
+  .rail-here {
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: 8px;
+    background: var(--surface);
+    box-shadow: var(--ring);
+  }
+
+  .main {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+    min-height: 0;
+    padding: 8px 8px 8px 0;
+  }
+
+  /* A panel: a white sheet on the grey page. */
+  .panel {
+    border-radius: 12px;
+    background: var(--surface);
+    box-shadow: var(--ring);
+  }
+
+  /* The bar over a page: its name, then what can be done on it. */
+  .bar {
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 12px;
+    min-height: 48px;
+    padding: 8px 16px;
+    border-radius: 12px;
+    background: var(--surface);
+    box-shadow: var(--ring);
+  }
+
+  .bar h1 {
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+
+  /* The row over a repository's or an organization's pages: what it is,
+   * then its sections. It sits on the page, not on a panel. */
+  .ctx {
+    display: flex;
+    flex: none;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 12px;
+    min-height: 38px;
+    padding: 0 6px 0 8px;
+  }
+
+  /* Sections of one thing, as a grey track with the open one raised. */
+  .seg {
+    display: flex;
+    padding: 3px;
+    border-radius: 9px;
+    background: rgb(0 0 0 / 5%);
+  }
+
+  .dark .seg {
+    background: rgb(255 255 255 / 7%);
+  }
+
+  .seg a,
+  .seg button {
+    position: relative;
+    isolation: isolate;
+    padding: 3px 14px;
+    border-radius: 7px;
+    color: var(--muted);
+    font-weight: 500;
+  }
+
+  .seg a:hover,
+  .seg button:hover,
+  .seg [data-here] {
+    color: var(--ink);
+  }
+
+  .seg-here {
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: 7px;
+    background: var(--surface);
+    box-shadow: var(--ring);
+  }
+
+  /* A pane that scrolls. It keeps a pixel of room for the outlines of the
+   * panels in it and takes it back, so they still line up with the bar. */
+  .scroller {
+    flex: 1;
+    min-height: 0;
+    margin: -1px;
+    padding: 1px;
+    overflow-y: auto;
+  }
+
+  .stack {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  /* Buttons. The filled one is the one thing to do on a page. */
+  .btn {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    height: 32px;
+    padding: 0 14px;
+    border-radius: 8px;
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 500;
+    white-space: nowrap;
+    transition:
+      filter 120ms ease,
+      background 120ms ease;
+  }
+
+  .btn:hover {
+    filter: brightness(1.12);
+  }
+
+  .btn:disabled {
+    opacity: 0.55;
+    cursor: default;
+    filter: none;
+  }
+
+  .btn-quiet {
+    background: var(--fill);
+    color: var(--ink);
+  }
+
+  .btn-quiet:hover {
+    background: var(--fill-strong);
+    filter: none;
+  }
+
+  .btn-warn:hover {
+    color: var(--refuse);
+  }
+
+  .btn-sm {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 7px;
+    font-size: 13px;
+  }
+
+  /* A link that acts like a quiet button: in a bar, beside a name. */
+  .lnk {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 7px;
+    color: var(--muted);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .lnk:hover {
+    background: var(--fill);
+    color: var(--ink);
+  }
+
+  .inl {
+    color: var(--accent);
+    font-weight: 500;
+  }
+
+  .inl:hover {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  /* A field to type in. */
+  .input {
+    width: 100%;
+    height: 34px;
+    padding: 0 10px;
+    border: 1px solid var(--rule-strong);
+    border-radius: 8px;
+    background: var(--surface);
+    color: var(--ink);
+  }
+
+  .input::placeholder {
+    color: var(--muted);
+    opacity: 1;
+  }
+
+  .input:focus {
+    border-color: var(--accent);
+    outline: 3px solid var(--tint);
+    outline-offset: 0;
+  }
+
+  .input:disabled {
+    opacity: 0.45;
+  }
+
+  textarea.input {
+    display: block;
+    height: auto;
+    padding: 6px 10px;
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 20px;
+    resize: none;
+  }
+
+  .label {
+    display: block;
+    margin-bottom: 6px;
+    font-weight: 500;
+  }
+
+  /* A word beside a name: public, admin, this browser. */
+  .tag {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 6px;
+    background: var(--fill);
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .tag-accent {
+    background: var(--tint);
+    color: var(--accent);
+  }
+
+  /* An icon on its own square, at the start of a row. */
+  .glyph {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    background: var(--fill);
+    color: var(--muted);
+  }
+
+  /* A command to copy. */
+  .cmd {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 4px 4px 4px 12px;
+    border-radius: 8px;
+    background: var(--fill);
+    font-family: var(--mono);
+    font-size: 13px;
+  }
+
+  .cmd code {
+    flex: 1;
+    min-width: 0;
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+
+  .cmd .lnk {
+    font-family: var(--sans);
+  }
+
+  .cmd .lnk:hover {
+    background: var(--fill-strong);
+  }
+
+  /* A table: quiet column names, one hairline between rows. */
+  .tbl {
+    width: 100%;
+    border-collapse: collapse;
+  }
+
+  .tbl th,
+  .tbl td {
+    height: 42px;
+    padding: 0 12px;
+    text-align: left;
+    font-weight: inherit;
+  }
+
+  .tbl th:first-child,
+  .tbl td:first-child {
+    padding-left: 16px;
+  }
+
+  .tbl th:last-child,
+  .tbl td:last-child {
+    padding-right: 16px;
+  }
+
+  .tbl thead th {
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 500;
+    box-shadow: inset 0 -1px var(--rule);
+  }
+
+  .tbl tbody tr + tr > * {
+    border-top: 1px solid var(--rule);
+  }
+
+  .tbl tbody tr.key-row > * {
+    height: 32px;
+    border-top: 0;
+  }
+
+  /* A list of things with something to do at the end of each row. */
+  .rows > li {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 12px 16px;
+  }
+
+  .rows > li + li {
+    border-top: 1px solid var(--rule);
+  }
+
+  /* A switch, drawn after the checkbox it shows: on or off. */
+  .switch {
+    position: relative;
+    flex: none;
+    width: 34px;
+    height: 20px;
+    border-radius: 10px;
+    background: var(--rule-strong);
+    transition: background 150ms ease;
+  }
+
+  .switch::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 2px rgb(0 0 0 / 30%);
+    transition: translate 150ms ease;
+  }
+
+  :checked + .switch {
+    background: var(--accent);
+  }
+
+  :checked + .switch::after {
+    translate: 14px;
+  }
+
+  :focus-visible + .switch {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  /* One thing a grant allows, to tick or not. */
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 12px;
+    background: var(--fill);
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .chip:hover {
+    background: var(--fill-strong);
+  }
+
+  .chip:has(:checked) {
+    background: var(--tint);
+    color: var(--accent);
+  }
+
+  .chip:has(:focus-visible) {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  /* A limit as a bar: the part still left is filled and the part used is
+   * hatched. The filled part grows in once, when the page first shows it. */
+  .meter-track {
+    height: 10px;
+    border-radius: 5px;
+    overflow: hidden;
+    background:
+      repeating-linear-gradient(
+        135deg,
+        var(--rule-strong) 0 1.5px,
+        transparent 1.5px 6px
+      ),
+      var(--fill);
+  }
+
+  .meter-fill {
+    height: 100%;
+    border-radius: 5px;
+    transform-origin: left;
+    animation: grow 700ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  }
+
+  /* A place something will be, while it loads: the shape of a line or a
+   * block, with a slow light across it. */
+  .skeleton {
+    border-radius: 6px;
+    background: linear-gradient(
+        100deg,
+        transparent 30%,
+        rgb(255 255 255 / 55%) 50%,
+        transparent 70%
+      )
+      var(--fill-strong);
+    background-size: 200% 100%;
+    animation: shimmer 1.6s ease-in-out infinite;
+  }
+
+  .dark .skeleton {
+    background-image: linear-gradient(
+      100deg,
+      transparent 30%,
+      rgb(255 255 255 / 6%) 50%,
+      transparent 70%
+    );
+  }
+
+  /* The line across the top of the pages while the next one loads. */
+  .progress {
+    position: absolute;
+    inset: 0 0 auto;
+    z-index: 30;
+    height: 2px;
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+  .progress::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    width: 40%;
+    border-radius: 1px;
+    background: var(--accent);
+    animation: travel 1.1s ease-in-out infinite;
+  }
+}
+
+@keyframes grow {
+  from {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes shimmer {
+  from {
+    background-position: 200% 0;
+  }
+
+  to {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes travel {
+  from {
+    translate: -100% 0;
+  }
+
+  to {
+    translate: 250% 0;
+  }
+}
+
+/* On a narrow screen the places move into a drawer and the pages take the
+ * whole width. */
+@media (width < 48rem) {
+  .frame {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .main {
+    padding: 0 8px 8px;
+  }
+
+  .rail {
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 40;
+    width: min(280px, 86vw);
+    padding: 10px 10px 10px 12px;
+    background: var(--paper);
+    box-shadow: var(--float);
+    translate: -105% 0;
+    visibility: hidden;
+    transition:
+      translate 200ms ease,
+      visibility 0s 200ms;
+  }
+
+  .rail[data-open] {
+    translate: 0 0;
+    visibility: visible;
+    transition: translate 200ms ease;
+  }
+
+  .rail-veil {
+    position: fixed;
+    inset: 0;
+    z-index: 39;
+    display: block;
+    background: rgb(0 0 0 / 35%);
+  }
+}
+
+/* Anyone who asked for less motion gets none that is not needed to read
+ * the page: no travelling light, no settling, no sliding. */
+@media (prefers-reduced-motion: reduce) {
+  .skeleton,
+  .meter-fill,
+  .progress::after,
+  .trust-card:popover-open,
+  .menu:popover-open {
+    animation: none;
+  }
+
+  .switch,
+  .switch::after,
+  .btn,
+  .rail,
+  .rail[data-open] {
+    transition: none;
   }
 }

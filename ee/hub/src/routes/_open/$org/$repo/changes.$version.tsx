@@ -4,6 +4,7 @@ import { type ReactNode, useCallback, useRef, useState } from 'react';
 import { ChangeStats } from '@/components/change-stats';
 import { ChangeView, type ChangeViewHandle } from '@/components/change-view';
 import { ClientOnly } from '@/components/client-only';
+import { IconLock } from '@/components/icons';
 import { LoadingCover } from '@/components/loading';
 import { RepoHeader } from '@/components/repo-header';
 import { RepoTree } from '@/components/repo-tree';
@@ -35,9 +36,9 @@ export const Route = createFileRoute('/_open/$org/$repo/changes/$version')({
   component: Change,
 });
 
-// The page's frame: everything under the app's bar, which the loading screen
+// The page's frame: everything beside the rail, which the loading screen
 // covers.
-const FRAME = 'relative flex h-[calc(100vh-49px)] flex-col';
+const FRAME = 'relative flex min-h-0 flex-1 flex-col';
 
 function loadingLabel(version: number | string): string {
   return `Loading version ${version}`;
@@ -93,7 +94,7 @@ function ChangePage(props: {
             {loadingLabel(change.version)}
           </LoadingCover>
         )}
-        <div className="flex min-h-0 flex-1 flex-col" inert={!shown}>
+        <div className="flex min-h-0 flex-1 flex-col gap-2" inert={!shown}>
           <RepoHeader
             org={org}
             repo={repo}
@@ -101,34 +102,38 @@ function ChangePage(props: {
             public={change.public}
             visitor={props.visitor}
           />
-          <div className="border-rule flex items-baseline gap-4 border-b px-6 py-2">
-            <span>{`Version ${change.version}`}</span>
-            <Link
-              to="/$org/$repo/tree/$"
-              params={{ org, repo, _splat: '' }}
-              search={{ at: change.version }}
-              className="text-muted hover:text-ink"
-            >
-              Files at this version
-            </Link>
-            <Link
-              to="/$org/$repo/why/$version"
-              params={{ org, repo, version: String(change.version) }}
-              className="text-muted hover:text-ink"
-            >
-              Why
-            </Link>
+          <div className="bar">
+            <h1>{`Version ${change.version}`}</h1>
             <span className="text-muted">
               {`${change.files.length} ${change.files.length === 1 ? 'file' : 'files'} changed`}
             </span>
             {change.hidden > 0 && (
-              <span className="text-muted" data-testid="hidden">
+              <span className="tag" data-testid="hidden">
+                <IconLock size={12} />
                 {`${change.hidden} ${change.hidden === 1 ? 'file' : 'files'} hidden`}
               </span>
             )}
+            <span className="flex-1" />
+            <span className="-mr-2 flex">
+              <Link
+                to="/$org/$repo/tree/$"
+                params={{ org, repo, _splat: '' }}
+                search={{ at: change.version }}
+                className="lnk"
+              >
+                Files at this version
+              </Link>
+              <Link
+                to="/$org/$repo/why/$version"
+                params={{ org, repo, version: String(change.version) }}
+                className="lnk"
+              >
+                Why
+              </Link>
+            </span>
           </div>
-          <div className="flex min-h-0 flex-1">
-            <aside className="border-rule flex w-80 shrink-0 flex-col border-r">
+          <div className="flex min-h-0 flex-1 gap-2 max-md:flex-col">
+            <aside className="panel flex w-80 shrink-0 flex-col overflow-hidden max-md:h-64 max-md:w-auto">
               <div className="min-h-0 flex-1">
                 <ClientOnly>
                   {() => (
@@ -150,7 +155,10 @@ function ChangePage(props: {
                 lines={change.lines}
               />
             </aside>
-            <section className="min-w-0 flex-1" data-testid="diff">
+            <section
+              className="panel min-w-0 flex-1 overflow-hidden"
+              data-testid="diff"
+            >
               <ClientOnly>
                 {() => (
                   <ChangeView

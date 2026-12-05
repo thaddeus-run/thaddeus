@@ -2,20 +2,25 @@ import { createFileRoute, Outlet } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
 
 import { AppFrame } from '@/components/app-frame';
-import { getMe } from '@/server/fns';
+import { getMe, getOrgs } from '@/server/fns';
 
 // The pages that read a repository: its files and its changes. Anyone may
 // open them, signed in or not. Each page's loader decides what its viewer
 // may see, and sends a visitor to sign in unless the repository is public.
+// A signed-in reader gets their repositories in the rail, as under `_app`;
+// a visitor has none to list.
 export const Route = createFileRoute('/_open')({
   beforeLoad: async () => ({ me: await getMe() }),
+  loader: ({ context }) => (context.me === null ? [] : getOrgs()),
+  staleTime: 30_000,
   component: OpenLayout,
 });
 
 function OpenLayout(): ReactNode {
   const { me } = Route.useRouteContext();
+  const orgs = Route.useLoaderData();
   return (
-    <AppFrame me={me}>
+    <AppFrame me={me} orgs={orgs}>
       <Outlet />
     </AppFrame>
   );

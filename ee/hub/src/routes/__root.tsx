@@ -6,6 +6,7 @@ import {
 } from '@tanstack/react-router';
 import { type ReactNode, useEffect } from 'react';
 
+import { MotionRoot } from '@/components/motion';
 import appCss from '@/styles.css?url';
 
 // Runs before first paint: applies the OS colour preference as a class on
@@ -28,11 +29,16 @@ export const Route = createRootRoute({
 
 function NotFound(): ReactNode {
   return (
-    <main className="mx-auto max-w-md px-6 py-16">
-      <h1 className="mb-2 text-lg">Not found</h1>
-      <p className="text-muted">
-        There is nothing here, or nothing you may see.
-      </p>
+    <main className="grid min-h-dvh place-items-center p-4">
+      <div className="panel w-full max-w-sm p-7">
+        <h1 className="mb-2 text-xl font-semibold tracking-tight">Not found</h1>
+        <p className="text-muted mb-5">
+          There is nothing here, or nothing you may see.
+        </p>
+        <a href="/" className="btn btn-quiet">
+          Open ThadHub
+        </a>
+      </div>
     </main>
   );
 }
@@ -50,7 +56,9 @@ function RootComponent(): ReactNode {
         <HeadContent />
       </head>
       <body>
-        <Outlet />
+        <MotionRoot>
+          <Outlet />
+        </MotionRoot>
         <Scripts />
       </body>
     </html>

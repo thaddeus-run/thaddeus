@@ -9,10 +9,12 @@ import { type ReactNode, useState } from 'react';
 import { Loading, Spinner } from '@/components/loading';
 import { RepoHeader } from '@/components/repo-header';
 import { Caution, CHECKED_BY, type Shown, TrustMark } from '@/components/trust';
+import { Page, Scroller } from '@/components/ui';
 import {
   Claim,
   Key,
   RecordedBy,
+  SECTION,
   SECTION_TITLE,
   SignedByOwner,
 } from '@/components/why-records';
@@ -48,7 +50,7 @@ type Page = Awaited<ReturnType<typeof getWhy>>;
 function Pending(): ReactNode {
   const { version } = Route.useParams();
   return (
-    <div className="h-[calc(100vh-49px)]" data-testid="why-loading">
+    <div className="min-h-0 flex-1" data-testid="why-loading">
       <Loading>{`Loading why version ${version} changed`}</Loading>
     </div>
   );
@@ -60,14 +62,14 @@ function Failed(props: ErrorComponentProps): ReactNode {
   const { version } = Route.useParams();
   const router = useRouter();
   return (
-    <main className="mx-auto max-w-3xl px-6 py-16" data-testid="why-failed">
-      <h1 className="mb-2">{`Why version ${version} changed`}</h1>
+    <div className="panel max-w-[54rem] p-5" data-testid="why-failed">
+      <h1 className="mb-2 text-base font-semibold tracking-tight">{`Why version ${version} changed`}</h1>
       <p className="text-refuse mb-4" role="alert">
         The records of this version could not be read.
       </p>
       <button
         type="button"
-        className="border-rule hover:border-ink border px-3 py-1"
+        className="btn btn-quiet"
         onClick={() => {
           props.reset();
           void router.invalidate();
@@ -75,7 +77,7 @@ function Failed(props: ErrorComponentProps): ReactNode {
       >
         Try again
       </button>
-    </main>
+    </div>
   );
 }
 
@@ -84,7 +86,7 @@ function Why(): ReactNode {
   const { org, repo } = Route.useParams();
   const { me } = Route.useRouteContext();
   return (
-    <div>
+    <Page narrow>
       <RepoHeader
         org={org}
         repo={repo}
@@ -92,25 +94,29 @@ function Why(): ReactNode {
         public={page.public}
         visitor={me === null}
       />
-      <div className="border-rule flex items-baseline gap-4 border-b px-6 py-2">
-        <span>{`Version ${page.version}`}</span>
-        <Link
-          to="/$org/$repo/changes/$version"
-          params={{ org, repo, version: String(page.version) }}
-          className="text-muted hover:text-ink"
-        >
-          Changes in this version
-        </Link>
-        <Link
-          to="/$org/$repo/tree/$"
-          params={{ org, repo, _splat: '' }}
-          search={{ at: page.version }}
-          className="text-muted hover:text-ink"
-        >
-          Files at this version
-        </Link>
+      <div className="bar">
+        <h1>{`Version ${page.version}`}</h1>
+        <span className="text-muted">why it changed</span>
+        <span className="flex-1" />
+        <span className="-mr-2 flex">
+          <Link
+            to="/$org/$repo/changes/$version"
+            params={{ org, repo, version: String(page.version) }}
+            className="lnk"
+          >
+            Changes in this version
+          </Link>
+          <Link
+            to="/$org/$repo/tree/$"
+            params={{ org, repo, _splat: '' }}
+            search={{ at: page.version }}
+            className="lnk"
+          >
+            Files at this version
+          </Link>
+        </span>
       </div>
-      <main className="mx-auto max-w-3xl space-y-10 px-6 py-8">
+      <Scroller>
         <RecordedBy recorded={page.recorded} version={page.version} />
         <SignedByOwner source={page.source} version={page.version} />
         {/* One list per repository, version and count of operations, so
@@ -122,8 +128,8 @@ function Why(): ReactNode {
           repo={repo}
           page={page}
         />
-      </main>
-    </div>
+      </Scroller>
+    </Page>
   );
 }
 
@@ -184,7 +190,7 @@ function Operations(props: {
   }
 
   return (
-    <section data-testid="why">
+    <section data-testid="why" className={SECTION}>
       <h2 className={SECTION_TITLE}>Why</h2>
       {page.total === 0 ? (
         <p data-testid="why-empty">
@@ -193,7 +199,7 @@ function Operations(props: {
             : 'Nobody signed a why for this version.'}
         </p>
       ) : (
-        <div className="divide-rule border-rule divide-y border-y">
+        <div className="divide-rule border-rule -mx-5 divide-y border-y">
           {shown.map((op) => (
             <Operation
               key={op.id}
@@ -224,7 +230,7 @@ function Operations(props: {
         <div className="mt-4 flex items-center gap-3">
           <button
             type="button"
-            className="border-rule hover:border-ink border px-3 py-1 disabled:opacity-50"
+            className="btn btn-quiet btn-sm"
             disabled={loading}
             onClick={() => void showMore()}
             data-testid="why-more"
@@ -260,8 +266,8 @@ function Operation(props: {
     verifier: CHECKED_BY.server,
   };
   return (
-    <article className="py-4" data-testid="operation" data-path={op.path}>
-      <div>
+    <article className="px-5 py-4" data-testid="operation" data-path={op.path}>
+      <div className="font-mono text-[13px]">
         {op.removed ? (
           <span>{op.path}</span>
         ) : (
@@ -269,14 +275,14 @@ function Operation(props: {
             to="/$org/$repo/tree/$"
             params={{ org, repo, _splat: op.path }}
             search={{ at: version }}
-            className="text-accent hover:underline"
+            className="inl"
           >
             {op.path}
           </Link>
         )}
       </div>
       {/* The mark sits beside the author, whose signature it is about. */}
-      <p className="text-muted" data-testid="author">
+      <p className="text-muted mt-1 text-[13px]" data-testid="author">
         {op.removed ? 'removed by ' : 'written by '}
         <Key k={op.author} />{' '}
         <TrustMark v={signed} of={`the author’s signature on ${op.path}`} />

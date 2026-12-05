@@ -5,6 +5,7 @@ import {
   type Browser,
   type BrowserContext,
   chromium,
+  type Locator,
   type Page,
 } from 'playwright';
 
@@ -49,6 +50,13 @@ async function recorded(
   }
 }
 
+// Opens one member on the members page, which shows one at a time, and
+// returns their pane: the admin switch, the grants and Save.
+async function member(page: Page, email: string): Promise<Locator> {
+  await page.getByRole('button', { name: email }).click();
+  return page.getByRole('region', { name: email });
+}
+
 async function signIn(context: BrowserContext, email: string): Promise<Page> {
   const page = await context.newPage();
   await open(page, '/sign-in');
@@ -63,7 +71,7 @@ async function signIn(context: BrowserContext, email: string): Promise<Page> {
   if (link === undefined) throw new Error(`no magic link for ${email}`);
   await page.goto(link);
   await page.waitForSelector('html[data-hydrated]', { timeout: 120_000 });
-  await page.getByRole('heading', { name: 'Organizations' }).waitFor();
+  await page.getByRole('heading', { name: 'Repositories' }).waitFor();
   return page;
 }
 
@@ -153,7 +161,7 @@ describe('in a browser', () => {
 
   test('saving a blank path field is refused, and the grant stays as it was', async () => {
     await open(alice, `/${org}/settings/members`);
-    const row = alice.locator('li', { hasText: 'bob@hub.test' });
+    const row = await member(alice, 'bob@hub.test');
     const paths = row.getByLabel('paths in app');
     expect(await paths.inputValue()).toBe('src/**');
     await paths.fill('');
@@ -176,7 +184,7 @@ describe('in a browser', () => {
   }, 120_000);
   test('a path with spaces stays one pattern, one per line', async () => {
     await open(alice, `/${org}/settings/members`);
-    const row = alice.locator('li', { hasText: 'bob@hub.test' });
+    const row = await member(alice, 'bob@hub.test');
     const paths = row.getByLabel('paths in app');
     await paths.fill('docs/release notes.md\nsrc/**');
     await paths.blur();
@@ -344,7 +352,7 @@ describe('in a browser', () => {
   test('an admin leaves a path out of a grant, and the member loses it at once', async () => {
     const setExcept = async (text: string) => {
       await open(alice, `/${org}/settings/members`);
-      const row = alice.locator('li', { hasText: 'bob@hub.test' });
+      const row = await member(alice, 'bob@hub.test');
       const except = row.getByLabel('paths left out in app');
       await except.fill(text);
       await except.blur();
@@ -378,8 +386,9 @@ describe('in a browser', () => {
     // The field shows what was saved, and clearing it gives the file back.
     await open(alice, `/${org}/settings/members`);
     expect(
-      await alice
-        .locator('li', { hasText: 'bob@hub.test' })
+      await (
+        await member(alice, 'bob@hub.test')
+      )
         .getByLabel('paths left out in app')
         .inputValue()
     ).toBe('src/a.ts');

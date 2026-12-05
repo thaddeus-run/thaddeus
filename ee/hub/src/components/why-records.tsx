@@ -8,7 +8,11 @@ import type { KeyName, WhyClaim, WhyPage } from '@/server/why';
 // is marked through ./trust, so ThadHub's record names who asked as an
 // attribution and never as their signature (ADR 0006, ADR 0007).
 
-export const SECTION_TITLE = 'mb-3 flex items-baseline gap-3';
+export const SECTION_TITLE =
+  'mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[15px] font-semibold tracking-tight';
+
+// A section of the why page: one panel.
+export const SECTION = 'panel p-5';
 
 // A did:key cut to its start and end, the whole of it on hover.
 function shortDid(did: string): string {
@@ -38,7 +42,9 @@ export function Key(props: { readonly k: KeyName }): ReactNode {
   return (
     <span title={props.k.did} data-did={props.k.did}>
       {keyLabel(props.k)}{' '}
-      <span className="text-muted">{shortDid(props.k.did)}</span>
+      <span className="text-muted font-mono text-[12.5px]">
+        {shortDid(props.k.did)}
+      </span>
     </span>
   );
 }
@@ -48,7 +54,9 @@ function ServiceKey(props: { readonly did: string }): ReactNode {
   return (
     <span title={props.did} data-did={props.did}>
       ThadHub’s service key{' '}
-      <span className="text-muted">{shortDid(props.did)}</span>
+      <span className="text-muted font-mono text-[12.5px]">
+        {shortDid(props.did)}
+      </span>
     </span>
   );
 }
@@ -74,15 +82,15 @@ export function RecordedBy(props: {
   // Who asked is ThadHub's word, signed by ThadHub, not by them.
   const asked: Shown = { ...record, state: 'attributed' };
   return (
-    <section data-testid="recorded">
+    <section data-testid="recorded" className={SECTION}>
       <div className={SECTION_TITLE}>
         <h2>Recorded by ThadHub</h2>
         <TrustMark v={record} of="ThadHub’s signature on its record" />
       </div>
-      <p className="text-muted mb-4">
+      <p className="text-muted mb-4 max-w-prose">
         {`ThadHub signed this record when it made version ${version} the newest version of main. It names who asked for it. It is not their signature.`}
       </p>
-      <dl className="grid grid-cols-[9rem_1fr] gap-y-2">
+      <dl className="grid grid-cols-[8rem_1fr] items-baseline gap-y-2.5">
         <dt className="text-muted">Requested by</dt>
         <dd data-testid="requested-by">
           <Key k={recorded.requestedBy} />
@@ -126,7 +134,7 @@ export function RecordedBy(props: {
         <dt className="text-muted">Recorded</dt>
         <dd>{new Date(recorded.at).toLocaleString()}</dd>
         <dt className="text-muted">Record</dt>
-        <dd className="text-muted" title={recorded.id}>
+        <dd className="text-muted font-mono text-[12.5px]" title={recorded.id}>
           {recorded.id.slice(0, 16)}
         </dd>
       </dl>
@@ -146,9 +154,9 @@ export function SignedByOwner(props: {
   const { source, version } = props;
   if (source === null) {
     return (
-      <section data-testid="source">
+      <section data-testid="source" className={SECTION}>
         <h2 className={SECTION_TITLE}>Signed by the owner</h2>
-        <p className="text-muted">
+        <p className="text-muted max-w-prose">
           ThadHub recorded this version after the repository moved in. No
           owner-signed record stands behind it.
         </p>
@@ -163,22 +171,22 @@ export function SignedByOwner(props: {
     verifier: CHECKED_BY.server,
   };
   return (
-    <section data-testid="source">
+    <section data-testid="source" className={SECTION}>
       <div className={SECTION_TITLE}>
         <h2>Signed by the owner</h2>
         <TrustMark v={owner} of="the owner’s signature" />
       </div>
-      <p className="text-muted mb-4">
+      <p className="text-muted mb-4 max-w-prose">
         {`The record of version ${version} on the server the repository moved in from, signed by its owner.`}
       </p>
       <Caution v={owner} />
-      <dl className="mt-4 grid grid-cols-[9rem_1fr] gap-y-2">
+      <dl className="mt-4 grid grid-cols-[8rem_1fr] items-baseline gap-y-2.5">
         <dt className="text-muted">Owner</dt>
         <dd>
           <Key k={source.owner} />
         </dd>
         <dt className="text-muted">Record</dt>
-        <dd className="text-muted" title={source.id}>
+        <dd className="text-muted font-mono text-[12.5px]" title={source.id}>
           {source.id.slice(0, 16)}
         </dd>
       </dl>
@@ -205,7 +213,7 @@ export function Claim(props: {
   return (
     <div className="mt-3">
       <Attested v={v} testId="claim">
-        <div className="text-muted flex flex-wrap items-baseline gap-x-2">
+        <div className="text-muted flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px]">
           <TrustMark
             v={v}
             of={`the signature on ${claim.actorKind}’s why for ${path}`}
@@ -213,17 +221,19 @@ export function Claim(props: {
           <span>{claim.actorKind}</span>
           <Key k={claim.actor} />
         </div>
-        <p className="mt-1" data-testid="intent">
+        <p className="mt-1.5 text-[14.5px]" data-testid="intent">
           {claim.intent}
         </p>
         {claim.reasoning !== null && (
           <p className="text-muted mt-1">{claim.reasoning}</p>
         )}
         {claim.task !== null && (
-          <p className="text-muted mt-1">{`task ${claim.task}`}</p>
+          <p className="mt-2">
+            <span className="tag">{`task ${claim.task}`}</span>
+          </p>
         )}
         {claim.prompt && (
-          <p className="text-muted mt-1">
+          <p className="text-muted mt-1 text-[13px]">
             A prompt is bound to this why. ThadHub does not show prompts.
           </p>
         )}

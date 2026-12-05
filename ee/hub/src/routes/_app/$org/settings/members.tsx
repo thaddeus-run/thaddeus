@@ -1,7 +1,12 @@
-import { createFileRoute, Link, useRouter } from '@tanstack/react-router';
+import { createFileRoute, useRouter } from '@tanstack/react-router';
 import type { Grant, Scope } from '@thaddeus.run/authority';
 import { type FormEvent, type ReactNode, useState } from 'react';
 
+import { IconCheck } from '@/components/icons';
+import { PENDING, Spinner } from '@/components/loading';
+import { AnimatePresence, m } from '@/components/motion';
+import { OrgHeader } from '@/components/org-header';
+import { Page } from '@/components/ui';
 import { getMembers } from '@/server/fns';
 
 const SCOPES: readonly Scope[] = [
@@ -16,6 +21,7 @@ export const Route = createFileRoute('/_app/$org/settings/members')({
   // A title from params here makes TanStack's loader types circular.
   head: () => ({ meta: [{ title: 'Members · ThadHub' }] }),
   loader: async ({ params }) => getMembers({ data: params.org }),
+  ...PENDING,
   component: Members,
 });
 
@@ -41,14 +47,26 @@ function Members(): ReactNode {
   const router = useRouter();
   const [error, setError] = useState<string | null>(null);
   const [email, setEmail] = useState('');
+  const [adding, setAdding] = useState(false);
+  // The member whose grants the page shows, by email: the one chosen in the
+  // list, or the first while none is, or when the chosen one is gone.
+  const [chosen, setChosen] = useState<string | null>(null);
+  const open = members.find((m) => m.email === chosen) ?? members[0];
 
   async function add(event: FormEvent): Promise<void> {
     event.preventDefault();
-    const refused = await save(org, { email, admin: false, grants: [] });
-    setError(refused);
-    if (refused === null) {
-      setEmail('');
-      await router.invalidate();
+    setAdding(true);
+    try {
+      const refused = await save(org, { email, admin: false, grants: [] });
+      setError(refused);
+      if (refused === null) {
+        // Opens the person just added, whose grants are the next thing to set.
+        setChosen(email);
+        setEmail('');
+        await router.invalidate();
+      }
+    } finally {
+      setAdding(false);
     }
   }
 
@@ -67,63 +85,86 @@ function Members(): ReactNode {
   }
 
   return (
-    <main className="mx-auto max-w-4xl px-6 py-10">
-      <div className="mb-6 flex items-baseline justify-between">
-        <h1 className="text-lg">Members of {org}</h1>
-        <nav className="flex gap-4">
-          <Link
-            to="/$org/settings/general"
-            params={{ org }}
-            className="text-muted hover:text-ink"
-          >
-            Settings
-          </Link>
-          <Link
-            to="/$org/settings/usage"
-            params={{ org }}
-            className="text-muted hover:text-ink"
-          >
-            Usage
-          </Link>
-        </nav>
-      </div>
-      {error !== null && <p className="text-refuse mb-4">{error}</p>}
-      <ul className="mb-10 flex flex-col gap-4">
-        {members.map((m) => (
-          <MemberRow
-            key={m.userId}
+    <Page>
+      <OrgHeader org={org} current="members" />
+      <form onSubmit={(e) => void add(e)} className="bar">
+        <h1>Members</h1>
+        <span className="text-muted">
+          {`${members.length} ${members.length === 1 ? 'person' : 'people'}`}
+        </span>
+        <span className="flex-1" />
+        <input
+          type="email"
+          required
+          placeholder="email of the person to add"
+          aria-label="Email of the person to add"
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          className="input h-8 max-w-72"
+        />
+        <button type="submit" className="btn" disabled={adding}>
+          {adding && <Spinner className="size-3.5" />}
+          Add member
+        </button>
+      </form>
+      {error !== null && (
+        <p className="panel text-refuse px-4 py-3" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="flex min-h-0 flex-1 gap-2 max-md:flex-col">
+        <aside className="panel max-h-full shrink-0 self-start overflow-y-auto p-2 max-md:max-h-52 max-md:self-stretch md:w-80">
+          <ul className="flex flex-col gap-0.5">
+            {members.map((m) => (
+              <li key={m.userId}>
+                <button
+                  type="button"
+                  onClick={() => setChosen(m.email)}
+                  aria-pressed={m.email === open?.email}
+                  className="hover:bg-fill aria-pressed:bg-fill flex w-full items-center gap-2.5 rounded-lg p-2 text-left"
+                >
+                  <span
+                    className="avatar size-7 text-[13px]"
+                    aria-hidden="true"
+                  >
+                    {m.email.slice(0, 1).toUpperCase()}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate font-medium">
+                      {m.email}
+                    </span>
+                    <span className="text-muted block text-[12.5px]">
+                      {`${m.grants.length} of ${repositories.length} ${repositories.length === 1 ? 'repository' : 'repositories'}`}
+                    </span>
+                  </span>
+                  {m.admin && <span className="tag">admin</span>}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </aside>
+        {open !== undefined && (
+          <MemberGrants
+            key={open.userId}
             org={org}
-            member={m}
+            member={open}
             repositories={repositories}
             onSaved={async (refused) => {
               setError(refused);
               await router.invalidate();
             }}
-            onRemove={() => void remove(m)}
+            onRemove={() => void remove(open)}
           />
-        ))}
-      </ul>
-      <form onSubmit={(e) => void add(e)} className="flex gap-3">
-        <input
-          type="email"
-          required
-          placeholder="email of the person to add"
-          value={email}
-          onChange={(e) => setEmail(e.target.value)}
-          className="border-rule bg-surface focus:border-accent flex-1 border px-3 py-2 outline-none"
-        />
-        <button
-          type="submit"
-          className="border-ink bg-ink text-paper border px-4 py-2"
-        >
-          Add member
-        </button>
-      </form>
-    </main>
+        )}
+      </div>
+    </Page>
   );
 }
 
-function MemberRow(props: {
+// One member's settings: whether they are an admin, and what they may do on
+// which paths of each repository. Nothing is sent until Save, and the bar
+// says so while what is shown differs from what is stored.
+function MemberGrants(props: {
   readonly org: string;
   readonly member: Member;
   readonly repositories: readonly string[];
@@ -133,9 +174,16 @@ function MemberRow(props: {
   const { member, repositories } = props;
   const [admin, setAdmin] = useState(member.admin);
   const [grants, setGrants] = useState<Grant[]>(member.grants);
-
+  const [saving, setSaving] = useState(false);
   const grantFor = (repo: string): Grant | undefined =>
     grants.find((g) => g.repo === repo);
+  // Whether the page shows something the hub does not hold yet, whatever
+  // order the grants are in.
+  const stored = (list: readonly Grant[]): string =>
+    JSON.stringify([...list].sort((a, b) => a.repo.localeCompare(b.repo)));
+  const unsaved =
+    admin !== member.admin || stored(grants) !== stored(member.grants);
+
   function toggle(repo: string, scope: Scope): void {
     const current = grantFor(repo);
     const scopes =
@@ -149,6 +197,7 @@ function MemberRow(props: {
         : [...rest, { repo, scopes, paths: current?.paths ?? ['**'] }]
     );
   }
+
   // One pattern per line, so a path with spaces or commas stays whole. A
   // blank field stays blank, and saving it is refused: it never turns into
   // `**`, which would widen the grant to every path.
@@ -182,79 +231,128 @@ function MemberRow(props: {
   }
 
   return (
-    <li className="border-rule bg-surface border p-4">
-      <div className="mb-3 flex items-center gap-4">
-        <span className="flex-1">{member.email}</span>
-        <label className="flex items-center gap-2">
+    <section
+      className="panel flex min-h-0 min-w-0 flex-1 flex-col self-start overflow-hidden max-md:self-stretch"
+      aria-label={member.email}
+    >
+      <div className="border-rule flex min-h-12 flex-wrap items-center gap-x-3 gap-y-1 border-b px-4 py-2">
+        <span className="avatar size-7 text-[13px]" aria-hidden="true">
+          {member.email.slice(0, 1).toUpperCase()}
+        </span>
+        <span className="min-w-0 truncate font-medium">{member.email}</span>
+        <span className="flex-1" />
+        <AnimatePresence initial={false}>
+          {unsaved && (
+            <m.span
+              className="text-muted text-[13px]"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+            >
+              Unsaved changes
+            </m.span>
+          )}
+        </AnimatePresence>
+        <label className="flex cursor-pointer items-center gap-2">
+          admin
           <input
             type="checkbox"
+            className="peer sr-only"
             checked={admin}
             onChange={(e) => setAdmin(e.target.checked)}
           />
-          admin
+          <span className="switch" />
         </label>
         <button
           type="button"
-          onClick={() =>
-            void save(props.org, { email: member.email, admin, grants }).then(
-              props.onSaved
-            )
-          }
-          className="border-rule hover:border-ink border px-3 py-1"
+          disabled={saving}
+          onClick={() => {
+            setSaving(true);
+            void save(props.org, { email: member.email, admin, grants })
+              .then(props.onSaved)
+              .finally(() => setSaving(false));
+          }}
+          className="btn btn-sm"
         >
+          {saving && <Spinner className="size-3" />}
           Save
         </button>
         <button
           type="button"
           onClick={props.onRemove}
-          className="text-muted hover:text-refuse"
+          className="btn btn-quiet btn-sm btn-warn"
         >
           Remove
         </button>
       </div>
-      {repositories.length === 0 && (
-        <p className="text-muted">No repositories to grant yet.</p>
-      )}
-      {repositories.map((repo) => {
-        const grant = grantFor(repo);
-        return (
-          <div
-            key={repo}
-            className="border-rule-soft flex flex-wrap items-center gap-3 border-t py-2"
-          >
-            <span className="w-40">{repo}</span>
-            {SCOPES.map((scope) => (
-              <label key={scope} className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={grant?.scopes.includes(scope) ?? false}
-                  onChange={() => toggle(repo, scope)}
-                />
-                {scope}
-              </label>
-            ))}
-            <textarea
-              aria-label={`paths in ${repo}`}
-              disabled={grant === undefined}
-              rows={Math.max(1, grant?.paths.length ?? 1)}
-              defaultValue={(grant?.paths ?? ['**']).join('\n')}
-              onBlur={(e) => setPaths(repo, e.target.value)}
-              className="border-rule bg-paper min-w-40 flex-1 border px-2 py-1 disabled:opacity-50"
-            />
-            <span className="text-muted">except</span>
-            <textarea
-              aria-label={`paths left out in ${repo}`}
-              title="Paths this member may not use, one per line: a file, or a folder as dir/**"
-              placeholder="nothing"
-              disabled={grant === undefined}
-              rows={Math.max(1, grant?.except?.length ?? 1)}
-              defaultValue={(grant?.except ?? []).join('\n')}
-              onBlur={(e) => setExcept(repo, e.target.value)}
-              className="border-rule bg-paper min-w-40 flex-1 border px-2 py-1 disabled:opacity-50"
-            />
-          </div>
-        );
-      })}
-    </li>
+      <div className="min-h-0 overflow-y-auto">
+        {repositories.length === 0 ? (
+          <p className="text-muted p-4">No repositories to grant yet.</p>
+        ) : (
+          <>
+            <div className="text-muted border-rule hidden grid-cols-[9rem_minmax(0,1fr)_11rem_11rem] gap-3 border-b px-4 py-2.5 text-[12.5px] font-medium lg:grid">
+              <span>Repository</span>
+              <span>May</span>
+              <span>On these paths</span>
+              <span>Except</span>
+            </div>
+            {repositories.map((repo) => {
+              const grant = grantFor(repo);
+              return (
+                <div
+                  key={repo}
+                  className="border-rule grid items-start gap-3 border-b px-4 py-3 last:border-b-0 lg:grid-cols-[9rem_minmax(0,1fr)_11rem_11rem]"
+                >
+                  <span className="pt-1.5 font-medium wrap-anywhere">
+                    {repo}
+                  </span>
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {SCOPES.map((scope) => {
+                      const on = grant?.scopes.includes(scope) ?? false;
+                      return (
+                        <label key={scope} className="chip">
+                          <input
+                            type="checkbox"
+                            className="sr-only"
+                            checked={on}
+                            onChange={() => toggle(repo, scope)}
+                          />
+                          {on && <IconCheck size={12} />}
+                          {scope}
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <textarea
+                    aria-label={`paths in ${repo}`}
+                    disabled={grant === undefined}
+                    rows={Math.max(1, grant?.paths.length ?? 1)}
+                    defaultValue={(grant?.paths ?? ['**']).join('\n')}
+                    onBlur={(e) => setPaths(repo, e.target.value)}
+                    className="input"
+                  />
+                  <textarea
+                    aria-label={`paths left out in ${repo}`}
+                    title="Paths this member may not use, one per line: a file, or a folder as dir/**"
+                    placeholder="nothing"
+                    disabled={grant === undefined}
+                    rows={Math.max(1, grant?.except?.length ?? 1)}
+                    defaultValue={(grant?.except ?? []).join('\n')}
+                    onBlur={(e) => setExcept(repo, e.target.value)}
+                    className="input"
+                  />
+                </div>
+              );
+            })}
+            <p className="text-muted border-rule border-t px-4 py-3 text-[13px]">
+              One path per line: <code className="font-mono">**</code> for
+              everything, a folder as <code className="font-mono">dir/**</code>,
+              or one file. An exception wins over every read grant on that
+              repository.
+            </p>
+          </>
+        )}
+      </div>
+    </section>
   );
 }

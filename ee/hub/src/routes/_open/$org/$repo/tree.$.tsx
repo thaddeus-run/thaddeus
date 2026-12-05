@@ -3,10 +3,12 @@ import type { ReactNode } from 'react';
 
 import { ClientOnly } from '@/components/client-only';
 import { FileView, rawUrl } from '@/components/file-view';
+import { IconDownload, IconFile, IconLink } from '@/components/icons';
 import { Loading, LoadingCover } from '@/components/loading';
 import { rawFetchScript } from '@/components/raw-download';
 import { RepoHeader } from '@/components/repo-header';
 import { RepoTree } from '@/components/repo-tree';
+import { Page } from '@/components/ui';
 import { HighlightPool } from '@/components/worker-pool';
 import { getTreePage } from '@/server/fns';
 
@@ -113,7 +115,7 @@ function Files(): ReactNode {
   const raw = pinned ? exact : base;
   return (
     <HighlightPool>
-      <div className="flex h-[calc(100vh-49px)] flex-col">
+      <Page>
         <RepoHeader
           org={org}
           repo={repo}
@@ -121,18 +123,19 @@ function Files(): ReactNode {
           public={shown.public}
           visitor={me === null}
         />
-        <div
-          className="border-rule flex items-baseline gap-4 border-b px-6 py-2"
-          data-testid="version"
-        >
+        <div className="bar" data-testid="version">
           <Link
             to="/$org/$repo/changes/$version"
             params={{ org, repo, version: String(version) }}
-            className="hover:underline"
+            className="font-semibold first-letter:uppercase hover:underline"
+            title="What this version changed"
           >
             {`version ${version}`}
           </Link>
-          <span className="text-muted" title={shown.revision}>
+          <span
+            className="text-muted font-mono text-[13px]"
+            title={shown.revision}
+          >
             {shown.revision.slice(0, 10)}
           </span>
           {pinned && version < head && (
@@ -141,27 +144,29 @@ function Files(): ReactNode {
               <Link
                 to="/$org/$repo/tree/$"
                 params={{ org, repo, _splat: _splat ?? '' }}
-                className="text-accent hover:underline"
+                className="inl"
               >
                 Open the latest
               </Link>
             </>
           )}
+          <span className="flex-1" />
           {!pinned && (
             <Link
               to="/$org/$repo/tree/$"
               params={{ org, repo, _splat: _splat ?? '' }}
               search={{ at: version }}
-              className="text-muted hover:text-ink"
+              className="lnk -mr-2"
               title="An address that keeps showing this version"
             >
+              <IconLink />
               Link to this version
             </Link>
           )}
         </div>
-        <div className="flex min-h-0 flex-1">
+        <div className="flex min-h-0 flex-1 gap-2 max-md:flex-col">
           <aside
-            className="border-rule w-80 shrink-0 border-r"
+            className="panel w-80 shrink-0 overflow-hidden max-md:h-56 max-md:w-auto"
             data-testid="tree"
           >
             <ClientOnly
@@ -179,26 +184,40 @@ function Files(): ReactNode {
               )}
             </ClientOnly>
           </aside>
-          <section className="relative min-w-0 flex-1" data-testid="file">
+          <section
+            className="panel relative min-w-0 flex-1 overflow-hidden"
+            data-testid="file"
+          >
             {opening !== null && (
               <LoadingCover veil testId="file-loading">
                 {opening === '' ? 'Loading the files' : `Loading ${opening}`}
               </LoadingCover>
             )}
-            {file === null && <p className="text-muted p-6">Choose a file.</p>}
+            {file === null && (
+              <div className="text-muted flex h-full flex-col items-center justify-center gap-3 p-6">
+                <IconFile size={24} color="var(--faint)" />
+                <p>Choose a file.</p>
+              </div>
+            )}
             {file?.binary === true && (
-              <div className="p-6">
-                <p className="mb-2">Binary file, {file.size} bytes.</p>
-                <a href={raw} className="text-accent hover:underline">
+              <div className="p-5">
+                <p className="mb-3">Binary file, {file.size} bytes.</p>
+                <a href={raw} className="btn btn-quiet">
+                  <IconDownload />
                   Download
                 </a>
               </div>
             )}
             {file !== null && !file.binary && (
               <div className="flex h-full flex-col">
-                <div className="border-rule flex items-center gap-4 border-b px-4 py-2">
-                  <span className="flex-1">{file.path}</span>
-                  <a href={raw} className="text-muted hover:text-ink">
+                <div className="border-rule flex min-h-12 items-center gap-3 border-b px-4">
+                  <span className="min-w-0 flex-1 truncate font-mono text-[13px]">
+                    {file.path}
+                  </span>
+                  <span className="text-muted text-[13px] whitespace-nowrap max-sm:hidden">
+                    {`${file.lines.toLocaleString('en-US')} ${file.lines === 1 ? 'line' : 'lines'}`}
+                  </span>
+                  <a href={raw} className="lnk -mr-2">
                     Raw
                   </a>
                 </div>
@@ -219,7 +238,7 @@ function Files(): ReactNode {
             )}
           </section>
         </div>
-      </div>
+      </Page>
     </HighlightPool>
   );
 }

@@ -365,7 +365,7 @@ try {
     )?.[0] ?? '';
   await page.goto(link);
   await page
-    .getByRole('heading', { name: 'Organizations' })
+    .getByRole('heading', { name: 'Repositories' })
     .waitFor({ timeout: 120_000 });
 
   // Runs `check`; when it fails, leaves a screenshot next to the test logs.
