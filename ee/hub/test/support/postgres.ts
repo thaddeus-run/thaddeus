@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import postgres from 'postgres';
 
 import { freePort } from './ports';
+import { gone } from './processes';
 
 // A real Postgres 17 for one test file, from the embedded-postgres binaries,
 // so tests need neither Docker nor a system install. It gets a fresh data
@@ -111,10 +112,42 @@ export async function startPostgres(
     user,
     password,
     url,
+    // embedded-postgres resolves stop() on the process's 'exit' event, which
+    // Bun sometimes never emits, so this also stops waiting once the
+    // postmaster, whose pid is the first line of postmaster.pid, has exited
+    // or is a zombie, at most 10 s after it was asked to stop.
     async stop() {
-      await server.stop();
+      const pid = postmasterPid(dir);
+      const stopped = server.stop();
+      // Diagnostic only: says when the postmaster went before stop() did.
+      let settled = false;
+      void stopped.then(() => {
+        settled = true;
+      });
+      const started = Date.now();
+      await (pid === undefined
+        ? stopped
+        : Promise.race([stopped, gone(pid, 10_000)]));
+      if (!settled) {
+        console.error(
+          `[pg.stop] postmaster ${pid} gone after ${Date.now() - started} ms, embedded-postgres stop() still pending`
+        );
+      }
       rmSync(dir, { recursive: true, force: true });
       rmSync(partial, { recursive: true, force: true });
     },
   };
+}
+
+// The postmaster's pid from a running cluster's postmaster.pid, or
+// undefined when there is none.
+function postmasterPid(dir: string): number | undefined {
+  try {
+    const pid = Number(
+      readFileSync(join(dir, 'postmaster.pid'), 'utf8').split('\n')[0]
+    );
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+  } catch {
+    return undefined;
+  }
 }
