@@ -108,9 +108,17 @@ export function AppFrame(props: {
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') setDrawer(false);
     };
+    // Past this width the rail is always there and nothing shows the
+    // drawer as open, so it must not keep the page out of reach.
+    const wide = window.matchMedia('(width >= 48rem)');
+    const onWide = (): void => {
+      if (wide.matches) setDrawer(false);
+    };
     document.addEventListener('keydown', onKey);
+    wide.addEventListener('change', onWide);
     return () => {
       document.removeEventListener('keydown', onKey);
+      wide.removeEventListener('change', onWide);
       opener?.focus();
     };
   }, [drawer]);

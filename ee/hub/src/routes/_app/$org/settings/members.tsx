@@ -74,7 +74,16 @@ async function save(
   return out.message ?? `Refused (${res.status}).`;
 }
 
+// The page of one organization. Going from one organization's members to
+// another's keeps this route, so the page under it is keyed by the
+// organization: what was chosen and changed in one must never be shown, or
+// saved, in the other.
 function Members(): ReactNode {
+  const { org } = Route.useLoaderData();
+  return <MembersOf key={org} />;
+}
+
+function MembersOf(): ReactNode {
   const { org, members, repositories } = Route.useLoaderData();
   const router = useRouter();
   const [error, setError] = useState<string | null>(null);
@@ -131,7 +140,8 @@ function Members(): ReactNode {
       if (res.ok) setDraft(member.userId, undefined);
     } finally {
       setRemoving(false);
-      setAsking(null);
+      // Closes the question this removal answered, and no other one.
+      setAsking((now) => (now?.userId === member.userId ? null : now));
     }
   }
 
@@ -207,12 +217,19 @@ function Members(): ReactNode {
             repositories={repositories}
             draft={drafts[open.userId]}
             onDraft={(draft) => setDraft(open.userId, draft)}
-            onSaved={async (refused) => {
+            onSaved={async (refused, sent) => {
               setError(refused);
               await router.invalidate();
               // What was saved is what the hub holds now, so the draft is
-              // done. A refused save keeps it, to correct and send again.
-              if (refused === null) setDraft(open.userId, undefined);
+              // done, unless it changed again while the save was on its
+              // way. A refused save keeps it, to correct and send again.
+              if (refused === null) {
+                setDrafts(({ [open.userId]: now, ...rest }) =>
+                  now === undefined || now === sent
+                    ? rest
+                    : { ...rest, [open.userId]: now }
+                );
+              }
             }}
             onRemove={() => setAsking(open)}
           />
@@ -245,7 +262,11 @@ function MemberGrants(props: {
   readonly repositories: readonly string[];
   readonly draft: Draft | undefined;
   readonly onDraft: (draft: Draft) => void;
-  readonly onSaved: (refused: string | null) => Promise<void>;
+  // `sent` is the draft the save carried, to tell it from a later one.
+  readonly onSaved: (
+    refused: string | null,
+    sent: Draft | undefined
+  ) => Promise<void>;
   readonly onRemove: () => void;
 }): ReactNode {
   const { member, repositories } = props;
@@ -349,8 +370,9 @@ function MemberGrants(props: {
           disabled={saving}
           onClick={() => {
             setSaving(true);
+            const sent = props.draft;
             void save(props.org, { email: member.email, admin, grants })
-              .then(props.onSaved)
+              .then((refused) => props.onSaved(refused, sent))
               .finally(() => setSaving(false));
           }}
           // Save is the one thing to do once something changed, and a
@@ -402,7 +424,13 @@ function MemberGrants(props: {
                       );
                     })}
                   </div>
+                  {/* Both fields hold what was typed, not what the page
+                      knows. Unticking a grant's last scope drops the grant,
+                      and ticking one again makes a new grant over
+                      everything; the key makes the fields new then too, so
+                      they show what Save will send. */}
                   <textarea
+                    key={grant === undefined ? 'none' : 'paths'}
                     aria-label={`paths in ${repo}`}
                     disabled={grant === undefined}
                     rows={Math.max(1, grant?.paths.length ?? 1)}
@@ -411,6 +439,7 @@ function MemberGrants(props: {
                     className="input"
                   />
                   <textarea
+                    key={grant === undefined ? 'none' : 'except'}
                     aria-label={`paths left out in ${repo}`}
                     title="Paths this member may not use, one per line: a file, or a folder as dir/**"
                     placeholder="nothing"

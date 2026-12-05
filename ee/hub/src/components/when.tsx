@@ -1,6 +1,6 @@
 import { type ReactNode, useSyncExternalStore } from 'react';
 
-import { when } from '@/lib/when';
+import { stamp, when } from '@/lib/when';
 
 // Nothing to listen to: the answer only differs between the server and the
 // browser.
@@ -21,17 +21,19 @@ export function useHere(): boolean {
 }
 
 // A moment, in the reader's own time and language (see `useHere`). `part`
-// shows only its time.
+// shows only its time. A moment that is no date, as a malformed stored
+// record can hold, says so and does not stop the page.
 export function When(props: {
   readonly at: string | number | Date;
   readonly part?: 'time';
 }): ReactNode {
   const here = useHere();
   const at = new Date(props.at);
+  if (Number.isNaN(at.getTime())) return <span>at an unreadable time</span>;
   const part = props.part ?? 'both';
   return (
     <time dateTime={at.toISOString()} className="whitespace-nowrap">
-      {here ? when(at, undefined, part) : `${when(at, 'UTC', part)} UTC`}
+      {here ? when(at, part) : stamp(at, part)}
     </time>
   );
 }

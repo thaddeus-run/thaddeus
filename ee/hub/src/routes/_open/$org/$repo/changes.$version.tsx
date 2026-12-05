@@ -155,7 +155,7 @@ function ChangePage(props: {
               />
             </aside>
             <section
-              className="panel min-w-0 flex-1 overflow-hidden"
+              className="panel min-w-0 flex-1 overflow-hidden max-md:min-h-80"
               data-testid="diff"
             >
               <ClientOnly>

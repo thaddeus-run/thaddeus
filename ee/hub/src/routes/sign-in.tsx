@@ -22,6 +22,9 @@ type State =
 // the two ways in. Whichever one was chosen says it is working until the
 // hub answers, and the answer shows under the form, where it does not move
 // the fields.
+// What the page says when a sign-in request got no answer at all.
+const UNREACHABLE = 'ThadHub could not be reached. Try again.';
+
 function SignIn(): ReactNode {
   const [email, setEmail] = useState('');
   const [state, setState] = useState<State>({ kind: 'idle' });
@@ -39,28 +42,37 @@ function SignIn(): ReactNode {
   async function sendLink(event: FormEvent): Promise<void> {
     event.preventDefault();
     setState({ kind: 'sending' });
-    const { error } = await authClient.signIn.magicLink({
-      email,
-      callbackURL: '/',
-    });
-    setState(
-      error === null
-        ? { kind: 'sent', email }
-        : { kind: 'failed', message: error.message ?? 'Sign-in failed.' }
-    );
+    try {
+      const { error } = await authClient.signIn.magicLink({
+        email,
+        callbackURL: '/',
+      });
+      setState(
+        error === null
+          ? { kind: 'sent', email }
+          : { kind: 'failed', message: error.message ?? 'Sign-in failed.' }
+      );
+    } catch {
+      // No answer at all: both ways in are free again, with the reason.
+      setState({ kind: 'failed', message: UNREACHABLE });
+    }
   }
 
   async function github(): Promise<void> {
     setState({ kind: 'github' });
-    const { error } = await authClient.signIn.social({
-      provider: 'github',
-      callbackURL: '/',
-    });
-    if (error !== null) {
-      setState({
-        kind: 'failed',
-        message: error.message ?? 'GitHub sign-in is not available.',
+    try {
+      const { error } = await authClient.signIn.social({
+        provider: 'github',
+        callbackURL: '/',
       });
+      if (error !== null) {
+        setState({
+          kind: 'failed',
+          message: error.message ?? 'GitHub sign-in is not available.',
+        });
+      }
+    } catch {
+      setState({ kind: 'failed', message: UNREACHABLE });
     }
   }
 

@@ -502,13 +502,31 @@ export interface ChangeSize {
   readonly lines: ChangeLines | null;
 }
 
-/** `ChangeSize` of one version, from the same records as its change page. */
-export async function changeSize(
+/**
+ * What a list of versions needs of each of `versions` (the tenant object's
+ * `briefs`): its why as stored, unverified, and its `ChangeSize`. All of it
+ * comes from one signed read over everything the viewer may read, so a page
+ * of the list spends one proof whatever its length. A version the tenant
+ * object could not read is null.
+ */
+export async function readBriefs(
   open: OpenRepo,
-  versionText: string
-): Promise<ChangeSize> {
-  const { files, hidden, lines } = await changeParts(open, versionText);
-  return { files: files.length, hidden, lines };
+  versions: readonly number[]
+): Promise<({ why: VersionWhy; size: ChangeSize } | null)[]> {
+  const briefs = value(
+    open,
+    await tenantOf(hubEnv(), open.orgId).briefs(await overAll(open), VIEW, [
+      ...versions,
+    ])
+  );
+  return briefs.map((b) =>
+    b === null
+      ? null
+      : {
+          why: b.why,
+          size: { files: b.files, hidden: b.hidden, lines: sumLines(b.lines) },
+        }
+  );
 }
 
 /**

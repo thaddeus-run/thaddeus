@@ -4,7 +4,8 @@
 // never be asked for twice. The layout marks when it asked (`asked`) and
 // tells the router to ask again once that is longer ago than `ms` (`stale`).
 // The router then loads it beside the page, which shows what it has until
-// the new data is here.
+// the new data is here. A layout that is not stale gives the router no
+// answer, not a no (see the layouts' `shouldReload`).
 export function keptFor(ms: number): {
   readonly asked: () => void;
   readonly stale: () => boolean;

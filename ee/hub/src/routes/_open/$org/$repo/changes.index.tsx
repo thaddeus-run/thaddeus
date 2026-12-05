@@ -1,12 +1,17 @@
-import { createFileRoute, Link } from '@tanstack/react-router';
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+import {
+  createFileRoute,
+  isRedirect,
+  Link,
+  useRouter,
+} from '@tanstack/react-router';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 
 import { PENDING } from '@/components/loading';
 import { RepoHeader } from '@/components/repo-header';
 import { Page, Scroller } from '@/components/ui';
 import { useHere, When } from '@/components/when';
 import { VersionBy } from '@/components/why-records';
-import { dayOf, when } from '@/lib/when';
+import { dayOf, stamp } from '@/lib/when';
 import { getVersionBriefs, getVersions } from '@/server/fns';
 
 // Every version of the repository, newest first, each as one line: which
@@ -31,11 +36,15 @@ const BATCH = 8;
 // cannot know the reader's day, so the page it sends says the UTC date, and
 // the browser puts the reader's days in once the page runs (`useHere`).
 function dayName(at: number, here: boolean): string {
-  if (!here) return `${when(at, 'UTC', 'day')} UTC`;
+  if (!here) return `${stamp(at, 'day')} UTC`;
   const day = dayOf(at);
   const now = Date.now();
   if (day === dayOf(now)) return 'Today';
-  if (day === dayOf(now - 24 * 60 * 60 * 1000)) return 'Yesterday';
+  // The day before on the calendar, not 24 hours back: a day is 23 or 25
+  // hours long when the clocks change.
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  if (day === dayOf(yesterday.getTime())) return 'Yesterday';
   const date = new Date(at);
   return date.toLocaleDateString(undefined, {
     day: 'numeric',
@@ -118,6 +127,17 @@ type Known = ReadonlyMap<number, Brief> | 'failed' | null;
 const byVersion = (briefs: readonly Brief[]): ReadonlyMap<number, Brief> =>
   new Map(briefs.map((b) => [b.version, b]));
 
+// One request for lines at a time, in the order the reader reached them. A
+// fast scroll down a long list then waits its turn, where it would
+// otherwise open a request, and a database connection behind it, for every
+// batch it passed.
+let turn: Promise<unknown> = Promise.resolve();
+function inTurn<T>(job: () => Promise<T>): Promise<T> {
+  const mine = turn.then(job, job);
+  turn = mine.catch(() => undefined);
+  return mine;
+}
+
 // A few lines of the list. The first batch comes with the page. Any other
 // asks the hub about its versions once the reader has scrolled near it, so
 // a repository of thousands of versions costs what the reader looks at.
@@ -128,11 +148,20 @@ function Batch(props: {
   readonly first: readonly Brief[] | undefined;
 }): ReactNode {
   const { org, repo, lines } = props;
-  const [known, setKnown] = useState<Known>(
-    props.first === undefined ? null : byVersion(props.first)
+  const router = useRouter();
+  // The first batch is what the page's data says now, so a reload of that
+  // data shows. Any other batch keeps what it asked for itself.
+  const [asking, setKnown] = useState<Known>(null);
+  const first = props.first;
+  const known = useMemo(
+    () => (first === undefined ? asking : byVersion(first)),
+    [first, asking]
   );
   const start = useRef<HTMLLIElement>(null);
   const waiting = known === null;
+  // The versions as one string: the list is built again on every render,
+  // and a new list that says the same must not start the asking over.
+  const asked = lines.map((l) => l.version.version).join(',');
   useEffect(() => {
     const el = start.current;
     if (!waiting || el === null) return undefined;
@@ -141,20 +170,34 @@ function Batch(props: {
       (seen) => {
         if (!seen.some((s) => s.isIntersecting)) return;
         watch.disconnect();
-        getVersionBriefs({
-          data: { org, repo, versions: lines.map((l) => l.version.version) },
-        })
-          .then((briefs) => live && setKnown(byVersion(briefs)))
-          .catch(() => live && setKnown('failed'));
+        inTurn(async () =>
+          live
+            ? getVersionBriefs({
+                data: { org, repo, versions: asked.split(',').map(Number) },
+              })
+            : null
+        )
+          .then((briefs) => {
+            if (live && briefs !== null) setKnown(byVersion(briefs));
+          })
+          .catch((error: unknown) => {
+            if (!live) return;
+            // A reader over a limit, or no longer signed in, is sent to the
+            // page that says so, as a page's own data would send them.
+            if (isRedirect(error)) void router.navigate({ ...error.options });
+            else setKnown('failed');
+          });
       },
-      { rootMargin: '400px' }
+      // The list scrolls inside its pane, so the pane is what a line comes
+      // near: asking starts a screen before the reader gets there.
+      { root: el.closest('.scroller'), rootMargin: '400px 0px' }
     );
     watch.observe(el);
     return () => {
       live = false;
       watch.disconnect();
     };
-  }, [waiting, org, repo, lines]);
+  }, [waiting, org, repo, asked, router]);
   return (
     <>
       {lines.map(({ version: v, day }, i) => (
@@ -169,25 +212,34 @@ function Batch(props: {
             known === null
               ? 'waiting'
               : known === 'failed'
-                ? null
+                ? 'failed'
                 : (known.get(v.version) ?? null)
           }
         />
       ))}
+      {known === 'failed' && (
+        <li className="border-rule text-muted flex items-center gap-3 border-t px-4 py-2.5 text-[13px]">
+          These lines could not be loaded.
+          <button type="button" className="lnk" onClick={() => setKnown(null)}>
+            Try again
+          </button>
+        </li>
+      )}
     </>
   );
 }
 
 // One version. The line is a link to what the version changed, and the why
 // in it is a link to why. `brief` is what the hub said of the version,
-// `waiting` while that is on its way, or null when it could not be read.
+// `waiting` while that is on its way, `failed` when asking did not work, or
+// null when the hub could not read the version.
 function Line(props: {
   readonly ref: React.Ref<HTMLLIElement> | undefined;
   readonly org: string;
   readonly repo: string;
   readonly version: Version;
   readonly day: string | null;
-  readonly brief: Brief | 'waiting' | null;
+  readonly brief: Brief | 'waiting' | 'failed' | null;
 }): ReactNode {
   const { org, repo, brief } = props;
   const version = String(props.version.version);
@@ -218,7 +270,7 @@ function Line(props: {
           <span className="sr-only">Why: </span>
           {brief === 'waiting' ? (
             <span className="skeleton inline-block h-3.5 w-3/5 align-middle" />
-          ) : brief === null ? (
+          ) : brief === 'failed' ? null : brief === null ? (
             <span className="text-muted">
               The records of this version could not be read.
             </span>
@@ -239,36 +291,46 @@ function Line(props: {
           {brief === 'waiting' ? (
             <span className="skeleton inline-block h-3.5 w-32 align-middle" />
           ) : (
-            brief !== null && <VersionBy brief={brief} />
+            brief !== null && brief !== 'failed' && <VersionBy brief={brief} />
           )}
         </span>
         <span className="vers-files text-right tabular-nums">
-          {brief !== 'waiting' && brief !== null && (
-            <span
-              title={
-                brief.hidden > 0
-                  ? `and ${brief.hidden} you may not read`
-                  : undefined
-              }
-            >
+          {/* Files the reader may not read are in the count of all, never
+              by name: "1 of 3". */}
+          {brief !== 'waiting' && brief !== 'failed' && brief !== null && (
+            <>
               {brief.files}
+              {brief.hidden > 0 && (
+                <span className="text-muted">{` of ${brief.files + brief.hidden}`}</span>
+              )}
               <span className="sr-only">
                 {brief.files === 1 ? ' file changed' : ' files changed'}
+                {brief.hidden > 0 && `, and ${brief.hidden} you may not read`}
               </span>
-            </span>
-          )}
-        </span>
-        <span className="vers-lines text-right tabular-nums">
-          {brief !== 'waiting' && brief !== null && brief.lines !== null && (
-            <>
-              <span className="text-gain">{`+${brief.lines.additions}`}</span>{' '}
-              <span className="text-refuse">{`\u2212${brief.lines.deletions}`}</span>
-              <span className="sr-only"> lines</span>
             </>
           )}
         </span>
+        <span className="vers-lines text-right tabular-nums">
+          {brief !== 'waiting' &&
+            brief !== 'failed' &&
+            brief !== null &&
+            brief.lines !== null && (
+              <>
+                <span className="text-gain">{`+${brief.lines.additions}`}</span>{' '}
+                <span className="text-refuse">{`\u2212${brief.lines.deletions}`}</span>
+                <span className="sr-only"> lines</span>
+              </>
+            )}
+        </span>
+        {/* The eye has the day from the heading over the lines. A screen
+            reader does not, so it gets the day with the time. */}
         <span className="vers-when text-muted text-right text-[13px]">
-          <When at={props.version.at} part="time" />
+          <span className="sr-only">
+            <When at={props.version.at} />
+          </span>
+          <span aria-hidden="true">
+            <When at={props.version.at} part="time" />
+          </span>
         </span>
       </li>
     </>

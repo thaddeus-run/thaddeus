@@ -1,6 +1,6 @@
 import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
 
-import { IconCheck, IconCopy, IconLink } from './icons';
+import { IconCheck, IconCopy } from './icons';
 import { Spinner } from './loading';
 
 // A page under the frame: what it holds, top to bottom, with the gap the
@@ -31,7 +31,7 @@ export function Scroller(props: { readonly children: ReactNode }): ReactNode {
 
 // Copies a text to the clipboard and remembers having done so for a moment,
 // so a button can say "Copied" and then be itself again.
-function useCopy(text: () => string): readonly [boolean, () => void] {
+export function useCopy(text: () => string): readonly [boolean, () => void] {
   const [copied, setCopied] = useState(false);
   useEffect(() => {
     if (!copied) return;
@@ -41,7 +41,14 @@ function useCopy(text: () => string): readonly [boolean, () => void] {
   return [
     copied,
     () => {
-      void navigator.clipboard.writeText(text()).then(() => setCopied(true));
+      // A browser may refuse, or have no clipboard at all on a page that
+      // is not served securely. The button then stays as it is.
+      const clipboard = (navigator as Partial<Navigator>).clipboard;
+      if (clipboard === undefined) return;
+      clipboard.writeText(text()).then(
+        () => setCopied(true),
+        () => undefined
+      );
     },
   ];
 }
@@ -57,25 +64,6 @@ export function Command(props: { readonly children: string }): ReactNode {
         <span aria-live="polite">{copied ? 'Copied' : 'Copy'}</span>
       </button>
     </div>
-  );
-}
-
-// A button that copies an address of this hub, given as a path, and says
-// so. It stays where it is: the reader pressed it to take the address with
-// them, not to go there.
-export function CopyLink(props: {
-  readonly href: string;
-  readonly title?: string;
-  readonly children: string;
-}): ReactNode {
-  const [copied, copy] = useCopy(
-    () => new URL(props.href, window.location.origin).href
-  );
-  return (
-    <button type="button" className="lnk" title={props.title} onClick={copy}>
-      {copied ? <IconCheck /> : <IconLink />}
-      <span aria-live="polite">{copied ? 'Copied' : props.children}</span>
-    </button>
   );
 }
 
@@ -109,6 +97,9 @@ export function Confirm(props: {
   // What the button that goes ahead says, such as "Remove key".
   readonly action: string;
   readonly busy?: boolean;
+  // What the hub answered when it refused, shown in the dialog, which then
+  // stays open: the reader must not take a refusal for the thing done.
+  readonly error?: string | null;
   readonly onConfirm: () => void;
   readonly onCancel: () => void;
   readonly children: ReactNode;
@@ -126,6 +117,11 @@ export function Confirm(props: {
       ref={dialog}
       className="dialog"
       aria-labelledby={title}
+      // Escape does not close it while the answer is on its way: the
+      // reader would not see how that went.
+      onCancel={(event) => {
+        if (props.busy === true) event.preventDefault();
+      }}
       onClose={props.onCancel}
     >
       <h2 id={title} className="text-base font-semibold tracking-tight">
@@ -134,10 +130,16 @@ export function Confirm(props: {
       <div className="text-muted mt-2 flex flex-col gap-2">
         {props.children}
       </div>
+      {props.error !== undefined && props.error !== null && (
+        <p className="text-refuse mt-3" role="alert">
+          {props.error}
+        </p>
+      )}
       <div className="mt-5 flex justify-end gap-2">
         <button
           type="button"
           className="btn btn-quiet"
+          disabled={props.busy}
           onClick={props.onCancel}
         >
           Cancel

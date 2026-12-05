@@ -284,14 +284,19 @@ export const getVersions = createServerFn({ method: 'GET' })
       async (viewer) => {
         const open = await openRepo(viewer, data.org, data.repo);
         const versions = await listVersions(open);
-        return {
-          public: open.public,
-          versions,
-          briefs: await briefVersions(
+        // The list is worth showing without what it says of each version,
+        // so a read of that the tenant object refuses leaves the lines
+        // bare. A spent limit is still the reader's to hear about.
+        let briefs: Awaited<ReturnType<typeof briefVersions>> = [];
+        try {
+          briefs = await briefVersions(
             open,
             versions.slice(0, BRIEF_BATCH).map((v) => v.version)
-          ),
-        };
+          );
+        } catch (error) {
+          if (!(error instanceof HubError && error.status === 404)) throw error;
+        }
+        return { public: open.public, versions, briefs };
       },
       (handle) =>
         redirect({

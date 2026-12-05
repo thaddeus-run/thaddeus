@@ -16,13 +16,18 @@ export const themeInit = `(function(){var t=null;try{t=localStorage.getItem('${K
 const system = (): Theme =>
   window.matchMedia(DARK).matches ? 'dark' : 'light';
 
+// A choice made in a browser that keeps nothing for the page. It holds
+// until the page is left, so the system changing its colours meanwhile does
+// not undo what the reader picked.
+let unkept: Theme | null = null;
+
 // What the reader chose here, or null while they follow the system.
 function chosen(): Theme | null {
   try {
     const kept = localStorage.getItem(KEY);
     return kept === 'dark' || kept === 'light' ? kept : null;
   } catch {
-    return null;
+    return unkept;
   }
 }
 
@@ -66,11 +71,13 @@ export function useTheme(): Theme {
  * keeps nothing, so the hub follows the system again from then on.
  */
 export function setTheme(theme: Theme): void {
+  const choice = theme === system() ? null : theme;
   try {
-    if (theme === system()) localStorage.removeItem(KEY);
-    else localStorage.setItem(KEY, theme);
+    if (choice === null) localStorage.removeItem(KEY);
+    else localStorage.setItem(KEY, choice);
   } catch {
     // Nothing can be kept here: the choice holds for this visit.
+    unkept = choice;
   }
   show(theme);
   for (const listener of listeners) listener();

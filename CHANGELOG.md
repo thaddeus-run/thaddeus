@@ -52,7 +52,7 @@ All notable changes to Thaddeus. Format follows
   and the list marks a member with unsaved changes. Removing a member or a
   linked machine key asks first, and the key's question says that the machine
   itself stays logged in until `thaddeus hub logout` runs there. The file page's
-  link to its version is a button that copies the address and stays. Trust marks
+  link to its version opens the pinned address, copies it and stays. Trust marks
   are chips that open the same card. Icons are Pierre's (`@pierre/icons`), and
   the tree and the file and diff viewers are still Pierre's, on the hub's panel
   colour and faces. The window no longer scrolls: each pane scrolls by itself.
@@ -71,11 +71,13 @@ All notable changes to Thaddeus. Format follows
   the day it belongs to. A line opens the change, and the why in it opens the
   why page. A version nobody signed a why for says so and names who asked
   ThadHub to record it, marked as attributed. The page comes with the newest
-  eight lines and asks for the rest eight at a time as the reader scrolls,
-  through a new page read that checks only the one signature each line shows;
-  the why page still checks them all. A reader sees no more than the why page
-  shows them: a why on a path their grant leaves out is not listed, and a
-  visitor gets no names.
+  eight lines and asks for the rest eight at a time as the reader scrolls. Each
+  eight are one read of the tenant object under one authorization (`briefs`),
+  which answers counts of the changed files and never their paths. The hub
+  checks only the one signature each line shows; the why page still checks them
+  all. A reader sees no more than the why page shows them: a why on a path their
+  grant leaves out is not listed, files they may not read are only counted, and
+  a visitor gets no names.
 
 ### Fixed
 

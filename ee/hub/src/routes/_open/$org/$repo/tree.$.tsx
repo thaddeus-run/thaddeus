@@ -8,12 +8,17 @@ import type { ReactNode } from 'react';
 
 import { ClientOnly } from '@/components/client-only';
 import { FileView, rawUrl } from '@/components/file-view';
-import { IconDownload, IconFile } from '@/components/icons';
+import {
+  IconCheck,
+  IconDownload,
+  IconFile,
+  IconLink,
+} from '@/components/icons';
 import { Loading, LoadingCover } from '@/components/loading';
 import { rawFetchScript } from '@/components/raw-download';
 import { RepoHeader } from '@/components/repo-header';
 import { RepoTree } from '@/components/repo-tree';
-import { CopyLink, Page } from '@/components/ui';
+import { Page, useCopy } from '@/components/ui';
 import { HighlightPool } from '@/components/worker-pool';
 import { getTreePage } from '@/server/fns';
 
@@ -114,6 +119,18 @@ function Files(): ReactNode {
   const opening = useOpening(org, repo);
   const router = useRouter();
   const pinned = at !== undefined;
+  // The pinned address in full, as the reader would paste it.
+  const [copied, copy] = useCopy(
+    () =>
+      new URL(
+        router.buildLocation({
+          to: '/$org/$repo/tree/$',
+          params: { org, repo, _splat: _splat ?? '' },
+          search: { at: version },
+        }).href,
+        window.location.origin
+      ).href
+  );
   const base = file === null ? '' : rawUrl(org, repo, file.path);
   // The page reads a large file from the raw route at the version it shows.
   // The link a reader copies names a version only when the page does.
@@ -165,21 +182,23 @@ function Files(): ReactNode {
             </span>
           )}
           <span className="flex-1" />
-          {/* The address that keeps showing this version, to take along.
-              The button copies it and stays; it used to open that address
-              and then vanish, which told the reader nothing. */}
-          <CopyLink
-            href={
-              router.buildLocation({
-                to: '/$org/$repo/tree/$',
-                params: { org, repo, _splat: _splat ?? '' },
-                search: { at: version },
-              }).href
-            }
-            title="An address that keeps showing this version"
+          {/* The address that keeps showing this version. The link opens
+              it, copies it for the reader to take along, says so, and
+              stays: it used to vanish once the page was pinned, which told
+              the reader nothing. */}
+          <Link
+            to="/$org/$repo/tree/$"
+            params={{ org, repo, _splat: _splat ?? '' }}
+            search={{ at: version }}
+            className="lnk"
+            title="Opens the address that keeps showing this version, and copies it"
+            onClick={copy}
           >
-            Copy link to this version
-          </CopyLink>
+            {copied ? <IconCheck /> : <IconLink />}
+            <span aria-live="polite">
+              {copied ? 'Copied' : 'Link to this version'}
+            </span>
+          </Link>
         </div>
         <div className="flex min-h-0 flex-1 gap-2 max-md:flex-col">
           <aside
@@ -202,7 +221,7 @@ function Files(): ReactNode {
             </ClientOnly>
           </aside>
           <section
-            className="panel relative min-w-0 flex-1 overflow-hidden"
+            className="panel relative min-w-0 flex-1 overflow-hidden max-md:min-h-80"
             data-testid="file"
           >
             {opening !== null && (

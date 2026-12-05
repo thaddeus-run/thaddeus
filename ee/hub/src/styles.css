@@ -529,10 +529,6 @@ file-tree-container {
     filter: none;
   }
 
-  .btn-warn:hover {
-    color: var(--refuse);
-  }
-
   /* A page's heading row is on the page, where the quiet button's grey
    * would not show, so there it is a white one with an edge. */
   .bar .btn-quiet {
@@ -746,7 +742,7 @@ file-tree-container {
     display: grid;
     grid-template-columns:
       3.25rem minmax(0, 1fr) minmax(0, 24rem)
-      2.75rem 5.5rem 5.5rem;
+      4rem 5.5rem 5.5rem;
     align-items: center;
     gap: 0 16px;
     padding: 0 16px;
@@ -1023,8 +1019,12 @@ file-tree-container {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  /* Stacked panes need more height than a short screen has, a phone on its
+   * side for one. The page then scrolls, so the code under the tree keeps a
+   * height worth reading (the panes' own least heights). */
   .main {
     padding: 0 8px 8px;
+    overflow-y: auto;
   }
 
   .rail {

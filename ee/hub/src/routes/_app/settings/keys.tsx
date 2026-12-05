@@ -17,19 +17,33 @@ export const Route = createFileRoute('/_app/settings/keys')({
 function Keys(): ReactNode {
   const keys = Route.useLoaderData();
   const router = useRouter();
-  // The key the page is asking about, and whether its removal is on its way.
+  // The key the page is asking about, whether its removal is on its way,
+  // and what the hub said if it refused.
   const [asking, setAsking] = useState<(typeof keys)[number] | null>(null);
   const [removing, setRemoving] = useState(false);
+  const [refused, setRefused] = useState<string | null>(null);
   async function remove(did: string): Promise<void> {
     setRemoving(true);
+    setRefused(null);
     try {
-      await fetch(`/api/keys/${encodeURIComponent(did)}/remove`, {
+      const res = await fetch(`/api/keys/${encodeURIComponent(did)}/remove`, {
         method: 'POST',
       });
+      // The dialog says the key is taken back at once, so it closes only
+      // when the hub says it was.
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as {
+          message?: string;
+        };
+        setRefused(body.message ?? `The hub refused (${res.status}).`);
+        return;
+      }
       await router.invalidate();
+      setAsking((now) => (now?.did === did ? null : now));
+    } catch {
+      setRefused('The hub could not be reached. The key is still linked.');
     } finally {
       setRemoving(false);
-      setAsking(null);
     }
   }
   return (
@@ -94,8 +108,12 @@ function Keys(): ReactNode {
         title={`Remove the key of ${asking?.machine ?? 'this machine'}?`}
         action="Remove key"
         busy={removing}
+        error={refused}
         onConfirm={() => asking !== null && void remove(asking.did)}
-        onCancel={() => setAsking(null)}
+        onCancel={() => {
+          setAsking(null);
+          setRefused(null);
+        }}
       >
         <p>ThadHub takes back everything this key may do, at once.</p>
         <p>

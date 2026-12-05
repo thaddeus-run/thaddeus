@@ -27,7 +27,12 @@ export const Route = createFileRoute('/_app')({
     places.asked();
     return getPlaces();
   },
-  shouldReload: () => places.stale(),
+  staleTime: 30_000,
+  // True once the list is old, and otherwise nothing at all, never false.
+  // With no answer the router keeps its own rules, one of which hands a
+  // navigation the reload that `router.invalidate()` already started; told
+  // false, it keeps the old list, and a new organization never shows.
+  shouldReload: () => (places.stale() ? true : undefined),
   component: AppLayout,
 });
 

@@ -27,6 +27,7 @@ import {
   type FileRef,
   type FileUpload,
   type MigratedVersion,
+  MigrationError,
   type MigrationState,
   Migrator,
   MISSING_LIMIT,
@@ -686,6 +687,56 @@ export class TenantObject extends DurableObject<HubEnv> {
     return this.#read(signed, (m, a) => m.why(a, view, version, from));
   }
 
+  // What a list of versions says of each of `versions`, at most
+  // BRIEF_VERSIONS of them: why it changed, from its first BRIEF_WHYS
+  // operations with a why (Migrator.why), how many files the authorization
+  // reads it changed and how many it does not (Migrator.changes), and the
+  // lines stored beside those files' patches (Migrator.patchStats). One
+  // authorization covers the whole list, so a page of lines costs one proof
+  // and one audit record, not three for every line. Of the changed files
+  // only counts leave: their paths stay here. A version the migrator
+  // refuses answers null, so the list still shows the others.
+  async briefs(
+    signed: Signed,
+    view: string,
+    versions: number[]
+  ): Promise<Outcome<(VersionBriefRead | null)[]>> {
+    return this.#read(signed, async (m, a) => {
+      if (versions.length > BRIEF_VERSIONS) {
+        throw new TrustedError(
+          'malformed',
+          `a list asks about at most ${BRIEF_VERSIONS} versions at a time`
+        );
+      }
+      const briefs: (VersionBriefRead | null)[] = [];
+      for (const version of versions) {
+        try {
+          const why = await m.why(a, view, version, 0, BRIEF_WHYS);
+          const { changed, hidden } = await m.changes(a, view, version);
+          const stats =
+            changed.length === 0
+              ? []
+              : await m.patchStats(
+                  a,
+                  view,
+                  version,
+                  changed.map((c) => c.path)
+                );
+          briefs.push({
+            why,
+            files: changed.length,
+            hidden,
+            lines: stats.map((s) => s?.lines ?? null),
+          });
+        } catch (error) {
+          if (!(error instanceof MigrationError)) throw error;
+          briefs.push(null);
+        }
+      }
+      return briefs;
+    });
+  }
+
   // One part of a change: the files of `version` that changed, limited to
   // exactly the paths the signed action names, each as one NDJSON line (see
   // changeLines). The lines are streamed as they are built, never returned
@@ -1162,6 +1213,24 @@ const PATCH_BATCH = 50;
 // The most bytes of stored patch text one patchesAt call opens, going by
 // the sizes stored with the patches.
 const BATCH_TEXT_BYTES = 16 * 1024 * 1024;
+
+// The most versions one `briefs` call answers, and how many of a version's
+// operations with a why it reads for each, so one line of a list never
+// costs a whole page of the why.
+export const BRIEF_VERSIONS = 8;
+const BRIEF_WHYS = 20;
+
+/** What a list of versions needs of one version (see `briefs`). */
+export interface VersionBriefRead {
+  readonly why: VersionWhy;
+  // The files the authorization reads that the version changed, and how
+  // many more it changed that the authorization does not read.
+  readonly files: number;
+  readonly hidden: number;
+  // The lines stored beside each of those files' patches, null where a
+  // patch has none.
+  readonly lines: (PatchStats['lines'] | null)[];
+}
 
 // The most files one countLines call counts, and the bytes of patch text
 // and file content after which it ends, so one call's work is bounded

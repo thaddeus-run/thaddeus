@@ -7,8 +7,7 @@ import { and, eq, inArray } from 'drizzle-orm';
 
 import { db } from './context';
 import { linkedKeys, members, publicReaders, user, webKeys } from './db/schema';
-import { HubError } from './errors';
-import { type ChangeSize, changeSize, type OpenRepo, readWhy } from './repo';
+import { type ChangeSize, type OpenRepo, readBriefs, readWhy } from './repo';
 
 // The why page: who asked for a version and why its changes were made, with
 // every signature checked here, in the Worker, against the record it signs.
@@ -325,8 +324,8 @@ export interface VersionBrief extends ChangeSize {
   readonly version: number;
   // Null when no operation the viewer may read carries a why.
   readonly why: WhyClaim | null;
-  // Whys that say something else than the first, among the operations of
-  // the version's first page (migrate's WHY_PAGE).
+  // Whys that say something else than the first, among the first
+  // operations of the version that carry one (the tenant object reads 20).
   readonly more: number;
   // ThadHub's record of the version and who asked for it: ThadHub's word,
   // never the requester's signature (ADR 0006).
@@ -337,39 +336,27 @@ export interface VersionBrief extends ChangeSize {
   };
 }
 
-/** The most versions one call to `briefVersions` reads. */
+/**
+ * The most versions one call to `briefVersions` reads: what the tenant
+ * object answers in one read (BRIEF_VERSIONS in trusted/tenant-object.ts).
+ */
 export const BRIEF_BATCH = 8;
 
 /**
  * `VersionBrief` for each of `versions`, in that order, for whoever opened
- * the repository. A version that cannot be read is left out, so the list
- * still shows the others; its line says so.
+ * the repository. A version the tenant object could not read is left out, so
+ * the list still shows the others; its line says so.
  *
- * The versions are read one after another, since one can be as large as a
- * whole migration, and only the one claim each line shows is verified: a
- * version's first page holds up to 200 operations, and checking every
- * signature on every line of a list would cost more than the list is worth.
- * The why page checks them all.
+ * One signed read answers the whole batch (`readBriefs`), and only the one
+ * claim each line shows is verified here. The why page checks them all.
  */
 export async function briefVersions(
   open: OpenRepo,
   versions: readonly number[]
 ): Promise<VersionBrief[]> {
-  const read: { why: Awaited<ReturnType<typeof readWhy>>; size: ChangeSize }[] =
-    [];
-  for (const version of versions.slice(0, BRIEF_BATCH)) {
-    try {
-      const text = String(version);
-      read.push({
-        why: await readWhy(open, text, 0),
-        size: await changeSize(open, text),
-      });
-    } catch (error) {
-      // A refusal that is the hub's own (a spent limit) is the caller's to
-      // answer. Anything else is this one version's.
-      if (error instanceof HubError) throw error;
-    }
-  }
+  const asked = versions.slice(0, BRIEF_BATCH);
+  if (asked.length === 0) return [];
+  const read = (await readBriefs(open, asked)).filter((b) => b !== null);
   const first = (why: (typeof read)[number]['why']): Provenance | undefined =>
     why.ops[0]?.provenance[0];
   const names = await nameKeys(
