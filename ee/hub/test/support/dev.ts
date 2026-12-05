@@ -1,5 +1,11 @@
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
-import { createWriteStream, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import {
+  createWriteStream,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+} from 'node:fs';
 import { join } from 'node:path';
 
 import { freePort } from './ports';
@@ -201,10 +207,39 @@ async function terminate(child: ChildProcess): Promise<void> {
         return false;
       }
     });
+  // Diagnostic only: the state of every process still waited on, once 5 s
+  // have passed and then every 5 s.
+  const started = Date.now();
+  let next = started + 5_000;
+  const report = (phase: string) => {
+    if (Date.now() < next) return;
+    next = Date.now() + 5_000;
+    const rows = alive().map((pid) => {
+      let stat = '?';
+      try {
+        stat =
+          readFileSync(`/proc/${pid}/stat`, 'utf8')
+            .split(') ')[1]
+            ?.slice(0, 1) ?? '?';
+      } catch {
+        stat = 'gone';
+      }
+      return `${pid}:${stat}`;
+    });
+    console.error(
+      `[terminate ${phase}] ${Math.round((Date.now() - started) / 1000)}s still alive: ${rows.join(' ')}`
+    );
+  };
   const deadline = Date.now() + 10_000;
-  while (alive().length > 0 && Date.now() < deadline) await Bun.sleep(100);
+  while (alive().length > 0 && Date.now() < deadline) {
+    report('term');
+    await Bun.sleep(100);
+  }
   signal(alive(), 'SIGKILL');
-  while (alive().length > 0) await Bun.sleep(50);
+  while (alive().length > 0) {
+    report('kill');
+    await Bun.sleep(50);
+  }
 }
 
 // Deletes what `alchemy dev` wrote for one stage: its state and the local

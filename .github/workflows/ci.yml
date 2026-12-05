@@ -122,16 +122,16 @@ jobs:
       # processes and the size of the stages' local data.
       - name: Start the resource sampler
         run: |
-          (while true; do
+          setsid nohup bash -c 'while true; do
             echo "=== $(date -u +%T)"
             free -m | sed -n 2p
             df -h / | tail -1
             du -sh ee/hub/.alchemy/local ee/hub/.alchemy/test-pg 2>/dev/null
             ps -eo pid,ppid,rss,etime,args --sort=-rss \
-              | grep -E 'alchemy|workerd|postgres|chrome|bun|thaddeus' \
+              | grep -E "alchemy|workerd|postgres|chrome|bun|thaddeus" \
               | grep -v grep | head -15 | cut -c1-220
             sleep 5
-          done) > "$RUNNER_TEMP/sampler.log" 2>&1 &
+          done' > "$RUNNER_TEMP/sampler.log" 2>&1 < /dev/null &
 
       - name: Test ThadHub
         run: |
