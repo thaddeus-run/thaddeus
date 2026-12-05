@@ -87,7 +87,7 @@ jobs:
   # or stop in every run (#276). fail-fast is off so every shard reports, and
   # `CI passed` fails if any shard does.
   hub:
-    name: hub (${{ matrix.shard }}/6)
+    name: hub (${{ matrix.shard }}/6, try ${{ matrix.attempt }})
     runs-on:
       ${{ (github.event_name != 'pull_request' ||
       contains(github.event.pull_request.labels.*.name, 'vouch:trusted')) &&
@@ -96,7 +96,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        # Diagnostic only: shard 3 three times over, the one that hung.
+        shard: [3]
+        attempt: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -116,10 +118,38 @@ jobs:
         working-directory: ee/hub
         run: node_modules/.bin/playwright install --with-deps chromium
 
+      # Diagnostic only: every 5 s, the time, memory, disk, the biggest test
+      # processes and the size of the stages' local data.
+      - name: Start the resource sampler
+        run: |
+          (while true; do
+            echo "=== $(date -u +%T)"
+            free -m | sed -n 2p
+            df -h / | tail -1
+            du -sh ee/hub/.alchemy/local ee/hub/.alchemy/test-pg 2>/dev/null
+            ps -eo pid,ppid,rss,etime,args --sort=-rss \
+              | grep -E 'alchemy|workerd|postgres|chrome|bun|thaddeus' \
+              | grep -v grep | head -15 | cut -c1-220
+            sleep 5
+          done) > "$RUNNER_TEMP/sampler.log" 2>&1 &
+
       - name: Test ThadHub
         run: |
           export AGENT=1
-          moon run hub:test -- --shard=${{ matrix.shard }}/6
+          moon run hub:test -- --shard=${{ matrix.shard }}/6 --reporter=junit --reporter-outfile="$RUNNER_TEMP/junit.xml"
+
+      - name: Keep the diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hub-diag-${{ matrix.shard }}-${{ matrix.attempt }}
+          path: |
+            ${{ runner.temp }}/sampler.log
+            ${{ runner.temp }}/junit.xml
+            ee/hub/.alchemy/test-logs/
+            ee/hub/.alchemy/log/
+          if-no-files-found: warn
+          retention-days: 3
 
   # The lazythad TUI (lazythad/) is a standalone Rust crate outside the moon/bun
   # graph, so it gets its own job: format, lint, and test with the toolchain
