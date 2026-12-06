@@ -1,0 +1,97 @@
+# ThadHub
+
+ThadHub, at https://hub.thaddeus.run, is the hosted web app. People sign in,
+create organizations, link the keys of their machines, and read repositories
+that were moved in from a Thaddeus server. Today the hub shows repositories. You
+still push to the original server, and new pushes do not reach the hub on their
+own.
+
+A Thaddeus server you run with `thaddeus serve` holds no keys. ThadHub holds
+keys: `hub migrate` decrypts every file on this machine and sends it to the hub
+as plaintext, which the hub stores under its own keys. That includes a tracked
+`.env`. Moving a repository in is the user's decision. Before you migrate, show
+them what `thaddeus status` and `thaddeus show` list, and get a yes.
+
+## What the user does in the browser
+
+You cannot do these. Tell the user which page to open:
+
+| Task                                            | Page                      |
+| ----------------------------------------------- | ------------------------- |
+| Sign in                                         | `/sign-in`                |
+| Create an organization                          | `/new`                    |
+| Approve a `hub login` code                      | `/link`                   |
+| See or remove linked machine keys               | `/settings/keys`          |
+| Add members, set read grants and "except" paths | `/<org>/settings/members` |
+| Rename the organization's handle                | `/<org>/settings/general` |
+| See storage and transfer against the limits     | `/<org>/settings/usage`   |
+| Make a repository public or private             | `/<org>/<repo>/settings`  |
+
+A repository's files are at `/<org>/<repo>`, its versions at
+`/<org>/<repo>/changes`, and the signed "why" behind a version at
+`/<org>/<repo>/why/<version>`. Only an admin of the organization can move a
+repository in or change its settings.
+
+## Link this machine
+
+```sh
+thaddeus hub login                 # https://hub.thaddeus.run unless you pass a URL
+```
+
+It prints `Open <url> and enter <code>`, then waits until someone approves the
+code in a signed-in browser. Run it in the background, give the user the URL and
+the code, and wait for `linked <did> to <email> on <hub>`. A hub URL must use
+https, except on localhost.
+
+`thaddeus hub logout` deletes the saved link and keeps the identity. The hub
+keeps the key linked until the user removes it at `/settings/keys`.
+
+## Move a repository in
+
+```sh
+thaddeus hub migrate <server-url> <owner>/<repo> --to <org>/<repo>
+thaddeus hub status <org>/<repo>
+```
+
+- The key on this machine must own the source repository, and the linked account
+  must be an admin of the organization.
+- `migrate` prints each step and ends with
+  `migrated N files, cut over at version V`. It does not change the source
+  repository.
+- If it stops partway, run the same command again. It goes on from where it
+  stopped and uploads only what the hub lacks.
+- `status` prints `<org>/<repo>: cut over at <time>` or
+  `<org>/<repo>: rolled back at <time>`. For a repository this account never
+  moved in, it prints a `refused:` line instead.
+
+## Bring newer versions in
+
+A second `migrate` to the same repository is refused with
+`<org>/<repo> is already in ThadHub (exists)`. To show versions pushed since the
+move, roll back and migrate again. Ask the user first: between the two commands
+the repository is gone from the hub, and a rollback makes it private, so a
+public repository has to be made public again on its settings page.
+
+```sh
+thaddeus hub rollback <org>/<repo>       # asks y/N; --yes skips the question
+thaddeus hub migrate <server-url> <owner>/<repo> --to <org>/<repo>
+```
+
+## Withdraw a repository
+
+`thaddeus hub rollback <org>/<repo>` takes the repository off the hub. The
+source on the keyless server was never changed, so it is the only copy again.
+The hub keeps the migration's evidence, so a rollback frees only part of the
+storage the usage page shows. Ask the user before running it.
+
+## Limits
+
+Each organization has a storage limit, and each organization and each user has a
+30-day transfer limit. Over a limit, `migrate` stops with `refused:` and a code:
+
+- `storage_limit` or `storage_full` means the organization stores too much. A
+  rollback frees little.
+- `transfer_limit` or `user_transfer_limit` means too much transfer in the last
+  30 days. Wait, or ask for a higher limit.
+
+`status` and `rollback` work at any limit.
