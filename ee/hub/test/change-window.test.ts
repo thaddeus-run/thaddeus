@@ -99,7 +99,7 @@ async function asAlice(): Promise<Page> {
   await tab.goto(
     await requestMagicLink(new CookieJar(dev.base), 'alice@hub.test')
   );
-  await tab.getByRole('heading', { name: 'Organizations' }).waitFor();
+  await tab.getByRole('heading', { name: 'Repositories' }).waitFor();
   return tab;
 }
 

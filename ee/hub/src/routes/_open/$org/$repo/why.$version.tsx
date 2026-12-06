@@ -7,13 +7,14 @@ import {
 import { type ReactNode, useState } from 'react';
 
 import { Loading, Spinner } from '@/components/loading';
-import { RepoHeader } from '@/components/repo-header';
+import { RepoHeader, VersionViews } from '@/components/repo-header';
 import { Caution, CHECKED_BY, type Shown, TrustMark } from '@/components/trust';
+import { Page } from '@/components/ui';
+import { When } from '@/components/when';
 import {
   Claim,
   Key,
   RecordedBy,
-  SECTION_TITLE,
   SignedByOwner,
 } from '@/components/why-records';
 import { getWhy } from '@/server/fns';
@@ -48,7 +49,7 @@ type Page = Awaited<ReturnType<typeof getWhy>>;
 function Pending(): ReactNode {
   const { version } = Route.useParams();
   return (
-    <div className="h-[calc(100vh-49px)]" data-testid="why-loading">
+    <div className="min-h-0 flex-1" data-testid="why-loading">
       <Loading>{`Loading why version ${version} changed`}</Loading>
     </div>
   );
@@ -60,14 +61,14 @@ function Failed(props: ErrorComponentProps): ReactNode {
   const { version } = Route.useParams();
   const router = useRouter();
   return (
-    <main className="mx-auto max-w-3xl px-6 py-16" data-testid="why-failed">
-      <h1 className="mb-2">{`Why version ${version} changed`}</h1>
+    <div className="panel max-w-[54rem] p-5" data-testid="why-failed">
+      <h1 className="mb-2 text-base font-semibold tracking-tight">{`Why version ${version} changed`}</h1>
       <p className="text-refuse mb-4" role="alert">
         The records of this version could not be read.
       </p>
       <button
         type="button"
-        className="border-rule hover:border-ink border px-3 py-1"
+        className="btn btn-quiet"
         onClick={() => {
           props.reset();
           void router.invalidate();
@@ -75,7 +76,7 @@ function Failed(props: ErrorComponentProps): ReactNode {
       >
         Try again
       </button>
-    </main>
+    </div>
   );
 }
 
@@ -84,7 +85,7 @@ function Why(): ReactNode {
   const { org, repo } = Route.useParams();
   const { me } = Route.useRouteContext();
   return (
-    <div>
+    <Page>
       <RepoHeader
         org={org}
         repo={repo}
@@ -92,38 +93,48 @@ function Why(): ReactNode {
         public={page.public}
         visitor={me === null}
       />
-      <div className="border-rule flex items-baseline gap-4 border-b px-6 py-2">
-        <span>{`Version ${page.version}`}</span>
-        <Link
-          to="/$org/$repo/changes/$version"
-          params={{ org, repo, version: String(page.version) }}
-          className="text-muted hover:text-ink"
-        >
-          Changes in this version
-        </Link>
+      <div className="bar">
+        <div className="flex flex-wrap items-baseline gap-x-2.5">
+          <h1>{`Version ${page.version}`}</h1>
+          <span className="text-muted">why it changed</span>
+        </div>
+        <span className="flex-1" />
+        <VersionViews
+          org={org}
+          repo={repo}
+          version={page.version}
+          current="why"
+        />
         <Link
           to="/$org/$repo/tree/$"
           params={{ org, repo, _splat: '' }}
           search={{ at: page.version }}
-          className="text-muted hover:text-ink"
+          className="lnk"
         >
           Files at this version
         </Link>
       </div>
-      <main className="mx-auto max-w-3xl space-y-10 px-6 py-8">
-        <RecordedBy recorded={page.recorded} version={page.version} />
-        <SignedByOwner source={page.source} version={page.version} />
-        {/* One list per repository, version and count of operations, so
-            another page, or fresh page data after the viewer's grant
-            changed, starts its own list. */}
-        <Operations
-          key={`${org}/${repo}/${page.version}/${page.total}`}
-          org={org}
-          repo={repo}
-          page={page}
-        />
-      </main>
-    </div>
+      {/* The whys are the page, so they take the wide column; the two
+          records that back them stand beside it, and under it on a narrow
+          screen. */}
+      <div className="scroller">
+        <div className="grid items-start gap-2 lg:grid-cols-[minmax(0,46rem)_20rem]">
+          {/* One list per repository, version and count of operations, so
+              another page, or fresh page data after the viewer's grant
+              changed, starts its own list. */}
+          <Operations
+            key={`${org}/${repo}/${page.version}/${page.total}`}
+            org={org}
+            repo={repo}
+            page={page}
+          />
+          <div className="stack">
+            <RecordedBy recorded={page.recorded} version={page.version} />
+            <SignedByOwner source={page.source} version={page.version} />
+          </div>
+        </div>
+      </div>
+    </Page>
   );
 }
 
@@ -184,16 +195,17 @@ function Operations(props: {
   }
 
   return (
-    <section data-testid="why">
-      <h2 className={SECTION_TITLE}>Why</h2>
+    <section data-testid="why" className="panel overflow-hidden">
+      {/* The bar over the page already says what this is. */}
+      <h2 className="sr-only">Why</h2>
       {page.total === 0 ? (
-        <p data-testid="why-empty">
+        <p className="px-5 py-4" data-testid="why-empty">
           {page.unexplained + page.hidden === 0
             ? 'This version added no operations, so nobody signed a why for it.'
             : 'Nobody signed a why for this version.'}
         </p>
       ) : (
-        <div className="divide-rule border-rule divide-y border-y">
+        <div className="divide-rule divide-y">
           {shown.map((op) => (
             <Operation
               key={op.id}
@@ -205,7 +217,7 @@ function Operations(props: {
           ))}
         </div>
       )}
-      <div className="text-muted mt-4 space-y-1">
+      <div className="text-muted border-rule space-y-1 border-t px-5 py-3 text-[13px] empty:hidden">
         {page.unexplained > 0 && (
           <p data-testid="unexplained">
             {`${plural(page.unexplained, 'other operation', 'other operations')} in this version ${page.unexplained === 1 ? 'carries' : 'carry'} no why.`}
@@ -221,10 +233,10 @@ function Operations(props: {
         )}
       </div>
       {left > 0 && (
-        <div className="mt-4 flex items-center gap-3">
+        <div className="border-rule flex items-center gap-3 border-t px-5 py-3">
           <button
             type="button"
-            className="border-rule hover:border-ink border px-3 py-1 disabled:opacity-50"
+            className="btn btn-quiet btn-sm"
             disabled={loading}
             onClick={() => void showMore()}
             data-testid="why-more"
@@ -260,27 +272,33 @@ function Operation(props: {
     verifier: CHECKED_BY.server,
   };
   return (
-    <article className="py-4" data-testid="operation" data-path={op.path}>
-      <div>
-        {op.removed ? (
-          <span>{op.path}</span>
-        ) : (
-          <Link
-            to="/$org/$repo/tree/$"
-            params={{ org, repo, _splat: op.path }}
-            search={{ at: version }}
-            className="text-accent hover:underline"
-          >
-            {op.path}
-          </Link>
-        )}
+    <article className="px-5 py-4" data-testid="operation" data-path={op.path}>
+      {/* The path names the operation, with when it was made at the far
+          end of its line; who wrote it is the small print under it. */}
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+        <span className="min-w-0 flex-1 font-mono text-[13px] font-medium wrap-anywhere">
+          {op.removed ? (
+            <span>{op.path}</span>
+          ) : (
+            <Link
+              to="/$org/$repo/tree/$"
+              params={{ org, repo, _splat: op.path }}
+              search={{ at: version }}
+              className="hover:underline"
+            >
+              {op.path}
+            </Link>
+          )}
+        </span>
+        <span className="text-muted text-[12.5px]">
+          <When at={op.at} />
+        </span>
       </div>
       {/* The mark sits beside the author, whose signature it is about. */}
-      <p className="text-muted" data-testid="author">
+      <p className="text-muted mt-0.5 text-[12.5px]" data-testid="author">
         {op.removed ? 'removed by ' : 'written by '}
         <Key k={op.author} />{' '}
         <TrustMark v={signed} of={`the author’s signature on ${op.path}`} />
-        {` · ${new Date(op.at).toLocaleString()}`}
       </p>
       <Caution v={signed} />
       {op.claims.map((claim, i) => (

@@ -492,6 +492,44 @@ export async function loadChange(
 }
 
 /**
+ * How much one version changed, for a list of versions: how many files the
+ * viewer may read of it changed, how many they may not, and the lines of
+ * its patches added up (null while any of them has none stored).
+ */
+export interface ChangeSize {
+  readonly files: number;
+  readonly hidden: number;
+  readonly lines: ChangeLines | null;
+}
+
+/**
+ * What a list of versions needs of each of `versions` (the tenant object's
+ * `briefs`): its why as stored, unverified, and its `ChangeSize`. All of it
+ * comes from one signed read over everything the viewer may read, so a page
+ * of the list spends one proof whatever its length. A version the tenant
+ * object could not read is null.
+ */
+export async function readBriefs(
+  open: OpenRepo,
+  versions: readonly number[]
+): Promise<({ why: VersionWhy; size: ChangeSize } | null)[]> {
+  const briefs = value(
+    open,
+    await tenantOf(hubEnv(), open.orgId).briefs(await overAll(open), VIEW, [
+      ...versions,
+    ])
+  );
+  return briefs.map((b) =>
+    b === null
+      ? null
+      : {
+          why: b.why,
+          size: { files: b.files, hidden: b.hidden, lines: sumLines(b.lines) },
+        }
+  );
+}
+
+/**
  * What one slice of counting a change's lines left: `lines` once every
  * readable patch has its lines, and `left`, the files a later slice still
  * has to look at.

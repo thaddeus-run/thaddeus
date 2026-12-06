@@ -9,6 +9,7 @@ import { type ReactNode, useEffect, useRef } from 'react';
 
 import type { RawDownload } from './raw-download';
 import { THEME } from './worker-pool';
+import { useTheme } from '@/lib/theme';
 
 // How much of a file the preview draws: a few screens.
 const PREVIEW_LINES = 200;
@@ -26,6 +27,7 @@ export function FilePreview(props: {
   // Told where the reader has scrolled to, so the whole file can open there.
   readonly onScroll?: (top: number) => void;
 }): ReactNode {
+  const theme = useTheme();
   const wrapper = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -33,6 +35,7 @@ export function FilePreview(props: {
     if (element === null) return;
     const options: FileStreamOptions = {
       theme: THEME,
+      themeType: theme,
       lang: props.plain ? 'text' : getFiletypeFromFileName(props.path),
       preferredHighlighter: 'highlights',
       overflow: 'scroll',
@@ -57,7 +60,7 @@ export function FilePreview(props: {
       stream?.cleanUp();
       element.replaceChildren();
     };
-  }, [props.download, props.path, props.plain]);
+  }, [props.download, props.path, props.plain, theme]);
 
   return (
     <div

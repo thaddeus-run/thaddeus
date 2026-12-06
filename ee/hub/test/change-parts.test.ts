@@ -659,7 +659,7 @@ describe('the parts of a change', () => {
       await tab.goto(
         await requestMagicLink(new CookieJar(dev.base), 'alice@hub.test')
       );
-      await tab.getByRole('heading', { name: 'Organizations' }).waitFor();
+      await tab.getByRole('heading', { name: 'Repositories' }).waitFor();
       await tab.goto(`${dev.base}/${torn}/web/changes/2`);
       await tab
         .getByTestId('part-failed')

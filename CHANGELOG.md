@@ -34,6 +34,61 @@ All notable changes to Thaddeus. Format follows
   on its way, while the page data of the file a reader clicked in the tree
   loads.
 
+### Changed
+
+- ThadHub has a new look and frame. A rail down the left lists the user's own
+  pages (repositories, linked machines, sessions, usage) and every repository
+  they may read, by organization. Each page has its heading on a grey ground and
+  its content in white panels under it, in Geist, light and dark. The hub shows
+  the system's colours until the reader picks the other ones with the switch at
+  the foot of the rail; the choice stays in that browser. A repository's
+  sections and an organization's are a track of tabs over the page, and a
+  version has a switch between its diff and its why. The why page leads with
+  what each change was for, with the record that proves it beside it. The
+  dashboard lists each organization's repositories under its name, and an admin
+  gets a gear beside the name that opens the organization's own pages. The
+  members page lists the people and shows one member's grants beside the list; a
+  member's scopes are toggles, the bar says when what is shown is not saved yet,
+  and the list marks a member with unsaved changes. Removing a member or a
+  linked machine key asks first, and the key's question says that the machine
+  itself stays logged in until `thaddeus hub logout` runs there. The file page's
+  link to its version opens the pinned address, copies it and stays. Trust marks
+  are chips that open the same card. Icons are Pierre's (`@pierre/icons`), and
+  the tree and the file and diff viewers are still Pierre's, on the hub's panel
+  colour and faces. The window no longer scrolls: each pane scrolls by itself.
+  Under 768 px the rail is a drawer and panes stack, so the file page fits a
+  phone. Pages with data show their shape while it loads, buttons that wait say
+  so, and a line runs across the top during a navigation. The current place in
+  the rail and in a track of tabs glides from the old one to the new, with
+  Motion; a system set to reduce motion gets none of it. A date is in the
+  reader's own time once the page runs, and in UTC in the page the server sends.
+  The dashboard's heading is "Repositories", and the top bar's "Keys" is
+  "Machines" in the rail. No address, API or stored record changed.
+
+- ThadHub's list of a repository's versions is a table: each line says the
+  version, the first why it carries, who that why is by with the mark of its
+  signature, how many files and lines it changed and when it was recorded, under
+  the day it belongs to. A line opens the change, and the why in it opens the
+  why page. A version nobody signed a why for says so and names who asked
+  ThadHub to record it, marked as attributed. The page comes with the newest
+  eight lines and asks for the rest eight at a time as the reader scrolls. Each
+  eight are one read of the tenant object under one authorization (`briefs`),
+  which answers counts of the changed files and never their paths. The hub
+  checks only the one signature each line shows; the why page still checks them
+  all. A reader sees no more than the why page shows them: a why on a path their
+  grant leaves out is not listed, files they may not read are only counted, and
+  a visitor gets no names.
+
+### Fixed
+
+- ThadHub's dashboard sent the viewer's grants along with their repositories,
+  and a grant names the paths it leaves out. The page now gets the names of the
+  organizations and repositories only.
+
+- Ticking a scope for a member on ThadHub's members page dropped the paths that
+  member's grant left out, so the next Save removed the exceptions. The grant
+  now keeps them.
+
 ## [0.1.13-alpha] - 2026-12-02
 
 ### Added

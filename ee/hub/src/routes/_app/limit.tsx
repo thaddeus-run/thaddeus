@@ -1,6 +1,8 @@
 import { createFileRoute, Link } from '@tanstack/react-router';
 import type { ReactNode } from 'react';
 
+import { IconCaution } from '@/components/icons';
+import { Page, Scroller } from '@/components/ui';
 import { duration } from '@/lib/bytes';
 
 // Where a repository page sends a signed-in reader whom a transfer limit
@@ -43,12 +45,21 @@ function Limit(): ReactNode {
       ? `Reading opens again in ${duration(retry)}, as the oldest days leave the window.`
       : 'Reading opens again as the oldest days leave the window.';
   return (
-    <main className="mx-auto max-w-3xl px-6 py-10">
-      <h1 className="mb-6 text-lg">Transfer limit</h1>
-      <p className="mb-6">{`${reached} ${eases}`}</p>
-      <Link to="/settings/usage" className="text-accent underline">
-        See your usage
-      </Link>
-    </main>
+    <Page narrow>
+      <div className="bar">
+        <h1>Transfer limit</h1>
+      </div>
+      <Scroller>
+        <div className="panel flex gap-3.5 p-5">
+          <IconCaution size={24} color="var(--caution)" className="flex-none" />
+          <div>
+            <p className="mb-4 max-w-prose">{`${reached} ${eases}`}</p>
+            <Link to="/settings/usage" className="btn btn-quiet">
+              See your usage
+            </Link>
+          </div>
+        </div>
+      </Scroller>
+    </Page>
   );
 }

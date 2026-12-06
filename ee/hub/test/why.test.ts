@@ -255,6 +255,20 @@ describe('/api/why', () => {
       name: null,
       machine: null,
     });
+    // The list of versions says the same and no more. Version 2's why is on
+    // src/a.ts too, so Bob's list has it. Version 4's is only on a path
+    // outside his grant, so its line carries none, and no line names that
+    // path or the email only an admin sees.
+    const list = await bob.fetch(`/${org}/app/changes`);
+    expect(list.status).toBe(200);
+    const lines = await list.text();
+    expect(lines).toContain('rotate the key and bump a');
+    expect(lines).not.toContain('secret rotation note');
+    expect(lines).not.toContain('secret/');
+    expect(lines).not.toContain('alice@hub.test');
+    // The admin's list has that why.
+    const all = await (await alice.fetch(`/${org}/app/changes`)).text();
+    expect(all).toContain('secret rotation note');
   });
 
   test('anyone who may not read the repository gets the shared refusals', async () => {
@@ -440,7 +454,7 @@ describe('the why page in a browser', () => {
     });
     const tab = await context.newPage();
     await tab.goto(await requestMagicLink(new CookieJar(dev.base), email));
-    await tab.getByRole('heading', { name: 'Organizations' }).waitFor();
+    await tab.getByRole('heading', { name: 'Repositories' }).waitFor();
     return tab;
   }
 
@@ -567,6 +581,74 @@ describe('the why page in a browser', () => {
       await restore();
     }
   }, 120_000);
+
+  test('a long list of versions asks about the lines past the first as the reader reaches them, and says when that fails', async () => {
+    // Thirty versions in a short window. The newest eight lines come with
+    // the page, the next eight are near enough to ask about at once, and the
+    // last fourteen wait until the reader scrolls to them.
+    await migrateRepo(
+      dev,
+      aliceKey,
+      org,
+      'long',
+      Array.from({ length: 30 }, (_, i) => ({ 'count.txt': `${i}\n` }))
+    );
+    // Every request that asks about versions, and whether the hub answers.
+    let asked = 0;
+    let down = false;
+    // A signed-in tab with a short window that counts those requests.
+    const short = async (): Promise<Page> => {
+      const tab = await signedIn('alice@hub.test');
+      await tab.setViewportSize({ width: 1280, height: 420 });
+      await tab.route(/\/_serverFn\/.*payload=/, async (route) => {
+        if (!decodeURIComponent(route.request().url()).includes('versions')) {
+          await route.continue();
+          return;
+        }
+        asked += 1;
+        if (down) await route.fulfill({ status: 500, body: 'down' });
+        else await route.continue();
+      });
+      await tab.goto(`${dev.base}/${org}/long/changes`);
+      await tab.waitForSelector('html[data-hydrated]', { timeout: 60_000 });
+      return tab;
+    };
+    const line = (tab: Page, version: number) =>
+      tab.getByRole('listitem').filter({
+        has: tab.getByRole('link', { name: `version ${version}`, exact: true }),
+      });
+    const said = 'Nobody signed a why for this version.';
+
+    const tab = await short();
+    await line(tab, 30).getByText(said).waitFor();
+    await line(tab, 15).getByText(said).waitFor({ timeout: 30_000 });
+    expect(asked).toBe(1);
+    expect(await line(tab, 1).getByText(said).count()).toBe(0);
+    await tab
+      .locator('.scroller')
+      .evaluate((el) => el.scrollTo(0, el.scrollHeight));
+    await line(tab, 1).getByText(said).waitFor({ timeout: 30_000 });
+    await line(tab, 14).getByText(said).waitFor({ timeout: 30_000 });
+    expect(asked).toBe(3);
+    // Version 1 of the test repositories adds one file and one line.
+    expect(await line(tab, 1).innerText()).toContain('+1');
+    await tab.context().close();
+
+    // The hub does not answer for the lines further down: they say so, the
+    // lines the page came with stay, and trying again loads them. A fresh
+    // tab, so the page opens at its top and asks about the second batch.
+    down = true;
+    const again = await short();
+    await again
+      .getByText('These lines could not be loaded.')
+      .waitFor({ timeout: 30_000 });
+    await line(again, 30).getByText(said).waitFor();
+    expect(await line(again, 20).getByText(said).count()).toBe(0);
+    down = false;
+    await again.getByRole('button', { name: 'Try again' }).click();
+    await line(again, 20).getByText(said).waitFor({ timeout: 30_000 });
+    await again.context().close();
+  }, 240_000);
 
   test('shows a loading note while the page data loads, then the page', async () => {
     const tab = await signedIn('alice@hub.test');

@@ -29,8 +29,11 @@ import {
   type WindowView,
 } from './change-stream';
 import { rawUrl } from './file-view';
+import { IconDiffSplit, IconDiffStacked } from './icons';
 import { Spinner } from './loading';
+import { SegHere } from './repo-header';
 import { THEME } from './worker-pool';
+import { useTheme } from '@/lib/theme';
 
 type Item = CodeViewItem<undefined>;
 type Viewer = NonNullable<
@@ -142,6 +145,7 @@ export function ChangeView(props: {
   readonly onShown?: () => void;
   readonly ref?: Ref<ChangeViewHandle>;
 }): ReactNode {
+  const theme = useTheme();
   const { org, repo, version, onShown } = props;
   // The files and parts this view reads, as the page data first gave them.
   // The page keys the view by org, repo and version, so another change
@@ -356,12 +360,13 @@ export function ChangeView(props: {
   const options = useMemo<CodeViewReactOptions<undefined, undefined>>(
     () => ({
       theme: THEME,
+      themeType: theme,
       preferredHighlighter: 'highlights',
       diffStyle: layout,
       overflow: 'scroll',
       loadDiffFiles,
     }),
-    [layout, loadDiffFiles]
+    [layout, loadDiffFiles, theme]
   );
 
   const total = files.length;
@@ -369,21 +374,35 @@ export function ChangeView(props: {
   const below = status.end < total;
   return (
     <div className="flex h-full flex-col">
-      <div className="border-rule flex items-baseline gap-3 border-b px-4 py-2">
-        <button
-          type="button"
-          onClick={() => choose('split')}
-          className={layout === 'split' ? 'text-ink' : 'text-muted'}
+      <div className="border-rule flex min-h-12 flex-wrap items-center gap-x-3 gap-y-1 border-b px-3 py-1.5">
+        <div
+          className="seg"
+          role="group"
+          aria-label="How the change is laid out"
         >
-          Split
-        </button>
-        <button
-          type="button"
-          onClick={() => choose('unified')}
-          className={layout === 'unified' ? 'text-ink' : 'text-muted'}
-        >
-          Stacked
-        </button>
+          <button
+            type="button"
+            onClick={() => choose('split')}
+            aria-pressed={layout === 'split'}
+            className="flex items-center gap-1.5"
+            {...(layout === 'split' ? { 'data-here': '' } : {})}
+          >
+            {layout === 'split' && <SegHere id="seg-layout" />}
+            <IconDiffSplit />
+            Split
+          </button>
+          <button
+            type="button"
+            onClick={() => choose('unified')}
+            aria-pressed={layout === 'unified'}
+            className="flex items-center gap-1.5"
+            {...(layout === 'unified' ? { 'data-here': '' } : {})}
+          >
+            {layout === 'unified' && <SegHere id="seg-layout" />}
+            <IconDiffStacked />
+            Stacked
+          </button>
+        </div>
         {!whole && (
           <>
             <span className="text-muted" data-testid="change-window">
@@ -401,13 +420,17 @@ export function ChangeView(props: {
             )}
             {status.failed !== null && (
               <>
-                <span role="alert" data-testid="part-failed">
+                <span
+                  role="alert"
+                  className="text-refuse"
+                  data-testid="part-failed"
+                >
                   {status.failed}
                 </span>
                 <button
                   type="button"
                   onClick={() => loader.current?.retry()}
-                  className="border-rule hover:border-ink border px-3 py-1"
+                  className="btn btn-quiet btn-sm"
                 >
                   Retry
                 </button>

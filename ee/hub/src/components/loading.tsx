@@ -5,7 +5,7 @@ export function Spinner(props: { readonly className?: string }): ReactNode {
   return (
     <span
       aria-hidden="true"
-      className={`border-rule border-t-ink inline-block size-4 shrink-0 animate-spin rounded-full border-2 [animation-duration:1.2s] ${props.className ?? ''}`}
+      className={`border-rule-strong border-t-accent inline-block size-4 shrink-0 animate-spin rounded-full border-2 [animation-duration:0.9s] ${props.className ?? ''}`}
     />
   );
 }
@@ -42,10 +42,46 @@ export function LoadingCover(props: {
 }): ReactNode {
   return (
     <div
-      className={`absolute inset-0 z-10 ${props.veil === true ? 'bg-paper/80 appear-late' : 'bg-paper'}`}
+      className={`absolute inset-0 z-10 rounded-xl ${props.veil === true ? 'bg-surface/80 appear-late' : 'bg-paper'}`}
       data-testid={props.testId}
     >
       <Loading late={false}>{props.children}</Loading>
     </div>
   );
 }
+
+// The shape of a page that is on its way: a bar and a panel of rows, where
+// the real ones will be. The router shows it when a page's data takes longer
+// than a moment (`PENDING`, below), so the frame stays and only the page
+// waits.
+export function PagePending(): ReactNode {
+  return (
+    <div
+      className="appear-late flex min-h-0 flex-1 flex-col gap-2"
+      role="status"
+      aria-label="Loading the page"
+    >
+      <div className="bar">
+        <span className="skeleton h-4 w-40" />
+      </div>
+      <div className="panel flex flex-col gap-5 p-4">
+        {[72, 56, 64, 40].map((width) => (
+          <div key={width} className="flex items-center gap-3">
+            <span className="skeleton size-8 rounded-lg" />
+            <span className="skeleton h-3.5" style={{ width: `${width}%` }} />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// What a page with a loader shows while its data is on the way: its shape
+// (PagePending), once the wait is longer than a moment and then for long
+// enough not to flash. A route spreads this into its options. The file page
+// does not: it keeps the file it shows and says what is coming over it.
+export const PENDING = {
+  pendingComponent: PagePending,
+  pendingMs: 250,
+  pendingMinMs: 300,
+} as const;

@@ -7,7 +7,7 @@ import { and, eq, inArray } from 'drizzle-orm';
 
 import { db } from './context';
 import { linkedKeys, members, publicReaders, user, webKeys } from './db/schema';
-import { type OpenRepo, readWhy } from './repo';
+import { type ChangeSize, type OpenRepo, readBriefs, readWhy } from './repo';
 
 // The why page: who asked for a version and why its changes were made, with
 // every signature checked here, in the Worker, against the record it signs.
@@ -312,4 +312,79 @@ export async function loadWhy(
   from: number
 ): Promise<WhyPage> {
   return presentWhy(open, await readWhy(open, versionText, from), from);
+}
+
+/**
+ * One version as a line of the list of versions: the first why it carries
+ * that the viewer may read, with its signature checked, how many other whys
+ * its first page of operations holds, who asked ThadHub to record it, and
+ * how much it changed.
+ */
+export interface VersionBrief extends ChangeSize {
+  readonly version: number;
+  // Null when no operation the viewer may read carries a why.
+  readonly why: WhyClaim | null;
+  // Whys that say something else than the first, among the first
+  // operations of the version that carry one (the tenant object reads 20).
+  readonly more: number;
+  // ThadHub's record of the version and who asked for it: ThadHub's word,
+  // never the requester's signature (ADR 0006).
+  readonly recorded: {
+    readonly id: string;
+    readonly service: string;
+    readonly requestedBy: KeyName;
+  };
+}
+
+/**
+ * The most versions one call to `briefVersions` reads: what the tenant
+ * object answers in one read (BRIEF_VERSIONS in trusted/tenant-object.ts).
+ */
+export const BRIEF_BATCH = 8;
+
+/**
+ * `VersionBrief` for each of `versions`, in that order, for whoever opened
+ * the repository. A version the tenant object could not read is left out, so
+ * the list still shows the others; its line says so.
+ *
+ * One signed read answers the whole batch (`readBriefs`), and only the one
+ * claim each line shows is verified here. The why page checks them all.
+ */
+export async function briefVersions(
+  open: OpenRepo,
+  versions: readonly number[]
+): Promise<VersionBrief[]> {
+  const asked = versions.slice(0, BRIEF_BATCH);
+  if (asked.length === 0) return [];
+  const read = (await readBriefs(open, asked)).filter((b) => b !== null);
+  const first = (why: (typeof read)[number]['why']): Provenance | undefined =>
+    why.ops[0]?.provenance[0];
+  const names = await nameKeys(
+    read.flatMap(({ why }) => {
+      const claim = first(why);
+      return [
+        why.recorded.requestedBy.subject,
+        ...(claim === undefined ? [] : [claim.actor]),
+      ];
+    }),
+    open.orgId,
+    open
+  );
+  return read.map(({ why, size }) => {
+    const claim = first(why);
+    const said = new Set(
+      why.ops.flatMap((o) => o.provenance.map((p) => String(p.intent)))
+    );
+    return {
+      version: why.version,
+      why: claim === undefined ? null : claimOf(claim, names),
+      more: Math.max(0, said.size - 1),
+      recorded: {
+        id: why.recorded.id,
+        service: why.recorded.service,
+        requestedBy: names(why.recorded.requestedBy.subject),
+      },
+      ...size,
+    };
+  });
 }

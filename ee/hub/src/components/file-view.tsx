@@ -10,6 +10,7 @@ import { FilePreview } from './file-preview';
 import { Loading } from './loading';
 import { type RawDownload, rawDownload } from './raw-download';
 import { THEME, useHighlightPoolReady } from './worker-pool';
+import { useTheme } from '@/lib/theme';
 
 // The raw route's URL for one file, each path segment encoded.
 export function rawUrl(org: string, repo: string, path: string): string {
@@ -37,6 +38,7 @@ export function FileView(props: {
   readonly lines: number;
   readonly rawUrl: string;
 }): ReactNode {
+  const theme = useTheme();
   const pool = useWorkerPool();
   const poolReady = useHighlightPoolReady();
   const [download, setDownload] = useState<RawDownload | null>(null);
@@ -147,6 +149,7 @@ export function FileView(props: {
             file={shown}
             options={{
               theme: THEME,
+              themeType: theme,
               preferredHighlighter: 'highlights',
               tokenizeMaxLength: HIGHLIGHT_MAX_LINES,
               overflow: 'scroll',

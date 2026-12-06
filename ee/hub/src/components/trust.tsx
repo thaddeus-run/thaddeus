@@ -46,6 +46,14 @@ const TONE: Readonly<Record<TrustTone, { text: string; rule: string }>> = {
   neutral: { text: 'text-muted', rule: 'border-rule' },
 };
 
+// The ground a mark sits on, by tone, so it reads as one thing to press.
+const CHIP: Readonly<Record<TrustTone, string>> = {
+  trusted: 'bg-tint',
+  refused: 'bg-refuse-soft',
+  caution: 'bg-caution-soft',
+  neutral: 'bg-fill',
+};
+
 /**
  * A record's mark, such as `[verified]`. It opens a card with the meaning,
  * the signer, who checked it, the evidence and what is left to trust.
@@ -84,7 +92,7 @@ export function TrustMark(props: {
       <button
         type="button"
         popoverTarget={ready ? id : undefined}
-        className={`${TONE[shown.tone].text} cursor-pointer hover:underline`}
+        className={`${TONE[shown.tone].text} ${CHIP[shown.tone]} cursor-pointer rounded-md px-1.5 py-px font-mono text-[12.5px] leading-5 hover:shadow-[inset_0_0_0_1px_currentColor]`}
         aria-label={`${shown.mark} ${props.of}: details`}
       >
         {shown.mark}
@@ -95,7 +103,7 @@ export function TrustMark(props: {
         popover="auto"
         role="dialog"
         aria-label={`${shown.mark} ${props.of}`}
-        className="trust-card bg-surface text-ink border-rule border p-4 text-left shadow-lg"
+        className="trust-card p-4 text-left font-sans text-sm font-normal"
       >
         {open && <TrustDetails of={props.of} shown={shown} />}
       </span>
@@ -133,8 +141,12 @@ export function TrustDetails(props: {
   ];
   return (
     <>
-      <span className="mb-1 block" role="paragraph">
-        <span className={TONE[shown.tone].text}>{shown.mark}</span>{' '}
+      <span className="mb-2 block font-medium" role="paragraph">
+        <span
+          className={`${TONE[shown.tone].text} ${CHIP[shown.tone]} rounded-md px-1.5 py-px font-mono text-[12.5px] font-normal`}
+        >
+          {shown.mark}
+        </span>{' '}
         <span>{props.of}</span>
       </span>
       <span className="text-muted mb-3 block" role="paragraph">
@@ -146,7 +158,7 @@ export function TrustDetails(props: {
           names no signer or no checker, so it is shown as unverifiable.
         </span>
       )}
-      <span className="grid grid-cols-[8rem_1fr] gap-x-3 gap-y-2">
+      <span className="border-rule grid grid-cols-[7.5rem_1fr] gap-x-3 gap-y-2.5 border-t pt-3 text-[13px]">
         {facts.map(([term, value]) => (
           <span key={term} className="contents" data-fact={term}>
             <span className="text-muted" role="term">
