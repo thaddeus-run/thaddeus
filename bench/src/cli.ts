@@ -18,6 +18,7 @@ import {
   runnerImage,
   type Thresholds,
 } from './compare';
+import { DRILL_USAGE, drillCommand } from './drill/command';
 import { seededRoot } from './e2e/seed';
 import { fixtureDir } from './fixtures/cache';
 import { generateFixture } from './fixtures/plan';
@@ -53,7 +54,8 @@ const USAGE = `usage:
   bun src/cli.ts noise [--rounds R] [--pairs P] [--suite ...] [--fixtures ...]
                      [--repeats N] [--warmup N] [--exclude glob,...] [--out file]
                      A/A noise study of this commit; writes the thresholds file
-${WORKLOAD_USAGE}`;
+${WORKLOAD_USAGE}
+${DRILL_USAGE}`;
 
 // `run` defaults for the method. The budget is a fifth of `record`'s.
 const RUN_DEFAULTS = { repeats: 10, warmup: 2, budgetMs: 120_000 };
@@ -433,6 +435,7 @@ export async function run(
     if (command === 'compare') return compareCommand(rest, host);
     if (command === 'noise') return await noiseCommand(rest, host);
     if (command === 'workload') return await workloadCommand(rest, host);
+    if (command === 'drill') return await drillCommand(rest, host);
     throw new UsageError(
       command === undefined ? 'no command' : `unknown command ${command}`
     );

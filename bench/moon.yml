@@ -59,3 +59,15 @@ tasks:
     options:
       cache: false
       runInCI: 'skip'
+
+  # The backup, restore, migration and rollback drill (THA-18) against the
+  # compiled CLI. Pass flags after `--`, e.g.
+  # `CI= moonx bench:drill -- --s3 s3://bucket/drills/ --s3-endpoint http://127.0.0.1:9000`.
+  drill:
+    command: 'bun src/cli.ts drill'
+    deps:
+      - '^:build'
+      - 'cli:compile'
+    options:
+      cache: false
+      runInCI: 'skip'

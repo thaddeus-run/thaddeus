@@ -55,6 +55,8 @@ Support
 Server
   serve  [--port N] [--data DIR | --s3 s3://BUCKET/PREFIX] [--attestation-aws-kms-key-arn ARN]  run a server
   store-copy --from DIR|s3://... --to DIR|s3://...  move a stopped server's store
+  store-inventory --store DIR|s3://... [--out FILE]  list every record with its checksum
+  store-verify --store DIR|s3://... --against DIR|s3://...|FILE  compare a store with another or an inventory
 
 Global flags
   --version, -v                 print the version
@@ -476,4 +478,22 @@ thaddeus policy clear [--json]
   the old one: the sum of two servers' request skew windows, at most 5 minutes
   each. The --s3-* flags and credentials
   work as for serve. See docs/s3-backend.md.`,
+
+  'store-inventory': `thaddeus store-inventory --store <DIR|s3://bucket/prefix> [--out FILE] [--s3-endpoint URL] [--s3-region R] [--s3-path-style]
+
+  Read every record of a stopped server's store and print how many there are,
+  their bytes and one digest over every key and its SHA-256. Two stores with
+  the same records have the same digest. With --out, also write the inventory
+  (each key with its size and SHA-256) to FILE, which must not exist yet. Keep
+  it beside a backup, and check a restore against it with store-verify.
+  Replay nonces are not listed. A directory that does not exist is refused.
+  See docs/backend-recovery.md.`,
+
+  'store-verify': `thaddeus store-verify --store <DIR|s3://bucket/prefix> --against <DIR|s3://bucket/prefix|FILE> [--s3-endpoint URL] [--s3-region R] [--s3-path-style]
+
+  Check that a stopped server's store holds exactly the records of another
+  store, read now from both, or of an inventory FILE from store-inventory.
+  Prints "match" with the digest and exits 0, or names up to 20 missing,
+  extra and changed keys of each kind and exits 1. Use it after a restore, a
+  migration or a rollback. See docs/backend-recovery.md.`,
 };

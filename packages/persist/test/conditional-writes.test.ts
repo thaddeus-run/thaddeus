@@ -10,7 +10,7 @@ import { join } from 'node:path';
 
 import { FileBackend } from '../src/file';
 import { MemoryBackend } from '../src/memory';
-import { conditionalWriteConformance } from './conformance';
+import { backendConformance, conditionalWriteConformance } from './conformance';
 
 const tmp = mkdtempSync(join(tmpdir(), 'thaddeus-conditional-'));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -21,13 +21,13 @@ const CHILD = join(import.meta.dir, 'fixtures', 'put-if-child.ts');
 const KILL_DELAYS = [0, 1, 2, 4, 6, 9, 13, 20];
 let kills = 0;
 
-// Starts FileBackend.putIf in a child process over `root` and kills it with
-// SIGKILL a few milliseconds after the write begins.
+// Starts FileBackend.putIf (or put, for 'put') in a child process over `root`
+// and kills it with SIGKILL a few milliseconds after the write begins.
 async function killDuringPutIf(
   root: string,
   key: string,
   bytes: Uint8Array,
-  expected: ExpectedValue
+  expected: ExpectedValue | 'put'
 ): Promise<void> {
   const valueFile = join(tmp, `value-${kills}`);
   writeFileSync(valueFile, bytes);
@@ -101,6 +101,47 @@ conditionalWriteConformance({
       }
       return backend;
     };
+    return { backend: open(), peer: open, restart: async () => open() };
+  },
+});
+
+// The plain Backend contract, against the same backends.
+backendConformance({
+  name: 'MemoryBackend',
+  hooks: [],
+  open: async () => {
+    const backend = new MemoryBackend();
+    return { backend, peer: () => backend };
+  },
+});
+
+backendConformance({
+  name: 'FileBackend',
+  hooks: ['restart', 'breakWrites', 'killDuringPut'],
+  open: async () => {
+    const root = mkdtempSync(join(tmp, 'plain-'));
+    return {
+      backend: new FileBackend(root),
+      peer: () => new FileBackend(root),
+      restart: async () => new FileBackend(root),
+      // As above: every put and putIfAbsent stages its file first.
+      breakWrites: async () => {
+        const staging = join(root, '.staging');
+        rmSync(staging, { recursive: true, force: true });
+        writeFileSync(staging, '');
+        return async () => rmSync(staging, { force: true });
+      },
+      killDuringPut: (key, bytes) => killDuringPutIf(root, key, bytes, 'put'),
+    };
+  },
+});
+
+backendConformance({
+  name: 'scoped(FileBackend)',
+  hooks: ['restart'],
+  open: async () => {
+    const root = mkdtempSync(join(tmp, 'plain-scoped-'));
+    const open = () => scoped(new FileBackend(root), 'repo/a/');
     return { backend: open(), peer: open, restart: async () => open() };
   },
 });

@@ -78,7 +78,9 @@ import {
 // noting the key of every read, and `reads` answers those keys and stops.
 // `putIf` writes when the key is `absent` or still has `version`, and
 // answers a BackendError as data, since the hook would drop its code.
-// `breakWrites` makes putIf fail partway while `broken` is true.
+// `breakWrites` makes put, putIfAbsent and putIf fail partway while `broken`
+// is true. `scan` reads a whole openScan of `prefix`, `count` entries a read,
+// and answers each page's keys.
 export interface BackendProbe {
   readonly op:
     | 'put'
@@ -89,6 +91,7 @@ export interface BackendProbe {
     | 'breakWrites'
     | 'get'
     | 'list'
+    | 'scan'
     | 'delete'
     | 'consumeNonce'
     | 'racePutIfAbsent'
@@ -1106,6 +1109,19 @@ export class TenantObject extends DurableObject<HubEnv> {
       }
       case 'list':
         return b.list(probe.prefix ?? '');
+      case 'scan': {
+        const scan = await b.openScan(probe.prefix ?? '');
+        const pages: (readonly string[])[] = [];
+        try {
+          for (;;) {
+            const page = await scan.read(probe.count ?? 1000);
+            pages.push(page.keys);
+            if (page.done) return pages;
+          }
+        } finally {
+          await scan.close();
+        }
+      }
       case 'delete':
         await b.delete(key);
         return null;

@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 
 import {
+  backendConformance,
   type ConditionalStore,
   conditionalWriteConformance,
 } from '../../../packages/persist/test/conformance';
@@ -313,7 +314,25 @@ function hooked(
       await run({ op: 'delete', key });
     },
     list: async (prefix) => (await run({ op: 'list', prefix })) as string[],
-    openScan: () => Promise.reject(new Error('the suite does not scan')),
+    // The object reads the whole scan, `maxEntries` a read, on the first
+    // read, and this hands its pages out one at a time.
+    openScan: async (prefix) => {
+      let pages: string[][] | undefined;
+      return {
+        read: async (maxEntries) => {
+          pages ??= (await run({
+            op: 'scan',
+            prefix,
+            count: maxEntries,
+          })) as string[][];
+          const keys = pages.shift();
+          return keys === undefined
+            ? { keys: [], done: true }
+            : { keys, done: pages.length === 0 };
+        },
+        close: async () => {},
+      };
+    },
   };
 }
 
@@ -330,6 +349,32 @@ conditionalWriteConformance({
       op: 'conditionalWrites',
     })) as ConditionalWriteDomain;
     const backend = hooked(tenant, domain);
+    return {
+      backend,
+      peer: () => backend,
+      restart: async () => {
+        await evict(dev, tenant);
+        return backend;
+      },
+      breakWrites: async () => {
+        await probeIn(dev, tenant, { op: 'breakWrites', broken: true });
+        return async () => {
+          await probeIn(dev, tenant, { op: 'breakWrites', broken: false });
+        };
+      },
+    };
+  },
+});
+
+// The shared plain Backend suite, against the same object. breakWrites makes
+// put and putIfAbsent fail after their R2 upload and before their row.
+backendConformance({
+  name: 'DurableBackend',
+  hooks: ['restart', 'breakWrites'],
+  timeout: 120_000,
+  open: async () => {
+    const tenant = `t${crypto.randomUUID().slice(0, 8)}`;
+    const backend = hooked(tenant, 'shared');
     return {
       backend,
       peer: () => backend,
