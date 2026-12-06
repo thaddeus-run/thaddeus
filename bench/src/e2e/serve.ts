@@ -53,7 +53,8 @@ function tailOf(stream: ReadableStream<Uint8Array>): () => string {
   return () => tail;
 }
 
-// Starts `<cli> serve --data <root> --port <port> ...flags` as a normal
+// Starts `<cli> serve --data <root> --port <port> ...flags` (no --data when
+// `root` is undefined, for a server whose flags name a bucket) as a normal
 // child of this process (never detached, so the runner's group kill reaches
 // it) and resolves once GET /version answers. The port is `opts.port`, so a
 // restarted server can keep its address, or a free one. Rejects with the
@@ -62,7 +63,7 @@ function tailOf(stream: ReadableStream<Uint8Array>): () => string {
 // exit.
 export async function startServe(opts: {
   cli: readonly string[];
-  root: string;
+  root: string | undefined;
   flags: readonly string[];
   port?: number;
 }): Promise<RunningServe> {
@@ -71,8 +72,7 @@ export async function startServe(opts: {
     [
       ...opts.cli,
       'serve',
-      '--data',
-      opts.root,
+      ...(opts.root === undefined ? [] : ['--data', opts.root]),
       '--port',
       String(port),
       ...opts.flags,

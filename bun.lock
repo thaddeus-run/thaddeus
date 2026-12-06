@@ -403,6 +403,7 @@
       },
       "dependencies": {
         "@aws-sdk/client-kms": "catalog:",
+        "@aws-sdk/credential-provider-node": "catalog:",
         "@thaddeus.run/agent": "workspace:*",
         "@thaddeus.run/authority": "workspace:*",
         "@thaddeus.run/client": "workspace:*",
@@ -546,6 +547,9 @@
     "packages/persist": {
       "name": "@thaddeus.run/persist",
       "version": "0.1.14-alpha",
+      "dependencies": {
+        "aws4fetch": "catalog:",
+      },
       "devDependencies": {
         "@thaddeus.run/identity": "workspace:*",
         "@thaddeus.run/log": "workspace:*",
@@ -735,6 +739,7 @@
     "@alchemy.run/cloudflare": "2.0.0-beta.87",
     "@alchemy.run/frontend-frameworks": "2.0.0-beta.87",
     "@aws-sdk/client-kms": "3.1086.0",
+    "@aws-sdk/credential-provider-node": "3.972.67",
     "@cloudflare/workers-types": "5.20261121.1",
     "@effect/platform-bun": "4.1.5",
     "@effect/platform-node": "4.1.5",

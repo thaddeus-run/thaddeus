@@ -5,19 +5,21 @@ record cannot silently overwrite each other. This document is the contract.
 `ConditionalBackend` in `packages/store/src/backend.ts` is its interface, and
 the shared suite in `packages/persist/test/conformance.ts` checks it.
 
-Three backends implement it today:
+Four backends implement it today:
 
 | Backend                    | Where                   | Domain    | Version                         |
 | -------------------------- | ----------------------- | --------- | ------------------------------- |
 | `MemoryBackend`            | `@thaddeus.run/persist` | `process` | a counter, new on every write   |
 | `FileBackend`              | `@thaddeus.run/persist` | `process` | SHA-256 of the stored bytes     |
 | `DurableBackend` (ThadHub) | `ee/hub`                | `shared`  | a random ID, new on every write |
+| `S3Backend`                | `@thaddeus.run/persist` | `shared`  | the object's ETag               |
 
 No caller uses conditional writes yet. Moving callers is follow-up work:
 shared-head advancement (THA-67), multi-node repository coordination (THA-68)
-and delegation budgets (THA-116). The S3 backend (THA-16) and the SQLite backend
-(THA-17) must pass the same suite. THA-69 makes a multi-node server refuse to
-start on a backend whose domain is not `shared`.
+and delegation budgets (THA-116). The S3 backend (THA-16) passes the same suite,
+and [s3-backend.md](s3-backend.md) says what S3 adds. The SQLite backend
+(THA-17) must pass it too. THA-69 makes a multi-node server refuse to start on a
+backend whose domain is not `shared`.
 
 ## Why `put` is not enough
 
@@ -247,6 +249,7 @@ Where each target runs:
 | `FileBackend`         | `restart`, `breakWrites`, `killDuringPutIf` | `moonx persist:test`                                       |
 | `scoped(FileBackend)` | `restart`                                   | `moonx persist:test`                                       |
 | `DurableBackend`      | `restart`, `breakWrites`                    | `bun --smol test test/durable-backend.test.ts` in `ee/hub` |
+| `S3Backend`           | `restart`, `breakWrites`, `killDuringPutIf` | `moonx persist:test` with `THADDEUS_TEST_S3_*` set         |
 
 `FileBackend`'s `breakWrites` puts a regular file where its staging directory
 belongs, so the real error path runs. Its `killDuringPutIf` starts a child

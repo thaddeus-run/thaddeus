@@ -8,6 +8,11 @@ import schema from '../schema/bench-run.schema.json';
 export const FILEBACKEND_DURABILITY =
   'none (FileBackend renames atomically, no fsync)';
 
+// A workload served from a bucket carries this instead: each write returns
+// once the store has acknowledged the PutObject.
+export const S3_DURABILITY =
+  'the store acknowledged each PutObject (S3Backend)';
+
 export type CaseStatus = 'ok' | 'exceeded' | 'oom' | 'error';
 
 export interface Machine {

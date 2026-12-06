@@ -2,7 +2,7 @@ import {
   MAX_REPLAY_NONCE_CAPACITY,
   type ReplayNonceBackend,
 } from '@thaddeus.run/store';
-import { afterAll, describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import {
   existsSync,
   mkdirSync,
@@ -15,6 +15,7 @@ import { join } from 'node:path';
 
 import { FileBackend } from '../src/file';
 import { MemoryBackend } from '../src/memory';
+import { ensureBucket, freshPrefix, s3Backend, s3TestConfig } from './s3-env';
 
 const tmp = mkdtempSync(join(tmpdir(), 'thaddeus-replay-nonce-'));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -47,10 +48,24 @@ async function expectFailure(
   }
 }
 
-for (const [name, make] of [
+// S3Backend joins when THADDEUS_TEST_S3_ENDPOINT names a store (test/s3-env.ts).
+const s3 = s3TestConfig();
+beforeAll(async () => {
+  if (s3 !== undefined) await ensureBucket(s3);
+});
+
+const contractTargets: [string, () => ReplayNonceBackend][] = [
   ['MemoryBackend', () => new MemoryBackend()],
   ['FileBackend', () => new FileBackend(mkdtempSync(join(tmp, 'contract-')))],
-] as const) {
+];
+if (s3 !== undefined) {
+  contractTargets.push([
+    'S3Backend',
+    () => s3Backend(s3, freshPrefix('nonce-contract')),
+  ]);
+}
+
+for (const [name, make] of contractTargets) {
   describe(`${name} — ReplayNonceBackend contract`, () => {
     test('first consumption succeeds and a live duplicate is replayed', async () => {
       const backend = make();

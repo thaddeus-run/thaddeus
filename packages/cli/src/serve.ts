@@ -9,6 +9,7 @@ import {
   REQUEST_SKEW_MS,
   resolveLimits,
 } from '@thaddeus.run/server';
+import type { Backend, ReplayNonceBackend } from '@thaddeus.run/store';
 
 import { VERSION } from './version';
 
@@ -19,7 +20,10 @@ const REQUEST_IDLE_TIMEOUT_SECONDS = 10;
 // Options for a local Thaddeus server.
 export interface ServeOptions {
   quotas?: QuotaConfig;
-  dataDir: string; // FileBackend root (the durable cold tier)
+  dataDir?: string; // FileBackend root (the durable cold tier)
+  // The durable cold tier when it is not a data directory, such as an
+  // S3Backend. Exactly one of dataDir and backend is set.
+  backend?: Backend & ReplayNonceBackend;
   port?: number; // default 4000; pass 0 for an OS-assigned port (tests)
   policy?: LandPolicy; // default blockOnConflict (createServer's default)
   attester?: AttestationSigner; // production signer, normally managed KMS
@@ -62,8 +66,11 @@ export interface RunningServer {
 export function startServer(opts: ServeOptions): RunningServer {
   const limits = resolveLimits(opts);
   const { maxRequestBodyBytes } = limits;
+  if ((opts.dataDir === undefined) === (opts.backend === undefined)) {
+    throw new TypeError('startServer needs exactly one of dataDir and backend');
+  }
   const srv = createServer({
-    backend: new FileBackend(opts.dataDir),
+    backend: opts.backend ?? new FileBackend(opts.dataDir!),
     version: VERSION,
     ...limits,
     quotas: opts.quotas,

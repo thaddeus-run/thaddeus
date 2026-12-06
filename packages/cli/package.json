@@ -46,6 +46,7 @@
   },
   "dependencies": {
     "@aws-sdk/client-kms": "catalog:",
+    "@aws-sdk/credential-provider-node": "catalog:",
     "@thaddeus.run/agent": "workspace:*",
     "@thaddeus.run/authority": "workspace:*",
     "@thaddeus.run/client": "workspace:*",
