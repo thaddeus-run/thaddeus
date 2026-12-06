@@ -7,14 +7,19 @@ to land them. `thaddeus help <command>` has every flag named here.
 ## Share a repository
 
 The server stores ciphertext only, so sharing means sharing keys. `grant` gives
-both write access and the read keys:
+write access and the read keys. `--paths` limits writes only. Every grant shares
+the keys to everything the owner's copy can decrypt, history included, so a
+delegate scoped to `src/**` can still read every other file. Run `thaddeus pull`
+first, because `grant` shares only what your copy can decrypt.
+
+Use one of these, not both in turn, for the same DID:
 
 ```sh
-thaddeus pull                                  # grant shares only what your copy can decrypt
-thaddeus grant <did>                           # owner, inside the working copy
+thaddeus grant <did>                           # writes anywhere
 thaddeus grant <did> --paths 'src/**' --max-changes 50 --max-changes-per-hour 10
-thaddeus grants                                # active grants
 ```
+
+`thaddeus grants` lists the active grants.
 
 The other person then runs `thaddeus clone <owner>/<repo>`. A clone made before
 the grant holds ciphertext only, and `status` reports the unreadable files.
@@ -67,14 +72,20 @@ check.
 
 ```sh
 thaddeus reviewer grant <did> --paths 'src/**'   # owner; gives veto authority only
-thaddeus veto <op> -m "<reason>"                  # op id prefix from log, or an uploaded head ID
+thaddeus veto <op> -m "<reason>"                  # id prefix of an op in this working copy
 thaddeus vetoes <op>
 thaddeus veto withdraw <veto-id>
 ```
 
 A reviewer grant gives no read keys and no write access. A land that includes a
 vetoed operation fails with `not landed: N op(s) under a standing veto`. Never
-work around a veto. Report it to the user with the reason `vetoes` prints.
+work around a veto. Report it to the user with the reason `vetoes` prints. Run
+`thaddeus reviewer list` first: it refreshes the local review history, and
+without it `vetoes` can miss a veto lodged since the last sync.
+
+`veto` resolves the id against operations in the working copy you run it in. An
+uploaded operation that has not landed exists only in the delegate's copy, so
+veto it from there. A fresh clone does not have it.
 
 ## Land policy
 
@@ -85,8 +96,11 @@ thaddeus policy clear                   # back to the default, conflicts only
 ```
 
 `policy set` replaces the whole policy with the flags you pass. It prints the
-old and the new policy. To add one gate, read `thaddeus policy` first and pass
-every gate you want to keep. Ask the user before you run `set` or `clear`.
+old and the new policy. `--allow` is the complete list of who may change the
+protected paths. Without `--allow` the owner is allowed; with it, the owner is
+allowed only if their DID is in the comma-separated list. To add one gate, read
+`thaddeus policy` first and pass every gate you want to keep. Ask the user
+before you run `set` or `clear`.
 
 ## Revoke
 

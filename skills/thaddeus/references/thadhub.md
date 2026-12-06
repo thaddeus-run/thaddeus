@@ -7,10 +7,12 @@ still push to the original server, and new pushes do not reach the hub on their
 own.
 
 A Thaddeus server you run with `thaddeus serve` holds no keys. ThadHub holds
-keys: `hub migrate` decrypts every file on this machine and sends it to the hub
-as plaintext, which the hub stores under its own keys. That includes a tracked
-`.env`. Moving a repository in is the user's decision. Before you migrate, show
-them what `thaddeus status` and `thaddeus show` list, and get a yes.
+keys: `hub migrate` decrypts every file of every version on this machine and
+sends it to the hub as plaintext, which the hub stores under its own keys. That
+includes a tracked `.env`, and files deleted from the current tree but present
+in an earlier version. Moving a repository in is the user's decision. Before you
+migrate, tell them it covers the whole history, show them the paths
+`thaddeus log` lists, and get a yes.
 
 ## What the user does in the browser
 
@@ -25,6 +27,7 @@ You cannot do these. Tell the user which page to open:
 | Add members, set read grants and "except" paths | `/<org>/settings/members` |
 | Rename the organization's handle                | `/<org>/settings/general` |
 | See storage and transfer against the limits     | `/<org>/settings/usage`   |
+| See your own transfer against your limit        | `/settings/usage`         |
 | Make a repository public or private             | `/<org>/<repo>/settings`  |
 
 A repository's files are at `/<org>/<repo>`, its versions at
@@ -59,10 +62,15 @@ thaddeus hub status <org>/<repo>
   `migrated N files, cut over at version V`. It does not change the source
   repository.
 - If it stops partway, run the same command again. It goes on from where it
-  stopped and uploads only what the hub lacks.
-- `status` prints `<org>/<repo>: cut over at <time>` or
-  `<org>/<repo>: rolled back at <time>`. For a repository this account never
-  moved in, it prints a `refused:` line instead.
+  stopped and uploads only what the hub lacks. If the cutover happened but its
+  answer was lost, the rerun prints `<org>/<repo> was already cut over at ...`
+  and uploads nothing, so versions pushed since then are not on the hub. See
+  "Bring newer versions in".
+- `status` prints the migration's state and its time:
+  `receiving evidence since`, `importing since`, `verified at`, `cut over at` or
+  `rolled back at`. It reports the repository's migration whichever admin ran
+  it. A `refused:` line means the hub would not answer this key for that
+  repository, for example because the repository is not on the hub.
 
 ## Bring newer versions in
 
@@ -80,9 +88,12 @@ thaddeus hub migrate <server-url> <owner>/<repo> --to <org>/<repo>
 ## Withdraw a repository
 
 `thaddeus hub rollback <org>/<repo>` takes the repository off the hub. The
-source on the keyless server was never changed, so it is the only copy again.
-The hub keeps the migration's evidence, so a rollback frees only part of the
-storage the usage page shows. Ask the user before running it.
+source on the keyless server was never changed. The hub deletes its readable
+copy of the files and patches but keeps the migration's evidence: the
+owner-signed records it read from the source, which hold every path and every
+signed why in the clear. So a rollback does not remove every trace of the
+repository from the hub, and it frees only part of the storage the usage page
+shows. Ask the user before running it.
 
 ## Limits
 

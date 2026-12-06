@@ -46,9 +46,10 @@ thaddeus push -m "<why>" --actor-kind agent:<tool>@<model>
 
 There is no `add`, `commit`, `checkout`, `merge`, `stash` or `rebase`. `push`
 takes every change in the working tree, commits it, uploads it and lands it on
-the current branch in one step. So read `status` before every push, and delete
-or ignore anything that should not ship. A push with nothing to publish prints
-`nothing to publish` and exits 0.
+the current branch in one step. So read `status` before every push. When it
+lists a file that should not ship, add a `.thaddeusignore` rule for it or ask
+the user. Never delete a file you did not create. A push with nothing to publish
+prints `nothing to publish` and exits 0.
 
 Write the `-m` message as the reason for the change, the way a reviewer would
 want it: what problem it solves and why this way. The diff already says what
@@ -83,12 +84,17 @@ language, as a reference. `rename` on a TypeScript-only function fails with
 `name(` calls in `.ts` files and lands the result at once. Outside Rust, edit
 the files yourself and push.
 
+`rename` also commits every pending change in the working tree before it looks
+up the symbol, even when the lookup then fails. Read `status` before a `rename`,
+as before a push.
+
 ## Get others' work
 
 `thaddeus pull` fast-forwards a clean working copy. With uncommitted changes it
 refuses with a message starting `uncommitted changes` and exits 2. Push your
 work first, or ask the user what to do with it. Files your key cannot decrypt
-are skipped and listed by `status`; that is not an error.
+are skipped; that is not an error. Plain `status` prints only how many, and the
+`skipped` array in `thaddeus status --json` names them.
 
 ## Branches are directories
 
@@ -97,9 +103,9 @@ object store with the original copy:
 
 ```sh
 thaddeus branch feature              # owner only; costs nothing
-thaddeus workspace feature           # opens ../<copy>-feature
-cd ../<copy>-feature                 # pushes here land on feature
-cd -                                 # back on main
+thaddeus workspace feature           # prints the new directory's path
+cd <printed path>                    # pushes here land on feature
+cd <original copy>                   # back on main
 thaddeus land feature --dry-run      # incoming ops and conflicts, changes nothing
 thaddeus land feature                # lands feature into main and writes the files
 ```
@@ -113,7 +119,7 @@ single-process.
 ```sh
 thaddeus init <owner>/<name>         # needs an identity and a server from `use`
 thaddeus status                      # every existing file shows as added
-thaddeus push -m "initial import"
+thaddeus push -m "initial import" --actor-kind agent:<tool>@<model>
 ```
 
 `init` uploads nothing. It writes `.thaddeusignore`, seeded once from the root
