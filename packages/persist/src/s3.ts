@@ -202,9 +202,10 @@ function sha256Hex(bytes: Uint8Array): string {
  * every client of the bucket: the domain is 'shared'. The version is the
  * object's ETag, which for a plain upload is the MD5 of its bytes.
  *
- * Replay nonces are created with If-None-Match, so a nonce is consumed once
- * across every process. The capacity bound and cleanup run on an index held
- * in this process, as FileBackend's do.
+ * Replay nonces are created with If-None-Match, so two processes that both
+ * see a nonce as new cannot both consume it. The capacity bound and cleanup
+ * run on an index held in this process, as FileBackend's do, so a store
+ * prefix has one server.
  */
 export class S3Backend
   implements Backend, ConditionalBackend, ReplayNonceBackend

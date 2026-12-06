@@ -125,21 +125,19 @@ async function inParallel<T>(
   work: (item: T) => Promise<void>
 ): Promise<void> {
   let next = 0;
-  let failed = false;
-  const results = await Promise.allSettled(
+  let failure: { error: unknown } | undefined;
+  await Promise.allSettled(
     Array.from({ length: Math.min(limit, items.length) }, async () => {
-      while (!failed && next < items.length) {
+      while (failure === undefined && next < items.length) {
         try {
           await work(items[next++]);
         } catch (error) {
-          failed = true;
-          throw error;
+          failure ??= { error };
         }
       }
     })
   );
-  const failure = results.find((r) => r.status === 'rejected');
-  if (failure !== undefined) throw failure.reason;
+  if (failure !== undefined) throw failure.error;
 }
 
 function digest(bytes: Uint8Array): string {

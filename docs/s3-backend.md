@@ -47,9 +47,10 @@ Run exactly one `thaddeus serve` per bucket prefix. Each server orders the
 writes to a repository with a lock in its own process
 (`packages/server/src/server.ts`, `withRepoLock`), and views are still written
 with a plain `put`. Two servers on one prefix would overwrite each other's view
-updates. `S3Backend` itself is safe across nodes, but the server is not yet;
-that is THA-67, THA-68 and THA-69. Nothing detects a second server, so this rule
-is the operator's to keep.
+updates, and nonce cleanup in one could delete a record the other wrote.
+`S3Backend`'s conditional writes are atomic across nodes, but the server is not
+yet; that is THA-67, THA-68 and THA-69. Nothing detects a second server, so this
+rule is the operator's to keep.
 
 Several servers can share a bucket under different prefixes. Prefixes end in
 `/`, so `s3://b/team` and `s3://b/team2` never see each other's keys. A prefix
@@ -264,9 +265,10 @@ For a consistent backup, stop the server and copy the prefix, with
 tools (`aws s3 sync`, `mc mirror`, `rclone`). Object keys are the encoded keys
 described above, so a byte-for-byte copy of `<prefix>` is a valid store, replay
 nonces included. To restore, copy into an empty prefix and point the server
-there. A backup made with `thaddeus store-copy` has no nonces, so start the
-restored server no sooner than twice the skew window after the backup's server
-stopped, as for a migration.
+there. The nonces in a backup are those from when it was made, and a backup made
+with `thaddeus store-copy` has none. So start the restored server no sooner than
+twice the skew window after the last server on that store stopped, which may be
+later than the backup if the server ran on after it.
 
 A restore rewinds versions with the records, which the contract covers. Stop
 every writer before a restore and start it after, so each reads again. A client
