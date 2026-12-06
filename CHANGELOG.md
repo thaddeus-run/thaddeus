@@ -31,6 +31,19 @@ All notable changes to Thaddeus. Format follows
   `docs/s3-backend.md` covers errors, migration, rollback, backups and recovery.
   A server is still single-node: run one per bucket prefix.
 
+- `thaddeus store-inventory` reads a stopped server's store and prints one
+  digest over every key and its SHA-256, and with `--out` writes each key's size
+  and checksum to a file to keep beside a backup. `thaddeus store-verify` checks
+  a store against another store, read now, or against such a file, and names
+  every missing, extra and changed key. A second shared conformance suite checks
+  the plain `Backend` methods (`get`, `put`, `putIfAbsent`, `delete`, `list`,
+  `openScan`) on `MemoryBackend`, `FileBackend`, `S3Backend` and ThadHub's
+  backend, under racing writers, restarts, writes that fail partway and writers
+  killed mid-write. `moonx bench:drill` backs up a real server, restores it into
+  a clean environment, migrates it to a directory or a bucket and rolls it back,
+  checking what users see after each step. `docs/backend-recovery.md` has the
+  contract, the runbooks and the recorded drills.
+
 ## [0.1.14-alpha] - 2026-12-06
 
 ### Added

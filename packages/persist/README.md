@@ -46,6 +46,15 @@ ETag. `copyBackend` copies every key of one backend into an empty one and
 compares them, which is how a server moves between a directory and a bucket.
 [docs/s3-backend.md](../../docs/s3-backend.md) is the operator's guide.
 
+`inventoryBackend` lists every key of a store with its size and SHA-256 and one
+digest over them, and `compareInventories` names the keys two inventories
+disagree on. `thaddeus store-inventory` and `thaddeus store-verify` use them to
+check a backup, a restore or a migration. Every backend passes two shared suites
+in `test/conformance.ts`: `backendConformance` for the plain methods and
+`conditionalWriteConformance` for `putIf`.
+[docs/backend-recovery.md](../../docs/backend-recovery.md) is the contract for
+the plain methods and the recovery runbooks.
+
 > **Status: spike.** `FileBackend` coordinates replay consumption and
 > conditional writes in one server process. Cross-node linearizability and the
 > SQLite and S3 backends remain deferred to P14.

@@ -19,9 +19,15 @@ import {
 import { type Identity, PublicIdentity } from '@thaddeus.run/identity';
 import type { Conflict, Op } from '@thaddeus.run/log';
 import {
+  compareInventories,
   copyBackend,
   FileBackend,
-  type S3Backend,
+  inventoriesMatch,
+  type Inventory,
+  inventoryBackend,
+  parseInventory,
+  S3Backend,
+  serializeInventory,
 } from '@thaddeus.run/persist';
 import { Platform, type Repo, signRelease } from '@thaddeus.run/platform';
 import { type Provenance, ProvenanceLog } from '@thaddeus.run/provenance';
@@ -69,7 +75,13 @@ import { type Backend, scoped } from '@thaddeus.run/store';
 import { checked, trustMark } from '@thaddeus.run/trust';
 import type { EventKind } from '@thaddeus.run/watch';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import {
   basename,
   dirname,
@@ -789,6 +801,45 @@ function s3Flags(values: {
       ? {}
       : { pathStyle: values['s3-path-style'] }),
   };
+}
+
+// How many keys of each kind store-verify names before it only counts them.
+const VERIFY_LISTED = 20;
+
+// A store location as the store commands take it: an s3:// URL as given, a
+// directory against the command's working directory.
+function storeLocation(cwd: string, location: string): string {
+  return location.startsWith('s3://') ? location : resolve(cwd, location);
+}
+
+/**
+ * Opens a store that must already exist, for the commands that read one. A
+ * directory that is not there would read as an empty store, so a typo would
+ * pass as "0 keys"; it answers a message instead. A bucket is reached once,
+ * so a wrong bucket or credential fails here with the store's answer.
+ */
+async function openExistingStore(
+  location: string,
+  flags: S3Flags
+): Promise<FileBackend | S3Backend | string> {
+  let backend: FileBackend | S3Backend;
+  try {
+    backend = openStore(location, flags);
+  } catch (error) {
+    return `invalid store: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  if (backend instanceof S3Backend) {
+    try {
+      await checkS3Store(backend);
+    } catch (error) {
+      return `cannot reach ${backend.location}: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    return backend;
+  }
+  if (statSync(location, { throwIfNoEntry: false })?.isDirectory() !== true) {
+    return `no store at ${location}: not a directory`;
+  }
+  return backend;
 }
 
 function hasS3Flags(values: {
@@ -3615,6 +3666,115 @@ export async function run(
           `copied ${report.keys} keys (${report.bytes} bytes) from ${values.from} to ${values.to}, and read every key back from both to compare`
         );
         return 0;
+      }
+      case 'store-inventory': {
+        const { values } = parseArgs({
+          args: [...rest],
+          options: {
+            store: { type: 'string' },
+            out: { type: 'string' },
+            's3-endpoint': { type: 'string' },
+            's3-region': { type: 'string' },
+            's3-path-style': { type: 'boolean' },
+          },
+          allowPositionals: false,
+        });
+        if (values.store === undefined) {
+          out(`usage: ${HELP['store-inventory'].split('\n')[0]}`);
+          return 2;
+        }
+        const location = storeLocation(env.cwd, values.store);
+        const backend = await openExistingStore(location, s3Flags(values));
+        if (typeof backend === 'string') {
+          out(backend);
+          return 2;
+        }
+        const inventory = await inventoryBackend(backend, {
+          onProgress: (read) => err(`read ${read} keys`),
+        });
+        let wrote = '';
+        if (values.out !== undefined) {
+          const path = resolve(env.cwd, values.out);
+          // 'wx' refuses to overwrite: an inventory is the record a backup
+          // is checked against later, so replacing one by mistake loses it.
+          writeFileSync(path, serializeInventory(inventory), { flag: 'wx' });
+          wrote = `; wrote ${path}`;
+        }
+        out(
+          `inventoried ${inventory.keys} keys (${inventory.bytes} bytes) in ${values.store}, digest ${inventory.digest}${wrote}`
+        );
+        return 0;
+      }
+      case 'store-verify': {
+        const { values } = parseArgs({
+          args: [...rest],
+          options: {
+            store: { type: 'string' },
+            against: { type: 'string' },
+            's3-endpoint': { type: 'string' },
+            's3-region': { type: 'string' },
+            's3-path-style': { type: 'boolean' },
+          },
+          allowPositionals: false,
+        });
+        if (values.store === undefined || values.against === undefined) {
+          out(`usage: ${HELP['store-verify'].split('\n')[0]}`);
+          return 2;
+        }
+        const location = storeLocation(env.cwd, values.store);
+        const backend = await openExistingStore(location, s3Flags(values));
+        if (typeof backend === 'string') {
+          out(backend);
+          return 2;
+        }
+        // The other side is a store, read now (dual read), or an inventory
+        // file written by store-inventory.
+        const againstPath = storeLocation(env.cwd, values.against);
+        let expected: Promise<Inventory>;
+        if (
+          !againstPath.startsWith('s3://') &&
+          statSync(againstPath, { throwIfNoEntry: false })?.isFile() === true
+        ) {
+          expected = Promise.resolve(
+            parseInventory(readFileSync(againstPath, 'utf8'))
+          );
+        } else {
+          const other = await openExistingStore(againstPath, s3Flags(values));
+          if (typeof other === 'string') {
+            out(other);
+            return 2;
+          }
+          expected = inventoryBackend(other);
+        }
+        const [wanted, actual] = await Promise.all([
+          expected,
+          inventoryBackend(backend, {
+            onProgress: (read) => err(`read ${read} keys`),
+          }),
+        ]);
+        const diff = compareInventories(wanted, actual);
+        if (inventoriesMatch(diff)) {
+          out(
+            `match: ${values.store} holds the same ${actual.keys} keys (${actual.bytes} bytes) as ${values.against}, digest ${actual.digest}`
+          );
+          return 0;
+        }
+        out(
+          `mismatch: ${values.store} lacks ${diff.missing.length} keys of ${values.against}, has ${diff.extra.length} it does not, and ${diff.changed.length} with different bytes`
+        );
+        for (const [label, keys] of [
+          ['missing', diff.missing],
+          ['extra', diff.extra],
+          ['changed', diff.changed],
+        ] as const) {
+          for (const key of keys.slice(0, VERIFY_LISTED)) {
+            out(`  ${label} ${JSON.stringify(key)}`);
+          }
+          if (keys.length > VERIFY_LISTED) {
+            out(`  ... and ${keys.length - VERIFY_LISTED} more ${label}`);
+          }
+        }
+        return 1;
       }
       case 'serve': {
         const { values } = parseArgs({

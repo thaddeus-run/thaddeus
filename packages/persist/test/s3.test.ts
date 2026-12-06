@@ -10,7 +10,7 @@ import {
   S3Backend,
   type S3CredentialSource,
 } from '../src/s3';
-import { conditionalWriteConformance } from './conformance';
+import { backendConformance, conditionalWriteConformance } from './conformance';
 import {
   ensureBucket,
   freshPrefix,
@@ -380,13 +380,13 @@ const CHILD = join(import.meta.dir, 'fixtures', 's3-put-if-child.ts');
 const KILL_DELAYS = [0, 5, 10, 20, 30, 40, 60, 100];
 let kills = 0;
 
-// Starts S3Backend.putIf in a child process and kills it with SIGKILL a few
-// milliseconds after the upload begins.
+// Starts S3Backend.putIf (or put, for 'put') in a child process and kills it
+// with SIGKILL a few milliseconds after the upload begins.
 async function killDuringPutIf(
   prefix: string,
   key: string,
   bytes: Uint8Array,
-  expected: ExpectedValue
+  expected: ExpectedValue | 'put'
 ): Promise<void> {
   const valueFile = join(tmp, `value-${kills}`);
   writeFileSync(valueFile, bytes);
@@ -413,8 +413,49 @@ async function killDuringPutIf(
 if (config === undefined) {
   describe.skip('S3Backend on a real store (THADDEUS_TEST_S3_ENDPOINT is unset)', () => {
     test('conditional write contract', () => {});
+    test('backend contract', () => {});
   });
 } else {
+  // The plain Backend contract. breakWrites cuts every PUT body in half, as
+  // in the conditional suite below, and the store refuses each one.
+  backendConformance({
+    name: 'S3Backend',
+    hooks: ['restart', 'breakWrites', 'killDuringPut'],
+    timeout: 30_000,
+    open: async () => {
+      await ready(config);
+      const prefix = freshPrefix('plain');
+      let broken = false;
+      const send = async (request: Request): Promise<Response> => {
+        if (!broken || request.method !== 'PUT') return fetch(request);
+        const body = new Uint8Array(await request.arrayBuffer());
+        const headers = new Headers(request.headers);
+        headers.delete('content-length');
+        return fetch(
+          new Request(request.url, {
+            method: 'PUT',
+            headers,
+            body: body.subarray(0, body.byteLength >> 1),
+          })
+        );
+      };
+      const open = () => s3Backend(config, prefix, { fetch: send });
+      return {
+        backend: open(),
+        peer: open,
+        restart: async () => open(),
+        breakWrites: async () => {
+          broken = true;
+          return async () => {
+            broken = false;
+          };
+        },
+        killDuringPut: (key, bytes) =>
+          killDuringPutIf(prefix, key, bytes, 'put'),
+      };
+    },
+  });
+
   conditionalWriteConformance({
     name: 'S3Backend',
     domain: 'shared',

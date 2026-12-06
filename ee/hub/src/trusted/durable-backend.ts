@@ -189,6 +189,7 @@ export class DurableBackend
   // R2 after.
   async put(key: string, bytes: Uint8Array): Promise<void> {
     const r2 = await this.#stage(bytes);
+    await this.#failIfBroken(r2);
     const before = this.#storage.transactionSync(() => {
       const old = this.#row(key);
       this.#sql.exec(
@@ -211,6 +212,7 @@ export class DurableBackend
 
   async putIfAbsent(key: string, bytes: Uint8Array): Promise<boolean> {
     const r2 = await this.#stage(bytes);
+    await this.#failIfBroken(r2);
     const created = this.#storage.transactionSync(() => {
       const cursor = this.#sql.exec(
         'INSERT OR IGNORE INTO kv (k, v, r2, n, t) VALUES (?, ?, ?, ?, ?)',
@@ -306,11 +308,19 @@ export class DurableBackend
   }
 
   /**
-   * Test hook: while `broken`, every putIf uploads a large value to R2 and
-   * then fails before its row changes.
+   * Test hook: while `broken`, every put, putIfAbsent and putIf uploads a
+   * large value to R2 and then fails before its row changes.
    */
   testBreakWrites(broken: boolean): void {
     this.#brokenWrites = broken;
+  }
+
+  // Where testBreakWrites makes put and putIfAbsent fail: after the upload
+  // and before the row, removing the upload as a failed write does.
+  async #failIfBroken(r2: string | null): Promise<void> {
+    if (!this.#brokenWrites) return;
+    if (r2 !== null) await this.#bucket.delete(r2).catch(() => {});
+    throw new Error('writes are broken by a test');
   }
 
   // The row of `key` with its version. A row with none was written by a

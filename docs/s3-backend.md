@@ -276,8 +276,12 @@ every writer before a restore and start it after, so each reads again. A client
 whose checkout saw a later head than the restored one gets the rollback error
 above, which is the signal that writes were lost.
 
-No restore into a clean environment has been recorded for a production server.
-THA-18 owns that drill, and no production backend switches before it.
+`thaddeus store-inventory` records every key's checksum beside a backup, and
+`thaddeus store-verify` checks a restore against it.
+[backend-recovery.md](backend-recovery.md) has the runbooks and a drill that
+backed up, restored into a clean environment, migrated to MinIO and rolled back.
+That drill ran on loopback, so no restore has been recorded for a production
+bucket, and no production backend switches before one is.
 
 ## Observability
 

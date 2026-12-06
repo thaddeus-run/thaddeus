@@ -264,7 +264,9 @@ test flag that makes `putIf` fail after its R2 upload and before its
 transaction. The hub has no kill hook yet.
 
 A new backend adds one `conditionalWriteConformance` call with its own `open()`
-and passes every test before anything uses it.
+and passes every test before anything uses it. It also passes
+`backendConformance`, the suite for the plain `Backend` methods, which
+[backend-recovery.md](backend-recovery.md#conformance-suites) describes.
 
 ## Operations
 
@@ -308,7 +310,8 @@ start them after, so each one reads again.
 - **DurableBackend.** Durable Object point-in-time recovery restores the SQLite
   rows but not R2. A restored row can point at an R2 object that was deleted
   after the restore point, and reading it fails. A restore drill must cover this
-  before anyone relies on it. That drill is THA-18.
+  before anyone relies on it. Local workerd cannot run one, so it is still owed;
+  [backend-recovery.md](backend-recovery.md#the-production-gate) says where.
 
 ### Observability
 
@@ -340,7 +343,8 @@ writer that holds versions too long.
 
 This change switches no backend. The CLI server keeps `FileBackend` on one node
 and ThadHub keeps `DurableBackend`. Before any production backend switch, to S3,
-SQLite or more than one node, THA-18 must show, observed and recorded:
+SQLite or more than one node, there must be, observed and recorded on that
+platform:
 
 - a backup restored into a clean environment, with the restored service reading
   its records;
@@ -348,3 +352,5 @@ SQLite or more than one node, THA-18 must show, observed and recorded:
   again.
 
 Until both are recorded, no production backend changes.
+[backend-recovery.md](backend-recovery.md) has the drill that records them
+(THA-18), the runs so far, and what each deployment still needs.
