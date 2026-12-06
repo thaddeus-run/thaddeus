@@ -23,8 +23,8 @@ const PAGE = 1_000;
  * directory and a bucket, in either direction (docs/s3-backend.md).
  *
  * Only generic keys move. Replay nonces are internal to each backend, and a
- * server started on the copy refuses old requests anyway once twice the request
- * skew window has passed. Nothing may write to either backend meanwhile: a
+ * server started on the copy refuses old requests anyway once the source's and
+ * the destination's request skew windows (5 minutes each at most) have passed. Nothing may write to either backend meanwhile: a
  * key that changes or disappears during the copy fails the comparison.
  */
 export async function copyBackend(

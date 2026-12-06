@@ -224,11 +224,12 @@ the work.
 1. Stop the server.
 2. `thaddeus store-copy --from /data --to s3://bucket/prefix/`. It prints
    `copied N keys (B bytes) ... and read every key back from both to compare`.
-3. Wait twice the request skew window after the server stopped
-   (`--request-skew-ms`, so 10 minutes by default). Replay nonces are not
-   copied. The server accepts a timestamp up to one window ahead of its clock,
-   so a request accepted just before the stop stays valid for up to two windows.
-   After that, every request signed before the stop is too old.
+3. Wait 10 minutes after the server stopped, plus any clock difference between
+   the two machines. Replay nonces are not copied. The old server accepted a
+   timestamp up to its skew window ahead of its clock, and the new one accepts a
+   timestamp up to its own window behind, so a request accepted just before the
+   stop stays valid for the sum of the two windows. The protocol caps
+   `--request-skew-ms` at 5 minutes, so 10 minutes covers any setting.
 4. Start `thaddeus serve --s3 s3://bucket/prefix/`.
 5. Clone a repository as a user and compare `thaddeus log` with a checkout from
    before the move.
@@ -242,7 +243,7 @@ If nothing was written on the bucket, stop the server and start it on the old
 
 If users wrote to the bucket, copy those writes back: stop the server,
 `thaddeus store-copy --from s3://bucket/prefix/ --to /data-new` into an empty
-directory, wait twice the skew window, and serve from `/data-new`. A directory
+directory, wait 10 minutes as above, and serve from `/data-new`. A directory
 holds a key as a file name of at most 255 bytes, while a bucket takes up to
 1,024. A key the directory cannot hold, such as one under a repository named
 with 29 or more CJK characters, stops the copy with an error. Such a store can
@@ -267,8 +268,8 @@ described above, so a byte-for-byte copy of `<prefix>` is a valid store, replay
 nonces included. To restore, copy into an empty prefix and point the server
 there. The nonces in a backup are those from when it was made, and a backup made
 with `thaddeus store-copy` has none. So start the restored server no sooner than
-twice the skew window after the last server on that store stopped, which may be
-later than the backup if the server ran on after it.
+10 minutes after the last server on that store stopped, as for a migration. That
+may be later than the backup, if the server ran on after it.
 
 A restore rewinds versions with the records, which the contract covers. Stop
 every writer before a restore and start it after, so each reads again. A client
