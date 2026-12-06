@@ -1,6 +1,6 @@
 {
   "name": "@thaddeus.run/authority",
-  "version": "0.1.13-alpha",
+  "version": "0.1.14-alpha",
   "description": "Trusted-service authority: short-lived scoped credentials, holder-bound requests, revocation, service-managed key custody, audited plaintext access and service-signed history advancement.",
   "keywords": [
     "authorization",
