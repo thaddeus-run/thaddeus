@@ -16,8 +16,8 @@ All notable changes to Thaddeus. Format follows
   task. The Worker checks every signature itself, and a claim that does not
   check out stays on the page marked `[unverified]`. Prompts are never shown,
   and an operation on a path the viewer may not read is only counted.
-  `GET /api/why/:org/:repo/:version` answers the same, and `Migrator.why` in
-  `@thaddeus.run/migrate` reads it.
+  `GET /api/why/:org/:repo/:version` answers the same. Both read the stored
+  records through `Migrator.why` in `@thaddeus.run/migrate`.
 
 - `@thaddeus.run/trust` names the states a signed record can be in, each with a
   mark, a meaning and what a reader still trusts once it checks out:
@@ -115,12 +115,14 @@ All notable changes to Thaddeus. Format follows
 ### Fixed
 
 - `thaddeus push` no longer fails with a bare `request failed: 413` on a large
-  repository (#276). It sends a push in requests of at most 8 MiB, in op order,
-  and shrinks them when the server refuses one as too large. A single file over
-  the server's limit fails with its path and the limit.
+  repository (#276). It sends a push in batches of up to 8 MiB, in op order; an
+  op larger than that goes in a request of its own. When the server refuses a
+  batch as too large, the batches shrink. An op the server refuses even on its
+  own fails with its path, and with the server's limit when the server says what
+  it is.
 
 - ThadHub's usage tables line up their numbers, hang each key under its member
-  and say what each row counts (#276). "Usage" is in the top bar.
+  and say what each row counts (#276).
 
 - ThadHub's dashboard sent the viewer's grants along with their repositories,
   and a grant names the paths it leaves out. The page now gets the names of the
