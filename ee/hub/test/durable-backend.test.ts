@@ -1,8 +1,19 @@
+import {
+  BackendError,
+  type ConditionalWriteDomain,
+  type PutIfResult,
+  type VersionedValue,
+} from '@thaddeus.run/store';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 
+import {
+  type ConditionalStore,
+  conditionalWriteConformance,
+} from '../../../packages/persist/test/conformance';
 import { type Dev, startDev } from './support/dev';
-import { b64, call, probe as probeIn } from './support/trusted';
+import { b64, call, evict, probe as probeIn } from './support/trusted';
+import { hook } from './support/usage';
 
 // The backend runs inside a TenantObject, so every operation goes through the
 // /__test/backend hook and executes in workerd against Durable Object SQLite
@@ -214,4 +225,124 @@ test('the R2 index is made by the first bucket check, not when an object opens',
   expect(await probeIn(dev, other, { op: 'indexes' })).not.toContain('kv_r2');
   await call(dev, other, 'storageCheck', { phase: 'bucket', cursor: null });
   expect(await probeIn(dev, other, { op: 'indexes' })).toContain('kv_r2');
+});
+
+// A Worker from before versions writes rows without one, as after a
+// rollback. The row gets a new version when it is next read, so a writer
+// holding a version from before that write cannot overwrite it.
+test('a row written by a Worker from before versions gets a new one', async () => {
+  const other = `t${crypto.randomUUID().slice(0, 8)}`;
+  const versioned = async () =>
+    (await probeIn(dev, other, { op: 'getVersioned', key: 'k' })) as {
+      value: string;
+      version: string;
+    };
+  await probeIn(dev, other, { op: 'put', key: 'k', value: b64('one') });
+  const before = await versioned();
+  // Writes the row as an older Worker would, then evicts the object.
+  await hook(dev, `tenant/${other}/unsize-one?k=k&v=two`);
+  const after = await versioned();
+  expect(after.value).toBe(b64('two'));
+  expect(after.version).not.toBe(before.version);
+  // The new version is stored, not made up again on every read.
+  expect(await versioned()).toEqual(after);
+  expect(
+    await probeIn(dev, other, {
+      op: 'putIf',
+      key: 'k',
+      value: b64('stale'),
+      version: before.version,
+    })
+  ).toEqual({ status: 'conflict' });
+  expect(
+    await probeIn(dev, other, {
+      op: 'putIf',
+      key: 'k',
+      value: b64('three'),
+      version: after.version,
+    })
+  ).toMatchObject({ status: 'written' });
+});
+
+// The tenant object named `tenant` as a Backend in this process: each call
+// is one request to its /__test/backend hook, so calls from racing writers
+// meet inside workerd as calls from separate Workers would. `domain` is what
+// the object itself reports, so the suite checks the real declaration.
+function hooked(
+  tenant: string,
+  domain: ConditionalWriteDomain
+): ConditionalStore {
+  const run = (body: Record<string, unknown>) => probeIn(dev, tenant, body);
+  const base64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
+  const getVersioned = async (
+    key: string
+  ): Promise<VersionedValue | undefined> => {
+    const out = (await run({ op: 'getVersioned', key })) as {
+      value: string;
+      version: string;
+    } | null;
+    return out === null
+      ? undefined
+      : {
+          bytes: new Uint8Array(Buffer.from(out.value, 'base64')),
+          version: out.version,
+        };
+  };
+  return {
+    conditionalWrites: domain,
+    getVersioned,
+    putIf: async (key, bytes, expected) => {
+      const out = (await run({
+        op: 'putIf',
+        key,
+        value: base64(bytes),
+        ...('absent' in expected
+          ? { absent: true }
+          : { version: expected.version }),
+      })) as PutIfResult | { thrown: 'unavailable'; message: string };
+      if ('thrown' in out) throw new BackendError(out.thrown, out.message);
+      return out;
+    },
+    put: async (key, bytes) => {
+      await run({ op: 'put', key, value: base64(bytes) });
+    },
+    putIfAbsent: async (key, bytes) =>
+      (await run({ op: 'putIfAbsent', key, value: base64(bytes) })) as boolean,
+    get: async (key) => (await getVersioned(key))?.bytes,
+    delete: async (key) => {
+      await run({ op: 'delete', key });
+    },
+    list: async (prefix) => (await run({ op: 'list', prefix })) as string[],
+    openScan: () => Promise.reject(new Error('the suite does not scan')),
+  };
+}
+
+// The shared conditional-write suite, against Durable Object SQLite and the
+// local R2. Each test gets a tenant object of its own.
+conditionalWriteConformance({
+  name: 'DurableBackend',
+  domain: 'shared',
+  hooks: ['restart', 'breakWrites'],
+  timeout: 120_000,
+  open: async () => {
+    const tenant = `t${crypto.randomUUID().slice(0, 8)}`;
+    const domain = (await probeIn(dev, tenant, {
+      op: 'conditionalWrites',
+    })) as ConditionalWriteDomain;
+    const backend = hooked(tenant, domain);
+    return {
+      backend,
+      peer: () => backend,
+      restart: async () => {
+        await evict(dev, tenant);
+        return backend;
+      },
+      breakWrites: async () => {
+        await probeIn(dev, tenant, { op: 'breakWrites', broken: true });
+        return async () => {
+          await probeIn(dev, tenant, { op: 'breakWrites', broken: false });
+        };
+      },
+    };
+  },
 });

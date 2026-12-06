@@ -98,10 +98,12 @@ These are lines of responsibility. They need not be separate deployments.
 
 `thaddeus workspace` opens a branch as a local copy-on-write working copy over
 one shared object store. The shipped server writes durable state through to its
-storage backend. Per-node caches and counters live in process memory, and the
-backend has no conditional-write contract yet, so this document makes no
-multi-node correctness claim.
-[THA-15](https://linear.app/thaddeus-run/issue/THA-15),
+storage backend. Per-node caches and counters live in process memory.
+[Backend conditional writes](backend-conditional-writes.md) defines the
+compare-and-swap contract
+([THA-15](https://linear.app/thaddeus-run/issue/THA-15)), but `FileBackend`
+keeps it only within one process and no caller uses it yet, so this document
+makes no multi-node correctness claim.
 [THA-69](https://linear.app/thaddeus-run/issue/THA-69) and
 [THA-68](https://linear.app/thaddeus-run/issue/THA-68) own that work.
 

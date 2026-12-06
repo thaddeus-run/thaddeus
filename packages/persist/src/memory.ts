@@ -1,24 +1,35 @@
 import {
   type Backend,
   type BackendScan,
+  type ConditionalBackend,
   type ConsumeNonceInput,
   type ConsumeNonceResult,
+  type ExpectedValue,
+  type PutIfResult,
   type ReplayNonceBackend,
   scanKeys,
+  type VersionedValue,
 } from '@thaddeus.run/store';
 
 import { consumeNonceState, type NonceExpiration } from './replay';
 
 // In-memory backend for fast, deterministic tests. Copies bytes in and out so a
-// caller cannot mutate stored blobs through a held reference.
-export class MemoryBackend implements Backend, ReplayNonceBackend {
-  readonly #map: Map<string, Uint8Array> = new Map();
+// caller cannot mutate stored blobs through a held reference. Every write gives
+// its key a new version from a counter, and no method awaits between reading
+// and writing the map, so each call is atomic within this instance.
+export class MemoryBackend
+  implements Backend, ConditionalBackend, ReplayNonceBackend
+{
+  readonly conditionalWrites = 'process' as const;
+  readonly #map: Map<string, { bytes: Uint8Array; version: string }> =
+    new Map();
   readonly #nonces = new Map<string, number>();
   readonly #nonceExpirations: NonceExpiration[] = [];
+  #writes = 0;
 
   /** Stores a defensive byte copy for a generic backend key. */
   async put(key: string, bytes: Uint8Array): Promise<void> {
-    this.#map.set(key, new Uint8Array(bytes));
+    this.#set(key, bytes);
   }
 
   /** Stores a generic key only when it is not already present. */
@@ -26,14 +37,45 @@ export class MemoryBackend implements Backend, ReplayNonceBackend {
     if (this.#map.has(key)) {
       return false;
     }
-    this.#map.set(key, new Uint8Array(bytes));
+    this.#set(key, bytes);
     return true;
+  }
+
+  /** Reads a defensive byte copy with the version of the write that made it. */
+  async getVersioned(key: string): Promise<VersionedValue | undefined> {
+    const entry = this.#map.get(key);
+    return entry === undefined
+      ? undefined
+      : { bytes: new Uint8Array(entry.bytes), version: entry.version };
+  }
+
+  /** Writes only when the key is absent or still holds the expected version. */
+  async putIf(
+    key: string,
+    bytes: Uint8Array,
+    expected: ExpectedValue
+  ): Promise<PutIfResult> {
+    const current = this.#map.get(key);
+    const matches =
+      'absent' in expected
+        ? current === undefined
+        : current?.version === expected.version;
+    if (!matches) return { status: 'conflict' };
+    return { status: 'written', version: this.#set(key, bytes) };
+  }
+
+  // Stores a copy under a version no earlier write of this instance had.
+  #set(key: string, bytes: Uint8Array): string {
+    this.#writes += 1;
+    const version = `m${this.#writes}`;
+    this.#map.set(key, { bytes: new Uint8Array(bytes), version });
+    return version;
   }
 
   /** Reads a defensive byte copy for a generic backend key when present. */
   async get(key: string): Promise<Uint8Array | undefined> {
-    const v = this.#map.get(key);
-    return v === undefined ? undefined : new Uint8Array(v);
+    const entry = this.#map.get(key);
+    return entry === undefined ? undefined : new Uint8Array(entry.bytes);
   }
 
   /** Opens a lazy scan over the map without copying the remaining keyspace. */

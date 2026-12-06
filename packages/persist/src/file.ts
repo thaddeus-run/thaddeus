@@ -1,10 +1,15 @@
 import {
   assertScanBudget,
   type Backend,
+  BackendError,
+  type ConditionalBackend,
   type ConsumeNonceInput,
   type ConsumeNonceResult,
+  type ExpectedValue,
   MAX_REPLAY_NONCE_CAPACITY,
+  type PutIfResult,
   type ReplayNonceBackend,
+  type VersionedValue,
 } from '@thaddeus.run/store';
 import type { BackendScan } from '@thaddeus.run/store';
 import { createHash } from 'node:crypto';
@@ -47,26 +52,36 @@ interface ReplayNonceIndex {
   readonly expirations: NonceExpiration[];
 }
 
-interface ReplayNonceCoordinator {
+// What every FileBackend over one root shares in this process: nonce
+// serialization and index, and one queue per key that orders that key's writes.
+interface RootCoordinator {
   readonly activeStagingFiles: Set<string>;
   index?: ReplayNonceIndex;
   queue: Promise<void>;
+  readonly keyQueues: Map<string, Promise<void>>;
 }
 
-const replayNonceCoordinators = new Map<string, ReplayNonceCoordinator>();
+const rootCoordinators = new Map<string, RootCoordinator>();
 
-/** Shares nonce serialization and indexes across FileBackend instances. */
-function replayNonceCoordinator(root: string): ReplayNonceCoordinator {
+/** Shares one coordinator across FileBackend instances over the same root. */
+function rootCoordinator(root: string): RootCoordinator {
   const key = resolve(root);
-  let coordinator = replayNonceCoordinators.get(key);
+  let coordinator = rootCoordinators.get(key);
   if (coordinator === undefined) {
     coordinator = {
       activeStagingFiles: new Set(),
       queue: Promise.resolve(),
+      keyQueues: new Map(),
     };
-    replayNonceCoordinators.set(key, coordinator);
+    rootCoordinators.set(key, coordinator);
   }
   return coordinator;
+}
+
+// A version is the SHA-256 of the stored bytes, so it survives a restart and
+// needs no extra file. Two writes of the same bytes share a version.
+function versionOf(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex');
 }
 
 // Codes for a transient lock on the rename destination (a virus scanner or the
@@ -106,40 +121,135 @@ async function renameWithRetry(from: string, to: string): Promise<void> {
 
 // Generic records use 256 hash shards. Legacy flat records remain readable;
 // overwrites migrate them lazily. Staging and nonce internals stay invisible.
-export class FileBackend implements Backend, ReplayNonceBackend {
+//
+// Conditional writes are atomic between FileBackend instances in one process:
+// every write to a key waits its turn in that key's queue. Another process
+// over the same root does not share the queue, so the domain is 'process'.
+export class FileBackend
+  implements Backend, ConditionalBackend, ReplayNonceBackend
+{
+  readonly conditionalWrites = 'process' as const;
   readonly #root: string;
-  readonly #nonceCoordinator: ReplayNonceCoordinator;
+  readonly #coordinator: RootCoordinator;
 
   get coordinationDomain(): object {
-    return this.#nonceCoordinator;
+    return this.#coordinator;
   }
 
   constructor(root: string) {
     this.#root = root;
-    this.#nonceCoordinator = replayNonceCoordinator(root);
+    this.#coordinator = rootCoordinator(root);
   }
 
   /** Atomically replaces the bytes stored for a generic backend key. */
   async put(key: string, bytes: Uint8Array): Promise<void> {
-    await mkdir(this.#root, { recursive: true });
-    const staging = join(this.#root, '.staging');
-    await mkdir(staging, { recursive: true });
-    const tmp = join(staging, `${process.pid}-${tmpSeq++}`);
-    try {
-      await mkdir(dirname(this.#path(key)), { recursive: true });
-      await writeFile(tmp, bytes);
-      await renameWithRetry(tmp, this.#path(key));
-      await this.#unlink(this.#legacyPath(key));
-    } finally {
-      await unlink(tmp).catch(() => {});
-    }
+    await this.#inTurn(key, async () => {
+      await mkdir(this.#root, { recursive: true });
+      const staging = join(this.#root, '.staging');
+      await mkdir(staging, { recursive: true });
+      const tmp = join(staging, `${process.pid}-${tmpSeq++}`);
+      try {
+        await mkdir(dirname(this.#path(key)), { recursive: true });
+        await writeFile(tmp, bytes);
+        await renameWithRetry(tmp, this.#path(key));
+        await this.#unlink(this.#legacyPath(key));
+      } finally {
+        await unlink(tmp).catch(() => {});
+      }
+    });
   }
 
   /**
    * Atomically creates a generic key without replacing an existing record.
-   * A hard link publishes the fully written staging file in one operation.
+   * A hard link publishes the fully written staging file in one operation,
+   * which also keeps creation atomic between processes.
    */
   async putIfAbsent(key: string, bytes: Uint8Array): Promise<boolean> {
+    return this.#inTurn(key, () => this.#create(key, bytes));
+  }
+
+  /** Reads a key's bytes with their SHA-256 as the version. */
+  async getVersioned(key: string): Promise<VersionedValue | undefined> {
+    const bytes = await this.get(key);
+    return bytes === undefined
+      ? undefined
+      : { bytes, version: versionOf(bytes) };
+  }
+
+  /**
+   * Writes only when the key is absent or still holds the bytes the expected
+   * version was read with. A failure before the new file is in place throws
+   * BackendError 'unavailable' and leaves the old value.
+   */
+  async putIf(
+    key: string,
+    bytes: Uint8Array,
+    expected: ExpectedValue
+  ): Promise<PutIfResult> {
+    return this.#inTurn(key, async () => {
+      if ('absent' in expected) {
+        let created: boolean;
+        try {
+          created = await this.#create(key, bytes);
+        } catch (error) {
+          throw unavailable(key, error);
+        }
+        return created
+          ? { status: 'written', version: versionOf(bytes) }
+          : { status: 'conflict' };
+      }
+      let current: Uint8Array | undefined;
+      try {
+        current = await this.get(key);
+      } catch (error) {
+        throw unavailable(key, error);
+      }
+      if (current === undefined || versionOf(current) !== expected.version) {
+        return { status: 'conflict' };
+      }
+      let published = false;
+      let tmp: string | undefined;
+      try {
+        await mkdir(this.#root, { recursive: true });
+        const staging = join(this.#root, '.staging');
+        await mkdir(staging, { recursive: true });
+        tmp = join(staging, `${process.pid}-${tmpSeq++}`);
+        await mkdir(dirname(this.#path(key)), { recursive: true });
+        await writeFile(tmp, bytes);
+        await renameWithRetry(tmp, this.#path(key));
+        published = true;
+        await this.#unlink(this.#legacyPath(key));
+      } catch (error) {
+        // After the rename the new value is in place, so a later failure
+        // leaves the outcome for the caller to read back.
+        throw published ? error : unavailable(key, error);
+      } finally {
+        if (tmp !== undefined) await unlink(tmp).catch(() => {});
+      }
+      return { status: 'written', version: versionOf(bytes) };
+    });
+  }
+
+  // Runs one write after every earlier write to the same key in this process
+  // has finished, so a conditional write's read and rename see no other
+  // write in between. Keys never wait on each other.
+  #inTurn<T>(key: string, write: () => Promise<T>): Promise<T> {
+    const queues = this.#coordinator.keyQueues;
+    const result = (queues.get(key) ?? Promise.resolve()).then(write, write);
+    const settled = result.then(
+      () => undefined,
+      () => undefined
+    );
+    queues.set(key, settled);
+    void settled.then(() => {
+      if (queues.get(key) === settled) queues.delete(key);
+    });
+    return result;
+  }
+
+  // Creates the record by hard-linking a fully written staging file into
+  // place; the link fails with EEXIST when the key already exists.
+  async #create(key: string, bytes: Uint8Array): Promise<boolean> {
     await mkdir(this.#root, { recursive: true });
     const staging = join(this.#root, '.staging');
     await mkdir(staging, { recursive: true });
@@ -277,9 +387,11 @@ export class FileBackend implements Backend, ReplayNonceBackend {
 
   /** Idempotently deletes a generic backend key. */
   async delete(key: string): Promise<void> {
-    // Remove legacy first so a interrupted delete cannot resurrect stale bytes.
-    await this.#unlink(this.#legacyPath(key));
-    await this.#unlink(this.#path(key));
+    await this.#inTurn(key, async () => {
+      // Remove legacy first so a interrupted delete cannot resurrect stale bytes.
+      await this.#unlink(this.#legacyPath(key));
+      await this.#unlink(this.#path(key));
+    });
   }
 
   async #unlink(path: string): Promise<void> {
@@ -305,10 +417,10 @@ export class FileBackend implements Backend, ReplayNonceBackend {
    * Distributed coordination remains deferred to P14.
    */
   consumeNonce(input: ConsumeNonceInput): Promise<ConsumeNonceResult> {
-    const consume = this.#nonceCoordinator.queue.then(() =>
+    const consume = this.#coordinator.queue.then(() =>
       this.#consumeNonce(input)
     );
-    this.#nonceCoordinator.queue = consume.then(
+    this.#coordinator.queue = consume.then(
       () => undefined,
       () => undefined
     );
@@ -334,7 +446,7 @@ export class FileBackend implements Backend, ReplayNonceBackend {
     } catch (error) {
       // The state machine mutates the cached index first. Rebuild from durable
       // records after any storage failure so memory never outruns persistence.
-      this.#nonceCoordinator.index = undefined;
+      this.#coordinator.index = undefined;
       throw error;
     }
   }
@@ -353,7 +465,7 @@ export class FileBackend implements Backend, ReplayNonceBackend {
       v: REPLAY_NONCE_RECORD_VERSION,
       expiresAt: expiration.expiresAt,
     };
-    this.#nonceCoordinator.activeStagingFiles.add(tmpName);
+    this.#coordinator.activeStagingFiles.add(tmpName);
     try {
       await writeFile(tmp, JSON.stringify(record));
       await link(tmp, join(nonceDir, expiration.key));
@@ -366,7 +478,7 @@ export class FileBackend implements Backend, ReplayNonceBackend {
         join(nonceDir, expiration.key),
         expiration.key
       );
-      this.#nonceCoordinator.index = undefined;
+      this.#coordinator.index = undefined;
       return {
         status: 'replayed',
         activeCount: consumed.activeCount,
@@ -374,7 +486,7 @@ export class FileBackend implements Backend, ReplayNonceBackend {
       };
     } finally {
       await unlink(tmp).catch(() => {});
-      this.#nonceCoordinator.activeStagingFiles.delete(tmpName);
+      this.#coordinator.activeStagingFiles.delete(tmpName);
     }
   }
 
@@ -383,8 +495,8 @@ export class FileBackend implements Backend, ReplayNonceBackend {
    * This fails before trusting an unbounded set of durable filenames.
    */
   async #nonceIndexForConsumption(): Promise<ReplayNonceIndex> {
-    if (this.#nonceCoordinator.index !== undefined) {
-      return this.#nonceCoordinator.index;
+    if (this.#coordinator.index !== undefined) {
+      return this.#coordinator.index;
     }
 
     const nonceDir = this.#nonceDirectory();
@@ -408,8 +520,8 @@ export class FileBackend implements Backend, ReplayNonceBackend {
       byKey.set(name, record.expiresAt);
       pushExpiration(expirations, { key: name, expiresAt: record.expiresAt });
     }
-    this.#nonceCoordinator.index = { byKey, expirations };
-    return this.#nonceCoordinator.index;
+    this.#coordinator.index = { byKey, expirations };
+    return this.#coordinator.index;
   }
 
   /** Removes abandoned temp records before rebuilding the durable index. */
@@ -419,7 +531,7 @@ export class FileBackend implements Backend, ReplayNonceBackend {
     const directory = await opendir(staging);
     for await (const entry of directory) {
       const name = String(entry.name);
-      if (this.#nonceCoordinator.activeStagingFiles.has(name)) continue;
+      if (this.#coordinator.activeStagingFiles.has(name)) continue;
       try {
         await unlink(join(staging, name));
       } catch (error) {
@@ -466,6 +578,14 @@ export class FileBackend implements Backend, ReplayNonceBackend {
     const shard = createHash('sha256').update(key).digest('hex').slice(0, 2);
     return join(this.#root, '.records-v1', shard, encodeKey(key));
   }
+}
+
+// Marks a conditional write that failed before it changed the key.
+function unavailable(key: string, cause: unknown): BackendError {
+  const reason = cause instanceof Error ? cause.message : String(cause);
+  return new BackendError('unavailable', `could not write ${key}: ${reason}`, {
+    cause,
+  });
 }
 
 // Encode an arbitrary key into one safe, flat filename. Uses encodeURIComponent

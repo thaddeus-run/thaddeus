@@ -1,15 +1,22 @@
 export type {
   Backend,
   BackendScan,
+  ConditionalBackend,
+  ConditionalWriteDomain,
   ConsumeNonceInput,
   ConsumeNonceResult,
+  ExpectedValue,
+  PutIfResult,
   ReplayNonceBackend,
+  VersionedValue,
 } from './backend';
 export {
   assertScanBudget,
+  BackendError,
   decodeRecord,
   DEFAULT_REPLAY_NONCE_CAPACITY,
   encodeRecord,
+  hasConditionalWrites,
   MAX_REPLAY_NONCE_CAPACITY,
   scanKeys,
 } from './backend';

@@ -28,6 +28,16 @@ hard-linked into place before the signed request may mutate application state;
 expired records are removed from the min-heap only after their exact expiry
 boundary.
 
-> **Status: spike.** `FileBackend` coordinates replay consumption in one server
-> process. Cross-node linearizability, SQLite/S3 CAS, conformance, and migration
-> remain deferred to P14.
+Both backends also implement `ConditionalBackend`: `getVersioned` reads a value
+with its version, and `putIf` writes only when the key is still absent or still
+has the version the caller read. `MemoryBackend` gives every write a new
+version. `FileBackend` uses the SHA-256 of the bytes and orders the writes to
+each key through a queue shared by every `FileBackend` over the same root in one
+process. Both declare `conditionalWrites: 'process'`.
+[docs/backend-conditional-writes.md](../../docs/backend-conditional-writes.md)
+is the contract, and `test/conformance.ts` is the shared suite every backend
+runs.
+
+> **Status: spike.** `FileBackend` coordinates replay consumption and
+> conditional writes in one server process. Cross-node linearizability and the
+> SQLite and S3 backends remain deferred to P14.
