@@ -205,6 +205,33 @@ describe('in a browser', () => {
     }
     expect(saved).toEqual(['docs/release notes.md', 'src/**']);
   }, 120_000);
+  test('a grant unticked and ticked again shows each of its fields once', async () => {
+    await open(alice, `/${org}/settings/members`);
+    const row = await member(alice, 'bob@hub.test');
+    const read = row.locator('label.chip', { hasText: /^read$/ }).first();
+    const fields = () =>
+      row
+        .locator('textarea')
+        .evaluateAll((all) =>
+          all.map(
+            (t) =>
+              `${t.getAttribute('aria-label')}${(t as HTMLTextAreaElement).disabled ? ', off' : ''}`
+          )
+        );
+    // Nothing here is saved. The page makes both fields new each time the
+    // grant goes or comes back, and an old one must not stay beside the new.
+    await read.click();
+    expect(await fields()).toEqual([
+      'paths in app, off',
+      'paths left out in app, off',
+    ]);
+    await read.click();
+    expect(await fields()).toEqual(['paths in app', 'paths left out in app']);
+    expect(await row.getByLabel('paths in app').inputValue()).toBe('**');
+    await read.click();
+    await read.click();
+    expect(await fields()).toEqual(['paths in app', 'paths left out in app']);
+  }, 120_000);
 
   test('a file that failed to load does not hide the next one', async () => {
     // The page reads the file at the version it shows, so the address ends

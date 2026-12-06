@@ -96,10 +96,15 @@ export function AppFrame(props: {
   const close = (): void => setDrawer(false);
   const menu = useRef<HTMLButtonElement>(null);
   const shut = useRef<HTMLButtonElement>(null);
+  const rail = useRef<HTMLDivElement>(null);
   const repositories = useRef<HTMLDivElement>(null);
   // The drawer closes once a place in it was chosen (each link also closes
   // it, for the place the reader is already on), and on Escape. While it is
-  // open the keyboard is in it, and goes back to the button that opened it.
+  // open the keyboard is in it and stays in it: Tab past its last stop comes
+  // round to its first, and Shift+Tab before the first to the last. The page
+  // under it is inert, so the next stop would otherwise be the veil or the
+  // browser's own bars. Closing it gives the keyboard back to the button
+  // that opened it.
   useEffect(() => setDrawer(false), [path]);
   useEffect(() => {
     if (!drawer) return;
@@ -107,6 +112,21 @@ export function AppFrame(props: {
     shut.current?.focus();
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') setDrawer(false);
+      if (e.key !== 'Tab' || rail.current === null) return;
+      const stops = [
+        ...rail.current.querySelectorAll<HTMLElement>(
+          'a[href], button:not(:disabled)'
+        ),
+      ].filter((el) => el.getClientRects().length > 0);
+      const first = stops[0];
+      const last = stops.at(-1);
+      if (first === undefined || last === undefined) return;
+      const at = document.activeElement;
+      const outside = !rail.current.contains(at);
+      if (e.shiftKey ? at === first || outside : at === last || outside) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      }
     };
     // Past this width the rail is always there and nothing shows the
     // drawer as open, so it must not keep the page out of reach.
@@ -154,12 +174,15 @@ export function AppFrame(props: {
           type="button"
           className="rail-veil"
           aria-label="Close the menu"
+          // For the pointer: the keyboard closes the drawer with Escape or
+          // the button inside it, and does not stop here.
+          tabIndex={-1}
           onClick={close}
         />
       )}
       {/* Not an <aside>: the pages' own trees are the asides, and the rail
           is navigation, which its <nav>s say. */}
-      <div className="rail" data-open={drawer ? '' : undefined}>
+      <div ref={rail} className="rail" data-open={drawer ? '' : undefined}>
         <div className="flex items-center justify-between pr-1 pb-3 pl-2.5">
           <Link
             to={me === null ? '/sign-in' : '/'}

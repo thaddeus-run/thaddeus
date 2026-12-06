@@ -446,9 +446,10 @@ function MemberGrants(props: {
                       knows. Unticking a grant's last scope drops the grant,
                       and ticking one again makes a new grant over
                       everything; the key makes the fields new then too, so
-                      they show what Save will send. */}
+                      they show what Save will send. The two are siblings,
+                      so each needs keys of its own. */}
                   <textarea
-                    key={grant === undefined ? 'none' : 'paths'}
+                    key={grant === undefined ? 'no-paths' : 'paths'}
                     aria-label={`paths in ${repo}`}
                     disabled={grant === undefined}
                     rows={Math.max(1, grant?.paths.length ?? 1)}
@@ -457,7 +458,7 @@ function MemberGrants(props: {
                     className="input"
                   />
                   <textarea
-                    key={grant === undefined ? 'none' : 'except'}
+                    key={grant === undefined ? 'no-except' : 'except'}
                     aria-label={`paths left out in ${repo}`}
                     title="Paths this member may not use, one per line: a file, or a folder as dir/**"
                     placeholder="nothing"

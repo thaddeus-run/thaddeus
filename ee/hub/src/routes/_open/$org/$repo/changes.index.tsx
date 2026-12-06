@@ -130,11 +130,25 @@ const byVersion = (briefs: readonly Brief[]): ReadonlyMap<number, Brief> =>
 // One request for lines at a time, in the order the reader reached them. A
 // fast scroll down a long list then waits its turn, where it would
 // otherwise open a request, and a database connection behind it, for every
-// batch it passed.
-let turn: Promise<unknown> = Promise.resolve();
+// batch it passed. The line is shared by every list the reader opens, so a
+// request holds its place for HOLD_MS at most: one that never ends, from a
+// page the reader has left, must not keep every later batch from asking.
+// Whoever asked still gets its answer whenever that comes.
+const HOLD_MS = 15_000;
+let turn: Promise<void> = Promise.resolve();
 function inTurn<T>(job: () => Promise<T>): Promise<T> {
-  const mine = turn.then(job, job);
-  turn = mine.catch(() => undefined);
+  const mine = turn.then(job);
+  const ended = mine.then(
+    () => undefined,
+    () => undefined
+  );
+  turn = turn.then(() => {
+    let late: ReturnType<typeof setTimeout> | undefined;
+    const held = new Promise<void>((pass) => {
+      late = setTimeout(pass, HOLD_MS);
+    });
+    return Promise.race([ended.finally(() => clearTimeout(late)), held]);
+  });
   return mine;
 }
 

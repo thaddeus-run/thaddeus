@@ -16,9 +16,11 @@ export const themeInit = `(function(){var t=null;try{t=localStorage.getItem('${K
 const system = (): Theme =>
   window.matchMedia(DARK).matches ? 'dark' : 'light';
 
-// A choice made in a browser that keeps nothing for the page. It holds
-// until the page is left, so the system changing its colours meanwhile does
-// not undo what the reader picked.
+// A choice of the colours the system does not show, made in a browser that
+// keeps nothing for the page. It holds until the page is left, so the system
+// changing its colours meanwhile does not undo what the reader picked.
+// Choosing the system's own colours is no choice here either (see setTheme):
+// it clears this, and the hub follows the system again.
 let unkept: Theme | null = null;
 
 // What the reader chose here, or null while they follow the system.

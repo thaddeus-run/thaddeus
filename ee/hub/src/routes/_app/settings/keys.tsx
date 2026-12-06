@@ -28,7 +28,16 @@ function Keys(): ReactNode {
     try {
       const res = await fetch(`/api/keys/${encodeURIComponent(did)}/remove`, {
         method: 'POST',
-      });
+      }).catch(() => null);
+      // No answer says nothing about the key: the hub may have removed it
+      // and only the answer was lost. The page cannot tell, so it sends the
+      // reader to look.
+      if (res === null) {
+        setRefused(
+          'The hub did not answer, so the key may or may not be removed. Reload this page to see.'
+        );
+        return;
+      }
       // The dialog says the key is taken back at once, so it closes only
       // when the hub says it was.
       if (!res.ok) {
@@ -38,10 +47,10 @@ function Keys(): ReactNode {
         setRefused(body.message ?? `The hub refused (${res.status}).`);
         return;
       }
-      await router.invalidate();
+      // The key is removed from here on. If the list cannot be read again,
+      // that is the list's own failure and not the removal's.
+      await router.invalidate().catch(() => undefined);
       setAsking((now) => (now?.did === did ? null : now));
-    } catch {
-      setRefused('The hub could not be reached. The key is still linked.');
     } finally {
       setRemoving(false);
     }
