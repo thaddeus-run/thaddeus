@@ -1,10 +1,15 @@
 import { validateConsumeNonceInput } from '@thaddeus.run/persist';
-import type {
-  Backend,
-  BackendScan,
-  ConsumeNonceInput,
-  ConsumeNonceResult,
-  ReplayNonceBackend,
+import {
+  type Backend,
+  BackendError,
+  type BackendScan,
+  type ConditionalBackend,
+  type ConsumeNonceInput,
+  type ConsumeNonceResult,
+  type ExpectedValue,
+  type PutIfResult,
+  type ReplayNonceBackend,
+  type VersionedValue,
 } from '@thaddeus.run/store';
 
 // Values up to this size live in the object's SQLite row. Larger ones, which
@@ -17,6 +22,9 @@ interface Row extends Record<string, SqlStorageValue> {
   // The byte length of the stored value, wherever it lives; null on a row
   // written before the storage count existed.
   n: number | null;
+  // The row's version for conditional writes, new on every write; null on a
+  // row written by a Worker from before versions (see #versioned).
+  t: string | null;
 }
 
 /**
@@ -89,11 +97,15 @@ export function scopeOf(key: string): string {
  *
  * Every SQL statement is synchronous, and a Durable Object runs one call at a
  * time between awaits, so a read followed by a write without an await between
- * them cannot interleave with another call. That is what makes putIfAbsent
- * and consumeNonce atomic.
+ * them cannot interleave with another call. That is what makes putIfAbsent,
+ * putIf and consumeNonce atomic. Every Worker on every node reaches the same
+ * object, so conditional writes are atomic between all of them: 'shared'.
  */
-export class DurableBackend implements Backend, ReplayNonceBackend {
+export class DurableBackend
+  implements Backend, ConditionalBackend, ReplayNonceBackend
+{
   readonly coordinationDomain: object = {};
+  readonly conditionalWrites = 'shared' as const;
   readonly #storage: DurableObjectStorage;
   readonly #sql: SqlStorage;
   readonly #bucket: R2Bucket;
@@ -104,6 +116,9 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
   // Whether this instance has made sure the kv_r2 index exists (see
   // checkBucket).
   #r2Index = false;
+  // Test hook: while true, putIf fails after its upload to R2 and before its
+  // row changes, as a crash between the two would (see testBreakWrites).
+  #brokenWrites = false;
 
   constructor(storage: DurableObjectStorage, bucket: R2Bucket, tenant: string) {
     this.#storage = storage;
@@ -130,6 +145,11 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
       .map((c) => c.name);
     if (!columns.includes('n')) {
       this.#sql.exec('ALTER TABLE kv ADD COLUMN n INTEGER');
+    }
+    // kv.t is the version a conditional write names. Rows from before it
+    // get one the first time getVersioned reads them.
+    if (!columns.includes('t')) {
+      this.#sql.exec('ALTER TABLE kv ADD COLUMN t TEXT');
     }
     // usage holds the totals per scope (see scopeOf). usage_meta holds
     // markers about them: `sized` once every row is counted, `cursor`, the
@@ -172,11 +192,12 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
     const before = this.#storage.transactionSync(() => {
       const old = this.#row(key);
       this.#sql.exec(
-        'INSERT OR REPLACE INTO kv (k, v, r2, n) VALUES (?, ?, ?, ?)',
+        'INSERT OR REPLACE INTO kv (k, v, r2, n, t) VALUES (?, ?, ?, ?, ?)',
         key,
         r2 === null ? copy(bytes) : null,
         r2,
-        bytes.byteLength
+        bytes.byteLength,
+        crypto.randomUUID()
       );
       this.#add(
         key,
@@ -192,11 +213,12 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
     const r2 = await this.#stage(bytes);
     const created = this.#storage.transactionSync(() => {
       const cursor = this.#sql.exec(
-        'INSERT OR IGNORE INTO kv (k, v, r2, n) VALUES (?, ?, ?, ?)',
+        'INSERT OR IGNORE INTO kv (k, v, r2, n, t) VALUES (?, ?, ?, ?, ?)',
         key,
         r2 === null ? copy(bytes) : null,
         r2,
-        bytes.byteLength
+        bytes.byteLength,
+        crypto.randomUUID()
       );
       if (cursor.rowsWritten === 0) return false;
       this.#add(key, bytes.byteLength, 1);
@@ -204,6 +226,105 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
     });
     if (!created && r2 !== null) await this.#bucket.delete(r2);
     return created;
+  }
+
+  /**
+   * Writes only when the key is absent or its row still has the expected
+   * version. The check and the write run in one synchronous transaction, so
+   * no other call comes between them. A large value goes to R2 first, as in
+   * put; a failure before the row changes throws BackendError 'unavailable'
+   * and removes that upload.
+   */
+  async putIf(
+    key: string,
+    bytes: Uint8Array,
+    expected: ExpectedValue
+  ): Promise<PutIfResult> {
+    let r2: string | null;
+    try {
+      r2 = await this.#stage(bytes);
+    } catch (error) {
+      throw unavailable(key, error);
+    }
+    let outcome: { version: string; old: Row | undefined } | undefined;
+    try {
+      if (this.#brokenWrites) throw new Error('writes are broken by a test');
+      outcome = this.#storage.transactionSync(() => {
+        const old = this.#row(key);
+        const matches =
+          'absent' in expected
+            ? old === undefined
+            : old !== undefined && old.t === expected.version;
+        if (!matches) return undefined;
+        const version = crypto.randomUUID();
+        this.#sql.exec(
+          'INSERT OR REPLACE INTO kv (k, v, r2, n, t) VALUES (?, ?, ?, ?, ?)',
+          key,
+          r2 === null ? copy(bytes) : null,
+          r2,
+          bytes.byteLength,
+          version
+        );
+        this.#add(
+          key,
+          bytes.byteLength - (old?.n ?? 0),
+          old === undefined ? 1 : 0
+        );
+        return { version, old };
+      });
+    } catch (error) {
+      if (r2 !== null) await this.#bucket.delete(r2).catch(() => {});
+      throw unavailable(key, error);
+    }
+    if (outcome === undefined) {
+      if (r2 !== null) await this.#bucket.delete(r2);
+      return { status: 'conflict' };
+    }
+    if (outcome.old?.r2 != null) await this.#bucket.delete(outcome.old.r2);
+    return { status: 'written', version: outcome.version };
+  }
+
+  /** Reads a key's bytes with its row's version. */
+  async getVersioned(key: string): Promise<VersionedValue | undefined> {
+    this.#reads?.push(key);
+    // As in get: a put can delete the R2 object between the row and the
+    // fetch, so a missing object means "read the row again".
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const row = this.#versioned(key);
+      if (row === undefined) return undefined;
+      if (row.r2 === null) {
+        const bytes = row.v === null ? new Uint8Array() : new Uint8Array(row.v);
+        return { bytes, version: row.version };
+      }
+      const object = await this.#bucket.get(row.r2);
+      if (object !== null) {
+        const bytes = new Uint8Array(await object.arrayBuffer());
+        return { bytes, version: row.version };
+      }
+    }
+    throw new Error(`the stored object for ${key} keeps disappearing`);
+  }
+
+  /**
+   * Test hook: while `broken`, every putIf uploads a large value to R2 and
+   * then fails before its row changes.
+   */
+  testBreakWrites(broken: boolean): void {
+    this.#brokenWrites = broken;
+  }
+
+  // The row of `key` with its version. A row with none was written by a
+  // Worker from before versions, after a rollback; it gets a new one here,
+  // so a version read before that write can no longer match.
+  #versioned(key: string): (Row & { version: string }) | undefined {
+    return this.#storage.transactionSync(() => {
+      const row = this.#row(key);
+      if (row === undefined) return undefined;
+      if (row.t !== null) return { ...row, version: row.t };
+      const version = crypto.randomUUID();
+      this.#sql.exec('UPDATE kv SET t = ? WHERE k = ?', version, key);
+      return { ...row, version };
+    });
   }
 
   async get(key: string): Promise<Uint8Array | undefined> {
@@ -582,7 +703,7 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
 
   #row(key: string): Row | undefined {
     return this.#sql
-      .exec<Row>('SELECT v, r2, n FROM kv WHERE k = ?', key)
+      .exec<Row>('SELECT v, r2, n, t FROM kv WHERE k = ?', key)
       .toArray()[0];
   }
 
@@ -655,6 +776,14 @@ export class DurableBackend implements Backend, ReplayNonceBackend {
     await this.#bucket.put(objectKey, bytes);
     return objectKey;
   }
+}
+
+// Marks a conditional write that failed before it changed the key.
+function unavailable(key: string, cause: unknown): BackendError {
+  const reason = cause instanceof Error ? cause.message : String(cause);
+  return new BackendError('unavailable', `could not write ${key}: ${reason}`, {
+    cause,
+  });
 }
 
 function copy(bytes: Uint8Array): ArrayBuffer {

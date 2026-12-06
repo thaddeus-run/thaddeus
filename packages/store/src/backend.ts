@@ -28,6 +28,77 @@ export interface Backend {
   delete(key: string): Promise<void>;
 }
 
+// Conditional writes are compare-and-swap on one key: read a value with its
+// version, then replace it only if nothing changed it in between. Records that
+// more than one writer updates need this, because `put` lets the last writer
+// win. docs/backend-conditional-writes.md is the full contract: linearization,
+// versions, stale writers, idempotency, errors and operations.
+export interface ConditionalBackend {
+  /**
+   * Who conditional writes are atomic between. 'process': callers in one
+   * process only, so two server processes over one store can still race.
+   * 'shared': every caller of the store, on any node.
+   */
+  readonly conditionalWrites: ConditionalWriteDomain;
+  /** Reads a key's bytes with the version a conditional write names. */
+  getVersioned(key: string): Promise<VersionedValue | undefined>;
+  /**
+   * Writes `bytes` only when the key still matches `expected`: absent, or
+   * holding the value that `expected.version` was read with. A mismatch is a
+   * `conflict` result, not an error, and leaves the key untouched.
+   */
+  putIf(
+    key: string,
+    bytes: Uint8Array,
+    expected: ExpectedValue
+  ): Promise<PutIfResult>;
+}
+
+export type ConditionalWriteDomain = 'process' | 'shared';
+
+export interface VersionedValue {
+  readonly bytes: Uint8Array;
+  // Opaque. Compare versions only for equality, and only from one backend.
+  readonly version: string;
+}
+
+export type ExpectedValue =
+  | { readonly absent: true }
+  | { readonly version: string };
+
+export type PutIfResult =
+  | { readonly status: 'written'; readonly version: string }
+  | { readonly status: 'conflict' };
+
+/** Whether a backend offers conditional writes (`getVersioned` and `putIf`). */
+export function hasConditionalWrites<B extends Backend>(
+  backend: B
+): backend is B & ConditionalBackend {
+  const candidate = backend as Partial<ConditionalBackend>;
+  return (
+    (candidate.conditionalWrites === 'process' ||
+      candidate.conditionalWrites === 'shared') &&
+    typeof candidate.getVersioned === 'function' &&
+    typeof candidate.putIf === 'function'
+  );
+}
+
+/**
+ * A backend call that failed before it changed anything. `unavailable` means
+ * the store could not do the work right now (a full disk, a failed upload)
+ * and the same call may succeed later. Any other error from a write leaves
+ * its outcome unknown: the write may have happened, so read before retrying.
+ */
+export class BackendError extends Error {
+  readonly code: 'unavailable';
+
+  constructor(code: 'unavailable', message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'BackendError';
+    this.code = code;
+  }
+}
+
 /** Rejects scanner work budgets that cannot be enforced safely. */
 export function assertScanBudget(maxEntries: number): void {
   if (!Number.isSafeInteger(maxEntries) || maxEntries <= 0) {

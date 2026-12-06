@@ -42,7 +42,7 @@ import {
   type VersionWhy,
   wholeFilePatch,
 } from '@thaddeus.run/migrate';
-import { decodeRecord } from '@thaddeus.run/store';
+import { BackendError, decodeRecord } from '@thaddeus.run/store';
 import { DurableObject } from 'cloudflare:workers';
 
 import type { HubEnv } from '../env';
@@ -76,10 +76,17 @@ import {
 // as base64, or as `fill` to have the object generate `size` bytes itself so
 // a test can store a large value without sending it. `watchReads` starts
 // noting the key of every read, and `reads` answers those keys and stops.
+// `putIf` writes when the key is `absent` or still has `version`, and
+// answers a BackendError as data, since the hook would drop its code.
+// `breakWrites` makes putIf fail partway while `broken` is true.
 export interface BackendProbe {
   readonly op:
     | 'put'
     | 'putIfAbsent'
+    | 'putIf'
+    | 'getVersioned'
+    | 'conditionalWrites'
+    | 'breakWrites'
     | 'get'
     | 'list'
     | 'delete'
@@ -96,6 +103,9 @@ export interface BackendProbe {
   readonly fill?: { readonly size: number; readonly seed: number };
   readonly prefix?: string;
   readonly count?: number;
+  readonly version?: string;
+  readonly absent?: boolean;
+  readonly broken?: boolean;
   // For `find`: byte strings, as base64, to look for in everything stored.
   readonly needles?: readonly string[];
   readonly nonce?: {
@@ -1041,6 +1051,34 @@ export class TenantObject extends DurableObject<HubEnv> {
         return null;
       case 'putIfAbsent':
         return b.putIfAbsent(key, bytes());
+      case 'putIf':
+        try {
+          return await b.putIf(
+            key,
+            bytes(),
+            probe.absent === true
+              ? { absent: true }
+              : { version: probe.version ?? '' }
+          );
+        } catch (error) {
+          if (error instanceof BackendError) {
+            return { thrown: error.code, message: error.message };
+          }
+          throw error;
+        }
+      case 'getVersioned': {
+        const versioned = await b.getVersioned(key);
+        if (versioned === undefined) return null;
+        return {
+          value: toBase64(versioned.bytes),
+          version: versioned.version,
+        };
+      }
+      case 'conditionalWrites':
+        return b.conditionalWrites;
+      case 'breakWrites':
+        b.testBreakWrites(probe.broken === true);
+        return null;
       case 'racePutIfAbsent': {
         const results = await Promise.all(
           Array.from({ length: probe.count ?? 2 }, (_, i) =>
@@ -1623,6 +1661,16 @@ function evidenceOf(body: Uint8Array): EvidenceRecord[] {
   });
   end();
   return records as EvidenceRecord[];
+}
+
+// Base64 of a value of any size. The bytes go to String.fromCharCode in
+// slices, since one call with every byte as an argument overflows the stack.
+function toBase64(bytes: Uint8Array): string {
+  let text = '';
+  for (let i = 0; i < bytes.length; i += 8192) {
+    text += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(text);
 }
 
 // Deterministic test bytes, so the test can hash the same content itself.
