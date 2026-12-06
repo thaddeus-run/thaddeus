@@ -127,6 +127,37 @@ describe('S3Backend options', () => {
     expect(make({ requestTimeoutMs: 0 })).toThrow(RangeError);
   });
 
+  test('a bucket name with a dot goes in the path on AWS', async () => {
+    const urls: string[] = [];
+    await new S3Backend({
+      bucket: 'logs.example',
+      region: 'us-east-1',
+      credentials,
+      fetch: async (request) => {
+        urls.push(request.url);
+        return s3Error(404, 'NoSuchKey');
+      },
+    }).get('k');
+    expect(urls).toEqual([
+      'https://s3.us-east-1.amazonaws.com/logs.example/kv/k',
+    ]);
+  });
+
+  test('a prefix too long to hold a nonce key is refused', () => {
+    const prefix = `${'p'.repeat(953)}/`;
+    expect(
+      () => new S3Backend({ bucket: 'good-bucket', prefix, credentials })
+    ).not.toThrow();
+    expect(
+      () =>
+        new S3Backend({
+          bucket: 'good-bucket',
+          prefix: `p${prefix}`,
+          credentials,
+        })
+    ).toThrow(TypeError);
+  });
+
   test('a prefix without a trailing slash gets one, so `a` never sees `ab/`', () => {
     const backend = new S3Backend({
       bucket: 'good-bucket',
@@ -276,6 +307,16 @@ describe('S3Backend responses', () => {
       expect(error).toBeInstanceOf(Error);
       expect(error).not.toBeInstanceOf(BackendError);
     }
+  });
+
+  test('a list response cut off before its end is an error, not a last page', async () => {
+    const { backend } = fake(
+      () =>
+        new Response(
+          `<ListBucketResult><Contents><Key>p/kv/${encodeS3Key('a')}</Key></Contents>`
+        )
+    );
+    expect(await rejection(backend.list(''))).toBeInstanceOf(Error);
   });
 
   test('temporary credentials are loaded again before they expire', async () => {
@@ -478,6 +519,21 @@ if (config === undefined) {
       expect(await backend.list('')).toHaveLength(8);
     });
 
+    test("a store nested under another store's nonce path does not break it", async () => {
+      await ready(config);
+      const parent = freshPrefix('nested');
+      await s3Backend(config, `${parent}nonce/blue/`).put('k', enc('v'));
+      const input = {
+        key: 'e'.repeat(64),
+        now: 1_000,
+        expiresAt: 2_000,
+        capacity: 10,
+      };
+      expect((await s3Backend(config, parent).consumeNonce(input)).status).toBe(
+        'consumed'
+      );
+    });
+
     test('a nonce consumed by one process is a replay for the next', async () => {
       await ready(config);
       const prefix = freshPrefix('nonce');
@@ -492,7 +548,9 @@ if (config === undefined) {
       // A different endpoint spelling shares no in-process index, as another
       // process would not, so only the bucket can refuse the second use.
       const other = s3Backend(config, prefix, {
-        endpoint: config.endpoint.replace('127.0.0.1', 'localhost'),
+        endpoint: config.endpoint.includes('127.0.0.1')
+          ? config.endpoint.replace('127.0.0.1', 'localhost')
+          : config.endpoint.replace('localhost', '127.0.0.1'),
       });
       expect((await other.consumeNonce(input)).status).toBe('replayed');
       // Past its expiry the nonce is cleaned from the bucket.

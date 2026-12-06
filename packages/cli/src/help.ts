@@ -472,7 +472,7 @@ thaddeus policy clear [--json]
   record back from both and compare. Moves a server from a data directory to a
   bucket, or back. Stop the server first: a record that changes during the
   copy fails it. The destination must be empty. Replay nonces are not copied,
-  so start the server on the copy no sooner than its request skew window
-  (default 5 minutes) after you stopped it. The --s3-* flags and credentials
+  so start the server on the copy no sooner than twice its request skew
+  window (10 minutes by default) after you stopped it. The --s3-* flags and credentials
   work as for serve. See docs/s3-backend.md.`,
 };

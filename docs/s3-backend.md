@@ -17,12 +17,12 @@ AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... \
   thaddeus serve --s3 s3://my-bucket/thaddeus/ --s3-region eu-central-1
 ```
 
-| Flag              | Meaning                                                                                                          |
-| ----------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `--s3 URL`        | `s3://bucket/prefix`. The prefix may be empty. Cannot be combined with `--data`                                  |
-| `--s3-endpoint`   | A store other than AWS, such as `http://127.0.0.1:9000` or `https://<account>.r2.cloudflarestorage.com`          |
-| `--s3-region`     | Signing region. Default `AWS_REGION`, then `AWS_DEFAULT_REGION`, then `us-east-1`. R2 takes `auto`               |
-| `--s3-path-style` | Put the bucket in the URL path. On by default with `--s3-endpoint`, off for AWS, which uses `bucket.s3.<region>` |
+| Flag              | Meaning                                                                                                                                 |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `--s3 URL`        | `s3://bucket/prefix`. The prefix may be empty. Cannot be combined with `--data`                                                         |
+| `--s3-endpoint`   | A store other than AWS, such as `http://127.0.0.1:9000` or `https://<account>.r2.cloudflarestorage.com`                                 |
+| `--s3-region`     | Signing region. Default `AWS_REGION`, then `AWS_DEFAULT_REGION`, then `us-east-1`. R2 takes `auto`                                      |
+| `--s3-path-style` | Put the bucket in the URL path. On by default with `--s3-endpoint` or a bucket name with a dot. Otherwise AWS uses `bucket.s3.<region>` |
 
 `--s3-endpoint` falls back to `AWS_ENDPOINT_URL_S3`, then `AWS_ENDPOINT_URL`.
 Credentials come from the standard AWS chain: `AWS_ACCESS_KEY_ID` and
@@ -52,7 +52,8 @@ that is THA-67, THA-68 and THA-69. Nothing detects a second server, so this rule
 is the operator's to keep.
 
 Several servers can share a bucket under different prefixes. Prefixes end in
-`/`, so `s3://b/team` and `s3://b/team2` never see each other's keys.
+`/`, so `s3://b/team` and `s3://b/team2` never see each other's keys. A prefix
+must leave room for a 64-character nonce key, so it can be at most 954 bytes.
 
 ## Layout
 
@@ -132,11 +133,14 @@ conditional write after a `500` could report a conflict for a write that landed.
 
 ### Replay nonces
 
-`consumeNonce` creates `<prefix>nonce/<key>` with `If-None-Match: *`, so one
-nonce is consumed once across every process on the prefix. The capacity bound
-and the cleanup of expired nonces use an index held in the server process, as
-`FileBackend`'s does. After a restart, the first signed request lists `nonce/`
-and reads each record, 16 at a time.
+`consumeNonce` creates `<prefix>nonce/<key>` with `If-None-Match: *`, so two
+processes that both see a nonce as new cannot both consume it. The capacity
+bound and the cleanup of expired nonces use an index held in the server process,
+as `FileBackend`'s does. Cleanup deletes expired records without a condition, so
+with two processes on one prefix one could delete a record the other just wrote.
+That is one more reason the server stays one per prefix. After a restart, the
+first signed request lists `nonce/` and reads each record, 16 at a time. A store
+nested under `nonce/` is skipped, not read as a malformed record.
 
 ## Conformance and the scenarios this issue asked for
 
@@ -219,9 +223,11 @@ the work.
 1. Stop the server.
 2. `thaddeus store-copy --from /data --to s3://bucket/prefix/`. It prints
    `copied N keys (B bytes) ... and read every key back from both to compare`.
-3. Wait until the request skew window has passed since the server stopped
-   (`--request-skew-ms`, default 5 minutes). Replay nonces are not copied, and
-   after that window every request signed before the stop is too old anyway.
+3. Wait twice the request skew window after the server stopped
+   (`--request-skew-ms`, so 10 minutes by default). Replay nonces are not
+   copied. The server accepts a timestamp up to one window ahead of its clock,
+   so a request accepted just before the stop stays valid for up to two windows.
+   After that, every request signed before the stop is too old.
 4. Start `thaddeus serve --s3 s3://bucket/prefix/`.
 5. Clone a repository as a user and compare `thaddeus log` with a checkout from
    before the move.
@@ -235,10 +241,13 @@ If nothing was written on the bucket, stop the server and start it on the old
 
 If users wrote to the bucket, copy those writes back: stop the server,
 `thaddeus store-copy --from s3://bucket/prefix/ --to /data-new` into an empty
-directory, wait out the skew window, and serve from `/data-new`. Starting on the
-old `/data` instead loses those writes, and clients notice: a checkout that saw
-a newer head refuses the older one with
-`rollback: remote head chain is older than the local pin`.
+directory, wait twice the skew window, and serve from `/data-new`. A directory
+holds a key as a file name of at most 255 bytes, while a bucket takes up to
+1,024. A key the directory cannot hold, such as one under a repository named
+with 29 or more CJK characters, stops the copy with an error. Such a store can
+only roll back to another bucket prefix. Starting on the old `/data` instead
+loses those writes, and clients notice: a checkout that saw a newer head refuses
+the older one with `rollback: remote head chain is older than the local pin`.
 
 Both directions were run on 2026-12-06: bucket to directory, serve and clone,
 directory to a new bucket prefix, serve, clone and push. Each copy moved 31 keys
@@ -253,8 +262,11 @@ after another.
 For a consistent backup, stop the server and copy the prefix, with
 `thaddeus store-copy` into an empty directory or prefix, or with the store's own
 tools (`aws s3 sync`, `mc mirror`, `rclone`). Object keys are the encoded keys
-described above, so a byte-for-byte copy of `<prefix>` is a valid store. To
-restore, copy into an empty prefix and point the server there.
+described above, so a byte-for-byte copy of `<prefix>` is a valid store, replay
+nonces included. To restore, copy into an empty prefix and point the server
+there. A backup made with `thaddeus store-copy` has no nonces, so start the
+restored server no sooner than twice the skew window after the backup's server
+stopped, as for a migration.
 
 A restore rewinds versions with the records, which the contract covers. Stop
 every writer before a restore and start it after, so each reads again. A client

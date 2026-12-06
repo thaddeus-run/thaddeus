@@ -70,7 +70,14 @@ import { checked, trustMark } from '@thaddeus.run/trust';
 import type { EventKind } from '@thaddeus.run/watch';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative } from 'node:path';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+} from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { parseCliActorKind } from './actor-kind';
@@ -3587,11 +3594,14 @@ export async function run(
           out(`usage: ${HELP['store-copy'].split('\n')[0]}`);
           return 2;
         }
+        // A directory is relative to the command's working directory.
+        const localPath = (location: string): string =>
+          location.startsWith('s3://') ? location : resolve(env.cwd, location);
         let from: Backend;
         let to: Backend;
         try {
-          from = openStore(values.from, s3Flags(values));
-          to = openStore(values.to, s3Flags(values));
+          from = openStore(localPath(values.from), s3Flags(values));
+          to = openStore(localPath(values.to), s3Flags(values));
         } catch (error) {
           const message =
             error instanceof Error ? error.message : String(error);

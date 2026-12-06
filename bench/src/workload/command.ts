@@ -36,7 +36,7 @@ export const WORKLOAD_USAGE = `  bun src/cli.ts workload [--seed N] [--agents N]
                      [--integrators N] [--replay result.json] [--out file]
                      [--s3 s3://bucket/prefix [--s3-endpoint URL]]
                      drive the seeded agent workload; exit 1 if a check fails.
-                     --s3 serves from a bucket, with AWS_* credentials`;
+                     --s3 serves from an empty bucket prefix, with AWS_* credentials`;
 
 const DEFAULTS: WorkloadConfig = {
   seed: 1,

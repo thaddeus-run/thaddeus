@@ -231,6 +231,10 @@ export class S3Backend
     }
     let prefix = options.prefix ?? '';
     if (prefix !== '' && !prefix.endsWith('/')) prefix += '/';
+    // The longest key the backend writes itself is a nonce record.
+    if (prefix.length + 'nonce/'.length + 64 > MAX_OBJECT_KEY_BYTES) {
+      throw new TypeError('S3 prefix is too long to leave room for keys');
+    }
     if (!PREFIX.test(prefix)) {
       throw new TypeError(
         'S3 prefix must be path segments of letters, digits, ., _ and -, such as thaddeus/prod/'
@@ -249,7 +253,11 @@ export class S3Backend
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
       throw new RangeError('requestTimeoutMs must be a positive integer');
     }
-    this.#pathStyle = options.pathStyle ?? options.endpoint !== undefined;
+    // AWS's certificate for <bucket>.s3.<region> does not cover a bucket
+    // name with a dot, so such a bucket goes in the path.
+    this.#pathStyle =
+      options.pathStyle ??
+      (options.endpoint !== undefined || options.bucket.includes('.'));
     this.#bucketUrl = this.#pathStyle
       ? new URL(`/${options.bucket}/`, endpoint)
       : new URL(`${endpoint.protocol}//${options.bucket}.${endpoint.host}/`);
@@ -471,6 +479,8 @@ export class S3Backend
       const page = await this.#list(prefix, MAX_LIST_KEYS, token);
       for (const objectKey of page.keys) {
         const name = objectKey.slice(prefix.length);
+        // A store nested under this one's nonce/ path owns that subtree.
+        if (name.includes('/')) continue;
         if (!NONCE_KEY.test(name)) {
           throw new Error('replay nonce store contains a malformed record');
         }
@@ -610,6 +620,11 @@ export class S3Backend
     const keys = [...xml.matchAll(/<Key>([^<]*)<\/Key>/g)].map((m) =>
       xmlText(m[1])
     );
+    // S3 can answer 200 with a body that ends early. Without the closing
+    // tag a missing <IsTruncated> would read as a last page.
+    if (!/<\/ListBucketResult>\s*$/.test(xml)) {
+      throw new Error(`S3 list ${prefix} returned an incomplete response`);
+    }
     const truncated = /<IsTruncated>true<\/IsTruncated>/.test(xml);
     const next = /<NextContinuationToken>([^<]*)<\/NextContinuationToken>/.exec(
       xml

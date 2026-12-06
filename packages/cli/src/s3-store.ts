@@ -46,7 +46,11 @@ export function openS3Backend(
     ...(endpoint === undefined ? {} : { endpoint }),
     ...(flags.pathStyle === undefined ? {} : { pathStyle: flags.pathStyle }),
     credentials: async () => {
-      const loaded = await credentials();
+      // S3Backend asks again only on first use and shortly before expiry.
+      // forceRefresh makes the provider await the new credentials, so a
+      // failed refresh rejects here instead of in a detached promise that
+      // nothing handles.
+      const loaded = await credentials({ forceRefresh: true });
       return {
         accessKeyId: loaded.accessKeyId,
         secretAccessKey: loaded.secretAccessKey,

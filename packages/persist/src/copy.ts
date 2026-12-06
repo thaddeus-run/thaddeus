@@ -23,7 +23,7 @@ const PAGE = 1_000;
  * directory and a bucket, in either direction (docs/s3-backend.md).
  *
  * Only generic keys move. Replay nonces are internal to each backend, and a
- * server started on the copy refuses old requests anyway once the request
+ * server started on the copy refuses old requests anyway once twice the request
  * skew window has passed. Nothing may write to either backend meanwhile: a
  * key that changes or disappears during the copy fails the comparison.
  */
@@ -116,18 +116,30 @@ async function forEachPage(
   }
 }
 
-// Runs `work` over every item with at most `limit` running at once.
+// Runs `work` over every item with at most `limit` running at once. After a
+// failure no worker takes another item, and the first error is thrown only
+// once every running item has settled, so nothing still writes after it.
 async function inParallel<T>(
   items: readonly T[],
   limit: number,
   work: (item: T) => Promise<void>
 ): Promise<void> {
   let next = 0;
-  await Promise.all(
+  let failed = false;
+  const results = await Promise.allSettled(
     Array.from({ length: Math.min(limit, items.length) }, async () => {
-      while (next < items.length) await work(items[next++]);
+      while (!failed && next < items.length) {
+        try {
+          await work(items[next++]);
+        } catch (error) {
+          failed = true;
+          throw error;
+        }
+      }
     })
   );
+  const failure = results.find((r) => r.status === 'rejected');
+  if (failure !== undefined) throw failure.reason;
 }
 
 function digest(bytes: Uint8Array): string {
