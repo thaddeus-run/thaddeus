@@ -7,12 +7,17 @@ still push to the original server, and new pushes do not reach the hub on their
 own.
 
 A Thaddeus server you run with `thaddeus serve` holds no keys. ThadHub holds
-keys: `hub migrate` decrypts every file of every version on this machine and
-sends it to the hub as plaintext, which the hub stores under its own keys. That
-includes a tracked `.env`, and files deleted from the current tree but present
-in an earlier version. Moving a repository in is the user's decision. Before you
-migrate, tell them it covers the whole history, show them the paths
-`thaddeus log` lists, and get a yes.
+keys: `hub migrate` decrypts every file of every version of every branch on the
+source server, on this machine, and sends it to the hub as plaintext, which the
+hub stores under its own keys. That includes a tracked `.env`, and files deleted
+from the current tree but present in an earlier version. Moving a repository in
+is the user's decision. Before you migrate:
+
+1. Run `thaddeus pull`, then `thaddeus log` for the paths in `main`'s history.
+2. Run `thaddeus branch`, and `thaddeus show --view <branch>` for each other
+   branch's current files.
+3. Tell the user the migration covers all of it, including history on those
+   other branches that these commands do not list, and get a yes.
 
 ## What the user does in the browser
 
