@@ -74,8 +74,10 @@ thaddeus hub status <org>/<repo>
 - `status` prints the migration's state and its time:
   `receiving evidence since`, `importing since`, `verified at`, `cut over at` or
   `rolled back at`. It reports the repository's migration whichever admin ran
-  it. A `refused:` line means the hub would not answer this key for that
-  repository, for example because the repository is not on the hub.
+  it. `<org>/<repo>: no migration` means the hub has prepared the repository but
+  no migration has started. A `refused:` line means the hub would not answer
+  this key for that repository, for example because the repository is not on the
+  hub.
 
 ## Bring newer versions in
 
