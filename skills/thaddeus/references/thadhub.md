@@ -13,11 +13,15 @@ hub stores under its own keys. That includes a tracked `.env`, and files deleted
 from the current tree but present in an earlier version. Moving a repository in
 is the user's decision. Before you migrate:
 
-1. Run `thaddeus pull`, then `thaddeus log` for the paths in `main`'s history.
-2. Run `thaddeus branch`, and `thaddeus show --view <branch>` for each other
-   branch's current files.
-3. Tell the user the migration covers all of it, including history on those
-   other branches that these commands do not list, and get a yes.
+1. Work in a working copy of the repository you will migrate, on the server you
+   will name in `hub migrate`. `thaddeus status` names its branch.
+2. `thaddeus log` lists the history of the branch of the copy you run it in. Run
+   `thaddeus pull` and `thaddeus log` in the copy of `main`.
+3. Run `thaddeus branch`. For each other branch, run `thaddeus pull` and
+   `thaddeus log` in its workspace. `thaddeus workspace <branch>` opens one as a
+   new directory, so tell the user you are creating it.
+4. Show the user the paths from every branch. If you could not read a branch,
+   say which one, and that its files go to the hub too. Then get a yes.
 
 ## What the user does in the browser
 
