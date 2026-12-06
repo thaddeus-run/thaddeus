@@ -10,8 +10,8 @@ All notable changes to Thaddeus. Format follows
 - Storage backends can do compare-and-swap writes. `getVersioned` in
   `@thaddeus.run/store` reads a value with its version, and `putIf` writes only
   when the key is still absent or still has that version, answering `conflict`
-  otherwise. `MemoryBackend` and `FileBackend` in `@thaddeus.run/persist` and
-  ThadHub's Durable Object backend implement it. Each backend says where its
+  otherwise (#293). `MemoryBackend` and `FileBackend` in `@thaddeus.run/persist`
+  and ThadHub's Durable Object backend implement it. Each backend says where its
   writes are atomic: `process` for the first two, `shared` for ThadHub.
   `BackendError` with code `unavailable` marks a write that changed nothing.
   `docs/backend-conditional-writes.md` is the contract, and one conformance
