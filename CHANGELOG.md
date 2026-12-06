@@ -5,7 +5,36 @@ All notable changes to Thaddeus. Format follows
 
 ## [Unreleased]
 
+## [0.1.14-alpha] - 2026-12-06
+
 ### Added
+
+- ThadHub's why page, `/:org/:repo/why/:version`, says who asked for a version
+  and why its changes were made (#272). It shows ThadHub's own record of the
+  version, the owner's signed head record the version reproduces, and each
+  operation's signed why: the actor, the kind it declared, intent, reasoning and
+  task. The Worker checks every signature itself, and a claim that does not
+  check out stays on the page marked `[unverified]`. Prompts are never shown,
+  and an operation on a path the viewer may not read is only counted.
+  `GET /api/why/:org/:repo/:version` answers the same, and `Migrator.why` in
+  `@thaddeus.run/migrate` reads it.
+
+- `@thaddeus.run/trust` names the states a signed record can be in, each with a
+  mark, a meaning and what a reader still trusts once it checks out:
+  `[verified]`, `[attributed]`, `[stale]`, `[revoked]`, `[unverified]`,
+  `[unverifiable]` and `[omitted]` (#273). ThadHub and the CLI print their marks
+  from it. On ThadHub each mark opens a card that says who signed, who checked
+  and what is left to trust, and the person a web session acted for is marked
+  `[attributed]`, never as a signer.
+
+- ThadHub counts what each organization stores and what each organization and
+  user transfers over 30 days, and refuses work past a limit (#275). The
+  defaults are 5 GiB stored per organization, 50 GiB transferred per
+  organization and 25 GiB per user; `moonx hub:limits` changes one. The storage
+  limit refuses only the migration steps that store data, never a read. A
+  transfer limit answers 429 with `Retry-After`, and a page sends its reader to
+  `/limit`, which says which limit and when it eases. `/:org/settings/usage` and
+  `/settings/usage` show the numbers.
 
 - ThadHub's change page says how much a version changed, under its tree of
   changed files: the files, the lines added, the lines deleted, and the lines of
@@ -35,6 +64,10 @@ All notable changes to Thaddeus. Format follows
   loads.
 
 ### Changed
+
+- `thaddeus log` prints a why whose signature does not check out quoted, after
+  `[unverified]`, so a tampered intent cannot pass for a signed one (#273). A
+  why that checks out prints as before, and `--json` is unchanged.
 
 - ThadHub has a new look and frame. A rail down the left lists the user's own
   pages (repositories, linked machines, sessions, usage) and every repository
@@ -80,6 +113,14 @@ All notable changes to Thaddeus. Format follows
   a visitor gets no names.
 
 ### Fixed
+
+- `thaddeus push` no longer fails with a bare `request failed: 413` on a large
+  repository (#276). It sends a push in requests of at most 8 MiB, in op order,
+  and shrinks them when the server refuses one as too large. A single file over
+  the server's limit fails with its path and the limit.
+
+- ThadHub's usage tables line up their numbers, hang each key under its member
+  and say what each row counts (#276). "Usage" is in the top bar.
 
 - ThadHub's dashboard sent the viewer's grants along with their repositories,
   and a grant names the paths it leaves out. The page now gets the names of the

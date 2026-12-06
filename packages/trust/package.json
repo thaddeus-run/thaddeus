@@ -1,6 +1,6 @@
 {
   "name": "@thaddeus.run/trust",
-  "version": "0.1.13-alpha",
+  "version": "0.1.14-alpha",
   "description": "One vocabulary for showing signed records: verified, attributed, stale, revoked, unverified, unverifiable and omitted, with the mark, meaning and caution each state carries.",
   "keywords": [
     "provenance",
