@@ -12,7 +12,7 @@ import { cliCommand } from '../e2e/home';
 import { WORK_ROOT } from '../fixtures/cache';
 import { detectMachine, readMachineFile } from '../machine';
 import { type Host, UsageError } from '../record';
-import { FILEBACKEND_DURABILITY } from '../result';
+import { FILEBACKEND_DURABILITY, S3_DURABILITY } from '../result';
 import { drive } from './driver';
 import {
   validateWorkloadResult,
@@ -34,7 +34,9 @@ import {
 export const WORKLOAD_USAGE = `  bun src/cli.ts workload [--seed N] [--agents N] [--rounds N] [--shape hot|many]
                      [--start cold|warm] [--faults kill,storage,duplicate,delay,stale|none]
                      [--integrators N] [--replay result.json] [--out file]
-                     drive the seeded agent workload; exit 1 if a check fails`;
+                     [--s3 s3://bucket/prefix [--s3-endpoint URL]]
+                     drive the seeded agent workload; exit 1 if a check fails.
+                     --s3 serves from an empty bucket prefix, with AWS_* credentials`;
 
 const DEFAULTS: WorkloadConfig = {
   seed: 1,
@@ -110,6 +112,8 @@ export async function workloadCommand(
       integrators: { type: 'string', default: String(DEFAULTS.integrators) },
       replay: { type: 'string' },
       out: { type: 'string' },
+      s3: { type: 'string' },
+      's3-endpoint': { type: 'string' },
     },
     strict: true,
   });
@@ -154,7 +158,25 @@ export async function workloadCommand(
   const workDir = mkdtempSync(join(WORK_ROOT, 'workload-'));
   const recordedAt = new Date().toISOString();
 
-  const measured = await run({ schedule, cli, workDir, log: host.log });
+  if (values['s3-endpoint'] !== undefined && values.s3 === undefined) {
+    throw new UsageError('--s3-endpoint needs --s3');
+  }
+  const s3 =
+    values.s3 === undefined
+      ? undefined
+      : {
+          url: values.s3,
+          ...(values['s3-endpoint'] === undefined
+            ? {}
+            : { endpoint: values['s3-endpoint'] }),
+        };
+  const measured = await run({
+    schedule,
+    cli,
+    workDir,
+    log: host.log,
+    ...(s3 === undefined ? {} : { s3 }),
+  });
   const result: WorkloadResult = {
     schemaVersion: 1,
     workloadVersion: WORKLOAD_VERSION,
@@ -163,7 +185,7 @@ export async function workloadCommand(
     recordedAt,
     machine,
     cli: cli.join(' '),
-    durability: FILEBACKEND_DURABILITY,
+    durability: s3 === undefined ? FILEBACKEND_DURABILITY : S3_DURABILITY,
     ...measured,
   };
   const { config } = schedule;

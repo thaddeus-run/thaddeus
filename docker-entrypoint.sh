@@ -3,6 +3,11 @@
 #
 #   PORT                 listen port (default 4000; platforms like Railway set this)
 #   THADDEUS_DATA        durable data dir (default /data)
+#   THADDEUS_S3          s3://bucket/prefix: keep the store in a bucket instead of THADDEUS_DATA
+#   THADDEUS_S3_ENDPOINT store other than AWS, e.g. https://<account>.r2.cloudflarestorage.com
+#   THADDEUS_S3_REGION   signing region (default AWS_REGION, else us-east-1)
+#   THADDEUS_S3_PATH_STYLE=1 put the bucket in the URL path
+#                        S3 credentials come from the AWS chain (AWS_ACCESS_KEY_ID, a role, ...)
 #   THADDEUS_ATTESTATION_AWS_KMS_KEY_ARN exact managed Ed25519 signing key ARN
 #   THADDEUS_ATTESTATION_RATE_LIMIT per-subject rolling-hour cap (default/max 20)
 #   THADDEUS_MIN_MERGES  gate land on N attested merges per op author
@@ -31,7 +36,20 @@ if [ "$(id -u)" = 0 ]; then
   exec gosu thaddeus "$0" "$@"
 fi
 
-set -- serve --port "$PORT" --data "$DATA"
+if [ -n "${THADDEUS_S3:-}" ]; then
+  set -- serve --port "$PORT" --s3 "$THADDEUS_S3"
+  if [ -n "${THADDEUS_S3_ENDPOINT:-}" ]; then
+    set -- "$@" --s3-endpoint "$THADDEUS_S3_ENDPOINT"
+  fi
+  if [ -n "${THADDEUS_S3_REGION:-}" ]; then
+    set -- "$@" --s3-region "$THADDEUS_S3_REGION"
+  fi
+  if [ "${THADDEUS_S3_PATH_STYLE:-}" = 1 ]; then
+    set -- "$@" --s3-path-style
+  fi
+else
+  set -- serve --port "$PORT" --data "$DATA"
+fi
 if [ -n "${THADDEUS_ATTESTATION_AWS_KMS_KEY_ARN:-}" ]; then
   set -- "$@" --attestation-aws-kms-key-arn "$THADDEUS_ATTESTATION_AWS_KMS_KEY_ARN"
 fi

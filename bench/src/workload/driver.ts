@@ -158,6 +158,11 @@ export interface DriveOptions {
   /** An empty directory the run owns. */
   workDir: string;
   log: (line: string) => void;
+  /**
+   * Serve from this S3-compatible store (`--s3`, and `--s3-endpoint` when
+   * set) instead of a data directory. Credentials come from the environment.
+   */
+  s3?: { url: string; endpoint?: string };
 }
 
 // The parts of a result the driver measures; the caller adds the commit,
@@ -286,12 +291,21 @@ export async function drive(opts: DriveOptions): Promise<DriveOutput> {
   const { config } = schedule;
   await ready();
 
-  const root = join(workDir, 'server');
+  const s3 = opts.s3;
+  // The data directory, or undefined when the server stores in a bucket.
+  const root = s3 === undefined ? join(workDir, 'server') : undefined;
   const serveFlags = [
     '--repository-creation-limit',
     '1000000',
     '--max-repositories',
     '1000000',
+    ...(s3 === undefined
+      ? []
+      : [
+          '--s3',
+          s3.url,
+          ...(s3.endpoint === undefined ? [] : ['--s3-endpoint', s3.endpoint]),
+        ]),
   ];
   let serve: RunningServe = await startServe({ cli, root, flags: serveFlags });
   let restarts = 0;
@@ -371,6 +385,16 @@ export async function drive(opts: DriveOptions): Promise<DriveOutput> {
 
     const storageFault = async (): Promise<void> => {
       const from = performance.now();
+      if (root === undefined) {
+        storage.push({
+          from,
+          to: from,
+          shards: 0,
+          skipped:
+            'the store is a bucket, and this fault makes data-directory shards read-only',
+        });
+        return;
+      }
       if (process.getuid?.() === 0) {
         storage.push({
           from,
@@ -824,7 +848,8 @@ export async function drive(opts: DriveOptions): Promise<DriveOutput> {
         ),
     };
 
-    const disk = diskBytes(root);
+    // A bucket's size is not on this disk; the result says 0.
+    const disk = root === undefined ? 0 : diskBytes(root);
     const net = proxy.stats();
 
     // --- Summaries over the measured attempts.

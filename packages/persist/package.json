@@ -40,6 +40,9 @@
   "scripts": {
     "prepublishOnly": "moon run persist:prepublish"
   },
+  "dependencies": {
+    "aws4fetch": "catalog:"
+  },
   "devDependencies": {
     "@thaddeus.run/identity": "workspace:*",
     "@thaddeus.run/log": "workspace:*",

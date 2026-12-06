@@ -38,6 +38,14 @@ process. Both declare `conditionalWrites: 'process'`.
 is the contract, and `test/conformance.ts` is the shared suite every backend
 runs.
 
+`S3Backend` keeps every key as one object in an S3-compatible bucket (AWS S3,
+Cloudflare R2, MinIO), signed with SigV4 through `aws4fetch`. `putIf` uses the
+store's own `If-Match` and `If-None-Match` checks, so its conditional writes are
+`shared` between every client of the bucket, and the version is the object's
+ETag. `copyBackend` copies every key of one backend into an empty one and
+compares them, which is how a server moves between a directory and a bucket.
+[docs/s3-backend.md](../../docs/s3-backend.md) is the operator's guide.
+
 > **Status: spike.** `FileBackend` coordinates replay consumption and
 > conditional writes in one server process. Cross-node linearizability and the
 > SQLite and S3 backends remain deferred to P14.

@@ -18,7 +18,11 @@ import {
 } from '@thaddeus.run/graph';
 import { type Identity, PublicIdentity } from '@thaddeus.run/identity';
 import type { Conflict, Op } from '@thaddeus.run/log';
-import { FileBackend } from '@thaddeus.run/persist';
+import {
+  copyBackend,
+  FileBackend,
+  type S3Backend,
+} from '@thaddeus.run/persist';
 import { Platform, type Repo, signRelease } from '@thaddeus.run/platform';
 import { type Provenance, ProvenanceLog } from '@thaddeus.run/provenance';
 import {
@@ -66,7 +70,14 @@ import { checked, trustMark } from '@thaddeus.run/trust';
 import type { EventKind } from '@thaddeus.run/watch';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative } from 'node:path';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+} from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { parseCliActorKind } from './actor-kind';
@@ -85,6 +96,12 @@ import { runHub } from './hub';
 import { IdentityMissingError, initIdentity, loadIdentity } from './identity';
 import { runQuery } from './query';
 import { InitConflictError, initRepository } from './repo-init';
+import {
+  checkS3Store,
+  openS3Backend,
+  openStore,
+  type S3Flags,
+} from './s3-store';
 import { startServer } from './serve';
 import { runTriage, systemTriageDeps } from './triage';
 import { channelOf, runUpdate } from './update';
@@ -755,6 +772,33 @@ async function readProcessStdin(): Promise<string> {
 }
 
 /** Runs the injectable CLI entry point and returns its process exit code. */
+// The --s3-* flags of serve and store-copy, as openS3Backend takes them.
+function s3Flags(values: {
+  's3-endpoint'?: string;
+  's3-region'?: string;
+  's3-path-style'?: boolean;
+}): S3Flags {
+  return {
+    ...(values['s3-endpoint'] === undefined
+      ? {}
+      : { endpoint: values['s3-endpoint'] }),
+    ...(values['s3-region'] === undefined
+      ? {}
+      : { region: values['s3-region'] }),
+    ...(values['s3-path-style'] === undefined
+      ? {}
+      : { pathStyle: values['s3-path-style'] }),
+  };
+}
+
+function hasS3Flags(values: {
+  's3-endpoint'?: string;
+  's3-region'?: string;
+  's3-path-style'?: boolean;
+}): boolean {
+  return Object.keys(s3Flags(values)).length > 0;
+}
+
 export async function run(
   argv: readonly string[],
   env: CliEnv
@@ -3534,12 +3578,54 @@ export async function run(
         out(`  by kind: ${kinds.length > 0 ? kinds : '(none)'}`);
         return 0;
       }
+      case 'store-copy': {
+        const { values } = parseArgs({
+          args: [...rest],
+          options: {
+            from: { type: 'string' },
+            to: { type: 'string' },
+            's3-endpoint': { type: 'string' },
+            's3-region': { type: 'string' },
+            's3-path-style': { type: 'boolean' },
+          },
+          allowPositionals: false,
+        });
+        if (values.from === undefined || values.to === undefined) {
+          out(`usage: ${HELP['store-copy'].split('\n')[0]}`);
+          return 2;
+        }
+        // A directory is relative to the command's working directory.
+        const localPath = (location: string): string =>
+          location.startsWith('s3://') ? location : resolve(env.cwd, location);
+        let from: Backend;
+        let to: Backend;
+        try {
+          from = openStore(localPath(values.from), s3Flags(values));
+          to = openStore(localPath(values.to), s3Flags(values));
+        } catch (error) {
+          const message =
+            error instanceof Error ? error.message : String(error);
+          out(`invalid store: ${message}`);
+          return 2;
+        }
+        const report = await copyBackend(from, to, {
+          onProgress: (copied) => err(`copied ${copied} keys`),
+        });
+        out(
+          `copied ${report.keys} keys (${report.bytes} bytes) from ${values.from} to ${values.to}, and read every key back from both to compare`
+        );
+        return 0;
+      }
       case 'serve': {
         const { values } = parseArgs({
           args: [...rest],
           options: {
             port: { type: 'string' },
             data: { type: 'string' },
+            s3: { type: 'string' },
+            's3-endpoint': { type: 'string' },
+            's3-region': { type: 'string' },
+            's3-path-style': { type: 'boolean' },
             host: { type: 'boolean' },
             'attestation-aws-kms-key-arn': { type: 'string' },
             'attestation-rate-limit': { type: 'string' },
@@ -3566,6 +3652,25 @@ export async function run(
           allowPositionals: true,
         });
         const dataDir = values.data ?? join(env.cwd, 'thaddeus-data');
+        // --s3 keeps the store in a bucket instead of the data directory.
+        let s3Backend: S3Backend | undefined;
+        if (values.s3 !== undefined) {
+          if (values.data !== undefined) {
+            out('use either --data or --s3, not both');
+            return 2;
+          }
+          try {
+            s3Backend = openS3Backend(values.s3, s3Flags(values));
+          } catch (error) {
+            const message =
+              error instanceof Error ? error.message : String(error);
+            out(`invalid --s3: ${message}`);
+            return 2;
+          }
+        } else if (hasS3Flags(values)) {
+          out('--s3-endpoint, --s3-region and --s3-path-style need --s3');
+          return 2;
+        }
         const port = values.port !== undefined ? Number(values.port) : 4000;
         if (!Number.isInteger(port) || port < 0 || port > 65535) {
           out(`invalid --port: ${values.port}`);
@@ -3750,9 +3855,19 @@ export async function run(
             return 2;
           }
         }
+        if (s3Backend !== undefined) {
+          try {
+            await checkS3Store(s3Backend);
+          } catch (error) {
+            const message =
+              error instanceof Error ? error.message : String(error);
+            out(`cannot reach ${s3Backend.location}: ${message}`);
+            return 1;
+          }
+        }
         const server = startServer({
           quotas,
-          dataDir,
+          ...(s3Backend === undefined ? { dataDir } : { backend: s3Backend }),
           port,
           attester,
           host,
@@ -3765,7 +3880,11 @@ export async function run(
           trustedReputationHosts,
         });
         out(
-          `thaddeus serving on ${server.url} (data: ${dataDir}, max body: ${maxRequestBodyBytes} bytes, archive: ${configuredLimits.maxReputationArchiveBytes} bytes/${configuredLimits.maxReputationContributions} contributions, field: ${configuredLimits.maxFieldBytes} bytes, pages: ${configuredLimits.defaultPageSize}/${configuredLimits.maxPageSize} items and ${configuredLimits.maxPageResponseBytes} bytes, cursors: ${configuredLimits.paginationCursorCapacity}/${configuredLimits.paginationCursorTtlMs} ms, replay nonces: ${replayNonceCapacity}, request skew: ${requestSkewMs} ms${
+          `thaddeus serving on ${server.url} (${
+            s3Backend === undefined
+              ? `data: ${dataDir}`
+              : `store: ${s3Backend.location}`
+          }, max body: ${maxRequestBodyBytes} bytes, archive: ${configuredLimits.maxReputationArchiveBytes} bytes/${configuredLimits.maxReputationContributions} contributions, field: ${configuredLimits.maxFieldBytes} bytes, pages: ${configuredLimits.defaultPageSize}/${configuredLimits.maxPageSize} items and ${configuredLimits.maxPageResponseBytes} bytes, cursors: ${configuredLimits.paginationCursorCapacity}/${configuredLimits.paginationCursorTtlMs} ms, replay nonces: ${replayNonceCapacity}, request skew: ${requestSkewMs} ms${
             attester !== undefined
               ? `, attesting as ${attester.did} via AWS KMS`
               : host !== undefined

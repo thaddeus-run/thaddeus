@@ -293,6 +293,8 @@ substrate, replay records, rate-limit reservations, and attestation outbox—not
 production signing key. During the legacy cutover, expire every backup that
 still contains `/data/.home/.config/thaddeus/identity.json`.
 
-An S3-compatible backend and distributed linearizable coordination remain
-deferred. The current FileBackend guarantee is single-node and survives process
-restart.
+`THADDEUS_S3=s3://bucket/prefix` keeps the store in an S3-compatible bucket
+instead of `/data`; [s3-backend.md](s3-backend.md) covers the flags, moving data
+with `thaddeus store-copy`, backups and recovery. Either way the server is
+single-node: run one server per data directory or bucket prefix. Distributed
+coordination between servers remains deferred.

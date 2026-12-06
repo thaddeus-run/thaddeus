@@ -19,6 +19,18 @@ All notable changes to Thaddeus. Format follows
   that fail partway and, for `FileBackend`, a writer killed mid-write. No caller
   uses it yet.
 
+- `thaddeus serve --s3 s3://bucket/prefix` keeps a server's store in an
+  S3-compatible bucket (AWS S3, Cloudflare R2 or MinIO) instead of a data
+  directory. `--s3-endpoint`, `--s3-region` and `--s3-path-style` say how to
+  reach it, credentials come from the standard AWS chain, and the Docker image
+  reads `THADDEUS_S3` and friends. Without `--s3` nothing changes. The new
+  `S3Backend` in `@thaddeus.run/persist` passes the conditional-write
+  conformance suite against MinIO, with `shared` conditional writes on S3's
+  `If-Match` and `If-None-Match`. `thaddeus store-copy` moves a stopped server's
+  store between a directory and a bucket and compares every key.
+  `docs/s3-backend.md` covers errors, migration, rollback, backups and recovery.
+  A server is still single-node: run one per bucket prefix.
+
 ## [0.1.14-alpha] - 2026-12-06
 
 ### Added

@@ -53,7 +53,8 @@ Support
   update [--channel release|nightly] [--check]  install the newest thaddeus build
 
 Server
-  serve  [--port N] [--data DIR] [--attestation-aws-kms-key-arn ARN]  run a server
+  serve  [--port N] [--data DIR | --s3 s3://BUCKET/PREFIX] [--attestation-aws-kms-key-arn ARN]  run a server
+  store-copy --from DIR|s3://... --to DIR|s3://...  move a stopped server's store
 
 Global flags
   --version, -v                 print the version
@@ -432,10 +433,17 @@ thaddeus policy clear [--json]
   an agent that fails to start, exits 1. Otherwise it exits with the agent's
   code.`,
 
-  serve: `thaddeus serve [--port N] [--data DIR] [--attestation-aws-kms-key-arn <exact-key-arn>] [--attestation-rate-limit <0..20>] [--host] [--min-merges N] [--trust-host <did> ...] [--max-request-body-bytes N] [--replay-nonce-capacity N] [--request-skew-ms N]
+  serve: `thaddeus serve [--port N] [--data DIR | --s3 s3://<bucket>/<prefix> [--s3-endpoint URL] [--s3-region R] [--s3-path-style]] [--attestation-aws-kms-key-arn <exact-key-arn>] [--attestation-rate-limit <0..20>] [--host] [--min-merges N] [--trust-host <did> ...] [--max-request-body-bytes N] [--replay-nonce-capacity N] [--request-skew-ms N]
 
   Run a durable Thaddeus server over a FileBackend at --data (default
-  ./thaddeus-data) on --port (default 4000). Production attestation uses an
+  ./thaddeus-data) on --port (default 4000). --s3 keeps the store in an
+  S3-compatible bucket (AWS S3, Cloudflare R2, MinIO) under the prefix
+  instead. Credentials come from the standard AWS chain: AWS_ACCESS_KEY_ID and
+  AWS_SECRET_ACCESS_KEY, a profile, or a role. --s3-endpoint (or
+  AWS_ENDPOINT_URL_S3) names a store other than AWS and puts the bucket in the
+  path; --s3-region defaults to AWS_REGION, else us-east-1. Startup lists the
+  bucket once and exits 1 if it cannot. Run one server per bucket prefix:
+  repository locks live in the server process. See docs/s3-backend.md. Production attestation uses an
   exact AWS KMS Ed25519 key ARN; startup validates KMS before binding. --host
   is mutually exclusive and development-only because it loads the operator's
   local private signing seed. --attestation-rate-limit sets the subject-wide
@@ -457,4 +465,15 @@ thaddeus policy clear [--json]
   --max-request-body-bytes sets the inclusive request-body limit (default
   16777216, or 16 MiB) and must be a positive integer no greater than
   Number.MAX_SAFE_INTEGER - 1.`,
+
+  'store-copy': `thaddeus store-copy --from <DIR|s3://bucket/prefix> --to <DIR|s3://bucket/prefix> [--s3-endpoint URL] [--s3-region R] [--s3-path-style]
+
+  Copy every record of a server's store into an empty one, then read each
+  record back from both and compare. Moves a server from a data directory to a
+  bucket, or back. Stop the server first: a record that changes during the
+  copy fails it. The destination must be empty. Replay nonces are not copied,
+  so start the server on the copy no sooner than 10 minutes after you stopped
+  the old one: the sum of two servers' request skew windows, at most 5 minutes
+  each. The --s3-* flags and credentials
+  work as for serve. See docs/s3-backend.md.`,
 };
