@@ -1,3 +1,4 @@
+import { MemoryBackend } from '@thaddeus.run/persist';
 import { describe, expect, test } from 'bun:test';
 
 import { changePolicy, HOUR, issue, refused, revoke } from './helpers';
@@ -166,6 +167,31 @@ describe('vetoes', () => {
     );
   });
 
+  test('a withdrawal retried after a lost answer keeps the time it was stored at', async () => {
+    const backend = new LosingBackend();
+    const l = await landingWorld({ backend, rules: [] });
+    const { veto } = await vetoAuth(l);
+    const { id } = await veto();
+    const withdraw = async () =>
+      l.w.authority.withdrawVeto(await l.authorize(l.alice, 'review'), {
+        view: 'main',
+        veto: id,
+      });
+    backend.loseNext = true;
+    let lost: unknown;
+    try {
+      await withdraw();
+    } catch (error) {
+      lost = error;
+    }
+    expect((lost as Error).message).toBe('connection lost');
+    const stored = l.w.clock.now();
+    l.w.clock.advance(60_000);
+    await withdraw();
+    const [state] = await l.w.authority.vetoes(TENANT, 'app', 'main');
+    expect(state?.withdrawnAt).toBe(stored);
+  });
+
   test('vetoes and withdrawals survive a restart', async () => {
     const l = await landingWorld({ rules: [] });
     const { veto } = await vetoAuth(l);
@@ -203,3 +229,17 @@ describe('vetoes', () => {
     );
   });
 });
+
+// A MemoryBackend that, once armed, stores the next veto withdrawal and then
+// throws, as a write whose answer was lost does.
+class LosingBackend extends MemoryBackend {
+  loseNext = false;
+
+  override async putIfAbsent(key: string, bytes: Uint8Array): Promise<boolean> {
+    const lose = this.loseNext && key.endsWith('/withdrawn');
+    if (lose) this.loseNext = false;
+    const created = await super.putIfAbsent(key, bytes);
+    if (lose) throw new Error('connection lost');
+    return created;
+  }
+}

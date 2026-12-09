@@ -27,7 +27,10 @@ Browsers, external agents and integration workers all go through it.
   policy version. A tenant policy's `landing` rules say how many approvals and
   which passing checks a view needs.
 - `Authority.veto` records a standing veto over a reviewer's paths on one view;
-  it refuses every landing that changes those paths until withdrawn.
+  it refuses every landing that changes those paths until the reviewer withdraws
+  it. It also lapses when the credential that recorded it is revoked or the
+  policy stops granting the reviewer review over those paths. The credential
+  expiring does not lift it.
 - `Authority.queue` and `redeem` carry an authorization through a work queue and
   re-check it when the work starts.
 
@@ -122,7 +125,9 @@ const record = await authority.land(integratorAuth, {
 ```
 
 On `stale_head` the base moved: rebuild on the new head and record the evidence
-again. After an unknown outcome, retry the same call.
+again. After an unknown outcome, retry with the same attempt and the same input.
+An authorization belongs to the `Authority` that issued it, so after a restart,
+or once it has expired, authorize the same principal again first.
 
 The shipped `@thaddeus.run/server` does not use this package yet. Remote
 workspaces (THA-152), the query API (THA-148), the browser boundary (THA-89) and

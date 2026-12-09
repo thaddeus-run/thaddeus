@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { tempDir } from './helpers';
@@ -18,16 +18,17 @@ function run(...args: string[]) {
   return result;
 }
 
-// Starts a process that authorizes, then lands at `startAt`.
+// Starts a landing process that authorizes, creates `ready`, then waits
+// for `go` before it lands.
 async function start(
-  startAt: number,
-  readyFile: string,
+  ready: string,
+  go: string,
   ...args: string[]
 ): Promise<unknown> {
   const child = Bun.spawn(['bun', FIXTURE, ...args], {
     stdout: 'pipe',
     stderr: 'pipe',
-    env: { ...process.env, START_AT: String(startAt), READY_FILE: readyFile },
+    env: { ...process.env, READY_FILE: ready, GO_FILE: go },
   });
   const [out, err] = await Promise.all([
     new Response(child.stdout).text(),
@@ -38,17 +39,26 @@ async function start(
   return JSON.parse(out);
 }
 
-// Starts two landing processes that land at the same moment. The second
-// starts once the first has authorized: FileBackend's replay nonce store
-// belongs to one process, and its first use in a process deletes the staging
-// files it finds, including another process's write in flight. Landing
-// itself spends no nonce, so the landings still race.
+// Waits for `file` to exist, and fails the test if it does not within 30 s.
+async function created(file: string): Promise<void> {
+  for (let i = 0; !existsSync(file); i++) {
+    if (i > 3000) throw new Error(`${file} did not appear within 30 s`);
+    await Bun.sleep(10);
+  }
+}
+
+// Starts two landing processes and lets them land at the same moment. The
+// second starts once the first has authorized: FileBackend's replay nonce
+// store belongs to one process, and its first use in a process deletes the
+// staging files it finds, including another process's write in flight.
+// Landing itself spends no nonce, so once both are ready the landings race.
 async function race(dir: string, a: string[], b: string[]): Promise<unknown[]> {
-  const at = Date.now() + 5_000;
-  const ready = join(dir, 'first-ready');
-  const first = start(at, ready, ...a);
-  for (let i = 0; i < 400 && !existsSync(ready); i++) await Bun.sleep(10);
-  const second = start(at, join(dir, 'second-ready'), ...b);
+  const go = join(dir, 'go');
+  const first = start(join(dir, 'first-ready'), go, ...a);
+  await created(join(dir, 'first-ready'));
+  const second = start(join(dir, 'second-ready'), go, ...b);
+  await created(join(dir, 'second-ready'));
+  writeFileSync(go, '');
   return Promise.all([first, second]);
 }
 

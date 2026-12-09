@@ -215,9 +215,11 @@ The trusted service's landings (THA-67) do not need the first and last rows in
 that form. A service head chain is one immutable record per version, created
 with `putIfAbsent`, so creating the next version is itself the compare-and-swap,
 and each landing attempt's reservation is the record that `putIf` protects.
-Landing and revocation are ordered by the authority's tenant lock, which holds
-within one process or one ThadHub Durable Object. Ordering them across nodes is
-THA-83.
+Landing and revocation are ordered by the tenant lock of the one `Authority`
+instance that owns the tenant, as one ThadHub Durable Object does. Two
+instances, even in one process or over one backend, have separate locks and
+revocation caches, so they do not order each other's landings and revocations.
+Ordering them across instances is THA-83.
 
 ## Conformance suite
 

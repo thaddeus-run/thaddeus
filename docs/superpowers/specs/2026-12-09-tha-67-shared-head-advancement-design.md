@@ -83,7 +83,10 @@ holds the version the attempt is landing at. A landing:
    there. If it is this principal's landing of this attempt, the landing has
    happened. The authority returns that record when the request matches it
    exactly (view, base, revision, changed paths and cited evidence), and refuses
-   with `attempt_reused` otherwise.
+   with `attempt_reused` otherwise. When nothing was found and the head has
+   moved past the base, it reads the reservation again and repeats this step
+   with that read, because another try may have landed between steps 1 and 2. It
+   never writes with the second read.
 4. Checks the base, vetoes, evidence and rules.
 5. Writes the reservation with `putIf` against the version it read in step 1, or
    `{ absent: true }` when there was none. A `conflict` means another try of the
@@ -94,10 +97,12 @@ holds the version the attempt is landing at. A landing:
    with `stale_head`.
 
 The reservation is written before the record, so wherever an attempt has landed,
-its reservation names that version. Step 3 reads the record after the head, so a
-landing that finished between steps 1 and 2 is still found. Two tries of one
-attempt can only race for the same version, and the create settles that. A try
-whose reservation changed under it stops at step 5.
+its reservation names that version. The reservation is read before the head, and
+the head only grows, so the version a try reserves is never below the one it
+read: a stale try cannot move an attempt's reservation down and hide its
+landing. The second read in step 3 finds a landing that finished between steps 1
+and 2. Two tries of one attempt can only race for the same version, and the
+create settles that. A try whose reservation changed under it stops at step 5.
 
 A retry that names a newer base, for example after reading the head and seeing
 someone else's record on top, still finds its own landing through the
@@ -113,11 +118,12 @@ have them. `land` throws a `TypeError` on a backend without them.
 
 ## 3. Service authority and audit
 
-Landing needs an `integrate` authorization that reaches every changed path. The
-service signs the record, and `requestedBy` names the credential it came from,
-as in format 1. No owner signature is involved. `actorClaims` stay optional
-signatures by actors over the head content, with the same content tuple and
-domain as format 1.
+Landing needs an `integrate` authorization that reaches every changed path, and
+at least one changed path: an empty `changedPaths` is `malformed`, as an empty
+candidate is when recording evidence. The service signs the record, and
+`requestedBy` names the credential it came from, as in format 1. No owner
+signature is involved. `actorClaims` stay optional signatures by actors over the
+head content, with the same content tuple and domain as format 1.
 
 Every landing that reaches the gate is audited as `history.land`, whether it
 lands or is refused with an `AuthorityError`. Malformed input and an
@@ -351,9 +357,9 @@ choices a reviewer should check first:
 
 ## Verification
 
-`moonx authority:test` runs 141 tests, 52 of them new. Four start real processes
+`moonx authority:test` runs 144 tests, 55 of them new. Four start real processes
 over one `FileBackend` directory: a landing killed after reserving its version,
 one killed after writing its record, two processes landing from one base and two
-processes retrying one attempt. Breaking each of 36 guards in turn makes at
+processes retrying one attempt. Breaking each of 39 guards in turn makes at
 least one test fail.
 [`docs/tha-67-verification.md`](../../tha-67-verification.md) records the runs.

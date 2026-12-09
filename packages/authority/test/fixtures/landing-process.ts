@@ -11,13 +11,12 @@
 //                                   `record` (the head record is written)
 //   inspect <dir>                   prints the head chain and the audit
 //
-// With START_AT set to a time in epoch milliseconds, `land` authorizes first
-// and then waits for that moment, so racing processes land together. With
-// READY_FILE set, it creates that file once it has authorized.
+// With READY_FILE and GO_FILE set, `land` authorizes, creates READY_FILE,
+// and lands only once GO_FILE exists, so racing processes land together.
 
 import { Identity, ready } from '@thaddeus.run/identity';
 import { FileBackend } from '@thaddeus.run/persist';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { Authority, AuthorityError, proveAction, proveIssue } from '../../src';
@@ -140,11 +139,14 @@ if (mode === 'land') {
   ) as string[];
   const authorization = await use(integrator, 'worker', 'integrate');
   // Tells a racing test this process is done with replay nonces.
-  if (process.env.READY_FILE !== undefined) {
-    writeFileSync(process.env.READY_FILE, '');
+  const { READY_FILE, GO_FILE } = process.env;
+  if (READY_FILE !== undefined) writeFileSync(READY_FILE, '');
+  if (GO_FILE !== undefined) {
+    for (let i = 0; !existsSync(GO_FILE); i++) {
+      if (i > 6000) throw new Error('no go signal within 60 s');
+      await Bun.sleep(5);
+    }
   }
-  const startAt = Number(process.env.START_AT ?? 0);
-  if (startAt > Date.now()) await Bun.sleep(startAt - Date.now());
   let out: unknown;
   try {
     const record = await authority.land(authorization, {

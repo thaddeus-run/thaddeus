@@ -253,6 +253,64 @@ describe('two authorities over one backend', () => {
     expect(retry.id).toBe(landed[0]?.id ?? '');
   });
 
+  test('a try that missed the reservation still finds its attempt once landed', async () => {
+    const l = await landingWorld({ rules: [] });
+    // The second authority's backend pauses right after its first read of
+    // the attempt's reservation, so another try can land in between.
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reached = () => {};
+    const atGate = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    let paused = false;
+    const backend = l.w.backend;
+    const held = new Proxy(backend, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target) as unknown;
+        if (typeof value !== 'function') return value;
+        const call = (...args: unknown[]) =>
+          (value as (...a: unknown[]) => unknown).apply(target, args);
+        if (prop !== 'getVersioned') return call;
+        return async (...args: unknown[]) => {
+          const result = await call(...args);
+          if (!paused && String(args[0]).startsWith('authority/attempt/')) {
+            paused = true;
+            reached();
+            await gate;
+          }
+          return result;
+        };
+      },
+    });
+    const second = await Authority.open({
+      backend: held,
+      signer: l.w.service,
+      now: l.w.clock.now,
+    });
+    const action = {
+      scope: 'integrate' as const,
+      tenant: TENANT,
+      repo: 'app',
+      paths: ['**'],
+    };
+    const token = l.tokens.get(l.integrator.did) ?? '';
+    const late = second.land(
+      await use({ ...l.w, authority: second }, l.integrator, token, action),
+      input('same', null, 'r')
+    );
+    await atGate;
+    const record = await l.w.authority.land(
+      await use(l.w, l.integrator, token, action),
+      input('same', null, 'r')
+    );
+    release();
+    expect((await late).id).toBe(record.id);
+    expect(await backend.list('authority/head/')).toHaveLength(1);
+  });
+
   test('a try whose reservation changed under it is told to retry', async () => {
     const l = await landingWorld({ rules: [] });
     // The second authority's backend holds its reservation write until the

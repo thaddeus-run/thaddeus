@@ -60,6 +60,11 @@ describe('landing a candidate', () => {
     expect(audit[0]?.detail).toContain('attempt a-1');
   });
 
+  test('a landing changes at least one path', async () => {
+    const l = await landingWorld({ rules: [] });
+    await refused(l.land({ attempt: 'empty', changedPaths: [] }), 'malformed');
+  });
+
   test('a rule that needs more evidence than a landing may cite is refused', async () => {
     const l = await landingWorld();
     await refused(

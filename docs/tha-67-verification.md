@@ -15,7 +15,7 @@ route would. Everything below was observed in this session.
 
 ```bash
 export AGENT=1
-moonx authority:test   # 141 pass, 0 fail (89 before this change)
+moonx authority:test   # 144 pass, 0 fail (89 before this change)
 moonx migrate:test     # 136 pass, 0 fail
 moonx authority:typecheck migrate:typecheck hub:typecheck   # clean
 moon run root:format root:lint   # 0 errors after `moon run :build`
@@ -57,7 +57,8 @@ always reported `another try of attempt same is landing on main; retry it`, the
 reservation's `putIf { absent: true }` deciding. Which process won varied
 between runs. The print was taken out of the committed test. After the change,
 eight full runs of `bun test` in `packages/authority` passed 137 of 137, before
-the review fixes below added four tests.
+the review fixes below added tests; four more full runs after CodeRabbit's fixes
+passed 144 of 144.
 
 ## In-process races
 
@@ -91,7 +92,7 @@ record given `attempt` and `evidence`, or relabelled `v: 2`, is refused.
 ## Each guard is needed
 
 A script broke one guard at a time in `src/authority.ts`, `src/head.ts`,
-`src/evidence.ts` and `src/policy.ts` and ran the suite. All 36 mutations failed
+`src/evidence.ts` and `src/policy.ts` and ran the suite. All 39 mutations failed
 at least one test: the base check, each of the five evidence bindings, the
 evidence signature, id and storage-place checks, re-checking the authorization
 when recording evidence and when landing, the path scope of landings and of
@@ -100,9 +101,11 @@ failing checks, the veto check in `land` and in `advance`, the rule check in
 `advance`, a veto's path match, lapse on revocation, lapse without a grant,
 withdrawal by the vetoing principal only, both retry lookups, the same-request
 comparison, the reservation's version condition and its conflict refusal, the
-attempt match, the head cache refresh, `land` always reading forward, the cap on
-what a rule may need, the format 1 field check, and format 2 signing the attempt
-and the evidence.
+attempt match, the head cache refresh, `land` always reading forward, the second
+reservation read when the head moved past the base, `land` needing a changed
+path, a retried withdrawal keeping its stored time, the cap on what a rule may
+need, the format 1 field check, and format 2 signing the attempt and the
+evidence.
 
 ## Review findings fixed
 
@@ -121,6 +124,18 @@ expected, and `stale_evidence` where the record was expected). `land` now always
 reads forward from its cached head, and both pass. The reviewer also noted that
 a rule could ask for more evidence than a landing may cite; policies now refuse
 such a rule.
+
+CodeRabbit then found that a try which read the reservation before another try
+of the same attempt landed, and the head after, got `stale_head` for an attempt
+that had landed. Its suggested fix, reading the reservation after the head,
+would let a stale try move a reservation down again, so `land` instead reads the
+reservation a second time when the head has moved past the base, and only reads.
+A test that holds one authority between the two reads failed with `stale_head`
+before and passes now. Its other findings, also fixed: `land` now refuses an
+empty `changedPaths`, a retried withdrawal keeps the time first stored,
+`vetoes()` reads the policy after loading the vetoes, and the racing process
+tests release both processes through a file once both have authorized, failing
+if either is not ready within 30 s.
 
 ## Not verified here
 

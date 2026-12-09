@@ -1401,7 +1401,8 @@ export class Authority {
     assertAttempt(input.attempt);
     if (input.base !== null) assertRecordId('base', input.base);
     assertName('revision', input.revision);
-    if (!Array.isArray(input.changedPaths)) {
+    // A landing changes something, as the evidence for one names what.
+    if (!Array.isArray(input.changedPaths) || input.changedPaths.length === 0) {
       throw new AuthorityError(
         'malformed',
         'changedPaths must list the paths the revision changes'
@@ -1454,23 +1455,35 @@ export class Authority {
           // matched the base would skip looking for it.
           const tip = await this.#currentHead(tenant, repo, view);
           // A reservation at or below the head has either landed this
-          // attempt or lost its version to another landing. Read after the
-          // head, so a landing that finished in between is seen.
-          if (
-            reservation !== undefined &&
-            tip !== null &&
-            reservation.version <= tip.version
-          ) {
-            const landed = await this.#landedAs(
-              tenant,
-              repo,
-              view,
-              reservation.version,
-              attempt,
-              claims.principal
+          // attempt or lost its version to another landing.
+          const landedAt = (
+            found: AttemptRecord | undefined
+          ): Promise<ServiceHeadRecordV2 | null> =>
+            found !== undefined && tip !== null && found.version <= tip.version
+              ? this.#landedAs(
+                  tenant,
+                  repo,
+                  view,
+                  found.version,
+                  attempt,
+                  claims.principal
+                )
+              : Promise.resolve(null);
+          let landed = await landedAt(reservation);
+          // The head moved past the base. Another try of this attempt may
+          // have landed between the two reads above, so read the
+          // reservation again before refusing. This only reads; the write
+          // below stays conditional on the first read, so a reservation
+          // never moves to a lower version.
+          if (landed === null && (tip?.id ?? null) !== base) {
+            const again = await backend.getVersioned(key);
+            landed = await landedAt(
+              again === undefined
+                ? undefined
+                : (decodeRecord(again.bytes) as AttemptRecord)
             );
-            if (landed !== null) return retried(landed, request);
           }
+          if (landed !== null) return retried(landed, request);
           if ((tip?.id ?? null) !== base) {
             throw new AuthorityError(
               'stale_head',
@@ -1948,12 +1961,19 @@ export class Authority {
             );
           }
           if (entry.withdrawnAt === null) {
+            const key = `${vetoPrefix(tenant, repo, input.view)}${input.veto}/withdrawn`;
             const at = this.#now();
-            await this.#create(
-              `${vetoPrefix(tenant, repo, input.view)}${input.veto}/withdrawn`,
-              { v: 1, id: input.veto, at, requestedBy: requestedBy(claims) }
-            );
-            entry.withdrawnAt = at;
+            const created = await this.#create(key, {
+              v: 1,
+              id: input.veto,
+              at,
+              requestedBy: requestedBy(claims),
+            });
+            // An earlier try whose answer was lost already withdrew it; keep
+            // the time it stored.
+            entry.withdrawnAt = created
+              ? at
+              : ((await this.#read<{ at: number }>(key))?.at ?? at);
           }
           return `veto ${input.veto} on ${input.view}`;
         },
@@ -1971,8 +1991,11 @@ export class Authority {
     assertTenant(tenant);
     assertName('repo', repo);
     assertName('view', view);
+    // Read the policy after the vetoes load, so every status is judged
+    // against the policy of the same moment.
+    const entries = [...(await this.#vetoesOf(tenant, repo, view)).values()];
     const policy = this.policy(tenant);
-    return [...(await this.#vetoesOf(tenant, repo, view)).values()]
+    return entries
       .map((entry) => this.#vetoState(policy, entry))
       .sort((a, b) =>
         a.veto.at === b.veto.at

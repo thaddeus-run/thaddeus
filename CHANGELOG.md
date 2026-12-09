@@ -11,9 +11,11 @@ All notable changes to Thaddeus. Format follows
   owner online (THA-67). `Authority.land` in `@thaddeus.run/authority` lands a
   candidate under an `integrate` credential only if the view's head is still the
   base the candidate names, so of two landings from one base exactly one wins
-  and the other gets `stale_head`. Each landing carries an `attempt` identifier:
-  a retry after a lost answer gets the landed record back, and an attempt never
-  lands twice, including across a process killed mid-landing.
+  and the other gets `stale_head`. Each landing carries an `attempt` identifier.
+  A retry after a lost answer, or in a new process after one was killed
+  mid-landing, gets the landed record back. An attempt never lands twice among
+  writers whose backend makes conditional writes atomic between them: one
+  process on `FileBackend`, any number on a `shared` backend.
   `Authority.approve` and `recordCheck` record approvals and check results for
   one exact candidate (view, base, revision and changed paths) under the current
   policy version. A landing that cites one recorded for anything else gets
@@ -21,9 +23,11 @@ All notable changes to Thaddeus. Format follows
   A tenant policy's new `landing` rules set how many approvals and which passing
   checks a view needs. `Authority.veto` records a standing veto that refuses
   landings over a reviewer's paths until they withdraw it or lose their review
-  authority. `advance` passes the same rules and vetoes. Landings write head
-  record format 2, which signs the attempt and the cited evidence; `advance`
-  still writes format 1, and format 1 records verify exactly as before. The
+  authority. `advance` passes the same rules and vetoes; it cites no evidence,
+  so a view whose rule asks for approvals or checks refuses it, and those views
+  need `land`. Landings write head record format 2, which signs the attempt and
+  the cited evidence; `advance` still writes format 1, and format 1 records
+  verify exactly as before. The
   [design](docs/superpowers/specs/2026-12-09-tha-67-shared-head-advancement-design.md)
   has the protocol and its limits, and
   [docs/tha-67-verification.md](docs/tha-67-verification.md) what was observed.

@@ -49,9 +49,11 @@ writes to a repository with a lock in its own process
 with a plain `put`. Two servers on one prefix would overwrite each other's view
 updates, and nonce cleanup in one could delete a record the other wrote.
 `S3Backend`'s conditional writes are atomic across nodes, but the server is not
-yet; that is THA-68 and THA-69. THA-67 made the trusted service's landings safe
-between processes, and this keyless server does not use them. Nothing detects a
-second server, so this rule is the operator's to keep.
+yet; that is THA-68 and THA-69. THA-67's trusted-service landings, which this
+keyless server does not use, cannot fork a view or land one attempt twice on a
+`shared` backend, but they order revocations and vetoes only within one
+authority, so they do not lift this rule either. Nothing detects a second
+server, so this rule is the operator's to keep.
 
 Several servers can share a bucket under different prefixes. Prefixes end in
 `/`, so `s3://b/team` and `s3://b/team2` never see each other's keys. A prefix
