@@ -10,6 +10,7 @@ import { constants } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
+import { CACHE_USAGE, cacheCommand } from './cache/command';
 import {
   compareRuns,
   deriveThresholds,
@@ -55,7 +56,8 @@ const USAGE = `usage:
                      [--repeats N] [--warmup N] [--exclude glob,...] [--out file]
                      A/A noise study of this commit; writes the thresholds file
 ${WORKLOAD_USAGE}
-${DRILL_USAGE}`;
+${DRILL_USAGE}
+${CACHE_USAGE}`;
 
 // `run` defaults for the method. The budget is a fifth of `record`'s.
 const RUN_DEFAULTS = { repeats: 10, warmup: 2, budgetMs: 120_000 };
@@ -436,6 +438,7 @@ export async function run(
     if (command === 'noise') return await noiseCommand(rest, host);
     if (command === 'workload') return await workloadCommand(rest, host);
     if (command === 'drill') return await drillCommand(rest, host);
+    if (command === 'cache') return await cacheCommand(rest, host);
     throw new UsageError(
       command === undefined ? 'no command' : `unknown command ${command}`
     );

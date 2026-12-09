@@ -43,6 +43,13 @@ signatures already on the source.
   with `wrong_state` and a version the view does not have with
   `not_in_evidence`. A path the authorization does not cover is left out, and
   `changes` counts the changed paths it left out in `hidden`.
+- `MigratorOptions.contentCache` takes an object cache, normally an
+  `ObjectCache` from `@thaddeus.run/cache` over the same backend with
+  `verifyTrustedObject` as its verifier. Those served reads then take sealed
+  content and revisions from it, after the authorization check and before key
+  custody opens them; a cached record that does not open is evicted and read
+  again from the backend. `verify`, `export` and the other steps that prove what
+  the backend holds never use it.
 
 `transfer` needs the `Migrator` and the owner's `Authorization` in the same
 process. A client that talks to a hosted service over HTTP has neither, so it

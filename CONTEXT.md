@@ -222,6 +222,16 @@ user's transfer across every organization they reach, past which ThadHub refuses
 new work. _Avoid_: Quota, which names the keyless server's per-owner ceilings;
 rate limit, which bounds requests per minute.
 
+**Immutable object**: Stored bytes whose name fixes them, such as content filed
+under its content address or a revision filed under its id. A cache may keep it.
+_Avoid_: Blob, which says nothing about whether it can change; record, for
+heads, policies and states that a later write replaces.
+
+**Derived result**: Output a versioned piece of code computed from immutable
+objects, such as file facts or a symbol graph. It is keyed by those objects'
+addresses and the code's version, so it never goes stale. _Avoid_: Index or
+projection of a head, which follows something that moves.
+
 **Performance target**: A number a build is held to, as distinct from a
 measurement, which names the environment and the run that observed it. _Avoid_:
 Capability, result or benchmark when no run is linked.

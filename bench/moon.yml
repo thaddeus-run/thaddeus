@@ -71,3 +71,15 @@ tasks:
     options:
       cache: false
       runInCI: 'skip'
+
+  # The shared object cache measurement (THA-70): agents reading one migrated
+  # revision with no cache, a cold cache, a warm memory tier and a warm disk
+  # tier. Pass flags after `--`, e.g.
+  # `CI= moonx bench:cache -- --agents 8 --files 200`.
+  cache:
+    command: 'bun src/cli.ts cache'
+    deps:
+      - '^:build'
+    options:
+      cache: false
+      runInCI: 'skip'

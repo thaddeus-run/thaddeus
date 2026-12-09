@@ -88,6 +88,15 @@ pointer. Other signed-record-log persistence ships too (provenance, veto,
 reputation, symbol-ops — see the Server section). SQLite/S3 backends,
 compaction/GC, and a Git gateway are the next steps.
 
+`@thaddeus.run/cache` sits in front of a backend for immutable objects only
+(THA-70). `ObjectCache` keeps what its verifier binds to a name, so heads,
+policies and states always come from the backend, and one fetch per name serves
+every workspace on a node, from memory or from a directory sealed under a cache
+key. `DerivedCache` keys computed results by their inputs' content addresses and
+the deriver's version. The trusted service's `Migrator` reads sealed content and
+revisions through an `ObjectCache` on served reads; the keyless server does not
+use it.
+
 ## Server (infrastructure, not a pillar)
 
 The durable `Platform` is reachable over HTTP via `@thaddeus.run/server`, today

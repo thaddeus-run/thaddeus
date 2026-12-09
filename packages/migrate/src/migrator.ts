@@ -10,6 +10,7 @@ import { type HeadRecord, verifyHead } from '@thaddeus.run/log';
 import {
   address,
   type Backend,
+  decodeRecord,
   encodeRecord,
   type EncryptedObject,
 } from '@thaddeus.run/store';
@@ -41,6 +42,7 @@ import {
   verifyEvidence,
 } from './evidence';
 import { changedPaths, type Entry } from './history';
+import type { TrustedObjectCache } from './objects';
 import {
   type FileFacts,
   fileFacts,
@@ -236,6 +238,10 @@ export interface MigratorOptions {
   // Whether `seedPatches` may run. Only a host that serves test hooks sets
   // it, as the hub does on its test stages; any other migrator refuses.
   readonly testHooks?: boolean;
+  // Where reads that serve a caller find sealed content and revisions
+  // before the backend: an object cache over `backend` whose verifier is
+  // `verifyTrustedObject`. See `TrustedObjectCache`.
+  readonly contentCache?: TrustedObjectCache;
 }
 
 interface StoredContent {
@@ -674,6 +680,7 @@ export class Migrator {
   readonly #patchBytes: number;
   readonly #whyBytes: number;
   readonly #testHooks: boolean;
+  readonly #contentCache: TrustedObjectCache | undefined;
   readonly #locks = new Map<string, Promise<unknown>>();
 
   constructor(options: MigratorOptions) {
@@ -688,6 +695,7 @@ export class Migrator {
     this.#patchBytes = options.patchBytes ?? PATCH_BYTES;
     this.#whyBytes = options.whyBytes ?? WHY_BYTES;
     this.#testHooks = options.testHooks === true;
+    this.#contentCache = options.contentCache;
   }
 
   /** The DID of the service this migrator writes for. */
@@ -1376,7 +1384,13 @@ export class Migrator {
     }
     const stored = await this.#facts(tenant, repo, entry);
     if (stored !== undefined) return stored;
-    const bytes = await this.#openFile(tenant, repo, authorization, entry);
+    const bytes = await this.#openFile(
+      tenant,
+      repo,
+      authorization,
+      entry,
+      true
+    );
     if (bytes === undefined) {
       throw new MigrationError('incomplete', `${path} is not sealed`);
     }
@@ -1431,7 +1445,7 @@ export class Migrator {
     this.#has(view, head, wanted);
     const records = await this.#chain(tenant, repo, view, head, wanted);
     const record = records.at(-1) ?? head;
-    const entries = await this.#entries(tenant, repo, record);
+    const entries = await this.#entries(tenant, repo, record, true);
     return {
       version: record.version,
       revision: record.revision,
@@ -1462,7 +1476,13 @@ export class Migrator {
         `${view} has no readable ${path} at version ${version}`
       );
     }
-    const bytes = await this.#openFile(tenant, repo, authorization, entry);
+    const bytes = await this.#openFile(
+      tenant,
+      repo,
+      authorization,
+      entry,
+      true
+    );
     if (bytes === undefined) {
       throw new MigrationError('incomplete', `${path} is not sealed`);
     }
@@ -1506,10 +1526,13 @@ export class Migrator {
       );
     }
     await this.#require(tenant, repo, ['cutover']);
-    const bytes = await this.#openFile(tenant, repo, authorization, {
-      path: file.path,
-      contentId: file.contentId,
-    });
+    const bytes = await this.#openFile(
+      tenant,
+      repo,
+      authorization,
+      { path: file.path, contentId: file.contentId },
+      true
+    );
     if (bytes === undefined) {
       throw new MigrationError(
         'not_in_evidence',
@@ -1705,9 +1728,11 @@ export class Migrator {
     );
     const at = (v: number): ServiceHeadRecord | undefined =>
       records.find((r) => r.version === v);
-    const after = await this.#entries(tenant, repo, at(version));
+    const after = await this.#entries(tenant, repo, at(version), true);
     const before =
-      version === 0 ? [] : await this.#entries(tenant, repo, at(version - 1));
+      version === 0
+        ? []
+        : await this.#entries(tenant, repo, at(version - 1), true);
     const all = fileChanges(before, after);
     const changed = all.filter((c) => authorization.allows(c.path));
     return { changed, hidden: all.length - changed.length };
@@ -3226,16 +3251,46 @@ export class Migrator {
   }
 
   // Opens one sealed file and checks it is the content the owner signed.
-  // Undefined when the file was never sealed.
+  // Undefined when the file was never sealed. A `served` read, one that
+  // answers a caller, takes the sealed record from the content cache when
+  // there is one. Steps that must prove what the backend holds read the
+  // backend. A cached record that does not open or does not match is
+  // evicted and read once more from the backend, which covers a record the
+  // backend replaced after the cache took it; a second failure is thrown.
   async #openFile(
     tenant: string,
     repo: string,
     authorization: Authorization,
-    file: FileRef
+    file: FileRef,
+    served = false
   ): Promise<Uint8Array | undefined> {
-    const record = await this.#read<StoredContent>(
-      contentKey(tenant, repo, file)
+    const key = contentKey(tenant, repo, file);
+    const cache = served ? this.#contentCache : undefined;
+    if (cache !== undefined) {
+      try {
+        const cached = await this.#fromCache<StoredContent>(cache, key);
+        if (cached !== null) {
+          return await this.#openRecord(authorization, file, cached);
+        }
+      } catch (error) {
+        if (!fromStorage(error)) throw error;
+        await cache.evict(key);
+      }
+    }
+    return this.#openRecord(
+      authorization,
+      file,
+      await this.#read<StoredContent>(key)
     );
+  }
+
+  // A stored content record opened through key custody and checked against
+  // the file it should hold.
+  async #openRecord(
+    authorization: Authorization,
+    file: FileRef,
+    record: StoredContent | undefined
+  ): Promise<Uint8Array | undefined> {
     if (record === undefined) return undefined;
     if (record.v !== 1) unsupported('content version', record.v);
     if (record.path !== file.path || record.contentId !== file.contentId) {
@@ -3352,10 +3407,13 @@ export class Migrator {
   }
 
   // Every file in the revision a head record names, before any path filter.
+  // A `served` read takes the revision from the content cache when there
+  // is one, and from the backend if the cache fails.
   async #entries(
     tenant: string,
     repo: string,
-    record: ServiceHeadRecord | undefined
+    record: ServiceHeadRecord | undefined,
+    served = false
   ): Promise<Entry[]> {
     if (record === undefined) {
       throw new MigrationError(
@@ -3363,11 +3421,18 @@ export class Migrator {
         'a service head record is missing'
       );
     }
-    const revision = await this.#read<{
+    const key = `${trustedPrefix(tenant, repo)}revision/${record.revision}`;
+    type StoredRevision = {
       v: number;
       id: string;
       entries: [string, string][];
-    }>(`${trustedPrefix(tenant, repo)}revision/${record.revision}`);
+    };
+    const cached =
+      served && this.#contentCache !== undefined
+        ? await this.#fromCache<StoredRevision>(this.#contentCache, key)
+        : null;
+    const revision =
+      cached === null ? await this.#read<StoredRevision>(key) : cached;
     if (revision === undefined) {
       throw new MigrationError(
         'incomplete',
@@ -3502,6 +3567,28 @@ export class Migrator {
     return readRecord<T>(this.#backend, key);
   }
 
+  // A record through the content cache: the decoded record, undefined when
+  // the backend does not hold it, or null when the cache itself failed (its
+  // disk, or a verifier that refused what the backend holds), so the caller
+  // reads the backend and gets the backend's own answer.
+  async #fromCache<T>(
+    cache: TrustedObjectCache,
+    key: string
+  ): Promise<T | undefined | null> {
+    let bytes: Uint8Array | undefined;
+    try {
+      bytes = await cache.get(key);
+    } catch {
+      return null;
+    }
+    if (bytes === undefined) return undefined;
+    try {
+      return decodeRecord(bytes) as T;
+    } catch {
+      return null;
+    }
+  }
+
   // Content-addressed records are written once; a second write of the same
   // key is the same record and is skipped. True when this call wrote it.
   async #create(key: string, bytes: Uint8Array): Promise<boolean> {
@@ -3523,4 +3610,20 @@ export class Migrator {
     });
     return result;
   }
+}
+
+// Whether opening a cached content record failed because of the record
+// itself, so reading it again from the backend may succeed: it does not
+// decrypt, its seal is malformed, or it names or holds other content. A
+// refused authorization is not, and is thrown as it is.
+function fromStorage(error: unknown): boolean {
+  if (error instanceof AuthorityError) {
+    return error.code === 'decrypt_failed' || error.code === 'malformed';
+  }
+  if (error instanceof MigrationError) {
+    return (
+      error.code === 'content_mismatch' || error.code === 'unsupported_format'
+    );
+  }
+  return false;
 }
