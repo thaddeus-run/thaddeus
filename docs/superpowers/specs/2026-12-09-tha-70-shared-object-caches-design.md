@@ -173,7 +173,8 @@ The disk budget counts header and payload. A write reserves its space and evicts
 before it starts, and a write that the reservations of writes already running
 leave no room for is dropped, so writes in flight together cannot pass the
 budget. At most `WRITE_QUEUE_BYTES` (64 MiB) of payload waits to be written at
-once, outside the memory budget; a write past that is dropped too. A dropped
+once, outside the memory budget; a write past that is dropped too, except that
+one entry larger than the cap is written when nothing else waits. A dropped
 entry is written on a later miss. An entry larger than the budget is not
 written.
 
@@ -181,9 +182,11 @@ written.
 a live process refuses with `CacheError` `locked`. A dead process's lock is
 taken over, and so is one naming this process's own id while this process does
 not have the directory open, as after a container restart that reuses the id.
-Two processes taking over one stale lock at the same instant can both succeed;
-the lock guards against a second server started by mistake, not a planned race.
-`close` waits for writes in flight and removes the lock.
+Two processes taking over one stale lock at the same instant can both succeed,
+and process ids belong to a pid namespace, so two containers that share one
+cache volume and both run as pid 1 take over each other's lock. The lock guards
+against a second server started by mistake on one host; give each container its
+own cache directory. `close` waits for writes in flight and removes the lock.
 
 ## 5. Failures
 

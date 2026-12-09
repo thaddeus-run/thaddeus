@@ -3,13 +3,14 @@ import {
   mkdir,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   stat,
   utimes,
   writeFile,
 } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 
 import { type CacheCipher, FINGERPRINT_BYTES } from './cipher';
 import { CacheError } from './errors';
@@ -43,9 +44,10 @@ const SHARD = /^[0-9a-f]{2}$/;
 // memory budget; the entry is written on a later miss.
 export const WRITE_QUEUE_BYTES: number = 64 * 1024 * 1024;
 
-// Directories this process has open, so a lock naming this process's own id
-// is told apart: live when the directory is open here, left by an earlier
-// run when not, as after a container restart that reuses the id.
+// Directories this process has open, by real path, so a lock naming this
+// process's own id is told apart: live when the directory is open here under
+// any spelling, left by an earlier run when not, as after a container restart
+// that reuses the id.
 const openHere = new Set<string>();
 
 export type EntryKind = 1 | 2;
@@ -80,6 +82,8 @@ interface WriteJob {
 
 export class DiskTier {
   readonly #dir: string;
+  // The directory's real path, set at open: what `openHere` holds.
+  #real = '';
   readonly #root: string;
   readonly #staging: string;
   readonly #max: number;
@@ -140,12 +144,13 @@ export class DiskTier {
     }
     const tier = new DiskTier(options, kind, counters);
     await mkdir(tier.#staging, { recursive: true });
-    await takeLock(tier.#dir);
-    openHere.add(resolve(tier.#dir));
+    tier.#real = await realpath(tier.#dir);
+    await takeLock(tier.#dir, tier.#real);
+    openHere.add(tier.#real);
     try {
       await tier.#recover();
     } catch (error) {
-      openHere.delete(resolve(tier.#dir));
+      openHere.delete(tier.#real);
       await rm(join(tier.#dir, 'lock'), { force: true });
       throw error;
     }
@@ -202,7 +207,8 @@ export class DiskTier {
   write(id: string, payload: Uint8Array): void {
     if (this.#closed || this.#index.has(id) || this.#writes.has(id)) return;
     const queued = payload.byteLength;
-    if (this.#queued + queued > WRITE_QUEUE_BYTES) return;
+    // One entry larger than the cap is still written when nothing waits.
+    if (this.#queued > 0 && this.#queued + queued > WRITE_QUEUE_BYTES) return;
     this.#queued += queued;
     const job: WriteJob = { cancelled: false, done: Promise.resolve() };
     job.done = this.#write(id, payload, job)
@@ -246,7 +252,7 @@ export class DiskTier {
     await this.flush();
     this.#closed = true;
     await this.flush();
-    openHere.delete(resolve(this.#dir));
+    openHere.delete(this.#real);
     await rm(join(this.#dir, 'lock'), { force: true });
   }
 
@@ -399,10 +405,12 @@ export function checkBudget(what: string, value: unknown): void {
 
 // Creates <dir>/lock holding this process's id. A lock whose process is gone
 // is taken over, and so is one naming this process when this process does
-// not have the directory open; a live one refuses with `locked`. Two processes taking over
-// one stale lock at the same instant can both succeed, so the lock guards
-// against a second server started by mistake, not against a planned race.
-async function takeLock(dir: string): Promise<void> {
+// not have the directory (`real`, its real path) open; a live one refuses
+// with `locked`. Two processes taking over one stale lock at the same instant
+// can both succeed, and process ids are per pid namespace, so the lock guards
+// against a second server started by mistake on one host, not against a
+// planned race or two containers sharing one volume.
+async function takeLock(dir: string, real: string): Promise<void> {
   const path = join(dir, 'lock');
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
@@ -417,7 +425,7 @@ async function takeLock(dir: string): Promise<void> {
     );
     const live =
       holder === process.pid
-        ? openHere.has(resolve(dir))
+        ? openHere.has(real)
         : Number.isSafeInteger(holder) && holder > 0 && alive(holder);
     if (live) {
       throw new CacheError(

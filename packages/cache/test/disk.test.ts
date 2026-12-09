@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -269,6 +270,42 @@ describe('ObjectCache on disk', () => {
     const second = await open(origin, at, key);
     await second.close();
   });
+
+  test('a second open through a symlink to a directory this process holds is refused', async () => {
+    const origin = new Origin();
+    const at = dir();
+    const real = join(at, 'real');
+    mkdirSync(real);
+    symlinkSync(real, join(at, 'link'));
+    const key = LocalCacheKey.generate();
+    const first = await open(origin, real, key);
+    const error = await open(origin, join(at, 'link'), key).catch(
+      (e: unknown) => e
+    );
+    expect((error as CacheError).code).toBe('locked');
+    await first.close();
+  });
+
+  test('an entry larger than the write queue is still written when nothing waits', async () => {
+    const origin = new Origin();
+    const { name } = origin.add('z'.repeat(WRITE_QUEUE_BYTES + 1024));
+    const at = dir();
+    const cache = await ObjectCache.open({
+      source: origin.source,
+      verify: verifyAddressed,
+      memoryBytes: 0,
+      maxObjectBytes: 2 * WRITE_QUEUE_BYTES,
+      disk: {
+        dir: at,
+        maxBytes: 4 * WRITE_QUEUE_BYTES,
+        cipher: LocalCacheKey.generate(),
+      },
+    });
+    await cache.get(name);
+    await cache.flush();
+    expect(cache.stats().diskEntries).toBe(1);
+    await cache.close();
+  }, 30_000);
 
   test("a lock naming this process's id, left by an earlier run, is taken over", async () => {
     // A container restarted after a crash often gets the same process id.
