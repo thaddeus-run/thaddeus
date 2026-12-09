@@ -17,7 +17,7 @@ future server route would. Everything below was observed in this session.
 
 ```bash
 export AGENT=1
-moonx cache:test       # 27 pass, 0 fail (new package)
+moonx cache:test       # 31 pass, 0 fail (new package)
 moonx migrate:test     # 145 pass, 0 fail (136 before this change)
 moonx authority:test   # 144 pass, 0 fail
 moonx bench:test       # 147 pass, 0 fail
@@ -60,7 +60,10 @@ and has six agents read every file at the head through `Migrator.readAt`.
 | The cache's `v1` directory deleted while running                | Every read answered from the origin; `errors` counted the failed disk work.                                                                                                                                                                                                                                                          |
 | Staging directory made read-only                                | The read answered from the origin, `errors` 1.                                                                                                                                                                                                                                                                                       |
 | A process killed with `SIGKILL` mid-write                       | `test/process.test.ts` runs a filling process, stops it with `SIGSTOP` while a write sits in staging, then kills it. Three runs, each leaving one unfinished staging file. A new process took over the dead lock, deleted the staging file, served every finished entry from disk and fetched the rest from the origin, `corrupt` 0. |
-| A second open of a live cache directory                         | Refused with `locked`. A lock naming a dead process was taken over.                                                                                                                                                                                                                                                                  |
+| A second open of a live cache directory                         | Refused with `locked`. A lock naming a dead process was taken over, and so was a lock naming this process's own id that this process did not hold, as a restarted container leaves.                                                                                                                                                  |
+| Twelve misses at once against a 4-entry disk budget             | Bytes on disk stayed within the budget; writes the running ones left no room for were dropped.                                                                                                                                                                                                                                       |
+| 24 misses of 4 MiB at once                                      | 16 were written: `WRITE_QUEUE_BYTES` (64 MiB) bounds what waits to be written.                                                                                                                                                                                                                                                       |
+| An entry evicted while its first write was held mid-seal        | The next miss wrote it again; the cancelled write did not block it.                                                                                                                                                                                                                                                                  |
 | A disk budget of 4 entries, 10 objects read                     | 4 entries on disk, 6 evictions, bytes on disk within the budget; on reopen with a budget of 2, the two oldest by file time went.                                                                                                                                                                                                     |
 
 ## Second identity and second tenant
@@ -106,18 +109,41 @@ path, and a revision with one entry removed, were refused under their names.
 ## Each guard is needed
 
 A script broke one guard at a time in `packages/cache/src` and
-`packages/migrate/src` and ran the suites. All 21 mutations failed at least one
+`packages/migrate/src` and ran the suites. All 25 mutations failed at least one
 test: the served-only cache, evict-and-retry, retry only on record failures, the
 verifier's key match, path digest and revision hash, the snapshot reading
 through the cache, verification of origin bytes and of disk bytes, one fill per
 name, copies on a memory hit, `evict` stopping a fill in flight, the fingerprint
 check, the header bound into the seal, staging cleanup, disk eviction, the lock,
 disk read errors as misses, least-recently-used order, derived inputs as content
-addresses, and the partition in the derived id. The first pass left four alive
-(unserved reads using the cache, retry on any authority error, uncopied memory
-hits, unverified disk bytes) and missed one whose pattern did not match the
-source; a test was added for each survivor, and the second pass, with the
-pattern fixed, failed all five.
+addresses, the partition in the derived id, and the four review fixes below. The
+first pass left four alive (unserved reads using the cache, retry on any
+authority error, uncopied memory hits, unverified disk bytes) and missed one
+whose pattern did not match the source; a test was added for each survivor, and
+the second pass, with the pattern fixed, failed all five.
+
+## Review findings fixed
+
+Sol was not reachable: the Codex provider is disabled in T3. An independent
+Claude reviewer, given the diff and not this document, found no blocker and two
+bugs in the disk tier, both reproduced with its own script:
+
+- Writes running at the same time could put the disk well past its budget: 12
+  misses at once against a 4-entry budget left 12 entries. A write the running
+  ones leave no room for is now dropped.
+- A stale lock naming this process's own id counted as live, so a container
+  restarted with the same id after a crash could not open its cache. Such a lock
+  is now taken over unless this process has the directory open.
+
+From its smaller points: a write cancelled by `evict` no longer keeps the next
+write of that entry from starting; a shard directory deleted while running is
+created again on the next write; what waits to be written is capped at 64 MiB;
+and the design now states that `readContent` can open content a rollback deleted
+from a warm cache for a caller that supplies its id, and that a cached record
+that fails to open leaves a deny in the audit log before the served read's
+allow. Each code fix has a test that failed without it. The measurements below
+were taken at `64ac0ac`, before these fixes; no run reached the disk budget or
+the write queue cap, so the fixes do not change those runs.
 
 ## Origin traffic and latency
 
