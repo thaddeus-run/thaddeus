@@ -3276,7 +3276,8 @@ export class Migrator {
         }
       } catch (error) {
         if (!fromStorage(error)) throw error;
-        await cache.evict(key);
+        // A cache that cannot evict still must not stop the backend read.
+        await cache.evict(key).catch(() => undefined);
       }
     }
     return this.#openRecord(

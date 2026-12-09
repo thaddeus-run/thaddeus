@@ -151,7 +151,12 @@ export class DerivedCache {
     const stored = await this.#disk?.read(id);
     if (stored !== undefined) {
       this.#diskHits += 1;
-      this.#counters.evictions += this.#memory.set(id, stored);
+      if (stored.byteLength > this.#maxEntry) {
+        // Kept under a larger limit than this cache now has.
+        await this.#disk?.delete(id);
+      } else {
+        this.#counters.evictions += this.#memory.set(id, stored);
+      }
       return stored;
     }
     const computed = await compute();

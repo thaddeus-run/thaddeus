@@ -15,6 +15,7 @@ import { join } from 'node:path';
 
 import { type CacheCipher, FINGERPRINT_BYTES } from './cipher';
 import { CacheError } from './errors';
+import { copyBytes } from './lru';
 
 // One cache directory: a file per entry, sealed under the host's cache key,
 // written whole through a staging file and a rename, and bounded in bytes by
@@ -214,7 +215,8 @@ export class DiskTier {
     // Recency for the next open, which orders entries by this time.
     const now = new Date();
     void utimes(path, now, now).catch(() => undefined);
-    return opened;
+    // A cipher may hand back a view of memory it keeps; own a copy.
+    return copyBytes(opened);
   }
 
   /**
@@ -302,11 +304,27 @@ export class DiskTier {
       `${id}.${bytesToHex(crypto.getRandomValues(new Uint8Array(8)))}`
     );
     try {
-      await Promise.all(
-        this.#evictFor().map((victim) =>
-          rm(this.#path(victim), { force: true })
+      // A victim whose file could not be removed is still on disk: it goes
+      // back into the index and the budget, and if this write no longer
+      // fits it is dropped.
+      const stuck = (
+        await Promise.all(
+          this.#evictFor().map(async ([victim, bytes]) => {
+            try {
+              await rm(this.#path(victim), { force: true });
+              return [];
+            } catch {
+              return [[victim, bytes] as const];
+            }
+          })
         )
-      );
+      ).flat();
+      for (const [victim, bytes] of stuck) {
+        this.#counters.errors += 1;
+        this.#index.set(victim, bytes);
+        this.#used += bytes;
+      }
+      if (this.#used + this.#reserved > this.#max) return;
       await mkdir(join(this.#root, id.slice(0, 2)), { recursive: true });
       const file = new Uint8Array(size);
       file.set(header, 0);
@@ -334,14 +352,14 @@ export class DiskTier {
 
   // Drops the least recently used entries from the index until what is on
   // disk and being written fits, and returns them for deletion.
-  #evictFor(): string[] {
-    const victims: string[] = [];
+  #evictFor(): (readonly [string, number])[] {
+    const victims: (readonly [string, number])[] = [];
     for (const [id, size] of this.#index) {
       if (this.#used + this.#reserved <= this.#max) break;
       this.#index.delete(id);
       this.#used -= size;
       this.#counters.evictions += 1;
-      victims.push(id);
+      victims.push([id, size]);
     }
     return victims;
   }
@@ -376,7 +394,7 @@ export class DiskTier {
       this.#used += entry.size;
     }
     await Promise.all(
-      this.#evictFor().map((id) => rm(this.#path(id), { force: true }))
+      this.#evictFor().map(([id]) => rm(this.#path(id), { force: true }))
     );
   }
 

@@ -9,7 +9,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import {
   type CacheCipher,
@@ -231,6 +231,34 @@ describe('ObjectCache on disk', () => {
     await cache.flush();
     expect(cache.stats().errors).toBeGreaterThan(0);
     expect(origin.reads).toBe(4);
+    await cache.close();
+  });
+
+  test('an evicted entry whose file cannot be removed still counts against the budget', async () => {
+    if (process.getuid?.() === 0) return; // root ignores the mode bits
+    const origin = new Origin();
+    const a = origin.add('a'.repeat(200));
+    const b = origin.add('b'.repeat(200));
+    const at = dir();
+    const maxBytes = HEADER_BYTES + 24 + 200 + 16;
+    const cache = await open(origin, at, LocalCacheKey.generate(), {
+      maxBytes,
+    });
+    await cache.get(a.name);
+    await cache.flush();
+    const shard = dirname(entryFiles(at)[0]?.path ?? '');
+    chmodSync(shard, 0o500);
+    try {
+      await cache.get(b.name);
+      await cache.flush();
+      expect(cache.stats().diskBytes).toBeLessThanOrEqual(maxBytes);
+      expect(
+        entryFiles(at).reduce((n, f) => n + f.data.byteLength, 0)
+      ).toBeLessThanOrEqual(maxBytes);
+      expect(cache.stats().errors).toBeGreaterThan(0);
+    } finally {
+      chmodSync(shard, 0o700);
+    }
     await cache.close();
   });
 

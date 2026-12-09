@@ -17,7 +17,7 @@ future server route would. Everything below was observed in this session.
 
 ```bash
 export AGENT=1
-moonx cache:test       # 37 pass, 0 fail (new package)
+moonx cache:test       # 40 pass, 0 fail (new package)
 moonx migrate:test     # 145 pass, 0 fail (136 before this change)
 moonx authority:test   # 144 pass, 0 fail
 moonx bench:test       # 147 pass, 0 fail
@@ -51,20 +51,20 @@ and has six agents read every file at the head through `Migrator.readAt`.
 
 ## Restart recovery and disk failures
 
-| Scenario                                                        | Observed                                                                                                                                                                                                                                                                                                                             |
-| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Service and cache restarted over a `FileBackend` and cache dir  | The reopened service read all 24 files and the revision from disk: 0 origin fetches, 48 disk hits with memory off.                                                                                                                                                                                                                   |
-| One byte of one entry flipped on disk, then a restart           | `corrupt` 1, one origin fetch, every read correct.                                                                                                                                                                                                                                                                                   |
-| A flipped byte, a cut-short file, one entry's file over another | `corrupt` 3, three origin fetches, all three objects right, and on the next restart all three read from disk again.                                                                                                                                                                                                                  |
-| A new cache key                                                 | The old entry is deleted as `stale` and fetched again.                                                                                                                                                                                                                                                                               |
-| The cache's `v1` directory deleted while running                | Every read answered from the origin; `errors` counted the failed disk work.                                                                                                                                                                                                                                                          |
-| Staging directory made read-only                                | The read answered from the origin, `errors` 1.                                                                                                                                                                                                                                                                                       |
-| A process killed with `SIGKILL` mid-write                       | `test/process.test.ts` runs a filling process, stops it with `SIGSTOP` while a write sits in staging, then kills it. Three runs, each leaving one unfinished staging file. A new process took over the dead lock, deleted the staging file, served every finished entry from disk and fetched the rest from the origin, `corrupt` 0. |
-| A second open of a live cache directory                         | Refused with `locked`. A lock naming a dead process was taken over, and so was a lock naming this process's own id that this process did not hold, as a restarted container leaves.                                                                                                                                                  |
-| Twelve misses at once against a 4-entry disk budget             | Bytes on disk stayed within the budget; writes the running ones left no room for were dropped.                                                                                                                                                                                                                                       |
-| 24 misses of 4 MiB at once                                      | 16 were written: `WRITE_QUEUE_BYTES` (64 MiB) bounds what waits to be written.                                                                                                                                                                                                                                                       |
-| An entry evicted while its first write was held mid-seal        | The next miss wrote it again; the cancelled write did not block it.                                                                                                                                                                                                                                                                  |
-| A disk budget of 4 entries, 10 objects read                     | 4 entries on disk, 6 evictions, bytes on disk within the budget; on reopen with a budget of 2, the two oldest by file time went.                                                                                                                                                                                                     |
+| Scenario                                                                                          | Observed                                                                                                                                                                                                                                                                                                                             |
+| ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Service and cache reopened in the same process over a `FileBackend` and cache dir, same cache key | The reopened service read all 24 files and the revision from disk: 0 origin fetches, 48 disk hits with memory off. The separate-process case is the `SIGKILL` row below.                                                                                                                                                             |
+| One byte of one entry flipped on disk, then a restart                                             | `corrupt` 1, one origin fetch, every read correct.                                                                                                                                                                                                                                                                                   |
+| A flipped byte, a cut-short file, one entry's file over another                                   | `corrupt` 3, three origin fetches, all three objects right, and on the next restart all three read from disk again.                                                                                                                                                                                                                  |
+| A new cache key                                                                                   | The old entry is deleted as `stale` and fetched again.                                                                                                                                                                                                                                                                               |
+| The cache's `v1` directory deleted while running                                                  | Every read answered from the origin; `errors` counted the failed disk work.                                                                                                                                                                                                                                                          |
+| Staging directory made read-only                                                                  | The read answered from the origin, `errors` 1.                                                                                                                                                                                                                                                                                       |
+| A process killed with `SIGKILL` mid-write                                                         | `test/process.test.ts` runs a filling process, stops it with `SIGSTOP` while a write sits in staging, then kills it. Three runs, each leaving one unfinished staging file. A new process took over the dead lock, deleted the staging file, served every finished entry from disk and fetched the rest from the origin, `corrupt` 0. |
+| A second open of a live cache directory                                                           | Refused with `locked`. A lock naming a dead process was taken over, and so was a lock naming this process's own id that this process did not hold, as a restarted container leaves.                                                                                                                                                  |
+| Twelve misses at once against a 4-entry disk budget                                               | Bytes on disk stayed within the budget; writes the running ones left no room for were dropped.                                                                                                                                                                                                                                       |
+| 24 misses of 4 MiB at once                                                                        | 16 were written: `WRITE_QUEUE_BYTES` (64 MiB) bounds what waits to be written.                                                                                                                                                                                                                                                       |
+| An entry evicted while its first write was held mid-seal                                          | The next miss wrote it again; the cancelled write did not block it.                                                                                                                                                                                                                                                                  |
+| A disk budget of 4 entries, 10 objects read                                                       | 4 entries on disk, 6 evictions, bytes on disk within the budget; on reopen with a budget of 2, the two oldest by file time went.                                                                                                                                                                                                     |
 
 ## Second identity and second tenant
 
@@ -101,10 +101,12 @@ bytes. Another file's record under this name: the same. A cache whose `get`
 throws: the read went to the backend.
 
 `verifyTrustedObject` was run over every key one migration wrote. It accepted
-exactly `trusted/acme/<digest>/content` and `trusted/acme/<digest>/revision`
-keys, and refused `authority/head`, `authority/policy`, `authority/key`,
-`migrate/acme` and every other key. A content record edited to name another
-path, and a revision with one entry removed, were refused under their names.
+exactly the keys of the form
+`trusted/acme/<repo digest>/content/<path digest>/<content id>` and
+`trusted/acme/<repo digest>/revision/<revision>`, and refused `authority/head`,
+`authority/policy`, `authority/key`, `migrate/acme` and every other key. A
+content record edited to name another path, and a revision with one entry
+removed, were refused under their names.
 
 ## Each guard is needed
 
@@ -172,6 +174,20 @@ at `64ac0ac`, before these fixes; no run reached the disk budget or the write
 queue cap, and the sources return plain `Uint8Array`s, so the fixes do not
 change those runs.
 
+CodeRabbit then raised twelve points. Two were already fixed: the `Buffer`
+copies, and the cancelled-write race, closed by chaining a write behind a
+cancelled one. Fixed now: an evicted entry whose file cannot be removed goes
+back into the index and the budget, and the write that needed its room is
+dropped; a zero memory budget keeps nothing, not even an empty result;
+`DerivedCache` drops a disk result over a smaller `maxEntryBytes` as
+`ObjectCache` does; a disk payload is copied out of whatever the cipher
+returned; the migrator reads the backend even when the cache's `evict` rejects;
+the bench passes `AWS_SESSION_TOKEN`; and this document's wording on the
+in-process reopen, the accepted key shapes and the warm disk pass. Each of the
+four code fixes with a test failed it without the fix. Declined: closing the
+bench's caches when a pass throws, since the bench is one process that exits on
+the error.
+
 ## Origin traffic and latency
 
 `bench cache` (`CI= moonx bench:cache`), at commit `64ac0ac`: 8 agents read
@@ -202,8 +218,10 @@ Through the trusted service:
 
 The cold pass fetched each of the 200 files and the revision once: 201 misses,
 with 68 (FileBackend) and 86 (MinIO) lookups joining a fill already running. The
-warm disk pass, after a restart, took the 201 objects from disk and the rest
-from memory. Origin bytes fell from 37.5 MB to 2.1 MB cold and to 0.97 MB warm;
+warm disk pass reopened the cache in the same process with an empty memory tier:
+201 lookups read from disk, and the rest were memory hits (2,790 on FileBackend,
+2,999 on MinIO) or joined a disk read already running (209 on FileBackend, none
+on MinIO). Origin bytes fell from 37.5 MB to 2.1 MB cold and to 0.97 MB warm;
 what remains is the migration state, read twice per read.
 
 These end-to-end latencies do not show the cache's effect. The no-cache pass run
@@ -231,13 +249,16 @@ decryption.
 | warm memory | MinIO       | 0           | 0.022 ms | 0.057 ms |
 | warm disk   | MinIO       | 0           | 0.172 ms | 0.588 ms |
 
-On a local disk a warm disk hit costs about what `FileBackend` does, since it
-reads a file and also opens a seal. Against MinIO on loopback a warm disk hit
-was about 18 times faster at the median than the origin, and a memory hit about
-140 times. A first run earlier in the session, from the same code before lint
-fixes in the bench script, gave the same origin counts and medians of the same
-order: on MinIO 2.93 ms from the origin, 1.63 ms cold, 0.029 ms from memory and
-0.184 ms from disk.
+The warm disk pass keeps the memory tier on, so its median is a figure for the
+pass, not the cost of one disk hit: each object's first get reads disk, and the
+other agents' gets of it join that read or hit memory. On MinIO that pass's
+median was 0.172 ms against 3.03 ms from the origin, and the warm memory pass,
+all memory hits, 0.022 ms. On `FileBackend` the warm disk pass was about as fast
+as the origin (0.152 ms against 0.144 ms): a disk hit reads a file, as
+`FileBackend` does, and also opens a seal. A first run earlier in the session,
+from the same code before lint fixes in the bench script, gave the same origin
+counts and medians of the same order: on MinIO 2.93 ms from the origin, 1.63 ms
+cold, 0.029 ms from memory and 0.184 ms from disk.
 
 ## Not verified here
 

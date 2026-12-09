@@ -97,6 +97,40 @@ describe('DerivedCache', () => {
     ).toBe('derived');
   });
 
+  test('a zero memory budget keeps nothing, not even an empty result', async () => {
+    const cache = await DerivedCache.open({ memoryBytes: 0 });
+    let runs = 0;
+    const compute = () => {
+      runs += 1;
+      return Promise.resolve(new Uint8Array(0));
+    };
+    await cache.get(key(), compute);
+    await cache.get(key(), compute);
+    expect(runs).toBe(2);
+  });
+
+  test('a disk result over a smaller maxEntryBytes is returned and dropped', async () => {
+    const d = tempDir();
+    dirs.push(d);
+    const disk = {
+      dir: d.dir,
+      maxBytes: 1 << 20,
+      cipher: LocalCacheKey.generate(),
+    };
+    const large = await DerivedCache.open({ disk });
+    await large.get(key(), () => Promise.resolve(new Uint8Array(2048)));
+    await large.close();
+    const small = await DerivedCache.open({ disk, maxEntryBytes: 1024 });
+    const result = await small.get(key(), () => Promise.resolve(bytes('x')));
+    expect(result.byteLength).toBe(2048);
+    expect(small.stats()).toMatchObject({
+      diskHits: 1,
+      memoryBytes: 0,
+      diskEntries: 0,
+    });
+    await small.close();
+  });
+
   test('a failed computation is not kept', async () => {
     const cache = await DerivedCache.open();
     let runs = 0;

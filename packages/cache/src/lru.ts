@@ -42,7 +42,8 @@ export class ByteLru {
    */
   set(key: string, value: Uint8Array): number {
     this.delete(key);
-    if (value.byteLength > this.#max) return 0;
+    // A zero budget turns the tier off, even for empty values.
+    if (this.#max === 0 || value.byteLength > this.#max) return 0;
     let evicted = 0;
     for (const [oldest, bytes] of this.#entries) {
       if (this.#bytes + value.byteLength <= this.#max) break;

@@ -430,6 +430,24 @@ describe('a migrator reading through a shared object cache', () => {
     );
     expect(evicted).toEqual([target, nameOf('src/f05.ts')]);
 
+    // A cache whose evict fails still lets the backend read go ahead.
+    const failing: TrustedObjectCache = {
+      get: (name) => serve(name),
+      evict: () => Promise.reject(new Error('evict failed')),
+    };
+    const stubborn = new Migrator({
+      authority: s.authority,
+      custody: s.custody,
+      backend: s.backend,
+      now: s.clock.now,
+      contentCache: failing,
+    });
+    serve = async (name) =>
+      s.backend.get(name === nameOf('src/f07.ts') ? other : name);
+    expect(text(await stubborn.readAt(auth, 'main', 1, 'src/f07.ts'))).toBe(
+      content['src/f07.ts'] ?? ''
+    );
+
     // A cache that fails outright costs only the cache.
     serve = async () => {
       throw new Error('cache disk gone');
