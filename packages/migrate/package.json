@@ -56,6 +56,7 @@
   },
   "devDependencies": {
     "@thaddeus.run/agent": "workspace:*",
+    "@thaddeus.run/cache": "workspace:*",
     "@thaddeus.run/server": "workspace:*",
     "@types/bun": "catalog:",
     "@typescript/native-preview": "catalog:",

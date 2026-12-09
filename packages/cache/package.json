@@ -1,0 +1,55 @@
+{
+  "name": "@thaddeus.run/cache",
+  "version": "0.1.14-alpha",
+  "description": "Bounded node-local caches for immutable repository objects and versioned derived results: one fill per name, verified bytes only, encrypted disk entries and recovery from torn writes.",
+  "keywords": [
+    "cache",
+    "content-addressed",
+    "immutable",
+    "substrate"
+  ],
+  "homepage": "https://thaddeus.run",
+  "bugs": {
+    "url": "https://github.com/thaddeus-run/thaddeus/issues"
+  },
+  "license": "Apache-2.0",
+  "author": {
+    "name": "thaddeus.run",
+    "url": "https://thaddeus.run"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/thaddeus-run/thaddeus.git",
+    "directory": "packages/cache"
+  },
+  "files": [
+    "dist",
+    "LICENSE.md",
+    "README.md"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "prepublishOnly": "moon run cache:prepublish"
+  },
+  "dependencies": {
+    "@noble/hashes": "catalog:",
+    "@thaddeus.run/identity": "workspace:*",
+    "libsodium-wrappers-sumo": "catalog:"
+  },
+  "devDependencies": {
+    "@types/bun": "catalog:",
+    "@types/libsodium-wrappers-sumo": "catalog:",
+    "@typescript/native-preview": "catalog:",
+    "tsdown": "catalog:",
+    "typescript": "catalog:"
+  }
+}

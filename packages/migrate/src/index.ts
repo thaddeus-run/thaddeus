@@ -88,6 +88,8 @@ export type {
   PatchLines,
   StoredFilePatch,
 } from './patch';
+export { verifyTrustedObject } from './objects';
+export type { TrustedObjectCache } from './objects';
 export { buildReport, evidenceDigest, REPORT_FORMAT } from './report';
 export type { Report, ReportVersion } from './report';
 export { boundTarget, Source, transfer, transferTo } from './source';

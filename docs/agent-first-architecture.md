@@ -117,6 +117,15 @@ holds the protocol and its limits. No route calls it yet.
 [THA-69](https://linear.app/thaddeus-run/issue/THA-69) and
 [THA-68](https://linear.app/thaddeus-run/issue/THA-68) own that work.
 
+`@thaddeus.run/cache` ([THA-70](https://linear.app/thaddeus-run/issue/THA-70))
+lets one node fetch an immutable object once and serve it to every workspace. It
+keeps only bytes its verifier binds to the name, so heads, policies and
+migration states are never cached, and it never shares an entry between tenants.
+The trusted service's served reads go through it after the authorization check
+and before key custody. Each node has its own cache; the
+[design](superpowers/specs/2026-12-09-tha-70-shared-object-caches-design.md) has
+the limits.
+
 ### Direction
 
 Nothing below has shipped.

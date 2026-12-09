@@ -7,6 +7,27 @@ All notable changes to Thaddeus. Format follows
 
 ### Added
 
+- One node can fetch each immutable object from its backend once and serve it to
+  every workspace, agent and credential after that (THA-70). The new
+  `@thaddeus.run/cache` package has `ObjectCache`, a read-through cache that
+  keeps only bytes its verifier binds to the name, so heads, policies and other
+  mutable records are refused and never cached. Concurrent callers for one name
+  share one fetch. Entries live in memory and in an optional directory, each
+  within a byte budget, least recently used out first. Every disk entry is
+  sealed under a cache key and bound to its name; one that is cut short, rotted,
+  moved or sealed under another key is deleted and fetched again, and `open`
+  deletes what a killed process left half written. `DerivedCache` keeps results
+  computed from immutable inputs, keyed by their content addresses, a partition
+  and the deriver's version. `Migrator` in `@thaddeus.run/migrate` takes a
+  `contentCache` and reads sealed content and revisions through it on reads that
+  serve a caller, after the authorization check and before key custody opens
+  them; `verifyTrustedObject` is the verifier. Verification steps still read the
+  backend. `bench cache` measures origin traffic and latency with no cache, a
+  cold cache, a warm memory tier and a warm disk tier. The
+  [design](docs/superpowers/specs/2026-12-09-tha-70-shared-object-caches-design.md)
+  has the contract, and
+  [docs/tha-70-verification.md](docs/tha-70-verification.md) what was observed.
+
 - The trusted service can land on shared history under contention without an
   owner online (THA-67). `Authority.land` in `@thaddeus.run/authority` lands a
   candidate under an `integrate` credential only if the view's head is still the
