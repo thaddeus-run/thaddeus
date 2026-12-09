@@ -3,6 +3,7 @@ import {
   decodeRecord,
   DEFAULT_REPLAY_NONCE_CAPACITY,
   encodeRecord,
+  hasConditionalWrites,
   MAX_REPLAY_NONCE_CAPACITY,
   type ReplayNonceBackend,
 } from '@thaddeus.run/store';
@@ -18,15 +19,36 @@ import {
 } from './codec';
 import { AuthorityError, type AuthorityErrorCode } from './errors';
 import {
+  assertCheckResult,
+  assertRecordId,
+  type Candidate,
+  canonicalCandidate,
+  type CheckResult,
+  evidenceBytes,
+  evidenceId,
+  type EvidenceRecord,
+  MAX_EVIDENCE,
+  MAX_VETO_REASON,
+  type UnsignedEvidence,
+  verifyEvidenceRecord,
+  type VetoRecord,
+  type VetoState,
+} from './evidence';
+import {
   type ActorClaim,
   headBytes,
+  type HeadContent,
   headId,
+  type RequestedBy,
   type ServiceHeadRecord,
+  type ServiceHeadRecordV1,
+  type ServiceHeadRecordV2,
   verifyActorClaim,
   verifyHeadRecord,
 } from './head';
 import {
   canonicalPolicyBody,
+  landingRule,
   memberOf,
   type PolicyBody,
   type PolicyChange,
@@ -114,7 +136,11 @@ export type AuditEvent =
   | 'plaintext.write'
   | 'ticket.queue'
   | 'ticket.redeem'
-  | 'history.advance';
+  | 'history.advance'
+  | 'history.land'
+  | 'evidence.record'
+  | 'veto.record'
+  | 'veto.withdraw';
 
 // One audit entry. The service writes these itself; they record what it did
 // and for whom, and they are never signatures by the people they name.
@@ -153,6 +179,138 @@ export interface AdvanceInput {
   // authorization's paths, and the record names them.
   readonly changedPaths: readonly string[];
   readonly actorClaims?: readonly ActorClaim[];
+}
+
+export interface LandInput {
+  readonly view: string;
+  // The caller's identifier for this landing, unique per principal and view.
+  // A retry with the same attempt never lands twice: once the attempt has
+  // landed, every retry of the same request gets that record back.
+  readonly attempt: string;
+  // The id of the head record the candidate was built on, or null to create
+  // the view's first record. The landing happens only if this is still the
+  // view's head.
+  readonly base: string | null;
+  readonly revision: string;
+  // Every file path the revision changes against the base, from the host's
+  // own diff. Each must be inside the authorization's paths.
+  readonly changedPaths: readonly string[];
+  // The ids of the approvals and check results the landing cites. Each must
+  // be recorded for this exact candidate under the current policy version.
+  readonly evidence?: readonly string[];
+  readonly actorClaims?: readonly ActorClaim[];
+}
+
+// Where a landing attempt reserved its version. It is written with a
+// conditional write before the head record is created, so one attempt can
+// only ever be landing at one version.
+interface AttemptRecord {
+  readonly v: 1;
+  readonly attempt: string;
+  readonly principal: string;
+  readonly version: number;
+}
+
+// One stored veto and, once withdrawn, when.
+interface VetoEntry {
+  readonly veto: VetoRecord;
+  withdrawnAt: number | null;
+}
+
+// The parts of a credential that revocation is matched against.
+type Revocable = Pick<
+  CredentialClaims,
+  'id' | 'tenant' | 'subject' | 'principal' | 'issuedAt'
+>;
+
+const ATTEMPT_MAX = 256;
+const VETO_ID = /^[0-9a-f]{32}$/;
+
+/** Throws unless `attempt` is a usable landing attempt identifier. */
+function assertAttempt(attempt: unknown): asserts attempt is string {
+  try {
+    assertName('attempt', attempt);
+  } catch {
+    throw new AuthorityError(
+      'malformed',
+      `attempt must be 1-${ATTEMPT_MAX} characters with no control characters`
+    );
+  }
+}
+
+// What a landing asked for, as one string: a retry of an attempt must ask
+// for exactly the same thing to get the landed record back.
+function landingRequest(
+  view: string,
+  base: string | null,
+  revision: string,
+  paths: readonly string[],
+  evidence: readonly string[]
+): string {
+  return digest(
+    'thaddeus.authority.landing.v1',
+    JSON.stringify([view, base, revision, paths, evidence])
+  );
+}
+
+// Who asked, as a record names it, from the credential that authorized it.
+function requestedBy(claims: CredentialClaims): RequestedBy {
+  return {
+    principal: claims.principal,
+    subject: claims.subject,
+    kind: claims.kind,
+    credential: claims.id,
+  };
+}
+
+// The credential that recorded evidence or a veto, for revocation checks.
+function recorderOf(record: EvidenceRecord | VetoRecord): Revocable {
+  return {
+    id: record.requestedBy.credential,
+    tenant: record.tenant,
+    subject: record.requestedBy.subject,
+    principal: record.requestedBy.principal,
+    issuedAt: record.credentialIssuedAt,
+  };
+}
+
+// The actor claims for a record, each checked against its exact content and
+// copied, so freezing the record leaves the caller's objects alone.
+function checkedClaims(
+  content: HeadContent,
+  given: readonly ActorClaim[] = []
+): ActorClaim[] {
+  for (const claim of given) {
+    if (!verifyActorClaim(content, claim)) {
+      throw new AuthorityError(
+        'invalid_claim',
+        'an actor claim does not sign this exact advancement'
+      );
+    }
+  }
+  return given.map(({ did, signature }) => ({ did, signature }));
+}
+
+// A retry of an attempt that already landed gets its record back, but only
+// for exactly the request that landed.
+function retried(
+  landed: ServiceHeadRecordV2,
+  request: string
+): ServiceHeadRecordV2 {
+  const asked = landingRequest(
+    landed.view,
+    landed.previous,
+    landed.revision,
+    landed.paths,
+    landed.evidence
+  );
+  if (asked !== request) {
+    throw new AuthorityError(
+      'attempt_reused',
+      `attempt ${landed.attempt} already landed ${landed.view} version ${landed.version} with other content`
+    );
+  }
+  return landed;
 }
 
 interface Internals {
@@ -279,8 +437,25 @@ const policyKey = (tenant: string, version: number): string =>
   `${POLICY_PREFIX}${tenant}/${pad(version, 12)}`;
 const nameKey = (name: string): string =>
   digest('thaddeus.authority.name', name);
+const viewPath = (tenant: string, repo: string, view: string): string =>
+  `${tenant}/${nameKey(repo)}/${nameKey(view)}/`;
 const headPrefix = (tenant: string, repo: string, view: string): string =>
-  `authority/head/${tenant}/${nameKey(repo)}/${nameKey(view)}/`;
+  `authority/head/${viewPath(tenant, repo, view)}`;
+const vetoPrefix = (tenant: string, repo: string, view: string): string =>
+  `authority/veto/${viewPath(tenant, repo, view)}`;
+const attemptKey = (
+  tenant: string,
+  repo: string,
+  view: string,
+  principal: string,
+  attempt: string
+): string =>
+  `authority/attempt/${viewPath(tenant, repo, view)}${digest(
+    'thaddeus.authority.attempt',
+    JSON.stringify([principal, attempt])
+  )}`;
+const evidenceKey = (tenant: string, id: string): string =>
+  `authority/evidence/${tenant}/${id}`;
 
 /**
  * The trusted service's authority over one backend. It keeps every tenant's
@@ -306,6 +481,8 @@ export class Authority {
   // `${tenant}\n${did}` to the latest revocation time for that DID.
   readonly #revokedDids = new Map<string, number>();
   readonly #heads = new Map<string, ServiceHeadRecord | null>();
+  // Every veto of a view by its id, loaded on first use like the heads.
+  readonly #vetoes = new Map<string, Map<string, VetoEntry>>();
   readonly #locks = new Map<string, Promise<unknown>>();
   #auditSeq = 0;
 
@@ -845,7 +1022,7 @@ export class Authority {
     return policy.version;
   }
 
-  #isRevoked(claims: CredentialClaims): boolean {
+  #isRevoked(claims: Revocable): boolean {
     if (this.#revokedCredentials.has(claims.id)) return true;
     for (const did of [claims.subject, claims.principal]) {
       const at = this.#revokedDids.get(`${claims.tenant}\n${did}`);
@@ -1062,17 +1239,22 @@ export class Authority {
   }
 
   /**
-   * Advances a view's shared history under an `integrate` authorization. The
+   * Advances a view's shared history under an `integrate` authorization and
+   * writes a format 1 record, byte for byte as before format 2 existed. The
    * policy check and the version check happen inside the tenant's lock, so a
    * policy change or revocation either lands first and refuses this, or lands
    * after a record that names the policy version it was authorized under.
    * Every changed path must be inside the authorization, and the record names
    * them. The record says who requested it; only `actorClaims` are signatures.
+   *
+   * It passes the same gate as `land`: a standing veto refuses it, and so does
+   * a landing rule it cannot meet, since it cites no evidence. New landings
+   * use `land`, which also makes retries safe.
    */
   advance(
     authorization: Authorization,
     input: AdvanceInput
-  ): Promise<ServiceHeadRecord> {
+  ): Promise<ServiceHeadRecordV1> {
     const { claims, action } = internalsOf(authorization);
     if (action.scope !== 'integrate') {
       throw new AuthorityError(
@@ -1122,7 +1304,12 @@ export class Authority {
             }
           }
           this.check(authorization);
-          const tip = await this.head(tenant, repo, input.view);
+          const tip = await this.#currentHead(
+            tenant,
+            repo,
+            input.view,
+            (head) => (head?.version ?? null) === input.expectedVersion
+          );
           const current = tip?.version ?? null;
           if (input.expectedVersion !== current) {
             throw new AuthorityError(
@@ -1130,6 +1317,9 @@ export class Authority {
               `${input.view} is at version ${current ?? 'none'}, not ${input.expectedVersion ?? 'none'}`
             );
           }
+          const policy = this.policy(tenant);
+          await this.#assertNotVetoed(policy, repo, input.view, changed);
+          this.#assertRules(policy, repo, input.view, [], claims.principal);
           const content = {
             tenant,
             repo,
@@ -1139,38 +1329,20 @@ export class Authority {
             revision: input.revision,
             paths: changed,
           };
-          const given = [...(input.actorClaims ?? [])];
-          for (const claim of given) {
-            if (!verifyActorClaim(content, claim)) {
-              throw new AuthorityError(
-                'invalid_claim',
-                'an actor claim does not sign this exact advancement'
-              );
-            }
-          }
-          // Copied, so freezing the record leaves the caller's objects alone.
-          const actorClaims = given.map(({ did, signature }) => ({
-            did,
-            signature,
-          }));
+          const actorClaims = checkedClaims(content, input.actorClaims);
           const unsigned = {
             v: 1 as const,
             ...content,
             service: this.did,
             at: this.#now(),
-            policyVersion: this.policy(tenant).version,
-            requestedBy: {
-              principal: claims.principal,
-              subject: claims.subject,
-              kind: claims.kind,
-              credential: claims.id,
-            },
+            policyVersion: policy.version,
+            requestedBy: requestedBy(claims),
             actorClaims,
           };
           const signature = await this.#signer.sign(
             serviceSigningBytes(headBytes(unsigned))
           );
-          const record: ServiceHeadRecord = deepFreeze({
+          const record: ServiceHeadRecordV1 = deepFreeze({
             ...unsigned,
             id: headId(unsigned),
             signature: base64url(signature),
@@ -1192,6 +1364,699 @@ export class Authority {
           `${record.view} version ${record.version} at ${record.revision}`
       )
     );
+  }
+
+  /**
+   * Lands a candidate on a view under an `integrate` authorization and
+   * writes a format 2 record. It is a compare-and-swap on the view: the
+   * landing happens only if `base` is still the view's head, and of two
+   * landings from one base exactly one wins, even from two authorities over
+   * one backend. Losers get `stale_head`, rebuild on the new head and record
+   * their evidence again.
+   *
+   * Inside the tenant's lock it checks, in order: the authorization against
+   * the current policy; whether this attempt already landed, returning that
+   * record to a retry of the same request; the base; standing vetoes; that
+   * every cited approval and check is for this exact candidate and policy
+   * version, and that its recorder is not revoked; and the view's landing
+   * rule. Then it reserves the next version for the attempt with a
+   * conditional write and creates the record there.
+   */
+  land(
+    authorization: Authorization,
+    input: LandInput
+  ): Promise<ServiceHeadRecordV2> {
+    const { claims, action } = internalsOf(authorization);
+    if (action.scope !== 'integrate') {
+      throw new AuthorityError(
+        'scope_denied',
+        'landing on shared history needs an integrate authorization'
+      );
+    }
+    const backend = this.#backend;
+    if (!hasConditionalWrites(backend)) {
+      throw new TypeError('landing needs a backend with conditional writes');
+    }
+    assertName('view', input.view);
+    assertAttempt(input.attempt);
+    if (input.base !== null) assertRecordId('base', input.base);
+    assertName('revision', input.revision);
+    if (!Array.isArray(input.changedPaths)) {
+      throw new AuthorityError(
+        'malformed',
+        'changedPaths must list the paths the revision changes'
+      );
+    }
+    for (const path of input.changedPaths) assertPath(path);
+    const cited = input.evidence ?? [];
+    if (!Array.isArray(cited) || cited.length > MAX_EVIDENCE) {
+      throw new AuthorityError(
+        'malformed',
+        `evidence must list at most ${MAX_EVIDENCE} ids`
+      );
+    }
+    for (const id of cited) assertRecordId('an evidence id', id);
+    const changed = [...new Set(input.changedPaths)].sort(byCodeUnit);
+    const evidence = [...new Set(cited)].sort(byCodeUnit);
+    const { view, attempt, base, revision } = input;
+    const request = landingRequest(view, base, revision, changed, evidence);
+    const { tenant } = claims;
+    const { repo } = action;
+    const key = attemptKey(tenant, repo, view, claims.principal, attempt);
+    return this.#lock(tenant, () =>
+      this.#audited(
+        {
+          tenant,
+          event: 'history.land',
+          ...this.#who(claims),
+          scope: 'integrate',
+          repo,
+          paths: changed,
+        },
+        async () => {
+          for (const path of changed) {
+            if (!reaches(action.paths, action.except ?? [], path)) {
+              throw new AuthorityError(
+                'scope_denied',
+                `${path} changed but is outside the authorized paths`
+              );
+            }
+          }
+          this.check(authorization);
+          const reserved = await backend.getVersioned(key);
+          const reservation =
+            reserved === undefined
+              ? undefined
+              : (decodeRecord(reserved.bytes) as AttemptRecord);
+          const tip = await this.#currentHead(
+            tenant,
+            repo,
+            view,
+            (head) => (head?.id ?? null) === base
+          );
+          // A reservation at or below the head has either landed this
+          // attempt or lost its version to another landing. Read after the
+          // head, so a landing that finished in between is seen.
+          if (
+            reservation !== undefined &&
+            tip !== null &&
+            reservation.version <= tip.version
+          ) {
+            const landed = await this.#landedAs(
+              tenant,
+              repo,
+              view,
+              reservation.version,
+              attempt,
+              claims.principal
+            );
+            if (landed !== null) return retried(landed, request);
+          }
+          if ((tip?.id ?? null) !== base) {
+            throw new AuthorityError(
+              'stale_head',
+              `${view} is at ${tip === null ? 'no version' : `version ${tip.version} (${tip.id})`}, not ${base ?? 'empty'}`
+            );
+          }
+          const policy = this.policy(tenant);
+          await this.#assertNotVetoed(policy, repo, view, changed);
+          const content: HeadContent = {
+            tenant,
+            repo,
+            view,
+            version: tip === null ? 0 : tip.version + 1,
+            previous: base,
+            revision,
+            paths: changed,
+          };
+          const records = await this.#citedEvidence(policy, content, evidence);
+          this.#assertRules(policy, repo, view, records, claims.principal);
+          const unsigned = {
+            v: 2 as const,
+            ...content,
+            service: this.did,
+            at: this.#now(),
+            policyVersion: policy.version,
+            requestedBy: requestedBy(claims),
+            actorClaims: checkedClaims(content, input.actorClaims),
+            attempt,
+            evidence,
+          };
+          const signature = await this.#signer.sign(
+            serviceSigningBytes(headBytes(unsigned))
+          );
+          const record: ServiceHeadRecordV2 = deepFreeze({
+            ...unsigned,
+            id: headId(unsigned),
+            signature: base64url(signature),
+          });
+          const reservedNow = await backend.putIf(
+            key,
+            encodeRecord({
+              v: 1,
+              attempt,
+              principal: claims.principal,
+              version: record.version,
+            } satisfies AttemptRecord),
+            reserved === undefined
+              ? { absent: true }
+              : { version: reserved.version }
+          );
+          if (reservedNow.status === 'conflict') {
+            throw new AuthorityError(
+              'conflict',
+              `another try of attempt ${attempt} is landing on ${view}; retry it`
+            );
+          }
+          const prefix = headPrefix(tenant, repo, view);
+          if (
+            !(await this.#create(`${prefix}${pad(record.version, 12)}`, record))
+          ) {
+            this.#heads.delete(prefix);
+            // Another try of this same attempt may have won the version.
+            const landed = await this.#landedAs(
+              tenant,
+              repo,
+              view,
+              record.version,
+              attempt,
+              claims.principal
+            );
+            if (landed !== null) return retried(landed, request);
+            throw new AuthorityError(
+              'stale_head',
+              `another landing already wrote ${view} version ${record.version}`
+            );
+          }
+          this.#heads.set(prefix, record);
+          return record;
+        },
+        (record) =>
+          `${record.view} version ${record.version} at ${record.revision}, attempt ${record.attempt}`
+      )
+    );
+  }
+
+  // The newest record of a view. When `current` does not accept the cached
+  // record, reads past it for records another authority over the same
+  // backend wrote, so a stale cache never refuses a caller who names the
+  // real head.
+  async #currentHead(
+    tenant: string,
+    repo: string,
+    view: string,
+    current: (head: ServiceHeadRecord | null) => boolean
+  ): Promise<ServiceHeadRecord | null> {
+    let tip = await this.head(tenant, repo, view);
+    if (current(tip)) return tip;
+    for (;;) {
+      const next = await this.headAt(
+        tenant,
+        repo,
+        view,
+        tip === null ? 0 : tip.version + 1
+      );
+      if (next === null) break;
+      tip = next;
+    }
+    this.#heads.set(headPrefix(tenant, repo, view), tip);
+    return tip;
+  }
+
+  // The record at `version` when it is this principal's landing of
+  // `attempt`, or null.
+  async #landedAs(
+    tenant: string,
+    repo: string,
+    view: string,
+    version: number,
+    attempt: string,
+    principal: string
+  ): Promise<ServiceHeadRecordV2 | null> {
+    const record = await this.headAt(tenant, repo, view, version);
+    return record !== null &&
+      record.v === 2 &&
+      record.attempt === attempt &&
+      record.requestedBy.principal === principal
+      ? record
+      : null;
+  }
+
+  /**
+   * Records a reviewer's approval of one candidate under a `review`
+   * authorization that reaches every path the candidate changes. The record
+   * is bound to the candidate's view, base, revision and paths and to the
+   * current policy version; a landing counts it only while all of those
+   * still hold.
+   */
+  approve(
+    authorization: Authorization,
+    candidate: Candidate
+  ): Promise<EvidenceRecord> {
+    return this.#recordEvidence(authorization, 'review', candidate, null);
+  }
+
+  /**
+   * Records the result of a check run on one candidate under an `execute`
+   * authorization that reaches every path the candidate changes. Bound like
+   * an approval. Only a `pass` satisfies a landing rule, and a landing that
+   * cites a `fail` is refused.
+   */
+  recordCheck(
+    authorization: Authorization,
+    candidate: Candidate,
+    result: CheckResult
+  ): Promise<EvidenceRecord> {
+    assertCheckResult(result);
+    return this.#recordEvidence(authorization, 'execute', candidate, {
+      name: result.name,
+      outcome: result.outcome,
+    });
+  }
+
+  // Signs and stores one approval or check result. It takes no lock: a
+  // landing re-checks everything about the record when it cites it.
+  async #recordEvidence(
+    authorization: Authorization,
+    scope: 'review' | 'execute',
+    candidate: Candidate,
+    check: CheckResult | null
+  ): Promise<EvidenceRecord> {
+    const { claims, action } = internalsOf(authorization);
+    const kind = check === null ? 'approval' : 'check';
+    if (action.scope !== scope) {
+      throw new AuthorityError(
+        'scope_denied',
+        `recording ${kind === 'approval' ? 'an approval' : 'a check'} needs a ${scope} authorization`
+      );
+    }
+    const c = canonicalCandidate(candidate);
+    const { tenant } = claims;
+    const { repo } = action;
+    return this.#audited(
+      {
+        tenant,
+        event: 'evidence.record',
+        ...this.#who(claims),
+        scope,
+        repo,
+        paths: c.paths,
+      },
+      async () => {
+        for (const path of c.paths) {
+          if (!reaches(action.paths, action.except ?? [], path)) {
+            throw new AuthorityError(
+              'scope_denied',
+              `${path} changed but is outside the authorized paths`
+            );
+          }
+        }
+        this.check(authorization);
+        const unsigned: UnsignedEvidence = {
+          v: 1,
+          kind,
+          tenant,
+          repo,
+          view: c.view,
+          base: c.base,
+          revision: c.revision,
+          paths: c.paths,
+          check,
+          policyVersion: this.policy(tenant).version,
+          service: this.did,
+          at: this.#now(),
+          requestedBy: requestedBy(claims),
+          credentialIssuedAt: claims.issuedAt,
+        };
+        const signature = await this.#signer.sign(
+          serviceSigningBytes(evidenceBytes(unsigned))
+        );
+        const record: EvidenceRecord = deepFreeze({
+          ...unsigned,
+          id: evidenceId(unsigned),
+          signature: base64url(signature),
+        });
+        // The key is the hash of the content, so a record already there is
+        // this same record.
+        await this.#create(evidenceKey(tenant, record.id), record);
+        return record;
+      },
+      (record) =>
+        `${record.check === null ? 'approval' : `check ${record.check.name} ${record.check.outcome}`} ${record.id} for ${record.view} at ${record.revision}`
+    );
+  }
+
+  /**
+   * One approval or check result by id, verified and frozen, or null when
+   * the tenant has no evidence with that id.
+   */
+  async evidence(tenant: string, id: string): Promise<EvidenceRecord | null> {
+    assertTenant(tenant);
+    assertRecordId('an evidence id', id);
+    const record = await this.#read<EvidenceRecord>(evidenceKey(tenant, id));
+    if (record === undefined) return null;
+    verifyEvidenceRecord(record, this.did);
+    if (record.id !== id || record.tenant !== tenant) {
+      throw new AuthorityError(
+        'invalid_claim',
+        'the evidence record is stored under another id or tenant'
+      );
+    }
+    return deepFreeze(record);
+  }
+
+  // The cited evidence, each checked against the candidate about to land.
+  // A record for another view, base, revision, set of paths or policy
+  // version, or by a since-revoked credential, refuses the landing, so a
+  // landing never names evidence that does not hold for it.
+  async #citedEvidence(
+    policy: TenantPolicy,
+    content: HeadContent,
+    ids: readonly string[]
+  ): Promise<EvidenceRecord[]> {
+    const records: EvidenceRecord[] = [];
+    for (const id of ids) {
+      const record = await this.evidence(content.tenant, id);
+      if (record === null) {
+        throw new AuthorityError(
+          'invalid_claim',
+          `${content.tenant} has no evidence ${id}`
+        );
+      }
+      const stale = (why: string): never => {
+        throw new AuthorityError('stale_evidence', `evidence ${id} ${why}`);
+      };
+      if (record.repo !== content.repo || record.view !== content.view) {
+        stale(`is for ${record.repo} ${record.view}`);
+      }
+      if (record.base !== content.previous) {
+        stale(
+          `was recorded on base ${record.base ?? 'empty'}, but the view is at ${content.previous ?? 'empty'}; record it again for the new base`
+        );
+      }
+      if (
+        record.revision !== content.revision ||
+        record.paths.length !== content.paths.length ||
+        record.paths.some((path, i) => path !== content.paths[i])
+      ) {
+        stale('is for another revision or set of changed paths');
+      }
+      if (record.policyVersion !== policy.version) {
+        stale(
+          `was recorded under policy version ${record.policyVersion}, and the policy is at version ${policy.version}; record it again`
+        );
+      }
+      if (this.#isRevoked(recorderOf(record))) {
+        stale('was recorded with a credential that has since been revoked');
+      }
+      records.push(record);
+    }
+    return records;
+  }
+
+  // Throws unless the cited evidence meets the view's landing rule: enough
+  // distinct approving principals besides the one landing, and a pass for
+  // every named check. A cited failing check always refuses.
+  #assertRules(
+    policy: TenantPolicy,
+    repo: string,
+    view: string,
+    records: readonly EvidenceRecord[],
+    principal: string
+  ): void {
+    for (const record of records) {
+      if (record.check?.outcome === 'fail') {
+        throw new AuthorityError(
+          'requirements_unmet',
+          `check ${record.check.name} failed on this candidate`
+        );
+      }
+    }
+    const rule = landingRule(policy, repo, view);
+    if (rule === undefined) return;
+    const approvers = new Set(
+      records
+        .filter(
+          (record) =>
+            record.kind === 'approval' &&
+            record.requestedBy.principal !== principal
+        )
+        .map((record) => record.requestedBy.principal)
+    );
+    if (approvers.size < rule.approvals) {
+      throw new AuthorityError(
+        'requirements_unmet',
+        `${view} needs approvals from ${rule.approvals} principals besides the one landing, and this landing has ${approvers.size}`
+      );
+    }
+    for (const name of rule.checks) {
+      if (
+        !records.some(
+          (record) =>
+            record.check?.name === name && record.check.outcome === 'pass'
+        )
+      ) {
+        throw new AuthorityError(
+          'requirements_unmet',
+          `${view} needs a passing ${name} check`
+        );
+      }
+    }
+  }
+
+  /**
+   * Records a standing veto on a view under a `review` authorization. It
+   * covers the authorization's paths, less its `except`, and refuses every
+   * landing that changes a path it reaches until the reviewer withdraws it.
+   * It runs inside the tenant's lock, so it either lands before a landing
+   * and refuses it, or after one and leaves that landing in place.
+   */
+  veto(
+    authorization: Authorization,
+    input: { readonly view: string; readonly reason: string }
+  ): Promise<VetoRecord> {
+    const { claims, action } = internalsOf(authorization);
+    if (action.scope !== 'review') {
+      throw new AuthorityError(
+        'scope_denied',
+        'a veto needs a review authorization'
+      );
+    }
+    assertName('view', input.view);
+    if (
+      typeof input.reason !== 'string' ||
+      input.reason.length === 0 ||
+      input.reason.length > MAX_VETO_REASON
+    ) {
+      throw new AuthorityError(
+        'malformed',
+        `a veto gives a reason of 1-${MAX_VETO_REASON} characters`
+      );
+    }
+    const { tenant } = claims;
+    const { repo } = action;
+    return this.#lock(tenant, () =>
+      this.#audited(
+        {
+          tenant,
+          event: 'veto.record',
+          ...this.#who(claims),
+          scope: 'review',
+          repo,
+          paths: action.paths,
+          ...exceptOf(action),
+        },
+        async () => {
+          this.check(authorization);
+          const vetoes = await this.#vetoesOf(tenant, repo, input.view);
+          const veto: VetoRecord = deepFreeze({
+            v: 1,
+            id: randomId(),
+            tenant,
+            repo,
+            view: input.view,
+            paths: [...action.paths],
+            except: [...(action.except ?? [])],
+            reason: input.reason,
+            policyVersion: this.policy(tenant).version,
+            at: this.#now(),
+            requestedBy: requestedBy(claims),
+            credentialIssuedAt: claims.issuedAt,
+          });
+          if (
+            !(await this.#create(
+              `${vetoPrefix(tenant, repo, input.view)}${veto.id}`,
+              veto
+            ))
+          ) {
+            throw new AuthorityError('conflict', `veto ${veto.id} exists`);
+          }
+          vetoes.set(veto.id, { veto, withdrawnAt: null });
+          return veto;
+        },
+        (veto) => `veto ${veto.id} on ${veto.view}`
+      )
+    );
+  }
+
+  /**
+   * Withdraws a veto. Only the principal who recorded it may, under a live
+   * `review` authorization in the same repository. An admin lifts someone
+   * else's veto by revoking their credential or removing their review grant.
+   */
+  withdrawVeto(
+    authorization: Authorization,
+    input: { readonly view: string; readonly veto: string }
+  ): Promise<void> {
+    const { claims, action } = internalsOf(authorization);
+    if (action.scope !== 'review') {
+      throw new AuthorityError(
+        'scope_denied',
+        'withdrawing a veto needs a review authorization'
+      );
+    }
+    assertName('view', input.view);
+    if (typeof input.veto !== 'string' || !VETO_ID.test(input.veto)) {
+      throw new AuthorityError('malformed', 'a veto id is 32 hex digits');
+    }
+    const { tenant } = claims;
+    const { repo } = action;
+    return this.#lock(tenant, () =>
+      this.#audited(
+        {
+          tenant,
+          event: 'veto.withdraw',
+          ...this.#who(claims),
+          scope: 'review',
+          repo,
+          paths: action.paths,
+          ...exceptOf(action),
+        },
+        async () => {
+          this.check(authorization);
+          const vetoes = await this.#vetoesOf(tenant, repo, input.view);
+          const entry = vetoes.get(input.veto);
+          if (entry === undefined) {
+            throw new AuthorityError(
+              'malformed',
+              `${input.view} has no veto ${input.veto}`
+            );
+          }
+          if (entry.veto.requestedBy.principal !== claims.principal) {
+            throw new AuthorityError(
+              'policy_denied',
+              `only ${entry.veto.requestedBy.principal} may withdraw veto ${input.veto}`
+            );
+          }
+          if (entry.withdrawnAt === null) {
+            const at = this.#now();
+            await this.#create(
+              `${vetoPrefix(tenant, repo, input.view)}${input.veto}/withdrawn`,
+              { v: 1, id: input.veto, at, requestedBy: requestedBy(claims) }
+            );
+            entry.withdrawnAt = at;
+          }
+          return `veto ${input.veto} on ${input.view}`;
+        },
+        (detail) => detail
+      ).then(() => undefined)
+    );
+  }
+
+  /** Every veto of a view, oldest first, with what it does right now. */
+  async vetoes(
+    tenant: string,
+    repo: string,
+    view: string
+  ): Promise<VetoState[]> {
+    assertTenant(tenant);
+    assertName('repo', repo);
+    assertName('view', view);
+    const policy = this.policy(tenant);
+    return [...(await this.#vetoesOf(tenant, repo, view)).values()]
+      .map((entry) => this.#vetoState(policy, entry))
+      .sort((a, b) =>
+        a.veto.at === b.veto.at
+          ? byCodeUnit(a.veto.id, b.veto.id)
+          : a.veto.at - b.veto.at
+      );
+  }
+
+  // A view's vetoes and withdrawals, loaded from the backend on first use.
+  async #vetoesOf(
+    tenant: string,
+    repo: string,
+    view: string
+  ): Promise<Map<string, VetoEntry>> {
+    const prefix = vetoPrefix(tenant, repo, view);
+    const cached = this.#vetoes.get(prefix);
+    if (cached !== undefined) return cached;
+    const loaded = new Map<string, VetoEntry>();
+    // A veto's key sorts before its withdrawal's.
+    const keys = [...(await this.#backend.list(prefix))].sort(byCodeUnit);
+    for (const key of keys) {
+      const [id = '', marker] = key.slice(prefix.length).split('/');
+      if (marker === undefined) {
+        const veto = await this.#read<VetoRecord>(key);
+        if (
+          veto !== undefined &&
+          veto.id === id &&
+          veto.tenant === tenant &&
+          veto.repo === repo &&
+          veto.view === view
+        ) {
+          loaded.set(id, { veto: deepFreeze(veto), withdrawnAt: null });
+        }
+      } else if (marker === 'withdrawn') {
+        const entry = loaded.get(id);
+        const withdrawal = await this.#read<{ at: number }>(key);
+        if (entry !== undefined && withdrawal !== undefined) {
+          entry.withdrawnAt = withdrawal.at;
+        }
+      }
+    }
+    if (!this.#vetoes.has(prefix)) this.#vetoes.set(prefix, loaded);
+    return this.#vetoes.get(prefix) ?? loaded;
+  }
+
+  // A veto stands until withdrawn, unless the credential that recorded it
+  // was revoked or the policy no longer grants its principal review over the
+  // vetoed paths. The credential expiring does not lift it.
+  #vetoState(policy: TenantPolicy, entry: VetoEntry): VetoState {
+    const { veto, withdrawnAt } = entry;
+    if (withdrawnAt !== null) return { veto, status: 'withdrawn', withdrawnAt };
+    const member = memberOf(policy, veto.requestedBy.principal);
+    const holds =
+      !this.#isRevoked(recorderOf(veto)) &&
+      member !== undefined &&
+      veto.paths.every((pattern) =>
+        grantsCover(member.grants, veto.repo, 'review', pattern, veto.except)
+      );
+    return { veto, status: holds ? 'standing' : 'lapsed', withdrawnAt: null };
+  }
+
+  // Throws `vetoed` when a standing veto reaches a path the landing changes.
+  async #assertNotVetoed(
+    policy: TenantPolicy,
+    repo: string,
+    view: string,
+    changed: readonly string[]
+  ): Promise<void> {
+    for (const entry of (
+      await this.#vetoesOf(policy.tenant, repo, view)
+    ).values()) {
+      const { veto, status } = this.#vetoState(policy, entry);
+      if (status !== 'standing') continue;
+      const hit = changed.find((path) =>
+        reaches(veto.paths, veto.except, path)
+      );
+      if (hit !== undefined) {
+        throw new AuthorityError(
+          'vetoed',
+          `veto ${veto.id} by ${veto.requestedBy.subject} stands over ${hit}: ${veto.reason}`
+        );
+      }
+    }
   }
 
   /** Every audit record for a tenant, oldest first. */

@@ -10,6 +10,7 @@ export type {
   AuditRecord,
   AuthorityOptions,
   Issued,
+  LandInput,
   TtlRule,
 } from './authority';
 export { KeyCustody, LocalRootKey } from './custody';
@@ -19,6 +20,20 @@ export type {
   SealedContent,
 } from './custody';
 export { AuthorityError } from './errors';
+export {
+  CHECK_OUTCOMES,
+  MAX_EVIDENCE,
+  MAX_VETO_REASON,
+  verifyEvidenceRecord,
+} from './evidence';
+export type {
+  Candidate,
+  CheckOutcome,
+  CheckResult,
+  EvidenceRecord,
+  VetoRecord,
+  VetoState,
+} from './evidence';
 export type { AuthorityErrorCode } from './errors';
 export {
   describeAttribution,
@@ -32,9 +47,18 @@ export type {
   HeadContent,
   RequestedBy,
   ServiceHeadRecord,
+  ServiceHeadRecordV1,
+  ServiceHeadRecordV2,
 } from './head';
-export { canonicalPolicyBody, proveChangePolicy } from './policy';
+export {
+  canonicalPolicyBody,
+  MAX_LANDING_RULES,
+  MAX_REQUIRED_APPROVALS,
+  MAX_REQUIRED_CHECKS,
+  proveChangePolicy,
+} from './policy';
 export type {
+  LandingRule,
   PolicyBody,
   PolicyChange,
   PolicyMember,

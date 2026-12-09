@@ -7,6 +7,27 @@ All notable changes to Thaddeus. Format follows
 
 ### Added
 
+- The trusted service can land on shared history under contention without an
+  owner online (THA-67). `Authority.land` in `@thaddeus.run/authority` lands a
+  candidate under an `integrate` credential only if the view's head is still the
+  base the candidate names, so of two landings from one base exactly one wins
+  and the other gets `stale_head`. Each landing carries an `attempt` identifier:
+  a retry after a lost answer gets the landed record back, and an attempt never
+  lands twice, including across a process killed mid-landing.
+  `Authority.approve` and `recordCheck` record approvals and check results for
+  one exact candidate (view, base, revision and changed paths) under the current
+  policy version. A landing that cites one recorded for anything else gets
+  `stale_evidence`, so a moved base or a policy change means recording it again.
+  A tenant policy's new `landing` rules set how many approvals and which passing
+  checks a view needs. `Authority.veto` records a standing veto that refuses
+  landings over a reviewer's paths until they withdraw it or lose their review
+  authority. `advance` passes the same rules and vetoes. Landings write head
+  record format 2, which signs the attempt and the cited evidence; `advance`
+  still writes format 1, and format 1 records verify exactly as before. The
+  [design](docs/superpowers/specs/2026-12-09-tha-67-shared-head-advancement-design.md)
+  has the protocol and its limits, and
+  [docs/tha-67-verification.md](docs/tha-67-verification.md) what was observed.
+
 - Storage backends can do compare-and-swap writes. `getVersioned` in
   `@thaddeus.run/store` reads a value with its version, and `putIf` writes only
   when the key is still absent or still has that version, answering `conflict`
@@ -16,8 +37,8 @@ All notable changes to Thaddeus. Format follows
   `BackendError` with code `unavailable` marks a write that changed nothing.
   `docs/backend-conditional-writes.md` is the contract, and one conformance
   suite checks every backend against it, under racing writers, restarts, writes
-  that fail partway and, for `FileBackend`, a writer killed mid-write. No caller
-  uses it yet.
+  that fail partway and, for `FileBackend`, a writer killed mid-write.
+  `Authority.land` is its first caller.
 
 - `thaddeus serve --s3 s3://bucket/prefix` keeps a server's store in an
   S3-compatible bucket (AWS S3, Cloudflare R2 or MinIO) instead of a data

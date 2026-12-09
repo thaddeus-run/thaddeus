@@ -17,6 +17,24 @@ history. _Avoid_: Landing, acceptance.
 **Landing**: Acceptance of proposed operations into a shared branch under its
 authorization and policy rules. _Avoid_: Upload.
 
+**Candidate**: What one landing would put on a view: the exact revision, the
+head record it was built on and the paths it changes against that record.
+Approvals and checks are recorded for one candidate. _Avoid_: Change or patch,
+which say nothing about the base.
+
+**Landing attempt**: The identifier a caller gives one landing so that retrying
+it is safe. An attempt lands at most once on a view. _Avoid_: Request id, which
+names one HTTP request.
+
+**Evidence**: An approval or a check result the trusted service recorded for one
+candidate under one policy version. A landing counts it only while the
+candidate, its base and the policy version are unchanged. _Avoid_: Status, which
+suggests it follows the latest code.
+
+**Veto**: A reviewer's standing objection to landings on one view that change
+any path in the reviewer's scope. It holds until the reviewer withdraws it or
+loses review authority. _Avoid_: Rejection, which suggests one candidate.
+
 **Operation budget**: A lifetime ceiling on how many of a delegated author's
 operations may be accepted through landing within a repository. Uploaded
 operations that have not landed and rejected landing attempts do not consume

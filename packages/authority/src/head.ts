@@ -41,9 +41,8 @@ export interface RequestedBy {
   readonly credential: string;
 }
 
-// A shared-history advancement the trusted service authorized and signed.
-export interface ServiceHeadRecord extends HeadContent {
-  readonly v: 1;
+// What every head record carries, whatever its format.
+interface HeadRecordBase extends HeadContent {
   readonly id: string;
   readonly service: string;
   readonly at: number;
@@ -52,6 +51,28 @@ export interface ServiceHeadRecord extends HeadContent {
   readonly actorClaims: readonly ActorClaim[];
   readonly signature: string;
 }
+
+// Format 1: an advancement `Authority.advance` authorized and signed. It
+// names no retry attempt and no evidence, and a reader never presents it as
+// having either.
+export interface ServiceHeadRecordV1 extends HeadRecordBase {
+  readonly v: 1;
+}
+
+// Format 2: a landing `Authority.land` authorized and signed. `attempt` is the
+// caller's retry identifier, so a retry can find its own landing, and
+// `evidence` lists the ids of the approvals and checks the landing cited, in
+// code-unit order. The base is `previous`.
+export interface ServiceHeadRecordV2 extends HeadRecordBase {
+  readonly v: 2;
+  readonly attempt: string;
+  readonly evidence: readonly string[];
+}
+
+// A shared-history advancement the trusted service authorized and signed.
+// Each format keeps its own signing domain, so a format 1 signature is never
+// read as covering anything format 2 added.
+export type ServiceHeadRecord = ServiceHeadRecordV1 | ServiceHeadRecordV2;
 
 // How a reader should present a record: who recorded it, who the service says
 // asked for it, and which actors signed its content themselves.
@@ -63,6 +84,7 @@ export interface Attribution {
 
 const ACTOR_CLAIM_DOMAIN = 'thaddeus.authority.actor-claim.v1';
 const HEAD_DOMAIN = 'thaddeus.authority.head.v1';
+const HEAD_V2_DOMAIN = 'thaddeus.authority.head.v2';
 
 function contentTuple(content: HeadContent): unknown[] {
   return [
@@ -115,10 +137,12 @@ export function verifyActorClaim(
   }
 }
 
-type UnsignedHead = Omit<ServiceHeadRecord, 'id' | 'signature'>;
+export type UnsignedHead =
+  | Omit<ServiceHeadRecordV1, 'id' | 'signature'>
+  | Omit<ServiceHeadRecordV2, 'id' | 'signature'>;
 
 export function headBytes(record: UnsignedHead): Uint8Array {
-  return signedBytes(HEAD_DOMAIN, [
+  const common = [
     record.v,
     record.service,
     record.at,
@@ -131,6 +155,12 @@ export function headBytes(record: UnsignedHead): Uint8Array {
       record.requestedBy.credential,
     ],
     record.actorClaims.map((claim) => [claim.did, claim.signature]),
+  ];
+  if (record.v === 1) return signedBytes(HEAD_DOMAIN, common);
+  return signedBytes(HEAD_V2_DOMAIN, [
+    ...common,
+    record.attempt,
+    [...record.evidence].sort(byCodeUnit),
   ]);
 }
 
@@ -147,10 +177,28 @@ export function verifyHeadRecord(
   record: ServiceHeadRecord,
   service: string
 ): void {
-  if (record.v !== 1 || record.service !== service) {
+  if ((record.v !== 1 && record.v !== 2) || record.service !== service) {
     throw new AuthorityError(
       'invalid_claim',
       'the head record is not from this service'
+    );
+  }
+  // A format 1 signature covers no attempt and no evidence. A format 1
+  // record that carries either has been edited to claim what was never
+  // signed, so it is refused rather than read as format 2.
+  if (record.v === 1 && ('attempt' in record || 'evidence' in record)) {
+    throw new AuthorityError(
+      'invalid_claim',
+      'a format 1 head record carries fields only format 2 signs'
+    );
+  }
+  if (
+    record.v === 2 &&
+    (typeof record.attempt !== 'string' || !Array.isArray(record.evidence))
+  ) {
+    throw new AuthorityError(
+      'invalid_claim',
+      'a format 2 head record needs its attempt and evidence'
     );
   }
   const { id, signature, ...unsigned } = record;

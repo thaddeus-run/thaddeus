@@ -18,6 +18,16 @@ Browsers, external agents and integration workers all go through it.
   authorization that covers every changed path, and signs a record that keeps
   who asked (`requestedBy`, recorded by the service) apart from who signed
   (`actorClaims`).
+- `Authority.land` lands a candidate on a view under an `integrate`
+  authorization, only if the view's head is still the candidate's base. A retry
+  of the same attempt gets the landed record back instead of landing twice. The
+  record (format 2) names the attempt and the evidence it cited.
+- `Authority.approve` and `recordCheck` record approvals (`review` scope) and
+  check results (`execute` scope) for one exact candidate under the current
+  policy version. A tenant policy's `landing` rules say how many approvals and
+  which passing checks a view needs.
+- `Authority.veto` records a standing veto over a reviewer's paths on one view;
+  it refuses every landing that changes those paths until withdrawn.
 - `Authority.queue` and `redeem` carry an authorization through a work queue and
   re-check it when the work starts.
 
@@ -86,9 +96,40 @@ it touches, and `Authorization.allows` then answers false for the excluded
 paths. A grant without `except` signs and encodes as it did before exclusions
 existed.
 
+A landing names its base and an attempt, cites evidence by id, and the view's
+rule decides what it needs:
+
+```ts
+const candidate = {
+  view: 'main',
+  base: head?.id ?? null,
+  revision,
+  paths: changed,
+};
+const approval = await authority.approve(reviewerAuth, candidate);
+const check = await authority.recordCheck(runnerAuth, candidate, {
+  name: 'test',
+  outcome: 'pass',
+});
+const record = await authority.land(integratorAuth, {
+  view: 'main',
+  attempt: 'checkpoint-42',
+  base: candidate.base,
+  revision,
+  changedPaths: changed,
+  evidence: [approval.id, check.id],
+});
+```
+
+On `stale_head` the base moved: rebuild on the new head and record the evidence
+again. After an unknown outcome, retry the same call.
+
 The shipped `@thaddeus.run/server` does not use this package yet. Remote
 workspaces (THA-152), the query API (THA-148), the browser boundary (THA-89) and
-shared-head advancement (THA-67) put it behind routes. The
-[design](../../docs/superpowers/specs/2026-11-06-tha-150-trusted-service-authority-design.md)
-holds the full contract and its limits: revocation is single-node until THA-83,
-and `LocalRootKey` is for development only.
+integration agents (THA-155) put it behind routes. The
+[authority design](../../docs/superpowers/specs/2026-11-06-tha-150-trusted-service-authority-design.md)
+and the
+[landing design](../../docs/superpowers/specs/2026-12-09-tha-67-shared-head-advancement-design.md)
+hold the full contract and its limits: revocation and vetoes are ordered with
+landings within one process until THA-83, and `LocalRootKey` is for development
+only.
