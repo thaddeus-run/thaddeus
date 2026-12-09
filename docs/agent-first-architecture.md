@@ -102,8 +102,18 @@ storage backend. Per-node caches and counters live in process memory.
 [Backend conditional writes](backend-conditional-writes.md) defines the
 compare-and-swap contract
 ([THA-15](https://linear.app/thaddeus-run/issue/THA-15)), but `FileBackend`
-keeps it only within one process and no caller uses it yet, so this document
-makes no multi-node correctness claim.
+keeps it only within one process, and only the trusted service's landings use it
+so far, so this document makes no multi-node correctness claim.
+
+`Authority.land` ([THA-67](https://linear.app/thaddeus-run/issue/THA-67)) is the
+integration step as a library. An `integrate` credential lands an exact
+candidate on a view only if the view's head is still the candidate's base.
+Approvals and check results are recorded for that exact candidate and policy
+version, and a policy rule per view can require them. Standing vetoes block
+landings over their paths, and a retried attempt never lands twice. The service
+signs each landing, and no owner signature is needed. The
+[design](superpowers/specs/2026-12-09-tha-67-shared-head-advancement-design.md)
+holds the protocol and its limits. No route calls it yet.
 [THA-69](https://linear.app/thaddeus-run/issue/THA-69) and
 [THA-68](https://linear.app/thaddeus-run/issue/THA-68) own that work.
 

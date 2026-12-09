@@ -23,7 +23,11 @@ export type AuthorityErrorCode =
   | 'ticket_used'
   | 'bad_ticket'
   | 'invalid_claim'
-  | 'decrypt_failed';
+  | 'decrypt_failed'
+  | 'stale_evidence'
+  | 'requirements_unmet'
+  | 'vetoed'
+  | 'attempt_reused';
 
 /** A refusal from the authority. `code` is stable; `message` is for people. */
 export class AuthorityError extends Error {

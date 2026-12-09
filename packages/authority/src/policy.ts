@@ -3,6 +3,7 @@ import { AuthorityError } from './errors';
 import { type HolderKey, POLICY_DOMAIN, type Proof, proveBody } from './proof';
 import {
   assertKind,
+  assertName,
   assertTenant,
   canonicalGrants,
   type Grant,
@@ -17,11 +18,33 @@ export interface PolicyMember {
   readonly grants: readonly Grant[];
 }
 
+// What a landing on one view needs besides an integrate authorization:
+// approvals from `approvals` distinct principals other than the one landing,
+// and a passing result for every check named in `checks`. Each must be
+// recorded for the exact candidate, on the exact base, under the policy
+// version the landing is checked against.
+export interface LandingRule {
+  readonly repo: string;
+  readonly view: string;
+  readonly approvals: number;
+  readonly checks: readonly string[];
+}
+
 // What a tenant admin edits: who administers the tenant and who holds what.
 export interface PolicyBody {
   readonly admins: readonly string[];
   readonly members: readonly PolicyMember[];
+  // The rules for landing on particular views. Absent when there are none,
+  // so a policy without rules signs and encodes as it did before rules
+  // existed.
+  readonly landing?: readonly LandingRule[];
 }
+
+export const MAX_LANDING_RULES = 1024;
+export const MAX_REQUIRED_APPROVALS = 64;
+export const MAX_REQUIRED_CHECKS = 64;
+// The most evidence ids one landing may cite.
+export const MAX_EVIDENCE = 64;
 
 // One version of a tenant's policy as the authority stores it. Versions start
 // at 0 and each change names the version it replaces, so two admins editing
@@ -74,10 +97,94 @@ export function canonicalPolicyBody(body: PolicyBody): PolicyBody {
       grants: canonicalGrants(member.grants),
     };
   });
+  const landing = canonicalLandingRules(body.landing);
   return {
     admins: [...new Set(body.admins)].sort(byCodeUnit),
     members: members.sort((a, b) => byCodeUnit(a.subject, b.subject)),
+    ...(landing.length === 0 ? {} : { landing }),
   };
+}
+
+/** Throws unless `name` is a usable check name. */
+export function assertCheckName(name: unknown): asserts name is string {
+  try {
+    assertName('check name', name);
+  } catch {
+    throw new AuthorityError(
+      'malformed',
+      'a check name must be 1-256 characters with no control characters'
+    );
+  }
+}
+
+// Validates landing rules and returns them sorted by repository and view,
+// one rule per view.
+function canonicalLandingRules(rules: unknown): LandingRule[] {
+  if (rules === undefined) return [];
+  if (!Array.isArray(rules) || rules.length > MAX_LANDING_RULES) {
+    throw new AuthorityError(
+      'malformed',
+      `landing must be an array of at most ${MAX_LANDING_RULES} rules`
+    );
+  }
+  const seen = new Set<string>();
+  const canonical = rules.map((rule: unknown): LandingRule => {
+    if (rule === null || typeof rule !== 'object') {
+      throw new AuthorityError('malformed', 'each landing rule is an object');
+    }
+    const { repo, view, approvals, checks } = rule as Record<string, unknown>;
+    assertName('landing rule repo', repo);
+    assertName('landing rule view', view);
+    const key = JSON.stringify([repo, view]);
+    if (seen.has(key)) {
+      throw new AuthorityError(
+        'malformed',
+        `${repo} ${view} has more than one landing rule`
+      );
+    }
+    seen.add(key);
+    if (
+      !Number.isSafeInteger(approvals) ||
+      (approvals as number) < 0 ||
+      (approvals as number) > MAX_REQUIRED_APPROVALS
+    ) {
+      throw new AuthorityError(
+        'malformed',
+        `a landing rule needs 0 to ${MAX_REQUIRED_APPROVALS} approvals`
+      );
+    }
+    if (!Array.isArray(checks) || checks.length > MAX_REQUIRED_CHECKS) {
+      throw new AuthorityError(
+        'malformed',
+        `a landing rule names at most ${MAX_REQUIRED_CHECKS} checks`
+      );
+    }
+    for (const name of checks) assertCheckName(name);
+    const names = [...new Set(checks as string[])].sort(byCodeUnit);
+    // Each approval and each check takes one cited id, so a rule that needs
+    // more than a landing may cite could never be met.
+    if ((approvals as number) + names.length > MAX_EVIDENCE) {
+      throw new AuthorityError(
+        'malformed',
+        `a landing rule may need at most ${MAX_EVIDENCE} approvals and checks together`
+      );
+    }
+    return { repo, view, approvals: approvals as number, checks: names };
+  });
+  return canonical.sort((a, b) =>
+    a.repo === b.repo ? byCodeUnit(a.view, b.view) : byCodeUnit(a.repo, b.repo)
+  );
+}
+
+/** The rule for landing on `view` of `repo`, or undefined when it has none. */
+export function landingRule(
+  policy: PolicyBody,
+  repo: string,
+  view: string
+): LandingRule | undefined {
+  return policy.landing?.find(
+    (rule) => rule.repo === repo && rule.view === view
+  );
 }
 
 export function policyChangeBody(change: PolicyChange): unknown {

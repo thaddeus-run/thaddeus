@@ -136,7 +136,11 @@ actor signatures separate
 does not use it yet. THA-151 shipped `@thaddeus.run/migrate`, which moves an
 existing repository into trusted-service storage under the owner's signed
 consent, keeps its original signed records as evidence, and verifies every
-version before cutover. The remote workspace, query and shared-head work puts
+version before cutover. THA-67 added `Authority.land`: a compare-and-swap
+landing on a view's head with retry-safe attempts, approvals and check results
+bound to the exact candidate and policy version, per-view landing rules and
+standing vetoes, in a second head record format that leaves the first one's
+signatures as they were. The remote workspace, query and shared-head work puts
 both behind routes.
 
 Timed reveal is the deliberate exception to that normal trust boundary. An owner
