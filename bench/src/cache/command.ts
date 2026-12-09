@@ -54,12 +54,17 @@ export async function cacheCommand(
   mkdirSync(WORK_ROOT, { recursive: true });
   const work = mkdtempSync(join(WORK_ROOT, 'cache-'));
   const run = `cache-${Date.now().toString(36)}/`;
+  // Runs go beneath the given prefix, as a directory of it.
+  const userPrefix =
+    match === null || (match[2] ?? '') === ''
+      ? ''
+      : (match[2] ?? '').replace(/\/?$/, '/');
   const origin =
     match === null
       ? new FileBackend(join(work, 'origin'))
       : new S3Backend({
           bucket: match[1] ?? '',
-          prefix: `${match[2] ?? ''}${run}`,
+          prefix: `${userPrefix}${run}`,
           region: process.env.AWS_REGION ?? 'us-east-1',
           ...(values['s3-endpoint'] === undefined
             ? {}
@@ -73,7 +78,7 @@ export async function cacheCommand(
   const originName =
     match === null
       ? 'FileBackend'
-      : `S3Backend ${values['s3-endpoint'] ?? 'AWS'} s3://${match[1]}/${match[2] ?? ''}${run}`;
+      : `S3Backend ${values['s3-endpoint'] ?? 'AWS'} s3://${match[1]}/${userPrefix}${run}`;
   let result: CacheMeasureResult;
   try {
     result = await measureCache({

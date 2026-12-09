@@ -87,6 +87,16 @@ describe('DerivedCache', () => {
     ).toThrow(CacheError);
   });
 
+  test('a result computed as a Node Buffer is copied, not shared', async () => {
+    const cache = await DerivedCache.open();
+    const computed = Buffer.from('derived');
+    (await cache.get(key(), () => Promise.resolve(computed))).fill(0);
+    computed.fill(0);
+    expect(
+      text(await cache.get(key(), () => Promise.resolve(bytes('other'))))
+    ).toBe('derived');
+  });
+
   test('a failed computation is not kept', async () => {
     const cache = await DerivedCache.open();
     let runs = 0;

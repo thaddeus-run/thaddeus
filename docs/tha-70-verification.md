@@ -17,7 +17,7 @@ future server route would. Everything below was observed in this session.
 
 ```bash
 export AGENT=1
-moonx cache:test       # 33 pass, 0 fail (new package)
+moonx cache:test       # 37 pass, 0 fail (new package)
 moonx migrate:test     # 145 pass, 0 fail (136 before this change)
 moonx authority:test   # 144 pass, 0 fail
 moonx bench:test       # 147 pass, 0 fail
@@ -146,9 +146,29 @@ all addressed: the own-id lock check now keys on the directory's real path, so a
 symlink cannot open a directory this process holds a second time; one entry
 larger than the write queue is still written when nothing else waits; and the
 design says the lock does not guard two containers that share a volume and both
-run as pid 1. Each code fix has a test that failed without it. The measurements
-below were taken at `64ac0ac`, before these fixes; no run reached the disk
-budget or the write queue cap, so the fixes do not change those runs.
+run as pid 1.
+
+Macroscope then reviewed the pull request and raised seven points, all fixed.
+`ObjectCache` and `DerivedCache` copied results with `slice`, which on a Node
+`Buffer` returns a view, so a source or deriver that returns a `Buffer` would
+have let a caller edit the cached bytes; both now copy into a plain
+`Uint8Array`. Two opens of one directory at once in one process could both
+succeed, and another process could read a lock before its id was written; a
+directory is now claimed in this process before the first await, and the lock is
+linked into place whole. Two `close` calls now share one close, so the lock is
+removed once. A disk entry over a smaller `maxObjectBytes` is returned and
+dropped. A cancelled write no longer deletes a newer write's file. In the bench,
+a `--size` below the first line's length and an `--s3` prefix without a trailing
+slash both work now: a run with `--size 8` against
+`s3://thaddeus-test/tha70check` completed, and every key it wrote was under
+`tha70check/cache-.../`.
+
+Each code fix in the cache has a test that failed without it, except three
+timing races (two `close` calls, a lock read while being written, a cancelled
+write's rename overlapping a newer one) that the tests cannot line up; those
+fixes were checked by reading. The measurements below were taken at `64ac0ac`,
+before these fixes; no run reached the disk budget or the write queue cap, and
+the sources return plain `Uint8Array`s, so the fixes do not change those runs.
 
 ## Origin traffic and latency
 

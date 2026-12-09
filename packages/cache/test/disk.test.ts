@@ -271,6 +271,44 @@ describe('ObjectCache on disk', () => {
     await second.close();
   });
 
+  test('two opens of one directory at once: one gets it, the other is refused', async () => {
+    const origin = new Origin();
+    const at = dir();
+    const key = LocalCacheKey.generate();
+    const results = await Promise.allSettled([
+      open(origin, at, key),
+      open(origin, at, key),
+    ]);
+    const opened = results.filter((r) => r.status === 'fulfilled');
+    const refused = results.filter((r) => r.status === 'rejected');
+    expect(opened).toHaveLength(1);
+    expect((refused[0]?.reason as CacheError).code).toBe('locked');
+    await opened[0]?.value.close();
+  });
+
+  test('a disk entry over a smaller maxObjectBytes is returned and dropped', async () => {
+    const origin = new Origin();
+    const { name, data } = origin.add('x'.repeat(2000));
+    const at = dir();
+    const key = LocalCacheKey.generate();
+    const large = await open(origin, at, key);
+    await large.get(name);
+    await large.close();
+    const small = await ObjectCache.open({
+      source: origin.source,
+      verify: verifyAddressed,
+      maxObjectBytes: 1000,
+      disk: { dir: at, maxBytes: 1 << 20, cipher: key },
+    });
+    expect((await small.get(name))?.byteLength).toBe(data.byteLength);
+    expect(small.stats()).toMatchObject({
+      diskHits: 1,
+      memoryBytes: 0,
+      diskEntries: 0,
+    });
+    await small.close();
+  });
+
   test('a second open through a symlink to a directory this process holds is refused', async () => {
     const origin = new Origin();
     const at = dir();

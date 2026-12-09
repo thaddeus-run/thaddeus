@@ -161,7 +161,7 @@ const minus = (a: OriginCount, b: OriginCount): OriginCount => ({
 // A file's text: its index, then filler up to `size` bytes.
 function fileText(i: number, size: number): string {
   const head = `export const f${i} = ${i};\n`;
-  return head + '/'.repeat(Math.max(0, size - head.length));
+  return (head + '/'.repeat(Math.max(0, size - head.length))).slice(0, size);
 }
 
 export async function measureCache(

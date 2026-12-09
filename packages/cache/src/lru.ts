@@ -1,3 +1,11 @@
+/**
+ * A copy of `bytes` as a plain Uint8Array. `slice` on a Node Buffer returns a
+ * view of the same memory, so it cannot be used to give a caller its own copy.
+ */
+export function copyBytes(bytes: Uint8Array): Uint8Array {
+  return new Uint8Array(bytes);
+}
+
 // A least-recently-used map of byte arrays with a budget in bytes. A Map
 // iterates in insertion order, so moving an entry to the end on every hit
 // keeps the oldest entry first, and eviction takes from the front.

@@ -10,7 +10,7 @@ import {
   OBJECT_KIND,
 } from './disk';
 import { CacheError } from './errors';
-import { ByteLru } from './lru';
+import { ByteLru, copyBytes } from './lru';
 
 /**
  * Where an object cache's bytes come from and what it may keep. `source`
@@ -140,7 +140,7 @@ export class ObjectCache {
     const hit = this.#memory.get(name);
     if (hit !== undefined) {
       this.#memoryHits += 1;
-      return hit.slice();
+      return copyBytes(hit);
     }
     let fill = this.#fills.get(name);
     if (fill === undefined) {
@@ -155,7 +155,7 @@ export class ObjectCache {
       this.#joined += 1;
     }
     const bytes = await fill.promise;
-    return bytes?.slice();
+    return bytes === undefined ? undefined : copyBytes(bytes);
   }
 
   /**
@@ -207,7 +207,10 @@ export class ObjectCache {
     if (stored !== undefined) {
       if (this.#accepts(name, stored)) {
         this.#diskHits += 1;
-        if (this.#fills.get(name) === current()) {
+        if (stored.byteLength > this.#maxObject) {
+          // Kept under a larger limit than this cache now has.
+          await this.#disk?.delete(id);
+        } else if (this.#fills.get(name) === current()) {
           this.#counters.evictions += this.#memory.set(name, stored);
         }
         return stored;
@@ -223,7 +226,7 @@ export class ObjectCache {
       throw new TypeError(`the source returned a non-byte value for ${name}`);
     }
     this.#missBytes += fetched.byteLength;
-    const bytes = fetched.slice();
+    const bytes = copyBytes(fetched);
     if (!this.#accepts(name, bytes)) {
       this.#unverified += 1;
       throw new CacheError(

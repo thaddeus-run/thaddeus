@@ -51,6 +51,20 @@ describe('ObjectCache in memory', () => {
     expect(cache.stats().memoryHits).toBe(2);
   });
 
+  test('a source that returns a Node Buffer still gives each caller its own copy', async () => {
+    const data = bytes('a Buffer from the origin');
+    const name = nameOf(data);
+    const cache = await ObjectCache.open({
+      source: () => Promise.resolve(Buffer.from(data)),
+      verify: verifyAddressed,
+    });
+    (await cache.get(name))?.fill(0);
+    (await cache.get(name))?.fill(0);
+    expect(text((await cache.get(name)) ?? new Uint8Array())).toBe(
+      'a Buffer from the origin'
+    );
+  });
+
   test('an object the origin lacks is not remembered as missing', async () => {
     const origin = new Origin();
     const data = bytes('written later');

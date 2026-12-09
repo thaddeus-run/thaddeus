@@ -178,15 +178,17 @@ one entry larger than the cap is written when nothing else waits. A dropped
 entry is written on a later miss. An entry larger than the budget is not
 written.
 
-`open` creates `<dir>/lock` exclusively and writes its process id. A lock naming
-a live process refuses with `CacheError` `locked`. A dead process's lock is
-taken over, and so is one naming this process's own id while this process does
-not have the directory open, as after a container restart that reuses the id.
-Two processes taking over one stale lock at the same instant can both succeed,
-and process ids belong to a pid namespace, so two containers that share one
-cache volume and both run as pid 1 take over each other's lock. The lock guards
-against a second server started by mistake on one host; give each container its
-own cache directory. `close` waits for writes in flight and removes the lock.
+`open` writes its process id to a staging file and links it into place as
+`<dir>/lock`, so a lock is never seen empty, and refuses a directory this
+process already has open, under any path to it. A lock naming a live process
+refuses with `CacheError` `locked`. A dead process's lock is taken over, and so
+is one naming this process's own id while this process does not have the
+directory open, as after a container restart that reuses the id. Two processes
+taking over one stale lock at the same instant can both succeed, and process ids
+belong to a pid namespace, so two containers that share one cache volume and
+both run as pid 1 take over each other's lock. The lock guards against a second
+server started by mistake on one host; give each container its own cache
+directory. `close` waits for writes in flight and removes the lock.
 
 ## 5. Failures
 

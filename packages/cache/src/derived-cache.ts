@@ -10,7 +10,7 @@ import {
   newCounters,
 } from './disk';
 import { CacheError } from './errors';
-import { ByteLru } from './lru';
+import { ByteLru, copyBytes } from './lru';
 import {
   type CacheStats,
   DEFAULT_MAX_OBJECT_BYTES,
@@ -102,7 +102,7 @@ export class DerivedCache {
     const hit = this.#memory.get(id);
     if (hit !== undefined) {
       this.#memoryHits += 1;
-      return hit.slice();
+      return copyBytes(hit);
     }
     let fill = this.#fills.get(id);
     if (fill === undefined) {
@@ -116,7 +116,7 @@ export class DerivedCache {
     } else {
       this.#joined += 1;
     }
-    return (await fill).slice();
+    return copyBytes(await fill);
   }
 
   /** Waits for disk writes started so far. */
@@ -160,7 +160,7 @@ export class DerivedCache {
     }
     this.#misses += 1;
     this.#missBytes += computed.byteLength;
-    const bytes = computed.slice();
+    const bytes = copyBytes(computed);
     if (bytes.byteLength <= this.#maxEntry) {
       this.#counters.evictions += this.#memory.set(id, bytes);
       this.#disk?.write(id, bytes);

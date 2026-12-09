@@ -1,5 +1,6 @@
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils';
 import {
+  link,
   mkdir,
   readdir,
   readFile,
@@ -100,6 +101,7 @@ export class DiskTier {
   #used = 0;
   #reserved = 0;
   #closed = false;
+  #closing: Promise<void> | undefined;
 
   private constructor(
     options: DiskOptions,
@@ -145,8 +147,21 @@ export class DiskTier {
     const tier = new DiskTier(options, kind, counters);
     await mkdir(tier.#staging, { recursive: true });
     tier.#real = await realpath(tier.#dir);
-    await takeLock(tier.#dir, tier.#real);
+    // Claimed before the first await, so two opens in this process cannot
+    // both pass.
+    if (openHere.has(tier.#real)) {
+      throw new CacheError(
+        'locked',
+        `this process already has the cache directory ${tier.#dir} open`
+      );
+    }
     openHere.add(tier.#real);
+    try {
+      await takeLock(tier.#dir);
+    } catch (error) {
+      openHere.delete(tier.#real);
+      throw error;
+    }
     try {
       await tier.#recover();
     } catch (error) {
@@ -245,15 +260,20 @@ export class DiskTier {
     await Promise.all([...this.#running]);
   }
 
-  /** Waits for writes in flight and releases the directory. */
-  async close(): Promise<void> {
-    if (this.#closed) return;
-    // Writes already started finish; none start after this.
-    await this.flush();
-    this.#closed = true;
-    await this.flush();
-    openHere.delete(this.#real);
-    await rm(join(this.#dir, 'lock'), { force: true });
+  /**
+   * Waits for writes in flight and releases the directory. Every call gets
+   * the same close, so the lock is removed once.
+   */
+  close(): Promise<void> {
+    this.#closing ??= (async () => {
+      // Writes already started finish; none start after this.
+      await this.flush();
+      this.#closed = true;
+      await this.flush();
+      await rm(join(this.#dir, 'lock'), { force: true });
+      openHere.delete(this.#real);
+    })();
+    return this.#closing;
   }
 
   async #write(id: string, payload: Uint8Array, job: WriteJob): Promise<void> {
@@ -290,7 +310,11 @@ export class DiskTier {
       }
       await rename(tmp, this.#path(id));
       if (job.cancelled) {
-        await rm(this.#path(id), { force: true });
+        // A newer write of the entry may have put its file here already;
+        // leave that one.
+        if (!this.#index.has(id) && !this.#writes.has(id)) {
+          await rm(this.#path(id), { force: true });
+        }
         return;
       }
       this.#index.set(id, size);
@@ -403,39 +427,51 @@ export function checkBudget(what: string, value: unknown): void {
   }
 }
 
-// Creates <dir>/lock holding this process's id. A lock whose process is gone
-// is taken over, and so is one naming this process when this process does
-// not have the directory (`real`, its real path) open; a live one refuses
-// with `locked`. Two processes taking over one stale lock at the same instant
-// can both succeed, and process ids are per pid namespace, so the lock guards
-// against a second server started by mistake on one host, not against a
-// planned race or two containers sharing one volume.
-async function takeLock(dir: string, real: string): Promise<void> {
+// Creates <dir>/lock holding this process's id. The id is written to a
+// staging file first and linked into place, so a lock is never seen empty. A
+// lock whose process is gone is taken over, and so is one naming this
+// process, which `open` has already checked does not have the directory
+// open: an earlier run left it, as after a container restart that reuses the
+// id. A live one refuses with `locked`. Two processes taking over one stale
+// lock at the same instant can both succeed, and process ids are per pid
+// namespace, so the lock guards against a second server started by mistake on
+// one host, not against a planned race or two containers sharing one volume.
+async function takeLock(dir: string): Promise<void> {
   const path = join(dir, 'lock');
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      await writeFile(path, `${process.pid}\n`, { flag: 'wx' });
-      return;
-    } catch (error) {
-      if (codeOf(error) !== 'EEXIST') throw error;
-    }
-    const holder = Number.parseInt(
-      await readFile(path, 'utf8').catch(() => ''),
-      10
-    );
-    const live =
-      holder === process.pid
-        ? openHere.has(real)
-        : Number.isSafeInteger(holder) && holder > 0 && alive(holder);
-    if (live) {
-      throw new CacheError(
-        'locked',
-        `process ${holder} owns the cache directory ${dir}`
+  const mine = join(
+    dir,
+    `lock.${process.pid}.${bytesToHex(crypto.getRandomValues(new Uint8Array(8)))}`
+  );
+  await writeFile(mine, `${process.pid}\n`);
+  try {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        await link(mine, path);
+        return;
+      } catch (error) {
+        if (codeOf(error) !== 'EEXIST') throw error;
+      }
+      const holder = Number.parseInt(
+        await readFile(path, 'utf8').catch(() => ''),
+        10
       );
+      const live =
+        holder !== process.pid &&
+        Number.isSafeInteger(holder) &&
+        holder > 0 &&
+        alive(holder);
+      if (live) {
+        throw new CacheError(
+          'locked',
+          `process ${holder} owns the cache directory ${dir}`
+        );
+      }
+      await rm(path, { force: true });
     }
-    await rm(path, { force: true });
+    throw new CacheError('locked', `could not take the lock in ${dir}`);
+  } finally {
+    await rm(mine, { force: true });
   }
-  throw new CacheError('locked', `could not take the lock in ${dir}`);
 }
 
 function alive(pid: number): boolean {
