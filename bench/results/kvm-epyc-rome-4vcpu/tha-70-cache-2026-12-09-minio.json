@@ -1,0 +1,192 @@
+{
+  "commit": "64ac0acdf6a115ddfaf16896cce68c6208e1c16e",
+  "agents": 8,
+  "files": 200,
+  "size": 4096,
+  "origin": "S3Backend http://127.0.0.1:9123 s3://thaddeus-test/bench/cache-mxgn79vy/",
+  "startedAt": "2026-12-09T21:30:56.596Z",
+  "passes": [
+    {
+      "name": "none",
+      "reads": 1600,
+      "wallMs": 6803.984,
+      "readMs": {
+        "p50": 32.571,
+        "p95": 47.631,
+        "max": 70.418,
+        "mean": 33.801
+      },
+      "origin": {
+        "gets": 6400,
+        "bytes": 37512000,
+        "immutableGets": 3200,
+        "immutableBytes": 36542400,
+        "puts": 1600
+      }
+    },
+    {
+      "name": "cold",
+      "reads": 1600,
+      "wallMs": 6977.687,
+      "readMs": {
+        "p50": 33.89,
+        "p95": 49.164,
+        "max": 62.293,
+        "mean": 34.707
+      },
+      "origin": {
+        "gets": 3401,
+        "bytes": 2132709,
+        "immutableGets": 201,
+        "immutableBytes": 1163109,
+        "puts": 1600
+      },
+      "cache": {
+        "memoryHits": 2913,
+        "diskHits": 0,
+        "misses": 201,
+        "joined": 86
+      }
+    },
+    {
+      "name": "warm-memory",
+      "reads": 1600,
+      "wallMs": 8820.427,
+      "readMs": {
+        "p50": 42.619,
+        "p95": 64.753,
+        "max": 99.284,
+        "mean": 43.864
+      },
+      "origin": {
+        "gets": 3200,
+        "bytes": 969600,
+        "immutableGets": 0,
+        "immutableBytes": 0,
+        "puts": 1600
+      },
+      "cache": {
+        "memoryHits": 3200,
+        "diskHits": 0,
+        "misses": 0,
+        "joined": 0
+      }
+    },
+    {
+      "name": "warm-disk",
+      "reads": 1600,
+      "wallMs": 10990.866,
+      "readMs": {
+        "p50": 55.03,
+        "p95": 73.219,
+        "max": 97.9,
+        "mean": 54.74
+      },
+      "origin": {
+        "gets": 3200,
+        "bytes": 969600,
+        "immutableGets": 0,
+        "immutableBytes": 0,
+        "puts": 1600
+      },
+      "cache": {
+        "memoryHits": 2999,
+        "diskHits": 201,
+        "misses": 0,
+        "joined": 0
+      }
+    },
+    {
+      "name": "none-again",
+      "reads": 1600,
+      "wallMs": 13736.717,
+      "readMs": {
+        "p50": 67.858,
+        "p95": 86.226,
+        "max": 109.902,
+        "mean": 68.551
+      },
+      "origin": {
+        "gets": 6400,
+        "bytes": 37512000,
+        "immutableGets": 3200,
+        "immutableBytes": 36542400,
+        "puts": 1600
+      }
+    }
+  ],
+  "objects": [
+    {
+      "name": "origin",
+      "gets": 1616,
+      "wallMs": 675.564,
+      "getMs": {
+        "p50": 3.034,
+        "p95": 5.7,
+        "max": 12.026,
+        "mean": 3.303
+      },
+      "origin": {
+        "gets": 1616,
+        "bytes": 9305752,
+        "immutableGets": 1616,
+        "immutableBytes": 9305752,
+        "puts": 0
+      }
+    },
+    {
+      "name": "cold",
+      "gets": 1616,
+      "wallMs": 474.817,
+      "getMs": {
+        "p50": 1.917,
+        "p95": 4.7,
+        "max": 7.786,
+        "mean": 2.349
+      },
+      "origin": {
+        "gets": 202,
+        "bytes": 1163219,
+        "immutableGets": 202,
+        "immutableBytes": 1163219,
+        "puts": 0
+      }
+    },
+    {
+      "name": "warm-memory",
+      "gets": 1616,
+      "wallMs": 5.53,
+      "getMs": {
+        "p50": 0.022,
+        "p95": 0.057,
+        "max": 0.162,
+        "mean": 0.027
+      },
+      "origin": {
+        "gets": 0,
+        "bytes": 0,
+        "immutableGets": 0,
+        "immutableBytes": 0,
+        "puts": 0
+      }
+    },
+    {
+      "name": "warm-disk",
+      "gets": 1616,
+      "wallMs": 48.459,
+      "getMs": {
+        "p50": 0.172,
+        "p95": 0.588,
+        "max": 2.489,
+        "mean": 0.239
+      },
+      "origin": {
+        "gets": 0,
+        "bytes": 0,
+        "immutableGets": 0,
+        "immutableBytes": 0,
+        "puts": 0
+      }
+    }
+  ]
+}
