@@ -309,6 +309,95 @@ describe('two authorities over one backend', () => {
     expect(record.version).toBe(0);
   });
 
+  test('a stale duplicate through an authority with an old cache cannot land an attempt twice', async () => {
+    const { l, second, onSecond } = await pair();
+    const onFirst = (who: typeof l.integrator) =>
+      use(l.w, who, l.tokens.get(who.did) ?? '', {
+        scope: 'integrate',
+        tenant: TENANT,
+        repo: 'app',
+        paths: ['**'],
+      });
+    // The second authority caches "no head yet".
+    expect(await second.head(TENANT, 'app', 'main')).toBeNull();
+    const k = await l.w.authority.land(
+      await onFirst(l.integrator2),
+      input('k', null, 'rk')
+    );
+    const a = await l.w.authority.land(
+      await onFirst(l.integrator),
+      input('a', k.id, 'ra1')
+    );
+    // A delayed try of attempt a from before k landed reaches the second
+    // authority, and then the caller rebuilds on the head and tries again.
+    await refused(
+      second.land(await onSecond(), input('a', null, 'ra0')),
+      'attempt_reused'
+    );
+    await refused(
+      l.w.authority.land(await onFirst(l.integrator), input('a', a.id, 'ra2')),
+      'attempt_reused'
+    );
+    expect(await l.w.backend.list('authority/head/')).toHaveLength(2);
+  });
+
+  test('a try that loses the create to another try of its attempt gets that record', async () => {
+    const l = await landingWorld({ rules: [] });
+    // The first authority's backend holds its head-record create until the
+    // test lets it go, after its reservation is written.
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reached = () => {};
+    const atGate = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    const backend = l.w.backend;
+    const held = new Proxy(backend, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target) as unknown;
+        if (typeof value !== 'function') return value;
+        const call = (...args: unknown[]) =>
+          (value as (...a: unknown[]) => unknown).apply(target, args);
+        if (prop !== 'putIfAbsent') return call;
+        return async (...args: unknown[]) => {
+          if (String(args[0]).startsWith('authority/head/')) {
+            reached();
+            await gate;
+          }
+          return call(...args);
+        };
+      },
+    });
+    const first = await Authority.open({
+      backend: held,
+      signer: l.w.service,
+      now: l.w.clock.now,
+    });
+    const action = {
+      scope: 'integrate' as const,
+      tenant: TENANT,
+      repo: 'app',
+      paths: ['**'],
+    };
+    const token = l.tokens.get(l.integrator.did) ?? '';
+    const held1 = first.land(
+      await use({ ...l.w, authority: first }, l.integrator, token, action),
+      input('same', null, 'r')
+    );
+    await atGate;
+    // The second try reads the first one's reservation, finds no record yet
+    // and wins the create.
+    const record = await l.w.authority.land(
+      await use(l.w, l.integrator, token, action),
+      input('same', null, 'r')
+    );
+    release();
+    expect((await held1).id).toBe(record.id);
+    expect(await backend.list('authority/head/')).toHaveLength(1);
+  });
+
   test('an authority with an old cached head still lands on the real one', async () => {
     const { l, second, onFirst, onSecond } = await pair();
     // The second authority caches "no head yet".

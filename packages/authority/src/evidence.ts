@@ -10,7 +10,7 @@ import {
 } from './codec';
 import { AuthorityError } from './errors';
 import type { RequestedBy } from './head';
-import { assertCheckName } from './policy';
+import { assertCheckName, MAX_EVIDENCE } from './policy';
 import { assertName, assertPath } from './scope';
 
 // One proposed landing: the exact revision that would become the view's
@@ -91,7 +91,7 @@ export interface VetoState {
   readonly withdrawnAt: number | null;
 }
 
-export const MAX_EVIDENCE = 64;
+export { MAX_EVIDENCE };
 export const MAX_VETO_REASON = 2000;
 const ID = /^[0-9a-f]{64}$/;
 const EVIDENCE_DOMAIN = 'thaddeus.authority.evidence.v1';

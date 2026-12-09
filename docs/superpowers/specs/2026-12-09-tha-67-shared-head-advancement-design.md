@@ -47,11 +47,10 @@ fixed by the version, so of two writers creating the same version exactly one
 succeeds. That create is the compare-and-swap. A landing names its base, the id
 of the record it was built on, or null for an empty view:
 
-1. The authority reads the view's head. If it is not the base, the cached head
-   may be stale, because another authority over the same backend may have
-   landed. It then reads forward from the cached version until a version is
-   missing, and compares again. A base that is still not the head gets
-   `stale_head`.
+1. The authority reads the view's head: its cached head, then forward from that
+   version until a version is missing. Its cache can be behind, because another
+   authority over the same backend landed, or because a create succeeded but its
+   answer was lost. A base that is not the head gets `stale_head`.
 2. The new record goes at the head's version plus one, with `previous` set to
    the base.
 3. If the create finds the version taken, the landing lost a race and gets
@@ -59,7 +58,10 @@ of the record it was built on, or null for an empty view:
 
 The base is an id, not a version number, so a landing can never commit onto a
 different record that happens to hold the same version after a restore.
-`advance` keeps its `expectedVersion` and now also reads forward on a mismatch.
+`advance` keeps its `expectedVersion` and reads forward only when the cached
+head does not match it. `land` always reads forward, because a cache that
+happens to match the base can still hide this attempt's own landing (section 2).
+That costs one extra read per landing.
 
 The loser of a race rebuilds its candidate on the new head. Its evidence names
 the old base, so it records approvals and checks again (section 4).
@@ -117,12 +119,14 @@ as in format 1. No owner signature is involved. `actorClaims` stay optional
 signatures by actors over the head content, with the same content tuple and
 domain as format 1.
 
-Every landing, successful or refused with an `AuthorityError`, is audited as
-`history.land`. A successful landing's detail names the view, version, revision
-and attempt. A process that dies after creating the record and before writing
-the audit leaves the record without an audit entry. The record is itself the
-service's signed account of the landing, and the retry that finds it writes the
-audit entry (section 8).
+Every landing that reaches the gate is audited as `history.land`, whether it
+lands or is refused with an `AuthorityError`. Malformed input and an
+authorization of the wrong scope are refused before the gate, as `advance`
+refuses them, and leave no audit entry. A successful landing's detail names the
+view, version, revision and attempt. A process that dies after creating the
+record and before writing the audit leaves the record without an audit entry.
+The record is itself the service's signed account of the landing, and the retry
+that finds it writes the audit entry (section 8).
 
 Recording evidence is audited as `evidence.record`, a veto as `veto.record` and
 a withdrawal as `veto.withdraw`.
@@ -235,11 +239,18 @@ That gives each pair a clear outcome:
 | Two landings from one base       | The first create wins.                     | `stale_head`, then rebuild, record evidence again, land.           |
 | Two tries of one attempt         | One record.                                | The same record back, or `conflict` and a retry that gets it back. |
 
-Two authorities over one backend, or two processes over one `FileBackend`
-directory, still cannot fork a view or land an attempt twice: the version create
-and the reservation's `putIf { absent: true }` are atomic between them. They can
-disagree about revocations and vetoes until they reopen, which is the limit
+Two authorities over one backend with conditional writes atomic between them,
+such as one `shared` backend, still cannot fork a view or land an attempt twice:
+the version create and the reservation's `putIf` are atomic between them. They
+can disagree about revocations and vetoes until they reopen, which is the limit
 THA-83 and THA-68 remove.
+
+Two processes over one `FileBackend` directory cannot fork a view either,
+because the version create is a hard link. But `FileBackend`'s `putIf` against a
+version is atomic only within one process, so two processes retrying one attempt
+with different bases could each move its reservation. One attempt landing twice
+is then possible in principle. Run one process per directory, as `FileBackend`
+requires.
 
 ## 8. Process death
 
@@ -340,9 +351,9 @@ choices a reviewer should check first:
 
 ## Verification
 
-`moonx authority:test` runs 137 tests, 48 of them new. Four start real processes
+`moonx authority:test` runs 141 tests, 52 of them new. Four start real processes
 over one `FileBackend` directory: a landing killed after reserving its version,
 one killed after writing its record, two processes landing from one base and two
-processes retrying one attempt. Breaking each of 34 guards in turn makes at
+processes retrying one attempt. Breaking each of 36 guards in turn makes at
 least one test fail.
 [`docs/tha-67-verification.md`](../../tha-67-verification.md) records the runs.

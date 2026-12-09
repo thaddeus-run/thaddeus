@@ -43,6 +43,8 @@ export interface PolicyBody {
 export const MAX_LANDING_RULES = 1024;
 export const MAX_REQUIRED_APPROVALS = 64;
 export const MAX_REQUIRED_CHECKS = 64;
+// The most evidence ids one landing may cite.
+export const MAX_EVIDENCE = 64;
 
 // One version of a tenant's policy as the authority stores it. Versions start
 // at 0 and each change names the version it replaces, so two admins editing
@@ -158,12 +160,16 @@ function canonicalLandingRules(rules: unknown): LandingRule[] {
       );
     }
     for (const name of checks) assertCheckName(name);
-    return {
-      repo,
-      view,
-      approvals: approvals as number,
-      checks: [...new Set(checks as string[])].sort(byCodeUnit),
-    };
+    const names = [...new Set(checks as string[])].sort(byCodeUnit);
+    // Each approval and each check takes one cited id, so a rule that needs
+    // more than a landing may cite could never be met.
+    if ((approvals as number) + names.length > MAX_EVIDENCE) {
+      throw new AuthorityError(
+        'malformed',
+        `a landing rule may need at most ${MAX_EVIDENCE} approvals and checks together`
+      );
+    }
+    return { repo, view, approvals: approvals as number, checks: names };
   });
   return canonical.sort((a, b) =>
     a.repo === b.repo ? byCodeUnit(a.view, b.view) : byCodeUnit(a.repo, b.repo)

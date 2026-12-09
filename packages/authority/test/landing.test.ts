@@ -60,6 +60,23 @@ describe('landing a candidate', () => {
     expect(audit[0]?.detail).toContain('attempt a-1');
   });
 
+  test('a rule that needs more evidence than a landing may cite is refused', async () => {
+    const l = await landingWorld();
+    await refused(
+      () =>
+        changePolicy(
+          l.w,
+          TENANT,
+          l.admin,
+          0,
+          l.body([
+            { repo: 'app', view: 'main', approvals: 64, checks: ['test'] },
+          ])
+        ),
+      'malformed'
+    );
+  });
+
   test('a view without a rule needs no evidence', async () => {
     const l = await landingWorld();
     const record = await l.land({ attempt: 'dev-1', view: 'dev' });
@@ -410,6 +427,19 @@ describe('retrying a landing', () => {
     await refused(l.land({ attempt: 'r' }), 'stale_head');
     const record = await l.land({ attempt: 'r', base: other.id });
     expect(record.version).toBe(1);
+  });
+
+  test('a lost answer and then a policy change: the exact retry still gets its record', async () => {
+    const backend = new FlakyBackend();
+    const l = await landingWorld({ backend });
+    const evidence = await l.evidence(candidate(null));
+    backend.failHeadCreate = 'after';
+    await rejectsWith(l.land({ attempt: 'lost', evidence }), 'connection lost');
+    // The evidence is now stale, but the attempt has already landed.
+    await changePolicy(l.w, TENANT, l.admin, 0, l.body());
+    const record = await l.land({ attempt: 'lost', evidence });
+    expect(record.version).toBe(0);
+    expect(await l.w.backend.list('authority/head/')).toHaveLength(1);
   });
 
   test('when the record was written but the answer lost, the retry finds it', async () => {

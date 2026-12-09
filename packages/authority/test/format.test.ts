@@ -15,8 +15,9 @@ import { Clock, Identity, issue, refused, use } from './helpers';
 import { landingWorld, TENANT } from './landing-helpers';
 
 // A tenant and a two-record head chain that the authority wrote at commit
-// dff5e57, before format 2 existed. fixtures/make-v1-chain.ts made it; it is
-// checked in so later code is held to bytes it did not write itself.
+// dff5e57, before format 2 existed: `advance` from a null base and again with
+// an agent's actor claim, under seeded identities. It is checked in so later
+// code is held to bytes it did not write itself.
 const fixture = JSON.parse(
   readFileSync(join(import.meta.dir, 'fixtures', 'v1-chain.json'), 'utf8')
 ) as {

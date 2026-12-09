@@ -15,7 +15,7 @@ route would. Everything below was observed in this session.
 
 ```bash
 export AGENT=1
-moonx authority:test   # 137 pass, 0 fail (89 before this change)
+moonx authority:test   # 141 pass, 0 fail (89 before this change)
 moonx migrate:test     # 136 pass, 0 fail
 moonx authority:typecheck migrate:typecheck hub:typecheck   # clean
 moon run root:format root:lint   # 0 errors after `moon run :build`
@@ -56,7 +56,8 @@ base check and the version create decided. The loser of the one-attempt race
 always reported `another try of attempt same is landing on main; retry it`, the
 reservation's `putIf { absent: true }` deciding. Which process won varied
 between runs. The print was taken out of the committed test. After the change,
-eight full runs of `bun test` in `packages/authority` passed 137 of 137.
+eight full runs of `bun test` in `packages/authority` passed 137 of 137, before
+the review fixes below added four tests.
 
 ## In-process races
 
@@ -89,17 +90,37 @@ record given `attempt` and `evidence`, or relabelled `v: 2`, is refused.
 
 ## Each guard is needed
 
-A script broke one guard at a time in `src/authority.ts`, `src/head.ts` and
-`src/evidence.ts` and ran the suite. All 34 mutations failed at least one test:
-the base check, each of the five evidence bindings, the evidence signature, id
-and storage-place checks, re-checking the authorization when recording evidence
-and when landing, the path scope of landings and of evidence, own approvals not
-counting, required approvals, required checks, failing checks, the veto check in
-`land` and in `advance`, the rule check in `advance`, a veto's path match, lapse
-on revocation, lapse without a grant, withdrawal by the vetoing principal only,
-both retry lookups, the same-request comparison, the reservation's version
-condition and its conflict refusal, the attempt match, the head cache refresh,
-the format 1 field check, and format 2 signing the attempt and the evidence.
+A script broke one guard at a time in `src/authority.ts`, `src/head.ts`,
+`src/evidence.ts` and `src/policy.ts` and ran the suite. All 36 mutations failed
+at least one test: the base check, each of the five evidence bindings, the
+evidence signature, id and storage-place checks, re-checking the authorization
+when recording evidence and when landing, the path scope of landings and of
+evidence, own approvals not counting, required approvals, required checks,
+failing checks, the veto check in `land` and in `advance`, the rule check in
+`advance`, a veto's path match, lapse on revocation, lapse without a grant,
+withdrawal by the vetoing principal only, both retry lookups, the same-request
+comparison, the reservation's version condition and its conflict refusal, the
+attempt match, the head cache refresh, `land` always reading forward, the cap on
+what a rule may need, the format 1 field check, and format 2 signing the attempt
+and the evidence.
+
+## Review findings fixed
+
+An independent reviewer (a separate Claude agent given the diff, not Sol, which
+was unreachable) found two bugs in the first version, both from `land` trusting
+a cached head that matched the base:
+
+- A landing whose create succeeded but whose answer was lost, retried after a
+  policy change, got `stale_evidence` for a landing that had happened.
+- With two authorities over one backend, a delayed try through an authority with
+  a stale cache moved the attempt's reservation down, and a later retry landed
+  the same attempt a second time.
+
+Both reproduced as tests that failed (`stale_head` where `attempt_reused` was
+expected, and `stale_evidence` where the record was expected). `land` now always
+reads forward from its cached head, and both pass. The reviewer also noted that
+a rule could ask for more evidence than a landing may cite; policies now refuse
+such a rule.
 
 ## Not verified here
 

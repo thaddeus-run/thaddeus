@@ -1448,12 +1448,11 @@ export class Authority {
             reserved === undefined
               ? undefined
               : (decodeRecord(reserved.bytes) as AttemptRecord);
-          const tip = await this.#currentHead(
-            tenant,
-            repo,
-            view,
-            (head) => (head?.id ?? null) === base
-          );
+          // Always read past the cached head: a record this authority never
+          // saw, such as one whose answer was lost or one another authority
+          // wrote, may be this attempt's landing, and a stale cache that
+          // matched the base would skip looking for it.
+          const tip = await this.#currentHead(tenant, repo, view);
           // A reservation at or below the head has either landed this
           // attempt or lost its version to another landing. Read after the
           // head, so a landing that finished in between is seen.
@@ -1557,18 +1556,18 @@ export class Authority {
     );
   }
 
-  // The newest record of a view. When `current` does not accept the cached
-  // record, reads past it for records another authority over the same
-  // backend wrote, so a stale cache never refuses a caller who names the
-  // real head.
+  // The newest record of a view. Unless `current` accepts the cached record,
+  // reads past it for records this authority has not seen, such as those
+  // another authority over the same backend wrote, so a stale cache never
+  // refuses a caller who names the real head.
   async #currentHead(
     tenant: string,
     repo: string,
     view: string,
-    current: (head: ServiceHeadRecord | null) => boolean
+    current?: (head: ServiceHeadRecord | null) => boolean
   ): Promise<ServiceHeadRecord | null> {
     let tip = await this.head(tenant, repo, view);
-    if (current(tip)) return tip;
+    if (current?.(tip) === true) return tip;
     for (;;) {
       const next = await this.headAt(
         tenant,
