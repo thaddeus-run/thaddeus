@@ -421,6 +421,8 @@ describe('ObjectCache on disk', () => {
     await cache.get(name);
     await cache.evict(name);
     await cache.get(name);
+    // The new write waits for the cancelled one, so it cannot have started.
+    expect(seals).toBe(1);
     held.resolve();
     await cache.flush();
     expect(seals).toBe(2);

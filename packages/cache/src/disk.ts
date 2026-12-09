@@ -97,6 +97,9 @@ export class DiskTier {
   readonly #writes = new Map<string, WriteJob>();
   // Every write still running, cancelled or not, for flush.
   readonly #running = new Set<Promise<void>>();
+  // The last cancelled write of each entry still running. A new write of
+  // the entry starts after it, so the cancelled one never touches its file.
+  readonly #retiring = new Map<string, Promise<void>>();
   #queued = 0;
   #used = 0;
   #reserved = 0;
@@ -226,7 +229,9 @@ export class DiskTier {
     if (this.#queued > 0 && this.#queued + queued > WRITE_QUEUE_BYTES) return;
     this.#queued += queued;
     const job: WriteJob = { cancelled: false, done: Promise.resolve() };
-    job.done = this.#write(id, payload, job)
+    const before = this.#retiring.get(id) ?? Promise.resolve();
+    job.done = before
+      .then(() => this.#write(id, payload, job))
       .catch(() => {
         this.#counters.errors += 1;
       })
@@ -234,20 +239,23 @@ export class DiskTier {
         this.#queued -= queued;
         this.#running.delete(job.done);
         if (this.#writes.get(id) === job) this.#writes.delete(id);
+        if (this.#retiring.get(id) === job.done) this.#retiring.delete(id);
       });
     this.#writes.set(id, job);
     this.#running.add(job.done);
   }
 
   /**
-   * Removes an entry, and stops a write of it that has not finished, so a
-   * fresh write of the entry can start at once.
+   * Removes an entry, and stops a write of it that has not finished. A fresh
+   * write of the entry may be started at once; it runs after the stopped one
+   * ends.
    */
   async delete(id: string): Promise<void> {
     const job = this.#writes.get(id);
     if (job !== undefined) {
       job.cancelled = true;
       this.#writes.delete(id);
+      this.#retiring.set(id, job.done);
     }
     this.#forget(id);
     await rm(this.#path(id), { force: true }).catch(() => {
@@ -310,11 +318,8 @@ export class DiskTier {
       }
       await rename(tmp, this.#path(id));
       if (job.cancelled) {
-        // A newer write of the entry may have put its file here already;
-        // leave that one.
-        if (!this.#index.has(id) && !this.#writes.has(id)) {
-          await rm(this.#path(id), { force: true });
-        }
+        // No newer write of the entry runs until this one ends.
+        await rm(this.#path(id), { force: true });
         return;
       }
       this.#index.set(id, size);

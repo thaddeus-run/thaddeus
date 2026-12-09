@@ -157,18 +157,20 @@ succeed, and another process could read a lock before its id was written; a
 directory is now claimed in this process before the first await, and the lock is
 linked into place whole. Two `close` calls now share one close, so the lock is
 removed once. A disk entry over a smaller `maxObjectBytes` is returned and
-dropped. A cancelled write no longer deletes a newer write's file. In the bench,
-a `--size` below the first line's length and an `--s3` prefix without a trailing
-slash both work now: a run with `--size 8` against
+dropped. A write of an entry now waits for a cancelled write of the same entry
+to end, so the cancelled one can never delete the newer file; Macroscope's
+follow-up showed a first, narrower guard still left that race open. In the
+bench, a `--size` below the first line's length and an `--s3` prefix without a
+trailing slash both work now: a run with `--size 8` against
 `s3://thaddeus-test/tha70check` completed, and every key it wrote was under
 `tha70check/cache-.../`.
 
-Each code fix in the cache has a test that failed without it, except three
-timing races (two `close` calls, a lock read while being written, a cancelled
-write's rename overlapping a newer one) that the tests cannot line up; those
-fixes were checked by reading. The measurements below were taken at `64ac0ac`,
-before these fixes; no run reached the disk budget or the write queue cap, and
-the sources return plain `Uint8Array`s, so the fixes do not change those runs.
+Each code fix in the cache has a test that failed without it, except two timing
+races (two `close` calls, a lock read while being written) that the tests cannot
+line up; those fixes were checked by reading. The measurements below were taken
+at `64ac0ac`, before these fixes; no run reached the disk budget or the write
+queue cap, and the sources return plain `Uint8Array`s, so the fixes do not
+change those runs.
 
 ## Origin traffic and latency
 
