@@ -170,29 +170,35 @@ key. The cache writes no `fsync`: a file a crash cut short fails its length
 check or its seal, and is read again from the origin.
 
 The disk budget counts header and payload. A write reserves its space and evicts
-before it starts, so writes in flight together cannot pass the budget. An entry
-larger than the budget is not written.
+before it starts, and a write that the reservations of writes already running
+leave no room for is dropped, so writes in flight together cannot pass the
+budget. At most `WRITE_QUEUE_BYTES` (64 MiB) of payload waits to be written at
+once, outside the memory budget; a write past that is dropped too. A dropped
+entry is written on a later miss. An entry larger than the budget is not
+written.
 
 `open` creates `<dir>/lock` exclusively and writes its process id. A lock naming
 a live process refuses with `CacheError` `locked`. A dead process's lock is
-taken over. Two processes taking over one stale lock at the same instant can
-both succeed; the lock guards against a second server started by mistake, not a
-planned race. `close` waits for writes in flight and removes the lock.
+taken over, and so is one naming this process's own id while this process does
+not have the directory open, as after a container restart that reuses the id.
+Two processes taking over one stale lock at the same instant can both succeed;
+the lock guards against a second server started by mistake, not a planned race.
+`close` waits for writes in flight and removes the lock.
 
 ## 5. Failures
 
-| Event                                                   | What happens                                                                                                                                                              |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A disk entry's bytes rot or are cut short               | The length check or the seal fails. The file is deleted, `corrupt` counts it, and the fill reads the origin.                                                              |
-| A disk entry is replaced by another entry's file        | The entry id in the header, bound into the seal, fails. Same as above.                                                                                                    |
-| The cache key changes                                   | Every entry's fingerprint differs. Each is deleted as `stale` when read.                                                                                                  |
-| The origin returns bytes that fail `verify`             | Nothing is kept. `get` throws `unverified`, and the next `get` asks the origin again. The migrator then reads the backend itself and refuses as it would without a cache. |
-| The disk tier fails (full disk, I/O error, removed dir) | The read or write is counted in `errors` and skipped. `get` answers from the origin.                                                                                      |
-| The origin fails                                        | `get` rejects with the origin's error for every waiter of that fill. Nothing is kept.                                                                                     |
-| The process dies mid-write                              | A staging file remains. The next `open` deletes it and counts it in `recovered`.                                                                                          |
-| Memory or disk budget reached                           | The least recently used entries go first. `evictions` counts them.                                                                                                        |
-| The origin deletes an object the cache holds            | The cache can serve it until eviction. Callers reach objects only through mutable records read from the origin, so a rolled-back repository is refused first.             |
-| A credential is revoked while its files are warm        | The migrator checks the authorization before it asks the cache, and key custody checks it again before plaintext leaves. The revoked caller gets nothing.                 |
+| Event                                                   | What happens                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A disk entry's bytes rot or are cut short               | The length check or the seal fails. The file is deleted, `corrupt` counts it, and the fill reads the origin.                                                                                                                                                                                                                                                                                              |
+| A disk entry is replaced by another entry's file        | The entry id in the header, bound into the seal, fails. Same as above.                                                                                                                                                                                                                                                                                                                                    |
+| The cache key changes                                   | Every entry's fingerprint differs. Each is deleted as `stale` when read.                                                                                                                                                                                                                                                                                                                                  |
+| The origin returns bytes that fail `verify`             | Nothing is kept. `get` throws `unverified`, and the next `get` asks the origin again. The migrator then reads the backend itself and refuses as it would without a cache.                                                                                                                                                                                                                                 |
+| The disk tier fails (full disk, I/O error, removed dir) | The read or write is counted in `errors` and skipped. `get` answers from the origin.                                                                                                                                                                                                                                                                                                                      |
+| The origin fails                                        | `get` rejects with the origin's error for every waiter of that fill. Nothing is kept.                                                                                                                                                                                                                                                                                                                     |
+| The process dies mid-write                              | A staging file remains. The next `open` deletes it and counts it in `recovered`.                                                                                                                                                                                                                                                                                                                          |
+| Memory or disk budget reached                           | The least recently used entries go first. `evictions` counts them.                                                                                                                                                                                                                                                                                                                                        |
+| The origin deletes an object the cache holds            | The cache can serve it until eviction. Callers reach objects through mutable records read from the origin, so a rolled-back repository is refused first. `readContent` is the exception: it takes a content id the caller holds, so after a rollback and a new cutover a warm cache can open content the rollback deleted for a caller that supplies its id. ThadHub takes those ids only from `changes`. |
+| A credential is revoked while its files are warm        | The migrator checks the authorization before it asks the cache, and key custody checks it again before plaintext leaves. The revoked caller gets nothing.                                                                                                                                                                                                                                                 |
 
 ## 6. Tenants, keys and what a response holds
 
@@ -259,7 +265,9 @@ If step 4 or 5 fails because of the record (it does not decrypt, its seal is
 malformed, or it names other content), the migrator evicts it and repeats steps
 3 to 5 once from the backend. A second failure is the backend's and is thrown. A
 cache that fails outright, such as one whose `get` throws, is skipped, and the
-read goes to the backend.
+read goes to the backend. Key custody audits the failed first open, so the audit
+log shows a `plaintext.read` deny with `decrypt_failed` before the `allow` of
+the read the backend served.
 
 ## 8. Measurements
 

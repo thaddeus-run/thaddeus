@@ -9,7 +9,7 @@ import {
   utimes,
   writeFile,
 } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { type CacheCipher, FINGERPRINT_BYTES } from './cipher';
 import { CacheError } from './errors';
@@ -37,6 +37,16 @@ const BOUND_BYTES = 56;
 const MAGIC = [0x54, 0x48, 0x43, 0x31];
 const ENTRY_ID = /^[0-9a-f]{64}$/;
 const SHARD = /^[0-9a-f]{2}$/;
+
+// The most payload bytes waiting to be written at once. A write past it is
+// dropped, so a burst of misses cannot hold more than this outside the
+// memory budget; the entry is written on a later miss.
+export const WRITE_QUEUE_BYTES: number = 64 * 1024 * 1024;
+
+// Directories this process has open, so a lock naming this process's own id
+// is told apart: live when the directory is open here, left by an earlier
+// run when not, as after a container restart that reuses the id.
+const openHere = new Set<string>();
 
 export type EntryKind = 1 | 2;
 export const OBJECT_KIND: EntryKind = 1;
@@ -78,8 +88,11 @@ export class DiskTier {
   readonly #counters: DiskCounters;
   // Entry id to file size, least recently used first.
   readonly #index = new Map<string, number>();
+  // The write of each entry still running and not cancelled.
   readonly #writes = new Map<string, WriteJob>();
-  readonly #shards = new Set<string>();
+  // Every write still running, cancelled or not, for flush.
+  readonly #running = new Set<Promise<void>>();
+  #queued = 0;
   #used = 0;
   #reserved = 0;
   #closed = false;
@@ -128,9 +141,11 @@ export class DiskTier {
     const tier = new DiskTier(options, kind, counters);
     await mkdir(tier.#staging, { recursive: true });
     await takeLock(tier.#dir);
+    openHere.add(resolve(tier.#dir));
     try {
       await tier.#recover();
     } catch (error) {
+      openHere.delete(resolve(tier.#dir));
       await rm(join(tier.#dir, 'lock'), { force: true });
       throw error;
     }
@@ -186,21 +201,33 @@ export class DiskTier {
    */
   write(id: string, payload: Uint8Array): void {
     if (this.#closed || this.#index.has(id) || this.#writes.has(id)) return;
+    const queued = payload.byteLength;
+    if (this.#queued + queued > WRITE_QUEUE_BYTES) return;
+    this.#queued += queued;
     const job: WriteJob = { cancelled: false, done: Promise.resolve() };
     job.done = this.#write(id, payload, job)
       .catch(() => {
         this.#counters.errors += 1;
       })
       .then(() => {
-        this.#writes.delete(id);
+        this.#queued -= queued;
+        this.#running.delete(job.done);
+        if (this.#writes.get(id) === job) this.#writes.delete(id);
       });
     this.#writes.set(id, job);
+    this.#running.add(job.done);
   }
 
-  /** Removes an entry, and stops a write of it that has not finished. */
+  /**
+   * Removes an entry, and stops a write of it that has not finished, so a
+   * fresh write of the entry can start at once.
+   */
   async delete(id: string): Promise<void> {
     const job = this.#writes.get(id);
-    if (job !== undefined) job.cancelled = true;
+    if (job !== undefined) {
+      job.cancelled = true;
+      this.#writes.delete(id);
+    }
     this.#forget(id);
     await rm(this.#path(id), { force: true }).catch(() => {
       this.#counters.errors += 1;
@@ -209,7 +236,7 @@ export class DiskTier {
 
   /** Waits for every write started so far. */
   async flush(): Promise<void> {
-    await Promise.all([...this.#writes.values()].map((job) => job.done));
+    await Promise.all([...this.#running]);
   }
 
   /** Waits for writes in flight and releases the directory. */
@@ -219,6 +246,7 @@ export class DiskTier {
     await this.flush();
     this.#closed = true;
     await this.flush();
+    openHere.delete(resolve(this.#dir));
     await rm(join(this.#dir, 'lock'), { force: true });
   }
 
@@ -229,10 +257,11 @@ export class DiskTier {
       header.subarray(0, BOUND_BYTES)
     );
     const size = HEADER_BYTES + sealed.byteLength;
-    if (size > this.#max || job.cancelled) return;
+    // Room is reserved before the write starts, and a write that the
+    // reservations of writes already running leave no room for is dropped,
+    // so writes in flight together never pass the budget.
+    if (job.cancelled || this.#reserved + size > this.#max) return;
     new DataView(header.buffer).setBigUint64(56, BigInt(sealed.byteLength));
-    // Room is made before the write starts, so writes in flight together
-    // never pass the budget.
     this.#reserved += size;
     const tmp = join(
       this.#staging,
@@ -244,11 +273,7 @@ export class DiskTier {
           rm(this.#path(victim), { force: true })
         )
       );
-      const shard = id.slice(0, 2);
-      if (!this.#shards.has(shard)) {
-        await mkdir(join(this.#root, shard), { recursive: true });
-        this.#shards.add(shard);
-      }
+      await mkdir(join(this.#root, id.slice(0, 2)), { recursive: true });
       const file = new Uint8Array(size);
       file.set(header, 0);
       file.set(sealed, HEADER_BYTES);
@@ -301,7 +326,6 @@ export class DiskTier {
     const found: { id: string; size: number; at: number }[] = [];
     for (const shard of await readdir(this.#root)) {
       if (!SHARD.test(shard)) continue;
-      this.#shards.add(shard);
       for (const name of await readdir(join(this.#root, shard))) {
         if (!ENTRY_ID.test(name) || !name.startsWith(shard)) continue;
         const info = await stat(join(this.#root, shard, name)).catch(
@@ -374,7 +398,8 @@ export function checkBudget(what: string, value: unknown): void {
 }
 
 // Creates <dir>/lock holding this process's id. A lock whose process is gone
-// is taken over; a live one refuses with `locked`. Two processes taking over
+// is taken over, and so is one naming this process when this process does
+// not have the directory open; a live one refuses with `locked`. Two processes taking over
 // one stale lock at the same instant can both succeed, so the lock guards
 // against a second server started by mistake, not against a planned race.
 async function takeLock(dir: string): Promise<void> {
@@ -390,7 +415,11 @@ async function takeLock(dir: string): Promise<void> {
       await readFile(path, 'utf8').catch(() => ''),
       10
     );
-    if (Number.isSafeInteger(holder) && holder > 0 && alive(holder)) {
+    const live =
+      holder === process.pid
+        ? openHere.has(resolve(dir))
+        : Number.isSafeInteger(holder) && holder > 0 && alive(holder);
+    if (live) {
       throw new CacheError(
         'locked',
         `process ${holder} owns the cache directory ${dir}`

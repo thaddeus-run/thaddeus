@@ -1504,7 +1504,9 @@ export class Migrator {
    * Take the id from a verified tree, such as `changes`, never from a
    * client. This method does not check that the id belongs to a version the
    * view serves, so a client-supplied id could open content sealed under
-   * that path by an earlier consent that no version holds any more.
+   * that path by an earlier consent that no version holds any more, and
+   * with a `contentCache`, content a rollback deleted that the cache still
+   * holds.
    */
   async readContent(
     authorization: Authorization,

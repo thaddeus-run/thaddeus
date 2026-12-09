@@ -16,9 +16,11 @@ import {
   HEADER_BYTES,
   LocalCacheKey,
   ObjectCache,
+  WRITE_QUEUE_BYTES,
 } from '../src';
 import {
   bytes,
+  deferred,
   entryFiles,
   everything,
   Origin,
@@ -266,6 +268,89 @@ describe('ObjectCache on disk', () => {
     writeFileSync(join(at, 'lock'), `${dead}\n`);
     const second = await open(origin, at, key);
     await second.close();
+  });
+
+  test("a lock naming this process's id, left by an earlier run, is taken over", async () => {
+    // A container restarted after a crash often gets the same process id.
+    const origin = new Origin();
+    const at = dir();
+    mkdirSync(at, { recursive: true });
+    writeFileSync(join(at, 'lock'), `${process.pid}\n`);
+    const cache = await open(origin, at, LocalCacheKey.generate());
+    await cache.close();
+  });
+
+  test('writes in flight together stay within the disk budget', async () => {
+    const origin = new Origin();
+    const objects = Array.from({ length: 12 }, (_, i) =>
+      origin.add(String.fromCharCode(97 + i).repeat(200))
+    );
+    const at = dir();
+    const maxBytes = (HEADER_BYTES + 24 + 200 + 16) * 4;
+    const cache = await open(origin, at, LocalCacheKey.generate(), {
+      maxBytes,
+    });
+    const gate = deferred();
+    origin.gate = gate.promise;
+    const reads = objects.map(({ name }) => cache.get(name));
+    gate.resolve();
+    await Promise.all(reads);
+    await cache.flush();
+    expect(cache.stats().diskBytes).toBeLessThanOrEqual(maxBytes);
+    expect(
+      entryFiles(at).reduce((n, f) => n + f.data.byteLength, 0)
+    ).toBeLessThanOrEqual(maxBytes);
+    await cache.close();
+  });
+
+  test('a burst of misses queues at most WRITE_QUEUE_BYTES of writes', async () => {
+    const size = 4 * 1024 * 1024;
+    const count = WRITE_QUEUE_BYTES / size + 8;
+    const origin = new Origin();
+    const objects = Array.from({ length: count }, (_, i) =>
+      origin.add(String.fromCharCode(65 + i).repeat(size))
+    );
+    const at = dir();
+    const cache = await open(origin, at, LocalCacheKey.generate(), {
+      maxBytes: 1024 * 1024 * 1024,
+    });
+    const gate = deferred();
+    origin.gate = gate.promise;
+    const reads = objects.map(({ name }) => cache.get(name));
+    gate.resolve();
+    await Promise.all(reads);
+    await cache.flush();
+    expect(cache.stats().diskEntries).toBe(WRITE_QUEUE_BYTES / size);
+    await cache.close();
+  }, 30_000);
+
+  test('an entry evicted while its write runs is written again on the next miss', async () => {
+    const origin = new Origin();
+    const { name } = origin.add('evicted mid-write');
+    const at = dir();
+    // A key whose first seal waits, so the first write is still running
+    // when the entry is evicted.
+    const key = LocalCacheKey.generate();
+    const held = deferred();
+    let seals = 0;
+    const cipher: CacheCipher = {
+      fingerprint: key.fingerprint,
+      seal: async (payload, binding) => {
+        seals += 1;
+        if (seals === 1) await held.promise;
+        return key.seal(payload, binding);
+      },
+      open: (sealed, binding) => key.open(sealed, binding),
+    };
+    const cache = await open(origin, at, cipher);
+    await cache.get(name);
+    await cache.evict(name);
+    await cache.get(name);
+    held.resolve();
+    await cache.flush();
+    expect(seals).toBe(2);
+    expect(cache.stats()).toMatchObject({ misses: 2, diskEntries: 1 });
+    await cache.close();
   });
 
   test('no tenant, path or plaintext appears in the directory', async () => {
