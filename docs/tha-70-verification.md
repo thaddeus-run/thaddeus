@@ -17,7 +17,7 @@ future server route would. Everything below was observed in this session.
 
 ```bash
 export AGENT=1
-moonx cache:test       # 31 pass, 0 fail (new package)
+moonx cache:test       # 33 pass, 0 fail (new package)
 moonx migrate:test     # 145 pass, 0 fail (136 before this change)
 moonx authority:test   # 144 pass, 0 fail
 moonx bench:test       # 147 pass, 0 fail
@@ -109,14 +109,14 @@ path, and a revision with one entry removed, were refused under their names.
 ## Each guard is needed
 
 A script broke one guard at a time in `packages/cache/src` and
-`packages/migrate/src` and ran the suites. All 25 mutations failed at least one
+`packages/migrate/src` and ran the suites. All 27 mutations failed at least one
 test: the served-only cache, evict-and-retry, retry only on record failures, the
 verifier's key match, path digest and revision hash, the snapshot reading
 through the cache, verification of origin bytes and of disk bytes, one fill per
 name, copies on a memory hit, `evict` stopping a fill in flight, the fingerprint
 check, the header bound into the seal, staging cleanup, disk eviction, the lock,
 disk read errors as misses, least-recently-used order, derived inputs as content
-addresses, the partition in the derived id, and the four review fixes below. The
+addresses, the partition in the derived id, and the six review fixes below. The
 first pass left four alive (unserved reads using the cache, retry on any
 authority error, uncopied memory hits, unverified disk bytes) and missed one
 whose pattern did not match the source; a test was added for each survivor, and
@@ -141,9 +141,14 @@ created again on the next write; what waits to be written is capped at 64 MiB;
 and the design now states that `readContent` can open content a rollback deleted
 from a warm cache for a caller that supplies its id, and that a cached record
 that fails to open leaves a deny in the audit log before the served read's
-allow. Each code fix has a test that failed without it. The measurements below
-were taken at `64ac0ac`, before these fixes; no run reached the disk budget or
-the write queue cap, so the fixes do not change those runs.
+allow. A second round approved those fixes and raised three more small points,
+all addressed: the own-id lock check now keys on the directory's real path, so a
+symlink cannot open a directory this process holds a second time; one entry
+larger than the write queue is still written when nothing else waits; and the
+design says the lock does not guard two containers that share a volume and both
+run as pid 1. Each code fix has a test that failed without it. The measurements
+below were taken at `64ac0ac`, before these fixes; no run reached the disk
+budget or the write queue cap, so the fixes do not change those runs.
 
 ## Origin traffic and latency
 
@@ -219,8 +224,9 @@ order: on MinIO 2.93 ms from the origin, 1.63 ms cold, 0.029 ms from memory and
 - AWS S3 or R2. MinIO ran on loopback, so its round trip is far shorter than a
   real bucket's.
 - Two processes sharing one cache directory at the same instant. The lock
-  refuses a second live owner; a simultaneous takeover of a stale lock is a
-  documented gap.
+  refuses a second live owner on one host; a simultaneous takeover of a stale
+  lock, and two containers sharing a volume as the same pid, are documented
+  gaps.
 - `DerivedCache` on a real path. Nothing derives at read time yet; its tests are
   unit and restart tests.
 - Long-running eviction under a shared budget with many tenants, and the timing
