@@ -473,9 +473,12 @@ export async function runScenario(input: {
           killed = true;
           children[0]?.kill('SIGKILL');
           input.log('  killed process 0; restarting it');
-          pending[0] = (pending[0] ?? Promise.resolve(null)).then(() =>
-            collect(spawn(0, 1))
-          );
+          pending[0] = (pending[0] ?? Promise.resolve(null)).then(() => {
+            // Kept with the others, so a failure elsewhere stops it too.
+            const replacement = spawn(0, 1);
+            children[0] = replacement;
+            return collect(replacement);
+          });
         }
       }
       try {
