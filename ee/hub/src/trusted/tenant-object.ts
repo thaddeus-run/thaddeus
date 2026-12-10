@@ -805,9 +805,11 @@ export class TenantObject extends DurableObject<HubEnv> {
    * new is refused at `storageLimit`, as a storing migration step is (see
    * #gate), once it is authorized, so a caller without a credential learns
    * nothing about the organization's storage. A request sent again is
-   * answered from what it committed, also at the limit: it stores nothing
-   * new. The answer is the call's result as a
-   * store record, ready to send, and a refusal keeps its `details`.
+   * answered from what it committed, also at the limit. A create or share
+   * sent again also writes its index entries once more, a few dozen bytes
+   * each, which belong to the change the limit already let through. The
+   * answer is the call's result as a store record, ready to send, and a
+   * refusal keeps its `details`.
    */
   async workspace(
     request: WorkspaceRequest,

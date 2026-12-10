@@ -433,9 +433,10 @@ export class Workspaces {
     };
     // A host's check comes before the workspace is stored, and only for a
     // create that stores one: a workspace this request created before is
-    // found first and answered without the check, since answering stores
-    // nothing new. That lookup is one read, made only for a host that
-    // checks.
+    // found first and answered without the check. Answering it stores no
+    // workspace; it writes the two index entries again, in case the first
+    // attempt stopped before them. That lookup is one read, made only for a
+    // host that checks.
     let existing: WorkspaceMeta | undefined;
     if (options.storing !== undefined) {
       existing = await this.#read<WorkspaceMeta>(metaKey(tenant, repo, id));
