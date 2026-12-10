@@ -69,7 +69,9 @@ version, on every write.
    crash on one machine.
 5. Watch every other record for five of the heartbeats it names (10 s at the
    default). A record whose version changed belongs to a running server. One
-   that did not change belongs to a server that stopped without cleaning up.
+   that did not change belongs to a server that stopped without cleaning up, or
+   to one whose heartbeats cannot reach the store, which then stops writing (see
+   Serving).
 6. Retire each unchanged record by replacing it with a tombstone, with `putIf`
    against the version read. If that write gets `conflict`, the record changed
    after all, and its server counts as running.
