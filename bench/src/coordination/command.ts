@@ -447,6 +447,8 @@ export async function runScenario(input: {
       env: process.env,
     });
   let results: (ProcessResult | null)[];
+  // Whether a process was killed, which --kill skips when one ended first.
+  let killed = false;
   try {
     if (input.children) {
       const children = Array.from({ length: config.processes }, (_, p) =>
@@ -468,6 +470,7 @@ export async function runScenario(input: {
       if (input.kill) {
         while (acks(config) < total / 3 && !ended) await Bun.sleep(20);
         if (!ended) {
+          killed = true;
           children[0]?.kill('SIGKILL');
           input.log('  killed process 0; restarting it');
           pending[0] = (pending[0] ?? Promise.resolve(null)).then(() =>
@@ -535,7 +538,7 @@ export async function runScenario(input: {
     agents: config.agents,
     landings: config.landings,
     lose: config.lose,
-    killed: input.kill,
+    killed,
     wallMs: Math.round(wallMs),
     signatures: done.reduce((n, r) => n + r.signatures, 0),
     gateChanges: gate.changes,
