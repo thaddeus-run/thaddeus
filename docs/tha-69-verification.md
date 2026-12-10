@@ -22,7 +22,7 @@ With MinIO set through `THADDEUS_TEST_S3_*`, `bun test test/serve-node.test.ts`
 in `packages/cli` passed 5 of 5, including the S3 test, against a bucket that
 did not exist before the first run.
 
-`packages/server/test/node-guard.test.ts` has 24 tests. Before the
+`packages/server/test/node-guard.test.ts` has 28 tests. Before the
 delayed-heartbeat check below existed, 7 of 8 runs of the file passed and one
 hung. After the fix, its paused-process test passed 60 runs in a row with a 100
 ms heartbeat. After the review below raised the process tests' heartbeat to 200
@@ -124,8 +124,9 @@ and `bench/src/e2e/serve.ts` stops them with SIGTERM, which `serve` now handles.
 | `moonx bench:drill -- --s3 … --s3-endpoint` (MinIO)                    | 32 of 32 steps in 11.5 s; 25 keys backed up, 37 rolled back                                                            |
 | `moonx bench:workload -- --agents 4 --rounds 3 --faults kill --seed 7` | Killed and restarted in 515 ms, of which 300 ms is the workload's fixed down time; durability 17 checked, 0 violations |
 
-The key counts show that a server stopped with SIGTERM leaves no node record in
-a backup.
+The key counts match the recorded run. They do not name the keys; the CLI test
+"a second serve on the same --data exits 1 and the first keeps serving" checks
+directly that a server stopped with SIGTERM leaves nothing under `server/node/`.
 
 ## Review
 
@@ -163,13 +164,34 @@ server is still in its startup watch stops both servers;
 [node-guard.md](node-guard.md#where-a-second-server-could-still-slip-through)
 now lists that case.
 
+## Bot review on the PR
+
+Macroscope found that a released guard still let writes through while its last
+heartbeat was fresh; the fence now refuses them (31c43d3). CodeRabbit raised 15
+points on the first commit, the same one among them. The code fixes:
+
+- A create whose answer was lost deletes the record it may have written, so a
+  failed start leaves nothing to wait out.
+- A failed delete on release can be retried, and concurrent releases share one.
+- An abort while the serving state is written ends the start.
+- A watched record that another starting server retires during the watch, or
+  that disappears, no longer counts as a running server.
+- The fence re-checks for a release after it waits for a heartbeat.
+
+Each of the first four has a test that failed with the fix taken out. The
+two-starter test now fails if both children ever announce serving, not only if
+both survive, and the two instant-restart tests run only where Linux exposes the
+boot id and pid namespace. The rest were wording: the help text and this
+contract now say the wait is five heartbeats, 10 s at the default, and say what
+a store outage, several writes in flight, and a restored crashed record do.
+
 ## The acceptance criteria
 
 | Criterion                                                                                    | Where it stands                                                                                                                                                                                                                                                                                   |
 | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Correctness under concurrent writers, stale reads, retries, process death and storage faults | Concurrent starts, a paused writer, SIGKILL, and a store refusing heartbeats are tested. Stale reads stay possible on a paused server; its writes are refused. One write in flight during a pause can still land ([node-guard.md](node-guard.md#where-a-second-server-could-still-slip-through)). |
 | Multi-node load, restart, partial-write, stale-writer, failover and rollback tests pass      | Restart, stale writer and failover (taking over from a stopped server) are the process tests and CLI runs above. The drill covers rollback with the guard in place. A second server is refused rather than load-tested, because the server cannot run on two nodes until THA-68.                  |
-| The system refuses unsafe topology and backend combinations                                  | `topologyVerdict` refuses every combination today and allows more than one node only when the server's ordering and the backend's domain are both `shared`. `serve` applies it to every server it finds on its store.                                                                             |
+| The system refuses unsafe topology and backend combinations                                  | `topologyVerdict` allows more than one node only when the server's ordering and the backend's domain are both `shared`. The server's ordering is `process` until THA-68, so `serve` refuses a second server on every backend today.                                                               |
 | Caches are disposable and cannot authorize or linearize writes                               | The guard reads node records from the store each time and caches nothing. The per-process repository cache and lock are why the verdict refuses a second server.                                                                                                                                  |
 | Runbooks include observed evidence                                                           | [node-guard.md](node-guard.md#operations) and this document; [s3-backend.md](s3-backend.md#one-server-per-prefix) and [deploy.md](deploy.md) point to them.                                                                                                                                       |
 

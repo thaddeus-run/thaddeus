@@ -9,7 +9,7 @@ import {
 } from '@thaddeus.run/store';
 import type { Subprocess } from 'bun';
 import { afterAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -32,6 +32,11 @@ afterAll(() => {
 });
 
 const bytes = new TextEncoder().encode('value');
+// Only Linux exposes the boot id and pid namespace a restart needs to prove
+// a killed process gone without waiting.
+const linuxFacts =
+  existsSync('/proc/sys/kernel/random/boot_id') &&
+  existsSync('/proc/self/ns/pid');
 type Full = Backend & ReplayNonceBackend & ConditionalBackend;
 
 // A MemoryBackend that claims a given conditional-write domain, or none.
@@ -583,6 +588,83 @@ describe('a heartbeat held up for more than four heartbeats', () => {
   });
 });
 
+describe('cleanup and aborts', () => {
+  test('a create whose answer was lost deletes the record it may have written', async () => {
+    const memory = new MemoryBackend();
+    const lossy = claiming(memory, 'process');
+    const putIf = lossy.putIf;
+    lossy.putIf = async (key, value, expected) => {
+      await putIf(key, value, expected);
+      throw new Error('connection reset');
+    };
+    expect((await rejection(guardNode(lossy))).message).toBe(
+      'connection reset'
+    );
+    expect(await nodeKeys(memory)).toEqual([]);
+  });
+
+  test('a failed delete on release can be retried', async () => {
+    const memory = new MemoryBackend();
+    const flaky = claiming(memory, 'process');
+    let failDelete = false;
+    flaky.delete = async (key) => {
+      if (failDelete) {
+        failDelete = false;
+        throw new Error('store down');
+      }
+      await memory.delete(key);
+    };
+    const guard = await guardNode(flaky, { heartbeatMs: 1_000 });
+    failDelete = true;
+    expect((await rejection(guard.release())).message).toBe('store down');
+    expect(await nodeKeys(memory)).toEqual([guard.key]);
+    await guard.release();
+    expect(await nodeKeys(memory)).toEqual([]);
+  });
+
+  test('an abort while the serving state is written ends the start', async () => {
+    const memory = new MemoryBackend();
+    const controller = new AbortController();
+    const aborting = claiming(memory, 'process');
+    const putIf = aborting.putIf;
+    aborting.putIf = async (key, value, expected) => {
+      // The write that marks the record serving.
+      if ('version' in expected) controller.abort(new Error('stopping'));
+      return putIf(key, value, expected);
+    };
+    const refused = await rejection(
+      guardNode(aborting, { heartbeatMs: 1_000, signal: controller.signal })
+    );
+    expect(refused.message).toBe('stopping');
+    expect(await nodeKeys(memory)).toEqual([]);
+  });
+
+  test('a record another starting server retires while this one watches is not counted', async () => {
+    const memory = new MemoryBackend();
+    const watched = `${NODE_KEY_PREFIX}${'4'.repeat(32)}`;
+    await memory.put(watched, foreignRecord('4'.repeat(32), 40));
+    // Another starting server retires it during the watch, then exits.
+    const retire = setTimeout(() => {
+      void memory.put(
+        watched,
+        encodeRecord({
+          kind: 'thaddeus-node',
+          retiredBy: '5'.repeat(32),
+          host: 'h',
+          pid: 1,
+        })
+      );
+    }, 80);
+    try {
+      const guard = await guardNode(memory, { heartbeatMs: 1_000 });
+      expect(await nodeKeys(memory)).toContain(guard.key);
+      await guard.release();
+    } finally {
+      clearTimeout(retire);
+    }
+  });
+});
+
 describe('a heartbeat that landed although its call failed', () => {
   test('is not mistaken for another server taking the record', async () => {
     const memory = new MemoryBackend();
@@ -681,26 +763,30 @@ describe('real processes over one directory', () => {
     await first.proc.exited;
   }, 30_000);
 
-  test('a process killed on this kernel is replaced without waiting', async () => {
-    const dir = mkdtempSync(join(tmp, 'killed-'));
-    const first = start(dir);
-    const id = (await first.waitFor('serving ')).slice('serving '.length);
-    first.proc.kill('SIGKILL');
-    await first.proc.exited;
-    const log: string[] = [];
-    const started = performance.now();
-    const guard = await guardNode(new FileBackend(dir), {
-      heartbeatMs: HEARTBEAT_MS,
-      log: (line) => log.push(line),
-    });
-    const elapsed = performance.now() - started;
-    expect(log).toEqual([]);
-    expect(elapsed).toBeLessThan(5 * HEARTBEAT_MS);
-    expect(
-      await retiredBy(new FileBackend(dir), `${NODE_KEY_PREFIX}${id}`)
-    ).toBe(guard.id);
-    await guard.release();
-  }, 30_000);
+  test.skipIf(!linuxFacts)(
+    'a process killed on this kernel is replaced without waiting',
+    async () => {
+      const dir = mkdtempSync(join(tmp, 'killed-'));
+      const first = start(dir);
+      const id = (await first.waitFor('serving ')).slice('serving '.length);
+      first.proc.kill('SIGKILL');
+      await first.proc.exited;
+      const log: string[] = [];
+      const started = performance.now();
+      const guard = await guardNode(new FileBackend(dir), {
+        heartbeatMs: HEARTBEAT_MS,
+        log: (line) => log.push(line),
+      });
+      const elapsed = performance.now() - started;
+      expect(log).toEqual([]);
+      expect(elapsed).toBeLessThan(5 * HEARTBEAT_MS);
+      expect(
+        await retiredBy(new FileBackend(dir), `${NODE_KEY_PREFIX}${id}`)
+      ).toBe(guard.id);
+      await guard.release();
+    },
+    30_000
+  );
 
   test('a paused process is taken over, and writes nothing more once it resumes', async () => {
     const dir = mkdtempSync(join(tmp, 'paused-'));
@@ -763,6 +849,14 @@ describe('real processes over one directory', () => {
       const outcomes = await Promise.all([settle(a), settle(b)]);
       // A refused one exits 3; give a serving one time to be displaced.
       await Bun.sleep(10 * HEARTBEAT_MS);
+      // Count every child that ever announced serving, not only survivors.
+      const announced = [a, b].filter((child) =>
+        child
+          .output()
+          .split('\n')
+          .some((line) => line.startsWith('serving '))
+      );
+      expect(announced.length).toBeLessThanOrEqual(1);
       const serving = [a, b].filter((child) => child.proc.exitCode === null);
       expect(serving.length).toBeLessThanOrEqual(1);
       // 3 is a refusal; 1 is losing the store while starting.

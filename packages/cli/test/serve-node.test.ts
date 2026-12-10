@@ -6,7 +6,7 @@ import type { Backend } from '@thaddeus.run/store';
 import { AwsClient } from 'aws4fetch';
 import type { Subprocess } from 'bun';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -139,20 +139,29 @@ describe('serve on a data directory', () => {
     expect(await nodeKeys(new FileBackend(data))).toEqual([]);
   }, 60_000);
 
-  test('a serve killed by SIGKILL is replaced at once on the same machine', async () => {
-    const data = mkdtempSync(join(tmp, 'killed-'));
-    const first = serve(['--data', data]);
-    await first.url();
-    first.proc.kill('SIGKILL');
-    await first.proc.exited;
-    const started = performance.now();
-    const second = serve(['--data', data]);
-    await second.url();
-    expect(performance.now() - started).toBeLessThan(10_000);
-    expect(second.output()).not.toContain('waiting');
-    second.proc.kill('SIGTERM');
-    expect(await second.proc.exited).toBe(0);
-  }, 60_000);
+  // Only Linux exposes the boot id and pid namespace that prove the killed
+  // process gone; elsewhere the restart watches its record for 10 s first.
+  test.skipIf(
+    !existsSync('/proc/sys/kernel/random/boot_id') ||
+      !existsSync('/proc/self/ns/pid')
+  )(
+    'a serve killed by SIGKILL is replaced at once on the same machine',
+    async () => {
+      const data = mkdtempSync(join(tmp, 'killed-'));
+      const first = serve(['--data', data]);
+      await first.url();
+      first.proc.kill('SIGKILL');
+      await first.proc.exited;
+      const started = performance.now();
+      const second = serve(['--data', data]);
+      await second.url();
+      expect(performance.now() - started).toBeLessThan(10_000);
+      expect(second.output()).not.toContain('waiting');
+      second.proc.kill('SIGTERM');
+      expect(await second.proc.exited).toBe(0);
+    },
+    60_000
+  );
 
   test('a paused serve is taken over, refuses the request it held, and exits 1', async () => {
     const data = mkdtempSync(join(tmp, 'paused-'));

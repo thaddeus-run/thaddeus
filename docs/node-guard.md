@@ -84,9 +84,11 @@ A tombstone names the server that wrote it. It stays until the next server
 starts and deletes it, so a server that was only paused can say who took its
 store over.
 
-Two servers that start together each see the other's record change while they
-watch, so both refuse. That fails closed: an operator who starts two replicas
-gets two clear errors and no corruption.
+Two servers that start together never both serve. If each sees the other's
+record change while it watches, both refuse. If one finished listing before the
+other wrote its record, the first serves and the second refuses. Either way an
+operator who starts two replicas gets at least one clear error and no
+corruption.
 
 ### Serving
 
@@ -105,6 +107,11 @@ server's own record, an earlier heartbeat landed although its call failed (an S3
 PUT whose answer was lost, say), and the server takes that version and writes
 again. Otherwise another server retired the record. The guard's `lost` promise
 settles with the reason, and `serve` prints it, stops listening and exits 1.
+
+A server cannot learn of a takeover while the store refuses its heartbeats.
+Another server can then retire its unchanged record. The first keeps listening
+and refuses every write once its last heartbeat is 4 s old, and exits 1 when a
+heartbeat next reaches the store.
 
 The time since the last heartbeat that landed is the larger of the monotonic and
 the wall-clock gap, because a monotonic clock can stop while a host sleeps.
@@ -135,11 +142,13 @@ land after its check.
 
 ## Where a second server could still slip through
 
-- **A write in flight during a pause.** A write that passed its check, then
+- **Writes in flight during a pause.** A write that passed its check, then
   paused for longer than 6 s before reaching the store, lands after a new server
-  took over. The process tests observed at most one such write. THA-68's
-  conditional view writes close this, because the stale write then names an old
-  version and gets `conflict`.
+  took over. The server orders writes per repository, so writes to different
+  repositories can each be past their check when the pause lands, and all of
+  them can land. The process tests write one key at a time and observed at most
+  one such write. THA-68's conditional view writes close this, because a stale
+  write then names an old version and gets `conflict`.
 - **`FileBackend` between processes.** Its `putIf` is atomic only within one
   process. A server paused after its heartbeat passed the version check but
   before the rename lands that heartbeat on top of the new server's tombstone
@@ -176,7 +185,8 @@ land after its check.
 
 ### What an operator sees
 
-A second server on a store exits 1 after up to 10 s:
+A second server on a store exits 1 after watching the first one's record for
+five of its heartbeats, 10 s at the default heartbeat:
 
 ```text
 waiting 10.0 s to see whether this store's other server is still running (node 69676fce on kvm, pid 395400, thaddeus 0.1.14-alpha, serving since 2026-12-10T11:14:59.582Z)
@@ -205,8 +215,10 @@ running. A record that stays unchanged for 10 s is retired on the next start.
 A running server's record shows in `thaddeus store-inventory` and is copied by
 `thaddeus store-copy`. Both are meant for stopped stores, and a server stopped
 with SIGINT or SIGTERM leaves no record. A record copied from a crashed server
-is retired by the first server started on the copy, after the wait above, which
-changes the key list `store-verify` compares.
+is retired by the first server started on the copy, after the wait above. That
+server replaces the record with a tombstone at the same key, so `store-verify`
+then reports the key as changed; a later start deletes the tombstone, and the
+key is then missing. Verify a copy before starting a server on it.
 
 ### Cost
 

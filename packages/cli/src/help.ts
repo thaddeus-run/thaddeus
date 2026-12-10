@@ -447,7 +447,8 @@ thaddeus policy clear [--json]
   bucket once and exits 1 if it cannot. Run one server per data directory or
   bucket prefix: repository locks live in the server process. serve exits 1
   if another server is running on the same store, after watching its node
-  record for up to 10 s, and exits 1 if another server takes the store over.
+  record for five of its heartbeats (10 s at the default), and exits 1 if
+  another server takes the store over.
   See docs/node-guard.md and docs/s3-backend.md. Production attestation uses an
   exact AWS KMS Ed25519 key ARN; startup validates KMS before binding. --host
   is mutually exclusive and development-only because it loads the operator's

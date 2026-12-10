@@ -16,14 +16,14 @@ All notable changes to Thaddeus. Format follows
   changes. A record that stays unchanged belongs to a server that stopped
   without cleaning up, and the new server replaces it with a tombstone. One left
   by a crashed process on the same machine and pid namespace is replaced without
-  waiting. A server whose record another one replaced stops writing before its
-  next write and exits 1. `serve` now also stops cleanly on SIGTERM and deletes
-  its record. `guardNode` and `topologyVerdict` in `@thaddeus.run/server` hold
-  the rule: more than one server needs both the server's own write ordering and
-  the backend's conditional writes to be `shared`, and the server's stays
-  `process` until THA-68. [docs/node-guard.md](docs/node-guard.md) is the
-  contract, and [docs/tha-69-verification.md](docs/tha-69-verification.md) what
-  was observed.
+  waiting. A server whose record another one replaced writes nothing more and
+  exits 1 once a heartbeat reaches the store. `serve` now also stops cleanly on
+  SIGTERM and deletes its record. `guardNode` and `topologyVerdict` in
+  `@thaddeus.run/server` hold the rule: more than one server needs both the
+  server's own write ordering and the backend's conditional writes to be
+  `shared`, and the server's stays `process` until THA-68.
+  [docs/node-guard.md](docs/node-guard.md) is the contract, and
+  [docs/tha-69-verification.md](docs/tha-69-verification.md) what was observed.
 
 - One node can fetch each immutable object from its backend once and serve it to
   every workspace, agent and credential after that (THA-70). The new

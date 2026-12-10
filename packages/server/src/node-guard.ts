@@ -270,6 +270,7 @@ export async function guardNode(
     }
     options.signal?.throwIfAborted();
     await node.serve();
+    options.signal?.throwIfAborted();
   } catch (error) {
     // The refusal matters more than a failed cleanup, which only leaves a
     // record the next server waits out.
@@ -308,6 +309,7 @@ class HeldNode {
   #lostReason: string | undefined;
   #resolveLost: (reason: string) => void = () => {};
   #released = false;
+  #releasing: Promise<void> | undefined;
 
   constructor(
     readonly backend: Backend & ConditionalBackend,
@@ -330,11 +332,17 @@ class HeldNode {
   // Writes the record for the first time and starts the heartbeat.
   async create(): Promise<void> {
     const started = this.now();
-    const result = await this.backend.putIf(
-      this.key,
-      encodeRecord(this.#record),
-      { absent: true }
-    );
+    let result: PutIfResult;
+    try {
+      result = await this.backend.putIf(this.key, encodeRecord(this.#record), {
+        absent: true,
+      });
+    } catch (error) {
+      // The write may have landed with its answer lost. The key is this
+      // node's own random id, so deleting it cannot touch another server.
+      await this.backend.delete(this.key).catch(() => {});
+      throw error;
+    }
     if (result.status !== 'written') {
       throw new Error(`node record ${this.key} already exists`);
     }
@@ -364,17 +372,11 @@ class HeldNode {
   // without a heartbeat landing confirms its record first, so a server that
   // was paused while another took over cannot write when it resumes.
   async fence(): Promise<void> {
-    if (this.#released) {
-      throw new BackendError(
-        'unavailable',
-        'this server released its node record, so it does not write'
-      );
-    }
-    if (this.#lostReason !== undefined) throw this.#refusal();
+    this.#refuseIfDone();
     const limit = this.heartbeatMs * FENCE_HEARTBEATS;
     if (this.#sinceConfirmed() <= limit) return;
     await this.#beat();
-    if (this.#lostReason !== undefined) throw this.#refusal();
+    this.#refuseIfDone();
     if (this.#sinceConfirmed() > limit) {
       throw new BackendError(
         'unavailable',
@@ -383,13 +385,30 @@ class HeldNode {
     }
   }
 
-  async release(): Promise<void> {
-    if (this.#released) return;
+  // Stops writes at once, then deletes the record. Calls during a release
+  // share it; after a failed delete the next call tries again.
+  release(): Promise<void> {
     this.#released = true;
     clearTimeout(this.#timer);
-    await this.#inFlight;
-    // A lost record now belongs to the server that took it over.
-    if (this.#lostReason === undefined) await this.backend.delete(this.key);
+    this.#releasing ??= (async () => {
+      await this.#inFlight;
+      // A lost record now belongs to the server that took it over.
+      if (this.#lostReason === undefined) await this.backend.delete(this.key);
+    })().catch((error: unknown) => {
+      this.#releasing = undefined;
+      throw error;
+    });
+    return this.#releasing;
+  }
+
+  #refuseIfDone(): void {
+    if (this.#released) {
+      throw new BackendError(
+        'unavailable',
+        'this server released its node record, so it does not write'
+      );
+    }
+    if (this.#lostReason !== undefined) throw this.#refusal();
   }
 
   #schedule(): void {
@@ -606,13 +625,20 @@ async function livePeers(
   await sleep(waitMs, context.signal);
   for (const { key, first, record } of watched) {
     const second = await backend.getVersioned(key);
-    if (second === undefined) continue;
+    // Gone, or retired by another starting server: not running.
+    if (second === undefined || parseTombstone(second.bytes) !== undefined) {
+      continue;
+    }
     if (second.version !== first.version) {
       live.push(peerOf(key, parseNode(second.bytes) ?? record));
       continue;
     }
-    if (!(await retire(backend, key, second, context))) {
-      live.push(peerOf(key, record));
+    if (await retire(backend, key, second, context)) continue;
+    // The record changed after the second read. Count it unless it is now
+    // gone or retired.
+    const third = await backend.getVersioned(key);
+    if (third !== undefined && parseTombstone(third.bytes) === undefined) {
+      live.push(peerOf(key, parseNode(third.bytes) ?? record));
     }
   }
   return live;
