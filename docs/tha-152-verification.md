@@ -355,7 +355,7 @@ Macroscope opened ten threads, all real:
   patched failed too. Each patch now follows what the last one wrote, so any
   number of repeats runs.
 
-CodeRabbit opened sixteen. Four repeated the above. Eight more were real:
+CodeRabbit opened sixteen. Five repeated the above. Seven more were real:
 
 - **A cursor could name a path the caller may not read.** `files` and `query`
   stop after looking at 20,000 paths, and the cursor was the last path looked
@@ -384,7 +384,6 @@ CodeRabbit opened sixteen. Four repeated the above. Eight more were real:
   is given.
 - **The README did not say that the client keeps the retry ids it makes to
   itself.** It now says to pass your own for any request you may send again.
-- The bench finding above.
 
 Three were left as they are, each for a reason section 14 of the design records,
 and one was answered in the docs:
