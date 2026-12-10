@@ -19,6 +19,10 @@ import {
   runnerImage,
   type Thresholds,
 } from './compare';
+import {
+  COORDINATION_USAGE,
+  coordinationCommand,
+} from './coordination/command';
 import { DRILL_USAGE, drillCommand } from './drill/command';
 import { seededRoot } from './e2e/seed';
 import { fixtureDir } from './fixtures/cache';
@@ -57,7 +61,8 @@ const USAGE = `usage:
                      A/A noise study of this commit; writes the thresholds file
 ${WORKLOAD_USAGE}
 ${DRILL_USAGE}
-${CACHE_USAGE}`;
+${CACHE_USAGE}
+${COORDINATION_USAGE}`;
 
 // `run` defaults for the method. The budget is a fifth of `record`'s.
 const RUN_DEFAULTS = { repeats: 10, warmup: 2, budgetMs: 120_000 };
@@ -439,6 +444,8 @@ export async function run(
     if (command === 'workload') return await workloadCommand(rest, host);
     if (command === 'drill') return await drillCommand(rest, host);
     if (command === 'cache') return await cacheCommand(rest, host);
+    if (command === 'coordination')
+      return await coordinationCommand(rest, host);
     throw new UsageError(
       command === undefined ? 'no command' : `unknown command ${command}`
     );

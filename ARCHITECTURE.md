@@ -149,8 +149,12 @@ version before cutover. THA-67 added `Authority.land`: a compare-and-swap
 landing on a view's head with retry-safe attempts, approvals and check results
 bound to the exact candidate and policy version, per-view landing rules and
 standing vetoes, in a second head record format that leaves the first one's
-signatures as they were. The remote workspace, query and shared-head work puts
-both behind routes.
+signatures as they were. THA-68 lets several authority processes share one
+backend: revocations and vetoes are logs written with atomic creates, every
+decision reads its tenant's logs forward first, and landings on different views
+no longer wait for each other
+([design](docs/superpowers/specs/2026-12-10-tha-68-multi-node-coordination-design.md)).
+The remote workspace, query and shared-head work puts both behind routes.
 
 Timed reveal is the deliberate exception to that normal trust boundary. An owner
 uploads a public-wrapped capability before its start time so the server can

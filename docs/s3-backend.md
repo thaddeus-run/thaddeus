@@ -48,11 +48,12 @@ writes to a repository with a lock in its own process
 (`packages/server/src/server.ts`, `withRepoLock`), and views are still written
 with a plain `put`. Two servers on one prefix would overwrite each other's view
 updates, and nonce cleanup in one could delete a record the other wrote.
-`S3Backend`'s conditional writes are atomic across nodes, but the server is not
-yet; that is THA-68. THA-67's trusted-service landings, which this keyless
-server does not use, cannot fork a view or land one attempt twice on a `shared`
-backend, but they order revocations and vetoes only within one authority, so
-they do not lift this rule either.
+`S3Backend`'s conditional writes are atomic across nodes, but the server is not,
+and no item in the build queue changes that. The trusted service, which this
+keyless server does not use, can run several processes on one `shared` prefix
+since THA-68
+([design](superpowers/specs/2026-12-10-tha-68-multi-node-coordination-design.md));
+that does not lift this rule for `thaddeus serve`.
 
 Since THA-69 the server enforces the rule itself. Each server keeps a node
 record under `server/node/` in the prefix and rewrites it every 2 s. A second

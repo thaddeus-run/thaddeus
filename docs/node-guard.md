@@ -15,9 +15,12 @@ take their own lock, read the same heads, and overwrite each other's view
 updates. Nothing reports an error, and an operation drops out of the view.
 
 A backend with shared conditional writes, such as `S3Backend`, does not change
-this. The server never calls `putIf` on a view. Until THA-68 moves those writes
-to conditional writes, any second server on a store is unsafe, whatever the
-backend.
+this. The server never calls `putIf` on a view, so any second server on a store
+is unsafe, whatever the backend. THA-68 was once meant to change that. Under the
+October 16 redesign it was rewritten for the trusted service instead, which can
+now run several processes over one `shared` backend
+([THA-68 design](superpowers/specs/2026-12-10-tha-68-multi-node-coordination-design.md));
+the keyless server cannot.
 
 Before this change, [s3-backend.md](s3-backend.md#one-server-per-prefix) asked
 the operator to run one server per prefix and said nothing detects a second one.
@@ -36,10 +39,11 @@ may share a store. Both of these must reach every node:
 | `shared`              | `process`                  | refused              |
 | `shared`              | `shared`                   | allowed              |
 
-`SERVER_WRITE_ORDERING` is `process` today, so every second server is refused.
-When THA-68 makes the server's writes conditional, it sets the constant to
-`shared`, and from then on the backend decides: `S3Backend` and ThadHub's
-`DurableBackend` allow more nodes, `FileBackend` and `MemoryBackend` do not.
+`SERVER_WRITE_ORDERING` is `process`, so every second server is refused. If the
+server's writes are ever made conditional, the constant becomes `shared`, and
+from then on the backend decides: `S3Backend` and ThadHub's `DurableBackend`
+allow more nodes, `FileBackend` and `MemoryBackend` do not. No item in the build
+queue does that now.
 
 The rule needs a way to know that a second server exists. Asking the operator to
 declare the node count would not stop the accident this guards against, so the
@@ -149,7 +153,7 @@ land after its check.
   took over. The server orders writes per repository, so writes to different
   repositories can each be past their check when the pause lands, and all of
   them can land. The process tests write one key at a time and observed at most
-  one such write. THA-68's conditional view writes close this, because a stale
+  one such write. Conditional view writes would close this, because a stale
   write then names an old version and gets `conflict`.
 - **`FileBackend` between processes.** Its `putIf` is atomic only within one
   process. A server paused after its heartbeat passed the version check but

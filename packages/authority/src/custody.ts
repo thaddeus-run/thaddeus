@@ -271,7 +271,9 @@ export class KeyCustody {
           `${path} is outside the authorized paths`
         );
       }
-      this.#authority.check(authorization);
+      // Read revocations and policy changes other processes made, so one
+      // acknowledged anywhere stops plaintext access here too.
+      await this.#authority.recheck(authorization);
       return await work(checked);
     } catch (error) {
       if (error instanceof AuthorityError) {

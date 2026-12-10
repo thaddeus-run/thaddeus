@@ -82,6 +82,15 @@ class Counting extends MemoryBackend {
   }
 }
 
+// The reads a step made of the migrator's own records, and the reads the
+// authority made of its tenant's policy and revocation logs before deciding.
+function ownReads(backend: Counting): string[] {
+  return backend.gets.filter((key) => !key.startsWith('authority/'));
+}
+function tenantReads(backend: Counting): string[] {
+  return backend.gets.filter((key) => key.startsWith('authority/'));
+}
+
 function parts<T>(items: readonly T[], size: number): T[][] {
   const out: T[][] = [];
   for (let i = 0; i < items.length; i += size) {
@@ -369,7 +378,10 @@ describe('evidence in parts', () => {
         received,
       });
       // The state, the consent, the count, and at most one read per record.
-      expect(backend.gets.length).toBeLessThanOrEqual(part.length + 3);
+      // The authority's check reads its tenant's two logs forward (THA-68);
+      // those reads do not grow with the evidence either.
+      expect(ownReads(backend).length).toBeLessThanOrEqual(part.length + 3);
+      expect(tenantReads(backend).length).toBeLessThanOrEqual(2);
       expect(backend.scans.filter((p) => p.includes('/received/'))).toEqual([]);
     }
     backend.forget();
@@ -377,7 +389,8 @@ describe('evidence in parts', () => {
       consent,
       received: records.length,
     });
-    expect(backend.gets.length).toBeLessThanOrEqual(3);
+    expect(ownReads(backend).length).toBeLessThanOrEqual(3);
+    expect(tenantReads(backend).length).toBeLessThanOrEqual(2);
     expect(backend.scans.filter((p) => p.includes('/received/'))).toEqual([]);
   });
 

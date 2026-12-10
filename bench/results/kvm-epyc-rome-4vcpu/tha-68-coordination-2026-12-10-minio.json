@@ -1,0 +1,203 @@
+{
+  "commit": "dbb0c3d02b822bfcc5215023ea281019a4ff7fda",
+  "startedAt": "2026-12-10T14:13:45.284Z",
+  "backend": "S3Backend http://127.0.0.1:9123 s3://tha68/final/coordination-mxhn0hbr/",
+  "results": [
+    {
+      "scenario": "hot",
+      "processes": 4,
+      "agents": 4,
+      "landings": 10,
+      "lose": 0,
+      "killed": false,
+      "wallMs": 6571,
+      "signatures": 221,
+      "gateChanges": 0,
+      "victimRevokedAt": null,
+      "landedAfterRevocation": 0,
+      "summaries": [
+        {
+          "label": "all",
+          "landed": 160,
+          "refused": {},
+          "landCalls": 1046,
+          "staleHeads": 886,
+          "lostAnswers": 0,
+          "retryRate": 0.847,
+          "ms": {
+            "p50": 40.1,
+            "p95": 2626.5,
+            "p99": 4998,
+            "max": 6008.6
+          },
+          "callMs": {
+            "p50": 58.2,
+            "p99": 108.8
+          },
+          "perSecond": 25.3
+        }
+      ],
+      "verdict": {
+        "views": 1,
+        "records": 160,
+        "problems": []
+      }
+    },
+    {
+      "scenario": "spread",
+      "processes": 4,
+      "agents": 4,
+      "landings": 10,
+      "lose": 0,
+      "killed": false,
+      "wallMs": 1029,
+      "signatures": 176,
+      "gateChanges": 0,
+      "victimRevokedAt": null,
+      "landedAfterRevocation": 0,
+      "summaries": [
+        {
+          "label": "all",
+          "landed": 160,
+          "refused": {},
+          "landCalls": 160,
+          "staleHeads": 0,
+          "lostAnswers": 0,
+          "retryRate": 0,
+          "ms": {
+            "p50": 64.6,
+            "p95": 110.8,
+            "p99": 174.7,
+            "max": 191.9
+          },
+          "callMs": {
+            "p50": 55.8,
+            "p99": 141.3
+          },
+          "perSecond": 203.6
+        }
+      ],
+      "verdict": {
+        "views": 16,
+        "records": 160,
+        "problems": []
+      }
+    },
+    {
+      "scenario": "tenants",
+      "processes": 4,
+      "agents": 4,
+      "landings": 10,
+      "lose": 0,
+      "killed": false,
+      "wallMs": 2778,
+      "signatures": 179,
+      "gateChanges": 0,
+      "victimRevokedAt": null,
+      "landedAfterRevocation": 0,
+      "summaries": [
+        {
+          "label": "all",
+          "landed": 160,
+          "refused": {},
+          "landCalls": 353,
+          "staleHeads": 193,
+          "lostAnswers": 0,
+          "retryRate": 0.547,
+          "ms": {
+            "p50": 42.8,
+            "p95": 105.1,
+            "p99": 1904.7,
+            "max": 2330.2
+          },
+          "callMs": {
+            "p50": 41.5,
+            "p99": 116
+          },
+          "perSecond": 63
+        },
+        {
+          "label": "acme",
+          "landed": 80,
+          "refused": {},
+          "landCalls": 273,
+          "staleHeads": 193,
+          "lostAnswers": 0,
+          "retryRate": 0.707,
+          "ms": {
+            "p50": 28.3,
+            "p95": 1231.2,
+            "p99": 2133.1,
+            "max": 2330.2
+          },
+          "callMs": null,
+          "perSecond": 31.5
+        },
+        {
+          "label": "beta",
+          "landed": 80,
+          "refused": {},
+          "landCalls": 80,
+          "staleHeads": 0,
+          "lostAnswers": 0,
+          "retryRate": 0,
+          "ms": {
+            "p50": 48.8,
+            "p95": 94.6,
+            "p99": 105.7,
+            "max": 108.6
+          },
+          "callMs": null,
+          "perSecond": 133.2
+        }
+      ],
+      "verdict": {
+        "views": 9,
+        "records": 160,
+        "problems": []
+      }
+    },
+    {
+      "scenario": "gates",
+      "processes": 4,
+      "agents": 4,
+      "landings": 10,
+      "lose": 0,
+      "killed": false,
+      "wallMs": 6472,
+      "signatures": 221,
+      "gateChanges": 112,
+      "victimRevokedAt": 1796912018921,
+      "landedAfterRevocation": 0,
+      "summaries": [
+        {
+          "label": "all",
+          "landed": 155,
+          "refused": {
+            "revoked": 5
+          },
+          "landCalls": 928,
+          "staleHeads": 768,
+          "lostAnswers": 0,
+          "retryRate": 0.833,
+          "ms": {
+            "p50": 37.2,
+            "p95": 2897.7,
+            "p99": 4961,
+            "max": 5555.5
+          },
+          "callMs": {
+            "p50": 59.5,
+            "p99": 137.1
+          },
+          "perSecond": 25.1
+        }
+      ],
+      "verdict": {
+        "views": 1,
+        "records": 155,
+        "problems": []
+      }
+    }
+  ]
+}

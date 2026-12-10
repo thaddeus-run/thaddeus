@@ -135,6 +135,19 @@ integration agents (THA-155) put it behind routes. The
 [authority design](../../docs/superpowers/specs/2026-11-06-tha-150-trusted-service-authority-design.md)
 and the
 [landing design](../../docs/superpowers/specs/2026-12-09-tha-67-shared-head-advancement-design.md)
-hold the full contract and its limits: revocation and vetoes are ordered with
-landings within one process until THA-83, and `LocalRootKey` is for development
+hold the full contract and its limits, and `LocalRootKey` is for development
 only.
+
+Several service processes may open authorities over one backend whose
+conditional writes are `shared`, such as `S3Backend`. Each reads its tenant's
+policy versions and revocations, and a view's vetoes and head, forward from
+storage before it decides, so a revocation, veto or policy change one process
+acknowledged refuses the next decision in every process. `check` and `policy`
+stay synchronous and answer from what the process last read; call
+`await authority.recheck(authorization)` or `await authority.refresh(tenant)`
+where another process's change must count. Pass `attempt` to `veto` to make a
+retry safe, and `clockSkewMs` to `Authority.open` when the processes' clocks may
+differ by more than a second. The
+[THA-68 design](../../docs/superpowers/specs/2026-12-10-tha-68-multi-node-coordination-design.md)
+has the boundaries, including the one a landing already past its last read can
+cross.

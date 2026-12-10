@@ -249,7 +249,10 @@ Two authorities over one backend with conditional writes atomic between them,
 such as one `shared` backend, still cannot fork a view or land an attempt twice:
 the version create and the reservation's `putIf` are atomic between them. They
 can disagree about revocations and vetoes until they reopen, which is the limit
-THA-83 and THA-68 remove.
+THA-83 and THA-68 remove. THA-68 has since made every authority read revocations
+and vetoes forward before it lands; its
+[design](2026-12-10-tha-68-multi-node-coordination-design.md), section 4, says
+what overlap remains.
 
 Two processes over one `FileBackend` directory cannot fork a view either,
 because the version create is a hard link. But `FileBackend`'s `putIf` against a

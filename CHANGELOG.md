@@ -7,6 +7,30 @@ All notable changes to Thaddeus. Format follows
 
 ### Added
 
+- Several trusted-service processes can share one backend whose conditional
+  writes are `shared`, such as an S3 prefix (THA-68). Before, an `Authority`
+  cached its tenants' policy, revocations, heads and vetoes when it opened, so a
+  second process kept accepting a credential the first had revoked, ignored its
+  vetoes and refused members it had just added, until it restarted. Revocations
+  and vetoes are now logs written with atomic creates, like policy versions and
+  head records, and every decision reads its tenant's logs forward first: two
+  reads when nothing changed. A landing reads the gates again after signing and
+  starts over if one moved, so only its reservation and record follow its last
+  read; its audit entry names the gate positions it decided under. In one
+  process, landings on different views no longer wait for each other, and
+  revocations and policy changes still wait for landings called before them.
+  New: `Authority.recheck` and `refresh`, which key custody and the migrator now
+  use; an `attempt` on `veto` that makes a retry return the same veto; a policy
+  change retried after a lost answer gets its version back; and `clockSkewMs`,
+  which makes a DID revocation reach past its own clock so a process whose clock
+  runs ahead cannot issue a credential that slips past it. `bench coordination`
+  runs several processes against one backend with gate changes, lost answers and
+  a killed process, and checks the history they leave. The
+  [design](docs/superpowers/specs/2026-12-10-tha-68-multi-node-coordination-design.md)
+  defines when each mutation takes effect and is acknowledged, and
+  [docs/tha-68-verification.md](docs/tha-68-verification.md) records what was
+  observed. `thaddeus serve` still runs one server per store.
+
 - `thaddeus serve` refuses to start beside another running server on the same
   data directory or bucket prefix, so scaling to a second replica can no longer
   overwrite view updates silently (THA-69). Each server keeps a node record
@@ -18,12 +42,11 @@ All notable changes to Thaddeus. Format follows
   new server replaces it with a tombstone. One left by a crashed process on the
   same machine and pid namespace is replaced without waiting. A server whose
   record another one replaced starts no new write and exits 1 once a heartbeat
-  reaches the store; writes it had already started can still land, until THA-68
-  makes view writes conditional. `serve` now also stops cleanly on SIGTERM and
-  deletes its record. `guardNode` and `topologyVerdict` in
-  `@thaddeus.run/server` hold the rule: more than one server needs both the
-  server's own write ordering and the backend's conditional writes to be
-  `shared`, and the server's stays `process` until THA-68.
+  reaches the store; writes it had already started can still land. `serve` now
+  also stops cleanly on SIGTERM and deletes its record. `guardNode` and
+  `topologyVerdict` in `@thaddeus.run/server` hold the rule: more than one
+  server needs both the server's own write ordering and the backend's
+  conditional writes to be `shared`, and the server's is `process`.
   [docs/node-guard.md](docs/node-guard.md) is the contract, and
   [docs/tha-69-verification.md](docs/tha-69-verification.md) what was observed.
 

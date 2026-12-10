@@ -730,7 +730,7 @@ export class Migrator {
     token: string,
     evidence: Evidence
   ): Promise<Progress> {
-    const { tenant, repo } = this.#target(authorization, 'edit', true);
+    const { tenant, repo } = await this.#target(authorization, 'edit', true);
     const consent = decodeConsent(token);
     this.#accept(consent, tenant, repo, authorization);
     verifyEvidence(evidence, consent);
@@ -759,7 +759,7 @@ export class Migrator {
     authorization: Authorization,
     token: string
   ): Promise<EvidenceProgress> {
-    const { tenant, repo } = this.#target(authorization, 'edit', true);
+    const { tenant, repo } = await this.#target(authorization, 'edit', true);
     return this.#lock(tenant, repo, async () => {
       const consent = decodeConsent(token);
       this.#accept(consent, tenant, repo, authorization);
@@ -793,7 +793,7 @@ export class Migrator {
     authorization: Authorization,
     records: readonly EvidenceRecord[]
   ): Promise<EvidenceProgress> {
-    const { tenant, repo } = this.#target(authorization, 'edit', true);
+    const { tenant, repo } = await this.#target(authorization, 'edit', true);
     return this.#lock(tenant, repo, async () => {
       const { state } = await this.#owned(tenant, repo, authorization, [
         'receiving',
@@ -818,7 +818,7 @@ export class Migrator {
    * owner can send what was missing and finish again.
    */
   async finishEvidence(authorization: Authorization): Promise<Progress> {
-    const { tenant, repo } = this.#target(authorization, 'edit', true);
+    const { tenant, repo } = await this.#target(authorization, 'edit', true);
     return this.#lock(tenant, repo, async () => {
       const { state, consent } = await this.#owned(
         tenant,
@@ -842,7 +842,7 @@ export class Migrator {
     authorization: Authorization,
     limit?: number
   ): Promise<FileRef[]> {
-    const { tenant, repo } = this.#target(authorization, 'edit', true);
+    const { tenant, repo } = await this.#target(authorization, 'edit', true);
     if (limit !== undefined) checkLimit(limit);
     const { state } = await this.#owned(tenant, repo, authorization, [
       'importing',
@@ -879,7 +879,7 @@ export class Migrator {
     authorization: Authorization,
     files: readonly FileUpload[]
   ): Promise<{ stored: number; present: number }> {
-    const { tenant, repo } = this.#target(authorization, 'edit', true);
+    const { tenant, repo } = await this.#target(authorization, 'edit', true);
     if (!Array.isArray(files) || files.some((file) => !isRecord(file))) {
       throw new MigrationError('malformed', 'a batch is a list of files');
     }
@@ -985,8 +985,8 @@ export class Migrator {
     edit: Authorization,
     limit: number
   ): Promise<PatchProgress> {
-    const { tenant, repo } = this.#target(edit, 'edit', true);
-    const target = this.#target(read, 'read', true);
+    const { tenant, repo } = await this.#target(edit, 'edit', true);
+    const target = await this.#target(read, 'read', true);
     if (target.tenant !== tenant || target.repo !== repo) {
       throw new MigrationError(
         'wrong_target',
@@ -1039,7 +1039,7 @@ export class Migrator {
     authorization: Authorization,
     limit: number
   ): Promise<VerifyProgress> {
-    const { tenant, repo } = this.#target(authorization, 'read', true);
+    const { tenant, repo } = await this.#target(authorization, 'read', true);
     checkLimit(limit);
     const most = Math.min(limit, VERIFY_FILES);
     return this.#lock(tenant, repo, async () => {
@@ -1148,7 +1148,11 @@ export class Migrator {
     authorization: Authorization,
     latest: readonly HeadRecord[]
   ): Promise<Cutover> {
-    const { tenant, repo } = this.#target(authorization, 'integrate', true);
+    const { tenant, repo } = await this.#target(
+      authorization,
+      'integrate',
+      true
+    );
     return this.#lock(tenant, repo, async () => {
       const { state, consent } = await this.#owned(
         tenant,
@@ -1265,7 +1269,11 @@ export class Migrator {
    * record of what happened.
    */
   async rollback(authorization: Authorization): Promise<MigrationState> {
-    const { tenant, repo } = this.#target(authorization, 'integrate', true);
+    const { tenant, repo } = await this.#target(
+      authorization,
+      'integrate',
+      true
+    );
     return this.#lock(tenant, repo, async () => {
       const { state, consent } = await this.#owned(
         tenant,
@@ -1297,7 +1305,7 @@ export class Migrator {
    * service at hand. It is the one step that loads the whole evidence.
    */
   async export(authorization: Authorization): Promise<string> {
-    const { tenant, repo } = this.#target(authorization, 'read', true);
+    const { tenant, repo } = await this.#target(authorization, 'read', true);
     return this.#lock(tenant, repo, async () => {
       const { state } = await this.#owned(tenant, repo, authorization, [
         'verified',
@@ -1466,7 +1474,7 @@ export class Migrator {
     version: number,
     path: string
   ): Promise<Uint8Array> {
-    const { tenant, repo } = this.#target(authorization, 'read', false);
+    const { tenant, repo } = await this.#target(authorization, 'read', false);
     const entry = (await this.treeAt(authorization, view, version)).find(
       (e) => e.path === path
     );
@@ -1512,7 +1520,7 @@ export class Migrator {
     authorization: Authorization,
     file: FileRef
   ): Promise<Uint8Array> {
-    const { tenant, repo } = this.#target(authorization, 'read', false);
+    const { tenant, repo } = await this.#target(authorization, 'read', false);
     if (
       !isRecord(file) ||
       typeof file.path !== 'string' ||
@@ -1559,7 +1567,7 @@ export class Migrator {
     authorization: Authorization,
     files: readonly FileRef[]
   ): Promise<(FileFacts | null)[]> {
-    const { tenant, repo } = this.#target(authorization, 'read', false);
+    const { tenant, repo } = await this.#target(authorization, 'read', false);
     if (
       !Array.isArray(files) ||
       files.some(
@@ -1864,7 +1872,7 @@ export class Migrator {
     limit: { readonly patches: number; readonly bytes: number }
   ): Promise<{ counted: number; left: number }> {
     checkLimit(limit.patches);
-    const target = this.#target(authorization, 'read', false);
+    const target = await this.#target(authorization, 'read', false);
     return this.#lock(target.tenant, target.repo, async () => {
       const { tenant, repo, at, records } = await this.#patchesOf(
         authorization,
@@ -2091,7 +2099,7 @@ export class Migrator {
         'seeding patches is a test hook, and this migrator serves none'
       );
     }
-    const { tenant, repo } = this.#target(edit, 'edit', true);
+    const { tenant, repo } = await this.#target(edit, 'edit', true);
     checkLimit(slice.limit);
     if (!Number.isSafeInteger(slice.offset) || slice.offset < 0) {
       throw new MigrationError('malformed', 'an offset is a whole number');
@@ -2168,12 +2176,14 @@ export class Migrator {
 
   // Checks the authorization is genuine and live for this step's scope. Steps
   // that act on the whole repository need it to cover every path.
-  #target(
+  async #target(
     authorization: Authorization,
     scope: 'edit' | 'read' | 'integrate',
     whole: boolean
-  ): { tenant: string; repo: string } {
-    this.#authority.check(authorization);
+  ): Promise<{ tenant: string; repo: string }> {
+    // Against what every process over the backend has written, so a
+    // revocation acknowledged anywhere stops the step (THA-68).
+    await this.#authority.recheck(authorization);
     if (authorization.scope !== scope) {
       throw new MigrationError(
         'scope_denied',
@@ -3343,7 +3353,7 @@ export class Migrator {
     authorization: Authorization,
     view: string
   ): Promise<{ tenant: string; repo: string; head: ServiceHeadRecord }> {
-    const { tenant, repo } = this.#target(authorization, 'read', false);
+    const { tenant, repo } = await this.#target(authorization, 'read', false);
     await this.#require(tenant, repo, ['cutover']);
     const head = await this.#authority.head(tenant, repo, view);
     if (head === null) {

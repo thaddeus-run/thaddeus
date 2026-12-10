@@ -46,6 +46,7 @@ import {
   verifyActorClaim,
   verifyHeadRecord,
 } from './head';
+import { Locks } from './lock';
 import {
   canonicalPolicyBody,
   landingRule,
@@ -96,6 +97,11 @@ import {
 // the same window the shipped server allows for signed requests.
 export const PROOF_SKEW_MS: number = 5 * 60 * 1000;
 
+// How far apart two of the service's own processes' clocks may be. A DID
+// revocation also revokes credentials issued up to this long after it, so a
+// process whose clock runs ahead cannot issue one that slips past it.
+export const CLOCK_SKEW_MS = 1000;
+
 const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
 
@@ -124,6 +130,10 @@ export interface AuthorityOptions {
   readonly ttl?: Partial<Record<PrincipalKind, TtlRule>>;
   readonly proofSkewMs?: number;
   readonly nonceCapacity?: number;
+  // How far apart the clocks of the processes sharing this backend may be,
+  // at most just under half of `proofSkewMs`. Defaults to CLOCK_SKEW_MS, or
+  // that most when it is smaller.
+  readonly clockSkewMs?: number;
 }
 
 export type AuditEvent =
@@ -162,6 +172,20 @@ export interface AuditRecord {
   readonly except?: readonly string[];
   readonly code?: AuthorityErrorCode;
   readonly detail?: string;
+  // For landings and advances: the gate state the decision was made under.
+  readonly gates?: GatePositions;
+}
+
+/**
+ * Where a landing or advance had read the records that can refuse it: the
+ * tenant's policy version, how many revocations the tenant's log held, and
+ * how many entries the view's veto log held. A gate change written at or
+ * after these positions came after the decision.
+ */
+export interface GatePositions {
+  readonly policy: number;
+  readonly revocations: number;
+  readonly vetoes: number;
 }
 
 export interface Issued {
@@ -216,6 +240,49 @@ interface VetoEntry {
   readonly veto: VetoRecord;
   withdrawnAt: number | null;
 }
+
+// A view's vetoes as this process has read them: every veto by id, and the
+// sequence of the next veto log entry to read.
+interface ViewVetoes {
+  readonly entries: Map<string, VetoEntry>;
+  next: number;
+}
+
+// One entry of a view's veto log. The log is the record of vetoes and
+// withdrawals; the copies under `authority/veto/` are for older releases.
+type VetoLogEntry =
+  | {
+      readonly v: 1;
+      readonly seq: number;
+      readonly kind: 'veto';
+      readonly veto: VetoRecord;
+    }
+  | {
+      readonly v: 1;
+      readonly seq: number;
+      readonly kind: 'withdrawn';
+      readonly id: string;
+      readonly at: number;
+      readonly requestedBy: RequestedBy;
+    };
+
+// One entry of a tenant's revocation log. Its fields are the ones older
+// releases read from any record under `authority/revocation/`, so they see
+// these revocations too; `through` is new (see CLOCK_SKEW_MS).
+interface RevocationEntry {
+  readonly tenant: string;
+  readonly seq: number;
+  readonly credential?: string;
+  readonly did?: string;
+  readonly at: number;
+  readonly through?: number;
+  readonly by: string;
+}
+
+// The most entries one append reads past before giving up, and the most
+// times a landing starts over because a gate changed under it.
+const APPEND_TRIES = 32;
+const GATE_ROUNDS = 8;
 
 // The parts of a credential that revocation is matched against.
 type Revocable = Pick<
@@ -311,6 +378,28 @@ function retried(
     );
   }
   return landed;
+}
+
+// A retry of a veto whose id is already logged gets that veto back, but
+// only when it asks for the same veto: same principal, paths and reason.
+function sameVeto(
+  stored: VetoRecord,
+  claims: CredentialClaims,
+  action: Action,
+  reason: string
+): VetoRecord {
+  const same =
+    stored.requestedBy.principal === claims.principal &&
+    stored.reason === reason &&
+    JSON.stringify(stored.paths) === JSON.stringify(action.paths) &&
+    JSON.stringify(stored.except) === JSON.stringify(action.except ?? []);
+  if (!same) {
+    throw new AuthorityError(
+      'attempt_reused',
+      `veto ${stored.id} was already recorded with other content`
+    );
+  }
+  return stored;
 }
 
 interface Internals {
@@ -443,6 +532,15 @@ const headPrefix = (tenant: string, repo: string, view: string): string =>
   `authority/head/${viewPath(tenant, repo, view)}`;
 const vetoPrefix = (tenant: string, repo: string, view: string): string =>
   `authority/veto/${viewPath(tenant, repo, view)}`;
+const vetoLogKey = (
+  tenant: string,
+  repo: string,
+  view: string,
+  seq: number
+): string => `authority/vetolog/${viewPath(tenant, repo, view)}${pad(seq, 12)}`;
+const revocationLogKey = (tenant: string, seq: number): string =>
+  `${REVOCATION_PREFIX}${tenant}/log/${pad(seq, 12)}`;
+const REVOCATION_LOG_KEY = /^([^/]+)\/log\/(\d{12})$/;
 const attemptKey = (
   tenant: string,
   repo: string,
@@ -460,12 +558,18 @@ const evidenceKey = (tenant: string, id: string): string =>
 /**
  * The trusted service's authority over one backend. It keeps every tenant's
  * policy, issues holder-bound credentials, checks each use against the policy
- * of that moment, and serializes every change to a tenant's authority so a
- * revocation or policy change and an advancement never interleave.
+ * of that moment, and advances shared history under policy.
  *
- * Revocations and policy are loaded at `open` and written through. Like the
- * shipped server, one process owns the backend: a second process sees another
- * one's revocations only after it reopens (THA-83 owns cross-node revocation).
+ * Several processes may open authorities over one backend whose conditional
+ * writes are `shared` (THA-68). Policy versions, revocations, vetoes and head
+ * records are sequential logs written with atomic creates; before deciding,
+ * an authority reads its tenant's logs forward from what it has cached, so a
+ * change another process acknowledged is seen by the next decision. Its
+ * caches only save reads. Inside one process a tenant's revocations and
+ * policy changes also wait for landings already running, and landings that
+ * arrive after them wait for them; across processes a landing that had
+ * finished its last read may still commit after one. The THA-68 design has
+ * the boundaries.
  */
 export class Authority {
   readonly did: string;
@@ -474,16 +578,26 @@ export class Authority {
   readonly #now: () => number;
   readonly #ttl: Readonly<Record<PrincipalKind, TtlRule>>;
   readonly #skew: number;
+  readonly #clockSkew: number;
   readonly #capacity: number;
   readonly #instance = randomId().slice(0, 8);
   readonly #policies = new Map<string, TenantPolicy>();
   readonly #revokedCredentials = new Set<string>();
-  // `${tenant}\n${did}` to the latest revocation time for that DID.
+  // `${tenant}\n${did}` to the latest time through which credentials issued
+  // to or through that DID are revoked.
   readonly #revokedDids = new Map<string, number>();
+  // Per tenant, the sequence of the next revocation log entry to read.
+  readonly #revocationNext = new Map<string, number>();
+  // Per tenant, the read of its logs that is running and the one queued to
+  // start after it, so concurrent callers share reads (see #syncTenant).
+  readonly #syncs = new Map<
+    string,
+    { running: Promise<void>; next?: Promise<void> }
+  >();
   readonly #heads = new Map<string, ServiceHeadRecord | null>();
   // Every veto of a view by its id, loaded on first use like the heads.
-  readonly #vetoes = new Map<string, Map<string, VetoEntry>>();
-  readonly #locks = new Map<string, Promise<unknown>>();
+  readonly #vetoes = new Map<string, ViewVetoes>();
+  readonly #locks = new Locks();
   #auditSeq = 0;
 
   private constructor(options: AuthorityOptions) {
@@ -521,6 +635,19 @@ export class Authority {
     if (!Number.isSafeInteger(skew) || skew < 1 || skew > PROOF_SKEW_MS) {
       throw new RangeError(`proofSkewMs must be 1..${PROOF_SKEW_MS}`);
     }
+    // A credential issued after a DID revocation is dated just past it, so
+    // up to twice this plus 1 ms ahead of the slowest process's clock, and
+    // it must still not count as from the future.
+    const maxClockSkew = Math.floor((skew - 1) / 2);
+    const clockSkew =
+      options.clockSkewMs ?? Math.min(CLOCK_SKEW_MS, maxClockSkew);
+    if (
+      !Number.isSafeInteger(clockSkew) ||
+      clockSkew < 0 ||
+      clockSkew > maxClockSkew
+    ) {
+      throw new RangeError(`clockSkewMs must be 0..${maxClockSkew}`);
+    }
     const capacity = options.nonceCapacity ?? DEFAULT_REPLAY_NONCE_CAPACITY;
     if (
       !Number.isSafeInteger(capacity) ||
@@ -537,6 +664,7 @@ export class Authority {
     this.#now = options.now ?? Date.now;
     this.#ttl = ttl;
     this.#skew = skew;
+    this.#clockSkew = clockSkew;
     this.#capacity = capacity;
     auditors.set(this, (record) => this.#audit(record));
   }
@@ -561,18 +689,32 @@ export class Authority {
         this.#policies.set(policy.tenant, deepFreeze(policy));
       }
     }
+    // Revocations from before THA-68 and the log entries since, together.
+    // Each tenant's log is then read forward from past its last entry.
     for (const key of await this.#backend.list(REVOCATION_PREFIX)) {
-      const record = await this.#read<{
-        tenant: string;
-        credential?: string;
-        did?: string;
-        at: number;
-      }>(key);
+      const record = await this.#read<RevocationEntry>(key);
       if (record === undefined) continue;
-      if (record.credential !== undefined) {
-        this.#revokedCredentials.add(record.credential);
-      } else if (record.did !== undefined) {
-        this.#noteDidRevocation(record.tenant, record.did, record.at);
+      const logged = REVOCATION_LOG_KEY.exec(
+        key.slice(REVOCATION_PREFIX.length)
+      );
+      // A log entry is checked against its key here as it is when read
+      // forward, so a process that opens later decides as a running one.
+      if (
+        logged !== null &&
+        (record.tenant !== logged[1] || record.seq !== Number(logged[2]))
+      ) {
+        throw new AuthorityError(
+          'invalid_claim',
+          `the revocation stored as ${key} is not that entry`
+        );
+      }
+      this.#applyRevocation(record);
+      if (logged !== null) {
+        const [, tenant = '', seq = '0'] = logged;
+        const next = Number(seq) + 1;
+        if (next > (this.#revocationNext.get(tenant) ?? 0)) {
+          this.#revocationNext.set(tenant, next);
+        }
       }
     }
   }
@@ -582,19 +724,211 @@ export class Authority {
     return bytes === undefined ? undefined : (decodeRecord(bytes) as T);
   }
 
-  // Runs `work` after every earlier change to the same tenant has finished.
-  #lock<T>(tenant: string, work: () => Promise<T>): Promise<T> {
-    const previous = this.#locks.get(tenant) ?? Promise.resolve();
-    const result = previous.then(work, work);
-    const settled = result.then(
-      () => undefined,
-      () => undefined
+  // Runs `work` with the tenant held exclusively in this process: every
+  // landing, advance, veto and redemption already running finishes first,
+  // and those that arrive later wait. Revocations, policy changes and tenant
+  // creation use it.
+  #exclusive<T>(tenant: string, work: () => Promise<T>): Promise<T> {
+    return this.#locks.exclusive(tenant, work);
+  }
+
+  // Runs `work` with the tenant held shared, and with one view of one
+  // repository held exclusively when `view` is given. Landings on different
+  // views of a tenant run at the same time; one view's landings, advances,
+  // vetoes and withdrawals take turns. The tenant is taken first, in the
+  // same tick as the call, so a revocation or policy change called after a
+  // landing waits for it, and one called before refuses it.
+  #shared<T>(
+    tenant: string,
+    view: { readonly repo: string; readonly view: string } | null,
+    work: () => Promise<T>
+  ): Promise<T> {
+    return this.#locks.shared(tenant, () =>
+      view === null
+        ? work()
+        : this.#locks.mutex(viewPath(tenant, view.repo, view.view), work)
     );
-    this.#locks.set(tenant, settled);
-    void settled.then(() => {
-      if (this.#locks.get(tenant) === settled) this.#locks.delete(tenant);
-    });
-    return result;
+  }
+
+  /**
+   * Reads what other processes wrote for a tenant since this authority last
+   * looked: newer policy versions and revocations. Every decision that must
+   * hold across processes calls it first. When nothing changed it costs two
+   * reads that find no key, run at the same time.
+   *
+   * Concurrent callers share a read, but only one that started after they
+   * called, so none of them accepts an answer older than its own call.
+   */
+  #syncTenant(tenant: string): Promise<void> {
+    const entry = this.#syncs.get(tenant);
+    if (entry === undefined) {
+      const running = this.#readTenant(tenant);
+      const started = { running };
+      this.#syncs.set(tenant, started);
+      const settle = () => this.#syncDone(tenant, started);
+      void running.then(settle, settle);
+      return running;
+    }
+    entry.next ??= entry.running
+      .then(
+        () => undefined,
+        () => undefined
+      )
+      .then(() => this.#readTenant(tenant));
+    return entry.next;
+  }
+
+  // Promotes the queued read once the running one settles.
+  #syncDone(
+    tenant: string,
+    entry: { running: Promise<void>; next?: Promise<void> }
+  ): void {
+    if (this.#syncs.get(tenant) !== entry) return;
+    const next = entry.next;
+    if (next === undefined) {
+      this.#syncs.delete(tenant);
+      return;
+    }
+    const promoted = { running: next };
+    this.#syncs.set(tenant, promoted);
+    const settle = () => this.#syncDone(tenant, promoted);
+    void next.then(settle, settle);
+  }
+
+  async #readTenant(tenant: string): Promise<void> {
+    await Promise.all([
+      this.#readPolicies(tenant),
+      this.#readRevocations(tenant),
+    ]);
+  }
+
+  // Reads the tenant's policy versions forward from the newest one cached.
+  async #readPolicies(tenant: string): Promise<void> {
+    let version = this.#policies.get(tenant)?.version ?? -1;
+    for (;;) {
+      const next = await this.#read<TenantPolicy>(
+        policyKey(tenant, version + 1)
+      );
+      if (next === undefined) return;
+      if (next.tenant !== tenant || next.version !== version + 1) {
+        throw new AuthorityError(
+          'invalid_claim',
+          `the policy stored as ${tenant} version ${version + 1} is not that version`
+        );
+      }
+      this.#notePolicy(next);
+      version += 1;
+    }
+  }
+
+  // Caches a policy version unless a newer one is cached already.
+  #notePolicy(policy: TenantPolicy): void {
+    const cached = this.#policies.get(policy.tenant);
+    if (cached === undefined || cached.version < policy.version) {
+      this.#policies.set(policy.tenant, deepFreeze(policy));
+    }
+  }
+
+  // Reads the tenant's revocation log forward from the next entry unread.
+  async #readRevocations(tenant: string): Promise<void> {
+    for (;;) {
+      const seq = this.#revocationNext.get(tenant) ?? 0;
+      const entry = await this.#read<RevocationEntry>(
+        revocationLogKey(tenant, seq)
+      );
+      if (entry === undefined) return;
+      if (entry.tenant !== tenant || entry.seq !== seq) {
+        throw new AuthorityError(
+          'invalid_claim',
+          `the revocation stored as ${tenant} ${seq} is not that entry`
+        );
+      }
+      this.#applyRevocation(entry);
+      if (seq + 1 > (this.#revocationNext.get(tenant) ?? 0)) {
+        this.#revocationNext.set(tenant, seq + 1);
+      }
+    }
+  }
+
+  #applyRevocation(record: RevocationEntry): void {
+    if (record.credential !== undefined) {
+      this.#revokedCredentials.add(record.credential);
+    } else if (record.did !== undefined) {
+      this.#noteDidRevocation(
+        record.tenant,
+        record.did,
+        record.through ?? record.at
+      );
+    }
+  }
+
+  // Appends one revocation at the end of the tenant's log. Of two processes
+  // appending at once, each create either wins its sequence or reads the
+  // entry that won it and tries the next.
+  async #appendRevocation(
+    tenant: string,
+    fields: Omit<RevocationEntry, 'tenant' | 'seq'>
+  ): Promise<void> {
+    for (let tries = 0; tries < APPEND_TRIES; tries++) {
+      const seq = this.#revocationNext.get(tenant) ?? 0;
+      const entry: RevocationEntry = { tenant, seq, ...fields };
+      const won = await this.#create(revocationLogKey(tenant, seq), entry);
+      const stored = won
+        ? entry
+        : await this.#read<RevocationEntry>(revocationLogKey(tenant, seq));
+      if (stored === undefined) continue;
+      this.#applyRevocation(stored);
+      if (seq + 1 > (this.#revocationNext.get(tenant) ?? 0)) {
+        this.#revocationNext.set(tenant, seq + 1);
+      }
+      if (won) return;
+    }
+    throw new AuthorityError(
+      'conflict',
+      `${tenant}'s revocation log kept moving; retry`
+    );
+  }
+
+  // The tenant's policy, reading the tenant's logs first when this
+  // authority has not seen the tenant yet.
+  async #knownPolicy(tenant: string): Promise<TenantPolicy> {
+    if (!this.#policies.has(tenant)) await this.#syncTenant(tenant);
+    return this.policy(tenant);
+  }
+
+  // Runs a check against what this authority has cached. If it refuses,
+  // reads what other processes wrote and runs it once more, so a cache that
+  // is merely behind never refuses a caller the backend would allow. Used
+  // for the cheap checks that run before a request spends its nonce.
+  async #cachedOrFresh<T>(tenant: string, check: () => T): Promise<T> {
+    try {
+      return check();
+    } catch (error) {
+      if (!(error instanceof AuthorityError)) throw error;
+      await this.#syncTenant(tenant);
+      return check();
+    }
+  }
+
+  /**
+   * Reads what other processes wrote for `tenant` (policy versions and
+   * revocations) and returns its current policy.
+   */
+  async refresh(tenant: string): Promise<TenantPolicy> {
+    assertTenant(tenant);
+    await this.#syncTenant(tenant);
+    return this.policy(tenant);
+  }
+
+  /**
+   * Like `check`, after reading what other processes wrote for the tenant,
+   * so a revocation or policy change any process acknowledged before this
+   * call refuses it. Gates that act across processes call this.
+   */
+  async recheck(authorization: Authorization): Promise<void> {
+    const internals = internalsOf(authorization);
+    await this.#syncTenant(internals.claims.tenant);
+    this.check(authorization);
   }
 
   /** The tenant's current policy. It is frozen; change it with changePolicy. */
@@ -613,7 +947,7 @@ export class Authority {
   createTenant(tenant: string, body: PolicyBody): Promise<TenantPolicy> {
     assertTenant(tenant);
     const canonical = canonicalPolicyBody(body);
-    return this.#lock(tenant, async () => {
+    return this.#exclusive(tenant, async () => {
       const policy: TenantPolicy = deepFreeze({
         tenant,
         version: 0,
@@ -621,13 +955,15 @@ export class Authority {
         changedBy: null,
         changedAt: this.#now(),
       });
+      // The create decides, so a tenant another process created is refused
+      // here even when this authority has not seen it.
       if (
         this.#policies.has(tenant) ||
         !(await this.#create(policyKey(tenant, 0), policy))
       ) {
         throw new AuthorityError('tenant_exists', `${tenant} already exists`);
       }
-      this.#policies.set(tenant, policy);
+      this.#notePolicy(policy);
       await this.#audit({
         tenant,
         event: 'tenant.create',
@@ -642,16 +978,34 @@ export class Authority {
    * Replaces a tenant's policy. The change names the version it was written
    * against; if another change landed first, this one fails with `conflict`
    * and the admin re-reads and decides again. Every outstanding credential is
-   * held to the new policy from the moment this resolves.
+   * held to the new policy from the moment this resolves, on every process
+   * over the backend.
+   *
+   * A retry of a change whose answer was lost gets the version it wrote: if
+   * the version after `expectedVersion` holds exactly this change by this
+   * admin, that version is returned instead of `conflict`.
    */
   changePolicy(change: PolicyChange, proof: Proof): Promise<TenantPolicy> {
     this.#assertService(change.service);
     const body = policyChangeBody(change);
     assertDid('admin', change.admin);
     checkProofSignature(change.admin, POLICY_DOMAIN, body, proof);
-    return this.#lock(change.tenant, async () => {
-      const current = this.policy(change.tenant);
-      this.#assertKnown(current, change.admin);
+    const wanted = canonicalPolicyBody(change.policy);
+    return this.#exclusive(change.tenant, async () => {
+      try {
+        await this.#cachedOrFresh(change.tenant, () =>
+          this.#assertKnown(this.policy(change.tenant), change.admin)
+        );
+      } catch (error) {
+        // An admin whose change removed them can still retry it and get the
+        // version it wrote; the proof was checked above.
+        if (
+          !(error instanceof AuthorityError) ||
+          (await this.#sameChange(change, wanted)) === null
+        ) {
+          throw error;
+        }
+      }
       return this.#audited(
         {
           tenant: change.tenant,
@@ -659,7 +1013,13 @@ export class Authority {
           actor: change.admin,
         },
         async () => {
-          await this.#consumeProof(change.admin, proof);
+          await Promise.all([
+            this.#consumeProof(change.admin, proof),
+            this.#syncTenant(change.tenant),
+          ]);
+          const landed = await this.#sameChange(change, wanted);
+          if (landed !== null) return landed;
+          const current = this.policy(change.tenant);
           if (!current.admins.includes(change.admin)) {
             throw new AuthorityError(
               'not_an_admin',
@@ -675,24 +1035,50 @@ export class Authority {
           const next: TenantPolicy = deepFreeze({
             tenant: change.tenant,
             version: current.version + 1,
-            ...canonicalPolicyBody(change.policy),
+            ...wanted,
             changedBy: change.admin,
             changedAt: this.#now(),
           });
           if (
             !(await this.#create(policyKey(change.tenant, next.version), next))
           ) {
+            // Another process wrote that version after this one read.
+            await this.#syncTenant(change.tenant);
             throw new AuthorityError(
               'conflict',
               `another change already wrote policy version ${next.version}`
             );
           }
-          this.#policies.set(change.tenant, next);
+          this.#notePolicy(next);
           return next;
         },
         (next) => `version ${next.version}`
       );
     });
+  }
+
+  // The version right after `expectedVersion` when it holds exactly this
+  // change by this admin, as an earlier try whose answer was lost wrote it;
+  // otherwise null.
+  async #sameChange(
+    change: PolicyChange,
+    wanted: PolicyBody
+  ): Promise<TenantPolicy | null> {
+    if (!Number.isSafeInteger(change.expectedVersion)) return null;
+    const current = this.policy(change.tenant);
+    if (current.version <= change.expectedVersion) return null;
+    const stored = await this.#read<TenantPolicy>(
+      policyKey(change.tenant, change.expectedVersion + 1)
+    );
+    if (stored === undefined || stored.changedBy !== change.admin) return null;
+    const body = canonicalPolicyBody({
+      admins: stored.admins,
+      members: stored.members,
+      ...(stored.landing === undefined ? {} : { landing: stored.landing }),
+    });
+    return JSON.stringify(body) === JSON.stringify(wanted)
+      ? deepFreeze(stored)
+      : null;
   }
 
   /**
@@ -714,7 +1100,9 @@ export class Authority {
       issueBody(request),
       proof
     );
-    this.#assertKnown(this.policy(request.tenant), request.principal);
+    await this.#cachedOrFresh(request.tenant, () =>
+      this.#assertKnown(this.policy(request.tenant), request.principal)
+    );
     return this.#audited(
       {
         tenant: request.tenant,
@@ -725,7 +1113,10 @@ export class Authority {
         kind: request.kind,
       },
       async () => {
-        await this.#consumeProof(request.principal, proof);
+        await Promise.all([
+          this.#consumeProof(request.principal, proof),
+          this.#syncTenant(request.tenant),
+        ]);
         const policy = this.policy(request.tenant);
         const member = memberOf(policy, request.principal);
         if (member === undefined) {
@@ -761,7 +1152,15 @@ export class Authority {
             `a ${request.kind} credential lives at most ${rule.maxMs} ms`
           );
         }
-        const now = this.#now();
+        // A credential issued after a DID revocation this authority has read
+        // is dated past it, so the revocation does not catch it.
+        let issuedAt = this.#now();
+        for (const did of [request.subject, request.principal]) {
+          const through = this.#revokedDids.get(`${request.tenant}\n${did}`);
+          if (through !== undefined && through >= issuedAt) {
+            issuedAt = through + 1;
+          }
+        }
         const claims: CredentialClaims = {
           v: 1,
           id: randomId(),
@@ -771,8 +1170,8 @@ export class Authority {
           subject: request.subject,
           kind: request.kind,
           grants,
-          issuedAt: now,
-          expiresAt: now + ttl,
+          issuedAt,
+          expiresAt: issuedAt + ttl,
           policyVersion: policy.version,
         };
         return { token: await encodeCredential(claims, this.#signer), claims };
@@ -805,10 +1204,14 @@ export class Authority {
     const holds =
       claims !== undefined &&
       (request.actor === claims.principal || request.actor === claims.subject);
-    return this.#lock(request.tenant, async () => {
-      const policy = this.policy(request.tenant);
-      const isAdmin = policy.admins.includes(request.actor);
-      if (!holds) this.#assertKnown(policy, request.actor);
+    return this.#exclusive(request.tenant, async () => {
+      if (!holds) {
+        await this.#cachedOrFresh(request.tenant, () =>
+          this.#assertKnown(this.policy(request.tenant), request.actor)
+        );
+      } else {
+        await this.#knownPolicy(request.tenant);
+      }
       await this.#audited(
         {
           tenant: request.tenant,
@@ -816,7 +1219,13 @@ export class Authority {
           actor: request.actor,
         },
         async () => {
-          await this.#consumeProof(request.actor, proof);
+          await Promise.all([
+            this.#consumeProof(request.actor, proof),
+            this.#syncTenant(request.tenant),
+          ]);
+          const isAdmin = this.policy(request.tenant).admins.includes(
+            request.actor
+          );
           const at = this.#now();
           if (claims !== undefined) {
             if (claims.tenant !== request.tenant) {
@@ -831,16 +1240,11 @@ export class Authority {
                 `${request.actor} may not revoke this credential`
               );
             }
-            this.#revokedCredentials.add(claims.id);
-            await this.#backend.put(
-              `${REVOCATION_PREFIX}${request.tenant}/credential/${claims.id}`,
-              encodeRecord({
-                tenant: request.tenant,
-                credential: claims.id,
-                at,
-                by: request.actor,
-              })
-            );
+            await this.#appendRevocation(request.tenant, {
+              credential: claims.id,
+              at,
+              by: request.actor,
+            });
             return `credential ${claims.id}`;
           }
           const { did } = request.target as { readonly did: string };
@@ -851,11 +1255,20 @@ export class Authority {
               `${request.actor} may not revoke ${did}`
             );
           }
-          this.#noteDidRevocation(request.tenant, did, at);
-          await this.#backend.put(
-            `${REVOCATION_PREFIX}${request.tenant}/did/${nameKey(did)}/${pad(at, 15)}-${randomId()}`,
-            encodeRecord({ tenant: request.tenant, did, at, by: request.actor })
-          );
+          // `through` reaches past this process's clock by the most another
+          // process's clock may run ahead, and past every earlier DID
+          // revocation in the tenant, since a credential issued after one of
+          // those is dated just past it. So a credential issued anywhere
+          // before now is caught, whatever this process's clock reads.
+          await this.#appendRevocation(request.tenant, {
+            did,
+            at,
+            through: Math.max(
+              at + this.#clockSkew,
+              this.#latestDidRevocation(request.tenant) + 1
+            ),
+            by: request.actor,
+          });
           return `every credential to or through ${did}`;
         },
         (detail) => detail
@@ -887,9 +1300,26 @@ export class Authority {
     }
   }
 
-  #noteDidRevocation(tenant: string, did: string, at: number): void {
+  // The latest time through which any DID revocation in the tenant reaches,
+  // or -1 when there is none. `issue` dates no credential later than one
+  // past it unless its own clock reads later.
+  #latestDidRevocation(tenant: string): number {
+    let latest = -1;
+    const prefix = `${tenant}\n`;
+    for (const [key, through] of this.#revokedDids) {
+      if (key.startsWith(prefix) && through > latest) latest = through;
+    }
+    return latest;
+  }
+
+  // Notes that credentials issued to or through `did` up to `through` are
+  // revoked, keeping the latest such time.
+  #noteDidRevocation(tenant: string, did: string, through: number): void {
     const key = `${tenant}\n${did}`;
-    this.#revokedDids.set(key, Math.max(at, this.#revokedDids.get(key) ?? 0));
+    this.#revokedDids.set(
+      key,
+      Math.max(through, this.#revokedDids.get(key) ?? 0)
+    );
   }
 
   /**
@@ -939,9 +1369,16 @@ export class Authority {
           actionBody(token, checked),
           proof
         );
-        this.#validate(claims, checked);
-        await this.#consumeProof(claims.subject, proof);
-        // The policy may have changed while the nonce was consumed.
+        await this.#cachedOrFresh(claims.tenant, () =>
+          this.#validate(claims, checked)
+        );
+        // Read what other processes wrote while the nonce is consumed: the
+        // policy may have changed, or the credential been revoked, since the
+        // check above.
+        await Promise.all([
+          this.#consumeProof(claims.subject, proof),
+          this.#syncTenant(claims.tenant),
+        ]);
         const policyVersion = this.#validate(claims, checked);
         const authorization = new Authorization(
           claims,
@@ -967,6 +1404,10 @@ export class Authority {
    * Throws unless `authorization` still holds right now: the credential is
    * live and unrevoked and the current policy still grants the action. Gates
    * call this when they act; hosts call it before each subscription event.
+   *
+   * It answers from what this authority last read. A change another process
+   * made since is seen after `recheck`, `refresh` or any other call that
+   * reads the tenant.
    */
   check(authorization: Authorization): void {
     const internals = internalsOf(authorization);
@@ -1068,7 +1509,7 @@ export class Authority {
    */
   async queue(authorization: Authorization): Promise<string> {
     const { claims, token, action } = internalsOf(authorization);
-    this.check(authorization);
+    await this.recheck(authorization);
     const id = randomId();
     const ticket = await encodeTicket(
       {
@@ -1114,7 +1555,7 @@ export class Authority {
       paths: claims.paths,
       ...(claims.except === undefined ? {} : { except: claims.except }),
     });
-    return this.#lock(credential.tenant, () =>
+    return this.#shared(credential.tenant, null, () =>
       this.#audited(
         {
           tenant: credential.tenant,
@@ -1126,6 +1567,7 @@ export class Authority {
           ...exceptOf(action),
         },
         async () => {
+          await this.#syncTenant(credential.tenant);
           const policyVersion = this.#validate(credential, action);
           const fresh = await this.#create(
             `authority/ticket/${credential.tenant}/${claims.id}`,
@@ -1158,7 +1600,8 @@ export class Authority {
 
   /**
    * The newest service head record for a view, or null before the first.
-   * The record is frozen.
+   * The record is frozen. It reads past this authority's cached head, so a
+   * record another process wrote before this call is returned.
    */
   async head(
     tenant: string,
@@ -1168,6 +1611,16 @@ export class Authority {
     assertTenant(tenant);
     assertName('repo', repo);
     assertName('view', view);
+    return this.#currentHead(tenant, repo, view);
+  }
+
+  // The cached head of a view, or the newest record listed when nothing is
+  // cached. It may be behind; #currentHead reads past it.
+  async #cachedHead(
+    tenant: string,
+    repo: string,
+    view: string
+  ): Promise<ServiceHeadRecord | null> {
     const prefix = headPrefix(tenant, repo, view);
     const cached = this.#heads.get(prefix);
     if (cached !== undefined) return cached;
@@ -1284,7 +1737,7 @@ export class Authority {
     const changed = [...new Set(input.changedPaths)].sort(byCodeUnit);
     const { tenant } = claims;
     const { repo } = action;
-    return this.#lock(tenant, () =>
+    return this.#shared(tenant, { repo, view: input.view }, () =>
       this.#audited(
         {
           tenant,
@@ -1303,66 +1756,84 @@ export class Authority {
               );
             }
           }
-          this.check(authorization);
-          const tip = await this.#currentHead(
-            tenant,
-            repo,
-            input.view,
-            (head) => (head?.version ?? null) === input.expectedVersion
-          );
-          const current = tip?.version ?? null;
-          if (input.expectedVersion !== current) {
-            throw new AuthorityError(
-              'stale_head',
-              `${input.view} is at version ${current ?? 'none'}, not ${input.expectedVersion ?? 'none'}`
+          for (let round = 1; ; round++) {
+            // The gates and the head are read at the same time.
+            const [, vetoes, tip] = await Promise.all([
+              this.#syncTenant(tenant),
+              this.#syncVetoes(tenant, repo, input.view),
+              this.#currentHead(
+                tenant,
+                repo,
+                input.view,
+                (head) => (head?.version ?? null) === input.expectedVersion
+              ),
+            ]);
+            // What this round decides under, taken before anything awaits.
+            const policy = this.policy(tenant);
+            const gates = this.#gatePositions(tenant, vetoes);
+            this.check(authorization);
+            const current = tip?.version ?? null;
+            if (input.expectedVersion !== current) {
+              throw new AuthorityError(
+                'stale_head',
+                `${input.view} is at version ${current ?? 'none'}, not ${input.expectedVersion ?? 'none'}`
+              );
+            }
+            this.#assertNotVetoed(policy, vetoes, changed);
+            this.#assertRules(policy, repo, input.view, [], claims.principal);
+            const content = {
+              tenant,
+              repo,
+              view: input.view,
+              version: current === null ? 0 : current + 1,
+              previous: tip?.id ?? null,
+              revision: input.revision,
+              paths: changed,
+            };
+            const actorClaims = checkedClaims(content, input.actorClaims);
+            const unsigned = {
+              v: 1 as const,
+              ...content,
+              service: this.did,
+              at: this.#now(),
+              policyVersion: policy.version,
+              requestedBy: requestedBy(claims),
+              actorClaims,
+            };
+            const signature = await this.#signer.sign(
+              serviceSigningBytes(headBytes(unsigned))
             );
+            const record: ServiceHeadRecordV1 = deepFreeze({
+              ...unsigned,
+              id: headId(unsigned),
+              signature: base64url(signature),
+            });
+            if (
+              await this.#gatesMoved(tenant, repo, input.view, gates, round)
+            ) {
+              continue;
+            }
+            const prefix = headPrefix(tenant, repo, input.view);
+            if (
+              !(await this.#create(
+                `${prefix}${pad(record.version, 12)}`,
+                record
+              ))
+            ) {
+              this.#heads.delete(prefix);
+              throw new AuthorityError(
+                'stale_head',
+                `another advancement already wrote version ${record.version}`
+              );
+            }
+            this.#noteHead(prefix, record);
+            return { record, gates };
           }
-          const policy = this.policy(tenant);
-          await this.#assertNotVetoed(policy, repo, input.view, changed);
-          this.#assertRules(policy, repo, input.view, [], claims.principal);
-          const content = {
-            tenant,
-            repo,
-            view: input.view,
-            version: current === null ? 0 : current + 1,
-            previous: tip?.id ?? null,
-            revision: input.revision,
-            paths: changed,
-          };
-          const actorClaims = checkedClaims(content, input.actorClaims);
-          const unsigned = {
-            v: 1 as const,
-            ...content,
-            service: this.did,
-            at: this.#now(),
-            policyVersion: policy.version,
-            requestedBy: requestedBy(claims),
-            actorClaims,
-          };
-          const signature = await this.#signer.sign(
-            serviceSigningBytes(headBytes(unsigned))
-          );
-          const record: ServiceHeadRecordV1 = deepFreeze({
-            ...unsigned,
-            id: headId(unsigned),
-            signature: base64url(signature),
-          });
-          const prefix = headPrefix(tenant, repo, input.view);
-          if (
-            !(await this.#create(`${prefix}${pad(record.version, 12)}`, record))
-          ) {
-            this.#heads.delete(prefix);
-            throw new AuthorityError(
-              'stale_head',
-              `another advancement already wrote version ${record.version}`
-            );
-          }
-          this.#heads.set(prefix, record);
-          return record;
         },
-        (record) =>
-          `${record.view} version ${record.version} at ${record.revision}`
-      )
+        ({ record }) =>
+          `${record.view} version ${record.version} at ${record.revision}`,
+        ({ gates }) => ({ gates })
+      ).then(({ record }) => record)
     );
   }
 
@@ -1424,7 +1895,7 @@ export class Authority {
     const { tenant } = claims;
     const { repo } = action;
     const key = attemptKey(tenant, repo, view, claims.principal, attempt);
-    return this.#lock(tenant, () =>
+    return this.#shared(tenant, { repo, view }, () =>
       this.#audited(
         {
           tenant,
@@ -1443,130 +1914,222 @@ export class Authority {
               );
             }
           }
-          this.check(authorization);
-          const reserved = await backend.getVersioned(key);
-          const reservation =
-            reserved === undefined
-              ? undefined
-              : (decodeRecord(reserved.bytes) as AttemptRecord);
-          // Always read past the cached head: a record this authority never
-          // saw, such as one whose answer was lost or one another authority
-          // wrote, may be this attempt's landing, and a stale cache that
-          // matched the base would skip looking for it.
-          const tip = await this.#currentHead(tenant, repo, view);
-          // A reservation at or below the head has either landed this
-          // attempt or lost its version to another landing.
-          const landedAt = (
-            found: AttemptRecord | undefined
-          ): Promise<ServiceHeadRecordV2 | null> =>
-            found !== undefined && tip !== null && found.version <= tip.version
-              ? this.#landedAs(
-                  tenant,
-                  repo,
-                  view,
-                  found.version,
-                  attempt,
-                  claims.principal
-                )
-              : Promise.resolve(null);
-          let landed = await landedAt(reservation);
-          // The head moved past the base. Another try of this attempt may
-          // have landed between the two reads above, so read the
-          // reservation again before refusing. This only reads; the write
-          // below stays conditional on the first read, so a reservation
-          // never moves to a lower version.
-          if (landed === null && (tip?.id ?? null) !== base) {
-            const again = await backend.getVersioned(key);
-            landed = await landedAt(
-              again === undefined
+          // Each round reads every gate, decides, signs, then reads the
+          // gates again. If another process changed one in between, the
+          // round starts over, so only the reservation and the record are
+          // written after the last read (THA-68 design, section 4).
+          for (let round = 1; ; round++) {
+            // The gates are read while the reservation and then the head
+            // are; those two keep their order.
+            const [, vetoes, { reserved, tip }] = await Promise.all([
+              this.#syncTenant(tenant),
+              this.#syncVetoes(tenant, repo, view),
+              (async () => {
+                const found = await backend.getVersioned(key);
+                // Always read past the cached head: a record this authority
+                // never saw, such as one whose answer was lost or one
+                // another authority wrote, may be this attempt's landing,
+                // and a stale cache that matched the base would skip
+                // looking for it.
+                const head = await this.#currentHead(tenant, repo, view);
+                return { reserved: found, tip: head };
+              })(),
+            ]);
+            // What this round decides under, taken before anything else
+            // awaits. Another call in this process may read the tenant
+            // while this round reads evidence; whatever it applies moves a
+            // position, so the read below sees it and the round starts over.
+            const policy = this.policy(tenant);
+            const gates = this.#gatePositions(tenant, vetoes);
+            this.check(authorization);
+            const reservation =
+              reserved === undefined
                 ? undefined
-                : (decodeRecord(again.bytes) as AttemptRecord)
-            );
-          }
-          if (landed !== null) return retried(landed, request);
-          if ((tip?.id ?? null) !== base) {
-            throw new AuthorityError(
-              'stale_head',
-              `${view} is at ${tip === null ? 'no version' : `version ${tip.version} (${tip.id})`}, not ${base ?? 'empty'}`
-            );
-          }
-          const policy = this.policy(tenant);
-          await this.#assertNotVetoed(policy, repo, view, changed);
-          const content: HeadContent = {
-            tenant,
-            repo,
-            view,
-            version: tip === null ? 0 : tip.version + 1,
-            previous: base,
-            revision,
-            paths: changed,
-          };
-          const records = await this.#citedEvidence(policy, content, evidence);
-          this.#assertRules(policy, repo, view, records, claims.principal);
-          const unsigned = {
-            v: 2 as const,
-            ...content,
-            service: this.did,
-            at: this.#now(),
-            policyVersion: policy.version,
-            requestedBy: requestedBy(claims),
-            actorClaims: checkedClaims(content, input.actorClaims),
-            attempt,
-            evidence,
-          };
-          const signature = await this.#signer.sign(
-            serviceSigningBytes(headBytes(unsigned))
-          );
-          const record: ServiceHeadRecordV2 = deepFreeze({
-            ...unsigned,
-            id: headId(unsigned),
-            signature: base64url(signature),
-          });
-          const reservedNow = await backend.putIf(
-            key,
-            encodeRecord({
-              v: 1,
-              attempt,
-              principal: claims.principal,
-              version: record.version,
-            } satisfies AttemptRecord),
-            reserved === undefined
-              ? { absent: true }
-              : { version: reserved.version }
-          );
-          if (reservedNow.status === 'conflict') {
-            throw new AuthorityError(
-              'conflict',
-              `another try of attempt ${attempt} is landing on ${view}; retry it`
-            );
-          }
-          const prefix = headPrefix(tenant, repo, view);
-          if (
-            !(await this.#create(`${prefix}${pad(record.version, 12)}`, record))
-          ) {
-            this.#heads.delete(prefix);
-            // Another try of this same attempt may have won the version.
-            const landed = await this.#landedAs(
+                : (decodeRecord(reserved.bytes) as AttemptRecord);
+            // A reservation at or below the head has either landed this
+            // attempt or lost its version to another landing.
+            const landedAt = (
+              found: AttemptRecord | undefined
+            ): Promise<ServiceHeadRecordV2 | null> =>
+              found !== undefined &&
+              tip !== null &&
+              found.version <= tip.version
+                ? this.#landedAs(
+                    tenant,
+                    repo,
+                    view,
+                    found.version,
+                    attempt,
+                    claims.principal
+                  )
+                : Promise.resolve(null);
+            let landed = await landedAt(reservation);
+            // The head moved past the base. Another try of this attempt may
+            // have landed between the two reads above, so read the
+            // reservation again before refusing. This only reads; the write
+            // below stays conditional on the first read, so a reservation
+            // never moves to a lower version.
+            if (landed === null && (tip?.id ?? null) !== base) {
+              const again = await backend.getVersioned(key);
+              landed = await landedAt(
+                again === undefined
+                  ? undefined
+                  : (decodeRecord(again.bytes) as AttemptRecord)
+              );
+            }
+            if (landed !== null) {
+              return { record: retried(landed, request), gates };
+            }
+            if ((tip?.id ?? null) !== base) {
+              throw new AuthorityError(
+                'stale_head',
+                `${view} is at ${tip === null ? 'no version' : `version ${tip.version} (${tip.id})`}, not ${base ?? 'empty'}`
+              );
+            }
+            this.#assertNotVetoed(policy, vetoes, changed);
+            const content: HeadContent = {
               tenant,
               repo,
               view,
-              record.version,
+              version: tip === null ? 0 : tip.version + 1,
+              previous: base,
+              revision,
+              paths: changed,
+            };
+            const records = await this.#citedEvidence(
+              policy,
+              content,
+              evidence
+            );
+            this.#assertRules(policy, repo, view, records, claims.principal);
+            const unsigned = {
+              v: 2 as const,
+              ...content,
+              service: this.did,
+              at: this.#now(),
+              policyVersion: policy.version,
+              requestedBy: requestedBy(claims),
+              actorClaims: checkedClaims(content, input.actorClaims),
               attempt,
-              claims.principal
+              evidence,
+            };
+            const signature = await this.#signer.sign(
+              serviceSigningBytes(headBytes(unsigned))
             );
-            if (landed !== null) return retried(landed, request);
-            throw new AuthorityError(
-              'stale_head',
-              `another landing already wrote ${view} version ${record.version}`
+            const record: ServiceHeadRecordV2 = deepFreeze({
+              ...unsigned,
+              id: headId(unsigned),
+              signature: base64url(signature),
+            });
+            if (await this.#gatesMoved(tenant, repo, view, gates, round)) {
+              continue;
+            }
+            const reservedNow = await backend.putIf(
+              key,
+              encodeRecord({
+                v: 1,
+                attempt,
+                principal: claims.principal,
+                version: record.version,
+              } satisfies AttemptRecord),
+              reserved === undefined
+                ? { absent: true }
+                : { version: reserved.version }
             );
+            if (reservedNow.status === 'conflict') {
+              throw new AuthorityError(
+                'conflict',
+                `another try of attempt ${attempt} is landing on ${view}; retry it`
+              );
+            }
+            const prefix = headPrefix(tenant, repo, view);
+            if (
+              !(await this.#create(
+                `${prefix}${pad(record.version, 12)}`,
+                record
+              ))
+            ) {
+              this.#heads.delete(prefix);
+              // Another try of this same attempt may have won the version.
+              const landed = await this.#landedAs(
+                tenant,
+                repo,
+                view,
+                record.version,
+                attempt,
+                claims.principal
+              );
+              if (landed !== null) {
+                return { record: retried(landed, request), gates };
+              }
+              throw new AuthorityError(
+                'stale_head',
+                `another landing already wrote ${view} version ${record.version}`
+              );
+            }
+            this.#noteHead(prefix, record);
+            return { record, gates };
           }
-          this.#heads.set(prefix, record);
-          return record;
         },
-        (record) =>
-          `${record.view} version ${record.version} at ${record.revision}, attempt ${record.attempt}`
-      )
+        ({ record }) =>
+          `${record.view} version ${record.version} at ${record.revision}, attempt ${record.attempt}`,
+        ({ gates }) => ({ gates })
+      ).then(({ record }) => record)
     );
+  }
+
+  // Where this authority has read the gates that can refuse a landing on a
+  // view: the tenant's policy version, its revocation log and the view's
+  // veto log.
+  #gatePositions(tenant: string, vetoes: ViewVetoes): GatePositions {
+    return {
+      policy: this.policy(tenant).version,
+      revocations: this.#revocationNext.get(tenant) ?? 0,
+      vetoes: vetoes.next,
+    };
+  }
+
+  // Reads the gates again just before a landing or advance writes. True when
+  // another process changed one since `before`, so the caller decides again;
+  // after GATE_ROUNDS rounds it refuses with `conflict` instead.
+  async #gatesMoved(
+    tenant: string,
+    repo: string,
+    view: string,
+    before: GatePositions,
+    round: number
+  ): Promise<boolean> {
+    const [, vetoes] = await Promise.all([
+      this.#syncTenant(tenant),
+      this.#syncVetoes(tenant, repo, view),
+    ]);
+    const after = this.#gatePositions(tenant, vetoes);
+    if (
+      after.policy === before.policy &&
+      after.revocations === before.revocations &&
+      after.vetoes === before.vetoes
+    ) {
+      return false;
+    }
+    if (round >= GATE_ROUNDS) {
+      throw new AuthorityError(
+        'conflict',
+        `the policy, revocations or vetoes of ${view} kept changing while it landed; retry`
+      );
+    }
+    return true;
+  }
+
+  // Caches a view's head unless a newer one is cached already.
+  #noteHead(prefix: string, record: ServiceHeadRecord | null): void {
+    const cached = this.#heads.get(prefix);
+    if (
+      cached === undefined ||
+      cached === null ||
+      (record !== null && record.version > cached.version)
+    ) {
+      this.#heads.set(prefix, record);
+    }
   }
 
   // The newest record of a view. Unless `current` accepts the cached record,
@@ -1579,7 +2142,7 @@ export class Authority {
     view: string,
     current?: (head: ServiceHeadRecord | null) => boolean
   ): Promise<ServiceHeadRecord | null> {
-    let tip = await this.head(tenant, repo, view);
+    let tip = await this.#cachedHead(tenant, repo, view);
     if (current?.(tip) === true) return tip;
     for (;;) {
       const next = await this.headAt(
@@ -1591,7 +2154,7 @@ export class Authority {
       if (next === null) break;
       tip = next;
     }
-    this.#heads.set(headPrefix(tenant, repo, view), tip);
+    this.#noteHead(headPrefix(tenant, repo, view), tip);
     return tip;
   }
 
@@ -1683,7 +2246,7 @@ export class Authority {
             );
           }
         }
-        this.check(authorization);
+        await this.recheck(authorization);
         const unsigned: UnsignedEvidence = {
           v: 1,
           kind,
@@ -1840,12 +2403,22 @@ export class Authority {
    * Records a standing veto on a view under a `review` authorization. It
    * covers the authorization's paths, less its `except`, and refuses every
    * landing that changes a path it reaches until the reviewer withdraws it.
-   * It runs inside the tenant's lock, so it either lands before a landing
-   * and refuses it, or after one and leaves that landing in place.
+   * In one process it runs between landings on the view, so it either lands
+   * before a landing and refuses it, or after one and leaves that landing in
+   * place. Across processes, see the THA-68 design, section 4.
+   *
+   * `attempt` makes a retry safe: the veto's id is derived from the
+   * principal and the attempt, so a retry whose first answer was lost gets
+   * the same veto back instead of recording a second one. Without it each
+   * call records a new veto.
    */
   veto(
     authorization: Authorization,
-    input: { readonly view: string; readonly reason: string }
+    input: {
+      readonly view: string;
+      readonly reason: string;
+      readonly attempt?: string;
+    }
   ): Promise<VetoRecord> {
     const { claims, action } = internalsOf(authorization);
     if (action.scope !== 'review') {
@@ -1865,9 +2438,17 @@ export class Authority {
         `a veto gives a reason of 1-${MAX_VETO_REASON} characters`
       );
     }
+    if (input.attempt !== undefined) assertAttempt(input.attempt);
     const { tenant } = claims;
     const { repo } = action;
-    return this.#lock(tenant, () =>
+    const id =
+      input.attempt === undefined
+        ? randomId()
+        : digest(
+            'thaddeus.authority.veto.v1',
+            JSON.stringify([claims.principal, repo, input.view, input.attempt])
+          ).slice(0, 32);
+    return this.#shared(tenant, { repo, view: input.view }, () =>
       this.#audited(
         {
           tenant,
@@ -1879,11 +2460,23 @@ export class Authority {
           ...exceptOf(action),
         },
         async () => {
-          this.check(authorization);
-          const vetoes = await this.#vetoesOf(tenant, repo, input.view);
+          await this.recheck(authorization);
+          const vetoes = await this.#syncVetoes(tenant, repo, input.view);
+          // The copy older releases read. A retry whose first try logged the
+          // veto and lost its answer writes it here; one already there is
+          // this veto.
+          const copy = (veto: VetoRecord) =>
+            this.#create(
+              `${vetoPrefix(tenant, repo, input.view)}${veto.id}`,
+              veto
+            ).then(() => veto);
+          const existing = vetoes.entries.get(id)?.veto;
+          if (existing !== undefined) {
+            return copy(sameVeto(existing, claims, action, input.reason));
+          }
           const veto: VetoRecord = deepFreeze({
             v: 1,
-            id: randomId(),
+            id,
             tenant,
             repo,
             view: input.view,
@@ -1895,16 +2488,15 @@ export class Authority {
             requestedBy: requestedBy(claims),
             credentialIssuedAt: claims.issuedAt,
           });
-          if (
-            !(await this.#create(
-              `${vetoPrefix(tenant, repo, input.view)}${veto.id}`,
-              veto
-            ))
-          ) {
-            throw new AuthorityError('conflict', `veto ${veto.id} exists`);
+          const stored = await this.#appendVeto(tenant, repo, input.view, {
+            kind: 'veto',
+            veto,
+          });
+          // Another try of the same attempt got there first.
+          if (stored.kind === 'veto' && stored.veto !== veto) {
+            return copy(sameVeto(stored.veto, claims, action, input.reason));
           }
-          vetoes.set(veto.id, { veto, withdrawnAt: null });
-          return veto;
+          return copy(veto);
         },
         (veto) => `veto ${veto.id} on ${veto.view}`
       )
@@ -1915,6 +2507,7 @@ export class Authority {
    * Withdraws a veto. Only the principal who recorded it may, under a live
    * `review` authorization in the same repository. An admin lifts someone
    * else's veto by revoking their credential or removing their review grant.
+   * Withdrawing a veto already withdrawn keeps the first time.
    */
   withdrawVeto(
     authorization: Authorization,
@@ -1933,7 +2526,7 @@ export class Authority {
     }
     const { tenant } = claims;
     const { repo } = action;
-    return this.#lock(tenant, () =>
+    return this.#shared(tenant, { repo, view: input.view }, () =>
       this.#audited(
         {
           tenant,
@@ -1945,9 +2538,9 @@ export class Authority {
           ...exceptOf(action),
         },
         async () => {
-          this.check(authorization);
-          const vetoes = await this.#vetoesOf(tenant, repo, input.view);
-          const entry = vetoes.get(input.veto);
+          await this.recheck(authorization);
+          const vetoes = await this.#syncVetoes(tenant, repo, input.view);
+          const entry = vetoes.entries.get(input.veto);
           if (entry === undefined) {
             throw new AuthorityError(
               'malformed',
@@ -1960,21 +2553,26 @@ export class Authority {
               `only ${entry.veto.requestedBy.principal} may withdraw veto ${input.veto}`
             );
           }
+          const at = this.#now();
           if (entry.withdrawnAt === null) {
-            const key = `${vetoPrefix(tenant, repo, input.view)}${input.veto}/withdrawn`;
-            const at = this.#now();
-            const created = await this.#create(key, {
-              v: 1,
+            await this.#appendVeto(tenant, repo, input.view, {
+              kind: 'withdrawn',
               id: input.veto,
               at,
               requestedBy: requestedBy(claims),
             });
-            // An earlier try whose answer was lost already withdrew it; keep
-            // the time it stored.
-            entry.withdrawnAt = created
-              ? at
-              : ((await this.#read<{ at: number }>(key))?.at ?? at);
           }
+          // The copy older releases read, with the time the log kept. A
+          // retry whose first try lost its answer writes it here too.
+          await this.#create(
+            `${vetoPrefix(tenant, repo, input.view)}${input.veto}/withdrawn`,
+            {
+              v: 1,
+              id: input.veto,
+              at: entry.withdrawnAt ?? at,
+              requestedBy: requestedBy(claims),
+            }
+          );
           return `veto ${input.veto} on ${input.view}`;
         },
         (detail) => detail
@@ -1991,11 +2589,12 @@ export class Authority {
     assertTenant(tenant);
     assertName('repo', repo);
     assertName('view', view);
-    // Read the policy after the vetoes load, so every status is judged
-    // against the policy of the same moment.
-    const entries = [...(await this.#vetoesOf(tenant, repo, view)).values()];
+    // Read the policy after the vetoes, so every status is judged against
+    // the policy and revocations of the same moment.
+    const loaded = await this.#syncVetoes(tenant, repo, view);
+    await this.#syncTenant(tenant);
     const policy = this.policy(tenant);
-    return entries
+    return [...loaded.entries.values()]
       .map((entry) => this.#vetoState(policy, entry))
       .sort((a, b) =>
         a.veto.at === b.veto.at
@@ -2004,41 +2603,147 @@ export class Authority {
       );
   }
 
-  // A view's vetoes and withdrawals, loaded from the backend on first use.
-  async #vetoesOf(
+  // A view's vetoes and withdrawals, read forward from what this authority
+  // has cached. The first read of a view also loads the vetoes recorded
+  // before THA-68, which have no log entries, from their own keys.
+  async #syncVetoes(
     tenant: string,
     repo: string,
     view: string
-  ): Promise<Map<string, VetoEntry>> {
+  ): Promise<ViewVetoes> {
     const prefix = vetoPrefix(tenant, repo, view);
-    const cached = this.#vetoes.get(prefix);
-    if (cached !== undefined) return cached;
-    const loaded = new Map<string, VetoEntry>();
-    // A veto's key sorts before its withdrawal's.
-    const keys = [...(await this.#backend.list(prefix))].sort(byCodeUnit);
-    for (const key of keys) {
-      const [id = '', marker] = key.slice(prefix.length).split('/');
-      if (marker === undefined) {
-        const veto = await this.#read<VetoRecord>(key);
-        if (
-          veto !== undefined &&
-          veto.id === id &&
-          veto.tenant === tenant &&
-          veto.repo === repo &&
-          veto.view === view
-        ) {
-          loaded.set(id, { veto: deepFreeze(veto), withdrawnAt: null });
-        }
-      } else if (marker === 'withdrawn') {
-        const entry = loaded.get(id);
-        const withdrawal = await this.#read<{ at: number }>(key);
-        if (entry !== undefined && withdrawal !== undefined) {
-          entry.withdrawnAt = withdrawal.at;
+    let state = this.#vetoes.get(prefix);
+    if (state === undefined) {
+      const loaded: ViewVetoes = { entries: new Map(), next: 0 };
+      // A veto's key sorts before its withdrawal's.
+      const keys = [...(await this.#backend.list(prefix))].sort(byCodeUnit);
+      for (const key of keys) {
+        const [id = '', marker] = key.slice(prefix.length).split('/');
+        if (marker === undefined) {
+          const veto = await this.#read<VetoRecord>(key);
+          if (
+            veto !== undefined &&
+            veto.id === id &&
+            veto.tenant === tenant &&
+            veto.repo === repo &&
+            veto.view === view
+          ) {
+            loaded.entries.set(id, {
+              veto: deepFreeze(veto),
+              withdrawnAt: null,
+            });
+          }
+        } else if (marker === 'withdrawn') {
+          const entry = loaded.entries.get(id);
+          const withdrawal = await this.#read<{ at: number }>(key);
+          if (entry !== undefined && withdrawal !== undefined) {
+            entry.withdrawnAt = withdrawal.at;
+          }
         }
       }
+      if (!this.#vetoes.has(prefix)) this.#vetoes.set(prefix, loaded);
+      state = this.#vetoes.get(prefix) ?? loaded;
     }
-    if (!this.#vetoes.has(prefix)) this.#vetoes.set(prefix, loaded);
-    return this.#vetoes.get(prefix) ?? loaded;
+    for (;;) {
+      const seq = state.next;
+      const entry = await this.#read<VetoLogEntry>(
+        vetoLogKey(tenant, repo, view, seq)
+      );
+      if (entry === undefined) return state;
+      this.#applyVeto(state, entry, tenant, repo, view, seq);
+    }
+  }
+
+  // Applies one veto log entry, once, and moves past it.
+  #applyVeto(
+    state: ViewVetoes,
+    entry: VetoLogEntry,
+    tenant: string,
+    repo: string,
+    view: string,
+    seq: number
+  ): void {
+    if (entry.v !== 1 || entry.seq !== seq) {
+      throw new AuthorityError(
+        'invalid_claim',
+        `the veto log entry stored as ${view} ${seq} is not that entry`
+      );
+    }
+    if (entry.kind === 'veto') {
+      const { veto } = entry;
+      if (veto.tenant !== tenant || veto.repo !== repo || veto.view !== view) {
+        throw new AuthorityError(
+          'invalid_claim',
+          `the veto log of ${view} holds a veto for another view`
+        );
+      }
+      if (!state.entries.has(veto.id)) {
+        state.entries.set(veto.id, {
+          veto: deepFreeze(veto),
+          withdrawnAt: null,
+        });
+      }
+    } else {
+      const found = state.entries.get(entry.id);
+      if (found !== undefined && found.withdrawnAt === null) {
+        found.withdrawnAt = entry.at;
+      }
+    }
+    if (seq + 1 > state.next) state.next = seq + 1;
+  }
+
+  // Appends one entry to a view's veto log and returns the entry stored for
+  // it. A veto whose id another try already logged returns that entry
+  // instead of logging it twice.
+  async #appendVeto(
+    tenant: string,
+    repo: string,
+    view: string,
+    fields:
+      | { readonly kind: 'veto'; readonly veto: VetoRecord }
+      | {
+          readonly kind: 'withdrawn';
+          readonly id: string;
+          readonly at: number;
+          readonly requestedBy: RequestedBy;
+        }
+  ): Promise<VetoLogEntry> {
+    const state = await this.#syncVetoes(tenant, repo, view);
+    for (let tries = 0; tries < APPEND_TRIES; tries++) {
+      if (fields.kind === 'veto') {
+        const found = state.entries.get(fields.veto.id);
+        if (found !== undefined) {
+          return { v: 1, seq: -1, kind: 'veto', veto: found.veto };
+        }
+      } else {
+        const found = state.entries.get(fields.id);
+        if (found !== undefined && found.withdrawnAt !== null) {
+          return {
+            v: 1,
+            seq: -1,
+            kind: 'withdrawn',
+            id: fields.id,
+            at: found.withdrawnAt,
+            requestedBy: fields.requestedBy,
+          };
+        }
+      }
+      const seq = state.next;
+      const entry: VetoLogEntry = { v: 1, seq, ...fields };
+      const key = vetoLogKey(tenant, repo, view, seq);
+      if (await this.#create(key, entry)) {
+        this.#applyVeto(state, entry, tenant, repo, view, seq);
+        return entry;
+      }
+      const stored = await this.#read<VetoLogEntry>(key);
+      if (stored !== undefined) {
+        this.#applyVeto(state, stored, tenant, repo, view, seq);
+      }
+    }
+    throw new AuthorityError(
+      'conflict',
+      `the veto log of ${view} kept moving; retry`
+    );
   }
 
   // A veto stands until withdrawn, unless the credential that recorded it
@@ -2058,15 +2763,12 @@ export class Authority {
   }
 
   // Throws `vetoed` when a standing veto reaches a path the landing changes.
-  async #assertNotVetoed(
+  #assertNotVetoed(
     policy: TenantPolicy,
-    repo: string,
-    view: string,
+    vetoes: ViewVetoes,
     changed: readonly string[]
-  ): Promise<void> {
-    for (const entry of (
-      await this.#vetoesOf(policy.tenant, repo, view)
-    ).values()) {
+  ): void {
+    for (const entry of vetoes.entries.values()) {
       const { veto, status } = this.#vetoState(policy, entry);
       if (status !== 'standing') continue;
       const hit = changed.find((path) =>
