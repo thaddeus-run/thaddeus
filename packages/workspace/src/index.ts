@@ -78,7 +78,9 @@ export type {
   MembersInput,
   MembersResult,
   OverviewResult,
+  PageCursor,
   PatchInput,
+  PositionCursor,
   QueryCursor,
   QueryInput,
   QueryMatch,
@@ -119,4 +121,4 @@ export type {
   WorkspaceMeta,
 } from './records';
 export { servedBy, Workspaces } from './workspaces';
-export type { WorkspacesOptions } from './workspaces';
+export type { StoringOptions, WorkspacesOptions } from './workspaces';

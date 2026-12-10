@@ -429,10 +429,11 @@ describe('sessions and limits on ThadHub', () => {
 
   test('at the storage limit a write is refused and a read still answers', async () => {
     const one = await agent(aliceKey);
-    const ws = await one.client.create();
-    await one.client.write(ws.id, [
-      { kind: 'write', path: 'kept.txt', bytes: bytes('kept\n') },
-    ]);
+    const ws = await one.client.create({ retry: 'before-the-limit' });
+    const kept = [
+      { kind: 'write' as const, path: 'kept.txt', bytes: bytes('kept\n') },
+    ];
+    const wrote = await one.client.write(ws.id, kept, { retry: 'kept' });
     const used = (await usageOf(dev, org)).bytes;
     await setLimit(dev, org, { storage: used });
     try {
@@ -447,6 +448,15 @@ describe('sessions and limits on ThadHub', () => {
         'kept\n'
       );
       expect((await one.client.get(ws.id)).seq).toBe(1);
+      // What committed before the limit is answered when it is sent again,
+      // as after a lost answer: it stores nothing new.
+      expect(await one.client.write(ws.id, kept, { retry: 'kept' })).toEqual({
+        ...wrote,
+        retried: true,
+      });
+      expect((await one.client.create({ retry: 'before-the-limit' })).id).toBe(
+        ws.id
+      );
       // A stranger's signature learns nothing about the limit.
       const thief = new WorkspaceClient({
         url,

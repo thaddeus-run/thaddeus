@@ -1,7 +1,13 @@
 import { MemoryBackend } from '@thaddeus.run/persist';
 import { describe, expect, test } from 'bun:test';
 
-import { measureWorkspaces } from '../src/workspaces/measure';
+import { run } from '../src/cli';
+import { defaultHost } from '../src/record';
+import {
+  measureWorkspaces,
+  patchedFile,
+  patchEdit,
+} from '../src/workspaces/measure';
 
 // `bench workspaces` on a small repository over a MemoryBackend: every call
 // is measured, and the counts that do not depend on the machine hold.
@@ -57,5 +63,58 @@ describe('bench workspaces', () => {
         result.revisionBytes / 2
     );
     for (const c of result.calls) expect(c.ms.p50).toBeGreaterThan(0);
+  }, 120_000);
+
+  test('a file size the patch calls cannot run on is refused before anything is published', async () => {
+    const lines: string[] = [];
+    const host = {
+      ...defaultHost(),
+      machineId: undefined,
+      log: (line: string) => lines.push(line),
+    };
+    const started = Date.now();
+    // A file too small to hold the line a patch edits.
+    expect(await run(['workspaces', '--size', '1'], host)).toBe(2);
+    expect(lines.join('\n')).toContain('a file takes at least 64 bytes');
+    expect(lines.join('\n')).not.toContain('publishing');
+    expect(Date.now() - started).toBeLessThan(5000);
+    // The measurement refuses it too when it is called without the command.
+    const direct = measureWorkspaces({
+      files: 30,
+      size: 1,
+      repeats: 3,
+      coldRepeats: 1,
+      origin: new MemoryBackend(),
+      originName: 'MemoryBackend',
+      log: () => {},
+    });
+    expect(
+      await direct.then(
+        () => null,
+        (e: Error) => e.message
+      )
+    ).toContain('a file takes at least 64 bytes');
+  });
+
+  test('a run that comes back to a file it patched goes on from what that patch wrote', async () => {
+    // Of 22 files the third patch edits the file the first one did, and
+    // the fifth edits it again.
+    expect([0, 2, 4].map((i) => patchedFile(i, 22))).toEqual([3, 3, 3]);
+    expect(patchEdit(3, 0)).toEqual({ find: '= 3;', replace: '= 3 + 1;' });
+    expect(patchEdit(3, 2)).toEqual({
+      find: '= 3 + 1 + 1;',
+      replace: '= 3 + 1 + 1 + 1;',
+    });
+    const result = await measureWorkspaces({
+      files: 22,
+      size: 256,
+      repeats: 6,
+      coldRepeats: 1,
+      origin: new MemoryBackend(),
+      originName: 'MemoryBackend',
+      log: () => {},
+    });
+    const patch = result.calls.find((c) => c.name === 'patch 1 line');
+    expect(patch?.ms.p50).toBeGreaterThan(0);
   }, 120_000);
 });

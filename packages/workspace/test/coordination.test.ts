@@ -417,6 +417,173 @@ describe('faults at the commit point', () => {
     ).toHaveLength(1);
   });
 
+  test('a share whose index write failed is repaired by sending it again', async () => {
+    const inner = new MemoryBackend();
+    let failing = false;
+    const backend = new Proxy(inner, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target) as unknown;
+        if (typeof value !== 'function') return value;
+        const call = (...args: unknown[]) =>
+          (value as (...a: unknown[]) => unknown).apply(target, args);
+        if (prop !== 'put') return call;
+        return (...args: unknown[]) => {
+          if (failing && String(args[0]).includes('/workspace-of/')) {
+            return Promise.reject(
+              new Error('the connection to storage dropped')
+            );
+          }
+          return call(...args);
+        };
+      },
+    });
+    const s = await service({ backend });
+    const alice = Identity.create();
+    const bob = Identity.create();
+    await migrated(s, [
+      { who: alice, grants: editor() },
+      { who: bob, grants: editor() },
+    ]);
+    const a = await holder(s, alice);
+    const b = await holder(s, bob);
+    const ws = await s.workspaces.create(await a.can('edit'), { retry: 'ws' });
+    const share = async () =>
+      s.workspaces.share(await a.can('edit'), ws.id, {
+        expectedVersion: 0,
+        members: [{ did: bob.did, scopes: ['read'], paths: ['**'] }],
+      });
+    failing = true;
+    expect((await thrown(share())).message).toBe(
+      'the connection to storage dropped'
+    );
+    failing = false;
+    // The membership committed, so bob reaches the workspace by its id, but
+    // his list does not show it yet.
+    expect((await s.workspaces.get(await b.can('read'), ws.id)).shared).toBe(
+      true
+    );
+    expect((await s.workspaces.list(await b.can('read'))).workspaces).toEqual(
+      []
+    );
+    // The same change sent again writes the index entry.
+    expect((await share()).version).toBe(1);
+    expect(
+      (await s.workspaces.list(await b.can('read'))).workspaces.map((w) => w.id)
+    ).toEqual([ws.id]);
+  });
+
+  test('a late index delete does not hide a workspace from a member who was added again', async () => {
+    // A backend that holds back deletes of index entries until told.
+    const inner = new MemoryBackend();
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let waiting = (): void => {};
+    const arrived = new Promise<void>((resolve) => {
+      waiting = resolve;
+    });
+    let holding = false;
+    const backend = new Proxy(inner, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target) as unknown;
+        if (typeof value !== 'function') return value;
+        const call = (...args: unknown[]) =>
+          (value as (...a: unknown[]) => unknown).apply(target, args);
+        if (prop !== 'delete') return call;
+        return async (...args: unknown[]) => {
+          if (holding && String(args[0]).includes('/workspace-of/')) {
+            waiting();
+            await held;
+          }
+          return call(...args);
+        };
+      },
+    });
+    const { services, alice, bob } = await fleet(2, backend);
+    const [one, two] = services as [Service, Service];
+    const a1 = await holder(one, alice);
+    const a2 = await holder(two, alice);
+    const b2 = await holder(two, bob);
+    const ws = await one.workspaces.create(await a1.can('edit'), {
+      retry: 'ws',
+    });
+    const withBob = [
+      { did: bob.did, scopes: ['read' as const], paths: ['**'] },
+    ];
+    await one.workspaces.share(await a1.can('edit'), ws.id, {
+      expectedVersion: 0,
+      members: withBob,
+    });
+    // Process one removes bob. The removal commits, and its index delete is
+    // still on its way when process two adds bob again.
+    holding = true;
+    const removing = one.workspaces.share(await a1.can('edit'), ws.id, {
+      expectedVersion: 1,
+      members: [],
+    });
+    await arrived;
+    await two.workspaces.share(await a2.can('edit'), ws.id, {
+      expectedVersion: 2,
+      members: withBob,
+    });
+    release();
+    // The removal answers what it committed, not what came after it.
+    expect(await removing).toMatchObject({ version: 2, members: [] });
+    // Bob is a member, and his listing shows the workspace, on both.
+    const b1 = await holder(one, bob);
+    for (const [s, b] of [
+      [two, b2],
+      [one, b1],
+    ] as const) {
+      expect(
+        (await s.workspaces.list(await b.can('read'))).workspaces.map(
+          (w) => w.id
+        )
+      ).toEqual([ws.id]);
+    }
+  });
+
+  test('a caller that changes its array during a write does not change what was written', async () => {
+    // The caller's array is overwritten while the write looks up whether
+    // the content is stored yet, after its content id was taken.
+    const inner = new MemoryBackend();
+    let overwrite = (): void => {};
+    const backend = new Proxy(inner, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target) as unknown;
+        if (typeof value !== 'function') return value;
+        const call = (...args: unknown[]) =>
+          (value as (...a: unknown[]) => unknown).apply(target, args);
+        if (prop !== 'get') return call;
+        return (...args: unknown[]) => {
+          if (/\/content\//.test(String(args[0]))) overwrite();
+          return call(...args);
+        };
+      },
+    });
+    const s = await service({ backend });
+    const alice = Identity.create();
+    await migrated(s, [{ who: alice, grants: editor() }]);
+    const a = await holder(s, alice);
+    const ws = await s.workspaces.create(await a.can('edit'), { retry: 'ws' });
+    const mine = bytes('what was sent\n');
+    overwrite = () => mine.fill(0x78);
+    const wrote = await s.workspaces.write(await a.can('edit'), ws.id, {
+      retry: 'w',
+      edits: [{ kind: 'write', path: 'sent.txt', bytes: mine }],
+    });
+    overwrite = () => {};
+    expect(text(mine)).toBe('x'.repeat(14));
+    expect(wrote.files).toEqual([
+      { path: 'sent.txt', contentId: id('what was sent\n') },
+    ]);
+    const { files } = await s.workspaces.read(await a.can('read'), ws.id, {
+      files: [{ path: 'sent.txt' }],
+    });
+    expect(text(files[0]?.bytes)).toBe('what was sent\n');
+  });
+
   test('a write that loses the append race too often is refused with conflict', async () => {
     const inner = new MemoryBackend();
     // Every journal create by this process loses to an entry another

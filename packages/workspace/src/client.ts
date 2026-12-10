@@ -244,6 +244,9 @@ export class WorkspaceClient {
     input: Record<string, unknown>,
     covered = false
   ): Promise<T> {
+    // One token for the whole call: `renew` may run while this awaits, and
+    // a patch's two proofs and the header must name the same credential.
+    const token = this.#token;
     const full = covered ? { ...this.#covered, ...input } : input;
     const path = `${new URL(this.url).pathname}/${encodeURIComponent(this.repo)}/workspaces/${workspace === null ? '' : `${workspace}/`}${op}`;
     const target = { tenant: this.tenant, repo: this.repo };
@@ -258,7 +261,7 @@ export class WorkspaceClient {
       );
       body = encodeRecord({
         ...full,
-        read: { proof: proveAction(this.#key, this.#token, read) },
+        read: { proof: proveAction(this.#key, token, read) },
       });
     }
     const action = actionFor(
@@ -272,10 +275,8 @@ export class WorkspaceClient {
       `${new URL(this.url).origin}${path}`,
       body,
       {
-        [TOKEN_HEADER]: this.#token,
-        [PROOF_HEADER]: encodeProof(
-          proveAction(this.#key, this.#token, action)
-        ),
+        [TOKEN_HEADER]: token,
+        [PROOF_HEADER]: encodeProof(proveAction(this.#key, token, action)),
       }
     )) as T;
   }
@@ -351,8 +352,13 @@ export class WorkspaceClient {
     for (;;) {
       const { files } = await this.read(workspace, [{ path, offset }]);
       const file = files[0];
-      if (file.contentId === null) return null;
-      if (contentId !== null && file.contentId !== contentId) {
+      // No file at the first read is an answer. Another content id, or no
+      // file after part of one was read, means it changed meanwhile.
+      if (file.contentId === null && contentId === null) return null;
+      if (
+        file.contentId === null ||
+        (contentId !== null && file.contentId !== contentId)
+      ) {
         throw new WorkspaceRefusal(
           409,
           'stale_write',

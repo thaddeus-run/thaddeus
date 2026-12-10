@@ -31,11 +31,12 @@ Two parts of the issue's last criterion were not met as written.
 ```bash
 export AGENT=1
 moon run :build
-moonx workspace:test   # 90 pass, 0 fail (new package)
+moonx workspace:test   # 110 pass, 0 fail (new package)
 moonx migrate:test     # 146 pass, 0 fail (145 before this change)
 moonx authority:test   # 185 pass, 0 fail
 moonx cache:test       # 40 pass, 0 fail
-moonx bench:test       # 225 pass, 0 fail
+moonx bench:test       # 156 pass, 0 fail (the fast suite, 14 files)
+cd bench && bun test   # 227 pass, 0 fail (fast and slow suites, 20 files)
 cd ee/hub && bun --smol test test/workspaces.test.ts    # 8 pass, 0 fail
 cd ee/hub && bun --smol test test/conformance.test.ts   # 29 pass, 0 fail
 moonx workspace:typecheck migrate:typecheck authority:typecheck bench:typecheck hub:typecheck   # clean
@@ -316,6 +317,95 @@ approved.
   state. It now remembers that it found none.
 - `files` named a next page after a page that ended with the last file, which
   cost one empty round trip. `query` did the same at its bounds.
+
+## Findings of the review bots
+
+Macroscope and CodeRabbit reviewed the first head of the pull request. Each
+finding was checked against the code before anything changed. Every fix below
+has a test, and every such test failed with its fix taken out: the first ten
+against the first head's source, the rest with a script that reverted one fix at
+a time (13 of 13 caught).
+
+Macroscope opened ten threads, all real:
+
+- **A patch sent again could answer newer content.** For a file its edits left
+  as it was, the retry answered what the file holds now. A journal entry now
+  records the paths it left unchanged with what they held, and a retry is
+  answered from the entry alone. The test patches two files, changes one of them
+  with a later write, sends the patch again and gets the first answer.
+- **A patch dropped a byte order mark.** It is kept now.
+- **A replacement of every match built its result before its size was checked.**
+  It is sized first. One MiB of `a`, each replaced by 4,096 characters, is
+  refused as `too_large` and builds nothing.
+- **A `share` sent again answered before it wrote its index entries**, so a
+  member whose entry had failed to write never saw the workspace in `list`. The
+  retry writes them. The test fails the entry's write, sends the change again
+  and finds the workspace in the member's list.
+- **`share` refused a member with `except: []`.** It means no exclusions.
+- **`query` could open more than the 8 MiB a page opens.** A page now ends
+  before a file that does not fit what is left, and a file larger than a whole
+  page is named under `skipped` and not decrypted. The test searches a workspace
+  with a 9 MiB file and counts one plaintext read, of the small file.
+- **`readFile` answered `null` for a file deleted between two slices.** It now
+  refuses with `stale_write`.
+- **A client given a new credential in the middle of a patch** signed its two
+  proofs with different ones. A call keeps the credential it started with.
+- **`bench workspaces --size 1` failed minutes in.** It is refused before
+  anything is published. A run whose patches came back to a file they had
+  patched failed too. Each patch now follows what the last one wrote, so any
+  number of repeats runs.
+
+CodeRabbit opened sixteen. Four repeated the above. Eight more were real:
+
+- **A cursor could name a path the caller may not read.** `files` and `query`
+  stop after looking at 20,000 paths, and the cursor was the last path looked
+  at, whoever may read it. A cursor is now a path the caller reads or a place in
+  the base (`{ position }`). The tests run a service whose pages look at three
+  paths, with a member who reads one folder: no page names a path outside it,
+  and the pages together list every file in it.
+- **`changes` looked at every changed path** for a caller who reads few of them.
+  It stops at the same bound with the same kind of cursor.
+- **A call with no request digest was accepted by `callWorkspace`.** Its proof
+  named only a scope and paths. The digest is required now, and a call without
+  one is refused before its proof is spent. Both HTTP paths, the handler and
+  ThadHub, always passed one.
+- **At the storage limit, a write that had committed could not get its answer
+  when sent again.** The host's storage check now runs when a call is about to
+  store something new, after the retry lookup. In ThadHub's test a write and a
+  create that committed before the limit were sent again at the limit and got
+  their answers, while a new write got `403 storage_limit`.
+- **A late index delete could hide a workspace from a member.** One process
+  removes a member and, before its index delete lands, another adds the member
+  again. A change that deleted entries now reads the membership once more and
+  puts back the entry of anyone who is a member. The test holds the delete back
+  between two services over one backend.
+- **A caller that changed its byte array during a write** could store other
+  bytes under the content id of the first ones. The service copies the bytes it
+  is given.
+- **The README did not say that the client keeps the retry ids it makes to
+  itself.** It now says to pass your own for any request you may send again.
+- The bench finding above.
+
+Three were left as they are, each for a reason section 14 of the design records,
+and one was answered in the docs:
+
+- The 8 MiB a patch opens is counted for one attempt, not across the attempts of
+  a call that lost a race. Counting across them would refuse a patch as
+  `too_large` because another writer got there first.
+- `list` and the overview read a key's whole index before they cut a page. The
+  backend interface lists a prefix whole, so a bounded read needs a change to
+  `@thaddeus.run/persist`.
+- A process that has not seen a workspace reads its whole journal, also for one
+  row of the overview. A checkpoint is THA-153.
+- An admin with no read grant on a repository gets 404 from
+  `GET /api/workspaces/:org/:repo`. That is kept: the tenant object answers
+  nothing without an authorization from the authority. The docs now say so. This
+  is read from `openRepo`, not run.
+
+The cost numbers above were recorded at `99d7a68`. A 1,000-file run on the file
+backend at this head gave the same reads, writes, listings and bytes for 12 of
+the 13 calls. `write 3 files` averaged 14.3 backend reads against 14.2, with the
+same bytes.
 
 ## Not run
 

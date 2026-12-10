@@ -136,6 +136,9 @@ JournalEntry {
   previous    id of entry seq - 1, or null
   kind        'write' | 'patch'
   changes     [{ path, before, after }]   content ids, sorted by path
+  unchanged   [{ path, contentId }]       paths the request named that already
+                                          held what it asked for; left out
+                                          when there are none
   retry       { id, digest of the request }
   actor       { principal, subject, kind, credential }
   at          the service's clock
@@ -162,6 +165,10 @@ A transaction is all or nothing, because nothing refers to its content before
 step 6. A process that dies before step 6 leaves the workspace as it was, plus
 sealed files nothing points at, which THA-157 collects. A process that dies
 after step 6 has committed, and the retry answers from the entry.
+
+`changes` and `unchanged` together say what every path of the request held once
+the entry committed. A retry is answered from them alone, so its answer is the
+first answer whatever was written since.
 
 A transaction that changes nothing still commits an entry with no changes.
 Without it, a retry could not tell "already done" from "never happened", and a
@@ -234,6 +241,15 @@ credential, so an auditor can find it.
 
 Only the owner changes membership. A member who tries gets `not_owner`.
 
+`list` finds a key's workspaces through one index entry for each. A change
+writes the entries of its members after it commits and deletes those of the keys
+it left out. A listing checks every entry against the membership, so an entry
+that outlived its member shows nothing. The other direction is the one that must
+not happen: a member with no entry. So a retry of a change writes its entries
+again, and a change that deleted entries reads the membership once more
+afterwards and puts back the entry of anyone another process has made a member
+again meanwhile.
+
 The owner is the key, not the member behind it. An agent keeps its key for the
 life of its workspace and renews its session under that key. If the key is lost,
 nobody reaches the workspace, and THA-156 owns what happens to it then.
@@ -249,7 +265,7 @@ Each call needs one scope, and each has a bound it cannot pass.
 | `list`    | `read`            | The workspaces the caller's key owns or is a member of | 100 a page                                             |
 | `get`     | `read`            | One workspace: base, sequence, changed paths, access   |                                                        |
 | `files`   | `read`            | The files in path order, with an optional prefix       | 1,000 a page, 20,000 paths looked at                   |
-| `changes` | `read`            | The paths that differ from the base                    | 1,000 a page                                           |
+| `changes` | `read`            | The paths that differ from the base                    | 1,000 a page, 20,000 paths looked at                   |
 | `read`    | `read`            | Files, whole or in slices                              | 200 files, 8 MiB answered                              |
 | `write`   | `edit`            | File edits with exact bytes, as one transaction        | 200 edits, 8 MiB carried                               |
 | `patch`   | `edit` and `read` | Text edits the service applies, as one transaction     | 50 files, 200 edits a file, 8 MiB opened, 8 MiB a file |
@@ -258,8 +274,18 @@ Each call needs one scope, and each has a bound it cannot pass.
 | `share`   | `edit`            | Replaces who it is shared with                         | 64 members                                             |
 
 A call over a bound is refused as `too_large`, or answers a page and a cursor. A
-listing page may be short or empty and still name a next page, because it stops
-after looking at 20,000 paths whatever the caller may read of them.
+page of `files`, `changes` or `query` may be short or empty and still name a
+next page, because it stops after looking at 20,000 paths whatever the caller
+may read of them. A host can lower that number (`pageInspect`).
+
+A cursor never names a path the caller may not read. When a page ends at such a
+path, the cursor is the path's place in the base, `{ position }`: its number
+among the base's paths, which never changes and which only the service can turn
+back into a path. It tells the caller how many paths the base holds before that
+place and nothing else. A hidden path that only the workspace holds has no such
+number, so a page that would end there goes on to the next path that has a place
+or that the caller reads. That run is no longer than the workspace's own list of
+changed paths.
 
 `read` answers at most 8 MiB. A file is cut where the budget runs out and says
 its whole size, and files after it come back `deferred`. The client's `readFile`
@@ -272,11 +298,17 @@ result. Any edit that fails refuses the whole transaction with `patch_failed`
 and says which edit of which file, and why: `no_match`, `ambiguous`, `binary` or
 `missing`. A patch needs two scopes, because the service reads with `read` and
 seals with `edit`. So the request carries a second proof for `read` over the
-same paths, as the migration's `patches` step does.
+same paths, as the migration's `patches` step does. A file is edited as the text
+its bytes decode to, and a byte order mark at its start is kept. A replacement
+of every match is sized before it is built, so a short text replaced many times
+by a long one is refused as `too_large` without the service building the result.
 
 `query` matches text as it stands. It takes no pattern syntax, because a pattern
 a caller chooses can make one request cost without bound on a shared service. It
-skips binary files.
+skips binary files. A page opens at most 8 MiB: it ends before a file that does
+not fit what is left of that budget, and the next page starts with that file. A
+file that holds more than a whole page opens is not decrypted. The answer names
+it under `skipped`, and the caller reads it in slices to search it.
 
 A file edit writes or deletes. A move is a read, a write and a delete for now,
 because the seal binds content to its path, so moving a file means sealing it
@@ -357,14 +389,21 @@ credential covers. The action also carries a digest of the method, the path and
 the body. So a proof fits one request. A changed body, another workspace's path
 or a second send is refused.
 
+A host with its own transport hands calls to `callWorkspace` and must pass that
+digest, worked out from what it received. A call with none is refused as
+`malformed` before its proof is spent. Without a digest the action names only a
+scope and paths, so a proof for a write to one workspace would also pass for
+other content, or for another workspace of the same key, at the same paths.
+
 These are the bytes ThadHub's migration steps already sign
 (`thaddeus.hub.request.v1`), so one signing scheme serves both.
 
 `WorkspaceClient` is the SDK. Each method is one signed request, and a refusal
 is thrown as a `WorkspaceRefusal` with the code, the status and the details.
 Calls that change something take a retry id, and the client makes one when it is
-given none. To retry after a lost answer, a caller sends the same call with the
-same id.
+given none. It does not hand that id back, so a caller that may have to send a
+request again makes the id itself and passes it. To retry after a lost answer,
+it sends the same call with the same id.
 
 ## 10. Several processes
 
@@ -426,11 +465,16 @@ charged to the user behind the member key that opened its session.
 - The calls that store something (`create`, `write`, `patch`, `share`) are
   refused at the organization's storage limit, by the tenant object, after it
   has authorized the request. A caller without a credential learns nothing of
-  the limit. Reads go on at the limit.
+  the limit. Reads go on at the limit. So does a request sent again: it is
+  answered from what it committed and stores nothing new, so a write that
+  committed just under the limit still gets its answer.
 - `GET /api/workspaces/:org/:repo` answers every workspace of a repository to
-  the organization's admins: its name, base version, owner key, sequence,
-  changed-path count and how many keys it is shared with. It names no path and
-  holds no content. Anyone else gets the shared 404.
+  the organization's admins who hold a read grant on it: its name, base version,
+  owner key, sequence, changed-path count and how many keys it is shared with.
+  It names no path and holds no content. Anyone else gets the shared 404, as on
+  the repository's own pages. The tenant object answers nothing without an
+  authorization from the authority, and being an admin is a fact of ThadHub's
+  database, not a grant. Grants are set on the members page.
 
 That JSON is how ThadHub shows workspace state today. A page for it is THA-154,
 and it needs a design first.
@@ -519,5 +563,14 @@ should check these first:
 - One hot shared workspace written from many processes can answer `conflict`
   (section 10). ThadHub runs one tenant object per organization, so it never
   does there.
+- A process that has not seen a workspace reads its whole journal before it
+  answers anything about its files (section 10), also for one row of a host's
+  overview. Nothing checkpoints a journal yet (THA-153).
+- `list` and a host's overview read all of a key's index entries before they cut
+  a page, because a backend lists a prefix whole. A page still opens at most 100
+  workspaces.
+- The 8 MiB a patch opens is counted for one attempt. A patch that starts over
+  because another process committed first opens again only the files that commit
+  changed, one at a time.
 - `FileBackend` orders a workspace's writes between processes, but the
   authority's nonce store does not, so run one process per directory.

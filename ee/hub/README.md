@@ -321,7 +321,8 @@ const client = new WorkspaceClient({
   `none`. `create`, `write`, `patch` and `share` are refused with 403
   `storage_limit` at the organization's storage limit, once the tenant object
   has authorized them, so a caller without a credential learns nothing of the
-  limit. Reads go on at the limit.
+  limit. Reads go on at the limit, and so does a request sent again with its
+  retry id: it is answered from what it committed and stores nothing new.
 - **Bounds.** A request body is at most about 11.7 MiB, a write carries and a
   read answers at most 8 MiB of file bytes, and a file over 8 MiB is read in
   slices and cannot be replaced.
@@ -331,8 +332,11 @@ answers an organization's admins every workspace of a repository as JSON: its id
 and name, the version it was opened on, its owner key and the member key behind
 it, when it was made and last written, its sequence, how many paths it changed
 and how many keys it is shared with, 100 a page with `?after=<id>`. It names no
-path and holds no content. A member who is not an admin gets the shared 404.
-There is no workspace page yet.
+path and holds no content. A member who is not an admin gets the shared 404. So
+does an admin with no read grant on the repository, as on the repository's own
+pages: the tenant object answers nothing without an authorization from the
+authority, and grants are set on the members page. There is no workspace page
+yet.
 
 ## Usage and limits
 

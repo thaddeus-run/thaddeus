@@ -108,6 +108,14 @@ export interface JournalEntry {
   // The paths whose content changed, sorted. A transaction that changed
   // nothing still commits, so its retry is answered from the journal.
   readonly changes: readonly PathChange[];
+  // The paths the request named that already held what it asked for, with
+  // what they held, sorted. Left out when there are none. With `changes` it
+  // says what every path of the request held once the entry committed, so
+  // a retry is answered from the entry alone, whatever came after.
+  readonly unchanged?: readonly {
+    readonly path: string;
+    readonly contentId: string | null;
+  }[];
   readonly retry: RetryMark;
   // Recorded by the service for the credential that sent the request. It is
   // never that actor's signature (ADR 0006).
@@ -211,6 +219,7 @@ export function entryId(entry: Omit<JournalEntry, 'id'>): string {
       entry.previous,
       entry.kind,
       entry.changes.map((c) => [c.path, c.before, c.after]),
+      (entry.unchanged ?? []).map((u) => [u.path, u.contentId]),
       [entry.retry.id, entry.retry.digest],
       [
         entry.actor.principal,

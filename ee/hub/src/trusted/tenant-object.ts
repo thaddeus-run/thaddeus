@@ -801,10 +801,12 @@ export class TenantObject extends DurableObject<HubEnv> {
    * One call of the remote workspace API (`@thaddeus.run/workspace`), as
    * the Worker read it from a signed request. The authority checks the
    * credential and the proof against the action the call's input fixes, and
-   * the workspace service does the rest. A call that stores something is
-   * refused at `storageLimit`, as a storing migration step is (see #gate),
-   * once it is authorized, so a caller without a credential learns nothing
-   * about the organization's storage. The answer is the call's result as a
+   * the workspace service does the rest. A call that would store something
+   * new is refused at `storageLimit`, as a storing migration step is (see
+   * #gate), once it is authorized, so a caller without a credential learns
+   * nothing about the organization's storage. A request sent again is
+   * answered from what it committed, also at the limit: it stores nothing
+   * new. The answer is the call's result as a
    * store record, ready to send, and a refusal keeps its `details`.
    */
   async workspace(
@@ -820,8 +822,8 @@ export class TenantObject extends DurableObject<HubEnv> {
           authority,
           workspaces,
           now: () => Date.now() + this.#clockOffset,
-          authorized: async ({ stores }) => {
-            if (stores && storageLimit !== null) await this.#gate(storageLimit);
+          storing: async () => {
+            if (storageLimit !== null) await this.#gate(storageLimit);
           },
         },
         {

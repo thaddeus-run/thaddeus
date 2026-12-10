@@ -10,6 +10,7 @@ import {
   FILE_BYTES,
   type JournalEntry,
   journalKey,
+  type QueryCursor,
   workspacePrefix,
 } from '../src';
 import {
@@ -846,6 +847,116 @@ describe('patches', () => {
     expect(binary.details).toEqual({ path: 'image.bin', reason: 'binary' });
   });
 
+  test('a patch keeps a byte order mark it did not touch', async () => {
+    const ws = await open();
+    const marked = new Uint8Array([0xef, 0xbb, 0xbf, ...bytes('hello\n')]);
+    await s.workspaces.write(edit, ws.id, {
+      retry: retry(),
+      edits: [{ kind: 'write', path: 'bom.txt', bytes: marked }],
+    });
+    await patch(ws.id, [
+      { path: 'bom.txt', edits: [{ find: 'hello', replace: 'world' }] },
+    ]);
+    const { files } = await s.workspaces.read(read, ws.id, {
+      files: [{ path: 'bom.txt' }],
+    });
+    expect([...(files[0]?.bytes ?? [])]).toEqual([
+      0xef,
+      0xbb,
+      0xbf,
+      ...bytes('world\n'),
+    ]);
+  });
+
+  test('a replacement of every match is sized before it is built', async () => {
+    const ws = await open();
+    await s.workspaces.write(edit, ws.id, {
+      retry: retry(),
+      edits: [
+        {
+          kind: 'write',
+          path: 'many.txt',
+          bytes: new Uint8Array(1024 * 1024).fill(97),
+        },
+      ],
+    });
+    // A million matches, each replaced by 4,096 characters: 4 GiB if built.
+    const grown = await refused(
+      patch(ws.id, [
+        {
+          path: 'many.txt',
+          edits: [{ find: 'a', replace: 'b'.repeat(4096), all: true }],
+        },
+      ]),
+      'too_large'
+    );
+    expect(grown.details).toEqual({ path: 'many.txt', limit: FILE_BYTES });
+    // One that stays within the bound goes through.
+    await patch(ws.id, [
+      {
+        path: 'many.txt',
+        edits: [{ find: 'a', replace: 'bb', all: true }],
+      },
+    ]);
+    const { files } = await s.workspaces.read(read, ws.id, {
+      files: [{ path: 'many.txt', length: 4 }],
+    });
+    expect(files[0]?.size).toBe(2 * 1024 * 1024);
+    expect(text(files[0]?.bytes)).toBe('bbbb');
+  });
+
+  test('a replacement of every match takes the replacement as it stands', async () => {
+    const ws = await open();
+    await s.workspaces.write(edit, ws.id, {
+      retry: retry(),
+      edits: [
+        { kind: 'write', path: 'cost.txt', bytes: bytes('a, a and a\n') },
+      ],
+    });
+    // `$&` and `$$` mean something to a replace pattern. Here they are text.
+    await patch(ws.id, [
+      { path: 'cost.txt', edits: [{ find: 'a', replace: '$& $$', all: true }] },
+    ]);
+    expect(await content(ws.id, 'cost.txt')).toBe(
+      '$& $$, $& $$ $& $$nd $& $$\n'
+    );
+  });
+
+  test('a patch sent again answers what its files held then, also one it left as it was', async () => {
+    const ws = await open();
+    const lib = id(HEAD_FILES['src/lib.rs']);
+    const input = {
+      retry: 'patch-again',
+      files: [
+        // Changes the file.
+        {
+          path: 'docs/guide.md',
+          edits: [{ find: 'two', replace: 'three' }],
+        },
+        // Replaces a text by itself, so the file stays as it is.
+        { path: 'src/lib.rs', edits: [{ find: 'run', replace: 'run' }] },
+      ],
+      read: { proof: { timestamp: 0, nonce: 'unused', signature: '' } },
+    };
+    const first = await s.workspaces.patch(edit, read, ws.id, input);
+    expect(first.changed.map((c) => c.path)).toEqual(['docs/guide.md']);
+    expect(first.files).toEqual([
+      { path: 'docs/guide.md', contentId: id('guide three\n') },
+      { path: 'src/lib.rs', contentId: lib },
+    ]);
+    const entry = decodeRecord(
+      (await s.backend.get(journalKey('acme', 'web', ws.id, 1))) as Uint8Array
+    ) as JournalEntry;
+    expect(entry.unchanged).toEqual([{ path: 'src/lib.rs', contentId: lib }]);
+    // A later write changes the file the patch left alone.
+    await s.workspaces.write(edit, ws.id, {
+      retry: retry(),
+      edits: [{ kind: 'write', path: 'src/lib.rs', bytes: bytes('later\n') }],
+    });
+    const again = await s.workspaces.patch(edit, read, ws.id, input);
+    expect(again).toEqual({ ...first, retried: true });
+  });
+
   test('a patch that expects other content is refused as stale', async () => {
     const ws = await open();
     const stale = await refused(
@@ -939,7 +1050,7 @@ describe('queries', () => {
       ],
     });
     const seen: string[] = [];
-    let after: { path: string; line?: number } | undefined;
+    let after: QueryCursor | undefined;
     let pages = 0;
     for (;;) {
       const page = await s.workspaces.query(read, ws.id, {

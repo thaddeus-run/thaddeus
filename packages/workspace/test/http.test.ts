@@ -552,6 +552,53 @@ describe('sessions', () => {
     );
   });
 
+  test('a call keeps the credential it started with when the client is given a new one meanwhile', async () => {
+    const one = await agent(alice);
+    const ws = await one.client.create();
+    // A second credential for the same key, as a renewed session gives.
+    const renewed = await openSession({
+      url,
+      tenant: 'acme',
+      service: s.authority.did,
+      principal: alice,
+      subject: one.key.did,
+      grants: [{ repo: 'web', scopes: ['read', 'edit'], paths: ['**'] }],
+    });
+    // A patch hashes twice before it signs its request: once for its read
+    // proof and once for the request. The new credential arrives between
+    // the two, at the third digest.
+    const digest = crypto.subtle.digest.bind(crypto.subtle);
+    let digests = 0;
+    crypto.subtle.digest = ((...args: Parameters<typeof digest>) => {
+      digests += 1;
+      if (digests === 3) one.client.renew(renewed.token);
+      return digest(...args);
+    }) as typeof crypto.subtle.digest;
+    try {
+      const patched = await one.client.patch(ws.id, [
+        { path: 'docs/guide.md', edits: [{ find: 'two', replace: 'three' }] },
+      ]);
+      expect(patched.seq).toBe(1);
+    } finally {
+      crypto.subtle.digest = digest;
+    }
+    expect(digests).toBeGreaterThanOrEqual(4);
+    // The next call uses the new credential.
+    const credentialOf = async (token: string): Promise<string> =>
+      (
+        await new WorkspaceClient({
+          url,
+          tenant: 'acme',
+          repo: 'web',
+          key: one.key,
+          token,
+        }).session()
+      ).credential;
+    const now = (await one.client.session()).credential;
+    expect(now).toBe(await credentialOf(renewed.token));
+    expect(now).not.toBe(await credentialOf(one.session.token));
+  });
+
   test('the same write sent again after a lost answer commits once', async () => {
     const one = await agent(alice);
     const ws = await one.client.create();

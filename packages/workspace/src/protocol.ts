@@ -124,16 +124,33 @@ export interface ListInput extends Covered {
 
 export type GetInput = Covered;
 
+/**
+ * A place in the base, as a cursor names it when a page ended at a path the
+ * caller may not read: the number of that path among the base's paths. Only
+ * the service can turn it into a path, so a cursor never names a path its
+ * answer left out.
+ */
+export interface PositionCursor {
+  readonly position: number;
+}
+
+/**
+ * Where a page of `files` or `changes` starts: after this path, or after
+ * this place in the base. A caller passes back the `next` it was answered.
+ */
+export type PageCursor = string | PositionCursor;
+
 export interface FilesInput extends Covered {
   // Only paths that start with this.
   readonly prefix?: string;
-  // The last path of the page before.
-  readonly after?: string;
+  // The `next` of the page before.
+  readonly after?: PageCursor;
   readonly limit?: number;
 }
 
 export interface ChangesInput extends Covered {
-  readonly after?: string;
+  // The `next` of the page before.
+  readonly after?: PageCursor;
   readonly limit?: number;
 }
 
@@ -207,11 +224,13 @@ export interface PatchInput {
   readonly read: { readonly proof: Proof };
 }
 
-/** Where a query page starts: after this line of this path. */
-export interface QueryCursor {
-  readonly path: string;
-  readonly line?: number;
-}
+/**
+ * Where a query page starts: after this line of this path, after the whole
+ * path when it names no line, or after a place in the base.
+ */
+export type QueryCursor =
+  | { readonly path: string; readonly line?: number }
+  | PositionCursor;
 
 export interface QueryInput extends Covered {
   // Text to find, as it stands: no pattern syntax.
@@ -304,7 +323,7 @@ export interface FileEntry {
 export interface FilesResult {
   readonly seq: number;
   readonly entries: readonly FileEntry[];
-  readonly next: string | null;
+  readonly next: PageCursor | null;
 }
 
 export interface ChangesResult {
@@ -313,7 +332,7 @@ export interface ChangesResult {
   readonly changes: readonly PathChange[];
   // Changed paths on this page the caller may not read.
   readonly hidden: number;
-  readonly next: string | null;
+  readonly next: PageCursor | null;
 }
 
 /**
@@ -365,6 +384,9 @@ export interface QueryResult {
   readonly seq: number;
   readonly matches: readonly QueryMatch[];
   readonly scanned: { readonly files: number; readonly bytes: number };
+  // Files that were not searched because one holds more than a call opens.
+  // Left out when there are none.
+  readonly skipped?: readonly string[];
   // Where the next page starts, null when every file has been searched.
   readonly next: QueryCursor | null;
 }
@@ -558,15 +580,19 @@ function pathText(what: string, value: unknown): string {
   return value;
 }
 
+// A cursor of a listing: path text, or a place in the base.
+function pageCursor(value: unknown): PageCursor {
+  if (typeof value === 'string') return pathText('after', value);
+  return { position: whole('after.position', object('after', value).position) };
+}
+
 export function parseFiles(value: unknown): FilesInput {
   const input = object('the request', value);
   return {
     ...(input.prefix === undefined
       ? {}
       : { prefix: pathText('prefix', input.prefix) }),
-    ...(input.after === undefined
-      ? {}
-      : { after: pathText('after', input.after) }),
+    ...(input.after === undefined ? {} : { after: pageCursor(input.after) }),
     ...(input.limit === undefined
       ? {}
       : { limit: count('limit', input.limit, PAGE_ENTRIES) }),
@@ -577,9 +603,7 @@ export function parseFiles(value: unknown): FilesInput {
 export function parseChanges(value: unknown): ChangesInput {
   const input = object('the request', value);
   return {
-    ...(input.after === undefined
-      ? {}
-      : { after: pathText('after', input.after) }),
+    ...(input.after === undefined ? {} : { after: pageCursor(input.after) }),
     ...(input.limit === undefined
       ? {}
       : { limit: count('limit', input.limit, PAGE_ENTRIES) }),
@@ -735,12 +759,15 @@ export function parseQuery(value: unknown): QueryInput {
   let after: QueryCursor | undefined;
   if (input.after !== undefined) {
     const cursor = object('after', input.after);
-    after = {
-      path: pathText('after.path', cursor.path),
-      ...(cursor.line === undefined
-        ? {}
-        : { line: whole('after.line', cursor.line) }),
-    };
+    after =
+      cursor.position === undefined
+        ? {
+            path: pathText('after.path', cursor.path),
+            ...(cursor.line === undefined
+              ? {}
+              : { line: whole('after.line', cursor.line) }),
+          }
+        : { position: whole('after.position', cursor.position) };
   }
   if (input.ignoreCase !== undefined && typeof input.ignoreCase !== 'boolean') {
     malformed('ignoreCase must be true or false');
@@ -785,8 +812,10 @@ export function canonicalMembers(value: unknown): WorkspaceMember[] {
       malformed('a member holds read, edit or both');
     }
     const paths = patterns('a member’s paths', member.paths);
+    // An empty `except` leaves nothing out, the same as none.
     const except =
-      member.except === undefined
+      member.except === undefined ||
+      (Array.isArray(member.except) && member.except.length === 0)
         ? []
         : patterns('a member’s except', member.except);
     if (except.includes('**')) malformed('except cannot leave out **');

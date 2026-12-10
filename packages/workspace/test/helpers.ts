@@ -70,6 +70,9 @@ export async function service(
     clock?: Clock;
     identity?: Identity;
     rootBytes?: Uint8Array;
+    // How many paths one listing page looks at, to reach that bound with a
+    // repository of a few files.
+    pageInspect?: number;
   } = {}
 ): Promise<Service> {
   const clock = options.clock ?? new Clock();
@@ -99,6 +102,9 @@ export async function service(
     backend,
     served: servedBy(migrator),
     now: clock.now,
+    ...(options.pageInspect === undefined
+      ? {}
+      : { pageInspect: options.pageInspect }),
   });
   return {
     clock,
@@ -110,7 +116,15 @@ export async function service(
     migrator,
     workspaces,
     reopen: (over) =>
-      service({ backend: over ?? backend, clock, identity, rootBytes }),
+      service({
+        backend: over ?? backend,
+        clock,
+        identity,
+        rootBytes,
+        ...(options.pageInspect === undefined
+          ? {}
+          : { pageInspect: options.pageInspect }),
+      }),
   };
 }
 

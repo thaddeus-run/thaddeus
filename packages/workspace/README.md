@@ -44,7 +44,9 @@ const client = new WorkspaceClient({
   token: session.token,
   covered: { paths: ['src/**'] },
 });
-const ws = await client.create({ name: 'fix-login' });
+// A retry id the agent keeps: the same create sent again, after a lost
+// answer, returns this workspace and opens no second one.
+const ws = await client.create({ name: 'fix-login', retry: 'fix-login-1' });
 const file = await client.readFile(ws.id, 'src/auth.ts');
 await client.patch(ws.id, [
   {
@@ -75,7 +77,15 @@ const found = await client.query(ws.id, { text: 'timeout' });
 
 `openSession` and `closeSession` issue and revoke the credential a session is.
 Every call has a bound, listed in `src/limits.ts`. A call over one is refused as
-`too_large` or answers a page with a cursor.
+`too_large` or answers a page with a cursor. A `query` page opens at most 8 MiB.
+A file that holds more than that is not searched, and the answer names it under
+`skipped`; read it in slices with `readFile` to search it yourself.
+
+`files`, `changes` and `query` answer `next`, where the next page starts, or
+`null` after the last one. Pass it back as `after` as it is. It is a path, or a
+place in the base (`{ position }`) when the page ended at a path the caller may
+not read, so a cursor never names such a path. A page can be empty and still
+name a next one.
 
 ## Version checks and sharing
 
@@ -110,10 +120,20 @@ Over HTTP it is `{ error, message, details }` with the status `statusOf` gives
 the code. The authority's codes pass through, so `expired` means open a new
 session and `revoked` means the session was closed.
 
-Calls that change something carry a retry id, which the client makes unless it
-is given one. Sent again with the same id after a lost answer, a request answers
-from the entry it committed and commits nothing twice. On `conflict`, send the
-same request again.
+Calls that change something carry a retry id. Sent again with the same id after
+a lost answer, a request answers from what it committed and commits nothing
+twice. The client makes an id for a call that is given none and does not hand it
+back, so such a call cannot be sent again: a second `create` without the id
+opens a second workspace. For every request you may have to repeat, make the id
+yourself, keep it and pass it as `retry`:
+
+```ts
+const retry = crypto.randomUUID();
+const send = () => client.write(ws.id, edits, { retry });
+const result = await send().catch(() => send());
+```
+
+On `conflict`, send the same request again with the same id.
 
 ## Hosting
 
@@ -148,6 +168,17 @@ journal forward before it decides.
 `Workspaces.overview` lists every workspace of a repository with where it stands
 and no path or content. It is for a host that has itself decided the caller may
 see them all, and the HTTP handler never calls it.
+
+A host with its own transport calls `callWorkspace`. Every call carries the
+`digest` its caller signed, which the transport works out again from what it
+received, as `requestDigest` does for an HTTP request. It must cover the call,
+the workspace and the whole input. A call with no digest is refused, because its
+proof would pass for another workspace or other content at the same paths.
+
+A host that limits storage passes `storing`, which runs when a `create`,
+`write`, `patch` or `share` is about to store something new. A request sent
+again is answered from what it committed without that check, so a write that
+committed just under the limit still gets its answer.
 
 Not built here: checkpoints and autosave (THA-153), moving a workspace to a
 newer base (THA-11), discarding one (THA-156), and the CLI and MCP packaging

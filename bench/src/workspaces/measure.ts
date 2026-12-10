@@ -152,15 +152,49 @@ export function fileText(i: number, size: number): string {
   return (head + filler.repeat(Math.ceil(size / filler.length))).slice(0, size);
 }
 
+/** The file the `i`th patch call edits, of `files`. */
+export const patchedFile = (i: number, files: number): number =>
+  (i * 11 + 3) % files;
+
+/**
+ * The edit a patch call makes to file `file`: it adds 1 to the number on
+ * the file's first line. `done` is how many patch calls edited that file
+ * before, so a run that comes back to a file finds the line as its last
+ * patch left it.
+ */
+export function patchEdit(
+  file: number,
+  done: number
+): { find: string; replace: string } {
+  const now = `= ${file}${' + 1'.repeat(done)}`;
+  return { find: `${now};`, replace: `${now} + 1;` };
+}
+
+/** The fewest bytes a file needs to hold the line a patch call edits. */
+export const MIN_FILE_BYTES = 64;
+
+/**
+ * Why the patch calls cannot run on files of `size` bytes, or null when
+ * they can. Checked before a repository is published and migrated, so a run
+ * that cannot finish refuses at once and not minutes in.
+ */
+export function unusableSize(size: number): string | null {
+  return size < MIN_FILE_BYTES
+    ? `a file takes at least ${MIN_FILE_BYTES} bytes, so every file holds the line a patch call edits`
+    : null;
+}
+
 const pathOf = (i: number): string =>
   `src/d${String(Math.floor(i / 100)).padStart(4, '0')}/f${String(i).padStart(6, '0')}.ts`;
 
 export async function measureWorkspaces(
   options: WorkspaceMeasureOptions
 ): Promise<WorkspaceMeasureResult> {
+  const { log, files, size } = options;
+  const unusable = unusableSize(size);
+  if (unusable !== null) throw new Error(unusable);
   await ready();
   const startedAt = new Date().toISOString();
-  const { log, files, size } = options;
   const counted = new Counted(options.origin);
   const encoder = new TextEncoder();
 
@@ -484,19 +518,19 @@ export async function measureWorkspaces(
     await measure('read 1 changed file', 'warm', repeats, (i) =>
       agent.read(ws.id, [`new/w${i}.ts`])
     );
-    await measure('patch 1 line', 'warm', repeats, (i) =>
-      agent.patch(ws.id, [
+    // How many patch calls have edited each file so far.
+    const patched = new Map<number, number>();
+    await measure('patch 1 line', 'warm', repeats, (i) => {
+      const file = patchedFile(i, files);
+      const done = patched.get(file) ?? 0;
+      patched.set(file, done + 1);
+      return agent.patch(ws.id, [
         {
-          path: pathOf((i * 11 + 3) % files),
-          edits: [
-            {
-              find: `= ${(i * 11 + 3) % files};`,
-              replace: `= ${(i * 11 + 3) % files} + 1;`,
-            },
-          ],
+          path: pathOf(file),
+          edits: [patchEdit(file, done)],
         },
-      ])
-    );
+      ]);
+    });
     await measure('files page of 100', 'warm', repeats, () =>
       agent.files(ws.id, { limit: 100 })
     );

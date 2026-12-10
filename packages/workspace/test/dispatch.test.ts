@@ -1,15 +1,19 @@
 import { AuthorityError, proveAction } from '@thaddeus.run/authority';
 import { Identity } from '@thaddeus.run/identity';
+import { address, encodeRecord } from '@thaddeus.run/store';
 import { beforeAll, describe, expect, test } from 'bun:test';
 
 import {
   actionFor,
   callWorkspace,
   parseInput,
+  type PatchInput,
+  readActionFor,
   type WorkspaceCall,
   WorkspaceError,
   type WorkspaceOp,
   type WorkspaceStatus,
+  type WriteResult,
 } from '../src';
 import {
   bytes,
@@ -40,18 +44,31 @@ beforeAll(async () => {
   bob = await holder(s, b);
 });
 
-// One call signed by `who`, as a transport without a request digest would
-// hand it over.
+// What this test's transport signs a call under and works out again from
+// what it received: a digest of the call, its workspace and its whole input.
+const digestOf = (
+  op: WorkspaceOp,
+  input: Record<string, unknown>,
+  workspace?: string
+): string => address(encodeRecord({ op, workspace: workspace ?? null, input }));
+
+// The digest a patch's second proof is bound by: the same call, no input.
+const readDigestOf = (workspace: string): string =>
+  address(encodeRecord({ op: 'patch', workspace, input: null }));
+
+// One call signed by `who`, as a host's own transport hands it over.
 function signed(
   who: Holder,
   op: WorkspaceOp,
   input: Record<string, unknown>,
   workspace?: string
 ): WorkspaceCall {
+  const digest = digestOf(op, input, workspace);
   const action = actionFor(
     op,
     { tenant: 'acme', repo: 'web' },
-    parseInput(op, input)
+    parseInput(op, input),
+    digest
   );
   return {
     op,
@@ -61,24 +78,47 @@ function signed(
     input,
     token: who.token,
     proof: proveAction(who.who, who.token, action, { now: s.clock.now() }),
+    digest,
   };
 }
 
-describe('a host’s check once a call is authorized', () => {
-  test('it runs after the credential is accepted, knows whether the call stores, and can refuse it', async () => {
-    const seen: { op: string; stores: boolean; subject: string }[] = [];
+// A patch signed by `who`: its request, and inside it the read proof.
+function signedPatch(
+  who: Holder,
+  workspace: string,
+  retry: string,
+  files: { path: string; edits: { find: string; replace: string }[] }[]
+): WorkspaceCall {
+  const readDigest = readDigestOf(workspace);
+  const read = proveAction(
+    who.who,
+    who.token,
+    readActionFor(
+      { tenant: 'acme', repo: 'web' },
+      { files } as unknown as PatchInput,
+      readDigest
+    ),
+    { now: s.clock.now() }
+  );
+  return {
+    ...signed(who, 'patch', { retry, files, read: { proof: read } }, workspace),
+    readDigest,
+  };
+}
+
+describe('a host’s check before a call stores something new', () => {
+  test('it runs for a new create, write, patch and share once the caller is authorized, and can refuse them', async () => {
+    const seen: { op: string; subject: string }[] = [];
     let full = false;
     const host = {
       authority: s.authority,
       workspaces: s.workspaces,
-      authorized: (
-        call: { op: WorkspaceOp; stores: boolean },
+      storing: (
+        call: { op: WorkspaceOp },
         authorization: { subject: string }
       ) => {
         seen.push({ ...call, subject: authorization.subject });
-        if (full && call.stores) {
-          throw new WorkspaceError('too_large', 'the host is full');
-        }
+        if (full) throw new WorkspaceError('too_large', 'the host is full');
       },
     };
     const ws = (await callWorkspace(
@@ -86,25 +126,93 @@ describe('a host’s check once a call is authorized', () => {
       signed(alice, 'create', { retry: 'ws' })
     )) as WorkspaceStatus;
     await callWorkspace(host, signed(alice, 'get', {}, ws.id));
-    expect(seen).toEqual([
-      { op: 'create', stores: true, subject: alice.who.did },
-      { op: 'get', stores: false, subject: alice.who.did },
-    ]);
-    full = true;
     const write = {
       retry: 'w',
       edits: [{ kind: 'write', path: 'a.txt', bytes: bytes('a') }],
     };
+    const wrote = (await callWorkspace(
+      host,
+      signed(alice, 'write', write, ws.id)
+    )) as WriteResult;
+    const patch = [
+      { path: 'docs/guide.md', edits: [{ find: 'two', replace: 'three' }] },
+    ];
+    const patched = (await callWorkspace(
+      host,
+      signedPatch(alice, ws.id, 'p', patch)
+    )) as WriteResult;
+    const share = {
+      expectedVersion: 0,
+      members: [{ did: bob.who.did, scopes: ['read'], paths: ['**'] }],
+    };
+    await callWorkspace(host, signed(alice, 'share', share, ws.id));
+    // Each storing call was checked once, and the read was not.
+    expect(seen).toEqual(
+      ['create', 'write', 'patch', 'share'].map((op) => ({
+        op,
+        subject: alice.who.did,
+      }))
+    );
+
+    full = true;
     await refused(
-      callWorkspace(host, signed(alice, 'write', write, ws.id)),
+      callWorkspace(host, signed(alice, 'create', { retry: 'other' })),
       'too_large'
     );
-    // Reading goes on, and nothing of the refused write was stored.
+    await refused(
+      callWorkspace(
+        host,
+        signed(
+          alice,
+          'write',
+          {
+            retry: 'w2',
+            edits: [
+              {
+                kind: 'write',
+                path: 'b.txt',
+                bytes: bytes('b'),
+                expect: null,
+              },
+            ],
+          },
+          ws.id
+        )
+      ),
+      'too_large'
+    );
+    await refused(
+      callWorkspace(
+        host,
+        signedPatch(alice, ws.id, 'p2', [
+          {
+            path: 'docs/guide.md',
+            edits: [{ find: 'three', replace: 'four' }],
+          },
+        ])
+      ),
+      'too_large'
+    );
+    await refused(
+      callWorkspace(
+        host,
+        signed(alice, 'share', { expectedVersion: 1, members: [] }, ws.id)
+      ),
+      'too_large'
+    );
+    // Reading goes on, and nothing of the refused calls was stored.
     const status = (await callWorkspace(
       host,
       signed(alice, 'get', {}, ws.id)
     )) as WorkspaceStatus;
-    expect(status).toMatchObject({ seq: 0, changed: 0 });
+    expect(status).toMatchObject({ seq: 2, changed: 2, shared: true });
+    expect(
+      (
+        (await callWorkspace(host, signed(alice, 'list', {}))) as {
+          workspaces: { id: string }[];
+        }
+      ).workspaces.map((w) => w.id)
+    ).toEqual([ws.id]);
     // A caller whose proof does not hold never reaches the host's check.
     const before = seen.length;
     const forged = signed(alice, 'write', write, ws.id);
@@ -116,13 +224,156 @@ describe('a host’s check once a call is authorized', () => {
           tenant: 'acme',
           repo: 'web',
           paths: ['a.txt'],
+          digest: forged.digest,
         }),
       }),
       'bad_proof'
     );
     expect(seen).toHaveLength(before);
+    // What the two accepted writes answered: one entry each.
+    expect([wrote.seq, patched.seq]).toEqual([1, 2]);
   });
 
+  test('a request sent again is answered from what it committed, also when the host refuses new storage', async () => {
+    const host = {
+      authority: s.authority,
+      workspaces: s.workspaces,
+      storing: (): void => {
+        if (full) throw new WorkspaceError('too_large', 'the host is full');
+      },
+    };
+    let full = false;
+    const create = { retry: 'again', name: 'kept' };
+    const ws = (await callWorkspace(
+      host,
+      signed(alice, 'create', create)
+    )) as WorkspaceStatus;
+    const write = {
+      retry: 'w',
+      edits: [{ kind: 'write', path: 'a.txt', bytes: bytes('a') }],
+    };
+    const wrote = (await callWorkspace(
+      host,
+      signed(alice, 'write', write, ws.id)
+    )) as WriteResult;
+    const patch = [
+      { path: 'docs/guide.md', edits: [{ find: 'two', replace: 'three' }] },
+    ];
+    const patched = (await callWorkspace(
+      host,
+      signedPatch(alice, ws.id, 'p', patch)
+    )) as WriteResult;
+    const share = {
+      expectedVersion: 0,
+      members: [{ did: bob.who.did, scopes: ['read'], paths: ['**'] }],
+    };
+    const shared = await callWorkspace(
+      host,
+      signed(alice, 'share', share, ws.id)
+    );
+
+    // The host is full now. Each request, sent again as after a lost
+    // answer, gets the answer it would have had.
+    full = true;
+    expect(
+      await callWorkspace(host, signed(alice, 'write', write, ws.id))
+    ).toEqual({ ...wrote, retried: true });
+    expect(
+      await callWorkspace(host, signedPatch(alice, ws.id, 'p', patch))
+    ).toEqual({ ...patched, retried: true });
+    expect(
+      await callWorkspace(host, signed(alice, 'share', share, ws.id))
+    ).toEqual(shared);
+    const again = (await callWorkspace(
+      host,
+      signed(alice, 'create', create)
+    )) as WorkspaceStatus;
+    expect(again).toMatchObject({ id: ws.id, name: 'kept', seq: 2 });
+    // A create that reuses the retry id for another request is told so.
+    await refused(
+      callWorkspace(
+        host,
+        signed(alice, 'create', { retry: 'again', name: 'other' })
+      ),
+      'retry_reused'
+    );
+  });
+});
+
+describe('what binds a proof to its request', () => {
+  test('a call with no digest is refused before its proof is spent', async () => {
+    const host = { authority: s.authority, workspaces: s.workspaces };
+    const call = signed(alice, 'create', { retry: 'bound' });
+    const { digest: _, ...unbound } = call;
+    await refused(
+      callWorkspace(host, unbound as unknown as WorkspaceCall),
+      'malformed'
+    );
+    await refused(callWorkspace(host, { ...call, digest: '' }), 'malformed');
+    // The proof was not spent: the same call with its digest goes through.
+    const ws = (await callWorkspace(host, call)) as WorkspaceStatus;
+    // A patch needs the digest of its second proof too.
+    const patch = signedPatch(alice, ws.id, 'p', [
+      { path: 'docs/guide.md', edits: [{ find: 'two', replace: 'three' }] },
+    ]);
+    const { readDigest: __, ...half } = patch;
+    await refused(callWorkspace(host, half), 'malformed');
+    expect(((await callWorkspace(host, patch)) as WriteResult).seq).toBe(1);
+  });
+
+  test('a proof signed for one request does not pass for another workspace or other content', async () => {
+    const host = { authority: s.authority, workspaces: s.workspaces };
+    const one = (await callWorkspace(
+      host,
+      signed(alice, 'create', { retry: 'one' })
+    )) as WorkspaceStatus;
+    const two = (await callWorkspace(
+      host,
+      signed(alice, 'create', { retry: 'two' })
+    )) as WorkspaceStatus;
+    const write = (text: string) => ({
+      retry: 'w',
+      edits: [{ kind: 'write', path: 'a.txt', bytes: bytes(text) }],
+    });
+    // Alice signs a write of `safe` to her first workspace. Whoever carries
+    // it swaps in her second workspace and other content, and the
+    // transport works the digest out from what it received.
+    const safe = signed(alice, 'write', write('safe'), one.id);
+    await refused(
+      callWorkspace(host, {
+        ...safe,
+        workspace: two.id,
+        input: write('evil'),
+        digest: digestOf('write', write('evil'), two.id),
+      }),
+      'bad_proof'
+    );
+    // Other content for the same workspace does not pass either.
+    const other = signed(alice, 'write', write('safe'), one.id);
+    await refused(
+      callWorkspace(host, {
+        ...other,
+        input: write('evil'),
+        digest: digestOf('write', write('evil'), one.id),
+      }),
+      'bad_proof'
+    );
+    // Neither workspace took a write.
+    for (const ws of [one, two]) {
+      expect(
+        (await callWorkspace(
+          host,
+          signed(alice, 'get', {}, ws.id)
+        )) as WorkspaceStatus
+      ).toMatchObject({ seq: 0, changed: 0 });
+    }
+    // The request as it was signed goes through.
+    const sent = signed(alice, 'write', write('safe'), one.id);
+    expect(((await callWorkspace(host, sent)) as WriteResult).seq).toBe(1);
+  });
+});
+
+describe('a call as a host hands it over', () => {
   test('the input is checked before the credential, and a call names a workspace only when it acts on one', async () => {
     const host = { authority: s.authority, workspaces: s.workspaces };
     const base = signed(alice, 'list', {});

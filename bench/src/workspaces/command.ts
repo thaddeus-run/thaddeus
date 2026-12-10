@@ -5,7 +5,11 @@ import { parseArgs } from 'node:util';
 
 import { WORK_ROOT } from '../fixtures/cache';
 import { type Host, UsageError } from '../record';
-import { measureWorkspaces, type WorkspaceMeasureResult } from './measure';
+import {
+  measureWorkspaces,
+  unusableSize,
+  type WorkspaceMeasureResult,
+} from './measure';
 
 // `bench workspaces`: the remote workspace measurement (THA-152). It writes
 // what each workspace call costs, at each repository size, to a JSON file.
@@ -61,6 +65,12 @@ export async function workspacesCommand(
     }
     return n;
   });
+  // Refused here, before a repository is published and migrated: a size
+  // the patch calls cannot run on.
+  const size = positive('size', values.size, 2048);
+  const repeats = positive('repeats', values.repeats, 30);
+  const unusable = unusableSize(size);
+  if (unusable !== null) throw new UsageError(`--size ${size}: ${unusable}`);
   mkdirSync(WORK_ROOT, { recursive: true });
   const work = mkdtempSync(join(WORK_ROOT, 'workspaces-'));
   const run = `workspaces-${Date.now().toString(36)}`;
@@ -96,8 +106,8 @@ export async function workspacesCommand(
       results.push(
         await measureWorkspaces({
           files,
-          size: positive('size', values.size, 2048),
-          repeats: positive('repeats', values.repeats, 30),
+          size,
+          repeats,
           coldRepeats: positive('cold-repeats', values['cold-repeats'], 5),
           origin,
           originName:

@@ -29,7 +29,7 @@ import {
   type WorkspaceOp,
   type WriteInput,
 } from './protocol';
-import type { Workspaces } from './workspaces';
+import type { StoringOptions, Workspaces } from './workspaces';
 
 // One workspace call as any transport hands it over: what was asked, and
 // the credential and proof it came with. An HTTP handler builds this from a
@@ -46,12 +46,15 @@ export interface WorkspaceCall {
   readonly input: unknown;
   readonly token: string;
   readonly proof: Proof;
-  // What binds the proof to one transport request, such as `requestDigest`
-  // of an HTTP request. A transport without one leaves it out, and the
-  // caller then signs the action without a digest.
-  readonly digest?: string;
+  // What binds the proof to this one request: a digest the caller signed,
+  // which the transport works out again from what it received, such as
+  // `requestDigest` of an HTTP request. It must cover the call, the
+  // workspace and the whole input. Without it a proof would name only a
+  // scope and paths, and would pass for another workspace or other content
+  // at the same paths, so a call that carries none is refused.
+  readonly digest: string;
   // For `patch`: what binds its second proof, the same request with an
-  // empty body.
+  // empty body. A patch that carries none is refused.
   readonly readDigest?: string;
 }
 
@@ -60,13 +63,15 @@ export interface WorkspaceService {
   readonly workspaces: Workspaces;
   readonly now?: () => number;
   /**
-   * Called once a call's credential and proof are accepted, before the
-   * service acts. `stores` says whether the call stores anything. A host
-   * puts the checks here whose answer only an authorized caller may learn,
-   * such as a storage limit; what it throws refuses the call.
+   * Called when a `create`, `write`, `patch` or `share` is about to store
+   * something new: after its credential and proof are accepted and its
+   * access is checked, and not for a request sent again that is answered
+   * from what it committed. A host puts its storage limit here, whose
+   * answer only an authorized caller may learn; what it throws refuses the
+   * call.
    */
-  readonly authorized?: (
-    call: { readonly op: WorkspaceOp; readonly stores: boolean },
+  readonly storing?: (
+    call: { readonly op: WorkspaceOp },
     authorization: Authorization
   ) => void | Promise<void>;
 }
@@ -101,6 +106,15 @@ export async function callWorkspace(
         : `${op} names no workspace`
     );
   }
+  // A proof with no digest is bound to no request (see WorkspaceCall).
+  const bound = (digest: unknown): digest is string =>
+    typeof digest === 'string' && digest.length > 0;
+  if (!bound(call.digest) || (op === 'patch' && !bound(call.readDigest))) {
+    throw new WorkspaceError(
+      'malformed',
+      'a workspace call carries the digest that binds its proof to the request'
+    );
+  }
   const id = call.workspace ?? '';
   const target = { tenant: call.tenant, repo: call.repo };
   const authorization = await authority.authorize(
@@ -108,10 +122,11 @@ export async function callWorkspace(
     actionFor(op, target, input, call.digest),
     call.proof
   );
-  await service.authorized?.(
-    { op, stores: STORING_OPS.has(op) },
-    authorization
-  );
+  const { storing } = service;
+  const options: StoringOptions =
+    storing === undefined || !STORING_OPS.has(op)
+      ? {}
+      : { storing: () => storing({ op }, authorization) };
   switch (op) {
     case 'session': {
       const session = input as SessionInput;
@@ -132,7 +147,7 @@ export async function callWorkspace(
       return result;
     }
     case 'create':
-      return workspaces.create(authorization, input as CreateInput);
+      return workspaces.create(authorization, input as CreateInput, options);
     case 'list':
       return workspaces.list(authorization, input as ListInput);
     case 'get':
@@ -144,7 +159,7 @@ export async function callWorkspace(
     case 'read':
       return workspaces.read(authorization, id, input as ReadInput);
     case 'write':
-      return workspaces.write(authorization, id, input as WriteInput);
+      return workspaces.write(authorization, id, input as WriteInput, options);
     case 'patch': {
       const patch = input as PatchInput;
       // The second proof, from the same key for the same credential. Its
@@ -154,14 +169,14 @@ export async function callWorkspace(
         readActionFor(target, patch, call.readDigest),
         patch.read.proof
       );
-      return workspaces.patch(authorization, reader, id, patch);
+      return workspaces.patch(authorization, reader, id, patch, options);
     }
     case 'query':
       return workspaces.query(authorization, id, input as QueryInput);
     case 'members':
       return workspaces.members(authorization, id, input as MembersInput);
     case 'share':
-      return workspaces.share(authorization, id, input as ShareInput);
+      return workspaces.share(authorization, id, input as ShareInput, options);
   }
 }
 

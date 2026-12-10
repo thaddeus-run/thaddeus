@@ -369,6 +369,20 @@ describe('explicit sharing with scoped membership', () => {
     ).toBe(false);
   });
 
+  test('a member with an empty except list is taken as one with none', async () => {
+    const ws = await open(alice);
+    const shared = await s.workspaces.share(await alice.can('edit'), ws.id, {
+      expectedVersion: 0,
+      members: [
+        { did: bob.who.did, scopes: ['read'], paths: ['docs/**'], except: [] },
+      ],
+    });
+    expect(shared.members).toEqual([
+      { did: bob.who.did, scopes: ['read'], paths: ['docs/**'] },
+    ]);
+    expect(await content(bob, ws.id, 'docs/guide.md')).toBe('guide two\n');
+  });
+
   test('a membership list that is malformed is refused', async () => {
     const ws = await open(alice);
     const edit = await alice.can('edit');
