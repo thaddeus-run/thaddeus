@@ -83,3 +83,15 @@ tasks:
     options:
       cache: false
       runInCI: 'skip'
+
+  # Several trusted-service processes over one backend (THA-68): landings on
+  # one hot view, on views of their own and in two tenants, with gate changes,
+  # lost answers and a killed process. Pass flags after `--`, e.g.
+  # `CI= moonx bench:coordination -- --s3 s3://bench/runs/ --s3-endpoint http://127.0.0.1:9000`.
+  coordination:
+    command: 'bun src/cli.ts coordination'
+    deps:
+      - '^:build'
+    options:
+      cache: false
+      runInCI: 'skip'
