@@ -55,6 +55,7 @@ file was restored after each and checked against the original.
 | Repository and view in a veto's attempt id              | 1                 |
 | Checking a revocation log entry's tenant and sequence   | 1                 |
 | `clockSkewMs` under half the proof window               | 2                 |
+| Checking revocation log entries when an authority opens | 1                 |
 
 ## Across authorities over one backend
 
@@ -227,6 +228,12 @@ Sol).
   `not_yet_valid` with a short proof window.
 - Its checks found the sync coalescing, the logs, the locks, the restart loop's
   attempt guarantees and the callers sound.
+- **Round 2** approved, with every round 1 item resolved, and raised two nits.
+  Taken: opening an authority now checks each revocation log entry against its
+  key, as reading forward does, so a process that opens later cannot accept an
+  entry a running one refuses. Declined: in a rare race, a landing that waits on
+  I/O after its snapshot can be refused `vetoed` for a veto a policy change
+  lapsed meanwhile; the refusal is safe and a retry lands.
 
 ## Not run
 

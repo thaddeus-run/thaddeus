@@ -694,10 +694,21 @@ export class Authority {
     for (const key of await this.#backend.list(REVOCATION_PREFIX)) {
       const record = await this.#read<RevocationEntry>(key);
       if (record === undefined) continue;
-      this.#applyRevocation(record);
       const logged = REVOCATION_LOG_KEY.exec(
         key.slice(REVOCATION_PREFIX.length)
       );
+      // A log entry is checked against its key here as it is when read
+      // forward, so a process that opens later decides as a running one.
+      if (
+        logged !== null &&
+        (record.tenant !== logged[1] || record.seq !== Number(logged[2]))
+      ) {
+        throw new AuthorityError(
+          'invalid_claim',
+          `the revocation stored as ${key} is not that entry`
+        );
+      }
+      this.#applyRevocation(record);
       if (logged !== null) {
         const [, tenant = '', seq = '0'] = logged;
         const next = Number(seq) + 1;

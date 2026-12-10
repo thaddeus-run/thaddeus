@@ -697,6 +697,11 @@ describe('lost answers', () => {
       })
     );
     await refused(b.authority.refresh(TENANT), 'invalid_claim');
+    // A process that opens on that store refuses it the same way.
+    await refused(
+      Authority.open({ backend, signer: b.service, now: b.clock.now }),
+      'invalid_claim'
+    );
   });
 
   test('a redemption whose answer was lost cannot be redeemed again', async () => {
