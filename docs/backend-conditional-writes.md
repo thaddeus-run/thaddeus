@@ -18,14 +18,16 @@ Four backends implement it today:
 reserves the version each landing attempt lands at with `putIf`, so a retried
 attempt never lands twice; the
 [THA-67 design](superpowers/specs/2026-12-09-tha-67-shared-head-advancement-design.md)
-has the protocol. Moving the other callers is follow-up work: multi-node
-repository coordination (THA-68) and delegation budgets (THA-116). The S3
-backend (THA-16) passes the same suite, and [s3-backend.md](s3-backend.md) says
-what S3 adds. The SQLite backend (THA-17) must pass it too. THA-69 makes a
-second server on a store refuse to start unless both the server's own write
-ordering and the backend's domain are `shared`; the server's is `process` until
-THA-68, so today every second server is refused
-([node-guard.md](node-guard.md)).
+has the protocol. THA-68 puts the rest of the trusted service's mutable records,
+revocations and vetoes, in logs written with atomic creates, so several
+authority processes can share one `shared` backend
+([THA-68 design](superpowers/specs/2026-12-10-tha-68-multi-node-coordination-design.md)).
+Delegation budgets (THA-116) are next. The S3 backend (THA-16) passes the same
+suite, and [s3-backend.md](s3-backend.md) says what S3 adds. The SQLite backend
+(THA-17) must pass it too. THA-69 makes a second keyless server on a store
+refuse to start unless both the server's own write ordering and the backend's
+domain are `shared`; the server's is `process`, so every second server is
+refused ([node-guard.md](node-guard.md)).
 
 ## Why `put` is not enough
 
@@ -206,11 +208,11 @@ Other `Backend` methods (`get`, `put`, `delete`, `list`) do not use
 
 | Case                           | How it uses the contract                                                                                                                                                | Moved by           |
 | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
-| View re-points (`view/<name>`) | Read heads with their version, add the operation, `putIf` the new heads. The record names the operations, so a retry sees its own                                       | THA-68             |
+| View re-points (`view/<name>`) | Read heads with their version, add the operation, `putIf` the new heads. The record names the operations, so a retry sees its own                                       | not scheduled      |
 | Nonce consumption              | Keeps `consumeNonce`. It also cleans expired nonces and enforces capacity, which one-key compare-and-swap cannot do. `DurableBackend` is `shared` for it already        | none needed        |
 | Delegation meters and budgets  | One record per meter and period. Increment with `putIf`, and refuse before writing when the new count passes the budget                                                 | THA-116            |
 | Reveal claiming                | `putIf` with `{ absent: true }` on a claim key. The winner reveals, and every other claimant reads the claim                                                            | the caller's issue |
-| Safe repository creation       | `putIf` with `{ absent: true }` on the repository record. A second creator gets `conflict` and reads who won                                                            | THA-68             |
+| Safe repository creation       | `putIf` with `{ absent: true }` on the repository record. A second creator gets `conflict` and reads who won                                                            | not scheduled      |
 | Idempotent ingestion           | Content-addressed keys need no versions: `putIfAbsent`, then compare bytes on `false`, as `HeadStore` already does                                                      | none needed        |
 | Land and revoke                | Both update one record conditionally, such as the delegation that grants the land. Whichever `putIf` comes first wins, and the other reads the result and decides again | THA-83             |
 
@@ -218,11 +220,17 @@ The trusted service's landings (THA-67) do not need the first and last rows in
 that form. A service head chain is one immutable record per version, created
 with `putIfAbsent`, so creating the next version is itself the compare-and-swap,
 and each landing attempt's reservation is the record that `putIf` protects.
-Landing and revocation are ordered by the tenant lock of the one `Authority`
-instance that owns the tenant, as one ThadHub Durable Object does. Two
-instances, even in one process or over one backend, have separate locks and
-revocation caches, so they do not order each other's landings and revocations.
-Ordering them across instances is THA-83.
+Within one `Authority` instance the tenant lock orders landings with
+revocations, vetoes and policy changes, as one ThadHub Durable Object does.
+Since THA-68 every instance reads its tenant's revocation log and the view's
+veto log forward before it lands, and again just before it writes, so a
+revocation or veto that one instance acknowledged refuses the next landing on
+every other. A landing that had finished its last read can still commit after
+one, and its audit entry names the positions it read; the
+[THA-68 design](superpowers/specs/2026-12-10-tha-68-multi-node-coordination-design.md),
+section 4, says why no single-key write closes that without serializing every
+landing in a tenant. The keyless server's first and last rows above are not
+scheduled: it runs one process per store.
 
 ## Conformance suite
 

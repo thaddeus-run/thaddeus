@@ -47,8 +47,11 @@ service-managed key custody whose every plaintext access is audited, and
 service-signed history advancement that keeps actor signatures separate. The
 [design](superpowers/specs/2026-11-06-tha-150-trusted-service-authority-design.md)
 and [ADR 0006](adr/0006-the-service-records-actors-may-sign.md) hold the
-details. Revocation is single-node until
-[THA-83](https://linear.app/thaddeus-run/issue/THA-83).
+details. Since [THA-68](https://linear.app/thaddeus-run/issue/THA-68) a
+revocation one authority process acknowledges refuses the credential in every
+other process over the same backend from its next call.
+[THA-83](https://linear.app/thaddeus-run/issue/THA-83) owns the rest: sessions,
+workers and subscriptions.
 
 ThadHub (`ee/hub`) runs that authority in one Durable Object per organization.
 The people who operate ThadHub can read every repository in it and remain
@@ -102,12 +105,11 @@ storage backend. Per-node caches and counters live in process memory.
 [Backend conditional writes](backend-conditional-writes.md) defines the
 compare-and-swap contract
 ([THA-15](https://linear.app/thaddeus-run/issue/THA-15)), but `FileBackend`
-keeps it only within one process, and only the trusted service's landings use it
-so far, so this document makes no multi-node correctness claim. Since
+keeps it only within one process. The keyless server does not use it for its own
+records, so this document makes no multi-node claim for that server. Since
 [THA-69](https://linear.app/thaddeus-run/issue/THA-69), `thaddeus serve` finds
 other servers on its store through node records it rewrites every heartbeat, and
-refuses to start beside a running one. It keeps refusing until the server's own
-writes are conditional ([node-guard.md](node-guard.md)).
+refuses to start beside a running one ([node-guard.md](node-guard.md)).
 
 `Authority.land` ([THA-67](https://linear.app/thaddeus-run/issue/THA-67)) is the
 integration step as a library. An `integrate` credential lands an exact
@@ -118,7 +120,18 @@ landings over their paths, and a retried attempt never lands twice. The service
 signs each landing, and no owner signature is needed. The
 [design](superpowers/specs/2026-12-09-tha-67-shared-head-advancement-design.md)
 holds the protocol and its limits. No route calls it yet.
-[THA-68](https://linear.app/thaddeus-run/issue/THA-68) owns that work.
+
+[THA-68](https://linear.app/thaddeus-run/issue/THA-68) lets several
+trusted-service processes share one backend whose conditional writes are
+`shared`. Revocations and vetoes are logs written with atomic creates, like
+policy versions and head records, and every decision reads them forward first,
+so a change one process acknowledged is seen by the next decision in every
+process. Landings on different views no longer wait for each other. The
+[design](superpowers/specs/2026-12-10-tha-68-multi-node-coordination-design.md)
+defines when each mutation takes effect and is acknowledged, including saves,
+checkpoints and budget updates that THA-153 and THA-116 will build, and the
+[verification](tha-68-verification.md) records contention, faults and tail
+latency across processes.
 
 `@thaddeus.run/cache` ([THA-70](https://linear.app/thaddeus-run/issue/THA-70))
 lets one node fetch an immutable object once and serve it to every workspace. It

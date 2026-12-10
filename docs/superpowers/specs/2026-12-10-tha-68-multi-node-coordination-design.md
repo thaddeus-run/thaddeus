@@ -18,12 +18,12 @@ refused a member another process had just added, until it was restarted.
 THA-68 makes the backend the only thing that decides. Each process reads what it
 needs from storage at the moment it decides, and its caches only save reads.
 
-| Criterion                                                                                                                                  | Where                                                                                         |
-| ------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
-| Linearization and acknowledgment boundaries for save/checkpoint, upload, integration, credential revocation, reviewer veto, budget updates | Section 3, and the contract in [multi-node-coordination.md](../../multi-node-coordination.md) |
-| Caches are disposable; durable storage owns concurrency and idempotency                                                                    | Sections 1 and 2                                                                              |
-| Independent repositories and workspace streams are sharded, with no global repository lock                                                 | Section 5                                                                                     |
-| Hot-repository contention, stale reads, retries, separate tenants, process death and lost responses, with tail latency and retry rates     | Section 10 and the verification document                                                      |
+| Criterion                                                                                                                                  | Where                                    |
+| ------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------- |
+| Linearization and acknowledgment boundaries for save/checkpoint, upload, integration, credential revocation, reviewer veto, budget updates | Sections 3 and 4                         |
+| Caches are disposable; durable storage owns concurrency and idempotency                                                                    | Sections 1 and 2                         |
+| Independent repositories and workspace streams are sharded, with no global repository lock                                                 | Section 5                                |
+| Hot-repository contention, stale reads, retries, separate tenants, process death and lost responses, with tail latency and retry rates     | Section 10 and the verification document |
 
 ## Scope
 
@@ -43,6 +43,12 @@ redesign. The guard stays as it is, and those documents now say so.
 Save and checkpoint (THA-153) and budget accounting (THA-116) do not exist in
 core yet. Section 3 defines their boundaries so those issues build on the same
 rules; nothing here implements them.
+
+Several processes need a backend whose conditional writes are `shared`:
+`S3Backend`, or ThadHub's `DurableBackend`. On `FileBackend` the logs below hold
+between processes, because a create is a hard link, but a landing's attempt
+reservation (`putIf` against a version) and the replay nonce store do not. Run
+one process per `FileBackend` directory, as before.
 
 ## 1. Storage decides, caches remember
 
@@ -127,10 +133,10 @@ tenant.
 The authority keeps the gap as small as storage allows and says where it is:
 
 - A landing reads the tenant's logs and the view's veto log forward at its
-  start, checks everything, signs its record, then reads all three forward
-  again. If anything changed it starts over, up to eight times, then refuses
-  with `conflict`. Only two writes follow the last read: the attempt reservation
-  and the head record.
+  start, while it reads its reservation and the head, checks everything, signs
+  its record, then reads the three logs forward again. If anything changed it
+  starts over, up to eight times, then refuses with `conflict`. Only two writes
+  follow the last read: the attempt reservation and the head record.
 - Inside one process the gap does not exist. Revocations, policy changes and
   tenant creation take the tenant's lock exclusively; landings, advances,
   vetoes, withdrawals and redemptions take it shared. A view's landings,
@@ -143,9 +149,18 @@ The authority keeps the gap as small as storage allows and says where it is:
   version, the revocation sequence and the veto sequence it decided under, so an
   auditor can find it.
 
-Every other refusal holds without a gap. A credential revoked on one process is
+Every other refusal holds the same way. A credential revoked on one process is
 refused by `authorize`, `recheck`, key custody, evidence and tickets on every
-other process from its next call. Before THA-68 that took a restart.
+other process from its next call. Before THA-68 that took a restart. A call
+already past its read when the revocation is written finishes with what it read,
+and the next gate it reaches reads again. `authorize`, for one, reads the
+tenant's logs while it consumes the proof's nonce; an `Authorization` it returns
+across a revocation is refused by the next `land`, custody call or migrator
+step.
+
+The extra reads cost one round trip per landing. With every backend call taking
+2 ms and no contention, a landing took 13.2 ms at p50 before THA-68 and takes
+14.7 ms now: 8 reads where it made 2, and the same 3 writes.
 
 ## 5. Sharding and locks
 
@@ -158,8 +173,9 @@ landing in a tenant waited for the one before it, whatever its repository. Now a
 landing holds its tenant's lock shared and its view's lock exclusively. Landings
 on different views run at the same time; landings on one view still take turns,
 which is what the head's compare-and-swap would enforce anyway. The tenant lock
-is writer-preferring: a revocation waits for landings already running, and
-landings that arrive after it wait for it.
+is taken in the same tick as the call and prefers writers: a revocation waits
+for the landings called before it, and landings called after it wait for it.
+That keeps THA-67's rule that one process decides in call order.
 
 The migrator already locks per repository, and its writes were already
 conditional or content-addressed. It now rechecks authorizations against storage
@@ -169,10 +185,10 @@ like everything else.
 
 | Call                     | Reads before deciding                                                  |
 | ------------------------ | ---------------------------------------------------------------------- |
-| `authorize`              | tenant logs, after consuming the nonce                                 |
+| `authorize`              | tenant logs, while consuming the nonce                                 |
 | `recheck` (new)          | tenant logs                                                            |
-| `issue`                  | tenant logs                                                            |
-| `revoke`, `changePolicy` | tenant logs, then appends                                              |
+| `issue`                  | tenant logs, while consuming the nonce                                 |
+| `revoke`, `changePolicy` | tenant logs while consuming the nonce, then appends                    |
 | `redeem`                 | tenant logs                                                            |
 | `approve`, `recordCheck` | tenant logs, so the evidence names the current policy version          |
 | `veto`, `withdrawVeto`   | tenant logs and the view's veto log, then appends                      |
@@ -224,9 +240,8 @@ process.
 
 ## 9. Compatibility and rollback
 
-- Revocations written before THA-68 are read once per tenant, when the process
-  opens or first meets the tenant. New ones go to the log, which older releases
-  also read.
+- Revocations written before THA-68 are read when the process opens. New ones go
+  to the log, which older releases also read.
 - Vetoes written before THA-68 are read from their old keys when a view is first
   loaded. New vetoes are written to the log, then copied to the old keys.
 - Head records, attempts, tickets, evidence and audit are unchanged.
@@ -251,10 +266,19 @@ deterministically:
 - many authorities landing on one view, and on separate views and tenants;
 - a DID revocation by a process whose clock runs behind the issuer's.
 
-Real processes over one MinIO prefix cover the rest. `bench coordination` runs
-agents in several processes landing on one hot view, on separate views and in a
-second tenant, with revocations and vetoes during the run, a process killed and
-restarted, and answers dropped. It reports landings, retries, `stale_head` and
-gate restarts per landing, and p50, p95, p99 and maximum latency. The
-verification document records the runs. The numbers describe one machine on
-loopback and are not capacity claims.
+Real processes cover the rest: over one `FileBackend` directory, a warm process
+refuses after another process revokes or vetoes, also when the revoking process
+was killed right after its write; and over one MinIO prefix,
+`bench coordination` runs agents in several processes landing on one hot view,
+on separate views and in a second tenant, with revocations and vetoes during the
+run, a process killed and restarted, and answers dropped. It checks the history
+each run leaves and reports landings, retries and `stale_head` per landing, and
+p50, p95, p99 and maximum latency. The verification document records the runs.
+The numbers describe one machine on loopback and are not capacity claims.
+
+What the runs show about one hot view is worth saying here. Sixteen agents in
+four processes on one view land about 29 times a second, at p50 35 ms but p99
+near 5 s, and 85% of land calls end in `stale_head`. Landing is optimistic and
+nothing orders the losers, so a slow agent can lose many rounds in a row. That
+was already true within one process; THA-68 does not change it. A queue in front
+of a hot view is THA-98's.
