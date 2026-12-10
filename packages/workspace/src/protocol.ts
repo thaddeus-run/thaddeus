@@ -1,0 +1,962 @@
+import {
+  type Action,
+  assertPath,
+  assertPattern,
+  AuthorityError,
+  type Proof,
+  type Scope,
+  SCOPES,
+} from '@thaddeus.run/authority';
+import { PublicIdentity } from '@thaddeus.run/identity';
+
+import { WorkspaceError } from './errors';
+import {
+  CALL_FILES,
+  MEMBERS,
+  NAME_LENGTH,
+  PAGE_ENTRIES,
+  PAGE_WORKSPACES,
+  PATCH_EDITS,
+  PATCH_FILES,
+  QUERY_MATCHES,
+  QUERY_TEXT,
+} from './limits';
+import {
+  byCodeUnit,
+  type PathChange,
+  type WorkspaceBase,
+  type WorkspaceMember,
+} from './records';
+
+// The calls a workspace takes, what each one carries and answers, and the
+// action a caller signs for it. The service, the HTTP handler and the client
+// all read these shapes from here, so a request means the same to each.
+//
+// Every call is one signed request. The action a caller signs is worked out
+// from the call and its input alone (`actionFor`), so the service and the
+// client always agree on it: the scope the call needs, and the exact paths a
+// read, write or patch names, or else the patterns the caller says its
+// credential covers.
+
+/** The workspace calls, by the name the HTTP path and the client use. */
+export const OPS = [
+  'session',
+  'create',
+  'list',
+  'get',
+  'files',
+  'changes',
+  'read',
+  'write',
+  'patch',
+  'query',
+  'members',
+  'share',
+] as const;
+export type WorkspaceOp = (typeof OPS)[number];
+
+/** The calls that act on one workspace and name it in their path. */
+export const WORKSPACE_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
+  'get',
+  'files',
+  'changes',
+  'read',
+  'write',
+  'patch',
+  'query',
+  'members',
+  'share',
+]);
+
+/** The calls that store something, which a host at a storage limit refuses. */
+export const STORING_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
+  'create',
+  'write',
+  'patch',
+  'share',
+]);
+
+// The scope each call's action carries. `session` names its own; `patch`
+// also carries a second proof for `read` (see PatchInput).
+const OP_SCOPE: Readonly<Record<Exclude<WorkspaceOp, 'session'>, Scope>> = {
+  create: 'edit',
+  list: 'read',
+  get: 'read',
+  files: 'read',
+  changes: 'read',
+  read: 'read',
+  write: 'edit',
+  patch: 'edit',
+  query: 'read',
+  members: 'read',
+  share: 'edit',
+};
+
+/**
+ * The patterns a caller signs for on a call that names no file: the paths
+ * its credential covers, `**` when it leaves them out. What the call answers
+ * is cut down to them.
+ */
+export interface Covered {
+  readonly paths?: readonly string[];
+  readonly except?: readonly string[];
+}
+
+export interface SessionInput extends Covered {
+  readonly scope: Scope;
+}
+
+export interface CreateInput extends Covered {
+  // The view and version to start from: `main` and its newest version when
+  // left out.
+  readonly base?: { readonly view?: string; readonly version?: number };
+  readonly name?: string;
+  // Sent again with the same retry id, the request returns the workspace it
+  // first created.
+  readonly retry: string;
+}
+
+export interface ListInput extends Covered {
+  // The id of the last workspace of the page before.
+  readonly after?: string;
+  readonly limit?: number;
+}
+
+export type GetInput = Covered;
+
+export interface FilesInput extends Covered {
+  // Only paths that start with this.
+  readonly prefix?: string;
+  // The last path of the page before.
+  readonly after?: string;
+  readonly limit?: number;
+}
+
+export interface ChangesInput extends Covered {
+  readonly after?: string;
+  readonly limit?: number;
+}
+
+/** One file to read, whole or a slice of it. */
+export interface FileRequest {
+  readonly path: string;
+  readonly offset?: number;
+  readonly length?: number;
+}
+
+export interface ReadInput {
+  readonly files: readonly FileRequest[];
+}
+
+/**
+ * One file edit with exact bytes. `expect` is the content id the caller
+ * believes the path holds, or null for no file; the edit is refused as
+ * stale when the workspace holds something else.
+ */
+export type FileEdit =
+  | {
+      readonly kind: 'write';
+      readonly path: string;
+      readonly bytes: Uint8Array;
+      readonly expect?: string | null;
+    }
+  | {
+      readonly kind: 'delete';
+      readonly path: string;
+      readonly expect?: string;
+    };
+
+/** The sequence a caller believes the workspace is at. */
+export interface ExpectSeq {
+  readonly seq: number;
+}
+
+export interface WriteInput {
+  readonly retry: string;
+  readonly expect?: ExpectSeq;
+  readonly edits: readonly FileEdit[];
+}
+
+/**
+ * One text replacement: `find` must occur exactly once in the file, or at
+ * least once when `all` is set, and every occurrence is then replaced.
+ */
+export interface TextEdit {
+  readonly find: string;
+  readonly replace: string;
+  readonly all?: boolean;
+}
+
+export interface FilePatchRequest {
+  readonly path: string;
+  readonly expect?: string;
+  readonly edits: readonly TextEdit[];
+}
+
+/**
+ * Text edits the service applies to files it reads itself, so the caller
+ * sends the change and not the file. The service opens each file with
+ * `read` and seals the result with `edit`, so beside the request's own
+ * `edit` proof the input carries a second proof from the same key for
+ * `read` over the same paths (`readActionFor`).
+ */
+export interface PatchInput {
+  readonly retry: string;
+  readonly expect?: ExpectSeq;
+  readonly files: readonly FilePatchRequest[];
+  readonly read: { readonly proof: Proof };
+}
+
+/** Where a query page starts: after this line of this path. */
+export interface QueryCursor {
+  readonly path: string;
+  readonly line?: number;
+}
+
+export interface QueryInput extends Covered {
+  // Text to find, as it stands: no pattern syntax.
+  readonly text: string;
+  readonly prefix?: string;
+  readonly ignoreCase?: boolean;
+  readonly after?: QueryCursor;
+  readonly limit?: number;
+}
+
+export type MembersInput = Covered;
+
+export interface ShareInput extends Covered {
+  // The membership version this change replaces: 0 for a workspace nobody
+  // has shared yet.
+  readonly expectedVersion: number;
+  // Everyone the workspace is shared with from now on. An empty list makes
+  // it the owner's alone again.
+  readonly members: readonly WorkspaceMember[];
+}
+
+/** A workspace as a listing names it. */
+export interface WorkspaceInfo {
+  readonly id: string;
+  readonly repo: string;
+  readonly name: string | null;
+  readonly base: WorkspaceBase;
+  // The key that created the workspace, the member behind it and its kind.
+  readonly owner: {
+    readonly principal: string;
+    readonly subject: string;
+    readonly kind: string;
+  };
+  readonly createdAt: number;
+  // True while the workspace is shared with anyone besides its owner.
+  readonly shared: boolean;
+}
+
+/** What the caller may do in a workspace. */
+export interface WorkspaceAccess {
+  readonly owner: boolean;
+  readonly scopes: readonly ('read' | 'edit')[];
+  readonly paths: readonly string[];
+  readonly except: readonly string[];
+}
+
+/** A workspace with where its journal stands. */
+export interface WorkspaceStatus extends WorkspaceInfo {
+  // How many transactions the workspace has committed, and the id of the
+  // last, null before the first.
+  readonly seq: number;
+  readonly head: string | null;
+  // How many paths differ from the base, whatever the caller may read.
+  readonly changed: number;
+  readonly updatedAt: number;
+  readonly membersVersion: number;
+  readonly access: WorkspaceAccess;
+}
+
+export interface ListResult {
+  readonly workspaces: readonly WorkspaceInfo[];
+  // The id to pass as `after` for the next page, null on the last.
+  readonly next: string | null;
+}
+
+/**
+ * A workspace as a host's overview lists it: where its journal stands and
+ * how many keys it is shared with, and no path or content.
+ */
+export interface WorkspaceOverview extends WorkspaceInfo {
+  readonly seq: number;
+  readonly head: string | null;
+  readonly changed: number;
+  readonly updatedAt: number;
+  readonly members: number;
+}
+
+export interface OverviewResult {
+  readonly workspaces: readonly WorkspaceOverview[];
+  readonly next: string | null;
+}
+
+/** One file of a workspace, and whether it differs from the base. */
+export interface FileEntry {
+  readonly path: string;
+  readonly contentId: string;
+  readonly changed: boolean;
+}
+
+export interface FilesResult {
+  readonly seq: number;
+  readonly entries: readonly FileEntry[];
+  readonly next: string | null;
+}
+
+export interface ChangesResult {
+  readonly seq: number;
+  readonly base: WorkspaceBase;
+  readonly changes: readonly PathChange[];
+  // Changed paths on this page the caller may not read.
+  readonly hidden: number;
+  readonly next: string | null;
+}
+
+/**
+ * One file a read answers. `contentId` is null when the path holds no file.
+ * `bytes` is the slice asked for, cut short when the call's byte budget ran
+ * out; null with `deferred` when the budget ran out before this file, which
+ * the caller reads again.
+ */
+export interface FileContent {
+  readonly path: string;
+  readonly contentId: string | null;
+  readonly size: number | null;
+  readonly offset: number;
+  readonly bytes: Uint8Array | null;
+  readonly deferred: boolean;
+}
+
+export interface ReadResult {
+  readonly seq: number;
+  readonly files: readonly FileContent[];
+}
+
+export interface WriteResult {
+  readonly seq: number;
+  // The id of the journal entry this transaction committed as.
+  readonly entry: string;
+  // The content id each path of the request held once the transaction
+  // committed, null where it held no file. A later write names these in
+  // `expect`.
+  readonly files: readonly {
+    readonly path: string;
+    readonly contentId: string | null;
+  }[];
+  // The paths whose content this transaction changed.
+  readonly changed: readonly PathChange[];
+  // True when this answer comes from an entry an earlier send committed.
+  readonly retried: boolean;
+}
+
+export interface QueryMatch {
+  readonly path: string;
+  // Counted from 1.
+  readonly line: number;
+  readonly column: number;
+  readonly text: string;
+}
+
+export interface QueryResult {
+  readonly seq: number;
+  readonly matches: readonly QueryMatch[];
+  readonly scanned: { readonly files: number; readonly bytes: number };
+  // Where the next page starts, null when every file has been searched.
+  readonly next: QueryCursor | null;
+}
+
+export interface MembersResult {
+  readonly version: number;
+  readonly owner: WorkspaceInfo['owner'];
+  readonly members: readonly WorkspaceMember[];
+}
+
+/** What a credential may do right now, as `session` answers. */
+export interface SessionResult {
+  readonly tenant: string;
+  readonly repo: string;
+  readonly principal: string;
+  readonly subject: string;
+  readonly kind: string;
+  readonly credential: string;
+  readonly scope: Scope;
+  readonly paths: readonly string[];
+  readonly except: readonly string[];
+  readonly expiresAt: number;
+  readonly policyVersion: number;
+  // The service's clock when it answered.
+  readonly now: number;
+}
+
+function malformed(message: string): never {
+  throw new WorkspaceError('malformed', message);
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function object(what: string, value: unknown): Record<string, unknown> {
+  if (!isObject(value)) malformed(`${what} must be an object`);
+  return value;
+}
+
+// Runs an authority check and reports its refusal as this package's
+// `malformed`, so every bad input answers with one code.
+function checked<T>(run: () => T): T {
+  try {
+    return run();
+  } catch (error) {
+    if (error instanceof AuthorityError) malformed(error.message);
+    throw error;
+  }
+}
+
+/** Throws unless `path` is an exact repository path. */
+export function exactPath(what: string, path: unknown): string {
+  if (typeof path !== 'string') malformed(`${what} must be a path`);
+  checked(() => assertPath(path));
+  return path;
+}
+
+function patterns(what: string, value: unknown): string[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    malformed(`${what} must be a list of at least one path pattern`);
+  }
+  if (value.length > CALL_FILES) {
+    malformed(`${what} names at most ${CALL_FILES} patterns`);
+  }
+  for (const pattern of value) checked(() => assertPattern(pattern));
+  return [...new Set(value as string[])].sort(byCodeUnit);
+}
+
+function covered(input: Record<string, unknown>): {
+  paths?: string[];
+  except?: string[];
+} {
+  const out: { paths?: string[]; except?: string[] } = {};
+  if (input.paths !== undefined) out.paths = patterns('paths', input.paths);
+  // An empty `except` leaves nothing out, the same as none.
+  if (
+    input.except !== undefined &&
+    !(Array.isArray(input.except) && input.except.length === 0)
+  ) {
+    const except = patterns('except', input.except);
+    if (except.includes('**')) malformed('except cannot leave out **');
+    out.except = except;
+  }
+  return out;
+}
+
+const CONTENT_ID = /^[0-9a-f]{64}$/;
+// Control characters have no place in a name or an id that is logged.
+// oxlint-disable-next-line no-control-regex
+const CONTROL = /[\u0000-\u001f\u007f]/;
+
+function contentId(what: string, value: unknown): string {
+  if (typeof value !== 'string' || !CONTENT_ID.test(value)) {
+    malformed(`${what} must be a content id`);
+  }
+  return value;
+}
+
+function label(what: string, value: unknown): string {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.length > NAME_LENGTH ||
+    CONTROL.test(value)
+  ) {
+    malformed(
+      `${what} must be 1-${NAME_LENGTH} characters with no control characters`
+    );
+  }
+  return value;
+}
+
+function count(what: string, value: unknown, most: number): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value < 1 ||
+    value > most
+  ) {
+    malformed(`${what} must be a whole number from 1 to ${most}`);
+  }
+  return value;
+}
+
+function whole(what: string, value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    malformed(`${what} must be a whole number, 0 or more`);
+  }
+  return value;
+}
+
+function expectSeq(value: unknown): ExpectSeq | undefined {
+  if (value === undefined) return undefined;
+  return { seq: whole('expect.seq', object('expect', value).seq) };
+}
+
+export function parseSession(value: unknown): SessionInput {
+  const input = object('the request', value);
+  if (!SCOPES.includes(input.scope as Scope)) {
+    malformed(`scope must be one of ${SCOPES.join(', ')}`);
+  }
+  return { scope: input.scope as Scope, ...covered(input) };
+}
+
+export function parseCreate(value: unknown): CreateInput {
+  const input = object('the request', value);
+  let base: { view?: string; version?: number } | undefined;
+  if (input.base !== undefined) {
+    const given = object('base', input.base);
+    base = {
+      ...(given.view === undefined
+        ? {}
+        : { view: label('base.view', given.view) }),
+      ...(given.version === undefined
+        ? {}
+        : { version: whole('base.version', given.version) }),
+    };
+  }
+  return {
+    ...(base === undefined ? {} : { base }),
+    ...(input.name === undefined ? {} : { name: label('name', input.name) }),
+    retry: label('retry', input.retry),
+    ...covered(input),
+  };
+}
+
+export function parseList(value: unknown): ListInput {
+  const input = object('the request', value);
+  return {
+    ...(input.after === undefined
+      ? {}
+      : { after: label('after', input.after) }),
+    ...(input.limit === undefined
+      ? {}
+      : { limit: count('limit', input.limit, PAGE_WORKSPACES) }),
+    ...covered(input),
+  };
+}
+
+export function parseCovered(value: unknown): Covered {
+  return covered(object('the request', value));
+}
+
+// A path a listing starts after or filters by. It need not be a whole
+// path, only text without control characters.
+function pathText(what: string, value: unknown): string {
+  if (typeof value !== 'string' || value.length > 4096 || CONTROL.test(value)) {
+    malformed(`${what} must be path text`);
+  }
+  return value;
+}
+
+export function parseFiles(value: unknown): FilesInput {
+  const input = object('the request', value);
+  return {
+    ...(input.prefix === undefined
+      ? {}
+      : { prefix: pathText('prefix', input.prefix) }),
+    ...(input.after === undefined
+      ? {}
+      : { after: pathText('after', input.after) }),
+    ...(input.limit === undefined
+      ? {}
+      : { limit: count('limit', input.limit, PAGE_ENTRIES) }),
+    ...covered(input),
+  };
+}
+
+export function parseChanges(value: unknown): ChangesInput {
+  const input = object('the request', value);
+  return {
+    ...(input.after === undefined
+      ? {}
+      : { after: pathText('after', input.after) }),
+    ...(input.limit === undefined
+      ? {}
+      : { limit: count('limit', input.limit, PAGE_ENTRIES) }),
+    ...covered(input),
+  };
+}
+
+// Refuses a list of files that is empty, too long or names a path twice,
+// since a transaction that edits one path twice has no single outcome.
+function distinctPaths(what: string, paths: readonly string[]): void {
+  if (paths.length === 0) malformed(`${what} names at least one file`);
+  if (new Set(paths).size !== paths.length) {
+    malformed(`${what} names a path more than once`);
+  }
+}
+
+export function parseRead(value: unknown): ReadInput {
+  const input = object('the request', value);
+  if (!Array.isArray(input.files) || input.files.length > CALL_FILES) {
+    malformed(`files must be a list of at most ${CALL_FILES} files`);
+  }
+  const files = input.files.map((entry: unknown): FileRequest => {
+    const file = object('a file', entry);
+    return {
+      path: exactPath('a file path', file.path),
+      ...(file.offset === undefined
+        ? {}
+        : { offset: whole('offset', file.offset) }),
+      ...(file.length === undefined
+        ? {}
+        : { length: whole('length', file.length) }),
+    };
+  });
+  distinctPaths(
+    'a read',
+    files.map((f) => f.path)
+  );
+  return { files };
+}
+
+export function parseWrite(value: unknown): WriteInput {
+  const input = object('the request', value);
+  if (!Array.isArray(input.edits) || input.edits.length > CALL_FILES) {
+    malformed(`edits must be a list of at most ${CALL_FILES} edits`);
+  }
+  const edits = input.edits.map((entry: unknown): FileEdit => {
+    const edit = object('an edit', entry);
+    const path = exactPath('an edit path', edit.path);
+    if (edit.kind === 'delete') {
+      return {
+        kind: 'delete',
+        path,
+        ...(edit.expect === undefined
+          ? {}
+          : { expect: contentId('expect', edit.expect) }),
+      };
+    }
+    if (edit.kind !== 'write') malformed('an edit is a write or a delete');
+    if (!(edit.bytes instanceof Uint8Array)) {
+      malformed(`the write of ${path} carries no bytes`);
+    }
+    return {
+      kind: 'write',
+      path,
+      bytes: edit.bytes,
+      ...(edit.expect === undefined
+        ? {}
+        : {
+            expect:
+              edit.expect === null ? null : contentId('expect', edit.expect),
+          }),
+    };
+  });
+  distinctPaths(
+    'a write',
+    edits.map((e) => e.path)
+  );
+  const expect = expectSeq(input.expect);
+  return {
+    retry: label('retry', input.retry),
+    ...(expect === undefined ? {} : { expect }),
+    edits,
+  };
+}
+
+export function parsePatch(value: unknown): PatchInput {
+  const input = object('the request', value);
+  if (!Array.isArray(input.files) || input.files.length > PATCH_FILES) {
+    malformed(`files must be a list of at most ${PATCH_FILES} files`);
+  }
+  const files = input.files.map((entry: unknown): FilePatchRequest => {
+    const file = object('a file', entry);
+    const path = exactPath('a file path', file.path);
+    if (
+      !Array.isArray(file.edits) ||
+      file.edits.length === 0 ||
+      file.edits.length > PATCH_EDITS
+    ) {
+      malformed(`${path} needs 1 to ${PATCH_EDITS} edits`);
+    }
+    const edits = file.edits.map((each: unknown): TextEdit => {
+      const edit = object('an edit', each);
+      if (typeof edit.find !== 'string' || edit.find.length === 0) {
+        malformed(`an edit of ${path} must say what text to find`);
+      }
+      if (typeof edit.replace !== 'string') {
+        malformed(`an edit of ${path} must say what to replace it with`);
+      }
+      if (edit.all !== undefined && typeof edit.all !== 'boolean') {
+        malformed('all must be true or false');
+      }
+      return {
+        find: edit.find,
+        replace: edit.replace,
+        ...(edit.all === true ? { all: true } : {}),
+      };
+    });
+    return {
+      path,
+      ...(file.expect === undefined
+        ? {}
+        : { expect: contentId('expect', file.expect) }),
+      edits,
+    };
+  });
+  distinctPaths(
+    'a patch',
+    files.map((f) => f.path)
+  );
+  const read = object('read', input.read);
+  const proof = object('read.proof', read.proof);
+  const expect = expectSeq(input.expect);
+  return {
+    retry: label('retry', input.retry),
+    ...(expect === undefined ? {} : { expect }),
+    files,
+    read: { proof: proof as unknown as Proof },
+  };
+}
+
+export function parseQuery(value: unknown): QueryInput {
+  const input = object('the request', value);
+  if (
+    typeof input.text !== 'string' ||
+    input.text.length === 0 ||
+    input.text.length > QUERY_TEXT ||
+    input.text.includes('\n')
+  ) {
+    malformed(
+      `text must be 1-${QUERY_TEXT} characters on one line; it is searched for as it stands`
+    );
+  }
+  let after: QueryCursor | undefined;
+  if (input.after !== undefined) {
+    const cursor = object('after', input.after);
+    after = {
+      path: pathText('after.path', cursor.path),
+      ...(cursor.line === undefined
+        ? {}
+        : { line: whole('after.line', cursor.line) }),
+    };
+  }
+  if (input.ignoreCase !== undefined && typeof input.ignoreCase !== 'boolean') {
+    malformed('ignoreCase must be true or false');
+  }
+  return {
+    text: input.text,
+    ...(input.prefix === undefined
+      ? {}
+      : { prefix: pathText('prefix', input.prefix) }),
+    ...(input.ignoreCase === true ? { ignoreCase: true } : {}),
+    ...(after === undefined ? {} : { after }),
+    ...(input.limit === undefined
+      ? {}
+      : { limit: count('limit', input.limit, QUERY_MATCHES) }),
+    ...covered(input),
+  };
+}
+
+/** Validates the keys a workspace is shared with and sorts them by key. */
+export function canonicalMembers(value: unknown): WorkspaceMember[] {
+  if (!Array.isArray(value) || value.length > MEMBERS) {
+    malformed(`members must be a list of at most ${MEMBERS} keys`);
+  }
+  const seen = new Set<string>();
+  const members = value.map((entry: unknown): WorkspaceMember => {
+    const member = object('a member', entry);
+    const { did } = member;
+    if (typeof did !== 'string') malformed('a member is named by its did:key');
+    try {
+      PublicIdentity.fromDid(did);
+    } catch {
+      malformed('a member is named by an ed25519 did:key');
+    }
+    if (seen.has(did)) malformed(`${did} appears twice`);
+    seen.add(did);
+    const { scopes } = member;
+    if (
+      !Array.isArray(scopes) ||
+      scopes.length === 0 ||
+      scopes.some((s) => s !== 'read' && s !== 'edit')
+    ) {
+      malformed('a member holds read, edit or both');
+    }
+    const paths = patterns('a member’s paths', member.paths);
+    const except =
+      member.except === undefined
+        ? []
+        : patterns('a member’s except', member.except);
+    if (except.includes('**')) malformed('except cannot leave out **');
+    return {
+      did,
+      scopes: [...new Set(scopes as ('read' | 'edit')[])].sort(byCodeUnit),
+      paths,
+      ...(except.length === 0 ? {} : { except }),
+    };
+  });
+  return members.sort((a, b) => byCodeUnit(a.did, b.did));
+}
+
+export function parseShare(value: unknown): ShareInput {
+  const input = object('the request', value);
+  return {
+    expectedVersion: whole('expectedVersion', input.expectedVersion),
+    members: canonicalMembers(input.members),
+    ...covered(input),
+  };
+}
+
+/** The parsed input of `op`, or a `malformed` refusal. */
+export function parseInput(op: WorkspaceOp, value: unknown): unknown {
+  switch (op) {
+    case 'session':
+      return parseSession(value);
+    case 'create':
+      return parseCreate(value);
+    case 'list':
+      return parseList(value);
+    case 'get':
+    case 'members':
+      return parseCovered(value);
+    case 'files':
+      return parseFiles(value);
+    case 'changes':
+      return parseChanges(value);
+    case 'read':
+      return parseRead(value);
+    case 'write':
+      return parseWrite(value);
+    case 'patch':
+      return parsePatch(value);
+    case 'query':
+      return parseQuery(value);
+    case 'share':
+      return parseShare(value);
+  }
+}
+
+/**
+ * The action a caller signs for one call: the scope the call needs over the
+ * exact paths a read, write or patch names, and otherwise over the patterns
+ * the input says the caller's credential covers. `input` is the call's
+ * parsed input, and `digest` binds the proof to one transport request.
+ */
+export function actionFor(
+  op: WorkspaceOp,
+  target: { readonly tenant: string; readonly repo: string },
+  input: unknown,
+  digest?: string
+): Action {
+  const given = input as Covered & {
+    scope?: Scope;
+    files?: readonly { path: string }[];
+    edits?: readonly { path: string }[];
+  };
+  const named =
+    op === 'read' || op === 'patch'
+      ? (given.files ?? []).map((f) => f.path)
+      : op === 'write'
+        ? (given.edits ?? []).map((e) => e.path)
+        : undefined;
+  const except = named === undefined ? given.except : undefined;
+  return {
+    scope: op === 'session' ? (given.scope ?? 'read') : OP_SCOPE[op],
+    tenant: target.tenant,
+    repo: target.repo,
+    paths: named ?? given.paths ?? ['**'],
+    ...(except === undefined || except.length === 0 ? {} : { except }),
+    ...(digest === undefined ? {} : { digest }),
+  };
+}
+
+/**
+ * The second action a patch is signed for: `read` over the same paths, bound
+ * by `digest` to the same request with an empty body, since the body holds
+ * this proof.
+ */
+export function readActionFor(
+  target: { readonly tenant: string; readonly repo: string },
+  input: PatchInput,
+  digest?: string
+): Action {
+  return {
+    scope: 'read',
+    tenant: target.tenant,
+    repo: target.repo,
+    paths: input.files.map((f) => f.path),
+    ...(digest === undefined ? {} : { digest }),
+  };
+}
+
+// How a signed request travels. A caller never sends a bearer secret: the
+// credential token goes with a single-use proof from the holder's key, and
+// the proof's action carries a digest of the exact request, so a proof made
+// for one request cannot be replayed on another. These are the bytes
+// ThadHub's machine routes already take (ee/hub/src/server/signed-request.ts
+// and packages/cli/src/hub-client.ts); change all three together.
+export const REQUEST_DOMAIN = 'thaddeus.hub.request.v1';
+export const TOKEN_HEADER = 'x-thaddeus-token';
+export const PROOF_HEADER = 'x-thaddeus-proof';
+
+const encoder = new TextEncoder();
+
+function hex(bytes: ArrayBuffer): string {
+  return [...new Uint8Array(bytes)]
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function base64url(bytes: Uint8Array): string {
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary)
+    .replaceAll('+', '-')
+    .replaceAll('/', '_')
+    .replace(/=+$/, '');
+}
+
+function fromBase64url(text: string): Uint8Array {
+  const b64 = text.replaceAll('-', '+').replaceAll('_', '/');
+  return Uint8Array.from(
+    atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4)),
+    (c) => c.charCodeAt(0)
+  );
+}
+
+/**
+ * The digest a signed request's action carries: SHA-256 over the domain,
+ * the method, the path with its query, and the hex SHA-256 of the body, as
+ * base64url.
+ */
+export async function requestDigest(
+  method: string,
+  path: string,
+  body: Uint8Array
+): Promise<string> {
+  const bodyHash = hex(await crypto.subtle.digest('SHA-256', body.slice()));
+  const text = `${REQUEST_DOMAIN}\0${method.toUpperCase()}\0${path}\0${bodyHash}`;
+  return base64url(
+    new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(text)))
+  );
+}
+
+/** A proof as the proof header carries it. */
+export function encodeProof(proof: Proof): string {
+  return base64url(encoder.encode(JSON.stringify(proof)));
+}
+
+/** The proof a proof header carries, or a `malformed` refusal. */
+export function decodeProof(header: string): Proof {
+  try {
+    const proof: unknown = JSON.parse(
+      new TextDecoder().decode(fromBase64url(header))
+    );
+    if (isObject(proof)) return proof as unknown as Proof;
+  } catch {
+    // Reported below.
+  }
+  return malformed('the proof header is not base64url JSON');
+}

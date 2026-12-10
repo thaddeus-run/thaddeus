@@ -71,6 +71,36 @@ immutable base revision and holds only its own changes. Workspaces are separate
 unless explicitly shared. _Avoid_: Branch, for the place an agent edits; clone,
 which implies a second object store.
 
+**Workspace base**: The one version of a view a workspace was opened on, and the
+revision that version names. It never changes under the workspace. _Avoid_:
+Parent or upstream, which suggest it follows the view.
+
+**Overlay**: The paths whose content in a workspace differs from its base, which
+is all a workspace stores of its own. _Avoid_: Diff or patch, which name the
+text of a change.
+
+**Workspace owner**: The key that created a workspace. It alone reaches the
+workspace until it shares it, and it alone changes who the workspace is shared
+with. _Avoid_: Author, which names who signed an operation; the member behind an
+agent session, who is not the owner.
+
+**Workspace member**: A key a workspace is shared with, holding read, edit or
+both over the paths the owner named. _Avoid_: Member on its own, which names a
+user's place in an organization; policy member.
+
+**Expectation**: What an edit says a path must hold for the edit to apply: a
+content id, no file, or the sequence the workspace is at. _Avoid_: Lock, which
+suggests the path is held for the writer.
+
+**Stale write**: A write refused because an expectation it names no longer
+holds. Nothing of it applies, and the refusal says what the path holds. _Avoid_:
+Conflict, which names a write that lost an append race and is sent again
+unchanged.
+
+**Text edit**: A change that replaces exact text in a file, which the service
+applies to the content it reads itself. _Avoid_: Structured edit, which targets
+a symbol; patch for the stored diff of a migrated version.
+
 **Checkpoint**: A named, durable binding of a workspace's exact revision to the
 change journal entry that produced it, used for review, execution and
 integration. _Avoid_: Commit, before the record is proposed for landing;

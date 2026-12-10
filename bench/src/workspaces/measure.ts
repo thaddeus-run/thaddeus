@@ -1,0 +1,520 @@
+import {
+  Authority,
+  type Authorization,
+  KeyCustody,
+  LocalRootKey,
+  proveAction,
+  proveIssue,
+} from '@thaddeus.run/authority';
+import { Client } from '@thaddeus.run/client';
+import { Identity, ready } from '@thaddeus.run/identity';
+import { Migrator, PATCH_FILES, Source, transfer } from '@thaddeus.run/migrate';
+import { MemoryBackend } from '@thaddeus.run/persist';
+import { createServer } from '@thaddeus.run/server';
+import type { Backend, ReplayNonceBackend } from '@thaddeus.run/store';
+import {
+  createWorkspaceHandler,
+  openSession,
+  servedBy,
+  WorkspaceClient,
+  Workspaces,
+} from '@thaddeus.run/workspace';
+
+import { percentile } from '../stats';
+
+// The remote workspace measurement (THA-152): what it costs an agent to
+// open a workspace on a migrated repository and to read and edit in it,
+// over real HTTP on this machine, at several repository sizes. Every call
+// goes through the workspace client; the measurement counts what each call
+// sends and receives and what it reads from and writes to the backend, and
+// times it. Each call is measured warm, on a service that has served the
+// repository before, and cold, as the first call a fresh service process
+// takes.
+
+type Origin = Backend & ReplayNonceBackend;
+
+export interface WorkspaceMeasureOptions {
+  /** How many files the repository holds. */
+  readonly files: number;
+  /** The bytes of each file. */
+  readonly size: number;
+  /** How many times each warm call is made. */
+  readonly repeats: number;
+  /** How many fresh services each cold call is made on. */
+  readonly coldRepeats: number;
+  /** A fresh origin: a FileBackend directory or an S3Backend prefix. */
+  readonly origin: Origin;
+  readonly originName: string;
+  readonly log: (line: string) => void;
+}
+
+export interface OriginCount {
+  readonly gets: number;
+  readonly getBytes: number;
+  readonly puts: number;
+  readonly putBytes: number;
+  readonly lists: number;
+}
+
+export interface CallResult {
+  readonly name: string;
+  readonly state: 'warm' | 'cold';
+  readonly calls: number;
+  readonly ms: { p50: number; p95: number; max: number; mean: number };
+  // Mean bytes of one request body and one response body.
+  readonly wire: { requestBytes: number; responseBytes: number };
+  // Mean backend traffic of one call.
+  readonly origin: OriginCount;
+}
+
+export interface WorkspaceMeasureResult {
+  // The repository's newest version holds this many files of `size` bytes.
+  // It has two versions: one that adds every file and one that changes one.
+  readonly files: number;
+  readonly size: number;
+  readonly origin: string;
+  readonly startedAt: string;
+  // What the backend holds for the repository before any workspace exists.
+  readonly repository: { records: number; bytes: number };
+  // The base revision record every first use of the base loads.
+  readonly revisionBytes: number;
+  readonly calls: CallResult[];
+}
+
+// Counts every call the service makes on the origin, and the bytes moved.
+class Counted {
+  gets = 0;
+  getBytes = 0;
+  puts = 0;
+  putBytes = 0;
+  lists = 0;
+  readonly backend: Origin;
+
+  constructor(origin: Origin) {
+    this.backend = new Proxy(origin, {
+      get: (target, prop) => {
+        const value: unknown = Reflect.get(target, prop, target);
+        if (typeof value !== 'function') return value;
+        const method = value as (...args: unknown[]) => unknown;
+        if (prop === 'get' || prop === 'getVersioned') {
+          return async (...args: unknown[]) => {
+            const result = (await method.apply(target, args)) as
+              | Uint8Array
+              | { bytes: Uint8Array }
+              | undefined;
+            this.gets += 1;
+            this.getBytes +=
+              result === undefined
+                ? 0
+                : result instanceof Uint8Array
+                  ? result.byteLength
+                  : result.bytes.byteLength;
+            return result;
+          };
+        }
+        if (prop === 'put' || prop === 'putIfAbsent' || prop === 'putIf') {
+          return (...args: unknown[]) => {
+            this.puts += 1;
+            this.putBytes += (args[1] as Uint8Array).byteLength;
+            return method.apply(target, args);
+          };
+        }
+        if (prop === 'list' || prop === 'openScan') {
+          return (...args: unknown[]) => {
+            this.lists += 1;
+            return method.apply(target, args);
+          };
+        }
+        return method.bind(target);
+      },
+    });
+  }
+
+  snapshot(): OriginCount {
+    return {
+      gets: this.gets,
+      getBytes: this.getBytes,
+      puts: this.puts,
+      putBytes: this.putBytes,
+      lists: this.lists,
+    };
+  }
+}
+
+const round = (n: number): number => Math.round(n * 1000) / 1000;
+const whole = (n: number): number => Math.round(n * 10) / 10;
+
+// A file's text: its index on the first line, then filler lines up to
+// `size` bytes, so every file differs and each has a line to patch.
+export function fileText(i: number, size: number): string {
+  const head = `export const f${i} = ${i};\n`;
+  const filler = '// filler filler filler filler filler\n';
+  return (head + filler.repeat(Math.ceil(size / filler.length))).slice(0, size);
+}
+
+const pathOf = (i: number): string =>
+  `src/d${String(Math.floor(i / 100)).padStart(4, '0')}/f${String(i).padStart(6, '0')}.ts`;
+
+export async function measureWorkspaces(
+  options: WorkspaceMeasureOptions
+): Promise<WorkspaceMeasureResult> {
+  await ready();
+  const startedAt = new Date().toISOString();
+  const { log, files, size } = options;
+  const counted = new Counted(options.origin);
+  const encoder = new TextEncoder();
+
+  // A keyless repository with the files, published by its owner.
+  log(`workspaces: publishing ${files} files of ${size} bytes`);
+  const owner = Identity.create();
+  // The source server's limits and per-owner quotas are lifted: they bound
+  // what one owner publishes in an hour, and this publishes a whole
+  // repository at once.
+  const unlimited = Math.floor(Number.MAX_SAFE_INTEGER / 4);
+  const keyless = createServer({
+    backend: new MemoryBackend(),
+    maxRequestBodyBytes: 1024 * 1024 * 1024,
+    maxPageResponseBytes: 1024 * 1024 * 1024,
+    quotas: {
+      maxRepositories: unlimited,
+      maxObjects: unlimited,
+      maxObjectBytes: unlimited,
+      repositoryCreationLimit: unlimited,
+      objectCreationLimit: unlimited,
+      creationWindowMs: unlimited,
+    },
+  });
+  const keylessUrl = 'http://keyless.bench';
+  const source = new Client(keylessUrl, owner, keyless.fetch.bind(keyless));
+  await source.createRepo('acme/web');
+  const { repo } = await source.clone('acme/web', new MemoryBackend());
+  repo.log.fork('work', 'main');
+  for (let i = 0; i < files; i += 1) {
+    await repo.log.write(
+      'work',
+      pathOf(i),
+      encoder.encode(fileText(i, size)),
+      owner
+    );
+  }
+  const heads = [...repo.log.heads('work')];
+  await source.push('acme/web', repo, heads, []);
+  const landed = await source.land('acme/web', repo, heads, 'main');
+  if (!landed.landed) throw new Error('the owner could not land the files');
+  // A second version that changes one file, so the newest version is a
+  // small change, as it is in a repository with history. A head record
+  // names the paths its version changed, and opening a workspace reads the
+  // newest one.
+  await source.pull('acme/web', repo, new MemoryBackend(), 'main');
+  repo.log.fork('second', 'main');
+  await repo.log.write(
+    'second',
+    pathOf(files - 1),
+    encoder.encode(`${fileText(files - 1, size)}// second version\n`),
+    owner
+  );
+  const second = [...repo.log.heads('second')];
+  await source.push('acme/web', repo, second, []);
+  if (!(await source.land('acme/web', repo, second, 'main')).landed) {
+    throw new Error('the owner could not land the second version');
+  }
+
+  // The trusted service over the counted origin. `open` is one service
+  // process: an authority, key custody, a migrator and workspaces, with
+  // nothing cached.
+  const serviceKey = Identity.create();
+  const rootKey = crypto.getRandomValues(new Uint8Array(32));
+  const open = async () => {
+    const authority = await Authority.open({
+      backend: counted.backend,
+      signer: serviceKey,
+    });
+    const custody = new KeyCustody({
+      authority,
+      backend: counted.backend,
+      root: LocalRootKey.fromBytes(rootKey),
+    });
+    const migrator = new Migrator({
+      authority,
+      custody,
+      backend: counted.backend,
+    });
+    const workspaces = new Workspaces({
+      authority,
+      custody,
+      backend: counted.backend,
+      served: servedBy(migrator),
+    });
+    return { authority, custody, migrator, workspaces };
+  };
+
+  log(
+    `workspaces: migrating into the trusted service on ${options.originName}`
+  );
+  const first = await open();
+  const all = ['read', 'edit', 'integrate'] as const;
+  await first.authority.createTenant('acme', {
+    admins: [owner.did],
+    members: [
+      {
+        subject: owner.did,
+        kind: 'human',
+        grants: [{ repo: 'web', scopes: [...all], paths: ['**'] }],
+      },
+    ],
+  });
+  const authorize = async (
+    scope: (typeof all)[number]
+  ): Promise<Authorization> => {
+    const request = {
+      service: first.authority.did,
+      tenant: 'acme',
+      principal: owner.did,
+      subject: owner.did,
+      kind: 'human' as const,
+      grants: [{ repo: 'web', scopes: [...all], paths: ['**'] }],
+    };
+    const { token } = await first.authority.issue(
+      request,
+      proveIssue(owner, request)
+    );
+    const action = { scope, tenant: 'acme', repo: 'web', paths: ['**'] };
+    return first.authority.authorize(
+      token,
+      action,
+      proveAction(owner, token, action)
+    );
+  };
+  const edit = await authorize('edit');
+  const read = await authorize('read');
+  const integrate = await authorize('integrate');
+  const read1 = await Source.read(source, 'acme/web', { server: keylessUrl });
+  const consent = read1.consent(owner, {
+    service: first.authority.did,
+    tenant: 'acme',
+    repo: 'web',
+  });
+  await first.migrator.begin(edit, consent, read1.evidence);
+  await transfer(read1, owner, first.migrator, edit, consent);
+  while (!(await first.migrator.patches(read, edit, PATCH_FILES)).done) {
+    // Each call builds the next slice of patches.
+  }
+  await first.migrator.verify(read);
+  await first.migrator.cutover(integrate, await read1.latest());
+
+  const trusted = await counted.backend.list('trusted/');
+  let repositoryBytes = 0;
+  let revisionBytes = 0;
+  for (const key of trusted) {
+    const bytes = (await options.origin.get(key))?.byteLength ?? 0;
+    repositoryBytes += bytes;
+    if (key.includes('/revision/'))
+      revisionBytes = Math.max(revisionBytes, bytes);
+  }
+
+  // The workspace API over HTTP on a local port. `current` is the service
+  // process behind it; a cold measurement swaps in a fresh one.
+  let current = await open();
+  let handler = createWorkspaceHandler({
+    authority: current.authority,
+    workspaces: current.workspaces,
+  });
+  const wire = { requestBytes: 0, responseBytes: 0 };
+  const server = Bun.serve({
+    port: 0,
+    maxRequestBodySize: 64 * 1024 * 1024,
+    fetch: async (request) => {
+      const body = new Uint8Array(await request.arrayBuffer());
+      wire.requestBytes += body.byteLength;
+      const response = await handler(
+        new Request(request.url, {
+          method: request.method,
+          headers: request.headers,
+          body,
+        })
+      );
+      const answer = new Uint8Array(await response.arrayBuffer());
+      wire.responseBytes += answer.byteLength;
+      return new Response(answer, {
+        status: response.status,
+        headers: response.headers,
+      });
+    },
+  });
+  const restart = async () => {
+    current = await open();
+    handler = createWorkspaceHandler({
+      authority: current.authority,
+      workspaces: current.workspaces,
+    });
+  };
+  const url = `http://localhost:${server.port}/acme`;
+
+  try {
+    // One agent: its own key, and a session the owner opens for it.
+    const agentKey = Identity.create();
+    const session = await openSession({
+      url,
+      tenant: 'acme',
+      service: first.authority.did,
+      principal: owner,
+      subject: agentKey.did,
+      grants: [{ repo: 'web', scopes: ['read', 'edit'], paths: ['**'] }],
+      ttlMs: 60 * 60 * 1000,
+    });
+    const agent = new WorkspaceClient({
+      url,
+      tenant: 'acme',
+      repo: 'web',
+      key: agentKey,
+      token: session.token,
+    });
+
+    const calls: CallResult[] = [];
+    // Times `one` `count` times and averages what each call moved. For a
+    // cold measurement, `before` runs untimed ahead of every call.
+    const measure = async (
+      name: string,
+      state: CallResult['state'],
+      count: number,
+      one: (i: number) => Promise<unknown>,
+      before?: (i: number) => Promise<void>
+    ): Promise<void> => {
+      const times: number[] = [];
+      const moved = { requestBytes: 0, responseBytes: 0 };
+      const origin = { gets: 0, getBytes: 0, puts: 0, putBytes: 0, lists: 0 };
+      for (let i = 0; i < count; i += 1) {
+        await before?.(i);
+        const wireBefore = { ...wire };
+        const originBefore = counted.snapshot();
+        const started = performance.now();
+        await one(i);
+        times.push(performance.now() - started);
+        const after = counted.snapshot();
+        moved.requestBytes += wire.requestBytes - wireBefore.requestBytes;
+        moved.responseBytes += wire.responseBytes - wireBefore.responseBytes;
+        origin.gets += after.gets - originBefore.gets;
+        origin.getBytes += after.getBytes - originBefore.getBytes;
+        origin.puts += after.puts - originBefore.puts;
+        origin.putBytes += after.putBytes - originBefore.putBytes;
+        origin.lists += after.lists - originBefore.lists;
+      }
+      const sorted = [...times].sort((a, b) => a - b);
+      const result: CallResult = {
+        name,
+        state,
+        calls: count,
+        ms: {
+          p50: round(percentile(sorted, 50)),
+          p95: round(percentile(sorted, 95)),
+          max: round(sorted.at(-1) ?? 0),
+          mean: round(times.reduce((a, b) => a + b, 0) / count),
+        },
+        wire: {
+          requestBytes: whole(moved.requestBytes / count),
+          responseBytes: whole(moved.responseBytes / count),
+        },
+        origin: {
+          gets: whole(origin.gets / count),
+          getBytes: whole(origin.getBytes / count),
+          puts: whole(origin.puts / count),
+          putBytes: whole(origin.putBytes / count),
+          lists: whole(origin.lists / count),
+        },
+      };
+      calls.push(result);
+      log(
+        `workspaces: ${`${name} (${state})`.padEnd(26)} p50 ${String(result.ms.p50).padStart(8)} ms  ` +
+          `wire ${result.wire.requestBytes}/${result.wire.responseBytes} B  ` +
+          `origin ${result.origin.gets} gets ${result.origin.getBytes} B, ${result.origin.puts} puts ${result.origin.putBytes} B`
+      );
+    };
+
+    const { repeats, coldRepeats } = options;
+    const body = (tag: string): Uint8Array =>
+      encoder.encode(fileText(0, size).replace('f0', tag));
+    const mid = Math.floor(files / 2);
+
+    // Cold: the first call a fresh service process takes. The workspace a
+    // cold read or write uses was made by an earlier process.
+    const prepared = await agent.create({ name: 'prepared' });
+    await agent.write(prepared.id, [
+      { kind: 'write', path: 'notes/prepared.md', bytes: body('prepared') },
+    ]);
+    await measure('create', 'cold', coldRepeats, () => agent.create(), restart);
+    await measure(
+      'read 1 base file',
+      'cold',
+      coldRepeats,
+      (i) => agent.read(prepared.id, [pathOf((mid + i) % files)]),
+      restart
+    );
+    await measure(
+      'write 1 file',
+      'cold',
+      coldRepeats,
+      (i) =>
+        agent.write(prepared.id, [
+          { kind: 'write', path: `cold/w${i}.ts`, bytes: body(`cold${i}`) },
+        ]),
+      restart
+    );
+
+    // Warm: the service has this base and this workspace in memory.
+    await restart();
+    const ws = await agent.create({ name: 'measured' });
+    await agent.read(ws.id, [pathOf(0)]);
+    await measure('create', 'warm', repeats, () => agent.create());
+    await measure('get', 'warm', repeats, () => agent.get(ws.id));
+    await measure('read 1 base file', 'warm', repeats, (i) =>
+      agent.read(ws.id, [pathOf((i * 7 + 1) % files)])
+    );
+    await measure('write 1 file', 'warm', repeats, (i) =>
+      agent.write(ws.id, [
+        { kind: 'write', path: `new/w${i}.ts`, bytes: body(`w${i}`) },
+      ])
+    );
+    await measure('write 3 files', 'warm', repeats, (i) =>
+      agent.write(ws.id, [
+        { kind: 'write', path: `new/a${i}.ts`, bytes: body(`a${i}`) },
+        { kind: 'write', path: `new/b${i}.ts`, bytes: body(`b${i}`) },
+        { kind: 'write', path: `new/c${i}.ts`, bytes: body(`c${i}`) },
+      ])
+    );
+    await measure('read 1 changed file', 'warm', repeats, (i) =>
+      agent.read(ws.id, [`new/w${i}.ts`])
+    );
+    await measure('patch 1 line', 'warm', repeats, (i) =>
+      agent.patch(ws.id, [
+        {
+          path: pathOf((i * 11 + 3) % files),
+          edits: [
+            {
+              find: `= ${(i * 11 + 3) % files};`,
+              replace: `= ${(i * 11 + 3) % files} + 1;`,
+            },
+          ],
+        },
+      ])
+    );
+    await measure('files page of 100', 'warm', repeats, () =>
+      agent.files(ws.id, { limit: 100 })
+    );
+    await measure('changes', 'warm', repeats, () => agent.changes(ws.id));
+    await measure('query 100 files', 'warm', Math.min(repeats, 5), () =>
+      agent.query(ws.id, { text: 'export const', prefix: 'src/d0000/' })
+    );
+
+    return {
+      files,
+      size,
+      origin: options.originName,
+      startedAt,
+      repository: { records: trusted.length, bytes: repositoryBytes },
+      revisionBytes,
+      calls,
+    };
+  } finally {
+    await server.stop(true);
+  }
+}

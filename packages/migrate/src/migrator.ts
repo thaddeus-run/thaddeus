@@ -73,6 +73,14 @@ import {
   writeSummary,
 } from './summary';
 import {
+  contentKey,
+  factsKey,
+  repositoryKey,
+  type StoredContent,
+  type StoredFacts,
+  trustedPrefix,
+} from './trusted';
+import {
   buildWhy,
   claimText,
   forgetWhy,
@@ -242,24 +250,6 @@ export interface MigratorOptions {
   // before the backend: an object cache over `backend` whose verifier is
   // `verifyTrustedObject`. See `TrustedObjectCache`.
   readonly contentCache?: TrustedObjectCache;
-}
-
-interface StoredContent {
-  readonly v: 1;
-  readonly path: string;
-  readonly contentId: string;
-  readonly size: number;
-  readonly sealed: SealedContent;
-}
-
-// A sealed file's FileFacts, in a small record of its own so the patches
-// step can read them without decoding the content record. `putMany` writes
-// it before the content record; a file uploaded before facts were recorded
-// has none. Verify checks it against the file's bytes.
-interface StoredFacts extends FileFacts {
-  readonly v: 1;
-  readonly path: string;
-  readonly contentId: string;
 }
 
 // Every record a consent received, by `kind/key`, sorted, and their digest.
@@ -492,13 +482,6 @@ export const PATCH_BYTES: number = 64 * 1024 * 1024;
 // A content id: the hex blake3 address of a file's bytes.
 const CONTENT_ID = /^[0-9a-f]{64}$/;
 
-/**
- * The digest a repository's records are filed under, from its name: the
- * third segment of every key under `trusted/<tenant>/` and
- * `migrate/<tenant>/`. ThadHub's usage page names a storage count by it.
- */
-export const repositoryKey = (repo: string): string =>
-  digest('thaddeus.migrate.name', repo);
 const fileKey = (f: FileRef): string => `${f.path}\0${f.contentId}`;
 
 // `trusted/` holds the repository in the trusted-service format: sealed
@@ -526,14 +509,8 @@ const fileKey = (f: FileRef): string => `${f.path}\0${f.contentId}`;
 //   verify/<consent>/sizes/<n>        sizes of the opened files of chunk n
 //   patches/<consent>/cursor          how far building patches has got
 //   state/<seq>                       the state log
-const trustedPrefix = (tenant: string, repo: string): string =>
-  `trusted/${tenant}/${repositoryKey(repo)}/`;
 const migratePrefix = (tenant: string, repo: string): string =>
   `migrate/${tenant}/${repositoryKey(repo)}/`;
-const contentKey = (tenant: string, repo: string, f: FileRef): string =>
-  `${trustedPrefix(tenant, repo)}content/${digest('thaddeus.migrate.path', f.path)}/${f.contentId}`;
-const factsKey = (tenant: string, repo: string, f: FileRef): string =>
-  `${trustedPrefix(tenant, repo)}content-facts/${digest('thaddeus.migrate.path', f.path)}/${f.contentId}`;
 const consentKey = (base: string, consent: string): string =>
   `${base}consent/${consent}`;
 const evidenceKey = (base: string, name: string): string =>
@@ -682,6 +659,9 @@ export class Migrator {
   readonly #testHooks: boolean;
   readonly #contentCache: TrustedObjectCache | undefined;
   readonly #locks = new Map<string, Promise<unknown>>();
+  // The newest migration state `served` has read per repository, null when
+  // it found none.
+  readonly #newest = new Map<string, MigrationState | null>();
 
   constructor(options: MigratorOptions) {
     if (typeof options.backend.putIfAbsent !== 'function') {
@@ -714,6 +694,38 @@ export class Migrator {
     if (state === undefined) return null;
     if (state.v !== 1) unsupported('migration state version', state.v);
     return state;
+  }
+
+  /**
+   * The cutover a repository is served under right now, as the sequence of
+   * that state in its migration state log, or null when it is not served:
+   * never migrated, still being moved in, or rolled back. A rollback and a
+   * new cutover give another sequence, so a caller that keeps anything
+   * about a served repository, as remote workspaces do, can tell that the
+   * repository it knew was withdrawn and written again.
+   *
+   * It is for a caller that asks on every request. `status` lists the state
+   * log each time, which a backend without ordered keys answers by walking
+   * the whole store. This lists it once per repository, also when it finds
+   * no state, and then reads the log forward from the newest state it has
+   * seen: one read that finds no key when nothing changed. A state another
+   * process appended is seen by the next call, so a rollback anywhere stops
+   * serving here.
+   */
+  async served(tenant: string, repo: string): Promise<number | null> {
+    const key = `${tenant}\n${repo}`;
+    let newest = this.#newest.get(key);
+    if (newest === undefined) newest = await this.status(tenant, repo);
+    for (;;) {
+      const next: MigrationState | undefined = await this.#read<MigrationState>(
+        `${migratePrefix(tenant, repo)}state/${pad(newest === null ? 0 : newest.seq + 1)}`
+      );
+      if (next === undefined) break;
+      if (next.v !== 1) unsupported('migration state version', next.v);
+      newest = next;
+    }
+    this.#newest.set(key, newest);
+    return newest?.state === 'cutover' ? newest.seq : null;
   }
 
   /**

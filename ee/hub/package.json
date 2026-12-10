@@ -21,6 +21,7 @@
     "@thaddeus.run/provenance": "workspace:*",
     "@thaddeus.run/store": "workspace:*",
     "@thaddeus.run/trust": "workspace:*",
+    "@thaddeus.run/workspace": "workspace:*",
     "aws4fetch": "catalog:",
     "better-auth": "catalog:",
     "drizzle-orm": "catalog:",

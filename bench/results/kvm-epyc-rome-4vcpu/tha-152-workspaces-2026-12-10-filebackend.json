@@ -1,0 +1,603 @@
+{
+  "commit": "01e7750a227d1f18e6a4e1d57891a7883c9db677",
+  "runs": [
+    {
+      "files": 1000,
+      "size": 2048,
+      "origin": "FileBackend",
+      "startedAt": "2026-12-10T17:39:45.201Z",
+      "repository": {
+        "records": 4008,
+        "bytes": 4131802
+      },
+      "revisionBytes": 92109,
+      "calls": [
+        {
+          "name": "create",
+          "state": "cold",
+          "calls": 5,
+          "ms": {
+            "p50": 134.486,
+            "p95": 142.497,
+            "max": 142.891,
+            "mean": 127.721
+          },
+          "wire": {
+            "requestBytes": 66,
+            "responseBytes": 630
+          },
+          "origin": {
+            "gets": 9,
+            "getBytes": 1749,
+            "puts": 3,
+            "putBytes": 792,
+            "lists": 2
+          }
+        },
+        {
+          "name": "read 1 base file",
+          "state": "cold",
+          "calls": 5,
+          "ms": {
+            "p50": 64.003,
+            "p95": 74.641,
+            "max": 74.96,
+            "mean": 67.584
+          },
+          "wire": {
+            "requestBytes": 61,
+            "responseBytes": 2939
+          },
+          "origin": {
+            "gets": 15,
+            "getBytes": 96938,
+            "puts": 1,
+            "putBytes": 473,
+            "lists": 1
+          }
+        },
+        {
+          "name": "write 1 file",
+          "state": "cold",
+          "calls": 5,
+          "ms": {
+            "p50": 69.444,
+            "p95": 79.405,
+            "max": 81.59,
+            "mean": 69.326
+          },
+          "wire": {
+            "requestBytes": 2868,
+            "responseBytes": 352
+          },
+          "origin": {
+            "gets": 18.2,
+            "getBytes": 95393,
+            "puts": 4,
+            "putBytes": 4355,
+            "lists": 1
+          }
+        },
+        {
+          "name": "create",
+          "state": "warm",
+          "calls": 30,
+          "ms": {
+            "p50": 6.022,
+            "p95": 9.631,
+            "max": 10.639,
+            "mean": 6.572
+          },
+          "wire": {
+            "requestBytes": 66,
+            "responseBytes": 630
+          },
+          "origin": {
+            "gets": 7,
+            "getBytes": 662,
+            "puts": 3,
+            "putBytes": 792,
+            "lists": 0
+          }
+        },
+        {
+          "name": "get",
+          "state": "warm",
+          "calls": 30,
+          "ms": {
+            "p50": 3.275,
+            "p95": 6.097,
+            "max": 6.497,
+            "mean": 3.755
+          },
+          "wire": {
+            "requestBytes": 20,
+            "responseBytes": 636
+          },
+          "origin": {
+            "gets": 7,
+            "getBytes": 0,
+            "puts": 0,
+            "putBytes": 0,
+            "lists": 0
+          }
+        },
+        {
+          "name": "read 1 base file",
+          "state": "warm",
+          "calls": 30,
+          "ms": {
+            "p50": 4.212,
+            "p95": 6.277,
+            "max": 8.417,
+            "mean": 4.578
+          },
+          "wire": {
+            "requestBytes": 61,
+            "responseBytes": 2939
+          },
+          "origin": {
+            "gets": 10,
+            "getBytes": 3005,
+            "puts": 1,
+            "putBytes": 473,
+            "lists": 0
+          }
+        },
+        {
+          "name": "write 1 file",
+          "state": "warm",
+          "calls": 30,
+          "ms": {
+            "p50": 7.374,
+            "p95": 9.875,
+            "max": 10.601,
+            "mean": 7.477
+          },
+          "wire": {
+            "requestBytes": 2863.7,
+            "responseBytes": 352
+          },
+          "origin": {
+            "gets": 10,
+            "getBytes": 0,
+            "puts": 4,
+            "putBytes": 4351,
+            "lists": 0
+          }
+        },
+        {
+          "name": "write 3 files",
+          "state": "warm",
+          "calls": 30,
+          "ms": {
+            "p50": 8.577,
+            "p95": 11.682,
+            "max": 12.448,
+            "mean": 8.642
+          },
+          "wire": {
+            "requestBytes": 8439,
+            "responseBytes": 775
+          },
+          "origin": {
+            "gets": 14.1,
+            "getBytes": 0,
+            "puts": 10,
+            "putBytes": 11820,
+            "lists": 0
+          }
+        },
+        {
+          "name": "read 1 changed file",
+          "state": "warm",
+          "calls": 30,
+          "ms": {
+            "p50": 4.896,
+            "p95": 7.852,
+            "max": 8.207,
+            "mean": 5.329
+          },
+          "wire": {
+            "requestBytes": 50.7,
+            "responseBytes": 2929.7
+          },
+          "origin": {
+            "gets": 10,
+            "getBytes": 2997.3,
+            "puts": 1,
+            "putBytes": 462.7,
+            "lists": 0
+          }
+        },
+        {
+          "name": "patch 1 line",
+          "state": "warm",
+          "calls": 30,
+          "ms": {
+            "p50": 10.599,
+            "p95": 14.975,
+            "max": 15.391,
+            "mean": 10.871
+          },
+          "wire": {
+            "requestBytes": 351.3,
+            "responseBytes": 435
+          },
+          "origin": {
+            "gets": 19,
+            "getBytes": 3177,
+            "puts": 5,
+            "putBytes": 4935,
+            "lists": 0
+          }
+        },
+        {
+          "name": "files page of 100",
+          "state": "warm",
+          "calls": 30,
+          "ms": {
+            "p50": 3.655,
+            "p95": 6.504,
+            "max": 9.338,
+            "mean": 4.231
+          },
+          "wire": {
+            "requestBytes": 31,
+            "responseBytes": 11628
+          },
+          "origin": {
+            "gets": 7,
+            "getBytes": 0,
+            "puts": 0,
+            "putBytes": 0,
+            "lists": 0
+          }
+        },
+        {
+          "name": "changes",
+          "state": "warm",
+          "calls": 30,
+          "ms": {
+            "p50": 3.372,
+            "p95": 6.229,
+            "max": 6.498,
+            "mean": 3.828
+          },
+          "wire": {
+            "requestBytes": 20,
+            "responseBytes": 19020
+          },
+          "origin": {
+            "gets": 7,
+            "getBytes": 0,
+            "puts": 0,
+            "putBytes": 0,
+            "lists": 0
+          }
+        },
+        {
+          "name": "query 100 files",
+          "state": "warm",
+          "calls": 5,
+          "ms": {
+            "p50": 117.133,
+            "p95": 125.489,
+            "max": 127.435,
+            "mean": 113.385
+          },
+          "wire": {
+            "requestBytes": 63,
+            "responseBytes": 8507
+          },
+          "origin": {
+            "gets": 307,
+            "getBytes": 300572,
+            "puts": 100,
+            "putBytes": 47300,
+            "lists": 0
+          }
+        }
+      ]
+    },
+    {
+      "files": 10000,
+      "size": 2048,
+      "origin": "FileBackend",
+      "startedAt": "2026-12-10T17:40:15.925Z",
+      "repository": {
+        "records": 40008,
+        "bytes": 41274794
+      },
+      "revisionBytes": 920109,
+      "calls": [
+        {
+          "name": "create",
+          "state": "cold",
+          "calls": 5,
+          "ms": {
+            "p50": 918.376,
+            "p95": 1011.987,
+            "max": 1020.651,
+            "mean": 924.404
+          },
+          "wire": {
+            "requestBytes": 66,
+            "responseBytes": 630
+          },
+          "origin": {
+            "gets": 9,
+            "getBytes": 1749,
+            "puts": 3,
+            "putBytes": 792,
+            "lists": 2
+          }
+        },
+        {
+          "name": "read 1 base file",
+          "state": "cold",
+          "calls": 5,
+          "ms": {
+            "p50": 507.522,
+            "p95": 696.535,
+            "max": 732.506,
+            "mean": 547.573
+          },
+          "wire": {
+            "requestBytes": 61,
+            "responseBytes": 2939
+          },
+          "origin": {
+            "gets": 15,
+            "getBytes": 924938,
+            "puts": 1,
+            "putBytes": 473,
+            "lists": 1
+          }
+        },
+        {
+          "name": "write 1 file",
+          "state": "cold",
+          "calls": 5,
+          "ms": {
+            "p50": 504.668,
+            "p95": 538.195,
+            "max": 545.605,
+            "mean": 496.661
+          },
+          "wire": {
+            "requestBytes": 2868,
+            "responseBytes": 352
+          },
+          "origin": {
+            "gets": 18.2,
+            "getBytes": 923393,
+            "puts": 4,
+            "putBytes": 4355,
+            "lists": 1
+          }
+        },
+        {
+          "name": "create",
+          "state": "warm",
+          "calls": 30,
+          "ms": {
+            "p50": 5.488,
+            "p95": 12.673,
+            "max": 14.13,
+            "mean": 7.253
+          },
+          "wire": {
+            "requestBytes": 66,
+            "responseBytes": 630
+          },
+          "origin": {
+            "gets": 7,
+            "getBytes": 662,
+            "puts": 3,
+            "putBytes": 792,
+            "lists": 0
+          }
+        },
+        {
+          "name": "get",
+          "state": "warm",
+          "calls": 30,
+          "ms": {
+            "p50": 3.609,
+            "p95": 12.022,
+            "max": 12.804,
+            "mean": 5.479
+          },
+          "wire": {
+            "requestBytes": 20,
+            "responseBytes": 636
+          },
+          "origin": {
+            "gets": 7,
+            "getBytes": 0,
+            "puts": 0,
+            "putBytes": 0,
+            "lists": 0
+          }
+        },
+        {
+          "name": "read 1 base file",
+          "state": "warm",
+          "calls": 30,
+          "ms": {
+            "p50": 4.86,
+            "p95": 12.878,
+            "max": 13.697,
+            "mean": 6.84
+          },
+          "wire": {
+            "requestBytes": 61,
+            "responseBytes": 2939
+          },
+          "origin": {
+            "gets": 10,
+            "getBytes": 3005,
+            "puts": 1,
+            "putBytes": 473,
+            "lists": 0
+          }
+        },
+        {
+          "name": "write 1 file",
+          "state": "warm",
+          "calls": 30,
+          "ms": {
+            "p50": 11.678,
+            "p95": 13.892,
+            "max": 15.599,
+            "mean": 10.279
+          },
+          "wire": {
+            "requestBytes": 2863.7,
+            "responseBytes": 352
+          },
+          "origin": {
+            "gets": 10,
+            "getBytes": 0,
+            "puts": 4,
+            "putBytes": 4351,
+            "lists": 0
+          }
+        },
+        {
+          "name": "write 3 files",
+          "state": "warm",
+          "calls": 30,
+          "ms": {
+            "p50": 9.753,
+            "p95": 14.099,
+            "max": 14.594,
+            "mean": 8.889
+          },
+          "wire": {
+            "requestBytes": 8439,
+            "responseBytes": 775
+          },
+          "origin": {
+            "gets": 14.1,
+            "getBytes": 0,
+            "puts": 10,
+            "putBytes": 11820,
+            "lists": 0
+          }
+        },
+        {
+          "name": "read 1 changed file",
+          "state": "warm",
+          "calls": 30,
+          "ms": {
+            "p50": 4.354,
+            "p95": 11.329,
+            "max": 12.454,
+            "mean": 6.106
+          },
+          "wire": {
+            "requestBytes": 50.7,
+            "responseBytes": 2929.7
+          },
+          "origin": {
+            "gets": 10,
+            "getBytes": 2997.3,
+            "puts": 1,
+            "putBytes": 462.7,
+            "lists": 0
+          }
+        },
+        {
+          "name": "patch 1 line",
+          "state": "warm",
+          "calls": 30,
+          "ms": {
+            "p50": 14.74,
+            "p95": 19.178,
+            "max": 27.309,
+            "mean": 14.605
+          },
+          "wire": {
+            "requestBytes": 351.3,
+            "responseBytes": 435
+          },
+          "origin": {
+            "gets": 19,
+            "getBytes": 3177,
+            "puts": 5,
+            "putBytes": 4935,
+            "lists": 0
+          }
+        },
+        {
+          "name": "files page of 100",
+          "state": "warm",
+          "calls": 30,
+          "ms": {
+            "p50": 3.908,
+            "p95": 11.677,
+            "max": 13.685,
+            "mean": 5.705
+          },
+          "wire": {
+            "requestBytes": 31,
+            "responseBytes": 11628
+          },
+          "origin": {
+            "gets": 7,
+            "getBytes": 0,
+            "puts": 0,
+            "putBytes": 0,
+            "lists": 0
+          }
+        },
+        {
+          "name": "changes",
+          "state": "warm",
+          "calls": 30,
+          "ms": {
+            "p50": 4.973,
+            "p95": 13.052,
+            "max": 13.344,
+            "mean": 6.799
+          },
+          "wire": {
+            "requestBytes": 20,
+            "responseBytes": 19020
+          },
+          "origin": {
+            "gets": 7,
+            "getBytes": 0,
+            "puts": 0,
+            "putBytes": 0,
+            "lists": 0
+          }
+        },
+        {
+          "name": "query 100 files",
+          "state": "warm",
+          "calls": 5,
+          "ms": {
+            "p50": 121.823,
+            "p95": 147.721,
+            "max": 151.142,
+            "mean": 123.825
+          },
+          "wire": {
+            "requestBytes": 63,
+            "responseBytes": 8507
+          },
+          "origin": {
+            "gets": 307,
+            "getBytes": 300572,
+            "puts": 100,
+            "putBytes": 47300,
+            "lists": 0
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -85,6 +85,7 @@
         "@thaddeus.run/reputation": "workspace:*",
         "@thaddeus.run/server": "workspace:*",
         "@thaddeus.run/store": "workspace:*",
+        "@thaddeus.run/workspace": "workspace:*",
         "ajv": "catalog:",
       },
       "devDependencies": {
@@ -111,6 +112,7 @@
         "@thaddeus.run/provenance": "workspace:*",
         "@thaddeus.run/store": "workspace:*",
         "@thaddeus.run/trust": "workspace:*",
+        "@thaddeus.run/workspace": "workspace:*",
         "aws4fetch": "catalog:",
         "better-auth": "catalog:",
         "drizzle-orm": "catalog:",
@@ -739,6 +741,26 @@
         "@thaddeus.run/identity": "workspace:*",
         "@thaddeus.run/log": "workspace:*",
         "@thaddeus.run/store": "workspace:*",
+        "@types/bun": "catalog:",
+        "@typescript/native-preview": "catalog:",
+        "tsdown": "catalog:",
+        "typescript": "catalog:",
+      },
+    },
+    "packages/workspace": {
+      "name": "@thaddeus.run/workspace",
+      "version": "0.1.14-alpha",
+      "dependencies": {
+        "@noble/hashes": "catalog:",
+        "@thaddeus.run/authority": "workspace:*",
+        "@thaddeus.run/identity": "workspace:*",
+        "@thaddeus.run/migrate": "workspace:*",
+        "@thaddeus.run/store": "workspace:*",
+      },
+      "devDependencies": {
+        "@thaddeus.run/client": "workspace:*",
+        "@thaddeus.run/persist": "workspace:*",
+        "@thaddeus.run/server": "workspace:*",
         "@types/bun": "catalog:",
         "@typescript/native-preview": "catalog:",
         "tsdown": "catalog:",
@@ -1509,6 +1531,8 @@
     "@thaddeus.run/trust": ["@thaddeus.run/trust@workspace:packages/trust"],
 
     "@thaddeus.run/watch": ["@thaddeus.run/watch@workspace:packages/watch"],
+
+    "@thaddeus.run/workspace": ["@thaddeus.run/workspace@workspace:packages/workspace"],
 
     "@tybys/wasm-util": ["@tybys/wasm-util@0.10.3", "", { "dependencies": { "tslib": "^2.4.0" } }, "sha512-F3fo1MYrRJYL3zER0OUOmkutjr1Vp23m7OsSgp7nq4SP6OqX6C/56XFIPAl5bt3zaBRjmW7SGz3u/6LwFpYcOg=="],
 

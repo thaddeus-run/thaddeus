@@ -715,8 +715,29 @@ describe('every route checks access', () => {
         status: 400,
       },
     ],
+    // The workspace calls: one that names no workspace and one that does.
+    'trusted/$org/$repo/workspaces/$.ts': [
+      {
+        method: 'POST',
+        path: () => `/api/trusted/${acme}/web/workspaces/list`,
+        status: 401,
+      },
+      {
+        method: 'POST',
+        path: () =>
+          `/api/trusted/${acme}/web/workspaces/${'0'.repeat(32)}/read`,
+        status: 401,
+      },
+    ],
     'trusted/$org/issue.ts': [
       { method: 'POST', path: () => `/api/trusted/${acme}/issue`, status: 400 },
+    ],
+    'trusted/$org/revoke.ts': [
+      {
+        method: 'POST',
+        path: () => `/api/trusted/${acme}/revoke`,
+        status: 400,
+      },
     ],
     'trusted/$org/resolve.ts': [
       {
@@ -737,6 +758,9 @@ describe('every route checks access', () => {
     ],
     'why/$org/$repo/$version.ts': [
       { method: 'GET', path: () => `/api/why/${acme}/web/2`, status: 401 },
+    ],
+    'workspaces/$org/$repo.ts': [
+      { method: 'GET', path: () => `/api/workspaces/${acme}/web`, status: 401 },
     ],
   };
 
@@ -788,6 +812,8 @@ describe('every route checks access', () => {
     const cases: [string, string][] = [
       [`/api/trusted/${acme}/issue`, record(null)],
       [`/api/trusted/${acme}/issue`, record({ request: null, proof: {} })],
+      [`/api/trusted/${acme}/revoke`, record(null)],
+      [`/api/trusted/${acme}/revoke`, record({ request: null, proof: {} })],
       [`/api/trusted/${acme}/web/migrate/prepare`, 'null'],
       ['/api/hub/link/start', 'null'],
       ['/api/hub/link/complete', 'null'],

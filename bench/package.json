@@ -22,6 +22,7 @@
     "@thaddeus.run/reputation": "workspace:*",
     "@thaddeus.run/server": "workspace:*",
     "@thaddeus.run/store": "workspace:*",
+    "@thaddeus.run/workspace": "workspace:*",
     "ajv": "catalog:"
   },
   "devDependencies": {

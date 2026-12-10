@@ -42,7 +42,16 @@ import {
   type VersionWhy,
   wholeFilePatch,
 } from '@thaddeus.run/migrate';
-import { BackendError, decodeRecord } from '@thaddeus.run/store';
+import { BackendError, decodeRecord, encodeRecord } from '@thaddeus.run/store';
+import {
+  callWorkspace,
+  decodeBody,
+  isFault,
+  servedBy,
+  type WorkspaceOp,
+  type WorkspaceOverview,
+  Workspaces,
+} from '@thaddeus.run/workspace';
 import { DurableObject } from 'cloudflare:workers';
 
 import type { HubEnv } from '../env';
@@ -54,6 +63,7 @@ import {
   type Signed,
   STORAGE_CEILING,
   TrustedError,
+  type WorkspaceRequest,
 } from './client';
 import {
   type BucketCheck,
@@ -143,6 +153,7 @@ interface Service {
   readonly authority: Authority;
   readonly custody: KeyCustody;
   readonly migrator: Migrator;
+  readonly workspaces: Workspaces;
 }
 
 // The scope each migration step needs, over the whole repository. The
@@ -241,7 +252,16 @@ export class TenantObject extends DurableObject<HubEnv> {
         backend,
         testHooks: env.HUB_TEST_HOOKS === '1',
       });
-      this.#service = { backend, authority, custody, migrator };
+      // Remote workspaces over the same backend: a workspace is served only
+      // while its repository is cut over, as every other read is.
+      const workspaces = new Workspaces({
+        authority,
+        custody,
+        backend,
+        served: servedBy(migrator),
+        now: () => Date.now() + this.#clockOffset,
+      });
+      this.#service = { backend, authority, custody, migrator, workspaces };
       // An organization from before the storage count sizes its rows in the
       // alarm, a slice at a time (see alarm). Otherwise the alarm copies the
       // day's counts to Postgres; it is armed here, where the object has its
@@ -777,6 +797,79 @@ export class TenantObject extends DurableObject<HubEnv> {
     });
   }
 
+  /**
+   * One call of the remote workspace API (`@thaddeus.run/workspace`), as
+   * the Worker read it from a signed request. The authority checks the
+   * credential and the proof against the action the call's input fixes, and
+   * the workspace service does the rest. A call that stores something is
+   * refused at `storageLimit`, as a storing migration step is (see #gate),
+   * once it is authorized, so a caller without a credential learns nothing
+   * about the organization's storage. The answer is the call's result as a
+   * store record, ready to send, and a refusal keeps its `details`.
+   */
+  async workspace(
+    request: WorkspaceRequest,
+    storageLimit: number | null
+  ): Promise<Outcome<Uint8Array>> {
+    this.#maybeFail('workspace');
+    return this.#run(async () => {
+      const { authority, workspaces } = this.#svc();
+      const { body, op, ...route } = request;
+      const result = await callWorkspace(
+        {
+          authority,
+          workspaces,
+          now: () => Date.now() + this.#clockOffset,
+          authorized: async ({ stores }) => {
+            if (stores && storageLimit !== null) await this.#gate(storageLimit);
+          },
+        },
+        {
+          ...route,
+          op: op as WorkspaceOp,
+          // The Worker signs every action for this object's own tenant.
+          tenant: this.#tenant,
+          input: decodeBody(body),
+        }
+      ).catch((error: unknown) => {
+        // A stored record that is missing or wrong is a fault in this
+        // object's storage, not something the caller did. The caller gets
+        // its code with a 500; the log gets what happened.
+        const code = (error as { code?: unknown }).code;
+        if (typeof code === 'string' && isFault(code)) {
+          console.error(
+            `workspace store fault in ${op} on ${request.repo}: ${String((error as Error).message)}`
+          );
+        }
+        throw error;
+      });
+      return new Uint8Array(encodeRecord(result ?? null));
+    });
+  }
+
+  /**
+   * Every workspace of one repository with where it stands, a page at a
+   * time, under a read authorization. The Worker has already decided the
+   * viewer may see them all: it asks only for an organization's admins.
+   * The answer names no path and holds no content.
+   */
+  async workspaceOverview(
+    signed: Signed,
+    after: string | null
+  ): Promise<
+    Outcome<{ workspaces: readonly WorkspaceOverview[]; next: string | null }>
+  > {
+    return this.#run(async () => {
+      if (signed.action.scope !== 'read') {
+        throw new AuthorityError('scope_denied', 'reading needs read');
+      }
+      return this.#svc().workspaces.overview(
+        await this.#authorize(signed),
+        after === null ? {} : { after }
+      );
+    });
+  }
+
   // One migration step: checks its scope and authorizes it, then, for a
   // step given `storageLimit`, checks the organization may store more, so a
   // caller without a credential learns nothing about its storage.
@@ -1033,9 +1126,16 @@ export class TenantObject extends DurableObject<HubEnv> {
     try {
       return { ok: true, value: await call() };
     } catch (error) {
-      const code = (error as { code?: unknown }).code;
+      const { code, details } = error as { code?: unknown; details?: unknown };
       if (error instanceof Error && typeof code === 'string') {
-        return { ok: false, code, message: error.message };
+        return {
+          ok: false,
+          code,
+          message: error.message,
+          ...(details !== null && typeof details === 'object'
+            ? { details: JSON.stringify(details) }
+            : {}),
+        };
       }
       throw error;
     }

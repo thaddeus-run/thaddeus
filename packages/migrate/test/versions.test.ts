@@ -70,6 +70,40 @@ async function migrated() {
   return { owner, s, source, st, main };
 }
 
+describe('whether a repository is served', () => {
+  test('served names the cutover and follows the state log without listing it again', async () => {
+    const { s, st, owner } = await migrated();
+    const cutover = (await s.migrator.status('acme', 'web'))?.seq;
+    expect(cutover).toBeGreaterThan(0);
+    expect(await s.migrator.served('acme', 'web')).toBe(cutover as number);
+    expect(await s.migrator.served('acme', 'never-migrated')).toBeNull();
+    // Once it has asked about a repository, a call lists nothing, also for
+    // one that has no state at all.
+    let lists = 0;
+    const list = s.backend.list.bind(s.backend);
+    s.backend.list = (prefix: string) => {
+      lists += 1;
+      return list(prefix);
+    };
+    try {
+      expect(await s.migrator.served('acme', 'web')).toBe(cutover as number);
+      expect(await s.migrator.served('acme', 'never-migrated')).toBeNull();
+      expect(lists).toBe(0);
+      // Another process rolls the repository back; this one sees it on its
+      // next call.
+      const other = await s.reopen();
+      const theirs = await steps(other, owner, 'acme', 'web');
+      await other.migrator.rollback(theirs.integrate);
+      lists = 0;
+      expect(await s.migrator.served('acme', 'web')).toBeNull();
+      expect(lists).toBe(0);
+      await refused(s.migrator.tree(st.read, 'main'), 'wrong_state');
+    } finally {
+      s.backend.list = list;
+    }
+  });
+});
+
 describe('reading earlier versions of a migrated repository', () => {
   test('versions lists every service head record of the view, oldest first', async () => {
     const { s, st, main } = await migrated();

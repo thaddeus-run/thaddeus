@@ -1,0 +1,240 @@
+import type {
+  Authority,
+  Authorization,
+  IssueRequest,
+  Proof,
+  RevokeRequest,
+} from '@thaddeus.run/authority';
+
+import { WorkspaceError } from './errors';
+import {
+  actionFor,
+  type ChangesInput,
+  type CreateInput,
+  type FilesInput,
+  type GetInput,
+  type ListInput,
+  type MembersInput,
+  OPS,
+  parseInput,
+  type PatchInput,
+  type QueryInput,
+  readActionFor,
+  type ReadInput,
+  type SessionInput,
+  type SessionResult,
+  type ShareInput,
+  STORING_OPS,
+  WORKSPACE_OPS,
+  type WorkspaceOp,
+  type WriteInput,
+} from './protocol';
+import type { Workspaces } from './workspaces';
+
+// One workspace call as any transport hands it over: what was asked, and
+// the credential and proof it came with. An HTTP handler builds this from a
+// request; a host that runs the service behind its own RPC, as ThadHub does
+// inside a Durable Object, builds it there. Nothing here knows about HTTP.
+export interface WorkspaceCall {
+  readonly op: WorkspaceOp;
+  readonly tenant: string;
+  readonly repo: string;
+  // The workspace a call acts on. Left out for `session`, `create` and
+  // `list`.
+  readonly workspace?: string;
+  // The call's input, decoded but not yet checked.
+  readonly input: unknown;
+  readonly token: string;
+  readonly proof: Proof;
+  // What binds the proof to one transport request, such as `requestDigest`
+  // of an HTTP request. A transport without one leaves it out, and the
+  // caller then signs the action without a digest.
+  readonly digest?: string;
+  // For `patch`: what binds its second proof, the same request with an
+  // empty body.
+  readonly readDigest?: string;
+}
+
+export interface WorkspaceService {
+  readonly authority: Authority;
+  readonly workspaces: Workspaces;
+  readonly now?: () => number;
+  /**
+   * Called once a call's credential and proof are accepted, before the
+   * service acts. `stores` says whether the call stores anything. A host
+   * puts the checks here whose answer only an authorized caller may learn,
+   * such as a storage limit; what it throws refuses the call.
+   */
+  readonly authorized?: (
+    call: { readonly op: WorkspaceOp; readonly stores: boolean },
+    authorization: Authorization
+  ) => void | Promise<void>;
+}
+
+/**
+ * Runs one workspace call: checks its input, works out the action the caller
+ * must have signed, authorizes the credential and proof for exactly that
+ * action, and hands the authorization to the service. A refusal is thrown
+ * as a `WorkspaceError`, an `AuthorityError` or a `MigrationError`, each
+ * with a stable `code`.
+ *
+ * The input is checked before the credential, so a malformed request spends
+ * no nonce. Nothing is read from storage before the authority has accepted
+ * the proof.
+ */
+export async function callWorkspace(
+  service: WorkspaceService,
+  call: WorkspaceCall
+): Promise<unknown> {
+  const { authority, workspaces } = service;
+  const { op } = call;
+  if (!(OPS as readonly string[]).includes(op)) {
+    throw new WorkspaceError('malformed', 'no such workspace call');
+  }
+  const input = parseInput(op, call.input);
+  const needsWorkspace = WORKSPACE_OPS.has(op);
+  if (needsWorkspace !== (call.workspace !== undefined)) {
+    throw new WorkspaceError(
+      'malformed',
+      needsWorkspace
+        ? `${op} acts on one workspace`
+        : `${op} names no workspace`
+    );
+  }
+  const id = call.workspace ?? '';
+  const target = { tenant: call.tenant, repo: call.repo };
+  const authorization = await authority.authorize(
+    call.token,
+    actionFor(op, target, input, call.digest),
+    call.proof
+  );
+  await service.authorized?.(
+    { op, stores: STORING_OPS.has(op) },
+    authorization
+  );
+  switch (op) {
+    case 'session': {
+      const session = input as SessionInput;
+      const result: SessionResult = {
+        tenant: authorization.tenant,
+        repo: authorization.repo,
+        principal: authorization.principal,
+        subject: authorization.subject,
+        kind: authorization.kind,
+        credential: authorization.credential,
+        scope: session.scope,
+        paths: authorization.paths,
+        except: authorization.except,
+        expiresAt: authorization.expiresAt,
+        policyVersion: authorization.policyVersion,
+        now: (service.now ?? Date.now)(),
+      };
+      return result;
+    }
+    case 'create':
+      return workspaces.create(authorization, input as CreateInput);
+    case 'list':
+      return workspaces.list(authorization, input as ListInput);
+    case 'get':
+      return workspaces.get(authorization, id, input as GetInput);
+    case 'files':
+      return workspaces.files(authorization, id, input as FilesInput);
+    case 'changes':
+      return workspaces.changes(authorization, id, input as ChangesInput);
+    case 'read':
+      return workspaces.read(authorization, id, input as ReadInput);
+    case 'write':
+      return workspaces.write(authorization, id, input as WriteInput);
+    case 'patch': {
+      const patch = input as PatchInput;
+      // The second proof, from the same key for the same credential. Its
+      // nonce is spent here too, before anything is opened.
+      const reader = await authority.authorize(
+        call.token,
+        readActionFor(target, patch, call.readDigest),
+        patch.read.proof
+      );
+      return workspaces.patch(authorization, reader, id, patch);
+    }
+    case 'query':
+      return workspaces.query(authorization, id, input as QueryInput);
+    case 'members':
+      return workspaces.members(authorization, id, input as MembersInput);
+    case 'share':
+      return workspaces.share(authorization, id, input as ShareInput);
+  }
+}
+
+// The session calls come before any credential, or end one, so they carry
+// their own signed request and no token.
+
+/** What `openSession` answers: the credential and when it stops working. */
+export interface SessionToken {
+  readonly token: string;
+  readonly expiresAt: number;
+}
+
+function signedRequest<T>(
+  what: string,
+  input: unknown
+): { request: T; proof: Proof } {
+  const body = input as { request?: unknown; proof?: unknown } | null;
+  if (
+    body === null ||
+    typeof body !== 'object' ||
+    body.request === null ||
+    typeof body.request !== 'object' ||
+    body.proof === null ||
+    typeof body.proof !== 'object'
+  ) {
+    throw new WorkspaceError('malformed', `${what} needs request and proof`);
+  }
+  return { request: body.request as T, proof: body.proof as Proof };
+}
+
+/**
+ * Opens a session: a short-lived credential for the key the request names.
+ * A policy member asks for itself, or for an agent key it runs, in which
+ * case the credential is an agent session cut from the member's own grants.
+ * The member's key signs the request.
+ */
+export async function openSession(
+  service: Pick<WorkspaceService, 'authority'>,
+  tenant: string,
+  input: unknown
+): Promise<SessionToken> {
+  const { request, proof } = signedRequest<IssueRequest>('a session', input);
+  if (request.tenant !== tenant) {
+    throw new WorkspaceError(
+      'malformed',
+      'the request names another tenant than the one it was sent to'
+    );
+  }
+  const issued = await service.authority.issue(request, proof);
+  return { token: issued.token, expiresAt: issued.claims.expiresAt };
+}
+
+/**
+ * Ends a session: revokes one credential, or every credential issued so far
+ * to or through a key. The holder, the member behind it or a tenant admin
+ * signs the request. The credential is refused from the next call on, in
+ * every process.
+ */
+export async function closeSession(
+  service: Pick<WorkspaceService, 'authority'>,
+  tenant: string,
+  input: unknown
+): Promise<null> {
+  const { request, proof } = signedRequest<RevokeRequest>(
+    'a revocation',
+    input
+  );
+  if (request.tenant !== tenant) {
+    throw new WorkspaceError(
+      'malformed',
+      'the request names another tenant than the one it was sent to'
+    );
+  }
+  await service.authority.revoke(request, proof);
+  return null;
+}

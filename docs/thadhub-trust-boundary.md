@@ -201,9 +201,16 @@ A migration stores more in the clear beside each file:
 THA-91 checks what ThadHub runs today. These do not exist in ThadHub yet, so
 nothing here vouches for them:
 
-- Search, semantic queries and subscriptions. The authority's
-  `Authorization.allows` and `Authority.check` are where they will filter and
-  re-check (THA-148, THA-152).
+- Search over a repository's history, semantic queries and subscriptions. The
+  authority's `Authorization.allows` and `Authority.check` are where they will
+  filter and re-check (THA-148).
+- Remote workspaces exist since THA-152, and THA-91's checks predate them. An
+  agent's key, which is linked to no user, holds a credential cut from a
+  member's grants and reaches the tenant object through
+  `/api/trusted/:org/:repo/workspaces/`. What a workspace call may read is
+  bounded by that credential and by the workspace's membership, and
+  [`test/workspaces.test.ts`](../ee/hub/test/workspaces.test.ts) checks it.
+  `test/conformance.test.ts` does not cover these routes yet.
 - Execution workers and their isolation from other tenants and from service
   credentials. ThadHub derives every policy from its people and its public
   repositories. The only worker it adds itself is the public reader, so no

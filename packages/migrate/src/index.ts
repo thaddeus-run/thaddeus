@@ -52,7 +52,6 @@ export {
   MISSING_LIMIT,
   PATCH_BYTES,
   PATCH_FILES,
-  repositoryKey,
   TRUSTED_FORMAT,
   VERIFY_BYTES,
   VERIFY_FILES,
@@ -88,11 +87,20 @@ export type {
   PatchLines,
   StoredFilePatch,
 } from './patch';
+export { fileFacts } from './patch';
 export { verifyTrustedObject } from './objects';
 export type { TrustedObjectCache } from './objects';
 export { buildReport, evidenceDigest, REPORT_FORMAT } from './report';
 export type { Report, ReportVersion } from './report';
 export { boundTarget, Source, transfer, transferTo } from './source';
+export {
+  contentKey,
+  factsKey,
+  repositoryKey,
+  revisionKey,
+  trustedPrefix,
+} from './trusted';
+export type { StoredContent, StoredFacts, StoredRevision } from './trusted';
 export { WHY_BYTES, WHY_PAGE } from './why';
 export type { VersionWhy, WhyOp } from './why';
 export type {

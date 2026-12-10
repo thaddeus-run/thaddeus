@@ -1,0 +1,224 @@
+import { blake3 } from '@noble/hashes/blake3';
+import { bytesToHex } from '@noble/hashes/utils';
+import type { PrincipalKind } from '@thaddeus.run/authority';
+import { trustedPrefix } from '@thaddeus.run/migrate';
+
+// What a workspace stores, and where. Everything lives under the
+// repository's own trusted-format prefix, so a host counts it as that
+// repository's storage and a rollback of the repository removes it:
+//
+//   trusted/<tenant>/<repo digest>/workspace/<id>/meta              create once
+//   trusted/<tenant>/<repo digest>/workspace/<id>/journal/<seq>     log
+//   trusted/<tenant>/<repo digest>/workspace/<id>/members/<version> log
+//   trusted/<tenant>/<repo digest>/workspace-of/<key digest>/<id>   index
+//
+// A log is a run of keys numbered from 1, each created once with an atomic
+// create, as the authority keeps its policy versions and revocations
+// (THA-68). Appending is the compare-and-swap: of two writers creating the
+// same number, one wins and the other reads what won. A process that has
+// read a log to `n` learns whether anything changed with one read of
+// `n + 1`. The file contents a workspace changes are not kept here: they are
+// sealed under the repository's content names, where every workspace and
+// every later landing finds them.
+
+const encoder = new TextEncoder();
+
+/** Hex BLAKE3 of a domain-tagged string, for ids and backend keys. */
+export function digest(domain: string, value: string): string {
+  return bytesToHex(blake3(encoder.encode(`${domain}\0${value}`)));
+}
+
+/** Orders strings by UTF-16 code unit, the same on every machine. */
+export function byCodeUnit(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+const pad = (n: number): string => String(n).padStart(12, '0');
+
+/** The revision a workspace was opened on, which never changes under it. */
+export interface WorkspaceBase {
+  readonly view: string;
+  // The view's version the workspace started from, and the revision and the
+  // service head record that version names.
+  readonly version: number;
+  readonly revision: string;
+  readonly head: string;
+}
+
+/** Who a record was written for: the credential's member, key and kind. */
+export interface WorkspaceActor {
+  // The policy member whose authority the credential was cut from.
+  readonly principal: string;
+  // The key that signed the request. It owns what it creates.
+  readonly subject: string;
+  readonly kind: PrincipalKind;
+  readonly credential: string;
+}
+
+/** A workspace's fixed facts, written once when it is created. */
+export interface WorkspaceMeta {
+  readonly v: 1;
+  readonly id: string;
+  readonly tenant: string;
+  readonly repo: string;
+  // The cutover of the repository the workspace was opened under. A
+  // rollback removes the repository's workspaces, and one opened after the
+  // repository was moved in again belongs to another cutover.
+  readonly generation: number;
+  readonly name: string | null;
+  readonly base: WorkspaceBase;
+  readonly owner: WorkspaceActor;
+  readonly createdAt: number;
+  // The creating request's retry id and a digest of what it asked for, so
+  // the same request sent again returns this workspace.
+  readonly retry: RetryMark;
+}
+
+/** A client's retry id with a digest of the request it first carried. */
+export interface RetryMark {
+  readonly id: string;
+  readonly digest: string;
+}
+
+/**
+ * One path a transaction changed: the content id it held before and after,
+ * null on the side where the path holds no file.
+ */
+export interface PathChange {
+  readonly path: string;
+  readonly before: string | null;
+  readonly after: string | null;
+}
+
+/**
+ * One committed transaction. Entries are numbered from 1 with no gaps, and
+ * each names the one before it, so an entry's id fixes the workspace's
+ * whole content given its base: the base revision with every entry's
+ * changes applied in order.
+ */
+export interface JournalEntry {
+  readonly v: 1;
+  readonly workspace: string;
+  readonly seq: number;
+  // The id of entry `seq - 1`, or null for the first.
+  readonly previous: string | null;
+  // What the caller asked for: file edits it sent, or text edits the service
+  // applied to files it read.
+  readonly kind: 'write' | 'patch';
+  // The paths whose content changed, sorted. A transaction that changed
+  // nothing still commits, so its retry is answered from the journal.
+  readonly changes: readonly PathChange[];
+  readonly retry: RetryMark;
+  // Recorded by the service for the credential that sent the request. It is
+  // never that actor's signature (ADR 0006).
+  readonly actor: WorkspaceActor;
+  readonly at: number;
+  // Hex BLAKE3 over every field above.
+  readonly id: string;
+}
+
+/** One key a workspace is shared with, and what it may do there. */
+export interface WorkspaceMember {
+  readonly did: string;
+  // `read` lets the key list and read, `edit` lets it write and patch.
+  // Neither implies the other, as with a credential's scopes.
+  readonly scopes: readonly ('read' | 'edit')[];
+  // Path patterns: `**`, `dir/**` or one exact path.
+  readonly paths: readonly string[];
+  // Patterns left out of `paths`. Absent when nothing is left out.
+  readonly except?: readonly string[];
+}
+
+/** One version of who a workspace is shared with. */
+export interface MembersRecord {
+  readonly v: 1;
+  readonly workspace: string;
+  // 1 for the first change; a workspace nobody shared has no record.
+  readonly version: number;
+  readonly members: readonly WorkspaceMember[];
+  readonly changedBy: WorkspaceActor;
+  readonly at: number;
+}
+
+export const workspacePrefix = (
+  tenant: string,
+  repo: string,
+  id: string
+): string => `${trustedPrefix(tenant, repo)}workspace/${id}/`;
+
+export const metaKey = (tenant: string, repo: string, id: string): string =>
+  `${workspacePrefix(tenant, repo, id)}meta`;
+
+export const journalKey = (
+  tenant: string,
+  repo: string,
+  id: string,
+  seq: number
+): string => `${workspacePrefix(tenant, repo, id)}journal/${pad(seq)}`;
+
+export const membersKey = (
+  tenant: string,
+  repo: string,
+  id: string,
+  version: number
+): string => `${workspacePrefix(tenant, repo, id)}members/${pad(version)}`;
+
+/** The prefix of the index entries for the workspaces one key reaches. */
+export const indexPrefix = (
+  tenant: string,
+  repo: string,
+  did: string
+): string =>
+  `${trustedPrefix(tenant, repo)}workspace-of/${digest('thaddeus.workspace.key', did)}/`;
+
+export const indexKey = (
+  tenant: string,
+  repo: string,
+  did: string,
+  id: string
+): string => `${indexPrefix(tenant, repo, did)}${id}`;
+
+export const WORKSPACE_ID: RegExp = /^[0-9a-f]{32}$/;
+
+/**
+ * A workspace's id, from the cutover it was opened under, who created it
+ * and the retry id of the request. The same request sent again names the
+ * same workspace, two keys can never name each other's, and a workspace
+ * opened after a rollback and a new cutover never takes the id of one from
+ * before.
+ */
+export function workspaceId(
+  tenant: string,
+  repo: string,
+  generation: number,
+  subject: string,
+  retry: string
+): string {
+  return digest(
+    'thaddeus.workspace.id.v1',
+    JSON.stringify([tenant, repo, generation, subject, retry])
+  ).slice(0, 32);
+}
+
+/** The id of a journal entry: a digest of every field but the id itself. */
+export function entryId(entry: Omit<JournalEntry, 'id'>): string {
+  return digest(
+    'thaddeus.workspace.entry.v1',
+    JSON.stringify([
+      entry.v,
+      entry.workspace,
+      entry.seq,
+      entry.previous,
+      entry.kind,
+      entry.changes.map((c) => [c.path, c.before, c.after]),
+      [entry.retry.id, entry.retry.digest],
+      [
+        entry.actor.principal,
+        entry.actor.subject,
+        entry.actor.kind,
+        entry.actor.credential,
+      ],
+      entry.at,
+    ])
+  );
+}

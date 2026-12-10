@@ -31,9 +31,33 @@ export interface Signed {
 
 // How a tenant object answers. Workers RPC keeps only an error's message, so
 // refusals travel as data with the authority's or migrator's stable code.
+// A workspace refusal also carries `details`, such as the paths a stale write
+// lost on, as JSON text.
 export type Outcome<T> =
   | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly code: string; readonly message: string };
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly message: string;
+      readonly details?: string;
+    };
+
+/**
+ * One call of the remote workspace API as the Worker hands it to a tenant
+ * object: which call, on which workspace, the request's body as it arrived
+ * and what binds its proofs to the request.
+ */
+export interface WorkspaceRequest {
+  readonly op: string;
+  readonly repo: string;
+  readonly workspace?: string;
+  readonly body: Uint8Array;
+  readonly token: string;
+  readonly proof: Proof;
+  readonly digest: string;
+  // For a patch: the digest its second proof carries.
+  readonly readDigest?: string;
+}
 
 /** A refusal from the trusted service, with its stable code. */
 export class TrustedError extends Error {
