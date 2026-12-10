@@ -992,9 +992,20 @@ export class Authority {
     checkProofSignature(change.admin, POLICY_DOMAIN, body, proof);
     const wanted = canonicalPolicyBody(change.policy);
     return this.#exclusive(change.tenant, async () => {
-      await this.#cachedOrFresh(change.tenant, () =>
-        this.#assertKnown(this.policy(change.tenant), change.admin)
-      );
+      try {
+        await this.#cachedOrFresh(change.tenant, () =>
+          this.#assertKnown(this.policy(change.tenant), change.admin)
+        );
+      } catch (error) {
+        // An admin whose change removed them can still retry it and get the
+        // version it wrote; the proof was checked above.
+        if (
+          !(error instanceof AuthorityError) ||
+          (await this.#sameChange(change, wanted)) === null
+        ) {
+          throw error;
+        }
+      }
       return this.#audited(
         {
           tenant: change.tenant,
@@ -1245,12 +1256,17 @@ export class Authority {
             );
           }
           // `through` reaches past this process's clock by the most another
-          // process's clock may run ahead, so a credential issued anywhere
-          // before now is caught.
+          // process's clock may run ahead, and past every earlier DID
+          // revocation in the tenant, since a credential issued after one of
+          // those is dated just past it. So a credential issued anywhere
+          // before now is caught, whatever this process's clock reads.
           await this.#appendRevocation(request.tenant, {
             did,
             at,
-            through: at + this.#clockSkew,
+            through: Math.max(
+              at + this.#clockSkew,
+              this.#latestDidRevocation(request.tenant) + 1
+            ),
             by: request.actor,
           });
           return `every credential to or through ${did}`;
@@ -1282,6 +1298,18 @@ export class Authority {
         `${did} holds nothing in ${policy.tenant}`
       );
     }
+  }
+
+  // The latest time through which any DID revocation in the tenant reaches,
+  // or -1 when there is none. `issue` dates no credential later than one
+  // past it unless its own clock reads later.
+  #latestDidRevocation(tenant: string): number {
+    let latest = -1;
+    const prefix = `${tenant}\n`;
+    for (const [key, through] of this.#revokedDids) {
+      if (key.startsWith(prefix) && through > latest) latest = through;
+    }
+    return latest;
   }
 
   // Notes that credentials issued to or through `did` up to `through` are

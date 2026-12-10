@@ -19,9 +19,9 @@ moon run :build && moon run root:lint
 
 | Check            | Result                                                                     |
 | ---------------- | -------------------------------------------------------------------------- |
-| `authority:test` | 183 pass, 0 fail (144 before). Before review: 179, four full runs in a row |
+| `authority:test` | 185 pass, 0 fail (144 before). Before review: 179, four full runs in a row |
 | `migrate:test`   | 145 pass, 0 fail                                                           |
-| `bench:test`     | 152 pass, 0 fail (147 before)                                              |
+| `bench:test`     | 153 pass, 0 fail (147 before)                                              |
 | `cache:test`     | 40 pass, 0 fail                                                            |
 | Typecheck        | clean for authority, migrate, bench and hub                                |
 | `root:lint`      | 0 errors; none of its 116 warnings is in a file this change touches        |
@@ -38,24 +38,26 @@ Each guard below was broken on its own in a copy of `authority.ts`, and the
 coordination tests were run against it. Every one failed at least one test. The
 file was restored after each and checked against the original.
 
-| Guard broken                                            | Tests that failed |
-| ------------------------------------------------------- | ----------------- |
-| Reading the tenant's logs forward before deciding       | 17                |
-| Reading the gates again after signing                   | 4                 |
-| A lock per view, instead of one per tenant              | 1                 |
-| A veto id derived from the attempt                      | 1                 |
-| Returning the version a lost policy change wrote        | 1                 |
-| `through` reaching past the revoker's clock             | 1                 |
-| Dating a credential past a DID revocation it has seen   | 1                 |
-| `head()` reading past its cache                         | 1                 |
-| Reading the view's veto log forward                     | 5                 |
-| Noting the gate positions in the tick of the reads      | 1                 |
-| Writing the old-release copy of a veto on a retry       | 1                 |
-| Writing the old-release copy of a withdrawal on a retry | 1                 |
-| Repository and view in a veto's attempt id              | 1                 |
-| Checking a revocation log entry's tenant and sequence   | 1                 |
-| `clockSkewMs` under half the proof window               | 2                 |
-| Checking revocation log entries when an authority opens | 1                 |
+| Guard broken                                              | Tests that failed |
+| --------------------------------------------------------- | ----------------- |
+| Reading the tenant's logs forward before deciding         | 17                |
+| Reading the gates again after signing                     | 4                 |
+| A lock per view, instead of one per tenant                | 1                 |
+| A veto id derived from the attempt                        | 1                 |
+| Returning the version a lost policy change wrote          | 1                 |
+| `through` reaching past the revoker's clock               | 1                 |
+| Dating a credential past a DID revocation it has seen     | 1                 |
+| `head()` reading past its cache                           | 1                 |
+| Reading the view's veto log forward                       | 5                 |
+| Noting the gate positions in the tick of the reads        | 1                 |
+| Writing the old-release copy of a veto on a retry         | 1                 |
+| Writing the old-release copy of a withdrawal on a retry   | 1                 |
+| Repository and view in a veto's attempt id                | 1                 |
+| Checking a revocation log entry's tenant and sequence     | 1                 |
+| `clockSkewMs` under half the proof window                 | 2                 |
+| Checking revocation log entries when an authority opens   | 1                 |
+| A DID revocation reaching past earlier ones in the tenant | 1                 |
+| A retried policy change by an admin it removed            | 1                 |
 
 ## Across authorities over one backend
 
@@ -238,6 +240,26 @@ Sol).
   entry a running one refuses. Declined: in a rare race, a landing that waits on
   I/O after its snapshot can be refused `vetoed` for a veto a policy change
   lapsed meanwhile; the refusal is safe and a retry lands.
+- **Macroscope**, on the pull request, raised four points.
+  - A real bug in DID revocation, and the most serious finding of any review. A
+    credential issued after one DID revocation is dated just past it, possibly
+    past the issuing process's clock. A second revocation by a process whose
+    clock read earlier than the first one's got a smaller `through` and missed
+    that credential. The test "a second DID revocation by a process whose clock
+    reads earlier still catches credentials dated past the first" failed before
+    the fix: such a revocation now also reaches one past the latest earlier
+    `through` in the tenant.
+  - Fixed: an admin whose own change removed them was refused `not_a_member`
+    when retrying that change after a lost answer, before the retry could be
+    recognised. The test fails without the fix once the retrying authority has
+    read the new policy.
+  - Fixed: `bench coordination --kill` left a service process that failed before
+    a third of the landings as an unhandled rejection, with the other processes
+    still running. It now stops waiting, stops the others and fails with the
+    process's error; a test covers it.
+  - Declined: after `--kill`, the latency summary leaves out the samples of the
+    killed process's first life. That is stated below with the fault runs, and
+    the history check, which reads the journals, still covers every landing.
 
 ## Not run
 

@@ -105,20 +105,20 @@ The linearization point is the one write that makes an operation take effect for
 every process. The call returns only after that write has succeeded. Once it
 returns, every decision any process starts afterwards sees the operation.
 
-| Operation                   | Linearization point                                                      | Acknowledged when                                    | A retry after a lost answer                                                                         |
-| --------------------------- | ------------------------------------------------------------------------ | ---------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| Landing (`land`)            | creating the head record at the next version                             | the record exists and its audit entry is written     | the same attempt returns the landed record; another request with that attempt gets `attempt_reused` |
-| `advance` (format 1)        | creating the head record                                                 | as above                                             | `stale_head`; the caller reads the head and finds its own revision there                            |
-| Credential revocation       | creating the revocation log entry                                        | the entry exists                                     | writes a second entry; revoking twice changes nothing                                               |
-| Reviewer veto               | creating the veto log entry                                              | the entry exists                                     | with an `attempt`, returns the same veto; without one, records a second veto                        |
-| Veto withdrawal             | creating the withdrawal log entry                                        | the entry exists                                     | finds the veto withdrawn and keeps the first time                                                   |
-| Policy change               | creating the next policy version                                         | the version exists                                   | returns that version when it holds the same change by the same admin                                |
-| Ticket redemption           | creating the ticket record                                               | the record exists                                    | `ticket_used`; the work is queued again under a new ticket                                          |
-| Approval or check result    | creating the evidence record                                             | the record exists                                    | records a second, equal piece of evidence; rules count principals, not records                      |
-| Upload (`Migrator.putMany`) | creating each sealed content record                                      | every file in the batch is sealed or already present | reports the files as `present`                                                                      |
-| Save (THA-153)              | creating `save/<seq>` in the workspace's stream with the save's retry id | the entry exists                                     | the same retry id at that sequence returns the stored save; another save there gets `conflict`      |
-| Checkpoint (THA-153)        | creating the checkpoint record naming the save sequence and revision     | the record exists                                    | the same name and save returns it; another gets `conflict`                                          |
-| Budget update (THA-116)     | `putIf` on the meter record that names the operation id                  | the meter holds the operation                        | finds its operation id in the meter and charges nothing                                             |
+| Operation                   | Linearization point                                                      | Acknowledged when                                    | A retry after a lost answer                                                                                   |
+| --------------------------- | ------------------------------------------------------------------------ | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Landing (`land`)            | creating the head record at the next version                             | the record exists and its audit entry is written     | the same attempt returns the landed record; another request with that attempt gets `attempt_reused`           |
+| `advance` (format 1)        | creating the head record                                                 | as above                                             | `stale_head`; the caller reads the head and finds its own revision there                                      |
+| Credential revocation       | creating the revocation log entry                                        | the entry exists                                     | writes a second entry; revoking twice changes nothing                                                         |
+| Reviewer veto               | creating the veto log entry                                              | the entry exists                                     | with an `attempt`, returns the same veto; without one, records a second veto                                  |
+| Veto withdrawal             | creating the withdrawal log entry                                        | the entry exists                                     | finds the veto withdrawn and keeps the first time                                                             |
+| Policy change               | creating the next policy version                                         | the version exists                                   | returns that version when it holds the same change by the same admin, also when the change removed that admin |
+| Ticket redemption           | creating the ticket record                                               | the record exists                                    | `ticket_used`; the work is queued again under a new ticket                                                    |
+| Approval or check result    | creating the evidence record                                             | the record exists                                    | records a second, equal piece of evidence; rules count principals, not records                                |
+| Upload (`Migrator.putMany`) | creating each sealed content record                                      | every file in the batch is sealed or already present | reports the files as `present`                                                                                |
+| Save (THA-153)              | creating `save/<seq>` in the workspace's stream with the save's retry id | the entry exists                                     | the same retry id at that sequence returns the stored save; another save there gets `conflict`                |
+| Checkpoint (THA-153)        | creating the checkpoint record naming the save sequence and revision     | the record exists                                    | the same name and save returns it; another gets `conflict`                                                    |
+| Budget update (THA-116)     | `putIf` on the meter record that names the operation id                  | the meter holds the operation                        | finds its operation id in the meter and charges nothing                                                       |
 
 Save, checkpoint and budget update are contracts for those issues. A workspace's
 saves are a log like the ones in section 1, one per workspace, so two workspaces
@@ -237,9 +237,14 @@ option, 1 s by default, under half the proof window, so a credential dated past
 `through` is never from the future on a process whose clock runs behind). It
 revokes every credential with `issuedAt` at or before `through`. A process
 issuing a credential after it has read such a revocation sets `issuedAt` past
-`through`, so a credential issued after the revocation works at once. A
-credential issued in the short window where an issuer has not yet read the
-revocation may be revoked with the rest. That errs towards refusing.
+`through`, so a credential issued after the revocation works at once. Such a
+credential can be dated past the issuing process's own clock, so a later DID
+revocation also reaches past every earlier one in the tenant: its `through` is
+the larger of its own time plus `clockSkewMs` and one past the latest earlier
+`through`. A revocation by a process whose clock reads earlier than the first
+one's still catches every credential issued in between. A credential issued in
+the short window where an issuer has not yet read the revocation may be revoked
+with the rest. That errs towards refusing.
 
 Expiry compares a credential's `expiresAt` with the deciding process's clock, so
 a credential can stay usable up to the clock difference longer on a slow

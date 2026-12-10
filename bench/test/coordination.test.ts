@@ -61,6 +61,39 @@ describe('bench coordination', () => {
     }
   }, 60_000);
 
+  test('with --kill, a service process that fails early fails the run instead of hanging', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'thaddeus-coordination-test-'));
+    try {
+      const config = newConfig({
+        // The child processes open this empty directory, where no tenant
+        // exists, so each fails on its first call; the tenants are seeded
+        // only into the in-memory backend below.
+        backend: { kind: 'file', dir: join(dir, 'empty') },
+        scenario: 'hot',
+        processes: 1,
+        agents: 1,
+        landings: 3,
+        lose: 0,
+        journalDir: dir,
+      });
+      let failed: unknown;
+      try {
+        await runScenario({
+          config,
+          kill: true,
+          children: true,
+          log: () => {},
+          backend: new MemoryBackend(),
+        });
+      } catch (error) {
+        failed = error;
+      }
+      expect(String(failed)).toContain('a service process failed');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   test('the history check finds an acknowledged landing that is missing', async () => {
     const { dir, backend, config } = await small('hot');
     try {

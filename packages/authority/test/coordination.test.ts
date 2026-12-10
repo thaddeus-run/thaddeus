@@ -583,6 +583,31 @@ describe('lost answers', () => {
     await refused(changePolicy(b, TENANT, l.admin, 0, l.body([])), 'conflict');
   });
 
+  test('a lost policy change that removed its own admin: the retry still gets its version', async () => {
+    const { l, b, backend } = await losing();
+    const other = Identity.create();
+    const body = l.body([]);
+    // The admin hands the tenant to another admin and leaves.
+    const handover = { ...body, admins: [other.did] };
+    backend.lose = 'authority/policy/';
+    await rejectsWith(
+      changePolicy(l.w, TENANT, l.admin, 0, handover),
+      'connection lost'
+    );
+    // The other authority has read the new policy, so it no longer knows
+    // the departed admin.
+    expect((await b.authority.refresh(TENANT)).admins).toEqual([other.did]);
+    const retried = (await changePolicy(b, TENANT, l.admin, 0, handover)) as {
+      version: number;
+    };
+    expect(retried.version).toBe(1);
+    // Anything else from the departed admin is still refused.
+    await refused(
+      changePolicy(b, TENANT, l.admin, 1, l.body([])),
+      'not_a_member'
+    );
+  });
+
   test('a veto with an attempt whose answer was lost: the retry gets the same veto', async () => {
     const { l, b, backend } = await losing();
     backend.lose = 'authority/vetolog/';
@@ -886,6 +911,42 @@ describe('clocks', () => {
       paths: ['**'],
     });
     expect(authorization.subject).toBe(agent.did);
+  });
+
+  test('a second DID revocation by a process whose clock reads earlier still catches credentials dated past the first', async () => {
+    const l = await landingWorld({ rules: [] });
+    const ahead = await another(l.w, {
+      now: new Clock(l.w.clock.now() + 500).now,
+    });
+    const behind = await another(l.w, {
+      now: new Clock(l.w.clock.now() - 500).now,
+    });
+    const agent = Identity.create();
+    const grants = [
+      { repo: 'app', scopes: ['integrate' as const], paths: ['**'] },
+    ];
+    // The first revocation, by the process whose clock runs ahead.
+    await revoke(ahead, TENANT, l.admin, { did: agent.did });
+    // A credential issued after it is dated just past its reach.
+    const token = await issue(l.w, l.lead, {
+      tenant: TENANT,
+      kind: 'agent',
+      subject: agent.did,
+      grants,
+    });
+    const action = {
+      scope: 'integrate' as const,
+      tenant: TENANT,
+      repo: 'app',
+      paths: ['**'],
+    };
+    await use(l.w, agent, token, action);
+    // A second revocation, later in real time, by the process whose clock
+    // runs behind both.
+    await revoke(behind, TENANT, l.admin, { did: agent.did });
+    for (const on of [l.w, ahead, behind]) {
+      await refused(use(on, agent, token, action), 'revoked');
+    }
   });
 
   test('a credential issued after a DID revocation works at once, wherever it is issued', async () => {

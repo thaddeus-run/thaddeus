@@ -447,29 +447,53 @@ export async function runScenario(input: {
       env: process.env,
     });
   let results: (ProcessResult | null)[];
-  if (input.children) {
-    const children = Array.from({ length: config.processes }, (_, p) =>
-      spawn(p, 0)
-    );
-    const pending = children.map((child) => collect(child));
-    if (input.kill) {
-      while (acks(config) < total / 3) await Bun.sleep(20);
-      children[0]?.kill('SIGKILL');
-      input.log('  killed process 0; restarting it');
-      pending[0] = (pending[0] ?? Promise.resolve(null)).then(() =>
-        collect(spawn(0, 1))
+  try {
+    if (input.children) {
+      const children = Array.from({ length: config.processes }, (_, p) =>
+        spawn(p, 0)
+      );
+      const pending = children.map((child) => collect(child));
+      // A process that ends early, failed or done, ends the wait to kill.
+      let ended = false;
+      for (const done of pending) {
+        void done.then(
+          () => {
+            ended = true;
+          },
+          () => {
+            ended = true;
+          }
+        );
+      }
+      if (input.kill) {
+        while (acks(config) < total / 3 && !ended) await Bun.sleep(20);
+        if (!ended) {
+          children[0]?.kill('SIGKILL');
+          input.log('  killed process 0; restarting it');
+          pending[0] = (pending[0] ?? Promise.resolve(null)).then(() =>
+            collect(spawn(0, 1))
+          );
+        }
+      }
+      try {
+        results = await Promise.all(pending);
+      } catch (error) {
+        // One process failed: stop the others rather than leave them.
+        for (const child of children) child.kill('SIGKILL');
+        throw error;
+      }
+    } else {
+      results = await Promise.all(
+        Array.from({ length: config.processes }, (_, p) =>
+          runProcess(config, p, 0, input.backend)
+        )
       );
     }
-    results = await Promise.all(pending);
-  } else {
-    results = await Promise.all(
-      Array.from({ length: config.processes }, (_, p) =>
-        runProcess(config, p, 0, input.backend)
-      )
-    );
+  } finally {
+    // The gatekeeper stops with the agents, also when one failed.
+    finished = true;
   }
   const wallMs = performance.now() - started;
-  finished = true;
   const gate = await gates;
   const done = results.filter((r): r is ProcessResult => r !== null);
   const samples = done.flatMap((r) => r.samples);
