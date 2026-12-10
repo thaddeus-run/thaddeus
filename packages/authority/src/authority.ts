@@ -978,8 +978,10 @@ export class Authority {
           actor: change.admin,
         },
         async () => {
-          await this.#consumeProof(change.admin, proof);
-          await this.#syncTenant(change.tenant);
+          await Promise.all([
+            this.#consumeProof(change.admin, proof),
+            this.#syncTenant(change.tenant),
+          ]);
           const landed = await this.#sameChange(change, wanted);
           if (landed !== null) return landed;
           const current = this.policy(change.tenant);
@@ -1076,8 +1078,10 @@ export class Authority {
         kind: request.kind,
       },
       async () => {
-        await this.#consumeProof(request.principal, proof);
-        await this.#syncTenant(request.tenant);
+        await Promise.all([
+          this.#consumeProof(request.principal, proof),
+          this.#syncTenant(request.tenant),
+        ]);
         const policy = this.policy(request.tenant);
         const member = memberOf(policy, request.principal);
         if (member === undefined) {
@@ -1180,8 +1184,10 @@ export class Authority {
           actor: request.actor,
         },
         async () => {
-          await this.#consumeProof(request.actor, proof);
-          await this.#syncTenant(request.tenant);
+          await Promise.all([
+            this.#consumeProof(request.actor, proof),
+            this.#syncTenant(request.tenant),
+          ]);
           const isAdmin = this.policy(request.tenant).admins.includes(
             request.actor
           );
@@ -1314,11 +1320,13 @@ export class Authority {
         await this.#cachedOrFresh(claims.tenant, () =>
           this.#validate(claims, checked)
         );
-        await this.#consumeProof(claims.subject, proof);
-        // The policy may have changed while the nonce was consumed, here or
-        // on another process, and another process may have revoked the
-        // credential.
-        await this.#syncTenant(claims.tenant);
+        // Read what other processes wrote while the nonce is consumed: the
+        // policy may have changed, or the credential been revoked, since the
+        // check above.
+        await Promise.all([
+          this.#consumeProof(claims.subject, proof),
+          this.#syncTenant(claims.tenant),
+        ]);
         const policyVersion = this.#validate(claims, checked);
         const authorization = new Authorization(
           claims,
@@ -1697,14 +1705,18 @@ export class Authority {
             }
           }
           for (let round = 1; ; round++) {
-            await this.#syncTenant(tenant);
+            // The gates and the head are read at the same time.
+            const [, vetoes, tip] = await Promise.all([
+              this.#syncTenant(tenant),
+              this.#syncVetoes(tenant, repo, input.view),
+              this.#currentHead(
+                tenant,
+                repo,
+                input.view,
+                (head) => (head?.version ?? null) === input.expectedVersion
+              ),
+            ]);
             this.check(authorization);
-            const tip = await this.#currentHead(
-              tenant,
-              repo,
-              input.view,
-              (head) => (head?.version ?? null) === input.expectedVersion
-            );
             const current = tip?.version ?? null;
             if (input.expectedVersion !== current) {
               throw new AuthorityError(
@@ -1713,7 +1725,6 @@ export class Authority {
               );
             }
             const policy = this.policy(tenant);
-            const vetoes = await this.#syncVetoes(tenant, repo, input.view);
             this.#assertNotVetoed(policy, vetoes, changed);
             this.#assertRules(policy, repo, input.view, [], claims.principal);
             const gates = this.#gatePositions(tenant, vetoes);
@@ -1855,18 +1866,27 @@ export class Authority {
           // round starts over, so only the reservation and the record are
           // written after the last read (THA-68 design, section 4).
           for (let round = 1; ; round++) {
-            await this.#syncTenant(tenant);
+            // The gates are read while the reservation and then the head
+            // are; those two keep their order.
+            const [, vetoes, { reserved, tip }] = await Promise.all([
+              this.#syncTenant(tenant),
+              this.#syncVetoes(tenant, repo, view),
+              (async () => {
+                const found = await backend.getVersioned(key);
+                // Always read past the cached head: a record this authority
+                // never saw, such as one whose answer was lost or one
+                // another authority wrote, may be this attempt's landing,
+                // and a stale cache that matched the base would skip
+                // looking for it.
+                const head = await this.#currentHead(tenant, repo, view);
+                return { reserved: found, tip: head };
+              })(),
+            ]);
             this.check(authorization);
-            const reserved = await backend.getVersioned(key);
             const reservation =
               reserved === undefined
                 ? undefined
                 : (decodeRecord(reserved.bytes) as AttemptRecord);
-            // Always read past the cached head: a record this authority
-            // never saw, such as one whose answer was lost or one another
-            // authority wrote, may be this attempt's landing, and a stale
-            // cache that matched the base would skip looking for it.
-            const tip = await this.#currentHead(tenant, repo, view);
             // A reservation at or below the head has either landed this
             // attempt or lost its version to another landing.
             const landedAt = (
@@ -1898,7 +1918,6 @@ export class Authority {
                   : (decodeRecord(again.bytes) as AttemptRecord)
               );
             }
-            const vetoes = await this.#syncVetoes(tenant, repo, view);
             if (landed !== null) {
               return {
                 record: retried(landed, request),
