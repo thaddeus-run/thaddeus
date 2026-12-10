@@ -131,8 +131,8 @@ export interface AuthorityOptions {
   readonly proofSkewMs?: number;
   readonly nonceCapacity?: number;
   // How far apart the clocks of the processes sharing this backend may be,
-  // 0 to `proofSkewMs`. Defaults to CLOCK_SKEW_MS, or `proofSkewMs` when
-  // that is smaller.
+  // at most just under half of `proofSkewMs`. Defaults to CLOCK_SKEW_MS, or
+  // that most when it is smaller.
   readonly clockSkewMs?: number;
 }
 
@@ -635,11 +635,18 @@ export class Authority {
     if (!Number.isSafeInteger(skew) || skew < 1 || skew > PROOF_SKEW_MS) {
       throw new RangeError(`proofSkewMs must be 1..${PROOF_SKEW_MS}`);
     }
-    // A credential issued after a DID revocation is dated past it by up to
-    // this much, and it must still not count as from the future.
-    const clockSkew = options.clockSkewMs ?? Math.min(CLOCK_SKEW_MS, skew);
-    if (!Number.isSafeInteger(clockSkew) || clockSkew < 0 || clockSkew > skew) {
-      throw new RangeError(`clockSkewMs must be 0..${skew}`);
+    // A credential issued after a DID revocation is dated just past it, so
+    // up to twice this plus 1 ms ahead of the slowest process's clock, and
+    // it must still not count as from the future.
+    const maxClockSkew = Math.floor((skew - 1) / 2);
+    const clockSkew =
+      options.clockSkewMs ?? Math.min(CLOCK_SKEW_MS, maxClockSkew);
+    if (
+      !Number.isSafeInteger(clockSkew) ||
+      clockSkew < 0 ||
+      clockSkew > maxClockSkew
+    ) {
+      throw new RangeError(`clockSkewMs must be 0..${maxClockSkew}`);
     }
     const capacity = options.nonceCapacity ?? DEFAULT_REPLAY_NONCE_CAPACITY;
     if (
@@ -819,6 +826,12 @@ export class Authority {
         revocationLogKey(tenant, seq)
       );
       if (entry === undefined) return;
+      if (entry.tenant !== tenant || entry.seq !== seq) {
+        throw new AuthorityError(
+          'invalid_claim',
+          `the revocation stored as ${tenant} ${seq} is not that entry`
+        );
+      }
       this.#applyRevocation(entry);
       if (seq + 1 > (this.#revocationNext.get(tenant) ?? 0)) {
         this.#revocationNext.set(tenant, seq + 1);
@@ -1716,6 +1729,9 @@ export class Authority {
                 (head) => (head?.version ?? null) === input.expectedVersion
               ),
             ]);
+            // What this round decides under, taken before anything awaits.
+            const policy = this.policy(tenant);
+            const gates = this.#gatePositions(tenant, vetoes);
             this.check(authorization);
             const current = tip?.version ?? null;
             if (input.expectedVersion !== current) {
@@ -1724,10 +1740,8 @@ export class Authority {
                 `${input.view} is at version ${current ?? 'none'}, not ${input.expectedVersion ?? 'none'}`
               );
             }
-            const policy = this.policy(tenant);
             this.#assertNotVetoed(policy, vetoes, changed);
             this.#assertRules(policy, repo, input.view, [], claims.principal);
-            const gates = this.#gatePositions(tenant, vetoes);
             const content = {
               tenant,
               repo,
@@ -1882,6 +1896,12 @@ export class Authority {
                 return { reserved: found, tip: head };
               })(),
             ]);
+            // What this round decides under, taken before anything else
+            // awaits. Another call in this process may read the tenant
+            // while this round reads evidence; whatever it applies moves a
+            // position, so the read below sees it and the round starts over.
+            const policy = this.policy(tenant);
+            const gates = this.#gatePositions(tenant, vetoes);
             this.check(authorization);
             const reservation =
               reserved === undefined
@@ -1919,10 +1939,7 @@ export class Authority {
               );
             }
             if (landed !== null) {
-              return {
-                record: retried(landed, request),
-                gates: this.#gatePositions(tenant, vetoes),
-              };
+              return { record: retried(landed, request), gates };
             }
             if ((tip?.id ?? null) !== base) {
               throw new AuthorityError(
@@ -1930,7 +1947,6 @@ export class Authority {
                 `${view} is at ${tip === null ? 'no version' : `version ${tip.version} (${tip.id})`}, not ${base ?? 'empty'}`
               );
             }
-            const policy = this.policy(tenant);
             this.#assertNotVetoed(policy, vetoes, changed);
             const content: HeadContent = {
               tenant,
@@ -1947,7 +1963,6 @@ export class Authority {
               evidence
             );
             this.#assertRules(policy, repo, view, records, claims.principal);
-            const gates = this.#gatePositions(tenant, vetoes);
             const unsigned = {
               v: 2 as const,
               ...content,
@@ -2392,7 +2407,7 @@ export class Authority {
         ? randomId()
         : digest(
             'thaddeus.authority.veto.v1',
-            JSON.stringify([claims.principal, input.attempt])
+            JSON.stringify([claims.principal, repo, input.view, input.attempt])
           ).slice(0, 32);
     return this.#shared(tenant, { repo, view: input.view }, () =>
       this.#audited(
@@ -2408,9 +2423,18 @@ export class Authority {
         async () => {
           await this.recheck(authorization);
           const vetoes = await this.#syncVetoes(tenant, repo, input.view);
+          // The copy older releases read. A retry whose first try logged the
+          // veto and lost its answer writes it here; one already there is
+          // this veto.
+          const copy = (veto: VetoRecord) =>
+            this.#create(
+              `${vetoPrefix(tenant, repo, input.view)}${veto.id}`,
+              veto
+            ).then(() => veto);
           const existing = vetoes.entries.get(id)?.veto;
-          if (existing !== undefined)
-            return sameVeto(existing, claims, action, input.reason);
+          if (existing !== undefined) {
+            return copy(sameVeto(existing, claims, action, input.reason));
+          }
           const veto: VetoRecord = deepFreeze({
             v: 1,
             id,
@@ -2431,14 +2455,9 @@ export class Authority {
           });
           // Another try of the same attempt got there first.
           if (stored.kind === 'veto' && stored.veto !== veto) {
-            return sameVeto(stored.veto, claims, action, input.reason);
+            return copy(sameVeto(stored.veto, claims, action, input.reason));
           }
-          // The copy older releases read. A copy already there is this veto.
-          await this.#create(
-            `${vetoPrefix(tenant, repo, input.view)}${veto.id}`,
-            veto
-          );
-          return veto;
+          return copy(veto);
         },
         (veto) => `veto ${veto.id} on ${veto.view}`
       )
@@ -2495,25 +2514,26 @@ export class Authority {
               `only ${entry.veto.requestedBy.principal} may withdraw veto ${input.veto}`
             );
           }
+          const at = this.#now();
           if (entry.withdrawnAt === null) {
-            const at = this.#now();
             await this.#appendVeto(tenant, repo, input.view, {
               kind: 'withdrawn',
               id: input.veto,
               at,
               requestedBy: requestedBy(claims),
             });
-            // The copy older releases read, with the time the log kept.
-            await this.#create(
-              `${vetoPrefix(tenant, repo, input.view)}${input.veto}/withdrawn`,
-              {
-                v: 1,
-                id: input.veto,
-                at: entry.withdrawnAt ?? at,
-                requestedBy: requestedBy(claims),
-              }
-            );
           }
+          // The copy older releases read, with the time the log kept. A
+          // retry whose first try lost its answer writes it here too.
+          await this.#create(
+            `${vetoPrefix(tenant, repo, input.view)}${input.veto}/withdrawn`,
+            {
+              v: 1,
+              id: input.veto,
+              at: entry.withdrawnAt ?? at,
+              requestedBy: requestedBy(claims),
+            }
+          );
           return `veto ${input.veto} on ${input.view}`;
         },
         (detail) => detail

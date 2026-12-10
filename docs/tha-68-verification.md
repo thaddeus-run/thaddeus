@@ -17,14 +17,14 @@ moon run root:format
 moon run :build && moon run root:lint
 ```
 
-| Check            | Result                                                               |
-| ---------------- | -------------------------------------------------------------------- |
-| `authority:test` | 179 pass, 0 fail (144 before). Four full runs in a row, all 179 pass |
-| `migrate:test`   | 145 pass, 0 fail                                                     |
-| `bench:test`     | 152 pass, 0 fail (147 before)                                        |
-| `cache:test`     | 40 pass, 0 fail                                                      |
-| Typecheck        | clean for authority, migrate, bench and hub                          |
-| `root:lint`      | 0 errors; none of its 116 warnings is in a file this change touches  |
+| Check            | Result                                                                     |
+| ---------------- | -------------------------------------------------------------------------- |
+| `authority:test` | 183 pass, 0 fail (144 before). Before review: 179, four full runs in a row |
+| `migrate:test`   | 145 pass, 0 fail                                                           |
+| `bench:test`     | 152 pass, 0 fail (147 before)                                              |
+| `cache:test`     | 40 pass, 0 fail                                                            |
+| Typecheck        | clean for authority, migrate, bench and hub                                |
+| `root:lint`      | 0 errors; none of its 116 warnings is in a file this change touches        |
 
 `migrate:test` changed in one test. `bounded.test.ts` counted every backend read
 a part of evidence makes; it now counts the migrator's own reads as before and
@@ -38,17 +38,23 @@ Each guard below was broken on its own in a copy of `authority.ts`, and the
 coordination tests were run against it. Every one failed at least one test. The
 file was restored after each and checked against the original.
 
-| Guard broken                                          | Tests that failed |
-| ----------------------------------------------------- | ----------------- |
-| Reading the tenant's logs forward before deciding     | 17                |
-| Reading the gates again after signing                 | 4                 |
-| A lock per view, instead of one per tenant            | 1                 |
-| A veto id derived from the attempt                    | 1                 |
-| Returning the version a lost policy change wrote      | 1                 |
-| `through` reaching past the revoker's clock           | 1                 |
-| Dating a credential past a DID revocation it has seen | 1                 |
-| `head()` reading past its cache                       | 1                 |
-| Reading the view's veto log forward                   | 5                 |
+| Guard broken                                            | Tests that failed |
+| ------------------------------------------------------- | ----------------- |
+| Reading the tenant's logs forward before deciding       | 17                |
+| Reading the gates again after signing                   | 4                 |
+| A lock per view, instead of one per tenant              | 1                 |
+| A veto id derived from the attempt                      | 1                 |
+| Returning the version a lost policy change wrote        | 1                 |
+| `through` reaching past the revoker's clock             | 1                 |
+| Dating a credential past a DID revocation it has seen   | 1                 |
+| `head()` reading past its cache                         | 1                 |
+| Reading the view's veto log forward                     | 5                 |
+| Noting the gate positions in the tick of the reads      | 1                 |
+| Writing the old-release copy of a veto on a retry       | 1                 |
+| Writing the old-release copy of a withdrawal on a retry | 1                 |
+| Repository and view in a veto's attempt id              | 1                 |
+| Checking a revocation log entry's tenant and sequence   | 1                 |
+| `clockSkewMs` under half the proof window               | 2                 |
 
 ## Across authorities over one backend
 
@@ -197,6 +203,30 @@ The first version of this change read the gates one after another and took 19.1
 ms at 2 ms per call; reading them while the reservation and head are read
 brought it to 14.7 ms. The remaining round trip is the second read of the gates
 just before the reservation.
+
+## Review
+
+Sol was not reachable: the Codex provider is disabled in T3, so no route runs
+it. A separate Claude Opus 5.5 reviewer took the sol-loop brief instead (not
+Sol).
+
+- **Round 1** found one bug. `land` noted its gate positions after it had read
+  evidence. Another call in the same process that read the tenant meanwhile,
+  such as `refresh` or `authorize`, could apply a revocation another process had
+  written; the landing's last read then saw no movement and it committed, with
+  an audit entry naming the revocation's position. The reviewer's reproduction
+  landed (`gates: {"policy":0,"revocations":1,"vetoes":0}`); it is now the test
+  "a revocation another call in the same process reads while the landing reads
+  evidence: refused", and the positions are noted in the same tick as the reads.
+  `advance` got the same change, though no await sat in its window.
+- Its five nits were all taken: the copies older releases read are written on
+  retries too, a veto's attempt id includes the repository and view, revocation
+  log entries are checked against their tenant and sequence, `GatePositions` and
+  `CLOCK_SKEW_MS` are exported, and `clockSkewMs` stays under half the proof
+  window, since a re-dated credential could otherwise be refused as
+  `not_yet_valid` with a short proof window.
+- Its checks found the sync coalescing, the logs, the locks, the restart loop's
+  attempt guarantees and the callers sound.
 
 ## Not run
 

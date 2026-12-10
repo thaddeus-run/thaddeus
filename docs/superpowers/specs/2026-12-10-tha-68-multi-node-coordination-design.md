@@ -93,8 +93,11 @@ record (`tenant`, `credential` or `did`, `at`, `by`), plus `seq` and, for a DID,
 therefore reads every new revocation too, so rolling back never forgets one.
 
 A veto log entry carries the whole veto or withdrawal. The copy under
-`authority/veto/` is written after it, for older releases. Readers in this
-release trust the log and use the copies only for vetoes recorded before it.
+`authority/veto/` is written after it, for older releases, and again by any
+retry, so a try that logged the veto and lost its answer leaves the copy to the
+retry. Readers in this release trust the log and use the copies only for vetoes
+recorded before it. A veto with an `attempt` takes its id from the principal,
+repository, view and attempt.
 
 ## 3. Linearization and acknowledgment boundaries
 
@@ -133,10 +136,13 @@ tenant.
 The authority keeps the gap as small as storage allows and says where it is:
 
 - A landing reads the tenant's logs and the view's veto log forward at its
-  start, while it reads its reservation and the head, checks everything, signs
-  its record, then reads the three logs forward again. If anything changed it
-  starts over, up to eight times, then refuses with `conflict`. Only two writes
-  follow the last read: the attempt reservation and the head record.
+  start, while it reads its reservation and the head, and notes where it read
+  them to in the same tick, before anything else can apply a change to the
+  cache. It checks everything, signs its record, then reads the three logs
+  forward again. If any position moved, including through another call in the
+  same process that read the tenant meanwhile, it starts over, up to eight
+  times, then refuses with `conflict`. Only two writes follow the last read: the
+  attempt reservation and the head record.
 - Inside one process the gap does not exist. Revocations, policy changes and
   tenant creation take the tenant's lock exclusively; landings, advances,
   vetoes, withdrawals and redemptions take it shared. A view's landings,
@@ -227,12 +233,13 @@ ahead of the one that revoked the DID, a credential issued just before the
 revocation could carry a later time and survive it.
 
 A DID revocation now records `through`, its own time plus `clockSkewMs` (an
-option, 1 s by default, at most the proof window). It revokes every credential
-with `issuedAt` at or before `through`. A process issuing a credential after it
-has read such a revocation sets `issuedAt` past `through`, so a credential
-issued after the revocation works at once. A credential issued in the short
-window where an issuer has not yet read the revocation may be revoked with the
-rest. That errs towards refusing.
+option, 1 s by default, under half the proof window, so a credential dated past
+`through` is never from the future on a process whose clock runs behind). It
+revokes every credential with `issuedAt` at or before `through`. A process
+issuing a credential after it has read such a revocation sets `issuedAt` past
+`through`, so a credential issued after the revocation works at once. A
+credential issued in the short window where an issuer has not yet read the
+revocation may be revoked with the rest. That errs towards refusing.
 
 Expiry compares a credential's `expiresAt` with the deciding process's clock, so
 a credential can stay usable up to the clock difference longer on a slow

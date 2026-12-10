@@ -1,6 +1,7 @@
 export {
   Authority,
   Authorization,
+  CLOCK_SKEW_MS,
   DEFAULT_TTL,
   PROOF_SKEW_MS,
 } from './authority';
@@ -9,6 +10,7 @@ export type {
   AuditEvent,
   AuditRecord,
   AuthorityOptions,
+  GatePositions,
   Issued,
   LandInput,
   TtlRule,

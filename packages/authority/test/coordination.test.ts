@@ -1,4 +1,5 @@
 import { MemoryBackend } from '@thaddeus.run/persist';
+import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { describe, expect, test } from 'bun:test';
 
 import {
@@ -441,6 +442,52 @@ describe('a gate change while a landing is in flight on another authority', () =
     );
   });
 
+  test('a revocation another call in the same process reads while the landing reads evidence: refused', async () => {
+    const l = await landingWorld({ rules: [MAIN_RULE] });
+    const evidence = await l.evidence(candidate(null));
+    // Holds the landing's first evidence read.
+    let reached = () => {};
+    const reading = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    let go = () => {};
+    const gone = new Promise<void>((resolve) => {
+      go = resolve;
+    });
+    let held = false;
+    const backend = l.w.backend;
+    const holding = new Proxy(backend, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target) as unknown;
+        if (typeof value !== 'function') return value;
+        const call = (...args: unknown[]) =>
+          (value as (...a: unknown[]) => unknown).apply(target, args);
+        if (prop !== 'get') return call;
+        return async (...args: unknown[]) => {
+          if (!held && String(args[0]).startsWith('authority/evidence/')) {
+            held = true;
+            reached();
+            await gone;
+          }
+          return call(...args);
+        };
+      },
+    });
+    const a = await another({ ...l.w, backend: holding });
+    const landingNow = a.authority.land(
+      await authorizeOn(l, a, l.integrator),
+      landing({ attempt: 'x', evidence })
+    );
+    await reading;
+    // Another process revokes the integrator, and another call in the
+    // landing's process reads that before the landing reads its gates again.
+    await revoke(l.w, TENANT, l.admin, { did: l.integrator.did });
+    await a.authority.refresh(TENANT);
+    go();
+    await refused(landingNow, 'revoked');
+    expect(await l.w.authority.head(TENANT, 'app', 'main')).toBeNull();
+  });
+
   test('gates that keep changing: the landing gives up with conflict', async () => {
     const l = await landingWorld({ rules: [] });
     let signed = 0;
@@ -554,6 +601,13 @@ describe('lost answers', () => {
     const states = await l.w.authority.vetoes(TENANT, 'app', 'main');
     expect(states.map((s) => s.veto.id)).toEqual([retried.id]);
     expect(await backend.list('authority/vetolog/')).toHaveLength(1);
+    // The retry wrote the copy older releases read, which the lost try had
+    // not reached.
+    expect(
+      (await backend.list('authority/veto/')).filter((k) =>
+        k.endsWith(retried.id)
+      )
+    ).toHaveLength(1);
     // The same attempt asking for another veto is refused.
     await refused(
       b.authority.veto(await authorizeOn(l, b, l.alice, 'review'), {
@@ -592,6 +646,14 @@ describe('lost answers', () => {
     expect(state?.status).toBe('withdrawn');
     expect(state?.withdrawnAt).toBe(at);
     expect(await backend.list('authority/vetolog/')).toHaveLength(2);
+    // And the copy of the withdrawal older releases read, with that time.
+    const copy = (await backend.list('authority/veto/')).find((k) =>
+      k.endsWith(`${veto.id}/withdrawn`)
+    );
+    const stored = await backend.get(copy ?? '');
+    expect(
+      stored === undefined ? null : (decodeRecord(stored) as { at: number }).at
+    ).toBe(at);
   });
 
   test('a landing whose answer was lost: the retry through another authority gets the record', async () => {
@@ -604,6 +666,37 @@ describe('lost answers', () => {
     );
     expect(record.attempt).toBe('once');
     expect(await backend.list('authority/head/')).toHaveLength(1);
+  });
+
+  test('one attempt on two views makes two vetoes with their own ids', async () => {
+    const { l } = await losing();
+    const auth = await l.authorize(l.alice, 'review');
+    const main = await l.w.authority.veto(auth, {
+      view: 'main',
+      reason: 'hold',
+      attempt: 'same',
+    });
+    const other = await l.w.authority.veto(auth, {
+      view: 'release',
+      reason: 'hold',
+      attempt: 'same',
+    });
+    expect(main.id).not.toBe(other.id);
+  });
+
+  test('a revocation log entry stored under another sequence is refused', async () => {
+    const { b, backend } = await losing();
+    await backend.put(
+      `authority/revocation/${TENANT}/log/${'0'.repeat(12)}`,
+      encodeRecord({
+        tenant: TENANT,
+        seq: 7,
+        credential: 'x',
+        at: 0,
+        by: '',
+      })
+    );
+    await refused(b.authority.refresh(TENANT), 'invalid_claim');
   });
 
   test('a redemption whose answer was lost cannot be redeemed again', async () => {
@@ -831,5 +924,44 @@ describe('clocks', () => {
         'clockSkewMs'
       );
     }
+    // Under half the proof window, so a credential dated past a revocation
+    // is never from the future.
+    await rejectsWith(
+      Authority.open({
+        backend,
+        signer: service,
+        proofSkewMs: 1000,
+        clockSkewMs: 500,
+      }),
+      'clockSkewMs must be 0..499'
+    );
+  });
+
+  test('with a short proof window, a credential issued after a DID revocation still works', async () => {
+    const l = await landingWorld({ rules: [] });
+    const tight = await Authority.open({
+      backend: l.w.backend,
+      signer: l.w.service,
+      now: l.w.clock.now,
+      proofSkewMs: 1000,
+    });
+    const on: World = { ...l.w, authority: tight };
+    const agent = Identity.create();
+    const grants = [
+      { repo: 'app', scopes: ['integrate' as const], paths: ['**'] },
+    ];
+    await revoke(on, TENANT, l.admin, { did: agent.did });
+    const token = await issue(on, l.lead, {
+      tenant: TENANT,
+      kind: 'agent',
+      subject: agent.did,
+      grants,
+    });
+    await use(on, agent, token, {
+      scope: 'integrate',
+      tenant: TENANT,
+      repo: 'app',
+      paths: ['**'],
+    });
   });
 });
