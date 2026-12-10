@@ -22,7 +22,10 @@ has the protocol. Moving the other callers is follow-up work: multi-node
 repository coordination (THA-68) and delegation budgets (THA-116). The S3
 backend (THA-16) passes the same suite, and [s3-backend.md](s3-backend.md) says
 what S3 adds. The SQLite backend (THA-17) must pass it too. THA-69 makes a
-multi-node server refuse to start on a backend whose domain is not `shared`.
+second server on a store refuse to start unless both the server's own write
+ordering and the backend's domain are `shared`; the server's is `process` until
+THA-68, so today every second server is refused
+([node-guard.md](node-guard.md)).
 
 ## Why `put` is not enough
 
@@ -351,6 +354,9 @@ writer that holds versions too long.
   writer of the same record uses `put`.
 - **Two processes over one `FileBackend` root** are outside the `process`
   domain. Stop one. Do not rely on conditional writes between them.
+  `thaddeus serve` refuses to start beside a running server on the same root
+  ([node-guard.md](node-guard.md)), but other tools that open the root do not
+  check.
 
 ### Production gate
 

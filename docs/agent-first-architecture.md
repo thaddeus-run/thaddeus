@@ -103,7 +103,11 @@ storage backend. Per-node caches and counters live in process memory.
 compare-and-swap contract
 ([THA-15](https://linear.app/thaddeus-run/issue/THA-15)), but `FileBackend`
 keeps it only within one process, and only the trusted service's landings use it
-so far, so this document makes no multi-node correctness claim.
+so far, so this document makes no multi-node correctness claim. Since
+[THA-69](https://linear.app/thaddeus-run/issue/THA-69), `thaddeus serve` finds
+other servers on its store through node records it rewrites every heartbeat, and
+refuses to start beside a running one. It keeps refusing until the server's own
+writes are conditional ([node-guard.md](node-guard.md)).
 
 `Authority.land` ([THA-67](https://linear.app/thaddeus-run/issue/THA-67)) is the
 integration step as a library. An `integrate` credential lands an exact
@@ -114,8 +118,7 @@ landings over their paths, and a retried attempt never lands twice. The service
 signs each landing, and no owner signature is needed. The
 [design](superpowers/specs/2026-12-09-tha-67-shared-head-advancement-design.md)
 holds the protocol and its limits. No route calls it yet.
-[THA-69](https://linear.app/thaddeus-run/issue/THA-69) and
-[THA-68](https://linear.app/thaddeus-run/issue/THA-68) own that work.
+[THA-68](https://linear.app/thaddeus-run/issue/THA-68) owns that work.
 
 `@thaddeus.run/cache` ([THA-70](https://linear.app/thaddeus-run/issue/THA-70))
 lets one node fetch an immutable object once and serve it to every workspace. It

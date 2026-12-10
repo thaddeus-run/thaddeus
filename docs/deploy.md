@@ -299,5 +299,9 @@ with `thaddeus store-copy`, backups and recovery.
 [backend-recovery.md](backend-recovery.md) has the backup, restore, migration
 and rollback runbooks for both, with `thaddeus store-inventory` and
 `thaddeus store-verify` to check each copy. Either way the server is
-single-node: run one server per data directory or bucket prefix. Distributed
-coordination between servers remains deferred.
+single-node: run one server per data directory or bucket prefix. `serve` refuses
+to start beside another running server on the same store, and a server that
+another one takes the store over from exits 1 ([node-guard.md](node-guard.md)).
+It cannot see a second server on a separate store: each Fly machine mounts its
+own volume, so keep one machine. Distributed coordination between servers
+remains deferred.

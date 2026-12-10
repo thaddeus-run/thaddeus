@@ -153,6 +153,16 @@ remains observable at the HTTP proxy.
 > restart on one node, but cross-node linearizability remains deferred to P14.
 > No TLS.
 
+## One server per store
+
+`guardNode(backend)` claims a node record under `server/node/` and resolves once
+the server may serve. It throws `NodeRefusedError` when another running server
+uses the store and `topologyVerdict` does not allow more than one, which today
+is always: `SERVER_WRITE_ORDERING` is `'process'`. Give `createServer` the
+guard's `backend`, which refuses every write once another server has taken the
+store over, and stop serving when `guard.lost` settles. `thaddeus serve` does
+both. [docs/node-guard.md](../../docs/node-guard.md) is the contract.
+
 Repository creation and encrypted-object uploads enforce durable per-owner
 storage quotas and creation windows by default. Configure `ServerConfig.quotas`;
 see

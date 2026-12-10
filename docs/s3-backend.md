@@ -49,11 +49,18 @@ writes to a repository with a lock in its own process
 with a plain `put`. Two servers on one prefix would overwrite each other's view
 updates, and nonce cleanup in one could delete a record the other wrote.
 `S3Backend`'s conditional writes are atomic across nodes, but the server is not
-yet; that is THA-68 and THA-69. THA-67's trusted-service landings, which this
-keyless server does not use, cannot fork a view or land one attempt twice on a
-`shared` backend, but they order revocations and vetoes only within one
-authority, so they do not lift this rule either. Nothing detects a second
-server, so this rule is the operator's to keep.
+yet; that is THA-68. THA-67's trusted-service landings, which this keyless
+server does not use, cannot fork a view or land one attempt twice on a `shared`
+backend, but they order revocations and vetoes only within one authority, so
+they do not lift this rule either.
+
+Since THA-69 the server enforces the rule itself. Each server keeps a node
+record under `server/node/` in the prefix and rewrites it every 2 s. A second
+`serve` on the same prefix watches the first one's record for 10 s, sees it
+change, and exits 1 with
+`error: another thaddeus server is running on this store`.
+[node-guard.md](node-guard.md) has the protocol, its timing, and the cases it
+does not cover, such as an older server that writes no record.
 
 Several servers can share a bucket under different prefixes. Prefixes end in
 `/`, so `s3://b/team` and `s3://b/team2` never see each other's keys. A prefix

@@ -7,6 +7,26 @@ All notable changes to Thaddeus. Format follows
 
 ### Added
 
+- `thaddeus serve` refuses to start beside another running server on the same
+  data directory or bucket prefix, so scaling to a second replica can no longer
+  overwrite view updates silently (THA-69). Each server keeps a node record
+  under `server/node/` and rewrites it every 2 s with a conditional write. A
+  starting server watches every other record for five of its heartbeats and
+  exits 1 with `error: another thaddeus server is running on this store` if one
+  changes. A record that stays unchanged belongs to a server that stopped
+  without cleaning up, or one whose heartbeats cannot reach the store, and the
+  new server replaces it with a tombstone. One left by a crashed process on the
+  same machine and pid namespace is replaced without waiting. A server whose
+  record another one replaced starts no new write and exits 1 once a heartbeat
+  reaches the store; writes it had already started can still land, until THA-68
+  makes view writes conditional. `serve` now also stops cleanly on SIGTERM and
+  deletes its record. `guardNode` and `topologyVerdict` in
+  `@thaddeus.run/server` hold the rule: more than one server needs both the
+  server's own write ordering and the backend's conditional writes to be
+  `shared`, and the server's stays `process` until THA-68.
+  [docs/node-guard.md](docs/node-guard.md) is the contract, and
+  [docs/tha-69-verification.md](docs/tha-69-verification.md) what was observed.
+
 - One node can fetch each immutable object from its backend once and serve it to
   every workspace, agent and credential after that (THA-70). The new
   `@thaddeus.run/cache` package has `ObjectCache`, a read-through cache that

@@ -323,5 +323,7 @@ observed and recorded on the platform being switched to. For each deployment:
   drill needs a Cloudflare account and belongs to THA-129 (clean-environment
   restore and disaster recovery) and THA-108 (the move to AWS with a verified
   rollback). Until it is recorded, ThadHub keeps its current backend.
-- **SQLite (THA-17) or more than one node (THA-68, THA-69).** Each passes both
-  conformance suites first, then the drill.
+- **SQLite (THA-17) or more than one node (THA-68).** Each passes both
+  conformance suites first, then the drill. Until THA-68, `thaddeus serve`
+  refuses to start beside another running server on its store
+  ([node-guard.md](node-guard.md)).
