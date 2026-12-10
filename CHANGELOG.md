@@ -47,8 +47,9 @@ All notable changes to Thaddeus. Format follows
   storage limit, after the tenant object has authorized them, and reads go on at
   the limit. `GET /api/workspaces/:org/:repo` answers every workspace of a
   repository to the organization's admins as JSON: its name, base version, owner
-  key, sequence, changed-path count and how many keys it is shared with, and no
-  path or content. ThadHub has no workspace page yet.
+  key and the member key behind it, when it was made and last written, its
+  sequence, changed-path count and how many keys it is shared with, and no path
+  or content. ThadHub has no workspace page yet.
 
 - Several trusted-service processes can share one backend whose conditional
   writes are `shared`, such as an S3 prefix (THA-68). Before, an `Authority`
@@ -175,6 +176,12 @@ All notable changes to Thaddeus. Format follows
   a clean environment, migrates it to a directory or a bucket and rolls it back,
   checking what users see after each step. `docs/backend-recovery.md` has the
   contract, the runbooks and the recorded drills.
+
+### Fixed
+
+- A revocation request that names nothing to revoke is refused as `malformed`.
+  Before, the authority crashed on it before it checked the signature, so a host
+  answered 500 to anyone who sent one.
 
 ## [0.1.14-alpha] - 2026-12-06
 

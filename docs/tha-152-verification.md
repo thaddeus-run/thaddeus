@@ -31,14 +31,14 @@ Two parts of the issue's last criterion were not met as written.
 ```bash
 export AGENT=1
 moon run :build
-moonx workspace:test   # 111 pass, 0 fail (new package)
+moonx workspace:test   # 112 pass, 0 fail (new package)
 moonx migrate:test     # 146 pass, 0 fail (145 before this change)
-moonx authority:test   # 185 pass, 0 fail
+moonx authority:test   # 186 pass, 0 fail (185 before this change)
 moonx cache:test       # 40 pass, 0 fail
 moonx bench:test       # 156 pass, 0 fail (the fast suite, 14 files)
-cd bench && bun test   # 227 pass, 0 fail (fast and slow suites, 20 files)
-cd ee/hub && bun --smol test test/workspaces.test.ts    # 8 pass, 0 fail
-cd ee/hub && bun --smol test test/conformance.test.ts   # 29 pass, 0 fail
+(cd bench && bun test)   # 227 pass, 0 fail (fast and slow suites, 20 files)
+(cd ee/hub && bun --smol test test/workspaces.test.ts)    # 8 pass, 0 fail
+(cd ee/hub && bun --smol test test/conformance.test.ts)   # 29 pass, 0 fail
 moonx workspace:typecheck migrate:typecheck authority:typecheck bench:typecheck hub:typecheck   # clean
 moon run root:format root:lint   # 0 errors
 ```
@@ -432,6 +432,35 @@ Macroscope then reviewed the fixes and opened six more threads:
 
 The five that changed code were reverted one at a time, and each failed its
 test.
+
+CodeRabbit's first review also held 49 minor and 2 trivial findings that it did
+not post as threads. Eleven were already fixed above. Of the rest:
+
+- **A stored file whose ciphertext is damaged answered 403 `decrypt_failed`**
+  and reached no log. It answers 500 `invalid_record` and reaches the host's
+  error hook, like every other damaged record. The test flips one byte of a
+  sealed file.
+- **A revocation that named nothing to revoke crashed before its signature was
+  checked**, so anyone could get a 500 from `POST /api/trusted/:org/revoke`. The
+  authority refuses it as `malformed`. ThadHub's conformance test sent one and
+  got `400 malformed`.
+- **`docs/agent-first-architecture.md` said "two agents on two machines".** They
+  ran on one. That sentence, the trust-boundary doc's line on the conformance
+  test, the changelog's list of overview fields and several statements in the
+  package README are corrected. The README example now imports what it uses,
+  waits for `ready()` and uses the address its hosting example serves.
+- **The walkthrough script left its service and its directory of keys behind
+  when interrupted.** It cleans up on any exit now, and stops when the service
+  does not start or does not die where a step expects it to. It ran to the end
+  with exit 0, and a run stopped with `TERM` left no process and no directory.
+- Two tests could pass without testing what they name, one could loop for ever,
+  and two could leave a process behind when they fail. Each is tightened.
+
+Left as they are: a query column that is off in a case-insensitive search of a
+line with a character whose lowercase is longer, sparse arrays from a direct
+caller, the order of the transfer limit and a revoked session on ThadHub, a
+storage fault shown as 404 by the admin overview, IPv6 in the walkthrough, and
+stricter test fixtures for scenarios no test runs.
 
 The cost numbers above were recorded at `99d7a68`. Two 1,000-file runs on the
 file backend, one after each round of fixes, gave the same reads, writes,

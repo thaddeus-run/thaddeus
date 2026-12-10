@@ -1088,6 +1088,7 @@ describe('queries', () => {
       seen.push(...page.matches.map((m) => `${m.path}:${m.line}`));
       if (page.next === null) break;
       after = page.next;
+      if (pages > 5) throw new Error('the search does not end');
     }
     expect(seen).toEqual([
       'many.txt:1',

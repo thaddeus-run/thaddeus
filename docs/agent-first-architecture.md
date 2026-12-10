@@ -156,9 +156,9 @@ expectation. The package has an HTTP handler and a signing client, and ThadHub
 serves the calls from each organization's tenant object. The
 [design](superpowers/specs/2026-12-10-tha-152-remote-workspace-api-design.md)
 holds the contract and its limits, and the
-[verification](tha-152-verification.md) what two agents on two machines did and
-what each call cost. A workspace's base never moves, nothing names a checkpoint,
-and no view lands a workspace yet.
+[verification](tha-152-verification.md) what two agents did, each its own
+process with its own key on one machine, and what each call cost. A workspace's
+base never moves, nothing names a checkpoint, and no view lands a workspace yet.
 
 ### Direction
 

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
+import { proveRevoke, type RevokeRequest } from '../src';
 import {
   changePolicy,
   fileBackend,
@@ -106,6 +107,31 @@ describe('revocation', () => {
     expect(
       log.filter((r) => r.event === 'credential.revoke').map((r) => r.outcome)
     ).toEqual(['deny', 'deny']);
+  });
+
+  test('a revocation that names nothing to revoke is malformed, whoever sent it', async () => {
+    const { w, alice } = await setup();
+    const stranger = Identity.create();
+    for (const target of [undefined, null, 'x', {}, { credential: 7 }]) {
+      const request = {
+        service: w.authority.did,
+        tenant: TENANT,
+        actor: stranger.did,
+        target,
+      } as unknown as RevokeRequest;
+      // No valid proof is needed to get the refusal: the request is read
+      // before its signature is checked.
+      const proof = proveRevoke(alice, {
+        service: w.authority.did,
+        tenant: TENANT,
+        actor: alice.did,
+        target: { did: alice.did },
+      });
+      await refused(
+        Promise.resolve().then(() => w.authority.revoke(request, proof)),
+        'malformed'
+      );
+    }
   });
 
   test('removing a member from the policy refuses its live credential at once', async () => {

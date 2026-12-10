@@ -218,7 +218,9 @@ describe('a base file larger than one call carries', () => {
       (key) =>
         key.includes('/content-facts/') && key.endsWith(address(bytes(BIG)))
     );
+    expect(facts).toBeDefined();
     await s.backend.delete(facts as string);
+    expect(await s.backend.get(facts as string)).toBeUndefined();
     const again = await refused(
       s.workspaces.patch(edit, read, ws.id, {
         retry: 'p2',

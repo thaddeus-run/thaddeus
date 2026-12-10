@@ -1970,7 +1970,20 @@ export class Workspaces {
         }
       }
     }
-    return open(await this.#read<StoredContent>(key));
+    try {
+      return await open(await this.#read<StoredContent>(key));
+    } catch (error) {
+      // The record the backend holds does not decrypt. The caller did
+      // nothing to cause that: it is a damaged record, reported as one.
+      if ((error as { code?: unknown }).code === 'decrypt_failed') {
+        throw new WorkspaceError(
+          'invalid_record',
+          `the content stored for ${path} does not decrypt`,
+          { path }
+        );
+      }
+      throw error;
+    }
   }
 
   // An immutable record: from the object cache when there is one, and from

@@ -210,7 +210,8 @@ nothing here vouches for them:
   `/api/trusted/:org/:repo/workspaces/`. What a workspace call may read is
   bounded by that credential and by the workspace's membership, and
   [`test/workspaces.test.ts`](../ee/hub/test/workspaces.test.ts) checks it.
-  `test/conformance.test.ts` does not cover these routes yet.
+  `test/conformance.test.ts` checks that each of these routes refuses a caller
+  with no session and no signature.
 - Execution workers and their isolation from other tenants and from service
   credentials. ThadHub derives every policy from its people and its public
   repositories. The only worker it adds itself is the public reader, so no

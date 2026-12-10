@@ -814,6 +814,15 @@ describe('every route checks access', () => {
       [`/api/trusted/${acme}/issue`, record({ request: null, proof: {} })],
       [`/api/trusted/${acme}/revoke`, record(null)],
       [`/api/trusted/${acme}/revoke`, record({ request: null, proof: {} })],
+      // Everything a revocation needs but what to revoke, from a key that
+      // signed nothing.
+      [
+        `/api/trusted/${acme}/revoke`,
+        record({
+          request: { service, tenant: acmeId, actor: aliceKey.did },
+          proof: { timestamp: 0, nonce: 'none', signature: '' },
+        }),
+      ],
       [`/api/trusted/${acme}/web/migrate/prepare`, 'null'],
       ['/api/hub/link/start', 'null'],
       ['/api/hub/link/complete', 'null'],

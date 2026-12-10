@@ -476,6 +476,20 @@ describe('sessions', () => {
     });
     await refused(one.client.session('edit'), 'revoked');
     await refused(one.client.get(ws.id), 'revoked');
+    // A revocation that names nothing to revoke is bad input, not a crash.
+    const empty = await fetch(`${url}/revoke`, {
+      method: 'POST',
+      body: encodeRecord({
+        request: {
+          service: s.authority.did,
+          tenant: 'acme',
+          actor: one.key.did,
+        },
+        proof: { timestamp: 0, nonce: 'n', signature: '' },
+      }),
+    });
+    expect(empty.status).toBe(400);
+    expect(((await empty.json()) as { error: string }).error).toBe('malformed');
   });
 
   test('a session that expires mid-task is refused, and the agent goes on with a new one', async () => {

@@ -136,7 +136,13 @@ if (mode === 'setup') {
 } else if (mode === 'warm') {
   const before = await inspect();
   writeFileSync(process.env.READY_FILE ?? '', '');
-  while (!existsSync(process.env.GO_FILE ?? '')) await Bun.sleep(10);
+  // Not for ever: if the test that started this process failed before it
+  // wrote the file, the process ends on its own.
+  const deadline = Date.now() + 60_000;
+  while (!existsSync(process.env.GO_FILE ?? '')) {
+    if (Date.now() > deadline) throw new Error('no GO_FILE within 60 s');
+    await Bun.sleep(10);
+  }
   const after = await inspect();
   const me = await holder(s, agent);
   let stale: unknown = null;

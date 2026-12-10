@@ -50,15 +50,26 @@ async function serve(
     stderr: 'inherit',
     env: { ...process.env, ...env },
   });
-  const reader = child.stdout.getReader();
-  const { value } = await reader.read();
-  reader.releaseLock();
-  expect(new TextDecoder().decode(value)).toContain('listening');
+  // Registered before the wait, so a service that never says it listens is
+  // stopped too.
   const end = async () => {
     child.kill('SIGKILL');
     await child.exited;
   };
   stop.push(end);
+  // The line may arrive in more than one chunk.
+  const reader = child.stdout.getReader();
+  let said = '';
+  try {
+    while (!said.includes('listening')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      said += new TextDecoder().decode(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  expect(said).toContain('listening');
   return { child, end };
 }
 

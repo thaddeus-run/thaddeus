@@ -20,12 +20,18 @@ writes three small records, whatever the repository holds.
   key, so the credential token is no bearer secret.
 
 ```ts
-import { Identity } from '@thaddeus.run/identity';
-import { openSession, WorkspaceClient } from '@thaddeus.run/workspace';
+import { Identity, ready } from '@thaddeus.run/identity';
+import {
+  openSession,
+  WorkspaceClient,
+  WorkspaceRefusal,
+} from '@thaddeus.run/workspace';
 
-// A member opens a session for an agent key it runs.
+// A member opens a session for an agent key it runs. The address is the
+// host's prefix and then the tenant.
+await ready();
 const agent = Identity.create();
-const url = 'https://service.example/acme';
+const url = 'https://service.example/api/acme';
 const session = await openSession({
   url,
   tenant: 'acme',
@@ -76,10 +82,12 @@ const found = await client.query(ws.id, { text: 'timeout' });
 | `share`   | `edit`            | Replaces who it is shared with, for its owner          |
 
 `openSession` and `closeSession` issue and revoke the credential a session is.
-Every call has a bound, listed in `src/limits.ts`. A call over one is refused as
-`too_large` or answers a page with a cursor. A `query` page opens at most 8 MiB.
-A file that holds more than that is not searched, and the answer names it under
-`skipped`; read it in slices with `readFile` to search it yourself.
+Every call has a bound, listed in `src/limits.ts`. A call that names more files,
+edits or members than its bound is `malformed`. One over a byte bound is
+`too_large`. A listing answers a page with a cursor. A `query` page opens at
+most 8 MiB. A file that holds more than that is not searched, and the answer
+names it under `skipped`; read it in slices with `readFile` to search it
+yourself.
 
 `files`, `changes` and `query` answer `next`, where the next page starts, or
 `null` after the last one. Pass it back as `after` as it is. It is a path, or a
@@ -97,9 +105,9 @@ reaches the paths both allow. A workspace the caller cannot reach answers
 
 An edit says what it expects with `expect`: a content id, or `null` for no file.
 A write can name the sequence it was made at with `expect: { seq }`. A shared
-workspace refuses a write that names neither, so the last writer never silently
-wins. The second of two writers to one path gets `stale_write` with what the
-path holds now:
+workspace refuses a write that names no sequence and leaves any of its edits
+without an `expect`, so the last writer never silently wins. The second of two
+writers to one path gets `stale_write` with what the path holds now:
 
 ```ts
 try {
@@ -161,9 +169,10 @@ Bun.serve({ fetch: handler });
 
 A workspace opens on a cut-over repository that `@thaddeus.run/migrate` moved
 in. Its records live under that repository's `trusted/` prefix, so a rollback of
-the repository removes them. Several service processes may serve one backend
-whose conditional writes are `shared`: each reads a workspace's membership and
-journal forward before it decides.
+the repository removes them. A call that races the rollback can leave a record
+behind; it belongs to the cutover that ended, and nothing reaches it. Several
+service processes may serve one backend whose conditional writes are `shared`:
+each reads a workspace's membership and journal forward before it decides.
 
 `Workspaces.overview` lists every workspace of a repository with where it stands
 and no path or content. It is for a host that has itself decided the caller may

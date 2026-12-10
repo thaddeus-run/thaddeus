@@ -389,6 +389,9 @@ describe('a call as a host hands it over', () => {
         callWorkspace(host, {
           ...base,
           op: 'write',
+          // It names a workspace, so only its input can be what is wrong
+          // with it before the token is looked at.
+          workspace: '0'.repeat(32),
           input: { edits: 'nope' },
           token: 'not a token',
         }),

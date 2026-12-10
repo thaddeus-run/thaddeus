@@ -93,9 +93,10 @@ content id, no file, or the sequence the workspace is at. _Avoid_: Lock, which
 suggests the path is held for the writer.
 
 **Stale write**: A write refused because an expectation it names no longer
-holds. Nothing of it applies, and the refusal says what the path holds. _Avoid_:
-Conflict, which names a write that lost an append race and is sent again
-unchanged.
+holds. Nothing of it applies. The refusal says what each path holds that failed
+its expectation, or, for an expected sequence, the sequence the workspace is at.
+_Avoid_: Conflict, which names a write that lost an append race and is sent
+again unchanged.
 
 **Text edit**: A change that replaces exact text in a file, which the service
 applies to the content it reads itself. _Avoid_: Structured edit, which targets

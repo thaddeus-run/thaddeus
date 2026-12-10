@@ -5,15 +5,26 @@
 #
 #   bash packages/workspace/test/walkthrough.sh [host]
 #
-# `host` is the address the service listens on and the agents call: 127.0.0.1
-# unless given. Pass a network interface's address to keep the calls off
-# loopback. It stops only the service it started and removes only the
-# directory it made. test/real-path.test.ts asserts the same steps.
+# `host` is the IPv4 address or name the service listens on and the agents
+# call: 127.0.0.1 unless given. Pass a network interface's address to keep the
+# calls off loopback. It stops only the service it started and removes only
+# the directory it made, also when it is interrupted or a step fails.
+# test/real-path.test.ts asserts the editing, sharing and restart steps, and
+# test/http.test.ts the session that expires. Nothing asserts this script's
+# own output: it is for a person to read.
 set -u
 cd "$(git rev-parse --show-toplevel)/packages/workspace"
 HOST=${1:-127.0.0.1}
 F=test/fixtures
 WORK=$(mktemp -d)
+# On any exit: stop the service this run started, if one is tracked, and
+# remove the directory, which holds the keys the run made.
+cleanup() {
+  if [ -f "$WORK/server.pid" ]; then kill -KILL "$(cat "$WORK/server.pid")" 2>/dev/null; fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 SVC=$WORK/service; ONE=$WORK/agent-one; TWO=$WORK/agent-two
 mkdir -p "$SVC" "$ONE" "$TWO"
 PORT=$(bun -e 'const s = Bun.serve({ port: 0, fetch: () => new Response("") }); console.log(s.port); await s.stop(true)')
@@ -29,15 +40,15 @@ start() { # env...
   done
   echo "service did not start"; cat "$WORK/server.log"; return 1
 }
-killsvc() { kill -KILL "$(cat "$WORK/server.pid")" 2>/dev/null; wait "$(cat "$WORK/server.pid")" 2>/dev/null; : > "$WORK/server.log"; }
+killsvc() { kill -KILL "$(cat "$WORK/server.pid")" 2>/dev/null; wait "$(cat "$WORK/server.pid")" 2>/dev/null; rm -f "$WORK/server.pid"; : > "$WORK/server.log"; }
 act() { # home token steps-json
   printf '{"url":"%s","tenant":"acme","repo":"web","token":"%s","steps":%s}' "$URL" "$2" "$3" | bun $F/agent-process.ts run "$1"
 }
 step() { echo; echo "## $*"; }
 
 step "setup: migrate a repository into the service's directory"
-SERVICE=$(bun $F/service-process.ts setup "$SVC"); echo "service $SERVICE"
-start
+SERVICE=$(bun $F/service-process.ts setup "$SVC") || exit 1; echo "service $SERVICE"
+start || exit 1
 step "two agents, each with its own key"
 D1=$(bun $F/agent-process.ts did "$ONE"); D2=$(bun $F/agent-process.ts did "$TWO")
 echo "agent one $D1"; echo "agent two $D2"
@@ -71,16 +82,20 @@ step "the service is killed (SIGKILL); an agent gets no answer"
 killsvc
 act "$ONE" "$T1" "[{\"call\":\"get\",\"workspace\":\"$WS1\"}]"
 step "the service starts again on the same directory; state is there, and the first write sent again is not made twice"
-start
+start || exit 1
 act "$ONE" "$T1" "[{\"call\":\"get\",\"workspace\":\"$WS1\"},{\"call\":\"read\",\"workspace\":\"$WS1\",\"path\":\"src/main.rs\"},{\"call\":\"write\",\"workspace\":\"$WS1\",\"retry\":\"one-1\",\"edits\":[{\"path\":\"src/one.rs\",\"text\":\"fn one() {}\\n\"}]}]"
 
 step "the service dies in the middle of a write, after the journal entry and before the answer"
 killsvc
-start DIE_AFTER_JOURNAL=1
+start DIE_AFTER_JOURNAL=1 || exit 1
 act "$TWO" "$T2" "[{\"call\":\"write\",\"workspace\":\"$WS2\",\"retry\":\"two-cut\",\"edits\":[{\"path\":\"notes/cut.md\",\"text\":\"written as it died\\n\"}]}]"
-sleep 0.5; kill -0 "$(cat "$WORK/server.pid")" 2>/dev/null && echo "service still running" || echo "service process is gone"
+sleep 0.5
+if kill -0 "$(cat "$WORK/server.pid")" 2>/dev/null; then
+  echo "service still running: the write did not reach its journal entry"; exit 1
+fi
+echo "service process is gone"; rm -f "$WORK/server.pid"
 : > "$WORK/server.log"
-start
+start || exit 1
 act "$TWO" "$T2" "[{\"call\":\"write\",\"workspace\":\"$WS2\",\"retry\":\"two-cut\",\"edits\":[{\"path\":\"notes/cut.md\",\"text\":\"written as it died\\n\"}]},{\"call\":\"get\",\"workspace\":\"$WS2\"},{\"call\":\"read\",\"workspace\":\"$WS2\",\"path\":\"notes/cut.md\"}]"
 
 step "a session that lasts 2 seconds expires mid-task; the member opens a new one for the same key"
@@ -93,3 +108,4 @@ act "$ONE" "$T4" "[{\"call\":\"get\",\"workspace\":\"$WS1\"}]" | cut -c1-120
 
 step "teardown"
 killsvc; echo "stopped service"; ss -ltn 2>/dev/null | grep -c ":$PORT " ; rm -rf "$WORK"; echo "removed $WORK"
+exit 0

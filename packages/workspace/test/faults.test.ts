@@ -1,5 +1,5 @@
 import { Identity } from '@thaddeus.run/identity';
-import { revisionKey } from '@thaddeus.run/migrate';
+import { revisionKey, type StoredContent } from '@thaddeus.run/migrate';
 import { MemoryBackend } from '@thaddeus.run/persist';
 import { address, decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { describe, expect, test } from 'bun:test';
@@ -198,6 +198,40 @@ describe('a damaged store', () => {
         'invalid_record'
       )) as WorkspaceRefusal;
       expect(broken.status).toBe(500);
+      expect(faults).toHaveLength(1);
+      expect((faults[0] as { code: string }).code).toBe('invalid_record');
+    } finally {
+      await server.stop(true);
+    }
+  });
+
+  test('a stored file whose ciphertext is damaged answers 500 too, not a refusal of the caller', async () => {
+    const { s, client, faults, server } = await served();
+    try {
+      const ws = await client.create();
+      await client.write(ws.id, [
+        { kind: 'write', path: 'a.txt', bytes: bytes('a\n') },
+      ]);
+      // One byte of the sealed file changes in storage; the record keeps
+      // its place, its path and its content id.
+      const key = (await s.backend.list('trusted/')).find(
+        (k) => k.includes('/content/') && k.endsWith(id('a\n'))
+      ) as string;
+      const record = decodeRecord(
+        (await s.backend.get(key)) as Uint8Array
+      ) as StoredContent;
+      const ciphertext = Uint8Array.from(record.sealed.ciphertext);
+      ciphertext[ciphertext.length - 1] ^= 1;
+      await s.backend.put(
+        key,
+        encodeRecord({ ...record, sealed: { ...record.sealed, ciphertext } })
+      );
+      const broken = (await refused(
+        client.read(ws.id, ['a.txt']),
+        'invalid_record'
+      )) as WorkspaceRefusal;
+      expect(broken.status).toBe(500);
+      expect(broken.details).toEqual({ path: 'a.txt' });
       expect(faults).toHaveLength(1);
       expect((faults[0] as { code: string }).code).toBe('invalid_record');
     } finally {
