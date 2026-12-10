@@ -445,6 +445,7 @@
       "devDependencies": {
         "@types/bun": "catalog:",
         "@typescript/native-preview": "catalog:",
+        "aws4fetch": "catalog:",
         "tsdown": "catalog:",
         "typescript": "catalog:",
       },

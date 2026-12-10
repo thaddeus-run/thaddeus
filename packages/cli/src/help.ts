@@ -444,8 +444,11 @@ thaddeus policy clear [--json]
   AWS_SECRET_ACCESS_KEY, a profile, or a role. --s3-endpoint (or
   AWS_ENDPOINT_URL_S3) names a store other than AWS and puts the bucket in the
   path; --s3-region defaults to AWS_REGION, else us-east-1. Startup lists the
-  bucket once and exits 1 if it cannot. Run one server per bucket prefix:
-  repository locks live in the server process. See docs/s3-backend.md. Production attestation uses an
+  bucket once and exits 1 if it cannot. Run one server per data directory or
+  bucket prefix: repository locks live in the server process. serve exits 1
+  if another server is running on the same store, after watching its node
+  record for up to 10 s, and exits 1 if another server takes the store over.
+  See docs/node-guard.md and docs/s3-backend.md. Production attestation uses an
   exact AWS KMS Ed25519 key ARN; startup validates KMS before binding. --host
   is mutually exclusive and development-only because it loads the operator's
   local private signing seed. --attestation-rate-limit sets the subject-wide

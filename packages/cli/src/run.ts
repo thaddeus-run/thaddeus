@@ -64,9 +64,12 @@ import {
   DEFAULT_PAGINATION_CURSOR_TTL_MS,
   DEFAULT_QUOTAS,
   DEFAULT_REPLAY_NONCE_CAPACITY,
+  guardNode,
   MAX_ATTESTATION_RATE_LIMIT,
   MAX_PAGE_SIZE,
   MAX_REPLAY_NONCE_CAPACITY,
+  type NodeGuard,
+  NodeRefusedError,
   REQUEST_SKEW_MS,
   resolveLimits,
   resolveQuotas,
@@ -114,7 +117,7 @@ import {
   openStore,
   type S3Flags,
 } from './s3-store';
-import { startServer } from './serve';
+import { type RunningServer, startServer } from './serve';
 import { runTriage, systemTriageDeps } from './triage';
 import { channelOf, runUpdate } from './update';
 import { VERSION } from './version';
@@ -4025,20 +4028,83 @@ export async function run(
             return 1;
           }
         }
-        const server = startServer({
-          quotas,
-          ...(s3Backend === undefined ? { dataDir } : { backend: s3Backend }),
-          port,
-          attester,
-          host,
-          attestationRateLimit: configuredAttestationRateLimit,
-          minMerges,
-          maxRequestBodyBytes,
-          ...configuredLimits,
-          replayNonceCapacity,
-          requestSkewMs,
-          trustedReputationHosts,
-        });
+        // One server per store: refuse to start beside a running server,
+        // and stop serving if another one takes the store over. The signal
+        // handlers come first, so a server stopped while it waits for
+        // another one's record still deletes its own.
+        const starting = new AbortController();
+        const running: { guard?: NodeGuard; server?: RunningServer } = {};
+        let stopping = false;
+        const shutdown = (): void => {
+          // A second signal must not exit before the first stop finishes.
+          if (stopping) return;
+          stopping = true;
+          const { guard, server } = running;
+          if (guard === undefined) {
+            starting.abort(new Error('stopped while starting'));
+            return;
+          }
+          void (async () => {
+            await server?.stop();
+            await guard.release();
+          })().then(
+            () => process.exit(0),
+            () => process.exit(1)
+          );
+        };
+        const removeHandlers = (): void => {
+          process.off('SIGINT', shutdown);
+          process.off('SIGTERM', shutdown);
+        };
+        process.on('SIGINT', shutdown);
+        process.on('SIGTERM', shutdown);
+        let guard: NodeGuard;
+        try {
+          guard = await guardNode(s3Backend ?? new FileBackend(dataDir), {
+            version: VERSION,
+            log: err,
+            signal: starting.signal,
+          });
+        } catch (error) {
+          removeHandlers();
+          if (starting.signal.aborted) {
+            err('stopped before serving');
+            return 0;
+          }
+          if (!(error instanceof NodeRefusedError)) throw error;
+          out(`error: ${error.message}`);
+          return 1;
+        }
+        if (starting.signal.aborted) {
+          removeHandlers();
+          await guard.release();
+          err('stopped before serving');
+          return 0;
+        }
+        running.guard = guard;
+        let server: RunningServer;
+        try {
+          server = startServer({
+            quotas,
+            backend: guard.backend,
+            port,
+            attester,
+            host,
+            attestationRateLimit: configuredAttestationRateLimit,
+            minMerges,
+            maxRequestBodyBytes,
+            ...configuredLimits,
+            replayNonceCapacity,
+            requestSkewMs,
+            trustedReputationHosts,
+          });
+        } catch (error) {
+          // A port in use, say: give the store back before reporting it.
+          removeHandlers();
+          await guard.release().catch(() => {});
+          throw error;
+        }
+        running.server = server;
         out(
           `thaddeus serving on ${server.url} (${
             s3Backend === undefined
@@ -4056,11 +4122,10 @@ export async function run(
               : ''
           })`
         );
-        process.on('SIGINT', () => {
-          server
-            .stop()
-            .then(() => process.exit(0))
-            .catch(() => process.exit(1));
+        void guard.lost.then(async (reason) => {
+          err(`error: ${reason}. This server has stopped serving.`);
+          await server.stop().catch(() => {});
+          process.exit(1);
         });
         await new Promise<never>(() => {}); // block until interrupted
         return 0; // unreachable
