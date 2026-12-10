@@ -31,7 +31,7 @@ Two parts of the issue's last criterion were not met as written.
 ```bash
 export AGENT=1
 moon run :build
-moonx workspace:test   # 112 pass, 0 fail (new package)
+moonx workspace:test   # 113 pass, 0 fail (new package)
 moonx migrate:test     # 146 pass, 0 fail (145 before this change)
 moonx authority:test   # 186 pass, 0 fail (185 before this change)
 moonx cache:test       # 40 pass, 0 fail
@@ -461,6 +461,34 @@ line with a character whose lowercase is longer, sparse arrays from a direct
 caller, the order of the transfer limit and a revoked session on ThadHub, a
 storage fault shown as 404 by the admin overview, IPv6 in the walkthrough, and
 stricter test fixtures for scenarios no test runs.
+
+CodeRabbit then reviewed the first round of fixes and opened sixteen threads.
+
+- **The replacement of every match could run out of memory.** The first fix used
+  `replaceAll`. Under Node 24 with a 128 MiB heap, replacing each letter of 8
+  MiB of one letter ran out of memory with `replaceAll`, with a function or a
+  text to put in, and went through with `split` and `join` at 64 MiB and at 128
+  MiB. The code is back to `split` and `join`, with the size check in front.
+  Bun, which runs this package's tests, does not show the difference, so no test
+  in the suite covers it.
+- **A stale write at a full host was told the host is full.** It is told it is
+  stale, with what the path holds, before the host is asked about storage.
+- **A share sent again could answer a newer membership** that this process read
+  while the retry wrote its index entries. It answers what it matched.
+- Seven statements in the package README, the design and ThadHub's README are
+  corrected. The largest: for a public repository any admin of the organization
+  gets the workspace list, because it is read through the public reader, and a
+  patch on a host's own transport needs a second digest.
+- Two tests are tightened: the one for a credential renewed mid-call checks
+  which credential the request carried, and the one that holds an index delete
+  back lets it go whatever happens.
+
+Left as they are, as follow-ups: a page that looks past the bound over hidden
+paths only the workspace holds, or over deleted base paths; reading a file's
+facts before its content in `query`, which would skip binary and oversized files
+without fetching them at the price of one small read for every file; an index
+entry lost to a late delete and a failed repair write at once; and the order of
+the storage check and a member's missing read scope in a patch.
 
 The cost numbers above were recorded at `99d7a68`. Two 1,000-file runs on the
 file backend, one after each round of fixes, gave the same reads, writes,

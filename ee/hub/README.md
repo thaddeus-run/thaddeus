@@ -333,10 +333,11 @@ and name, the version it was opened on, its owner key and the member key behind
 it, when it was made and last written, its sequence, how many paths it changed
 and how many keys it is shared with, 100 a page with `?after=<id>`. It names no
 path and holds no content. A member who is not an admin gets the shared 404. So
-does an admin with no read grant on the repository, as on the repository's own
-pages: the tenant object answers nothing without an authorization from the
-authority, and grants are set on the members page. There is no workspace page
-yet.
+does an admin with no read grant on a private repository, as on the repository's
+own pages: the tenant object answers nothing without an authorization from the
+authority, and grants are set on the members page. A public repository is read
+through its public reader, so any admin of the organization gets the list. There
+is no workspace page yet.
 
 ## Usage and limits
 

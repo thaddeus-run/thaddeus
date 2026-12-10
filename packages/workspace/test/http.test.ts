@@ -36,8 +36,14 @@ let server: ReturnType<typeof Bun.serve>;
 let url: string;
 let alice: Identity;
 let bob: Identity;
-// Every request body and status the server saw, newest last.
-const seen: { path: string; bytes: number; status: number }[] = [];
+// Every request body and status the server saw, newest last, with the
+// credential it came with.
+const seen: {
+  path: string;
+  bytes: number;
+  status: number;
+  token: string | null;
+}[] = [];
 
 beforeAll(async () => {
   s = await service();
@@ -63,6 +69,7 @@ beforeAll(async () => {
         path: new URL(request.url).pathname,
         bytes: (await copy.arrayBuffer()).byteLength,
         status: response.status,
+        token: request.headers.get(TOKEN_HEADER),
       });
       return response;
     },
@@ -597,6 +604,12 @@ describe('sessions', () => {
       crypto.subtle.digest = digest;
     }
     expect(digests).toBeGreaterThanOrEqual(4);
+    // The patch went out under the credential it started with, not the new
+    // one.
+    const sent = seen.findLast((r) => r.path.endsWith(`${ws.id}/patch`));
+    expect(sent?.status).toBe(200);
+    expect(sent?.token === one.session.token).toBe(true);
+    expect(sent?.token === renewed.token).toBe(false);
     // The next call uses the new credential.
     const credentialOf = async (token: string): Promise<string> =>
       (

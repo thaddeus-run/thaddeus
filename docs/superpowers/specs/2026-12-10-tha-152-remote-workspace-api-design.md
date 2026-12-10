@@ -284,8 +284,11 @@ among the base's paths, which never changes and which only the service can turn
 back into a path. It tells the caller how many paths the base holds before that
 place and nothing else. A hidden path that only the workspace holds has no such
 number, so a page that would end there goes on to the next path that has a place
-or that the caller reads. That run is no longer than the workspace's own list of
-changed paths.
+or that the caller reads. Such a page looks at more paths than the bound. So
+does a page that passes base paths the workspace deleted, which it does not
+count. Neither run is longer than the workspace's own list of changed paths,
+which the service holds in memory, so the bound a host can rely on is 20,000
+paths and that list.
 
 `read` answers at most 8 MiB. A file is cut where the budget runs out and says
 its whole size, and files after it come back `deferred`. The client's `readFile`
@@ -466,15 +469,19 @@ charged to the user behind the member key that opened its session.
   refused at the organization's storage limit, by the tenant object, after it
   has authorized the request. A caller without a credential learns nothing of
   the limit. Reads go on at the limit. So does a request sent again: it is
-  answered from what it committed and stores nothing new, so a write that
-  committed just under the limit still gets its answer.
+  answered from what it committed, so a write that committed just under the
+  limit still gets its answer. A `create` or `share` sent again also writes the
+  index entries of what it committed once more, a few dozen bytes each, without
+  that check: they belong to a change the limit already let through.
 - `GET /api/workspaces/:org/:repo` answers every workspace of a repository to
-  the organization's admins who hold a read grant on it: its name, base version,
-  owner key, sequence, changed-path count and how many keys it is shared with.
-  It names no path and holds no content. Anyone else gets the shared 404, as on
-  the repository's own pages. The tenant object answers nothing without an
-  authorization from the authority, and being an admin is a fact of ThadHub's
-  database, not a grant. Grants are set on the members page.
+  the organization's admins: its name, base version, owner key, sequence,
+  changed-path count and how many keys it is shared with. It names no path and
+  holds no content. For a private repository the admin needs a read grant on it,
+  and anyone else gets the shared 404, as on the repository's own pages. The
+  tenant object answers nothing without an authorization from the authority, and
+  being an admin is a fact of ThadHub's database, not a grant. Grants are set on
+  the members page. A public repository is read through its public reader, so
+  any admin of the organization gets the list.
 
 That JSON is how ThadHub shows workspace state today. A page for it is THA-154,
 and it needs a design first.

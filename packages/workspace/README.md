@@ -86,14 +86,16 @@ Every call has a bound, listed in `src/limits.ts`. A call that names more files,
 edits or members than its bound is `malformed`. One over a byte bound is
 `too_large`. A listing answers a page with a cursor. A `query` page opens at
 most 8 MiB. A file that holds more than that is not searched, and the answer
-names it under `skipped`; read it in slices with `readFile` to search it
-yourself.
+names it under `skipped`. To search it yourself, fetch it whole with `readFile`
+or a slice at a time with `read` and an `offset`.
 
 `files`, `changes` and `query` answer `next`, where the next page starts, or
-`null` after the last one. Pass it back as `after` as it is. It is a path, or a
-place in the base (`{ position }`) when the page ended at a path the caller may
-not read, so a cursor never names such a path. A page can be empty and still
-name a next one.
+`null` after the last one. Pass it back as `after` as it is, whole. For `files`
+and `changes` it is a path, or a place in the base (`{ position }`) when the
+page ended at a path the caller may not read, so a cursor never names such a
+path. For `query` it is `{ path, line }`, `{ path }` or `{ position }`: the line
+says where in a file the page stopped, and a cursor passed back without it skips
+the rest of that file. A page can be empty and still name a next one.
 
 ## Version checks and sharing
 
@@ -128,12 +130,12 @@ Over HTTP it is `{ error, message, details }` with the status `statusOf` gives
 the code. The authority's codes pass through, so `expired` means open a new
 session and `revoked` means the session was closed.
 
-Calls that change something carry a retry id. Sent again with the same id after
-a lost answer, a request answers from what it committed and commits nothing
-twice. The client makes an id for a call that is given none and does not hand it
-back, so such a call cannot be sent again: a second `create` without the id
-opens a second workspace. For every request you may have to repeat, make the id
-yourself, keep it and pass it as `retry`:
+`create`, `write` and `patch` carry a retry id. Sent again with the same id
+after a lost answer, a request answers from what it committed and commits
+nothing twice. The client makes an id for a call that is given none and does not
+hand it back, so such a call cannot be sent again: a second `create` without the
+id opens a second workspace. For every request you may have to repeat, make the
+id yourself, keep it and pass it as `retry`:
 
 ```ts
 const retry = crypto.randomUUID();
@@ -142,6 +144,11 @@ const result = await send().catch(() => send());
 ```
 
 On `conflict`, send the same request again with the same id.
+
+`share` takes no retry id. It names the membership version it replaces, and the
+same change sent again answers what it answered the first time while that change
+is the newest. Once another change followed, it is refused as `stale_members`
+with the version the membership is at; read `members` and decide again.
 
 ## Hosting
 
@@ -182,7 +189,10 @@ A host with its own transport calls `callWorkspace`. Every call carries the
 `digest` its caller signed, which the transport works out again from what it
 received, as `requestDigest` does for an HTTP request. It must cover the call,
 the workspace and the whole input. A call with no digest is refused, because its
-proof would pass for another workspace or other content at the same paths.
+proof would pass for another workspace or other content at the same paths. A
+`patch` carries a second proof, for `read`, inside its input, so it needs a
+second digest, `readDigest`: the digest of the same request with an empty body,
+as the client signs it. A patch without one is refused too.
 
 A host that limits storage passes `storing`, which runs when a `create`,
 `write`, `patch` or `share` is about to store something new. A request sent

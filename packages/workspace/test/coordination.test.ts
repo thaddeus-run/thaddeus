@@ -522,12 +522,17 @@ describe('faults at the commit point', () => {
       expectedVersion: 1,
       members: [],
     });
-    await arrived;
-    await two.workspaces.share(await a2.can('edit'), ws.id, {
-      expectedVersion: 2,
-      members: withBob,
-    });
-    release();
+    // Whatever happens next, the held delete is let go, so the removal
+    // settles and a failure here is the one that is reported.
+    try {
+      await Promise.race([arrived, removing]);
+      await two.workspaces.share(await a2.can('edit'), ws.id, {
+        expectedVersion: 2,
+        members: withBob,
+      });
+    } finally {
+      release();
+    }
     // The removal answers what it committed, not what came after it.
     expect(await removing).toMatchObject({ version: 2, members: [] });
     // Bob is a member, and his listing shows the workspace, on both.
@@ -542,6 +547,64 @@ describe('faults at the commit point', () => {
         )
       ).toEqual([ws.id]);
     }
+  });
+
+  test('a share sent again answers what it matched, also when a newer change is read while it repairs the index', async () => {
+    // While the retry writes its index entries, another process changes the
+    // membership and this process reads that change.
+    const inner = new MemoryBackend();
+    let during: (() => Promise<void>) | null = null;
+    const backend = new Proxy(inner, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target) as unknown;
+        if (typeof value !== 'function') return value;
+        const call = (...args: unknown[]) =>
+          (value as (...a: unknown[]) => unknown).apply(target, args);
+        if (prop !== 'put') return call;
+        return async (...args: unknown[]) => {
+          if (during !== null && String(args[0]).includes('/workspace-of/')) {
+            const run = during;
+            during = null;
+            await run();
+          }
+          return call(...args);
+        };
+      },
+    });
+    const { services, alice, bob } = await fleet(2, backend);
+    const [one, two] = services as [Service, Service];
+    const a1 = await holder(one, alice);
+    const a2 = await holder(two, alice);
+    const ws = await one.workspaces.create(await a1.can('edit'), {
+      retry: 'ws',
+    });
+    const first = {
+      expectedVersion: 0,
+      members: [{ did: bob.did, scopes: ['read' as const], paths: ['**'] }],
+    };
+    const shared = await one.workspaces.share(
+      await a1.can('edit'),
+      ws.id,
+      first
+    );
+    during = async () => {
+      await two.workspaces.share(await a2.can('edit'), ws.id, {
+        expectedVersion: 1,
+        members: [],
+      });
+      // Process one reads the newer membership.
+      expect(
+        (await one.workspaces.members(await a1.can('read'), ws.id)).version
+      ).toBe(2);
+    };
+    const again = await one.workspaces.share(
+      await a1.can('edit'),
+      ws.id,
+      first
+    );
+    expect(during).toBeNull();
+    expect(again).toEqual(shared);
+    expect(again.version).toBe(1);
   });
 
   test('a caller that changes its array during a write does not change what was written', async () => {

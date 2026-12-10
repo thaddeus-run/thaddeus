@@ -1163,8 +1163,11 @@ export class Workspaces {
         // The same change sent again, after a lost answer or a failed index
         // write.
         if (same()) {
+          // What this request matched, taken before the index writes await:
+          // a newer change read meanwhile is not its answer.
+          const matched = this.#membership(state);
           await index();
-          return this.#membership(state);
+          return matched;
         }
         throw new WorkspaceError(
           'stale_members',
@@ -1280,6 +1283,10 @@ export class Workspaces {
             expects.map((e) => e.path)
           );
         }
+        // A write that is stale is told so before the host is asked about
+        // storage: the caller can act on what the paths hold, and it stores
+        // nothing either way.
+        this.#fresh(state, base, expectedSeq, expects);
         if (!checked) {
           // No entry carries this retry id, so the request stores something
           // new, and the host's check comes before it does. The check
@@ -1290,7 +1297,6 @@ export class Workspaces {
           checked = true;
           if (state.seq !== seen) continue;
         }
-        this.#fresh(state, base, expectedSeq, expects);
         const checkedAt = state.seq;
         const after = await build(state, base);
         // Building awaited, and a read in this process may have applied
@@ -2103,8 +2109,11 @@ function applyEdits(
       const length =
         text.length + matches * (edit.replace.length - edit.find.length);
       if (length > FILE_BYTES) throw tooLarge(path);
-      // A function, so `$` in the replacement stands for itself.
-      text = text.replaceAll(edit.find, () => edit.replace);
+      // Split and joined, so the replacement is taken as it stands, `$`
+      // included. Not `replaceAll`: with millions of matches it ran out of
+      // a 128 MiB V8 heap, with a function or a text to put in, where this
+      // went through (Node 24, 8 MiB of one letter).
+      text = text.split(edit.find).join(edit.replace);
       return;
     }
     if (text.indexOf(edit.find, first + 1) !== -1) {

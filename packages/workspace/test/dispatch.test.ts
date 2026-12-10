@@ -87,7 +87,11 @@ function signedPatch(
   who: Holder,
   workspace: string,
   retry: string,
-  files: { path: string; edits: { find: string; replace: string }[] }[]
+  files: {
+    path: string;
+    expect?: string;
+    edits: { find: string; replace: string }[];
+  }[]
 ): WorkspaceCall {
   const readDigest = readDigestOf(workspace);
   const read = proveAction(
@@ -181,18 +185,47 @@ describe('a host’s check before a call stores something new', () => {
       ),
       'too_large'
     );
+    // The workspace is shared by now, so an edit says what it expects.
     await refused(
       callWorkspace(
         host,
         signedPatch(alice, ws.id, 'p2', [
           {
             path: 'docs/guide.md',
+            expect: address(bytes('guide three\n')),
             edits: [{ find: 'three', replace: 'four' }],
           },
         ])
       ),
       'too_large'
     );
+    // A write that is stale is told so, not that the host is full: it can
+    // act on what the path holds, and it stores nothing either way.
+    const stale = await refused(
+      callWorkspace(
+        host,
+        signed(
+          alice,
+          'write',
+          {
+            retry: 'w3',
+            edits: [
+              {
+                kind: 'write',
+                path: 'a.txt',
+                bytes: bytes('c'),
+                expect: address(bytes('other')),
+              },
+            ],
+          },
+          ws.id
+        )
+      ),
+      'stale_write'
+    );
+    expect((stale as WorkspaceError).details).toMatchObject({
+      conflicts: [{ path: 'a.txt', actual: address(bytes('a')) }],
+    });
     await refused(
       callWorkspace(
         host,
