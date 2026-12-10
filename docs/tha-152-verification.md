@@ -15,12 +15,13 @@ trusted service only over HTTP. Everything below was observed in this session.
 Two parts of the issue's last criterion were not met as written.
 
 - **Separate machines.** The two agents ran as separate processes on one
-  machine, each with its own key and directory, and called the service on the
-  machine's Tailscale address, not on loopback. The second machine on that
-  network refuses SSH, so no agent could be started there. No call depends on
-  which machine an agent runs on: an agent holds a key and sends HTTP requests.
-  Two clocks that disagree are the one thing a second machine would add, and the
-  proof window that covers it is the authority's, checked by its own tests.
+  machine, each with its own key and directory, and called the service on a
+  network interface's address, not on loopback. No second machine could be
+  reached from this session, so no agent could be started on one. No call
+  depends on which machine an agent runs on: an agent holds a key and sends HTTP
+  requests. Two clocks that disagree are the one thing a second machine would
+  add, and the proof window that covers it is the authority's, checked by its
+  own tests.
 - **A workspace page in ThadHub.** ThadHub answers an organization's admins the
   state of every workspace as JSON. It has no page for it. A page needs a
   design, and THA-154 owns that view.
@@ -48,7 +49,7 @@ a `FileBackend` directory, with a repository of four files that was published to
 a keyless server and migrated in. A member's machine and two agents are
 processes of their own. Each agent makes its key in its own directory, and the
 member opens a session for each over HTTP. The run below had the service on the
-machine's Tailscale address, shown here as `<address>`, so no call went over
+address of a network interface, shown here as `<address>`, so no call went over
 loopback.
 
 ```text
@@ -180,7 +181,7 @@ CI= moonx bench:workspaces -- --files 1000,10000 --size 2048 \
   --s3 s3://bench/tha-152/ --s3-endpoint http://127.0.0.1:9123
 ```
 
-Results, at `01e7750`:
+Results, at `99d7a68`:
 [`tha-152-workspaces-2026-12-10-filebackend.json`](../bench/results/kvm-epyc-rome-4vcpu/tha-152-workspaces-2026-12-10-filebackend.json)
 and
 [`tha-152-workspaces-2026-12-10-minio.json`](../bench/results/kvm-epyc-rome-4vcpu/tha-152-workspaces-2026-12-10-minio.json).
@@ -194,18 +195,18 @@ counts are the same in all four runs, to the byte, so they are listed once.
 
 | Call                  | Request, response bytes | Backend reads  | Backend writes | File, 1,000 | File, 10,000 | MinIO, 1,000 | MinIO, 10,000 |
 | --------------------- | ----------------------- | -------------- | -------------- | ----------- | ------------ | ------------ | ------------- |
-| `create`              | 66, 630                 | 7, 662 B       | 3, 792 B       | 6.0 ms      | 5.5 ms       | 13.4 ms      | 15.9 ms       |
-| `get`                 | 20, 636                 | 7, 0 B         | 0              | 3.3 ms      | 3.6 ms       | 6.6 ms       | 9.5 ms        |
-| `read` 1 base file    | 61, 2,939               | 10, 3,005 B    | 1, 473 B       | 4.2 ms      | 4.9 ms       | 10.9 ms      | 14.9 ms       |
-| `read` 1 changed file | 51, 2,930               | 10, 2,997 B    | 1, 463 B       | 4.9 ms      | 4.4 ms       | 9.7 ms       | 14.9 ms       |
-| `write` 1 file        | 2,864, 352              | 10, 0 B        | 4, 4,351 B     | 7.4 ms      | 11.7 ms      | 15.3 ms      | 20.1 ms       |
-| `write` 3 files       | 8,439, 775              | 14, 0 B        | 10, 11,820 B   | 8.6 ms      | 9.8 ms       | 17.8 ms      | 23.2 ms       |
-| `patch` 1 line        | 351, 435                | 19, 3,177 B    | 5, 4,935 B     | 10.6 ms     | 14.7 ms      | 25.0 ms      | 38.1 ms       |
-| `files`, 100 a page   | 31, 11,628              | 7, 0 B         | 0              | 3.7 ms      | 3.9 ms       | 8.2 ms       | 12.8 ms       |
-| `changes`             | 20, 19,020              | 7, 0 B         | 0              | 3.4 ms      | 5.0 ms       | 8.4 ms       | 10.9 ms       |
-| `query`, 100 files    | 63, 8,507               | 307, 300,572 B | 100, 47,300 B  | 117.1 ms    | 121.8 ms     | 379.6 ms     | 466.7 ms      |
+| `create`              | 66, 630                 | 7, 677 B       | 3, 807 B       | 5.0 ms      | 5.9 ms       | 13.3 ms      | 17.6 ms       |
+| `get`                 | 20, 636                 | 7, 0 B         | 0              | 3.4 ms      | 3.5 ms       | 7.4 ms       | 11.7 ms       |
+| `read` 1 base file    | 61, 2,939               | 10, 3,005 B    | 1, 473 B       | 4.6 ms      | 4.5 ms       | 12.0 ms      | 15.8 ms       |
+| `read` 1 changed file | 51, 2,930               | 10, 2,997 B    | 1, 463 B       | 4.2 ms      | 5.8 ms       | 13.4 ms      | 14.4 ms       |
+| `write` 1 file        | 2,864, 352              | 10, 0 B        | 4, 4,351 B     | 7.2 ms      | 10.5 ms      | 17.4 ms      | 21.4 ms       |
+| `write` 3 files       | 8,439, 775              | 14, 0 B        | 10, 11,820 B   | 7.5 ms      | 10.4 ms      | 19.7 ms      | 25.0 ms       |
+| `patch` 1 line        | 351, 435                | 19, 3,177 B    | 5, 4,935 B     | 10.5 ms     | 13.1 ms      | 31.4 ms      | 42.5 ms       |
+| `files`, 100 a page   | 31, 11,628              | 7, 0 B         | 0              | 4.2 ms      | 3.6 ms       | 9.9 ms       | 11.3 ms       |
+| `changes`             | 20, 19,020              | 7, 0 B         | 0              | 3.4 ms      | 3.8 ms       | 7.9 ms       | 10.6 ms       |
+| `query`, 100 files    | 63, 8,507               | 307, 300,572 B | 100, 47,300 B  | 81.8 ms     | 116.2 ms     | 440.1 ms     | 497.7 ms      |
 
-- Opening a workspace wrote three records, 792 bytes, in a repository of 41 MB
+- Opening a workspace wrote three records, 807 bytes, in a repository of 41 MB
   as in one of 4 MB. It read no revision and no file.
 - A write of one 2,048-byte file stored 4,351 bytes in four records: its facts,
   its sealed content, the audit record of the seal and the journal entry. Three
@@ -216,11 +217,11 @@ counts are the same in all four runs, to the byte, so they are listed once.
 - The seven reads of a call that opens no file all found no key. They are the
   "nothing changed" reads of the policy and revocation logs, twice, the
   migration state log, and the workspace's membership and journal.
-- The highest 95th percentile outside the query was 15 ms and 19 ms on the file
-  backend and 33 ms and 50 ms on MinIO, at 1,000 and 10,000 files.
+- The highest 95th percentile outside the query was 14 ms and 18 ms on the file
+  backend and 42 ms and 51 ms on MinIO, at 1,000 and 10,000 files.
 - The query opens its files one after another, and each open reads the
-  authorization logs and writes an audit record. That is what its 0.4 s on MinIO
-  is made of.
+  authorization logs and writes an audit record. That is what its 0.4 to 0.5 s
+  on MinIO is made of.
 
 **Cold**, as the first call a fresh service process takes, 5 processes each. The
 workspace a cold read or write uses was made by an earlier process and holds one
@@ -228,14 +229,14 @@ to five transactions.
 
 | Call               | Files  | Backend reads | Listings | File p50 | MinIO p50 |
 | ------------------ | ------ | ------------- | -------- | -------- | --------- |
-| `create`           | 1,000  | 9, 1,749 B    | 2        | 134 ms   | 39 ms     |
-| `create`           | 10,000 | 9, 1,749 B    | 2        | 918 ms   | 163 ms    |
-| `read` 1 base file | 1,000  | 15, 96,938 B  | 1        | 64 ms    | 33 ms     |
-| `read` 1 base file | 10,000 | 15, 924,938 B | 1        | 508 ms   | 124 ms    |
-| `write` 1 file     | 1,000  | 18, 95,393 B  | 1        | 69 ms    | 39 ms     |
-| `write` 1 file     | 10,000 | 18, 923,393 B | 1        | 505 ms   | 148 ms    |
+| `create`           | 1,000  | 9, 1,764 B    | 2        | 110 ms   | 32 ms     |
+| `create`           | 10,000 | 9, 1,764 B    | 2        | 943 ms   | 180 ms    |
+| `read` 1 base file | 1,000  | 15, 96,953 B  | 1        | 66 ms    | 33 ms     |
+| `read` 1 base file | 10,000 | 15, 924,953 B | 1        | 501 ms   | 137 ms    |
+| `write` 1 file     | 1,000  | 18, 95,408 B  | 1        | 65 ms    | 38 ms     |
+| `write` 1 file     | 10,000 | 18, 923,408 B | 1        | 501 ms   | 146 ms    |
 
-- A cold `create` reads the same 1,749 bytes at both sizes. Its time on the file
+- A cold `create` reads the same 1,764 bytes at both sizes. Its time on the file
   backend is its two listings: `FileBackend` answers a listing by prefix by
   walking every key, 40,008 of them here.
 - A cold read or write loads the base revision, one record that lists every
@@ -248,12 +249,6 @@ to five transactions.
   forward, and the warm calls above do no listing. And a process that met a
   workspace for the first time read 32 journal keys whatever its length; it now
   reads two for a journal of one entry.
-
-The result files are from before the review fixes. Those put the cutover in the
-workspace's record, which is 15 bytes larger for it: a `create` now writes 807
-bytes where the table says 792. A run of the 1,000-file case on the file backend
-at the final code gave the same number of reads, writes and listings for every
-call, and no other difference in bytes.
 
 These numbers describe one 4-vCPU machine with the client, the service and the
 backend on it. They are measurements of this build, not targets and not capacity
