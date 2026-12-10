@@ -13,6 +13,7 @@ import { MemoryBackend } from '@thaddeus.run/persist';
 import { createServer } from '@thaddeus.run/server';
 import type { Backend, ReplayNonceBackend } from '@thaddeus.run/store';
 import {
+  CALL_BYTES,
   createWorkspaceHandler,
   openSession,
   servedBy,
@@ -28,8 +29,17 @@ import { percentile } from '../stats';
 // goes through the workspace client; the measurement counts what each call
 // sends and receives and what it reads from and writes to the backend, and
 // times it. Each call is measured warm, on a service that has served the
-// repository before, and cold, as the first call a fresh service process
-// takes.
+// repository before, and cold, as the first call of a fresh service: a new
+// authority, migrator and workspace service with nothing cached, in this
+// process and over the same backend object. A backend keeps its index of
+// spent replay nonces for the life of the process, so a cold call here does
+// not pay to rebuild that index, which the first signed call of a new
+// process does.
+//
+// The backend counts are the service's reads, writes and listings. Each
+// proof a call carries also spends one replay nonce, which the authority
+// stores through the backend's `consumeNonce`. Those are counted apart, as
+// `nonces`: one a call, and two for a patch, which carries two proofs.
 
 type Origin = Backend & ReplayNonceBackend;
 
@@ -40,7 +50,7 @@ export interface WorkspaceMeasureOptions {
   readonly size: number;
   /** How many times each warm call is made. */
   readonly repeats: number;
-  /** How many fresh services each cold call is made on. */
+  /** How many fresh services each cold call is made on, one after another. */
   readonly coldRepeats: number;
   /** A fresh origin: a FileBackend directory or an S3Backend prefix. */
   readonly origin: Origin;
@@ -54,6 +64,9 @@ export interface OriginCount {
   readonly puts: number;
   readonly putBytes: number;
   readonly lists: number;
+  // Replay nonces spent, each one record the backend stores. Not part of
+  // `puts`.
+  readonly nonces: number;
 }
 
 export interface CallResult {
@@ -88,6 +101,7 @@ class Counted {
   puts = 0;
   putBytes = 0;
   lists = 0;
+  nonces = 0;
   readonly backend: Origin;
 
   constructor(origin: Origin) {
@@ -125,6 +139,12 @@ class Counted {
             return method.apply(target, args);
           };
         }
+        if (prop === 'consumeNonce') {
+          return (...args: unknown[]) => {
+            this.nonces += 1;
+            return method.apply(target, args);
+          };
+        }
         return method.bind(target);
       },
     });
@@ -137,6 +157,7 @@ class Counted {
       puts: this.puts,
       putBytes: this.putBytes,
       lists: this.lists,
+      nonces: this.nonces,
     };
   }
 }
@@ -174,14 +195,25 @@ export function patchEdit(
 export const MIN_FILE_BYTES = 64;
 
 /**
- * Why the patch calls cannot run on files of `size` bytes, or null when
+ * The most bytes a file may have: one measured write carries three files,
+ * each a few bytes longer than `size` for its name, and a write carries at
+ * most CALL_BYTES.
+ */
+export const MAX_FILE_BYTES: number = Math.floor(CALL_BYTES / 3) - 64;
+
+/**
+ * Why the measured calls cannot run on files of `size` bytes, or null when
  * they can. Checked before a repository is published and migrated, so a run
  * that cannot finish refuses at once and not minutes in.
  */
 export function unusableSize(size: number): string | null {
-  return size < MIN_FILE_BYTES
-    ? `a file takes at least ${MIN_FILE_BYTES} bytes, so every file holds the line a patch call edits`
-    : null;
+  if (size < MIN_FILE_BYTES) {
+    return `a file takes at least ${MIN_FILE_BYTES} bytes, so every file holds the line a patch call edits`;
+  }
+  if (size > MAX_FILE_BYTES) {
+    return `a file takes at most ${MAX_FILE_BYTES} bytes, so one write can carry three of them`;
+  }
+  return null;
 }
 
 const pathOf = (i: number): string =>
@@ -347,7 +379,7 @@ export async function measureWorkspaces(
   }
 
   // The workspace API over HTTP on a local port. `current` is the service
-  // process behind it; a cold measurement swaps in a fresh one.
+  // behind it; a cold measurement swaps in a fresh one.
   let current = await open();
   let handler = createWorkspaceHandler({
     authority: current.authority,
@@ -416,7 +448,14 @@ export async function measureWorkspaces(
     ): Promise<void> => {
       const times: number[] = [];
       const moved = { requestBytes: 0, responseBytes: 0 };
-      const origin = { gets: 0, getBytes: 0, puts: 0, putBytes: 0, lists: 0 };
+      const origin = {
+        gets: 0,
+        getBytes: 0,
+        puts: 0,
+        putBytes: 0,
+        lists: 0,
+        nonces: 0,
+      };
       for (let i = 0; i < count; i += 1) {
         await before?.(i);
         const wireBefore = { ...wire };
@@ -432,6 +471,7 @@ export async function measureWorkspaces(
         origin.puts += after.puts - originBefore.puts;
         origin.putBytes += after.putBytes - originBefore.putBytes;
         origin.lists += after.lists - originBefore.lists;
+        origin.nonces += after.nonces - originBefore.nonces;
       }
       const sorted = [...times].sort((a, b) => a - b);
       const result: CallResult = {
@@ -454,13 +494,14 @@ export async function measureWorkspaces(
           puts: whole(origin.puts / count),
           putBytes: whole(origin.putBytes / count),
           lists: whole(origin.lists / count),
+          nonces: whole(origin.nonces / count),
         },
       };
       calls.push(result);
       log(
         `workspaces: ${`${name} (${state})`.padEnd(26)} p50 ${String(result.ms.p50).padStart(8)} ms  ` +
           `wire ${result.wire.requestBytes}/${result.wire.responseBytes} B  ` +
-          `origin ${result.origin.gets} gets ${result.origin.getBytes} B, ${result.origin.puts} puts ${result.origin.putBytes} B`
+          `origin ${result.origin.gets} gets ${result.origin.getBytes} B, ${result.origin.puts} puts ${result.origin.putBytes} B, ${result.origin.nonces} nonces`
       );
     };
 
@@ -469,8 +510,8 @@ export async function measureWorkspaces(
       encoder.encode(fileText(0, size).replace('f0', tag));
     const mid = Math.floor(files / 2);
 
-    // Cold: the first call a fresh service process takes. The workspace a
-    // cold read or write uses was made by an earlier process.
+    // Cold: the first call a fresh service takes. The workspace a cold
+    // read or write uses was made by an earlier one.
     const prepared = await agent.create({ name: 'prepared' });
     await agent.write(prepared.id, [
       { kind: 'write', path: 'notes/prepared.md', bytes: body('prepared') },

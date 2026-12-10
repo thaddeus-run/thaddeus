@@ -31,7 +31,7 @@ Two parts of the issue's last criterion were not met as written.
 ```bash
 export AGENT=1
 moon run :build
-moonx workspace:test   # 110 pass, 0 fail (new package)
+moonx workspace:test   # 111 pass, 0 fail (new package)
 moonx migrate:test     # 146 pass, 0 fail (145 before this change)
 moonx authority:test   # 185 pass, 0 fail
 moonx cache:test       # 40 pass, 0 fail
@@ -176,6 +176,12 @@ counts each call's request and response bytes and its reads from and writes to
 the backend, and times it from the client. The repository has two versions: one
 that adds every file, each 2,048 bytes, and one that changes one file.
 
+The read and write counts below leave out one record a call stores: the replay
+nonce of each proof it carries, which the authority stores through the backend's
+`consumeNonce`. The times include it. The bench now counts nonces apart, and a
+1,000-file run on the file backend at the newest head showed one for every call
+and two for a patch, which carries two proofs.
+
 ```bash
 CI= moonx bench:workspaces -- --files 1000,10000 --size 2048
 CI= moonx bench:workspaces -- --files 1000,10000 --size 2048 \
@@ -224,8 +230,13 @@ counts are the same in all four runs, to the byte, so they are listed once.
   authorization logs and writes an audit record. That is what its 0.4 to 0.5 s
   on MinIO is made of.
 
-**Cold**, as the first call a fresh service process takes, 5 processes each. The
-workspace a cold read or write uses was made by an earlier process and holds one
+**Cold**, as the first call a fresh service takes: a new authority, migrator and
+workspace service with nothing cached, five times each, in the bench's own
+process and over the same backend object. A backend keeps its index of spent
+replay nonces for the life of a process, so these numbers do not include
+rebuilding that index. The first signed call of a new process pays for that with
+one read per nonce still stored, and this bench does not measure it. The
+workspace a cold read or write uses was made by an earlier service and holds one
 to five transactions.
 
 | Call               | Files  | Backend reads | Listings | File p50 | MinIO p50 |
@@ -401,10 +412,31 @@ and one was answered in the docs:
   nothing without an authorization from the authority. The docs now say so. This
   is read from `openRepo`, not run.
 
-The cost numbers above were recorded at `99d7a68`. A 1,000-file run on the file
-backend at this head gave the same reads, writes, listings and bytes for 12 of
-the 13 calls. `write 3 files` averaged 14.3 backend reads against 14.2, with the
-same bytes.
+Macroscope then reviewed the fixes and opened six more threads:
+
+- **A `create` sent again still ran the host's storage check**, and only dropped
+  its refusal. A host that counts or reserves storage there would count twice.
+  With a host that checks, `create` now looks for the workspace first, one read,
+  and skips the check when it is there. The test counts four checks for four
+  first sends and none for the four sent again.
+- **An ambiguous edit could report one match.** `aa` is in `aaa` twice, and the
+  refusal now says 2.
+- **The bench did not count replay nonces**, one record per proof. It counts
+  them apart now, and the text above says what the read and write counts cover.
+- **"Cold" was not a new process.** The bench swaps in fresh service objects in
+  its own process. The wording above, the bench's help and its comments now say
+  that, and name what it leaves out. A measurement in a new process was not
+  built.
+- **`--size 3000000` and `--files 100,100` failed after minutes.** Both are
+  refused before anything is published.
+
+The five that changed code were reverted one at a time, and each failed its
+test.
+
+The cost numbers above were recorded at `99d7a68`. Two 1,000-file runs on the
+file backend, one after each round of fixes, gave the same reads, writes,
+listings and bytes for 12 of the 13 calls. `write 3 files` averaged 14.3 backend
+reads against 14.2 both times, with the same bytes.
 
 ## Not run
 

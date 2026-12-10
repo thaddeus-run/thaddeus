@@ -431,17 +431,15 @@ export class Workspaces {
       createdAt: this.#now(),
       retry,
     };
-    // A host's check comes before the workspace is stored. When it refuses,
-    // a workspace this request created before is still answered, since
-    // answering stores nothing new.
+    // A host's check comes before the workspace is stored, and only for a
+    // create that stores one: a workspace this request created before is
+    // found first and answered without the check, since answering stores
+    // nothing new. That lookup is one read, made only for a host that
+    // checks.
     let existing: WorkspaceMeta | undefined;
     if (options.storing !== undefined) {
-      try {
-        await options.storing();
-      } catch (refusal) {
-        existing = await this.#read<WorkspaceMeta>(metaKey(tenant, repo, id));
-        if (existing === undefined) throw refusal;
-      }
+      existing = await this.#read<WorkspaceMeta>(metaKey(tenant, repo, id));
+      if (existing === undefined) await options.storing();
     }
     // The meta record is the workspace. A second create of the same id,
     // from a retry, finds the first one's record and answers with it.
@@ -2088,14 +2086,7 @@ function applyEdits(
       // a longer one would otherwise make a string far past the bound
       // before the bound is checked. A character is at least one byte, so
       // a result with more characters than the bound has bytes is over it.
-      let matches = 0;
-      for (
-        let at = first;
-        at !== -1;
-        at = text.indexOf(edit.find, at + edit.find.length)
-      ) {
-        matches += 1;
-      }
+      const matches = occurrences(text, edit.find, edit.find.length);
       const length =
         text.length + matches * (edit.replace.length - edit.find.length);
       if (length > FILE_BYTES) throw tooLarge(path);
@@ -2107,7 +2098,9 @@ function applyEdits(
       throw failed(
         'ambiguous',
         `edit ${index} of ${path} matches more than once; give more of the surrounding text, or set all`,
-        { edit: index, matches: text.split(edit.find).length - 1 }
+        // Counted as the check above sees them, overlapping ones too: `aa`
+        // is in `aaa` twice.
+        { edit: index, matches: occurrences(text, edit.find, 1) }
       );
     }
     text =
@@ -2118,6 +2111,22 @@ function applyEdits(
   const next = encoder.encode(text);
   if (next.length > FILE_BYTES) throw tooLarge(path);
   return next;
+}
+
+// How often `find` is in `text`, where one match starts at least `step`
+// characters after the one before: the length of `find` for matches that do
+// not overlap, as a replacement of every match takes them, and 1 for every
+// place the text is found.
+function occurrences(text: string, find: string, step: number): number {
+  let count = 0;
+  for (
+    let at = text.indexOf(find);
+    at !== -1;
+    at = text.indexOf(find, at + step)
+  ) {
+    count += 1;
+  }
+  return count;
 }
 
 // The refusal for a patch whose result would pass the bound of one file.

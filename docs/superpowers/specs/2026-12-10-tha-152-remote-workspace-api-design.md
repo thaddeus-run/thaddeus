@@ -515,7 +515,11 @@ Every call also pays seven reads that find no key when nothing changed: the
 tenant's policy and revocation logs twice, once for the proof and once when the
 service rechecks the authorization, the migration state log, and the workspace's
 membership and journal. Each file a call opens or seals adds the key-custody
-recheck and one audit record.
+recheck and one audit record. Each proof a call carries stores one replay nonce,
+which the authority spends through the backend: one a call, two for a patch. A
+backend keeps its index of spent nonces in memory, and the first signed call of
+a new process rebuilds it with one read per nonce still stored. That is the
+authority's cost on any signed call, and the measurement below leaves it out.
 
 The [verification](../../tha-152-verification.md) has the numbers: backend
 reads, writes and bytes per call at several repository sizes, warm and cold, and

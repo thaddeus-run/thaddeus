@@ -905,6 +905,32 @@ describe('patches', () => {
     expect(text(files[0]?.bytes)).toBe('bbbb');
   });
 
+  test('text found in two places that overlap is ambiguous, and both are counted', async () => {
+    const ws = await open();
+    await s.workspaces.write(edit, ws.id, {
+      retry: retry(),
+      edits: [{ kind: 'write', path: 'run.txt', bytes: bytes('aaa\n') }],
+    });
+    const twice = await refused(
+      patch(ws.id, [
+        { path: 'run.txt', edits: [{ find: 'aa', replace: 'b' }] },
+      ]),
+      'patch_failed'
+    );
+    expect(twice.details).toEqual({
+      path: 'run.txt',
+      reason: 'ambiguous',
+      edit: 0,
+      matches: 2,
+    });
+    // Every match is replaced from the left, one that does not overlap the
+    // one before: `aa` once, and the last `a` stays.
+    await patch(ws.id, [
+      { path: 'run.txt', edits: [{ find: 'aa', replace: 'b', all: true }] },
+    ]);
+    expect(await content(ws.id, 'run.txt')).toBe('ba\n');
+  });
+
   test('a replacement of every match takes the replacement as it stands', async () => {
     const ws = await open();
     await s.workspaces.write(edit, ws.id, {

@@ -29,7 +29,7 @@ All notable changes to Thaddeus. Format follows
   stable code and, over HTTP, a status and `details`. `openSession` and
   `closeSession` issue and revoke the agent session a member opens for an agent
   key. `bench workspaces` measures each call over HTTP at several repository
-  sizes, warm and as the first call of a fresh process. The
+  sizes, warm and as the first call of a fresh service. The
   [design](docs/superpowers/specs/2026-12-10-tha-152-remote-workspace-api-design.md)
   has the contract and its limits, and
   [docs/tha-152-verification.md](docs/tha-152-verification.md) what was

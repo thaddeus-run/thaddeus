@@ -235,14 +235,16 @@ describe('a host’s check before a call stores something new', () => {
   });
 
   test('a request sent again is answered from what it committed, also when the host refuses new storage', async () => {
+    let checks = 0;
+    let full = false;
     const host = {
       authority: s.authority,
       workspaces: s.workspaces,
       storing: (): void => {
+        checks += 1;
         if (full) throw new WorkspaceError('too_large', 'the host is full');
       },
     };
-    let full = false;
     const create = { retry: 'again', name: 'kept' };
     const ws = (await callWorkspace(
       host,
@@ -297,6 +299,10 @@ describe('a host’s check before a call stores something new', () => {
       ),
       'retry_reused'
     );
+    // The host was asked once for each of the four first sends, and for
+    // none of the requests sent again: a host that counts or reserves
+    // storage in its check counts nothing twice.
+    expect(checks).toBe(4);
   });
 });
 

@@ -19,8 +19,9 @@ export const WORKSPACES_USAGE = `  bun src/cli.ts workspaces [--files N,N,...] [
                      [--out file]
                      One agent opens workspaces on a migrated repository of each size
                      and reads and edits in them over HTTP on this machine. Times each
-                     call warm and as the first call of a fresh service process, and
-                     counts its bytes on the wire and its backend reads and writes.
+                     call warm and as the first call of a fresh service in this
+                     process, and counts its bytes on the wire, its backend reads
+                     and writes and the replay nonces it spends.
                      --s3 uses a fresh sub-prefix of an existing bucket, with AWS_*
                      credentials`;
 
@@ -65,8 +66,12 @@ export async function workspacesCommand(
     }
     return n;
   });
+  // Each count gets its own backend, named by the count.
+  if (new Set(sizes).size !== sizes.length) {
+    throw new UsageError('--files takes each count once');
+  }
   // Refused here, before a repository is published and migrated: a size
-  // the patch calls cannot run on.
+  // the measured calls cannot run on.
   const size = positive('size', values.size, 2048);
   const repeats = positive('repeats', values.repeats, 30);
   const unusable = unusableSize(size);
