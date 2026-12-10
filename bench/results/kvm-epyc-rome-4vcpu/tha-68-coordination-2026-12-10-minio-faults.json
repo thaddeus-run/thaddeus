@@ -1,7 +1,7 @@
 {
-  "commit": "0aa86bd8566983ec71bf563d6cc14461b5bf79d7",
-  "startedAt": "2026-12-10T13:49:18.391Z",
-  "backend": "S3Backend http://127.0.0.1:9123 s3://tha68/faults3/coordination-mxhm540o/",
+  "commit": "dbb0c3d02b822bfcc5215023ea281019a4ff7fda",
+  "startedAt": "2026-12-10T14:14:03.557Z",
+  "backend": "S3Backend http://127.0.0.1:9123 s3://tha68/final-faults/coordination-mxhn0wmv/",
   "results": [
     {
       "scenario": "hot",
@@ -10,31 +10,31 @@
       "landings": 10,
       "lose": 0.1,
       "killed": true,
-      "wallMs": 5641,
-      "signatures": 210,
+      "wallMs": 6181,
+      "signatures": 200,
       "gateChanges": 0,
       "victimRevokedAt": null,
       "landedAfterRevocation": 0,
       "summaries": [
         {
           "label": "all",
-          "landed": 158,
+          "landed": 154,
           "refused": {},
-          "landCalls": 908,
-          "staleHeads": 732,
-          "lostAnswers": 18,
-          "retryRate": 0.826,
+          "landCalls": 1009,
+          "staleHeads": 839,
+          "lostAnswers": 16,
+          "retryRate": 0.847,
           "ms": {
-            "p50": 36.7,
-            "p95": 1852.7,
-            "p99": 4201.5,
-            "max": 4959.9
+            "p50": 40.3,
+            "p95": 1812.1,
+            "p99": 5158,
+            "max": 5671.9
           },
           "callMs": {
-            "p50": 49.8,
-            "p99": 123.8
+            "p50": 48.8,
+            "p99": 91.2
           },
-          "perSecond": 29.1
+          "perSecond": 26
         }
       ],
       "verdict": {
@@ -50,8 +50,8 @@
       "landings": 10,
       "lose": 0.1,
       "killed": true,
-      "wallMs": 999,
-      "signatures": 160,
+      "wallMs": 1105,
+      "signatures": 162,
       "gateChanges": 0,
       "victimRevokedAt": null,
       "landedAfterRevocation": 0,
@@ -60,21 +60,21 @@
           "label": "all",
           "landed": 146,
           "refused": {},
-          "landCalls": 162,
+          "landCalls": 158,
           "staleHeads": 0,
-          "lostAnswers": 16,
-          "retryRate": 0.099,
+          "lostAnswers": 12,
+          "retryRate": 0.076,
           "ms": {
-            "p50": 53.4,
-            "p95": 92.1,
-            "p99": 98.7,
-            "max": 114.4
+            "p50": 58.1,
+            "p95": 98,
+            "p99": 126.5,
+            "max": 133.3
           },
           "callMs": {
-            "p50": 43.4,
-            "p99": 74.3
+            "p50": 49.2,
+            "p99": 110.6
           },
-          "perSecond": 187.4
+          "perSecond": 166.9
         }
       ],
       "verdict": {
@@ -90,33 +90,33 @@
       "landings": 10,
       "lose": 0.1,
       "killed": true,
-      "wallMs": 7797,
-      "signatures": 239,
-      "gateChanges": 136,
-      "victimRevokedAt": 1796910557591,
+      "wallMs": 8665,
+      "signatures": 227,
+      "gateChanges": 148,
+      "victimRevokedAt": 1796912042696,
       "landedAfterRevocation": 0,
       "summaries": [
         {
           "label": "all",
-          "landed": 150,
+          "landed": 146,
           "refused": {
             "revoked": 5
           },
-          "landCalls": 1129,
-          "staleHeads": 959,
-          "lostAnswers": 15,
-          "retryRate": 0.867,
+          "landCalls": 1089,
+          "staleHeads": 920,
+          "lostAnswers": 18,
+          "retryRate": 0.866,
           "ms": {
-            "p50": 60.8,
-            "p95": 2913.9,
-            "p99": 4665.8,
-            "max": 5767.3
+            "p50": 62.4,
+            "p95": 3253.7,
+            "p99": 6059.5,
+            "max": 6549.1
           },
           "callMs": {
-            "p50": 61.7,
-            "p99": 158.1
+            "p50": 66.3,
+            "p99": 132.1
           },
-          "perSecond": 19.9
+          "perSecond": 17.5
         }
       ],
       "verdict": {

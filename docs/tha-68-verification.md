@@ -134,28 +134,32 @@ times, rebuilding on `stale_head` and retrying a lost answer with the same
 request. After each run it read every view and checked that each record
 verifies, versions have no gap, each names the one before, no attempt landed
 twice, every landing the agents' journals acknowledged is there with the same
-id, and every landing there was acknowledged. Both runs are at commit `0aa86bd`:
+id, and every landing there was acknowledged. Both runs are at commit `dbb0c3d`,
+with the machine's load average at 2.2 when they started:
 `bench/results/kvm-epyc-rome-4vcpu/tha-68-coordination-2026-12-10-minio.json`
 and `…-minio-faults.json`.
 
 | Run                             | Landed | Land calls | `stale_head` | Retry rate | p50 ms | p95 ms | p99 ms | max ms | Landings/s | History         |
 | ------------------------------- | ------ | ---------- | ------------ | ---------- | ------ | ------ | ------ | ------ | ---------- | --------------- |
-| hot: 16 agents, one view        | 160    | 1054       | 894          | 0.848      | 35.0   | 2947.6 | 4949.2 | 5334.7 | 29.2       | 160, 0 problems |
-| spread: a view per agent        | 160    | 160        | 0            | 0          | 55.5   | 94.9   | 112.5  | 127.5  | 251.2      | 160, 0 problems |
-| tenants: acme, one view         | 80     | 326        | 246          | 0.755      | 24.3   | 1248.9 | 1773.8 | 1953.8 | 36.4       | 160, 0 problems |
-| tenants: beta, a view per agent | 80     | 80         | 0            | 0          | 44.9   | 88.3   | 94.5   | 102.0  | 154.2      | (same run)      |
-| gates: hot, gates changing      | 155    | 1038       | 878          | 0.851      | 38.4   | 2737.5 | 4414.0 | 4645.9 | 28.3       | 155, 0 problems |
+| hot: 16 agents, one view        | 160    | 1046       | 886          | 0.847      | 40.1   | 2626.5 | 4998.0 | 6008.6 | 25.3       | 160, 0 problems |
+| spread: a view per agent        | 160    | 160        | 0            | 0          | 64.6   | 110.8  | 174.7  | 191.9  | 203.6      | 160, 0 problems |
+| tenants: acme, one view         | 80     | 273        | 193          | 0.707      | 28.3   | 1231.2 | 2133.1 | 2330.2 | 31.5       | 160, 0 problems |
+| tenants: beta, a view per agent | 80     | 80         | 0            | 0          | 48.8   | 94.6   | 105.7  | 108.6  | 133.2      | (same run)      |
+| gates: hot, gates changing      | 155    | 928        | 768          | 0.833      | 37.2   | 2897.7 | 4961.0 | 5555.5 | 25.1       | 155, 0 problems |
 
 Latency runs from an agent's first land call for a landing until it was
-acknowledged, across every retry. One land call alone took p50 53.4 ms and p99
-106.7 ms in the hot run, and p50 49.6 ms in the spread run.
+acknowledged, across every retry. One land call alone took p50 58.2 ms and p99
+108.8 ms in the hot run, and p50 55.8 ms in the spread run. An earlier recording
+at `0aa86bd`, before review, gave the same picture with the machine quieter: hot
+p50 35.0 ms and p99 4949.2 ms at 29.2 landings/s, spread p99 112.5 ms.
 
 In the tenants run, half the processes crowded `acme`'s one view while the other
-half landed in `beta` on views of their own. `beta`'s p99 was 94.5 ms, against
-112.5 ms in the spread run with no hot tenant beside it.
+half landed in `beta` on views of their own. `beta`'s p99 was 105.7 ms, against
+174.7 ms in the spread run with no hot tenant beside it, so the busy tenant did
+not slow the quiet one.
 
 In the gates run, a separate process revoked a fresh credential and recorded and
-withdrew a veto over `docs/**` on the hot view every 100 ms: 109 changes, none
+withdrew a veto over `docs/**` on the hot view every 100 ms: 112 changes, none
 of which refuses a landing on `src/a.ts`. Halfway through its landings, agent 0
 of process 0 waited until that process had revoked its DID and written that the
 revocation was acknowledged. All 5 of its later landings were refused with
@@ -171,19 +175,19 @@ asked for.
 
 | Run    | Answers lost | Landings in the history | Problems | Revoked agent's landings after the revocation |
 | ------ | ------------ | ----------------------- | -------- | --------------------------------------------- |
-| hot    | 18           | 160                     | 0        | -                                             |
-| spread | 16           | 160                     | 0        | -                                             |
-| gates  | 15           | 155                     | 0        | 5 refused, 0 landed                           |
+| hot    | 16           | 160                     | 0        | -                                             |
+| spread | 12           | 160                     | 0        | -                                             |
+| gates  | 18           | 155                     | 0        | 5 refused, 0 landed                           |
 
 The killed process was the revoked agent's own in the gates run. Latency stayed
-in the same range as without faults: p99 4201.5 ms in the hot run and 4665.8 ms
-in the gates run. The killed process's first life returned no samples, so the
-latency figures in the result file count 146 to 158 landings per run, while the
-history check counts all 160 or 155.
+in the same range as without faults: p99 5158.0 ms in the hot run, 126.5 ms in
+the spread run and 6059.5 ms in the gates run. The killed process's first life
+returned no samples, so the latency figures in the result file count 146 to 154
+landings per run, while the history check counts all 160 or 155.
 
 ### One hot view
 
-Sixteen agents on one view land about 29 times a second, and 85% of their land
+Sixteen agents on one view land 25 to 29 times a second, and 85% of their land
 calls lose to another landing. The p99 near 5 s comes from agents that lose many
 rounds in a row: landing is optimistic, and nothing orders the agents that lost.
 That is how THA-67's landing behaves under contention, also within one process.

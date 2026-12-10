@@ -284,8 +284,8 @@ p50, p95, p99 and maximum latency. The verification document records the runs.
 The numbers describe one machine on loopback and are not capacity claims.
 
 What the runs show about one hot view is worth saying here. Sixteen agents in
-four processes on one view land about 29 times a second, at p50 35 ms but p99
-near 5 s, and 85% of land calls end in `stale_head`. Landing is optimistic and
-nothing orders the losers, so a slow agent can lose many rounds in a row. That
-was already true within one process; THA-68 does not change it. A queue in front
-of a hot view is THA-98's.
+four processes on one view land 25 to 29 times a second, at p50 35 to 40 ms but
+p99 near 5 s, and 85% of land calls end in `stale_head`. Landing is optimistic
+and nothing orders the losers, so a slow agent can lose many rounds in a row.
+That was already true within one process; THA-68 does not change it. A queue in
+front of a hot view is THA-98's.
