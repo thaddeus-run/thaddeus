@@ -164,6 +164,11 @@ describe('guardNode', () => {
     await guard.release();
     await guard.release();
     expect(await nodeKeys(memory)).toEqual([]);
+    // A released guard writes nothing, even right after its last heartbeat.
+    expect((await rejection(guard.backend.put('repo/b', bytes))).message).toBe(
+      'this server released its node record, so it does not write'
+    );
+    expect(await memory.get('repo/b')).toBeUndefined();
   });
 
   test('a second server on the same store is refused and leaves no record', async () => {

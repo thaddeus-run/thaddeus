@@ -364,6 +364,12 @@ class HeldNode {
   // without a heartbeat landing confirms its record first, so a server that
   // was paused while another took over cannot write when it resumes.
   async fence(): Promise<void> {
+    if (this.#released) {
+      throw new BackendError(
+        'unavailable',
+        'this server released its node record, so it does not write'
+      );
+    }
     if (this.#lostReason !== undefined) throw this.#refusal();
     const limit = this.heartbeatMs * FENCE_HEARTBEATS;
     if (this.#sinceConfirmed() <= limit) return;
