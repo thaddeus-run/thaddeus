@@ -95,3 +95,15 @@ tasks:
     options:
       cache: false
       runInCI: 'skip'
+
+  # The remote workspace measurement (THA-152): one agent opens workspaces on
+  # a migrated repository of each size and reads and edits in them over HTTP,
+  # warm and as the first call of a fresh service process. Pass flags after
+  # `--`, e.g. `CI= moonx bench:workspaces -- --files 1000,10000`.
+  workspaces:
+    command: 'bun src/cli.ts workspaces'
+    deps:
+      - '^:build'
+    options:
+      cache: false
+      runInCI: 'skip'

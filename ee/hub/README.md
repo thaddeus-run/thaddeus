@@ -22,10 +22,10 @@ read code and what each store holds;
 - **TenantObject**
   ([`src/trusted/tenant-object.ts`](./src/trusted/tenant-object.ts)): one
   Durable Object per organization, named by the organization's tenant ID and
-  running the trusted service's `Authority`, `KeyCustody` and `Migrator` on its
-  SQLite storage. Sealed file contents over 32 KiB go to the R2 bucket. Every
-  repository read and every migration step is a signed request that this object
-  authorizes.
+  running the trusted service's `Authority`, `KeyCustody`, `Migrator` and
+  `Workspaces` on its SQLite storage. Sealed file contents over 32 KiB go to the
+  R2 bucket. Every repository read, every migration step and every workspace
+  call is a signed request that this object authorizes.
 - **Postgres** ([`src/server/db/schema.ts`](./src/server/db/schema.ts)): users,
   web sessions (Better Auth), linked keys, organizations, members and their
   grants, repositories. The tenant policy is derived from it after every change.
@@ -263,6 +263,82 @@ gets that answer and not a closed connection.
 [The scale verification record](../../docs/thadhub-scale-verification.md) has a
 15,000-file migration on the KVM host and what it did not show.
 
+## Remote workspaces
+
+An external agent edits a repository in ThadHub without a checkout, through the
+calls of [`@thaddeus.run/workspace`](../../packages/workspace/README.md). The
+[design](../../docs/superpowers/specs/2026-12-10-tha-152-remote-workspace-api-design.md)
+has the contract, and [`src/server/workspace.ts`](./src/server/workspace.ts) is
+where the hub serves it.
+
+| Route                                                 | Does                                              |
+| ----------------------------------------------------- | ------------------------------------------------- |
+| `POST /api/trusted/:org/issue`                        | Opens a session: a credential for a key           |
+| `POST /api/trusted/:org/revoke`                       | Ends one                                          |
+| `POST /api/trusted/:org/:repo/workspaces/<call>`      | `session`, `create` or `list`                     |
+| `POST /api/trusted/:org/:repo/workspaces/<id>/<call>` | A call on one workspace                           |
+| `GET /api/workspaces/:org/:repo`                      | Every workspace of the repository, for its admins |
+
+A member's linked machine opens a session for an agent key it runs, cut from the
+member's own grants on the repository. The agent then signs every request with
+its own key, which need not be linked to anyone. `WorkspaceClient` takes the
+address `https://<hub>/api/trusted/<handle>`, the organization's tenant ID and
+the repository:
+
+```ts
+const { tenant, handle } = await new HubClient(hub, machineKey).resolve('acme');
+const url = `${hub}/api/trusted/${handle}`;
+const session = await openSession({
+  url,
+  tenant,
+  service,
+  principal: machineKey,
+  subject: agentKey.did,
+  grants: [{ repo: 'web', scopes: ['read', 'edit'], paths: ['**'] }],
+});
+const client = new WorkspaceClient({
+  url,
+  tenant,
+  repo: 'web',
+  key: agentKey,
+  token: session.token,
+});
+```
+
+- **Who reaches a workspace.** The key that created it, and the keys it shared
+  it with. Nobody else does, an admin included: a workspace the caller cannot
+  reach answers 404 `not_found`.
+- **What a workspace can open.** A repository that is in ThadHub and not
+  withdrawn. A rollback deletes the repository's workspaces with its sealed
+  files.
+- **Refusals.** `{ "error": code, "message": …, "details": … }`. The codes and
+  statuses are the package's: 409 `stale_write` with the paths and what they
+  hold, 428 `expectation_required` in a shared workspace, 403 `expired` or
+  `revoked` for a session that ended.
+- **Usage.** Workspace calls count in route group `machine`, for the user behind
+  the member key that opened the session, against the organization's and that
+  user's transfer limits. A request whose proof does not hold counts under
+  `none`. `create`, `write`, `patch` and `share` are refused with 403
+  `storage_limit` at the organization's storage limit, once the tenant object
+  has authorized them, so a caller without a credential learns nothing of the
+  limit. Reads go on at the limit, and so does a request sent again with its
+  retry id: it is answered from what it committed and stores nothing new.
+- **Bounds.** A request body is at most about 11.7 MiB, a write carries and a
+  read answers at most 8 MiB of file bytes, and a file over 8 MiB is read in
+  slices and cannot be replaced.
+
+`GET /api/workspaces/:org/:repo` is how ThadHub shows workspace state today. It
+answers an organization's admins every workspace of a repository as JSON: its id
+and name, the version it was opened on, its owner key and the member key behind
+it, when it was made and last written, its sequence, how many paths it changed
+and how many keys it is shared with, 100 a page with `?after=<id>`. It names no
+path and holds no content. A member who is not an admin gets the shared 404. So
+does an admin with no read grant on a private repository, as on the repository's
+own pages: the tenant object answers nothing without an authorization from the
+authority, and grants are set on the members page. A public repository is read
+through its public reader, so any admin of the organization gets the list. There
+is no workspace page yet.
+
 ## Usage and limits
 
 ThadHub counts what each organization stores and what each organization and each
@@ -273,21 +349,24 @@ why the counts live in Durable Objects and not in Postgres.
 showed.
 
 Storage is every record a tenant object holds, in SQLite or in R2, by the bytes
-of the stored value. Keys, SQLite page overhead and replay nonces are not
-counted. `DurableBackend` changes a record and the totals in one synchronous
-transaction, so a restart or an eviction neither loses a change nor counts it
-twice. A repository's count is the sum of its `trusted/` and `migrate/` records,
-and everything else is the organization's own. A rollback keeps a repository's
-evidence, so its count stays, marked withdrawn.
+of the stored value. A workspace's records and the files it changed are filed
+under its repository, so they count toward that repository. Keys, SQLite page
+overhead and replay nonces are not counted. `DurableBackend` changes a record
+and the totals in one synchronous transaction, so a restart or an eviction
+neither loses a change nor counts it twice. A repository's count is the sum of
+its `trusted/` and `migrate/` records, and everything else is the organization's
+own. A rollback keeps a repository's evidence, so its count stays, marked
+withdrawn.
 
 Transfer is the bytes of request bodies the hub read and response bodies it
 sent, on requests under an organization. One `UsageMeter` object per
 organization and one per user count them per UTC day, payer, linked key and
 route group (`read`, `raw`, `migrate`, `machine`, `manage`), with the number of
-requests. The window is the current UTC day and the 29 before it, so a day's
-bytes leave at 00:00 UTC thirty days later. Static assets, sign-in, linking and
-`/settings/…` belong to no organization and are not counted. A request that
-fails authentication is counted as a request under `none`, against no limit.
+requests. Workspace calls are in `machine`. The window is the current UTC day
+and the 29 before it, so a day's bytes leave at 00:00 UTC thirty days later.
+Static assets, sign-in, linking and `/settings/…` belong to no organization and
+are not counted. A request that fails authentication is counted as a request
+under `none`, against no limit.
 
 A credential token is not a secret: it does nothing without its holder's key. So
 a signed migration step is charged to the user behind its credential's key only

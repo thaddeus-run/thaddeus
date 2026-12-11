@@ -51,7 +51,7 @@ import { charge, noteReceived, type Payer, unauthenticated } from './usage';
 
 const ALL_SCOPES: Scope[] = ['edit', 'execute', 'integrate', 'read', 'review'];
 // A repository name inside an organization.
-const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+export const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 // The body of any other step. An upload or evidence part is at most
 // UPLOAD_LIMIT; the tenant object holds an evidence part of several records
 // to EVIDENCE_PART_BYTES.
@@ -92,7 +92,7 @@ const SIZING_RETRY_AFTER = 5;
 // Refusals from a tenant object that mean the request did not prove who sent
 // it: its credential or its proof. Such a request is counted under `none`,
 // with no user.
-const UNAUTHENTICATED = new Set([
+export const UNAUTHENTICATED: ReadonlySet<string> = new Set([
   'bad_credential',
   'wrong_tenant',
   'wrong_service',
@@ -148,7 +148,7 @@ function record(value: unknown, status = 200): Response {
 // Decodes a body sent as a store record holding an object. Anything else is
 // refused with 400 here, before it reaches a tenant object, instead of
 // failing as a 500.
-function decodeBody<T>(bytes: Uint8Array): Partial<T> {
+export function decodeBody<T>(bytes: Uint8Array): Partial<T> {
   let value: unknown;
   try {
     value = decodeRecord(bytes);
@@ -161,14 +161,14 @@ function decodeBody<T>(bytes: Uint8Array): Partial<T> {
   return value as Partial<T>;
 }
 
-function isObject(value: unknown): value is object {
+export function isObject(value: unknown): value is object {
   return typeof value === 'object' && value !== null;
 }
 
 // The organization with this handle. A name that is not an organization is
 // refused before anything reaches a tenant object, so a request cannot make
 // Cloudflare create one.
-async function requireOrg(handle: string): Promise<Org> {
+export async function requireOrg(handle: string): Promise<Org> {
   const found = await findOrg(handle);
   if (found === null) throw new HubError(404, 'not_found', 'not found');
   return found;
@@ -188,7 +188,7 @@ let serviceDid: string | undefined;
  * the tenant object's to decide, and a request it refuses for its
  * credential or proof moves to `none` too (see `answer`).
  */
-async function payerOf(
+export async function payerOf(
   orgId: string,
   signed: Signed
 ): Promise<Pick<Payer, 'who' | 'userId' | 'key'>> {
@@ -205,7 +205,7 @@ async function payerOf(
 // the Worker cannot see that the tenant object revoked their credential, and
 // a limit check would tell someone who has left what the organization's
 // limit is and when it eases.
-async function payerOfKey(
+export async function payerOfKey(
   orgId: string,
   did: string
 ): Promise<Pick<Payer, 'who' | 'userId' | 'key'>> {
@@ -243,7 +243,7 @@ async function payerOfKey(
  * reading its body or its signature. A request it refuses is counted under
  * `none`, so its bytes count against no limit.
  */
-async function orNone<T>(
+export async function orNone<T>(
   orgId: string,
   group: RouteGroup,
   run: () => T | Promise<T>

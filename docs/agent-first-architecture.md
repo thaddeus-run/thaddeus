@@ -142,10 +142,28 @@ and before key custody. Each node has its own cache; the
 [design](superpowers/specs/2026-12-09-tha-70-shared-object-caches-design.md) has
 the limits.
 
+`@thaddeus.run/workspace`
+([THA-152](https://linear.app/thaddeus-run/issue/THA-152)) is the remote
+workspace API for external agents. A workspace opens on one version of a
+migrated repository's view and stores only the paths it changed; everything else
+is read from the base's sealed files, which every workspace on that base shares.
+An agent reads, lists, writes, patches and queries through signed calls with
+fixed bounds, and each change commits as one journal entry with a retry id. An
+edit can name the content it expects a path to hold and is refused as stale
+otherwise. The key that creates a workspace owns it, and shares it with other
+keys by scope and path; a shared workspace takes no write without an
+expectation. The package has an HTTP handler and a signing client, and ThadHub
+serves the calls from each organization's tenant object. The
+[design](superpowers/specs/2026-12-10-tha-152-remote-workspace-api-design.md)
+holds the contract and its limits, and the
+[verification](tha-152-verification.md) what two agents did, each its own
+process with its own key on one machine, and what each call cost. A workspace's
+base never moves, nothing names a checkpoint, and no view lands a workspace yet.
+
 ### Direction
 
-Nothing below has shipped.
-[THA-152](https://linear.app/thaddeus-run/issue/THA-152) owns remote workspaces,
+Nothing below has shipped, apart from the parts of the workspace paragraph that
+the section above describes.
 [THA-153](https://linear.app/thaddeus-run/issue/THA-153) owns saves and
 checkpoints, and [THA-155](https://linear.app/thaddeus-run/issue/THA-155) owns
 integration agents. Execution workers and the development interface are ThadHub
@@ -153,11 +171,13 @@ work, which lives under `ee/` and is source-available under the Functional
 Source License (`ee/LICENSE`) rather than Apache-2.0.
 
 **Workspaces.** A workspace points at an immutable base revision and stores only
-what changed. Each save carries a retry identifier and a sequence number, and
-the service acknowledges a save only after it is durably committed. Named
-checkpoints bind an exact revision to the journal entry that produced it. Base
-updates happen only at explicit safe boundaries. Shared workspaces need
-version-checked writes, so the last writer never silently wins.
+what changed, which has shipped. Each save carries a retry identifier and a
+sequence number, and the service acknowledges a save only after it is durably
+committed; THA-152's transactions already work this way, and THA-153 turns them
+into autosave batches. Named checkpoints bind an exact revision to the journal
+entry that produced it. Base updates happen only at explicit safe boundaries.
+Shared workspaces need version-checked writes, so the last writer never silently
+wins.
 
 **Execution.** Build and test workers attach on demand. Their concurrency has
 its own limit, separate from the number of workspaces. Suspension keeps files

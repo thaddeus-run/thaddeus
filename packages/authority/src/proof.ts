@@ -143,6 +143,23 @@ export function issueBody(request: IssueRequest): unknown {
 }
 
 export function revokeBody(request: RevokeRequest): unknown {
+  // A request that names nothing to revoke is refused as any other bad
+  // input is. It arrives before its signature is checked, so anyone can
+  // send one.
+  const named = request.target as unknown as {
+    credential?: unknown;
+    did?: unknown;
+  } | null;
+  if (
+    named === null ||
+    typeof named !== 'object' ||
+    typeof ('credential' in named ? named.credential : named.did) !== 'string'
+  ) {
+    throw new AuthorityError(
+      'malformed',
+      'a revocation names a credential or a did:key'
+    );
+  }
   const target =
     'credential' in request.target
       ? { credential: tokenDigest(request.target.credential) }

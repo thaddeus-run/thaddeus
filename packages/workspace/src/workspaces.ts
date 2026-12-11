@@ -1,0 +1,2162 @@
+import {
+  type Authority,
+  type Authorization,
+  type KeyCustody,
+  patternCovers,
+} from '@thaddeus.run/authority';
+import {
+  contentKey,
+  factsKey,
+  fileFacts,
+  type Migrator,
+  revisionId,
+  revisionKey,
+  type StoredContent,
+  type StoredFacts,
+  type StoredRevision,
+  type TrustedObjectCache,
+} from '@thaddeus.run/migrate';
+import {
+  address,
+  type Backend,
+  decodeRecord,
+  encodeRecord,
+} from '@thaddeus.run/store';
+
+import { WorkspaceError } from './errors';
+import {
+  APPEND_TRIES,
+  CALL_BYTES,
+  CALL_FILES,
+  FILE_BYTES,
+  PAGE_ENTRIES,
+  PAGE_INSPECT,
+  PAGE_WORKSPACES,
+  QUERY_LINE,
+  QUERY_MATCHES,
+} from './limits';
+import {
+  type ChangesInput,
+  type ChangesResult,
+  type CreateInput,
+  type FileContent,
+  type FileEntry,
+  type FilesInput,
+  type FilesResult,
+  type GetInput,
+  type ListInput,
+  type ListResult,
+  type MembersInput,
+  type MembersResult,
+  type OverviewResult,
+  type PageCursor,
+  parseChanges,
+  parseCovered,
+  parseCreate,
+  parseFiles,
+  parseList,
+  parsePatch,
+  parseQuery,
+  parseRead,
+  parseShare,
+  parseWrite,
+  type PatchInput,
+  type QueryCursor,
+  type QueryInput,
+  type QueryMatch,
+  type QueryResult,
+  type ReadInput,
+  type ReadResult,
+  type ShareInput,
+  type WorkspaceAccess,
+  type WorkspaceInfo,
+  type WorkspaceStatus,
+  type WriteInput,
+  type WriteResult,
+} from './protocol';
+import {
+  byCodeUnit,
+  digest,
+  entryId,
+  indexKey,
+  indexPrefix,
+  type JournalEntry,
+  journalKey,
+  membersKey,
+  type MembersRecord,
+  metaKey,
+  type PathChange,
+  WORKSPACE_ID,
+  type WorkspaceActor,
+  workspaceId,
+  type WorkspaceMember,
+  type WorkspaceMeta,
+} from './records';
+
+export interface WorkspacesOptions {
+  readonly authority: Authority;
+  readonly custody: KeyCustody;
+  // The service's durable state, the backend the authority and the migrator
+  // use. It needs atomic create.
+  readonly backend: Backend;
+  /**
+   * The cutover the trusted service serves `repo` under right now, as a
+   * number that differs after every rollback and new cutover, or null when
+   * it does not serve the repository: one that was rolled back, or never
+   * cut over, has no workspaces. A workspace belongs to the cutover it was
+   * opened under, so the workspaces of a repository that was withdrawn and
+   * moved in again are gone, also for a process that had them in memory.
+   * `servedBy` builds this from a migrator.
+   */
+  readonly served: (tenant: string, repo: string) => Promise<number | null>;
+  // Where reads find sealed content and base revisions before the backend:
+  // an object cache over `backend` whose verifier is `verifyTrustedObject`,
+  // the one a migrator takes.
+  readonly contentCache?: TrustedObjectCache;
+  readonly now?: () => number;
+  // How many base revisions stay parsed in memory. A revision holds every
+  // path of the repository, so this bounds memory, not correctness.
+  readonly cachedBases?: number;
+  // How many workspaces stay folded in memory.
+  readonly cachedWorkspaces?: number;
+  // How many paths one page of `files`, `changes` or `query` looks at
+  // before it ends, PAGE_INSPECT when left out. A page for a caller who may
+  // read few of the paths is short and names a next one.
+  readonly pageInspect?: number;
+}
+
+/** What a call that stores something takes besides its input. */
+export interface StoringOptions {
+  /**
+   * Called once the call is known to store something new, before it does.
+   * A request sent again that is answered from what it committed does not
+   * call it. A host puts its storage limit here; what it throws refuses the
+   * call.
+   */
+  readonly storing?: () => void | Promise<void>;
+}
+
+/** A `served` check that asks a migrator which cutover the repository is under. */
+export function servedBy(
+  migrator: Pick<Migrator, 'served'>
+): (tenant: string, repo: string) => Promise<number | null> {
+  return (tenant, repo) => migrator.served(tenant, repo);
+}
+
+// The repository a call acts on, and the cutover it is served under.
+interface Served {
+  readonly tenant: string;
+  readonly repo: string;
+  readonly generation: number;
+}
+
+// The name a workspace's state and lock are kept under in one process. It
+// holds the cutover, so nothing cached for a repository outlives a rollback.
+const stateKey = (at: Served, id: string): string =>
+  `${at.tenant}\n${at.repo}\n${at.generation}\n${id}`;
+
+// One changed path as a workspace holds it in memory: what the base holds
+// there and what the workspace holds now. A path whose two sides are equal
+// again is dropped, so the overlay lists exactly the paths that differ.
+interface Tracked {
+  readonly base: string | null;
+  now: string | null;
+}
+
+// A workspace as one process has read it. Everything here can be rebuilt
+// from the backend: the meta record, the membership log and the journal.
+interface State {
+  readonly meta: WorkspaceMeta;
+  membersVersion: number;
+  members: readonly WorkspaceMember[];
+  // The key that made the newest membership change, to answer its retry.
+  membersBy: string | null;
+  // False until the journal has been read from its start.
+  folded: boolean;
+  seq: number;
+  head: string | null;
+  updatedAt: number;
+  overlay: Map<string, Tracked>;
+  // The overlay's paths in order, built when a listing first needs them and
+  // dropped when an entry changes which paths the overlay holds.
+  sorted: readonly string[] | null;
+  // A key's retry id (see retryKey) to the sequence of the entry that
+  // carries it.
+  retries: Map<string, number>;
+}
+
+// A base revision as reads use it: every path in order, and its content id.
+interface BaseTree {
+  readonly paths: readonly string[];
+  readonly ids: ReadonlyMap<string, string>;
+}
+
+// What a caller may do in one workspace, from its membership and the
+// authorization it came with.
+interface Access {
+  readonly owner: boolean;
+  readonly member: WorkspaceMember | null;
+  allows(path: string): boolean;
+}
+
+// One existing file of a workspace during a walk in path order. `index` is
+// the path's number among the base's paths, null for a path only the
+// workspace holds.
+interface Walked {
+  readonly path: string;
+  readonly contentId: string;
+  readonly changed: boolean;
+  readonly index: number | null;
+}
+
+// Where the page after one that ended at a path starts, without naming a
+// path the caller may not read: the path when the caller reads it, and its
+// number in the base when not. Null for a hidden path the base does not
+// hold, which has no such number: the page goes on to the next path that
+// has one or the other.
+function endsAt(
+  path: string,
+  allowed: boolean,
+  index: number | null
+): PageCursor | null {
+  if (allowed) return path;
+  return index === null ? null : { position: index };
+}
+
+// A path's number among the base's paths, null when the base does not hold
+// the path.
+function placeIn(base: BaseTree, path: string): number | null {
+  const index = seek(base.paths, path, true);
+  return base.paths[index] === path ? index : null;
+}
+
+// The path a cursor stands for. A position is a path's number in the base.
+function pathAt(base: BaseTree, cursor: PageCursor): string {
+  if (typeof cursor === 'string') return cursor;
+  const path = base.paths[cursor.position];
+  if (path === undefined) {
+    throw new WorkspaceError(
+      'malformed',
+      'after names no place in this workspace’s base'
+    );
+  }
+  return path;
+}
+
+// The most journal entries a first read fetches at a time.
+const FOLD_WINDOW = 32;
+// How many files one call seals or opens at the same time.
+const FILE_POOL = 8;
+
+// A text file as a patch edits it. The byte order mark, where a file has
+// one, is kept as its first character, so a patch that does not touch it
+// writes it back.
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const encoder = new TextEncoder();
+
+// A retry id belongs to the key that sent it: two keys in a shared
+// workspace may use the same id for different requests.
+const retryKey = (subject: string, retry: string): string =>
+  `${subject}\n${retry}`;
+
+function actorOf(authorization: Authorization): WorkspaceActor {
+  return {
+    principal: authorization.principal,
+    subject: authorization.subject,
+    kind: authorization.kind,
+    credential: authorization.credential,
+  };
+}
+
+// True when a member's patterns reach `path` and nothing it leaves out
+// touches it. `path` is one exact file.
+function within(member: WorkspaceMember, path: string): boolean {
+  return (
+    member.paths.some((pattern) => patternCovers(pattern, path)) &&
+    !(member.except ?? []).some((left) => patternCovers(left, path))
+  );
+}
+
+// Runs `work` over `items`, at most `width` at a time, keeping their order.
+async function pooled<T, R>(
+  items: readonly T[],
+  width: number,
+  work: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const out: R[] = [];
+  let next = 0;
+  const run = async (): Promise<void> => {
+    for (;;) {
+      const index = next++;
+      if (index >= items.length) return;
+      out[index] = await work(items[index], index);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(width, items.length) }, () => run())
+  );
+  return out;
+}
+
+// The index of the first path that is at or after `from`, or after it when
+// `inclusive` is false.
+function seek(
+  paths: readonly string[],
+  from: string,
+  inclusive: boolean
+): number {
+  let low = 0;
+  let high = paths.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    const at = paths[mid];
+    if (at < from || (!inclusive && at === from)) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+/**
+ * Remote workspaces over one trusted-service backend. A workspace points at
+ * one immutable revision of a cut-over repository, its base, and stores only
+ * the paths an agent changed. Reads of everything else go to the base's own
+ * sealed files, which every workspace on that base shares, so opening a
+ * workspace copies nothing and costs the same whatever the repository holds.
+ *
+ * Every change is a transaction that commits as one journal entry, created
+ * with an atomic create at the next sequence number. That create is the only
+ * commit point: a transaction is acknowledged once its entry exists, and a
+ * process that dies before it leaves the workspace as it was. An edit can
+ * name the content it expects a path to hold, and is refused as stale when
+ * the workspace holds something else. A workspace shared with other keys
+ * takes no write that names no expectation, so the last writer never
+ * silently wins.
+ *
+ * Only the key that created a workspace reaches it, until that key shares
+ * it. Each member gets `read`, `edit` or both over the paths the owner
+ * names, and every call is also bound by the caller's own credential: the
+ * paths a call reaches are those both allow.
+ *
+ * Several processes may serve one backend whose conditional writes are
+ * shared. Each reads a workspace's membership and journal forward from what
+ * it has cached before it decides, as the authority reads its own logs
+ * (THA-68), so its caches only save reads.
+ */
+export class Workspaces {
+  readonly #authority: Authority;
+  readonly #custody: KeyCustody;
+  readonly #backend: Backend;
+  readonly #served: (tenant: string, repo: string) => Promise<number | null>;
+  readonly #cache: TrustedObjectCache | undefined;
+  readonly #now: () => number;
+  readonly #maxBases: number;
+  readonly #maxStates: number;
+  readonly #inspect: number;
+  readonly #states = new Map<string, State>();
+  readonly #bases = new Map<string, Promise<BaseTree>>();
+  readonly #locks = new Map<string, Promise<void>>();
+
+  constructor(options: WorkspacesOptions) {
+    if (typeof options.backend.putIfAbsent !== 'function') {
+      throw new TypeError('workspaces need a backend with atomic create');
+    }
+    this.#authority = options.authority;
+    this.#custody = options.custody;
+    this.#backend = options.backend;
+    this.#served = options.served;
+    this.#cache = options.contentCache;
+    this.#now = options.now ?? Date.now;
+    this.#maxBases = Math.max(1, options.cachedBases ?? 4);
+    this.#maxStates = Math.max(1, options.cachedWorkspaces ?? 1024);
+    this.#inspect = Math.max(1, options.pageInspect ?? PAGE_INSPECT);
+  }
+
+  /**
+   * Opens a workspace on one version of a view, under an `edit`
+   * authorization. It reads that version's head record and writes the
+   * workspace's meta record and two index entries, whatever the repository
+   * holds. The key behind the authorization owns the workspace. The same
+   * request sent again with its retry id returns the workspace it created.
+   */
+  async create(
+    authorization: Authorization,
+    input: CreateInput,
+    options: StoringOptions = {}
+  ): Promise<WorkspaceStatus> {
+    const request = parseCreate(input);
+    const at = await this.#enter(authorization, 'edit');
+    const { tenant, repo } = at;
+    const view = request.base?.view ?? 'main';
+    const wanted = request.base?.version;
+    const id = workspaceId(
+      tenant,
+      repo,
+      at.generation,
+      authorization.subject,
+      request.retry
+    );
+    const retry = {
+      id: request.retry,
+      digest: digest(
+        'thaddeus.workspace.create.v1',
+        JSON.stringify([view, wanted ?? null, request.name ?? null])
+      ),
+    };
+    const head =
+      wanted === undefined
+        ? await this.#authority.head(tenant, repo, view)
+        : await this.#authority.headAt(tenant, repo, view, wanted);
+    if (head === null) {
+      throw new WorkspaceError(
+        'unknown_base',
+        wanted === undefined
+          ? `${repo} has no view ${view}`
+          : `${view} has no version ${wanted}`
+      );
+    }
+    const fresh: WorkspaceMeta = {
+      v: 1,
+      id,
+      tenant,
+      repo,
+      generation: at.generation,
+      name: request.name ?? null,
+      base: {
+        view,
+        version: head.version,
+        revision: head.revision,
+        head: head.id,
+      },
+      owner: actorOf(authorization),
+      createdAt: this.#now(),
+      retry,
+    };
+    // A host's check comes before the workspace is stored, and only for a
+    // create that stores one: a workspace this request created before is
+    // found first and answered without the check. Answering it stores no
+    // workspace; it writes the two index entries again, in case the first
+    // attempt stopped before them. That lookup is one read, made only for a
+    // host that checks.
+    let existing: WorkspaceMeta | undefined;
+    if (options.storing !== undefined) {
+      existing = await this.#read<WorkspaceMeta>(metaKey(tenant, repo, id));
+      if (existing === undefined) await options.storing();
+    }
+    // The meta record is the workspace. A second create of the same id,
+    // from a retry, finds the first one's record and answers with it.
+    const created =
+      existing === undefined &&
+      (await this.#create(metaKey(tenant, repo, id), fresh));
+    const meta = created
+      ? fresh
+      : (existing ??
+        (await this.#read<WorkspaceMeta>(metaKey(tenant, repo, id))));
+    if (meta === undefined) {
+      throw new WorkspaceError(
+        'invalid_record',
+        `the record of workspace ${id} is gone right after it was created`
+      );
+    }
+    this.#checkMeta(meta, at, id);
+    if (meta.retry.digest !== retry.digest) {
+      throw new WorkspaceError(
+        'retry_reused',
+        `retry id ${request.retry} already created a workspace from another request`,
+        { workspace: id }
+      );
+    }
+    // The index entries are written after the workspace exists, and again by
+    // a retry, so a create that stopped between the two writes is healed by
+    // sending it again.
+    await Promise.all([
+      this.#backend.put(
+        indexKey(tenant, repo, meta.owner.subject, id),
+        encodeRecord({ v: 1, id })
+      ),
+      this.#backend.put(
+        indexKey(tenant, repo, EVERY, id),
+        encodeRecord({ v: 1, id })
+      ),
+    ]);
+    const state = await this.#open(at, id);
+    // A workspace this call created has no journal and no members to read.
+    if (created) state.folded = true;
+    else await this.#sync(state, true);
+    return this.#status(state, this.#access(authorization, state));
+  }
+
+  /**
+   * The workspaces of the repository the caller's key owns or is a member
+   * of, by id, a page at a time. It reads each one's meta record and
+   * membership, never its journal.
+   */
+  async list(
+    authorization: Authorization,
+    input: ListInput = {}
+  ): Promise<ListResult> {
+    const request = parseList(input);
+    const at = await this.#enter(authorization, 'read');
+    const { states, next } = await this.#listed(
+      at,
+      authorization.subject,
+      request,
+      false
+    );
+    return {
+      workspaces: states
+        .filter((state) => this.#reaches(authorization, state))
+        .map(infoOf),
+      next,
+    };
+  }
+
+  /**
+   * Every workspace of the repository, whoever owns it, with where its
+   * journal stands, for a host that has itself decided the caller may see
+   * them all, such as a hub showing an organization's admins what its
+   * agents are working on. It names no path and holds no content. The HTTP
+   * handler never calls it.
+   */
+  async overview(
+    authorization: Authorization,
+    input: ListInput = {}
+  ): Promise<OverviewResult> {
+    const request = parseList(input);
+    const at = await this.#enter(authorization, 'read');
+    const { states, next } = await this.#listed(at, EVERY, request, true);
+    return {
+      workspaces: states.map((state) => ({
+        ...infoOf(state),
+        seq: state.seq,
+        head: state.head,
+        changed: state.overlay.size,
+        updatedAt: state.updatedAt,
+        members: state.members.length,
+      })),
+      next,
+    };
+  }
+
+  /** One workspace: its base, where its journal stands and what the caller may do. */
+  async get(
+    authorization: Authorization,
+    id: string,
+    input: GetInput = {}
+  ): Promise<WorkspaceStatus> {
+    parseCovered(input);
+    const at = await this.#enter(authorization, 'read');
+    const state = await this.#open(at, id);
+    await this.#sync(state, true);
+    return this.#status(state, this.#access(authorization, state));
+  }
+
+  /**
+   * The files of a workspace in path order, a page at a time: the base's
+   * files with the workspace's own changes over them. Paths the caller may
+   * not read are left out. A page looks at no more than PAGE_INSPECT paths,
+   * so it can be short and still name a next page.
+   */
+  async files(
+    authorization: Authorization,
+    id: string,
+    input: FilesInput = {}
+  ): Promise<FilesResult> {
+    const request = parseFiles(input);
+    const at = await this.#enter(authorization, 'read');
+    const state = await this.#open(at, id);
+    await this.#sync(state, true);
+    // The caller's access is settled before the base is loaded, so a key
+    // that cannot reach the workspace costs the service no revision.
+    this.#access(authorization, state);
+    const base = await this.#base(state.meta);
+    const access = this.#access(authorization, state);
+    const limit = request.limit ?? PAGE_ENTRIES;
+    const entries: FileEntry[] = [];
+    let next: PageCursor | null = null;
+    let inspected = 0;
+    const walk = this.#walk(state, base, {
+      ...(request.prefix === undefined ? {} : { prefix: request.prefix }),
+      ...(request.after === undefined
+        ? {}
+        : { after: pathAt(base, request.after) }),
+    });
+    for (const file of walk) {
+      inspected += 1;
+      const allowed = access.allows(file.path);
+      if (allowed) {
+        entries.push({
+          path: file.path,
+          contentId: file.contentId,
+          changed: file.changed,
+        });
+      }
+      if (entries.length < limit && inspected < this.#inspect) continue;
+      // The page is full. It ends at the first path it can go on from
+      // without naming one the caller may not read (see endsAt).
+      const end = endsAt(file.path, allowed, file.index);
+      if (end === null) continue;
+      // Only when the walk has a file left: a page that ends with the last
+      // file names no next page.
+      if (walk.next().done !== true) next = end;
+      break;
+    }
+    return { seq: state.seq, entries, next };
+  }
+
+  /**
+   * The paths a workspace changed against its base, in path order, with the
+   * content id on each side. This is all a workspace stores of its own.
+   * Changed paths the caller may not read are counted in `hidden`.
+   */
+  async changes(
+    authorization: Authorization,
+    id: string,
+    input: ChangesInput = {}
+  ): Promise<ChangesResult> {
+    const request = parseChanges(input);
+    const at = await this.#enter(authorization, 'read');
+    const state = await this.#open(at, id);
+    await this.#sync(state, true);
+    this.#access(authorization, state);
+    // A page that can reach its inspection bound may end at a path the
+    // caller may not read, and then names that path's place in the base.
+    // Only such a page, or one that starts from such a place, needs the
+    // base; a workspace with fewer changes than the bound never loads it.
+    const base =
+      typeof request.after === 'object' || state.overlay.size > this.#inspect
+        ? await this.#base(state.meta)
+        : null;
+    // Read again after the load, which awaits, so everything below decides
+    // on one state.
+    const access = this.#access(authorization, state);
+    const limit = request.limit ?? PAGE_ENTRIES;
+    const changes: PathChange[] = [];
+    let hidden = 0;
+    let next: PageCursor | null = null;
+    let inspected = 0;
+    const paths = this.#changedPaths(state);
+    const after =
+      request.after === undefined
+        ? undefined
+        : base === null
+          ? (request.after as string)
+          : pathAt(base, request.after);
+    const start = after === undefined ? 0 : seek(paths, after, false);
+    for (let i = start; i < paths.length; i += 1) {
+      const path = paths[i];
+      const tracked = state.overlay.get(path) as Tracked;
+      inspected += 1;
+      const allowed = access.allows(path);
+      if (allowed) {
+        changes.push({ path, before: tracked.base, after: tracked.now });
+      } else {
+        hidden += 1;
+      }
+      if (changes.length < limit && inspected < this.#inspect) continue;
+      // The last changed path ends the listing, with no next page.
+      if (i + 1 === paths.length) break;
+      // The page is full. It ends at the first path it can go on from
+      // without naming one the caller may not read (see endsAt).
+      const end = endsAt(
+        path,
+        allowed,
+        base === null ? null : placeIn(base, path)
+      );
+      if (end === null) continue;
+      next = end;
+      break;
+    }
+    return { seq: state.seq, base: state.meta.base, changes, hidden, next };
+  }
+
+  /**
+   * Reads files of a workspace, each opened through key custody and checked
+   * against its content id. A path the workspace did not change is read from
+   * the base's sealed file. One call answers at most CALL_BYTES: a file is
+   * cut short there, and the files after it come back `deferred`.
+   */
+  async read(
+    authorization: Authorization,
+    id: string,
+    input: ReadInput
+  ): Promise<ReadResult> {
+    const request = parseRead(input);
+    const at = await this.#enter(authorization, 'read');
+    const { tenant, repo } = at;
+    const state = await this.#open(at, id);
+    await this.#sync(state, true);
+    // The caller's access is settled before the base is loaded, so a key
+    // that cannot reach the workspace costs the service no revision.
+    this.#access(authorization, state);
+    const base = await this.#base(state.meta);
+    const access = this.#access(authorization, state);
+    for (const file of request.files) this.#within(access, file.path, 'read');
+    // Every content id is taken here, before the first file is opened, so a
+    // write that commits meanwhile cannot make one answer mix two states.
+    const seq = state.seq;
+    const wanted = request.files.map((file) => ({
+      ...file,
+      contentId: this.#current(state, base, file.path),
+    }));
+    const files: FileContent[] = [];
+    let left = CALL_BYTES;
+    for (const file of wanted) {
+      const offset = file.offset ?? 0;
+      if (file.contentId === null) {
+        files.push({
+          path: file.path,
+          contentId: null,
+          size: null,
+          offset,
+          bytes: null,
+          deferred: false,
+        });
+        continue;
+      }
+      if (left === 0) {
+        files.push({
+          path: file.path,
+          contentId: file.contentId,
+          size: null,
+          offset,
+          bytes: null,
+          deferred: true,
+        });
+        continue;
+      }
+      const whole = await this.#openFile(
+        authorization,
+        tenant,
+        repo,
+        file.path,
+        file.contentId
+      );
+      const end = Math.min(
+        whole.length,
+        offset + Math.min(file.length ?? whole.length, left)
+      );
+      const bytes = whole.slice(Math.min(offset, whole.length), end);
+      left -= bytes.length;
+      files.push({
+        path: file.path,
+        contentId: file.contentId,
+        size: whole.length,
+        offset,
+        bytes,
+        deferred: false,
+      });
+    }
+    return { seq, files };
+  }
+
+  /**
+   * Commits file edits as one transaction under an `edit` authorization:
+   * every edit applies or none does. New content is sealed under the
+   * repository's content names first; the journal entry that refers to it is
+   * created last, and the call returns once it exists. Sent again with the
+   * same retry id, the request answers from the entry it committed.
+   */
+  async write(
+    authorization: Authorization,
+    id: string,
+    input: WriteInput,
+    options: StoringOptions = {}
+  ): Promise<WriteResult> {
+    const request = parseWrite(input);
+    const at = await this.#enter(authorization, 'edit');
+    const { tenant, repo } = at;
+    let carried = 0;
+    for (const edit of request.edits) {
+      if (edit.kind === 'write') carried += edit.bytes.length;
+    }
+    if (carried > CALL_BYTES) {
+      throw new WorkspaceError(
+        'too_large',
+        `a write carries at most ${CALL_BYTES} bytes of files`,
+        { limit: CALL_BYTES }
+      );
+    }
+    // The call keeps its own copy of the bytes it was given, so the bytes
+    // it seals are the ones it hashed, whatever the caller does with its
+    // array while the call awaits.
+    const planned = request.edits.map((edit) => {
+      const bytes = edit.kind === 'write' ? edit.bytes.slice() : null;
+      return {
+        edit,
+        bytes,
+        contentId: bytes === null ? null : address(bytes),
+      };
+    });
+    const requestDigest = digest(
+      'thaddeus.workspace.write.v1',
+      JSON.stringify([
+        request.expect?.seq ?? null,
+        planned.map(({ edit, contentId }) => [
+          edit.kind,
+          edit.path,
+          contentId,
+          edit.expect === undefined ? 'any' : edit.expect,
+        ]),
+      ])
+    );
+    const sealed = new Set<string>();
+    // What each path holds once this write commits.
+    const wanted = new Map<string, string | null>(
+      planned.map(({ edit, contentId }) => [edit.path, contentId])
+    );
+    return this.#commit(
+      authorization,
+      at,
+      id,
+      'write',
+      { id: request.retry, digest: requestDigest },
+      request.expect?.seq,
+      request.edits.map((edit) => ({ path: edit.path, expect: edit.expect })),
+      async (state, base) => {
+        const fresh = planned.filter(
+          ({ edit, contentId }) =>
+            contentId !== null &&
+            contentId !== this.#current(state, base, edit.path) &&
+            !sealed.has(`${edit.path}\0${contentId}`)
+        );
+        await pooled(fresh, FILE_POOL, async ({ edit, bytes, contentId }) => {
+          if (bytes === null || contentId === null) return;
+          await this.#seal(
+            authorization,
+            tenant,
+            repo,
+            edit.path,
+            contentId,
+            bytes
+          );
+          sealed.add(`${edit.path}\0${contentId}`);
+        });
+        return wanted;
+      },
+      options.storing
+    );
+  }
+
+  /**
+   * Applies text edits to files the service reads itself, as one
+   * transaction. Each file is opened under `read`, the caller's second
+   * authorization, edited in memory and sealed under `authorization`, so
+   * the request carries the change and never the file. An edit whose text
+   * is not found, or found more than once without `all`, refuses the whole
+   * transaction with `patch_failed`.
+   */
+  async patch(
+    authorization: Authorization,
+    read: Authorization,
+    id: string,
+    input: PatchInput,
+    options: StoringOptions = {}
+  ): Promise<WriteResult> {
+    const request = parsePatch(input);
+    const at = await this.#enter(authorization, 'edit');
+    const { tenant, repo } = at;
+    await this.#enter(read, 'read');
+    if (
+      read.tenant !== tenant ||
+      read.repo !== repo ||
+      read.credential !== authorization.credential
+    ) {
+      throw new WorkspaceError(
+        'scope_denied',
+        'the read proof of a patch must come from the same credential'
+      );
+    }
+    const requestDigest = digest(
+      'thaddeus.workspace.patch.v1',
+      JSON.stringify([
+        request.expect?.seq ?? null,
+        request.files.map((file) => [
+          file.path,
+          file.expect ?? 'any',
+          file.edits.map((e) => [e.find, e.replace, e.all === true]),
+        ]),
+      ])
+    );
+    // What each file became, by the content it was built from, so a
+    // transaction that starts over only redoes the files that moved.
+    const built = new Map<string, string>();
+    return this.#commit(
+      authorization,
+      at,
+      id,
+      'patch',
+      { id: request.retry, digest: requestDigest },
+      request.expect?.seq,
+      request.files.map((file) => ({ path: file.path, expect: file.expect })),
+      async (state, base) => {
+        const reader = this.#access(read, state);
+        for (const file of request.files) {
+          this.#within(reader, file.path, 'read');
+        }
+        const sources = request.files.map((file) => ({
+          file,
+          from: this.#current(state, base, file.path),
+        }));
+        const after = new Map<string, string | null>();
+        // The bytes this attempt opens. One file is held at a time, so the
+        // bound is on the work of an attempt, and an attempt that starts
+        // over opens again only the files another transaction changed.
+        let opened = 0;
+        for (const { file, from } of sources) {
+          if (from === null) {
+            throw new WorkspaceError(
+              'patch_failed',
+              `${file.path} holds no file to edit`,
+              { path: file.path, reason: 'missing' }
+            );
+          }
+          const known = built.get(`${file.path}\0${from}`);
+          if (known !== undefined) {
+            after.set(file.path, known);
+            continue;
+          }
+          // The size is read from the file's facts first, so a file over
+          // the bound is refused without its content being read. A file
+          // sealed before facts were recorded has none; its content record
+          // states its size, and #openFile refuses it before decrypting.
+          const facts = await this.#read<StoredFacts>(
+            factsKey(tenant, repo, { path: file.path, contentId: from })
+          );
+          if (facts !== undefined && facts.size > FILE_BYTES) {
+            throw new WorkspaceError(
+              'too_large',
+              `${file.path} is over ${FILE_BYTES} bytes, too large to patch`,
+              { path: file.path, limit: FILE_BYTES }
+            );
+          }
+          if (opened + (facts?.size ?? 0) > CALL_BYTES) {
+            throw new WorkspaceError(
+              'too_large',
+              `a patch opens at most ${CALL_BYTES} bytes of files`,
+              { limit: CALL_BYTES }
+            );
+          }
+          const bytes = await this.#openFile(
+            read,
+            tenant,
+            repo,
+            file.path,
+            from,
+            Math.min(FILE_BYTES, CALL_BYTES - opened)
+          );
+          opened += bytes.length;
+          const next = applyEdits(file.path, bytes, file.edits);
+          const contentId = address(next);
+          if (contentId !== from) {
+            await this.#seal(
+              authorization,
+              tenant,
+              repo,
+              file.path,
+              contentId,
+              next
+            );
+          }
+          built.set(`${file.path}\0${from}`, contentId);
+          after.set(file.path, contentId);
+        }
+        return after;
+      },
+      options.storing
+    );
+  }
+
+  /**
+   * Finds lines that hold `text` in a workspace's files, in path order, a
+   * page at a time. One call opens at most CALL_FILES files and CALL_BYTES
+   * of them and answers at most QUERY_MATCHES lines, then names where the
+   * next page starts. The text is matched as it stands; binary files are
+   * skipped.
+   */
+  async query(
+    authorization: Authorization,
+    id: string,
+    input: QueryInput
+  ): Promise<QueryResult> {
+    const request = parseQuery(input);
+    const at = await this.#enter(authorization, 'read');
+    const { tenant, repo } = at;
+    const state = await this.#open(at, id);
+    await this.#sync(state, true);
+    // The caller's access is settled before the base is loaded, so a key
+    // that cannot reach the workspace costs the service no revision.
+    this.#access(authorization, state);
+    const base = await this.#base(state.meta);
+    const access = this.#access(authorization, state);
+    const limit = request.limit ?? QUERY_MATCHES;
+    const seq = state.seq;
+    // Where the page starts: after a path, or inside it when the cursor
+    // names a line.
+    const resume =
+      request.after === undefined
+        ? undefined
+        : 'position' in request.after
+          ? { path: pathAt(base, request.after), line: undefined }
+          : { path: request.after.path, line: request.after.line };
+    // The files this page may open, taken at one sequence before any is
+    // opened. `stopped` is where the walk stopped at a bound with files
+    // left, null when it reached the last file.
+    const candidates: Walked[] = [];
+    let inspected = 0;
+    let stopped: QueryCursor | null = null;
+    const walk = this.#walk(state, base, {
+      ...(request.prefix === undefined ? {} : { prefix: request.prefix }),
+      ...(resume === undefined ? {} : { after: resume.path }),
+      // A cursor with a line goes on inside that file.
+      inclusive: resume?.line !== undefined,
+    });
+    for (const file of walk) {
+      inspected += 1;
+      const allowed = access.allows(file.path);
+      if (allowed) candidates.push(file);
+      if (candidates.length < CALL_FILES && inspected < this.#inspect) continue;
+      // The walk is at a bound. It stops at the first path the next page
+      // can go on from without naming one the caller may not read (see
+      // endsAt), and there is a next page only when it has a file left.
+      const end = endsAt(file.path, allowed, file.index);
+      if (end === null) continue;
+      if (walk.next().done !== true) {
+        stopped = typeof end === 'string' ? { path: end } : end;
+      }
+      break;
+    }
+    const needle =
+      request.ignoreCase === true ? request.text.toLowerCase() : request.text;
+    const matches: QueryMatch[] = [];
+    let files = 0;
+    let bytes = 0;
+    const skipped: string[] = [];
+    for (const [index, file] of candidates.entries()) {
+      // The page ends before a file that does not fit what is left of its
+      // byte budget, and the next page starts with that file.
+      const pageEndsHere = (): QueryResult =>
+        this.#queried(
+          seq,
+          matches,
+          files,
+          bytes,
+          { path: candidates[index - 1].path },
+          skipped
+        );
+      if (bytes >= CALL_BYTES) return pageEndsHere();
+      let content: Uint8Array;
+      try {
+        content = await this.#openFile(
+          authorization,
+          tenant,
+          repo,
+          file.path,
+          file.contentId,
+          CALL_BYTES - bytes
+        );
+      } catch (error) {
+        if (!(error instanceof WorkspaceError) || error.code !== 'too_large') {
+          throw error;
+        }
+        if (bytes > 0) return pageEndsHere();
+        // It holds more than a whole page opens, so no page can search it.
+        skipped.push(file.path);
+        continue;
+      }
+      files += 1;
+      bytes += content.length;
+      if (fileFacts(content).binary) continue;
+      const lines = new TextDecoder().decode(content).split('\n');
+      const from =
+        resume?.path === file.path && resume.line !== undefined
+          ? resume.line
+          : 0;
+      for (let i = from; i < lines.length; i += 1) {
+        const line = lines[i];
+        const column = (
+          request.ignoreCase === true ? line.toLowerCase() : line
+        ).indexOf(needle);
+        if (column === -1) continue;
+        matches.push({
+          path: file.path,
+          line: i + 1,
+          column: column + 1,
+          text: line.slice(0, QUERY_LINE),
+        });
+        if (matches.length === limit) {
+          return this.#queried(
+            seq,
+            matches,
+            files,
+            bytes,
+            { path: file.path, line: i + 1 },
+            skipped
+          );
+        }
+      }
+    }
+    return this.#queried(seq, matches, files, bytes, stopped, skipped);
+  }
+
+  /** Who a workspace is shared with, for its owner and its members. */
+  async members(
+    authorization: Authorization,
+    id: string,
+    input: MembersInput = {}
+  ): Promise<MembersResult> {
+    parseCovered(input);
+    const at = await this.#enter(authorization, 'read');
+    const state = await this.#open(at, id);
+    await this.#sync(state, false);
+    this.#access(authorization, state);
+    return this.#membership(state);
+  }
+
+  /**
+   * Replaces who a workspace is shared with, for its owner, under an `edit`
+   * authorization. The change names the membership version it replaces and
+   * is refused as stale when another change got there first. It takes
+   * effect for every call that starts after it returns, in any process.
+   */
+  async share(
+    authorization: Authorization,
+    id: string,
+    input: ShareInput,
+    options: StoringOptions = {}
+  ): Promise<MembersResult> {
+    const request = parseShare(input);
+    const at = await this.#enter(authorization, 'edit');
+    const { tenant, repo } = at;
+    return this.#locked(stateKey(at, id), async () => {
+      const state = await this.#open(at, id);
+      await this.#sync(state, false);
+      const access = this.#access(authorization, state);
+      if (!access.owner) {
+        throw new WorkspaceError(
+          'not_owner',
+          'only the key that created a workspace changes who it is shared with'
+        );
+      }
+      if (request.members.some((m) => m.did === state.meta.owner.subject)) {
+        throw new WorkspaceError(
+          'malformed',
+          'the owner is not listed as a member'
+        );
+      }
+      const wanted = JSON.stringify(request.members);
+      const same = (): boolean =>
+        state.membersVersion === request.expectedVersion + 1 &&
+        state.membersBy === authorization.subject &&
+        JSON.stringify(state.members) === wanted;
+      // The index is what `list` reads. It is written after the change and
+      // again by every retry of it, so a change whose index writes failed is
+      // repaired by sending it again.
+      const index = (): Promise<unknown> =>
+        Promise.all(
+          request.members.map((m) =>
+            this.#backend.put(
+              indexKey(tenant, repo, m.did, id),
+              encodeRecord({ v: 1, id })
+            )
+          )
+        );
+      if (state.membersVersion !== request.expectedVersion) {
+        // The same change sent again, after a lost answer or a failed index
+        // write.
+        if (same()) {
+          // What this request matched, taken before the index writes await:
+          // a newer change read meanwhile is not its answer.
+          const matched = this.#membership(state);
+          await index();
+          return matched;
+        }
+        throw new WorkspaceError(
+          'stale_members',
+          `the membership is at version ${state.membersVersion}, not ${request.expectedVersion}`,
+          { version: state.membersVersion }
+        );
+      }
+      await options.storing?.();
+      const before = state.members;
+      const record: MembersRecord = {
+        v: 1,
+        workspace: id,
+        version: request.expectedVersion + 1,
+        members: request.members,
+        changedBy: actorOf(authorization),
+        at: this.#now(),
+      };
+      const won = await this.#create(
+        membersKey(tenant, repo, id, record.version),
+        record
+      );
+      await this.#sync(state, false);
+      if (!won && !same()) {
+        throw new WorkspaceError(
+          'stale_members',
+          `the membership is at version ${state.membersVersion}, not ${request.expectedVersion}`,
+          { version: state.membersVersion }
+        );
+      }
+      const answer = this.#membership(state);
+      // A listing checks each entry against the membership, so the entry of
+      // a member that was left out shows nothing even if its delete fails.
+      const now = new Set(request.members.map((m) => m.did));
+      const left = before.filter((m) => !now.has(m.did));
+      await Promise.all([
+        index(),
+        ...left.map((m) =>
+          this.#backend.delete(indexKey(tenant, repo, m.did, id))
+        ),
+      ]);
+      if (left.length > 0) {
+        // Another process may have shared the workspace with one of them
+        // again and written its entry before this delete landed, which
+        // would leave a member whose listing misses the workspace. Whoever
+        // is a member now gets the entry back. An entry put back for
+        // someone removed again meanwhile is one a listing filters out.
+        await this.#sync(state, false);
+        const members = new Set(state.members.map((m) => m.did));
+        await Promise.all(
+          left
+            .filter((m) => members.has(m.did))
+            .map((m) =>
+              this.#backend.put(
+                indexKey(tenant, repo, m.did, id),
+                encodeRecord({ v: 1, id })
+              )
+            )
+        );
+      }
+      return answer;
+    });
+  }
+
+  // One transaction, from its checks to its journal entry. `expects` are the
+  // paths it touches with what the caller expects each to hold, and `build`
+  // answers what each holds afterwards, sealing new content on the way.
+  // When another process appends first, it reads what won and starts over.
+  #commit(
+    authorization: Authorization,
+    at: Served,
+    id: string,
+    kind: JournalEntry['kind'],
+    retry: JournalEntry['retry'],
+    expectedSeq: number | undefined,
+    expects: readonly {
+      readonly path: string;
+      readonly expect?: string | null | undefined;
+    }[],
+    build: (
+      state: State,
+      base: BaseTree
+    ) => Promise<ReadonlyMap<string, string | null>>,
+    // A host's check before the transaction stores anything new (see
+    // StoringOptions).
+    storing?: () => void | Promise<void>
+  ): Promise<WriteResult> {
+    const { tenant, repo } = at;
+    return this.#locked(stateKey(at, id), async () => {
+      const state = await this.#open(at, id);
+      let loaded: BaseTree | undefined;
+      let checked = storing === undefined;
+      for (let tries = 0; tries < APPEND_TRIES; tries += 1) {
+        await this.#sync(state, true);
+        // The caller's access is settled before the base is loaded, so a
+        // key that cannot reach the workspace costs the service no
+        // revision. It is read again after the load, which awaits, so
+        // everything from here to the create decides on one state.
+        this.#access(authorization, state);
+        loaded ??= await this.#base(state.meta);
+        const base = loaded;
+        const access = this.#access(authorization, state);
+        for (const { path } of expects) this.#within(access, path, 'edit');
+        const earlier = state.retries.get(
+          retryKey(authorization.subject, retry.id)
+        );
+        if (earlier !== undefined) {
+          return this.#retried(
+            tenant,
+            repo,
+            state,
+            earlier,
+            retry,
+            expects.map((e) => e.path)
+          );
+        }
+        // A write that is stale is told so before the host is asked about
+        // storage: the caller can act on what the paths hold, and it stores
+        // nothing either way.
+        this.#fresh(state, base, expectedSeq, expects);
+        if (!checked) {
+          // No entry carries this retry id, so the request stores something
+          // new, and the host's check comes before it does. The check
+          // awaits: when the workspace moved meanwhile, start over on what
+          // it holds now.
+          const seen = state.seq;
+          await storing?.();
+          checked = true;
+          if (state.seq !== seen) continue;
+        }
+        const checkedAt = state.seq;
+        const after = await build(state, base);
+        // Building awaited, and a read in this process may have applied
+        // entries another process wrote meanwhile. The checks and what was
+        // built hold for the sequence they saw, so start over on a newer
+        // one. Nothing between here and the create awaits.
+        if (state.seq !== checkedAt) continue;
+        const changes: PathChange[] = [];
+        const unchanged: { path: string; contentId: string | null }[] = [];
+        for (const { path } of expects) {
+          const before = this.#current(state, base, path);
+          const next = after.get(path) ?? null;
+          if (before !== next) changes.push({ path, before, after: next });
+          else unchanged.push({ path, contentId: next });
+        }
+        changes.sort((a, b) => byCodeUnit(a.path, b.path));
+        unchanged.sort((a, b) => byCodeUnit(a.path, b.path));
+        const body: Omit<JournalEntry, 'id'> = {
+          v: 1,
+          workspace: id,
+          seq: state.seq + 1,
+          previous: state.head,
+          kind,
+          changes,
+          ...(unchanged.length === 0 ? {} : { unchanged }),
+          retry,
+          actor: actorOf(authorization),
+          at: this.#now(),
+        };
+        const entry: JournalEntry = { ...body, id: entryId(body) };
+        if (
+          !(await this.#create(journalKey(tenant, repo, id, entry.seq), entry))
+        ) {
+          continue;
+        }
+        // Another call may have read the new entry while the create
+        // returned; apply it only if this state has not got it yet.
+        if (state.seq === entry.seq - 1) this.#apply(state, entry);
+        return {
+          seq: entry.seq,
+          entry: entry.id,
+          files: expects.map(({ path }) => ({
+            path,
+            contentId: after.get(path) ?? null,
+          })),
+          changed: changes,
+          retried: false,
+        };
+      }
+      throw new WorkspaceError(
+        'conflict',
+        'the workspace kept moving under this write; send the same request again'
+      );
+    });
+  }
+
+  // The answer to a request whose retry id an entry already carries.
+  async #retried(
+    tenant: string,
+    repo: string,
+    state: State,
+    seq: number,
+    retry: JournalEntry['retry'],
+    paths: readonly string[]
+  ): Promise<WriteResult> {
+    const entry = await this.#read<JournalEntry>(
+      journalKey(tenant, repo, state.meta.id, seq)
+    );
+    if (entry === undefined || entry.retry.id !== retry.id) {
+      throw new WorkspaceError(
+        'invalid_record',
+        `journal entry ${seq} is not the one that carries this retry id`
+      );
+    }
+    if (entry.retry.digest !== retry.digest) {
+      throw new WorkspaceError(
+        'retry_reused',
+        `retry id ${retry.id} already committed another request as entry ${seq}`,
+        { seq }
+      );
+    }
+    // What each path held once that entry committed, which the entry alone
+    // says: its change where it made one, and what the path already held
+    // where it made none. Nothing a later entry did shows in the answer.
+    const held = new Map<string, string | null>([
+      ...(entry.unchanged ?? []).map((u) => [u.path, u.contentId] as const),
+      ...entry.changes.map((c) => [c.path, c.after] as const),
+    ]);
+    return {
+      seq: entry.seq,
+      entry: entry.id,
+      files: paths.map((path) => ({
+        path,
+        contentId: held.get(path) ?? null,
+      })),
+      changed: entry.changes,
+      retried: true,
+    };
+  }
+
+  // Refuses a transaction whose expectations the workspace no longer meets:
+  // the sequence it names, or the content it expects a path to hold. A
+  // shared workspace also refuses one that names neither.
+  #fresh(
+    state: State,
+    base: BaseTree,
+    expectedSeq: number | undefined,
+    expects: readonly {
+      readonly path: string;
+      readonly expect?: string | null | undefined;
+    }[]
+  ): void {
+    if (
+      state.members.length > 0 &&
+      expectedSeq === undefined &&
+      expects.some((e) => e.expect === undefined)
+    ) {
+      throw new WorkspaceError(
+        'expectation_required',
+        'this workspace is shared: each edit must say what it expects the path to hold, or the write the sequence it was made at',
+        { seq: state.seq }
+      );
+    }
+    if (expectedSeq !== undefined && expectedSeq !== state.seq) {
+      throw new WorkspaceError(
+        'stale_write',
+        `the workspace is at sequence ${state.seq}, not ${expectedSeq}`,
+        { seq: state.seq, expected: expectedSeq }
+      );
+    }
+    const conflicts = expects
+      .filter((e) => e.expect !== undefined)
+      .map((e) => ({
+        path: e.path,
+        expected: e.expect as string | null,
+        actual: this.#current(state, base, e.path),
+      }))
+      .filter((c) => c.expected !== c.actual);
+    if (conflicts.length > 0) {
+      throw new WorkspaceError(
+        'stale_write',
+        `${conflicts.length === 1 ? `${conflicts[0]?.path} holds` : `${conflicts.length} paths hold`} other content than the write expects`,
+        { seq: state.seq, conflicts }
+      );
+    }
+  }
+
+  // Checks the authorization against what every process has written, the
+  // scope the call needs, and that the repository is served.
+  async #enter(
+    authorization: Authorization,
+    scope: 'read' | 'edit'
+  ): Promise<Served> {
+    await this.#authority.recheck(authorization);
+    if (authorization.scope !== scope) {
+      throw new WorkspaceError(
+        'scope_denied',
+        `this call needs a ${scope} authorization, not ${authorization.scope}`
+      );
+    }
+    const { tenant, repo } = authorization;
+    const generation = await this.#served(tenant, repo);
+    if (generation === null) {
+      throw new WorkspaceError(
+        'wrong_state',
+        `${repo} is not a repository this service serves`
+      );
+    }
+    return { tenant, repo, generation };
+  }
+
+  // True when the caller's key owns the workspace or is one of its members.
+  #reaches(authorization: Authorization, state: State): boolean {
+    return (
+      state.meta.owner.subject === authorization.subject ||
+      state.members.some((m) => m.did === authorization.subject)
+    );
+  }
+
+  // What the caller may do in a workspace. A key that neither owns it nor is
+  // a member gets the answer a workspace that does not exist gets.
+  #access(authorization: Authorization, state: State): Access {
+    const owner = state.meta.owner.subject === authorization.subject;
+    const member = owner
+      ? null
+      : (state.members.find((m) => m.did === authorization.subject) ?? null);
+    if (!owner && member === null) throw unknown(state.meta.id);
+    const scope = authorization.scope as 'read' | 'edit';
+    if (member !== null && !member.scopes.includes(scope)) {
+      throw new WorkspaceError(
+        'scope_denied',
+        `this workspace is shared with you without ${scope}`
+      );
+    }
+    return {
+      owner,
+      member,
+      allows: (path) =>
+        authorization.allows(path) && (member === null || within(member, path)),
+    };
+  }
+
+  // Refuses a path the caller's membership or credential does not reach.
+  #within(access: Access, path: string, scope: 'read' | 'edit'): void {
+    if (!access.allows(path)) {
+      throw new WorkspaceError(
+        'scope_denied',
+        `${path} is outside the paths you may ${scope} in this workspace`,
+        { path }
+      );
+    }
+  }
+
+  #status(state: State, access: Access): WorkspaceStatus {
+    const view: WorkspaceAccess = {
+      owner: access.owner,
+      scopes: access.owner ? ['edit', 'read'] : (access.member?.scopes ?? []),
+      paths: access.owner ? ['**'] : (access.member?.paths ?? []),
+      except: access.member?.except ?? [],
+    };
+    return {
+      ...infoOf(state),
+      seq: state.seq,
+      head: state.head,
+      changed: state.overlay.size,
+      updatedAt: state.updatedAt,
+      membersVersion: state.membersVersion,
+      access: view,
+    };
+  }
+
+  #membership(state: State): MembersResult {
+    return {
+      version: state.membersVersion,
+      owner: infoOf(state).owner,
+      members: state.members,
+    };
+  }
+
+  #queried(
+    seq: number,
+    matches: QueryMatch[],
+    files: number,
+    bytes: number,
+    next: QueryCursor | null,
+    skipped: readonly string[]
+  ): QueryResult {
+    return {
+      seq,
+      matches,
+      scanned: { files, bytes },
+      ...(skipped.length === 0 ? {} : { skipped }),
+      next,
+    };
+  }
+
+  // One page of the workspaces indexed under `did`, each read as far as
+  // its membership, and as far as its journal too when `journal` is set.
+  async #listed(
+    at: Served,
+    did: string,
+    request: ListInput,
+    journal: boolean
+  ): Promise<{ states: State[]; next: string | null }> {
+    const { tenant, repo } = at;
+    const prefix = indexPrefix(tenant, repo, did);
+    const ids = (await this.#backend.list(prefix))
+      .map((key) => key.slice(prefix.length))
+      .filter((id) => WORKSPACE_ID.test(id))
+      .sort(byCodeUnit);
+    const limit = request.limit ?? PAGE_WORKSPACES;
+    const start =
+      request.after === undefined ? 0 : seek(ids, request.after, false);
+    const page = ids.slice(start, start + limit);
+    const states = await pooled(page, FILE_POOL, async (id) => {
+      try {
+        const state = await this.#open(at, id);
+        await this.#sync(state, journal);
+        return state;
+      } catch (error) {
+        // An index entry whose workspace was never written, or is gone.
+        if (error instanceof WorkspaceError && error.code === 'not_found') {
+          return null;
+        }
+        throw error;
+      }
+    });
+    return {
+      states: states.filter((state): state is State => state !== null),
+      next: start + limit < ids.length ? (page.at(-1) ?? null) : null,
+    };
+  }
+
+  // A workspace's state in this process, read from its meta record when the
+  // process has not seen it. Its membership and journal are read by #sync.
+  async #open(at: Served, id: string): Promise<State> {
+    if (typeof id !== 'string' || !WORKSPACE_ID.test(id)) throw unknown(id);
+    const { tenant, repo } = at;
+    const key = stateKey(at, id);
+    const cached = this.#states.get(key);
+    if (cached !== undefined) {
+      // Moved to the end, so the workspaces used least go first.
+      this.#states.delete(key);
+      this.#states.set(key, cached);
+      return cached;
+    }
+    const meta = await this.#read<WorkspaceMeta>(metaKey(tenant, repo, id));
+    if (meta === undefined) throw unknown(id);
+    this.#checkMeta(meta, at, id);
+    const again = this.#states.get(key);
+    if (again !== undefined) return again;
+    const state: State = {
+      meta,
+      membersVersion: 0,
+      members: [],
+      membersBy: null,
+      folded: false,
+      seq: 0,
+      head: null,
+      updatedAt: meta.createdAt,
+      overlay: new Map(),
+      sorted: null,
+      retries: new Map(),
+    };
+    this.#states.set(key, state);
+    for (const oldest of this.#states.keys()) {
+      if (this.#states.size <= this.#maxStates) break;
+      // A workspace a call holds stays, so that call and the next read one
+      // state.
+      if (!this.#locks.has(oldest)) this.#states.delete(oldest);
+    }
+    return state;
+  }
+
+  // A meta record must be the one its key names, so a record copied under
+  // another workspace's key is refused.
+  #checkMeta(meta: WorkspaceMeta, at: Served, id: string): void {
+    if (
+      meta.v !== 1 ||
+      meta.id !== id ||
+      meta.tenant !== at.tenant ||
+      meta.repo !== at.repo
+    ) {
+      throw new WorkspaceError(
+        'invalid_record',
+        `the record stored for workspace ${id} is not that workspace's`
+      );
+    }
+    // A record from before a rollback, which a write that raced the
+    // rollback can leave behind, is no workspace of this cutover.
+    if (meta.generation !== at.generation) throw unknown(id);
+  }
+
+  // Reads what any process wrote for a workspace since this one last
+  // looked: newer membership versions and, when `journal` is set, newer
+  // journal entries. When nothing changed it costs one read per log that
+  // finds no key, run at the same time.
+  async #sync(state: State, journal: boolean): Promise<void> {
+    await Promise.all([
+      this.#syncMembers(state),
+      journal ? this.#syncJournal(state) : Promise.resolve(),
+    ]);
+  }
+
+  async #syncMembers(state: State): Promise<void> {
+    const { tenant, repo, id } = state.meta;
+    for (;;) {
+      const version = state.membersVersion + 1;
+      const record = await this.#read<MembersRecord>(
+        membersKey(tenant, repo, id, version)
+      );
+      if (record === undefined) return;
+      if (
+        record.v !== 1 ||
+        record.workspace !== id ||
+        record.version !== version
+      ) {
+        throw new WorkspaceError(
+          'invalid_record',
+          `the record stored as membership version ${version} is not that version`
+        );
+      }
+      if (state.membersVersion < version) {
+        state.membersVersion = version;
+        state.members = record.members;
+        state.membersBy = record.changedBy.subject;
+      }
+    }
+  }
+
+  async #syncJournal(state: State): Promise<void> {
+    const { tenant, repo, id } = state.meta;
+    for (;;) {
+      // A first read takes as many entries at a time as it has found so
+      // far, up to a window, so a short journal costs few reads that find
+      // no key and a long one few rounds. Once folded, one read of the next
+      // sequence says whether anything is new.
+      const width = state.folded
+        ? 1
+        : Math.min(FOLD_WINDOW, Math.max(1, state.seq));
+      const from = state.seq + 1;
+      const entries = await Promise.all(
+        Array.from({ length: width }, (_, i) =>
+          this.#read<JournalEntry>(journalKey(tenant, repo, id, from + i))
+        )
+      );
+      let ended = false;
+      for (const entry of entries) {
+        if (entry === undefined) {
+          ended = true;
+          break;
+        }
+        // Another call in this process may have applied it meanwhile.
+        if (entry.seq <= state.seq) continue;
+        this.#apply(state, entry);
+      }
+      if (ended) {
+        state.folded = true;
+        return;
+      }
+    }
+  }
+
+  // Applies the next journal entry to a workspace's state, after checking it
+  // is the entry that place in the journal calls for.
+  #apply(state: State, entry: JournalEntry): void {
+    const { v, id, ...body } = entry;
+    if (
+      v !== 1 ||
+      entry.workspace !== state.meta.id ||
+      entry.seq !== state.seq + 1 ||
+      entry.previous !== state.head ||
+      entryId({ v, ...body }) !== id
+    ) {
+      throw new WorkspaceError(
+        'invalid_record',
+        `the record stored as journal entry ${state.seq + 1} is not that entry`
+      );
+    }
+    for (const change of entry.changes) {
+      const tracked = state.overlay.get(change.path);
+      if (tracked === undefined) {
+        if (change.before !== change.after) {
+          state.overlay.set(change.path, {
+            base: change.before,
+            now: change.after,
+          });
+          state.sorted = null;
+        }
+        continue;
+      }
+      if (tracked.now !== change.before) {
+        throw new WorkspaceError(
+          'invalid_record',
+          `journal entry ${entry.seq} changes ${change.path} from content the workspace does not hold`
+        );
+      }
+      tracked.now = change.after;
+      if (tracked.now === tracked.base) {
+        state.overlay.delete(change.path);
+        state.sorted = null;
+      }
+    }
+    state.retries.set(retryKey(entry.actor.subject, entry.retry.id), entry.seq);
+    state.seq = entry.seq;
+    state.head = entry.id;
+    state.updatedAt = entry.at;
+  }
+
+  // The content id a path holds in a workspace, null when it holds no file.
+  #current(state: State, base: BaseTree, path: string): string | null {
+    const tracked = state.overlay.get(path);
+    return tracked === undefined ? (base.ids.get(path) ?? null) : tracked.now;
+  }
+
+  // The existing files of a workspace in path order: the base's paths with
+  // the workspace's changes merged in, starting after `after` and limited
+  // to `prefix`.
+  *#walk(
+    state: State,
+    base: BaseTree,
+    range: {
+      readonly prefix?: string;
+      readonly after?: string;
+      readonly inclusive?: boolean;
+    }
+  ): Generator<Walked> {
+    const prefix = range.prefix ?? '';
+    // Start at the later of the prefix and the cursor.
+    const afterCursor = range.after !== undefined && range.after >= prefix;
+    const from = afterCursor ? range.after : prefix;
+    const inclusive = afterCursor ? range.inclusive === true : true;
+    const own = this.#changedPaths(state);
+    let i = seek(base.paths, from, inclusive);
+    let j = seek(own, from, inclusive);
+    for (;;) {
+      const a = base.paths[i];
+      const b = own[j];
+      if (a === undefined && b === undefined) return;
+      let path: string;
+      // The path's number in the base, when the base holds it.
+      let index: number | null = null;
+      if (b === undefined || (a !== undefined && a < b)) {
+        path = a;
+        index = i;
+        i += 1;
+      } else {
+        path = b;
+        j += 1;
+        if (a === b) {
+          index = i;
+          i += 1;
+        }
+      }
+      if (!path.startsWith(prefix)) return;
+      const tracked = state.overlay.get(path);
+      const contentId =
+        tracked === undefined ? (base.ids.get(path) ?? null) : tracked.now;
+      if (contentId === null) continue;
+      yield { path, contentId, changed: tracked !== undefined, index };
+    }
+  }
+
+  // The paths a workspace changed, in order. Sorted once and kept until an
+  // entry adds a path to the overlay or takes one out; never changed in
+  // place, so a walk that holds the list keeps one view.
+  #changedPaths(state: State): readonly string[] {
+    state.sorted ??= [...state.overlay.keys()].sort(byCodeUnit);
+    return state.sorted;
+  }
+
+  // A workspace's base revision, parsed once per process and kept for every
+  // workspace on it. The record holds every path of the repository, so the
+  // first call for a revision costs what the repository's size costs, and
+  // every later one a map lookup.
+  #base(meta: WorkspaceMeta): Promise<BaseTree> {
+    const key = revisionKey(meta.tenant, meta.repo, meta.base.revision);
+    const cached = this.#bases.get(key);
+    if (cached !== undefined) {
+      this.#bases.delete(key);
+      this.#bases.set(key, cached);
+      return cached;
+    }
+    const loading = this.#loadBase(key, meta.base.revision);
+    this.#bases.set(key, loading);
+    loading.catch(() => {
+      if (this.#bases.get(key) === loading) this.#bases.delete(key);
+    });
+    for (const oldest of this.#bases.keys()) {
+      if (this.#bases.size <= this.#maxBases) break;
+      if (oldest !== key) this.#bases.delete(oldest);
+    }
+    return loading;
+  }
+
+  async #loadBase(key: string, revision: string): Promise<BaseTree> {
+    const record = await this.#immutable<StoredRevision>(key);
+    if (record === undefined) {
+      throw new WorkspaceError(
+        'invalid_record',
+        `the base revision ${revision} is missing`
+      );
+    }
+    const entries = record.entries.map(([path, contentId]) => ({
+      path,
+      contentId,
+    }));
+    if (
+      record.v !== 1 ||
+      record.id !== revision ||
+      revisionId(entries) !== revision
+    ) {
+      throw new WorkspaceError(
+        'invalid_record',
+        `the record stored as revision ${revision} is not that revision`
+      );
+    }
+    const paths = entries.map((e) => e.path).sort(byCodeUnit);
+    return {
+      paths,
+      ids: new Map(entries.map((e) => [e.path, e.contentId])),
+    };
+  }
+
+  // Seals one file under the repository's content name for it, unless it is
+  // stored already. The facts go first, as the migrator writes them, so no
+  // content is stored without them.
+  async #seal(
+    authorization: Authorization,
+    tenant: string,
+    repo: string,
+    path: string,
+    contentId: string,
+    bytes: Uint8Array
+  ): Promise<void> {
+    const file = { path, contentId };
+    const key = contentKey(tenant, repo, file);
+    if ((await this.#backend.get(key)) !== undefined) return;
+    const facts: StoredFacts = { v: 1, path, contentId, ...fileFacts(bytes) };
+    await this.#backend.put(factsKey(tenant, repo, file), encodeRecord(facts));
+    const sealed = await this.#custody.seal(authorization, path, bytes);
+    const record: StoredContent = {
+      v: 1,
+      path,
+      contentId,
+      size: bytes.length,
+      sealed,
+    };
+    await this.#create(key, record);
+  }
+
+  // One sealed file, opened through key custody and checked against the
+  // content id it was asked for by. A cached record that does not open is
+  // dropped and read again from the backend.
+  async #openFile(
+    authorization: Authorization,
+    tenant: string,
+    repo: string,
+    path: string,
+    contentId: string,
+    // The most bytes the file may hold. A larger one is refused by the size
+    // its record states, before it is decrypted.
+    limit?: number
+  ): Promise<Uint8Array> {
+    const key = contentKey(tenant, repo, { path, contentId });
+    const open = async (record: StoredContent | undefined) => {
+      if (record === undefined) {
+        throw new WorkspaceError(
+          'invalid_record',
+          `the content of ${path} is missing`,
+          { path }
+        );
+      }
+      if (
+        record.v !== 1 ||
+        record.path !== path ||
+        record.contentId !== contentId
+      ) {
+        throw new WorkspaceError(
+          'invalid_record',
+          `the record stored for ${path} names other content`,
+          { path }
+        );
+      }
+      if (limit !== undefined && record.size > limit) {
+        throw new WorkspaceError(
+          'too_large',
+          `${path} is over ${limit} bytes`,
+          { path, limit }
+        );
+      }
+      const bytes = await this.#custody.open(
+        authorization,
+        path,
+        record.sealed
+      );
+      if (address(bytes) !== contentId || bytes.length !== record.size) {
+        throw new WorkspaceError(
+          'invalid_record',
+          `${path} does not decrypt to ${contentId}`,
+          { path }
+        );
+      }
+      return bytes;
+    };
+    if (this.#cache !== undefined) {
+      const cached = await this.#cached<StoredContent>(key);
+      if (cached !== undefined) {
+        try {
+          return await open(cached);
+        } catch (error) {
+          const code = (error as { code?: unknown }).code;
+          if (code !== 'invalid_record' && code !== 'decrypt_failed') {
+            throw error;
+          }
+          await this.#cache.evict(key).catch(() => undefined);
+        }
+      }
+    }
+    try {
+      return await open(await this.#read<StoredContent>(key));
+    } catch (error) {
+      // The record the backend holds does not decrypt. The caller did
+      // nothing to cause that: it is a damaged record, reported as one.
+      if ((error as { code?: unknown }).code === 'decrypt_failed') {
+        throw new WorkspaceError(
+          'invalid_record',
+          `the content stored for ${path} does not decrypt`,
+          { path }
+        );
+      }
+      throw error;
+    }
+  }
+
+  // An immutable record: from the object cache when there is one, and from
+  // the backend when the cache has no answer.
+  async #immutable<T>(key: string): Promise<T | undefined> {
+    return (await this.#cached<T>(key)) ?? this.#read<T>(key);
+  }
+
+  // A record from the object cache, undefined when there is no cache, it
+  // does not hold the record, or it failed.
+  async #cached<T>(key: string): Promise<T | undefined> {
+    if (this.#cache === undefined) return undefined;
+    try {
+      const bytes = await this.#cache.get(key);
+      return bytes === undefined ? undefined : (decodeRecord(bytes) as T);
+    } catch {
+      return undefined;
+    }
+  }
+
+  async #read<T>(key: string): Promise<T | undefined> {
+    const bytes = await this.#backend.get(key);
+    return bytes === undefined ? undefined : (decodeRecord(bytes) as T);
+  }
+
+  // Creates a record once. True when this call wrote it.
+  async #create(key: string, record: unknown): Promise<boolean> {
+    return (
+      (await this.#backend.putIfAbsent?.(key, encodeRecord(record))) === true
+    );
+  }
+
+  // Runs `work` after every earlier call that holds the same workspace in
+  // this process, so one process appends a workspace's entries one at a
+  // time. Other processes are ordered by the journal's atomic create.
+  #locked<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.#locks.get(key) ?? Promise.resolve();
+    const result = previous.then(work, work);
+    const settled = result.then(
+      () => undefined,
+      () => undefined
+    );
+    this.#locks.set(key, settled);
+    void settled.then(() => {
+      if (this.#locks.get(key) === settled) this.#locks.delete(key);
+    });
+    return result;
+  }
+}
+
+// The name every workspace of a repository is indexed under, beside the key
+// of each owner and member, for `overview`. It is no did:key, so no key's
+// own index can collide with it.
+const EVERY = 'every';
+
+function unknown(id: unknown): WorkspaceError {
+  return new WorkspaceError(
+    'not_found',
+    typeof id === 'string' && WORKSPACE_ID.test(id)
+      ? `no workspace ${id} that you may reach`
+      : 'a workspace is named by its 32-character id'
+  );
+}
+
+function infoOf(state: State): WorkspaceInfo {
+  const { meta } = state;
+  return {
+    id: meta.id,
+    repo: meta.repo,
+    name: meta.name,
+    base: meta.base,
+    owner: {
+      principal: meta.owner.principal,
+      subject: meta.owner.subject,
+      kind: meta.owner.kind,
+    },
+    createdAt: meta.createdAt,
+    shared: state.members.length > 0,
+  };
+}
+
+// Applies text edits to a file's bytes in order, each against what the ones
+// before it produced.
+function applyEdits(
+  path: string,
+  bytes: Uint8Array,
+  edits: PatchInput['files'][number]['edits']
+): Uint8Array {
+  const failed = (
+    reason: string,
+    message: string,
+    more: Record<string, unknown> = {}
+  ): WorkspaceError =>
+    new WorkspaceError('patch_failed', message, { path, reason, ...more });
+  if (fileFacts(bytes).binary) {
+    throw failed('binary', `${path} is a binary file; write it whole instead`);
+  }
+  let text: string;
+  try {
+    text = decoder.decode(bytes);
+  } catch {
+    throw failed('binary', `${path} is not UTF-8 text; write it whole instead`);
+  }
+  edits.forEach((edit, index) => {
+    const first = text.indexOf(edit.find);
+    if (first === -1) {
+      throw failed('no_match', `edit ${index} of ${path} found no such text`, {
+        edit: index,
+      });
+    }
+    if (edit.all === true) {
+      // Sized before it is built: many matches of a short text replaced by
+      // a longer one would otherwise make a string far past the bound
+      // before the bound is checked. A character is at least one byte, so
+      // a result with more characters than the bound has bytes is over it.
+      const matches = occurrences(text, edit.find, edit.find.length);
+      const length =
+        text.length + matches * (edit.replace.length - edit.find.length);
+      if (length > FILE_BYTES) throw tooLarge(path);
+      // Split and joined, so the replacement is taken as it stands, `$`
+      // included. Not `replaceAll`: with millions of matches it ran out of
+      // a 128 MiB V8 heap, with a function or a text to put in, where this
+      // went through (Node 24, 8 MiB of one letter).
+      text = text.split(edit.find).join(edit.replace);
+      return;
+    }
+    if (text.indexOf(edit.find, first + 1) !== -1) {
+      throw failed(
+        'ambiguous',
+        `edit ${index} of ${path} matches more than once; give more of the surrounding text, or set all`,
+        // Counted as the check above sees them, overlapping ones too: `aa`
+        // is in `aaa` twice.
+        { edit: index, matches: occurrences(text, edit.find, 1) }
+      );
+    }
+    text =
+      text.slice(0, first) +
+      edit.replace +
+      text.slice(first + edit.find.length);
+  });
+  const next = encoder.encode(text);
+  if (next.length > FILE_BYTES) throw tooLarge(path);
+  return next;
+}
+
+// How often `find` is in `text`, where one match starts at least `step`
+// characters after the one before: the length of `find` for matches that do
+// not overlap, as a replacement of every match takes them, and 1 for every
+// place the text is found.
+function occurrences(text: string, find: string, step: number): number {
+  let count = 0;
+  for (
+    let at = text.indexOf(find);
+    at !== -1;
+    at = text.indexOf(find, at + step)
+  ) {
+    count += 1;
+  }
+  return count;
+}
+
+// The refusal for a patch whose result would pass the bound of one file.
+function tooLarge(path: string): WorkspaceError {
+  return new WorkspaceError(
+    'too_large',
+    `${path} would be over ${FILE_BYTES} bytes`,
+    { path, limit: FILE_BYTES }
+  );
+}

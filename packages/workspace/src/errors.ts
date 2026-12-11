@@ -1,0 +1,91 @@
+// Every refusal names a stable code so an agent can branch on it without
+// parsing text. `details` carries what the agent needs to recover, such as
+// the paths a stale write lost on and the content they hold now.
+export type WorkspaceErrorCode =
+  // The request does not have the shape its call takes.
+  | 'malformed'
+  // No workspace with that id that the caller may reach. One answer for a
+  // workspace that does not exist and one the caller is no member of.
+  | 'not_found'
+  // The view or version named as a base does not exist.
+  | 'unknown_base'
+  // The repository is not one the trusted service serves (not cut over).
+  | 'wrong_state'
+  // A path lies outside what the caller's membership or credential reaches.
+  | 'scope_denied'
+  // Only the workspace's owner changes who it is shared with.
+  | 'not_owner'
+  // A write named content or a sequence the workspace no longer holds.
+  | 'stale_write'
+  // A shared workspace refuses a write that says nothing of what it expects.
+  | 'expectation_required'
+  // A membership change named a membership version that is no longer current.
+  | 'stale_members'
+  // A retry id came back with a different request than it first carried.
+  | 'retry_reused'
+  // A text edit could not be applied to the file as it is now.
+  | 'patch_failed'
+  // The request passes a bound, such as the bytes of one write.
+  | 'too_large'
+  // The workspace kept moving under this call; ask again.
+  | 'conflict'
+  // A stored record is missing or is not the one its place in the workspace
+  // calls for. This is a fault in the store, not something the caller did:
+  // a host logs it and answers 500.
+  | 'invalid_record';
+
+/** What a refusal carries besides its code, as plain JSON. */
+export type WorkspaceErrorDetails = Readonly<Record<string, unknown>>;
+
+/** A refusal from a workspace call. `code` is stable; `message` is for people. */
+export class WorkspaceError extends Error {
+  readonly code: WorkspaceErrorCode;
+  readonly details: WorkspaceErrorDetails | undefined;
+
+  constructor(
+    code: WorkspaceErrorCode,
+    message: string,
+    details?: WorkspaceErrorDetails
+  ) {
+    super(message);
+    this.name = 'WorkspaceError';
+    this.code = code;
+    this.details = details;
+  }
+}
+
+const STATUS: Readonly<Record<string, number>> = {
+  malformed: 400,
+  unsigned: 401,
+  not_found: 404,
+  unknown_base: 404,
+  unknown_tenant: 404,
+  wrong_state: 409,
+  stale_write: 409,
+  stale_members: 409,
+  retry_reused: 409,
+  conflict: 409,
+  too_large: 413,
+  patch_failed: 422,
+  expectation_required: 428,
+  replay_capacity: 429,
+  invalid_record: 500,
+};
+
+/**
+ * Whether a refusal code names a fault in the service or its store, and not
+ * something the caller did. A host reports these as it reports any other
+ * failure, besides answering with the code.
+ */
+export function isFault(code: string): boolean {
+  return code === 'invalid_record';
+}
+
+/**
+ * The HTTP status a refusal code answers with, for the codes of this
+ * package, the authority and the migrator. Anything it does not list is 403:
+ * the caller was understood and refused.
+ */
+export function statusOf(code: string): number {
+  return STATUS[code] ?? 403;
+}

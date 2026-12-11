@@ -37,6 +37,7 @@ of work.
 | Head (owner-signed shared view)       | `@thaddeus.run/log`       | P03 · platform · server · client                        |
 | Credential (holder-bound, scoped)     | `@thaddeus.run/authority` | Trusted service (not wired into the server yet)         |
 | Migration consent (owner-signed)      | `@thaddeus.run/migrate`   | Trusted service (not wired into the server yet)         |
+| Workspace journal entry               | `@thaddeus.run/workspace` | Trusted service (not wired into the server yet)         |
 
 ## Build order (each tier depends only on tiers below)
 
@@ -154,7 +155,17 @@ backend: revocations and vetoes are logs written with atomic creates, every
 decision reads its tenant's logs forward first, and landings on different views
 no longer wait for each other
 ([design](docs/superpowers/specs/2026-12-10-tha-68-multi-node-coordination-design.md)).
-The remote workspace, query and shared-head work puts both behind routes.
+THA-152 shipped `@thaddeus.run/workspace`, the first of these to put the
+authority behind routes. An agent opens a remote workspace on one version of a
+migrated repository and reads and edits it through signed calls, with no
+checkout. The workspace stores only the paths it changed and reads the rest from
+the base's sealed files. Each change commits as one journal entry, an edit that
+expects other content than a path holds is refused as stale, and a workspace is
+its owner key's alone until that key shares it
+([design](docs/superpowers/specs/2026-12-10-tha-152-remote-workspace-api-design.md)).
+The package has the service, an HTTP handler and a signing client; this keyless
+server mounts none of them. The query and integration work puts the rest behind
+routes.
 
 Timed reveal is the deliberate exception to that normal trust boundary. An owner
 uploads a public-wrapped capability before its start time so the server can
@@ -201,11 +212,12 @@ key. The protocol client is `packages/cli/src/hub-client.ts`.
 
 ThadHub is the hosted web app, under the FSL in `ee/`. One Cloudflare Worker
 runs the TanStack Start app, and one Durable Object per organization runs the
-trusted service (`authority` + `migrate`) on its own SQLite, with sealed file
-contents in R2. Postgres holds users, web sessions, linked keys, organizations
-and grants; each tenant's policy is derived from it. A browser holds only a
-session cookie: the Worker signs authority requests with a per-user web key
-wrapped by the root key
+trusted service (`authority`, `migrate` and `workspace`) on its own SQLite, with
+sealed file contents in R2. External agents reach remote workspaces through
+signed routes under `/api/trusted/`. Postgres holds users, web sessions, linked
+keys, organizations and grants; each tenant's policy is derived from it. A
+browser holds only a session cookie: the Worker signs authority requests with a
+per-user web key wrapped by the root key
 ([ADR 0007](docs/adr/0007-thadhub-holds-the-key-behind-a-web-session.md)). See
 [`ee/hub/README.md`](ee/hub/README.md).
 

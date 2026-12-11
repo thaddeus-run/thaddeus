@@ -1,0 +1,435 @@
+import {
+  type Grant,
+  type HolderKey,
+  type IssueRequest,
+  proveAction,
+  proveIssue,
+  proveRevoke,
+  type RevokeRequest,
+  type RevokeTarget,
+  type Scope,
+} from '@thaddeus.run/authority';
+import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
+
+import type { SessionToken } from './dispatch';
+import type { WorkspaceErrorDetails } from './errors';
+import {
+  actionFor,
+  type ChangesInput,
+  type ChangesResult,
+  type Covered,
+  type CreateInput,
+  encodeProof,
+  type ExpectSeq,
+  type FileEdit,
+  type FilePatchRequest,
+  type FileRequest,
+  type FilesInput,
+  type FilesResult,
+  type ListInput,
+  type ListResult,
+  type MembersResult,
+  type PatchInput,
+  PROOF_HEADER,
+  type QueryInput,
+  type QueryResult,
+  readActionFor,
+  type ReadResult,
+  requestDigest,
+  type SessionResult,
+  TOKEN_HEADER,
+  type WorkspaceOp,
+  type WorkspaceStatus,
+  type WriteResult,
+} from './protocol';
+import type { WorkspaceMember } from './records';
+
+export type FetchLike = (request: Request) => Promise<Response>;
+
+/** A refusal from the service, with its stable code and HTTP status. */
+export class WorkspaceRefusal extends Error {
+  readonly code: string;
+  readonly status: number;
+  readonly details: WorkspaceErrorDetails | undefined;
+
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details?: WorkspaceErrorDetails
+  ) {
+    super(message);
+    this.name = 'WorkspaceRefusal';
+    this.code = code;
+    this.status = status;
+    this.details = details;
+  }
+}
+
+async function refusal(response: Response): Promise<WorkspaceRefusal> {
+  const raw = await response.text();
+  let body: { error?: unknown; message?: unknown; details?: unknown } = {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed !== null && typeof parsed === 'object') body = parsed;
+  } catch {
+    // Not JSON: the raw text is the message.
+  }
+  return new WorkspaceRefusal(
+    response.status,
+    typeof body.error === 'string' ? body.error : 'refused',
+    typeof body.message === 'string'
+      ? body.message
+      : raw === ''
+        ? response.statusText
+        : raw,
+    body.details !== null && typeof body.details === 'object'
+      ? (body.details as WorkspaceErrorDetails)
+      : undefined
+  );
+}
+
+async function post(
+  fetchImpl: FetchLike,
+  url: string,
+  body: Uint8Array,
+  headers: Record<string, string> = {}
+): Promise<unknown> {
+  const response = await fetchImpl(
+    new Request(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: body.slice(),
+    })
+  );
+  if (!response.ok) throw await refusal(response);
+  return decodeRecord(new Uint8Array(await response.arrayBuffer()));
+}
+
+/** Where a tenant's workspace routes are, and what its service signs as. */
+export interface ServiceTarget {
+  // The address of the tenant's routes: the handler's prefix and the tenant
+  // as the address names it, such as `https://hub.example/api/trusted/acme`.
+  readonly url: string;
+  // The tenant as requests sign it. ThadHub names an organization by its
+  // handle in the address and by its tenant ID here.
+  readonly tenant: string;
+  readonly fetch?: FetchLike;
+}
+
+export interface OpenSessionOptions extends ServiceTarget {
+  // The DID of the trusted service, which the signed request names so it
+  // cannot be replayed at another deployment.
+  readonly service: string;
+  // The policy member that asks. It signs the request.
+  readonly principal: HolderKey;
+  // The key the session is for: an agent key the member runs. The member
+  // itself when left out.
+  readonly subject?: string;
+  // What the session may do, inside the member's own grants.
+  readonly grants: readonly Grant[];
+  // `agent` for another key; for the member itself, the kind the tenant's
+  // policy lists it as.
+  readonly kind?: IssueRequest['kind'];
+  readonly ttlMs?: number;
+}
+
+/**
+ * Opens a session: asks the service for a short-lived credential for
+ * `subject`, an agent key the member `principal` runs, cut from the
+ * member's own grants. The agent then signs every call with its own key,
+ * and the credential does nothing without it.
+ */
+export async function openSession(
+  options: OpenSessionOptions
+): Promise<SessionToken> {
+  const subject = options.subject ?? options.principal.did;
+  const request: IssueRequest = {
+    service: options.service,
+    tenant: options.tenant,
+    principal: options.principal.did,
+    subject,
+    kind:
+      options.kind ?? (subject === options.principal.did ? 'human' : 'agent'),
+    grants: options.grants,
+    ...(options.ttlMs === undefined ? {} : { ttlMs: options.ttlMs }),
+  };
+  return (await post(
+    options.fetch ?? ((r) => fetch(r)),
+    `${options.url.replace(/\/+$/, '')}/issue`,
+    encodeRecord({
+      request,
+      proof: proveIssue(options.principal, request),
+    })
+  )) as SessionToken;
+}
+
+export interface CloseSessionOptions extends ServiceTarget {
+  readonly service: string;
+  // Who ends the session: the key that holds it, the member behind it or a
+  // tenant admin. It signs the request.
+  readonly actor: HolderKey;
+  // The credential token to revoke, or a key whose every credential so far
+  // is revoked.
+  readonly target: RevokeTarget;
+}
+
+/** Ends a session: the credential is refused from the next call on. */
+export async function closeSession(
+  options: CloseSessionOptions
+): Promise<void> {
+  const request: RevokeRequest = {
+    service: options.service,
+    tenant: options.tenant,
+    actor: options.actor.did,
+    target: options.target,
+  };
+  await post(
+    options.fetch ?? ((r) => fetch(r)),
+    `${options.url.replace(/\/+$/, '')}/revoke`,
+    encodeRecord({ request, proof: proveRevoke(options.actor, request) })
+  );
+}
+
+export interface WorkspaceClientOptions extends ServiceTarget {
+  readonly repo: string;
+  // The key the credential was issued to. It signs every call.
+  readonly key: HolderKey;
+  readonly token: string;
+  // The patterns the credential covers, for calls that name no file. `**`
+  // when left out, which a credential over fewer paths is refused for.
+  readonly covered?: Covered;
+}
+
+/**
+ * An agent's connection to the workspaces of one repository. Each method is
+ * one signed request: the agent's key signs the exact request, so the
+ * credential token is no bearer secret. A refusal is thrown as a
+ * `WorkspaceRefusal` whose `code` is the service's stable code.
+ *
+ * Calls that change something carry a retry id. The client makes one per
+ * call unless it is given one; to retry after a lost answer, send the same
+ * call again with the same id and the service answers from what it
+ * committed.
+ */
+export class WorkspaceClient {
+  readonly url: string;
+  readonly tenant: string;
+  readonly repo: string;
+  readonly #key: HolderKey;
+  readonly #fetch: FetchLike;
+  readonly #covered: Covered;
+  #token: string;
+
+  constructor(options: WorkspaceClientOptions) {
+    this.url = options.url.replace(/\/+$/, '');
+    this.tenant = options.tenant;
+    this.repo = options.repo;
+    this.#key = options.key;
+    this.#token = options.token;
+    this.#fetch = options.fetch ?? ((r) => fetch(r));
+    this.#covered = options.covered ?? {};
+  }
+
+  /** Uses a new credential from now on, such as after the old one expired. */
+  renew(token: string): void {
+    this.#token = token;
+  }
+
+  // One signed call. `covered` calls sign the patterns the credential
+  // covers; the others sign the exact paths their input names.
+  async #call<T>(
+    op: WorkspaceOp,
+    workspace: string | null,
+    input: Record<string, unknown>,
+    covered = false
+  ): Promise<T> {
+    // One token for the whole call: `renew` may run while this awaits, and
+    // a patch's two proofs and the header must name the same credential.
+    const token = this.#token;
+    const full = covered ? { ...this.#covered, ...input } : input;
+    const path = `${new URL(this.url).pathname}/${encodeURIComponent(this.repo)}/workspaces/${workspace === null ? '' : `${workspace}/`}${op}`;
+    const target = { tenant: this.tenant, repo: this.repo };
+    let body = encodeRecord(full);
+    if (op === 'patch') {
+      // The read proof is bound to this request with an empty body, since
+      // the body holds it.
+      const read = readActionFor(
+        target,
+        full as unknown as PatchInput,
+        await requestDigest('POST', path, new Uint8Array())
+      );
+      body = encodeRecord({
+        ...full,
+        read: { proof: proveAction(this.#key, token, read) },
+      });
+    }
+    const action = actionFor(
+      op,
+      target,
+      full,
+      await requestDigest('POST', path, body)
+    );
+    return (await post(
+      this.#fetch,
+      `${new URL(this.url).origin}${path}`,
+      body,
+      {
+        [TOKEN_HEADER]: token,
+        [PROOF_HEADER]: encodeProof(proveAction(this.#key, token, action)),
+      }
+    )) as T;
+  }
+
+  /**
+   * What the credential may do right now for `scope`: who it is for, the
+   * paths it reaches and when it expires. Refused, with the reason as its
+   * code, when it is expired, revoked or no longer granted.
+   */
+  session(scope: Scope = 'read'): Promise<SessionResult> {
+    return this.#call('session', null, { scope }, true);
+  }
+
+  /** Opens a workspace on a view's newest version, or on `base.version`. */
+  create(
+    input: Omit<CreateInput, 'retry' | 'paths' | 'except'> & {
+      readonly retry?: string;
+    } = {}
+  ): Promise<WorkspaceStatus> {
+    return this.#call(
+      'create',
+      null,
+      { ...input, retry: input.retry ?? crypto.randomUUID() },
+      true
+    );
+  }
+
+  /** The workspaces this key owns or is a member of. */
+  list(input: Omit<ListInput, 'paths' | 'except'> = {}): Promise<ListResult> {
+    return this.#call('list', null, { ...input }, true);
+  }
+
+  get(workspace: string): Promise<WorkspaceStatus> {
+    return this.#call('get', workspace, {}, true);
+  }
+
+  files(
+    workspace: string,
+    input: Omit<FilesInput, 'paths' | 'except'> = {}
+  ): Promise<FilesResult> {
+    return this.#call('files', workspace, { ...input }, true);
+  }
+
+  changes(
+    workspace: string,
+    input: Omit<ChangesInput, 'paths' | 'except'> = {}
+  ): Promise<ChangesResult> {
+    return this.#call('changes', workspace, { ...input }, true);
+  }
+
+  /** Reads files, whole or in slices, within one call's byte budget. */
+  read(
+    workspace: string,
+    files: readonly (string | FileRequest)[]
+  ): Promise<ReadResult> {
+    return this.#call('read', workspace, {
+      files: files.map((f) => (typeof f === 'string' ? { path: f } : f)),
+    });
+  }
+
+  /**
+   * One whole file, read in as many calls as its size needs. Null when the
+   * path holds no file. Refused as `stale_write` if the file changed
+   * between two of those calls.
+   */
+  async readFile(
+    workspace: string,
+    path: string
+  ): Promise<{ contentId: string; bytes: Uint8Array } | null> {
+    const chunks: Uint8Array[] = [];
+    let contentId: string | null = null;
+    let offset = 0;
+    for (;;) {
+      const { files } = await this.read(workspace, [{ path, offset }]);
+      const file = files[0];
+      // No file at the first read is an answer. Another content id, or no
+      // file after part of one was read, means it changed meanwhile.
+      if (file.contentId === null && contentId === null) return null;
+      if (
+        file.contentId === null ||
+        (contentId !== null && file.contentId !== contentId)
+      ) {
+        throw new WorkspaceRefusal(
+          409,
+          'stale_write',
+          `${path} changed while it was being read`,
+          { path }
+        );
+      }
+      contentId = file.contentId;
+      const bytes = file.bytes ?? new Uint8Array();
+      chunks.push(bytes);
+      offset += bytes.length;
+      if (file.size === null || offset >= file.size || bytes.length === 0) {
+        break;
+      }
+    }
+    const whole = new Uint8Array(offset);
+    let at = 0;
+    for (const chunk of chunks) {
+      whole.set(chunk, at);
+      at += chunk.length;
+    }
+    return { contentId, bytes: whole };
+  }
+
+  /** Commits file edits as one transaction. */
+  write(
+    workspace: string,
+    edits: readonly FileEdit[],
+    options: { readonly retry?: string; readonly expect?: ExpectSeq } = {}
+  ): Promise<WriteResult> {
+    return this.#call('write', workspace, {
+      retry: options.retry ?? crypto.randomUUID(),
+      ...(options.expect === undefined ? {} : { expect: options.expect }),
+      edits,
+    });
+  }
+
+  /**
+   * Applies text edits on the service, as one transaction, so only the
+   * change travels.
+   */
+  patch(
+    workspace: string,
+    files: readonly FilePatchRequest[],
+    options: { readonly retry?: string; readonly expect?: ExpectSeq } = {}
+  ): Promise<WriteResult> {
+    return this.#call('patch', workspace, {
+      retry: options.retry ?? crypto.randomUUID(),
+      ...(options.expect === undefined ? {} : { expect: options.expect }),
+      files,
+    });
+  }
+
+  /** Finds lines that hold `text`, a page at a time. */
+  query(
+    workspace: string,
+    input: Omit<QueryInput, 'paths' | 'except'>
+  ): Promise<QueryResult> {
+    return this.#call('query', workspace, { ...input }, true);
+  }
+
+  members(workspace: string): Promise<MembersResult> {
+    return this.#call('members', workspace, {}, true);
+  }
+
+  /** Replaces who the workspace is shared with; only its owner may. */
+  share(
+    workspace: string,
+    members: readonly WorkspaceMember[],
+    expectedVersion: number
+  ): Promise<MembersResult> {
+    return this.#call('share', workspace, { expectedVersion, members }, true);
+  }
+}

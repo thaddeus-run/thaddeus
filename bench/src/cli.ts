@@ -44,6 +44,7 @@ import {
 import { type BenchRun, validateRun } from './result';
 import { childrenRunning, Interrupted } from './runner';
 import { WORKLOAD_USAGE, workloadCommand } from './workload/command';
+import { WORKSPACES_USAGE, workspacesCommand } from './workspaces/command';
 
 const USAGE = `usage:
   bun src/cli.ts run [--suite library|e2e|all] [--fixtures small,medium] [--sweeps]
@@ -62,7 +63,8 @@ const USAGE = `usage:
 ${WORKLOAD_USAGE}
 ${DRILL_USAGE}
 ${CACHE_USAGE}
-${COORDINATION_USAGE}`;
+${COORDINATION_USAGE}
+${WORKSPACES_USAGE}`;
 
 // `run` defaults for the method. The budget is a fifth of `record`'s.
 const RUN_DEFAULTS = { repeats: 10, warmup: 2, budgetMs: 120_000 };
@@ -446,6 +448,7 @@ export async function run(
     if (command === 'cache') return await cacheCommand(rest, host);
     if (command === 'coordination')
       return await coordinationCommand(rest, host);
+    if (command === 'workspaces') return await workspacesCommand(rest, host);
     throw new UsageError(
       command === undefined ? 'no command' : `unknown command ${command}`
     );

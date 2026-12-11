@@ -41,8 +41,10 @@ import { Route as ApiSessionsIdRevokeRouteImport } from './routes/api/sessions/$
 import { Route as ApiTreeOrgRepoRouteImport } from './routes/api/tree/$org/$repo'
 import { Route as ApiTrustedOrgIssueRouteImport } from './routes/api/trusted/$org/issue'
 import { Route as ApiTrustedOrgResolveRouteImport } from './routes/api/trusted/$org/resolve'
+import { Route as ApiTrustedOrgRevokeRouteImport } from './routes/api/trusted/$org/revoke'
 import { Route as ApiTrustedOrgUsageCheckRouteImport } from './routes/api/trusted/$org/usage-check'
 import { Route as ApiVersionsOrgRepoRouteImport } from './routes/api/versions/$org/$repo'
+import { Route as ApiWorkspacesOrgRepoRouteImport } from './routes/api/workspaces/$org/$repo'
 import { Route as OpenOrgRepoChangesIndexRouteImport } from './routes/_open/$org/$repo/changes.index'
 import { Route as OpenOrgRepoChangesVersionRouteImport } from './routes/_open/$org/$repo/changes.$version'
 import { Route as OpenOrgRepoTreeSplatRouteImport } from './routes/_open/$org/$repo/tree.$'
@@ -53,6 +55,7 @@ import { Route as ApiWhyOrgRepoVersionRouteImport } from './routes/api/why/$org/
 import { Route as ApiOrgsOrgMembersUserIdRemoveRouteImport } from './routes/api/orgs/$org/members.$userId.remove'
 import { Route as ApiOrgsOrgReposRepoVisibilityRouteImport } from './routes/api/orgs/$org/repos.$repo.visibility'
 import { Route as ApiTrustedOrgRepoMigrateStepRouteImport } from './routes/api/trusted/$org/$repo/migrate/$step'
+import { Route as ApiTrustedOrgRepoWorkspacesSplatRouteImport } from './routes/api/trusted/$org/$repo/workspaces/$'
 
 const AppRoute = AppRouteImport.update({
   id: '/_app',
@@ -212,6 +215,11 @@ const ApiTrustedOrgResolveRoute = ApiTrustedOrgResolveRouteImport.update({
   path: '/api/trusted/$org/resolve',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiTrustedOrgRevokeRoute = ApiTrustedOrgRevokeRouteImport.update({
+  id: '/api/trusted/$org/revoke',
+  path: '/api/trusted/$org/revoke',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiTrustedOrgUsageCheckRoute = ApiTrustedOrgUsageCheckRouteImport.update({
   id: '/api/trusted/$org/usage-check',
   path: '/api/trusted/$org/usage-check',
@@ -220,6 +228,11 @@ const ApiTrustedOrgUsageCheckRoute = ApiTrustedOrgUsageCheckRouteImport.update({
 const ApiVersionsOrgRepoRoute = ApiVersionsOrgRepoRouteImport.update({
   id: '/api/versions/$org/$repo',
   path: '/api/versions/$org/$repo',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiWorkspacesOrgRepoRoute = ApiWorkspacesOrgRepoRouteImport.update({
+  id: '/api/workspaces/$org/$repo',
+  path: '/api/workspaces/$org/$repo',
   getParentRoute: () => rootRouteImport,
 } as any)
 const OpenOrgRepoChangesIndexRoute = OpenOrgRepoChangesIndexRouteImport.update({
@@ -277,6 +290,12 @@ const ApiTrustedOrgRepoMigrateStepRoute =
     path: '/api/trusted/$org/$repo/migrate/$step',
     getParentRoute: () => rootRouteImport,
   } as any)
+const ApiTrustedOrgRepoWorkspacesSplatRoute =
+  ApiTrustedOrgRepoWorkspacesSplatRouteImport.update({
+    id: '/api/trusted/$org/$repo/workspaces/$',
+    path: '/api/trusted/$org/$repo/workspaces/$',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof AppIndexRoute
@@ -308,8 +327,10 @@ export interface FileRoutesByFullPath {
   '/api/tree/$org/$repo': typeof ApiTreeOrgRepoRoute
   '/api/trusted/$org/issue': typeof ApiTrustedOrgIssueRoute
   '/api/trusted/$org/resolve': typeof ApiTrustedOrgResolveRoute
+  '/api/trusted/$org/revoke': typeof ApiTrustedOrgRevokeRoute
   '/api/trusted/$org/usage-check': typeof ApiTrustedOrgUsageCheckRoute
   '/api/versions/$org/$repo': typeof ApiVersionsOrgRepoRoute
+  '/api/workspaces/$org/$repo': typeof ApiWorkspacesOrgRepoRoute
   '/$org/$repo/': typeof OpenOrgRepoIndexRoute
   '/$org/$repo/changes/$version': typeof OpenOrgRepoChangesVersionRoute
   '/$org/$repo/tree/$': typeof OpenOrgRepoTreeSplatRoute
@@ -321,6 +342,7 @@ export interface FileRoutesByFullPath {
   '/api/orgs/$org/members/$userId/remove': typeof ApiOrgsOrgMembersUserIdRemoveRoute
   '/api/orgs/$org/repos/$repo/visibility': typeof ApiOrgsOrgReposRepoVisibilityRoute
   '/api/trusted/$org/$repo/migrate/$step': typeof ApiTrustedOrgRepoMigrateStepRoute
+  '/api/trusted/$org/$repo/workspaces/$': typeof ApiTrustedOrgRepoWorkspacesSplatRoute
 }
 export interface FileRoutesByTo {
   '/': typeof AppIndexRoute
@@ -352,8 +374,10 @@ export interface FileRoutesByTo {
   '/api/tree/$org/$repo': typeof ApiTreeOrgRepoRoute
   '/api/trusted/$org/issue': typeof ApiTrustedOrgIssueRoute
   '/api/trusted/$org/resolve': typeof ApiTrustedOrgResolveRoute
+  '/api/trusted/$org/revoke': typeof ApiTrustedOrgRevokeRoute
   '/api/trusted/$org/usage-check': typeof ApiTrustedOrgUsageCheckRoute
   '/api/versions/$org/$repo': typeof ApiVersionsOrgRepoRoute
+  '/api/workspaces/$org/$repo': typeof ApiWorkspacesOrgRepoRoute
   '/$org/$repo': typeof OpenOrgRepoIndexRoute
   '/$org/$repo/changes/$version': typeof OpenOrgRepoChangesVersionRoute
   '/$org/$repo/tree/$': typeof OpenOrgRepoTreeSplatRoute
@@ -365,6 +389,7 @@ export interface FileRoutesByTo {
   '/api/orgs/$org/members/$userId/remove': typeof ApiOrgsOrgMembersUserIdRemoveRoute
   '/api/orgs/$org/repos/$repo/visibility': typeof ApiOrgsOrgReposRepoVisibilityRoute
   '/api/trusted/$org/$repo/migrate/$step': typeof ApiTrustedOrgRepoMigrateStepRoute
+  '/api/trusted/$org/$repo/workspaces/$': typeof ApiTrustedOrgRepoWorkspacesSplatRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -399,8 +424,10 @@ export interface FileRoutesById {
   '/api/tree/$org/$repo': typeof ApiTreeOrgRepoRoute
   '/api/trusted/$org/issue': typeof ApiTrustedOrgIssueRoute
   '/api/trusted/$org/resolve': typeof ApiTrustedOrgResolveRoute
+  '/api/trusted/$org/revoke': typeof ApiTrustedOrgRevokeRoute
   '/api/trusted/$org/usage-check': typeof ApiTrustedOrgUsageCheckRoute
   '/api/versions/$org/$repo': typeof ApiVersionsOrgRepoRoute
+  '/api/workspaces/$org/$repo': typeof ApiWorkspacesOrgRepoRoute
   '/_open/$org/$repo/': typeof OpenOrgRepoIndexRoute
   '/_open/$org/$repo/changes/$version': typeof OpenOrgRepoChangesVersionRoute
   '/_open/$org/$repo/tree/$': typeof OpenOrgRepoTreeSplatRoute
@@ -412,6 +439,7 @@ export interface FileRoutesById {
   '/api/orgs/$org/members/$userId/remove': typeof ApiOrgsOrgMembersUserIdRemoveRoute
   '/api/orgs/$org/repos/$repo/visibility': typeof ApiOrgsOrgReposRepoVisibilityRoute
   '/api/trusted/$org/$repo/migrate/$step': typeof ApiTrustedOrgRepoMigrateStepRoute
+  '/api/trusted/$org/$repo/workspaces/$': typeof ApiTrustedOrgRepoWorkspacesSplatRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -445,8 +473,10 @@ export interface FileRouteTypes {
     | '/api/tree/$org/$repo'
     | '/api/trusted/$org/issue'
     | '/api/trusted/$org/resolve'
+    | '/api/trusted/$org/revoke'
     | '/api/trusted/$org/usage-check'
     | '/api/versions/$org/$repo'
+    | '/api/workspaces/$org/$repo'
     | '/$org/$repo/'
     | '/$org/$repo/changes/$version'
     | '/$org/$repo/tree/$'
@@ -458,6 +488,7 @@ export interface FileRouteTypes {
     | '/api/orgs/$org/members/$userId/remove'
     | '/api/orgs/$org/repos/$repo/visibility'
     | '/api/trusted/$org/$repo/migrate/$step'
+    | '/api/trusted/$org/$repo/workspaces/$'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -489,8 +520,10 @@ export interface FileRouteTypes {
     | '/api/tree/$org/$repo'
     | '/api/trusted/$org/issue'
     | '/api/trusted/$org/resolve'
+    | '/api/trusted/$org/revoke'
     | '/api/trusted/$org/usage-check'
     | '/api/versions/$org/$repo'
+    | '/api/workspaces/$org/$repo'
     | '/$org/$repo'
     | '/$org/$repo/changes/$version'
     | '/$org/$repo/tree/$'
@@ -502,6 +535,7 @@ export interface FileRouteTypes {
     | '/api/orgs/$org/members/$userId/remove'
     | '/api/orgs/$org/repos/$repo/visibility'
     | '/api/trusted/$org/$repo/migrate/$step'
+    | '/api/trusted/$org/$repo/workspaces/$'
   id:
     | '__root__'
     | '/_app'
@@ -535,8 +569,10 @@ export interface FileRouteTypes {
     | '/api/tree/$org/$repo'
     | '/api/trusted/$org/issue'
     | '/api/trusted/$org/resolve'
+    | '/api/trusted/$org/revoke'
     | '/api/trusted/$org/usage-check'
     | '/api/versions/$org/$repo'
+    | '/api/workspaces/$org/$repo'
     | '/_open/$org/$repo/'
     | '/_open/$org/$repo/changes/$version'
     | '/_open/$org/$repo/tree/$'
@@ -548,6 +584,7 @@ export interface FileRouteTypes {
     | '/api/orgs/$org/members/$userId/remove'
     | '/api/orgs/$org/repos/$repo/visibility'
     | '/api/trusted/$org/$repo/migrate/$step'
+    | '/api/trusted/$org/$repo/workspaces/$'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -571,13 +608,16 @@ export interface RootRouteChildren {
   ApiTreeOrgRepoRoute: typeof ApiTreeOrgRepoRoute
   ApiTrustedOrgIssueRoute: typeof ApiTrustedOrgIssueRoute
   ApiTrustedOrgResolveRoute: typeof ApiTrustedOrgResolveRoute
+  ApiTrustedOrgRevokeRoute: typeof ApiTrustedOrgRevokeRoute
   ApiTrustedOrgUsageCheckRoute: typeof ApiTrustedOrgUsageCheckRoute
   ApiVersionsOrgRepoRoute: typeof ApiVersionsOrgRepoRoute
+  ApiWorkspacesOrgRepoRoute: typeof ApiWorkspacesOrgRepoRoute
   ApiChangesOrgRepoVersionRoute: typeof ApiChangesOrgRepoVersionRoute
   ApiRawOrgRepoSplatRoute: typeof ApiRawOrgRepoSplatRoute
   ApiWhyOrgRepoVersionRoute: typeof ApiWhyOrgRepoVersionRoute
   ApiOrgsOrgReposRepoVisibilityRoute: typeof ApiOrgsOrgReposRepoVisibilityRoute
   ApiTrustedOrgRepoMigrateStepRoute: typeof ApiTrustedOrgRepoMigrateStepRoute
+  ApiTrustedOrgRepoWorkspacesSplatRoute: typeof ApiTrustedOrgRepoWorkspacesSplatRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -806,6 +846,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiTrustedOrgResolveRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/trusted/$org/revoke': {
+      id: '/api/trusted/$org/revoke'
+      path: '/api/trusted/$org/revoke'
+      fullPath: '/api/trusted/$org/revoke'
+      preLoaderRoute: typeof ApiTrustedOrgRevokeRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/trusted/$org/usage-check': {
       id: '/api/trusted/$org/usage-check'
       path: '/api/trusted/$org/usage-check'
@@ -818,6 +865,13 @@ declare module '@tanstack/react-router' {
       path: '/api/versions/$org/$repo'
       fullPath: '/api/versions/$org/$repo'
       preLoaderRoute: typeof ApiVersionsOrgRepoRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/workspaces/$org/$repo': {
+      id: '/api/workspaces/$org/$repo'
+      path: '/api/workspaces/$org/$repo'
+      fullPath: '/api/workspaces/$org/$repo'
+      preLoaderRoute: typeof ApiWorkspacesOrgRepoRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/_open/$org/$repo/changes/': {
@@ -888,6 +942,13 @@ declare module '@tanstack/react-router' {
       path: '/api/trusted/$org/$repo/migrate/$step'
       fullPath: '/api/trusted/$org/$repo/migrate/$step'
       preLoaderRoute: typeof ApiTrustedOrgRepoMigrateStepRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/trusted/$org/$repo/workspaces/$': {
+      id: '/api/trusted/$org/$repo/workspaces/$'
+      path: '/api/trusted/$org/$repo/workspaces/$'
+      fullPath: '/api/trusted/$org/$repo/workspaces/$'
+      preLoaderRoute: typeof ApiTrustedOrgRepoWorkspacesSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
   }
@@ -973,13 +1034,16 @@ const rootRouteChildren: RootRouteChildren = {
   ApiTreeOrgRepoRoute: ApiTreeOrgRepoRoute,
   ApiTrustedOrgIssueRoute: ApiTrustedOrgIssueRoute,
   ApiTrustedOrgResolveRoute: ApiTrustedOrgResolveRoute,
+  ApiTrustedOrgRevokeRoute: ApiTrustedOrgRevokeRoute,
   ApiTrustedOrgUsageCheckRoute: ApiTrustedOrgUsageCheckRoute,
   ApiVersionsOrgRepoRoute: ApiVersionsOrgRepoRoute,
+  ApiWorkspacesOrgRepoRoute: ApiWorkspacesOrgRepoRoute,
   ApiChangesOrgRepoVersionRoute: ApiChangesOrgRepoVersionRoute,
   ApiRawOrgRepoSplatRoute: ApiRawOrgRepoSplatRoute,
   ApiWhyOrgRepoVersionRoute: ApiWhyOrgRepoVersionRoute,
   ApiOrgsOrgReposRepoVisibilityRoute: ApiOrgsOrgReposRepoVisibilityRoute,
   ApiTrustedOrgRepoMigrateStepRoute: ApiTrustedOrgRepoMigrateStepRoute,
+  ApiTrustedOrgRepoWorkspacesSplatRoute: ApiTrustedOrgRepoWorkspacesSplatRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

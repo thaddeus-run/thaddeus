@@ -81,9 +81,12 @@ export type {
   RevokeTarget,
 } from './proof';
 export {
+  assertPath,
+  assertPattern,
   canonicalGrants,
   PRINCIPAL_KINDS,
   patternCovers,
+  reaches,
   SCOPES,
 } from './scope';
 export type { Grant, PrincipalKind, Scope } from './scope';
