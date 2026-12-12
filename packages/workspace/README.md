@@ -127,6 +127,82 @@ try {
 }
 ```
 
+## Autosave
+
+Use one autosave handle per editor. Open it before editing so it knows which
+workspace sequence the edits start from. Opening with no pending edits calls
+`get` to refresh that position and needs read access. Give it a private
+directory outside the checkout. The local store holds unsent file bytes in
+plaintext, with a checksum to detect damage. It holds no credentials.
+
+```ts
+import { FileBackend } from '@thaddeus.run/persist';
+
+const saves = await client.autosave(ws.id, {
+  store: new FileBackend(privateDirectory),
+});
+await saves.edit(
+  'src/auth.ts',
+  new TextEncoder().encode('export const timeout = 60;\n')
+);
+await saves.edit('src/old.ts', null); // delete
+const point = await saves.checkpoint('raise timeout');
+console.log(saves.state, point.journal, point.revision);
+```
+
+`edit` copies the bytes and resolves when the local store accepts the edit. The
+timer starts with the first edit and normally flushes after 250 ms. Set
+`delayMs` to change it. Within a batch the last edit to each path wins. The
+client starts a new batch before exceeding 200 paths or 8 MiB of file bytes. Use
+`await saves.flush()` to wait for the service without naming a checkpoint.
+
+| `saves.state`  | What it means for this editor                                                                               |
+| -------------- | ----------------------------------------------------------------------------------------------------------- |
+| `unsaved`      | An edit is being staged, work awaits a retry, or local storage failed.                                      |
+| `saving`       | A flush is in progress. More edits can still arrive.                                                        |
+| `saved`        | The editor has no pending work. Its position is the one it opened or the last one the service acknowledged. |
+| `checkpointed` | The service acknowledged a named checkpoint at that position and the editor has no pending work.            |
+
+`saves.saved` gives the last known journal `seq` and `entry`, this editor's
+acknowledged `clientSeq` and its checkpoint name, if any. Another editor can
+advance the workspace. Use `client.get` to see where it stands now.
+
+Use `saves.checkpoint(name)` on the handle that owns the pending edits. It
+queues the name behind those edits, waits for each acknowledgment, then asks the
+service to checkpoint exactly the resulting journal sequence. Later edits go in
+a new batch. A checkpoint binds the base and content revision to the journal
+entry whose hash covers the operations and the preceding entry. The lower level
+`client.checkpoint` names only what has reached the service.
+
+### Recovery and ordering
+
+Reopen with the same store, URL, tenant, repository, signing key and workspace.
+The timer resumes pending batches and checkpoint requests in order. A renewed
+credential for that key works. The local store must support conditional writes.
+Use one process at a time per local FileBackend directory and separate stores
+for independent editors. A failed local write requires reopening the handle to
+see which edits reached disk. Keep the editor buffer until `edit` resolves.
+
+A failed timer flush leaves the error in `saves.error`. An explicit flush throws
+it. Retry a lost reply with `flush()`. A taken name stays visible in
+`saves.error` while the timer saves later edits. A successful explicit flush or
+checkpoint clears the error. On `stale_write`, the handle keeps the original
+expectations. Inspect `saves.pending`, read the newer content and apply the
+resolved edits in a fresh editor with a separate store. The client never retries
+stale edits against a newer sequence on its own.
+
+To manage batching yourself, send `write` with `retry`, `expect: { seq }` and
+`batch: { client, seq }`. The first sequence is the workspace position. The
+second counts batches from 1 without gaps per workspace, signing key and client
+label. The service writes file contents first, then atomically creates one
+journal entry with the batch and retry id. Only then does it return `batch`, the
+committed `seq` and `entry`. Send an identical retry with the same id to get the
+original result, even after later writes. Reusing the id for a changed request
+gives `retry_reused`. A gap or a different retry id at an already used number
+gives HTTP 409 `batch_sequence` with `expected` and `received`. A refusal
+consumes no batch number. Use a service that supports batches before enabling
+autosave. Ordinary writes and patches keep their existing behavior.
+
 ## Checkpoints, proposals and landings
 
 A change ends on the service, with nothing to push:
@@ -228,10 +304,9 @@ something new. A request sent again is answered from what it committed without
 that check, so a write that committed just under the limit still gets its
 answer.
 
-Not built here: autosave batches (THA-153), moving a workspace to a newer base
-(THA-11) and discarding one (THA-156). `@thaddeus.run/mcp` serves these calls as
-MCP tools, and [the agent guide](../../docs/agent-guide.md) says how an agent
-uses them. The
+Moving a workspace to a newer base (THA-11) and discarding one (THA-156) remain
+future work. `@thaddeus.run/mcp` serves these calls as MCP tools, and
+[the agent guide](../../docs/agent-guide.md) says how an agent uses them. The
 [design](../../docs/superpowers/specs/2026-12-10-tha-152-remote-workspace-api-design.md)
 has the full contract and its limits, and the
 [verification](../../docs/tha-152-verification.md) what was observed.
