@@ -1,7 +1,4 @@
-import { signDelegation } from '@thaddeus.run/agent';
-import { Workspace } from '@thaddeus.run/fs';
 import { Identity, ready } from '@thaddeus.run/identity';
-import { OpLog } from '@thaddeus.run/log';
 import { MemoryBackend } from '@thaddeus.run/persist';
 import {
   type Release,
@@ -9,153 +6,44 @@ import {
   signRelease,
 } from '@thaddeus.run/platform';
 import { signClaim } from '@thaddeus.run/reputation';
-import {
-  type Backend,
-  type Capability,
-  type ConsumeNonceInput,
-  type ConsumeNonceResult,
-  MemoryStore,
-  type ReplayNonceBackend,
-} from '@thaddeus.run/store';
 import { beforeAll, describe, expect, test } from 'bun:test';
 
+import { decodeRelease, encodeClaim, encodeRelease } from '../src/dto';
+import { createServer, type Server } from '../src/server';
 import {
-  decodeRelease,
-  encodeBundle,
-  encodeClaim,
-  encodeDelegation,
-  encodeRelease,
-} from '../src/dto';
-import { createServer } from '../src/server';
-import { signRequest } from '../src/sign';
-import { createRepoBody, landBody } from './heads';
+  commitLocal,
+  createRepo,
+  get,
+  grantAgent,
+  landBody,
+  post,
+} from './helpers';
 
-beforeAll(async () => {
-  await ready();
-});
+beforeAll(ready);
 
-const enc = (value: string): Uint8Array => new TextEncoder().encode(value);
-
-class FailFirstReputationWrite implements Backend, ReplayNonceBackend {
-  readonly #inner = new MemoryBackend();
+class FailFirstReputationWrite extends MemoryBackend {
   #failed = false;
-
-  put(key: string, bytes: Uint8Array): Promise<void> {
+  override put(key: string, bytes: Uint8Array): Promise<void> {
     if (!this.#failed && key.startsWith('rep/')) {
       this.#failed = true;
       return Promise.reject(new Error('simulated reputation write failure'));
     }
-    return this.#inner.put(key, bytes);
-  }
-
-  get(key: string): Promise<Uint8Array | undefined> {
-    return this.#inner.get(key);
-  }
-
-  openScan(prefix: string) {
-    return this.#inner.openScan(prefix);
-  }
-
-  list(prefix: string): Promise<readonly string[]> {
-    return this.#inner.list(prefix);
-  }
-
-  delete(key: string): Promise<void> {
-    return this.#inner.delete(key);
-  }
-
-  consumeNonce(input: ConsumeNonceInput): Promise<ConsumeNonceResult> {
-    return this.#inner.consumeNonce(input);
+    return super.put(key, bytes);
   }
 }
 
-function signed(
-  method: string,
-  path: string,
-  bodyObj: unknown,
-  signer: Identity
-): Request {
-  const body = enc(JSON.stringify(bodyObj));
-  const headers = signRequest(
-    method,
-    path,
-    body,
-    signer,
-    new Date().toISOString()
-  );
-  return new Request(`http://t${path}`, {
-    method,
-    body,
-    headers: {
-      'content-type': 'application/json',
-      'x-thaddeus-did': headers.did,
-      'x-thaddeus-timestamp': headers.timestamp,
-      'x-thaddeus-nonce': headers.nonce,
-      'x-thaddeus-signature': headers.signature,
-    },
-  });
-}
-
-async function createRepoWithHistory(
-  srv: ReturnType<typeof createServer>,
-  owner: Identity,
-  name = 'r'
-): Promise<{ heads: string[]; commits: string[] }> {
-  expect(
-    (
-      await srv.fetch(
-        signed('POST', '/repos', createRepoBody(name, owner), owner)
-      )
-    ).status
-  ).toBe(201);
-
-  const store = new MemoryStore();
-  const log = new OpLog(store);
-  const workspace = Workspace.open(log, store, {
-    source: 'main',
-    reader: owner,
-    name: 'work',
-  });
-  workspace.write('README.md', enc('release me'));
-  await workspace.commit(owner);
-
-  const objects = [];
-  const caps: Capability[] = [];
-  for (const op of log.ops()) {
-    const plaintextId = op.payload?.plaintext_id;
-    if (plaintextId === undefined) continue;
-    const object = store.current(plaintextId);
-    if (object !== undefined) {
-      objects.push(object);
-      caps.push(...store.caps(plaintextId));
-    }
-  }
-  expect(
-    (
-      await srv.fetch(
-        signed(
-          'POST',
-          `/repos/${name}/push`,
-          encodeBundle(log.ops(), objects, caps),
-          owner
-        )
-      )
-    ).status
-  ).toBe(200);
-  const heads = [...log.heads('work')];
-  const landed = await srv.fetch(
-    signed(
-      'POST',
-      `/repos/${name}/land`,
-      await landBody(srv.fetch, name, heads, owner),
-      owner
-    )
+async function seedRepo(srv: Server, owner: Identity) {
+  expect((await createRepo(srv, 'r', owner)).status).toBe(201);
+  const c = await commitLocal(owner, 'README.md', { content: 'release me' });
+  expect((await post(srv, '/repos/r/push', c.bundle, owner)).status).toBe(200);
+  const landed = await post(
+    srv,
+    '/repos/r/land',
+    await landBody(srv.fetch, 'r', c.heads, owner),
+    owner
   );
   expect(landed.status).toBe(200);
-  expect((await landed.json()) as { landed: boolean }).toEqual(
-    expect.objectContaining({ landed: true })
-  );
-  return { heads, commits: log.ops().map((op) => op.id) };
+  return { heads: c.heads, commits: c.ops.map((op) => op.id) };
 }
 
 function releaseFields(
@@ -185,85 +73,82 @@ function releaseFields(
   };
 }
 
-async function createRelease(
-  srv: ReturnType<typeof createServer>,
+const createRelease = (
+  srv: Server,
   release: Release,
   signer: Identity,
   claim?: string
-): Promise<Response> {
-  return srv.fetch(
-    signed(
-      'POST',
-      '/repos/r/releases',
-      {
-        release: encodeRelease(release),
-        ...(claim === undefined ? {} : { claim }),
-      },
-      signer
-    )
+) =>
+  post(
+    srv,
+    '/repos/r/releases',
+    {
+      release: encodeRelease(release),
+      ...(claim === undefined ? {} : { claim }),
+    },
+    signer
   );
-}
 
 describe('server releases', () => {
-  test('owner creates immutable releases and public reads use cursor order', async () => {
+  test('DTO round-trips signatures; releases are immutable, cursor-ordered, and reject stale/missing views', async () => {
     const owner = Identity.create();
     const srv = createServer({ backend: new MemoryBackend() });
-    const snapshot = await createRepoWithHistory(srv, owner);
+    const snapshot = await seedRepo(srv, owner);
     const v1 = signRelease(releaseFields(snapshot, 'v1'), owner);
     const v2 = signRelease(
       releaseFields(snapshot, 'v2', { at: '2026-07-09T13:00:00.000Z' }),
       owner
     );
+    expect(decodeRelease(encodeRelease(v1))).toEqual(v1);
 
     expect((await createRelease(srv, v1, owner)).status).toBe(201);
     expect((await createRelease(srv, v2, owner)).status).toBe(201);
-    const duplicate = await createRelease(srv, v1, owner);
-    expect(duplicate.status).toBe(409);
-    expect(await duplicate.text()).toContain('release tag v1 already exists');
+    const dup = await createRelease(srv, v1, owner);
+    expect(dup.status).toBe(409);
+    expect(await dup.text()).toContain('release tag v1 already exists');
 
-    const listed = (await (
-      await srv.fetch(new Request('http://t/repos/r/releases'))
-    ).json()) as { releases: string[] };
-    expect(listed.releases.map((wire) => decodeRelease(wire).tag)).toEqual([
+    const listed = (await (await get(srv, '/repos/r/releases')).json()) as {
+      releases: string[];
+    };
+    expect(listed.releases.map((w) => decodeRelease(w).tag)).toEqual([
       'v1',
       'v2',
     ]);
-
-    const detail = (await (
-      await srv.fetch(new Request('http://t/repos/r/releases/v1'))
-    ).json()) as { release: string };
+    const detail = (await (await get(srv, '/repos/r/releases/v1')).json()) as {
+      release: string;
+    };
     expect(decodeRelease(detail.release)).toEqual(v1);
-  });
 
-  test('unknown and stale views return clear errors', async () => {
-    const owner = Identity.create();
-    const srv = createServer({ backend: new MemoryBackend() });
-    const snapshot = await createRepoWithHistory(srv, owner);
-
-    const unknown = signRelease(
-      releaseFields(snapshot, 'unknown', { view: 'missing' }),
+    const unknown = await createRelease(
+      srv,
+      signRelease(
+        releaseFields(snapshot, 'unknown', { view: 'missing' }),
+        owner
+      ),
       owner
     );
-    const unknownRes = await createRelease(srv, unknown, owner);
-    expect(unknownRes.status).toBe(404);
-    expect(await unknownRes.text()).toContain('no branch missing');
+    expect(unknown.status).toBe(404);
+    expect(await unknown.text()).toContain('no branch missing');
 
-    const stale = signRelease(
-      releaseFields(snapshot, 'stale', { heads: [], commits: [] }),
+    const stale = await createRelease(
+      srv,
+      signRelease(
+        releaseFields(snapshot, 'stale', { heads: [], commits: [] }),
+        owner
+      ),
       owner
     );
-    const staleRes = await createRelease(srv, stale, owner);
-    expect(staleRes.status).toBe(409);
-    expect(await staleRes.text()).toContain('view main changed');
+    expect(stale.status).toBe(409);
+    expect(await stale.text()).toContain('view main changed');
   });
 
-  test('release creator policy supports delegates, revocation, and allow lists', async () => {
+  test('release creator policy enforces owner-only default, delegates with revocation, and allowList', async () => {
     const owner = Identity.create();
     const delegate = Identity.create();
     const listed = Identity.create();
     const denied = Identity.create();
     const srv = createServer({ backend: new MemoryBackend() });
-    const snapshot = await createRepoWithHistory(srv, owner);
+    const snapshot = await seedRepo(srv, owner);
 
     expect(
       (
@@ -275,41 +160,21 @@ describe('server releases', () => {
       ).status
     ).toBe(403);
 
-    const delegation = signDelegation(
-      {
-        agent: delegate.did,
-        paths: ['**'],
-        maxChanges: 100,
-        maxSpend: 0,
-      },
-      owner
-    );
     expect(
-      (
-        await srv.fetch(
-          signed(
-            'POST',
-            '/repos/r/grants',
-            { delegation: encodeDelegation(delegation) },
-            owner
-          )
-        )
-      ).status
+      (await grantAgent(srv, 'r', delegate, owner, { maxSpend: 0 })).status
     ).toBe(200);
     expect(
       (
-        await srv.fetch(
-          signed(
-            'POST',
-            '/repos/r/policy',
-            {
-              policy: {
-                version: 1,
-                release: { creators: 'delegates', allow: [] },
-              },
+        await post(
+          srv,
+          '/repos/r/policy',
+          {
+            policy: {
+              version: 1,
+              release: { creators: 'delegates', allow: [] },
             },
-            owner
-          )
+          },
+          owner
         )
       ).status
     ).toBe(200);
@@ -324,11 +189,8 @@ describe('server releases', () => {
     ).toBe(201);
 
     expect(
-      (
-        await srv.fetch(
-          signed('POST', '/repos/r/revoke', { agent: delegate.did }, owner)
-        )
-      ).status
+      (await post(srv, '/repos/r/revoke', { agent: delegate.did }, owner))
+        .status
     ).toBe(200);
     expect(
       (
@@ -342,18 +204,16 @@ describe('server releases', () => {
 
     expect(
       (
-        await srv.fetch(
-          signed(
-            'POST',
-            '/repos/r/policy',
-            {
-              policy: {
-                version: 1,
-                release: { creators: 'allowList', allow: [listed.did] },
-              },
+        await post(
+          srv,
+          '/repos/r/policy',
+          {
+            policy: {
+              version: 1,
+              release: { creators: 'allowList', allow: [listed.did] },
             },
-            owner
-          )
+          },
+          owner
         )
       ).status
     ).toBe(200);
@@ -368,50 +228,15 @@ describe('server releases', () => {
     ).toBe(201);
   });
 
-  test('an attesting host records a valid release contribution', async () => {
+  test('attestation failure rolls back the tag and retry records the release contribution', async () => {
     const owner = Identity.create();
     const host = Identity.create();
-    const srv = createServer({ backend: new MemoryBackend(), host });
-    const snapshot = await createRepoWithHistory(srv, owner);
-    const release = signRelease(releaseFields(snapshot, 'attested'), owner);
-    const claim = signClaim(
-      {
-        repo: 'r',
-        ref: release.id,
-        kind: 'release',
-        at: release.at,
-      },
-      owner
-    );
-
-    expect(
-      (await createRelease(srv, release, owner, encodeClaim(claim))).status
-    ).toBe(201);
-    const profile = (await (
-      await srv.fetch(
-        new Request(`http://t/reputation/${encodeURIComponent(owner.did)}`)
-      )
-    ).json()) as { byKind: Record<string, number> };
-    expect(profile.byKind.release).toBe(1);
-  });
-
-  test('an attestation write failure rolls back the tag so retry succeeds', async () => {
-    const owner = Identity.create();
-    const host = Identity.create();
-    const srv = createServer({
-      backend: new FailFirstReputationWrite(),
-      host,
-    });
-    const snapshot = await createRepoWithHistory(srv, owner);
+    const srv = createServer({ backend: new FailFirstReputationWrite(), host });
+    const snapshot = await seedRepo(srv, owner);
     const release = signRelease(releaseFields(snapshot, 'retry'), owner);
     const claim = encodeClaim(
       signClaim(
-        {
-          repo: 'r',
-          ref: release.id,
-          kind: 'release',
-          at: release.at,
-        },
+        { repo: 'r', ref: release.id, kind: 'release', at: release.at },
         owner
       )
     );
@@ -419,15 +244,11 @@ describe('server releases', () => {
     const failed = await createRelease(srv, release, owner, claim);
     expect(failed.status).toBe(500);
     expect(await failed.text()).toContain('release attestation failed');
-    expect(
-      (await srv.fetch(new Request('http://t/repos/r/releases/retry'))).status
-    ).toBe(404);
+    expect((await get(srv, '/repos/r/releases/retry')).status).toBe(404);
 
     expect((await createRelease(srv, release, owner, claim)).status).toBe(201);
     const profile = (await (
-      await srv.fetch(
-        new Request(`http://t/reputation/${encodeURIComponent(owner.did)}`)
-      )
+      await get(srv, `/reputation/${encodeURIComponent(owner.did)}`)
     ).json()) as { byKind: Record<string, number> };
     expect(profile.byKind.release).toBe(1);
   });

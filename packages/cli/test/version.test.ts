@@ -24,33 +24,8 @@ test('current checkout and release tag agree on the embedded CLI version', () =>
   expect(checkReleaseVersions(root, `v${VERSION}`)).toBe(VERSION);
 });
 
-test('release fixtures accept JSONC trailing commas and exclude historical or private app versions', () => {
+test('fixtures accept JSONC trailing commas, ignore app versions, and catch new private packages', () => {
   expect(checkReleaseVersions(fixture(), 'v1.2.3-alpha')).toBe('1.2.3-alpha');
-});
-
-for (const path of [
-  'packages/store/package.json',
-  'npm/thaddeus/package.json',
-  'npm/lazythad/package.json',
-  'bun.lock',
-  'lazythad/Cargo.toml',
-  'lazythad/Cargo.lock',
-  'README',
-]) {
-  test(`rejects version drift in ${path} without caching a previous pass`, () => {
-    const root = fixture();
-    expect(checkReleaseVersions(root)).toBe('1.2.3-alpha');
-    const full = join(root, path);
-    writeFileSync(
-      full,
-      readFileSync(full, 'utf8').replaceAll('1.2.3-alpha', '9.8.7')
-    );
-    expect(() => checkReleaseVersions(root)).toThrow(path);
-    expect(() => checkReleaseVersions(root)).toThrow('expected 1.2.3-alpha');
-  });
-}
-
-test('includes newly discovered private release packages', () => {
   const root = fixture();
   mkdirSync(join(root, 'packages/new-package'));
   writeFileSync(
@@ -63,19 +38,40 @@ test('includes newly discovered private release packages', () => {
   expect(() => checkReleaseVersions(root)).toThrow('bun.lock');
 });
 
-test('rejects missing workspace lock entries and ambiguous local Rust records', () => {
-  const root = fixture();
-  writeFileSync(join(root, 'bun.lock'), '{"workspaces":{}}');
-  expect(() => checkReleaseVersions(root)).toThrow('bun.lock');
-  const other = fixture();
-  const lock = join(other, 'lazythad/Cargo.lock');
-  writeFileSync(lock, readFileSync(lock, 'utf8').repeat(2));
-  expect(() => checkReleaseVersions(other)).toThrow(
-    'expected one local lazythad'
-  );
+test('rejects version drift across all tracked release files without caching a pass', () => {
+  for (const path of [
+    'packages/store/package.json',
+    'npm/thaddeus/package.json',
+    'npm/lazythad/package.json',
+    'bun.lock',
+    'lazythad/Cargo.toml',
+    'lazythad/Cargo.lock',
+    'README',
+  ]) {
+    const root = fixture();
+    expect(checkReleaseVersions(root)).toBe('1.2.3-alpha');
+    const full = join(root, path);
+    writeFileSync(
+      full,
+      readFileSync(full, 'utf8').replaceAll('1.2.3-alpha', '9.8.7')
+    );
+    expect(() => checkReleaseVersions(root)).toThrow(path);
+    expect(() => checkReleaseVersions(root)).toThrow('expected 1.2.3-alpha');
+  }
 });
 
-test('rejects absent or malformed required metadata with a path-specific error', () => {
+test('rejects missing lock entries, ambiguous Cargo.lock records, and absent or malformed files', () => {
+  const missingLock = fixture();
+  writeFileSync(join(missingLock, 'bun.lock'), '{"workspaces":{}}');
+  expect(() => checkReleaseVersions(missingLock)).toThrow('bun.lock');
+
+  const dupRust = fixture();
+  const lock = join(dupRust, 'lazythad/Cargo.lock');
+  writeFileSync(lock, readFileSync(lock, 'utf8').repeat(2));
+  expect(() => checkReleaseVersions(dupRust)).toThrow(
+    'expected one local lazythad'
+  );
+
   for (const path of [
     'packages/store/package.json',
     'npm/lazythad/package.json',

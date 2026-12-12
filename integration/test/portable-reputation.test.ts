@@ -12,90 +12,78 @@ beforeAll(async () => {
   await ready();
 });
 
-async function committedRepo(subject: Identity, name: string, path: string) {
+async function commitWithClaim(
+  subject: Identity,
+  name: string,
+  path: string,
+  at: string
+) {
   const repo = new Platform().createRepo(name);
-  const workspace = Workspace.open(repo.log, repo.store, {
+  const ws = Workspace.open(repo.log, repo.store, {
     source: 'main',
     reader: subject,
     name: 'portable',
   });
-  workspace.write(path, new TextEncoder().encode('fn portable() {}'));
-  const [op] = await workspace.commit(subject);
+  ws.write(path, new TextEncoder().encode('fn portable() {}'));
+  const [op] = await ws.commit(subject);
   if (op === undefined) throw new Error('expected one committed op');
-  return { repo, op, heads: repo.log.heads('portable') };
+  const claim = signClaim(
+    { repo: name, ref: op.id, kind: 'merge', at },
+    subject
+  );
+  return { repo, heads: repo.log.heads('portable'), claim };
 }
 
-describe('P10 portable reputation between real server instances', () => {
+const connect = (
+  url: string,
+  id: Identity,
+  srv: ReturnType<typeof createServer>
+) => new Client(url, id, srv.fetch.bind(srv));
+
+describe('portable reputation between real server instances', () => {
   test('foreign proofs are retained, policy-trusted explicitly, and durable', async () => {
-    const subject = Identity.create();
-    const sourceOwnerIdentity = Identity.create();
-    const sourceHost = Identity.create();
-    const sourceBackend = new MemoryBackend();
-    const sourceServer = createServer({
-      backend: sourceBackend,
+    const [subject, ownerId, sourceHost] = [
+      Identity.create(),
+      Identity.create(),
+      Identity.create(),
+    ];
+    const srcSrv = createServer({
+      backend: new MemoryBackend(),
       host: sourceHost,
     });
-    const source = new Client(
-      'http://source',
-      subject,
-      sourceServer.fetch.bind(sourceServer)
-    );
-    const sourceOwner = new Client(
-      'http://source',
-      sourceOwnerIdentity,
-      sourceServer.fetch.bind(sourceServer)
-    );
+    const source = connect('http://source', subject, srcSrv);
+    const sourceOwner = connect('http://source', ownerId, srcSrv);
+
     await sourceOwner.createRepo('source');
     await sourceOwner.grant(
       'source',
       signDelegation(
-        {
-          agent: subject.did,
-          paths: ['**'],
-          maxChanges: 10,
-          maxSpend: 100,
-        },
-        sourceOwnerIdentity
+        { agent: subject.did, paths: ['**'], maxChanges: 10, maxSpend: 100 },
+        ownerId
       )
     );
-    const sourceWork = await committedRepo(
+    const src = await commitWithClaim(
       subject,
       'source',
-      'source-proof.rs'
+      'source-proof.rs',
+      '2026-07-11T00:00:00Z'
     );
-    await source.push('source', sourceWork.repo, sourceWork.heads);
-    const sourceClaim = signClaim(
-      {
-        repo: 'source',
-        ref: sourceWork.op.id,
-        kind: 'merge',
-        at: '2026-07-11T00:00:00Z',
-      },
-      subject
-    );
+    await source.push('source', src.repo, src.heads);
     expect(
-      await sourceOwner.land(
-        'source',
-        sourceWork.repo,
-        sourceWork.heads,
-        'main',
-        [sourceClaim]
-      )
+      await sourceOwner.land('source', src.repo, src.heads, 'main', [src.claim])
     ).toMatchObject({ landed: true });
     const archive = await source.exportReputation(subject.did);
     expect(archive.contributions).toHaveLength(1);
 
-    const destinationBackend = new MemoryBackend();
-    const otherTrustedHost = Identity.create();
-    const untrustedServer = createServer({
-      backend: destinationBackend,
-      minMerges: 1,
-      trustedReputationHosts: [otherTrustedHost.did],
-    });
-    const untrusted = new Client(
+    const destBackend = new MemoryBackend();
+    const untrusted = connect(
       'http://destination',
       subject,
-      untrustedServer.fetch.bind(untrustedServer)
+      createServer({
+        backend: destBackend,
+        minMerges: 1,
+        trustedReputationHosts: [Identity.create().did],
+      })
     );
     expect(await untrusted.importReputation(archive)).toMatchObject({
       imported: 1,
@@ -106,44 +94,27 @@ describe('P10 portable reputation between real server instances', () => {
       untrusted: 1,
     });
     await untrusted.createRepo('destination');
-    const destinationWork = await committedRepo(
+    const dst = await commitWithClaim(
       subject,
       'destination',
-      'destination.rs'
+      'dst.rs',
+      '2026-07-11T00:01:00Z'
     );
-    await untrusted.push(
-      'destination',
-      destinationWork.repo,
-      destinationWork.heads
-    );
-    const destinationClaim = signClaim(
-      {
-        repo: 'destination',
-        ref: destinationWork.op.id,
-        kind: 'merge',
-        at: '2026-07-11T00:01:00Z',
-      },
-      subject
-    );
+    await untrusted.push('destination', dst.repo, dst.heads);
     expect(
-      await untrusted.land(
-        'destination',
-        destinationWork.repo,
-        destinationWork.heads,
-        'main',
-        [destinationClaim]
-      )
+      await untrusted.land('destination', dst.repo, dst.heads, 'main', [
+        dst.claim,
+      ])
     ).toMatchObject({ landed: false });
 
-    const trustedServer = createServer({
-      backend: destinationBackend,
-      minMerges: 1,
-      trustedReputationHosts: [sourceHost.did],
-    });
-    const trusted = new Client(
+    const trusted = connect(
       'http://destination',
       subject,
-      trustedServer.fetch.bind(trustedServer)
+      createServer({
+        backend: destBackend,
+        minMerges: 1,
+        trustedReputationHosts: [sourceHost.did],
+      })
     );
     expect(await trusted.reputation(subject.did)).toMatchObject({
       attested: 1,
@@ -154,13 +125,9 @@ describe('P10 portable reputation between real server instances', () => {
       duplicates: 1,
     });
     expect(
-      await trusted.land(
-        'destination',
-        destinationWork.repo,
-        destinationWork.heads,
-        'main',
-        [destinationClaim]
-      )
+      await trusted.land('destination', dst.repo, dst.heads, 'main', [
+        dst.claim,
+      ])
     ).toMatchObject({ landed: true });
   });
 });

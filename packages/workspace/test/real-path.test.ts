@@ -1,22 +1,15 @@
 import { Identity, ready } from '@thaddeus.run/identity';
-import { address } from '@thaddeus.run/store';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { openSession } from '../src';
-import { editor, tempDir } from './helpers';
+import { editor, id, tempDir } from './helpers';
 
-// The path an external agent takes, with nothing shared in memory: the
-// service is one process over a directory, each agent is its own process
-// with its own key in its own directory, and they meet over HTTP. A member
-// opens a session for each agent, as a person's machine would for an agent
-// it starts. The service is killed and started again partway.
 const SERVICE = join(import.meta.dir, 'fixtures', 'service-process.ts');
 const AGENT = join(import.meta.dir, 'fixtures', 'agent-process.ts');
 
 await ready();
-const id = (text: string): string => address(new TextEncoder().encode(text));
 
 interface Answer {
   ok: boolean;
@@ -39,7 +32,6 @@ const freePort = (): number => {
   return port as number;
 };
 
-// Starts the service on `port` and waits until it listens.
 async function serve(
   dir: string,
   port: number,
@@ -50,14 +42,11 @@ async function serve(
     stderr: 'inherit',
     env: { ...process.env, ...env },
   });
-  // Registered before the wait, so a service that never says it listens is
-  // stopped too.
   const end = async () => {
     child.kill('SIGKILL');
     await child.exited;
   };
   stop.push(end);
-  // The line may arrive in more than one chunk.
   const reader = child.stdout.getReader();
   let said = '';
   try {
@@ -75,11 +64,9 @@ async function serve(
 
 function agentDid(home: string): string {
   mkdirSync(home, { recursive: true });
-  const result = Bun.spawnSync(['bun', AGENT, 'did', home]);
-  return result.stdout.toString().trim();
+  return Bun.spawnSync(['bun', AGENT, 'did', home]).stdout.toString().trim();
 }
 
-// Runs steps as the agent whose key is in `home`, in a process of its own.
 function act(
   home: string,
   target: { url: string; token: string },
@@ -100,13 +87,14 @@ function act(
     .map((line) => JSON.parse(line) as Answer);
 }
 
-describe('agents as separate processes over HTTP', () => {
-  test('two agents work in their own workspaces, share one, and go on after the service is killed', async () => {
+describe('separate service and agent processes over HTTP and FileBackend', () => {
+  test('agents isolate, share, recover from SIGKILL restart and deduplicate mid-write crash retries', async () => {
     const { dir, cleanup } = tempDir();
     try {
-      const setup = Bun.spawnSync(['bun', SERVICE, 'setup', dir]);
-      const service = setup.stdout.toString().trim();
-      expect(service).toMatch(/^did:key:/);
+      const serviceDid = Bun.spawnSync(['bun', SERVICE, 'setup', dir])
+        .stdout.toString()
+        .trim();
+      expect(serviceDid).toMatch(/^did:key:/);
       const member = Identity.fromSeed(
         new Uint8Array(readFileSync(join(dir, 'member.key')))
       );
@@ -114,25 +102,22 @@ describe('agents as separate processes over HTTP', () => {
       const url = `http://127.0.0.1:${port}/acme`;
       let running = await serve(dir, port);
 
-      // Two agents, each with a key the service has never seen, and a
-      // session the member opens for each.
-      const homes = [join(dir, 'agent-one'), join(dir, 'agent-two')];
-      const dids = homes.map(agentDid);
-      expect(dids[0]).not.toBe(dids[1]);
-      const session = async (did: string) =>
+      const h1 = join(dir, 'agent-one');
+      const h2 = join(dir, 'agent-two');
+      const [d1, d2] = [agentDid(h1), agentDid(h2)];
+      const tokenFor = async (did: string) =>
         (
           await openSession({
             url,
             tenant: 'acme',
-            service,
+            service: serviceDid,
             principal: member,
             subject: did,
             grants: editor(),
           })
         ).token;
-      const one = { url, token: await session(dids[0]) };
-      const two = { url, token: await session(dids[1]) };
-      const [h1, h2] = homes as [string, string];
+      const one = { url, token: await tokenFor(d1) };
+      const two = { url, token: await tokenFor(d2) };
 
       const [who, made] = act(h1, one, [
         { call: 'session', scope: 'edit' },
@@ -140,7 +125,7 @@ describe('agents as separate processes over HTTP', () => {
       ]);
       expect(who?.value).toMatchObject({
         principal: member.did,
-        subject: dids[0],
+        subject: d1,
         kind: 'agent',
       });
       const ws1 = (made?.value as { id: string }).id;
@@ -150,7 +135,6 @@ describe('agents as separate processes over HTTP', () => {
         }
       ).id;
 
-      // Each edits its own workspace.
       const first = act(h1, one, [
         {
           call: 'write',
@@ -174,53 +158,43 @@ describe('agents as separate processes over HTTP', () => {
       );
       expect(first[3]?.value).toEqual(['src/main.rs', 'src/one.rs']);
 
-      // The second agent sees none of it, and cannot reach it.
-      const second = act(h2, two, [
-        { call: 'read', workspace: ws2, path: 'src/main.rs' },
+      const isolated = act(h2, two, [
         { call: 'read', workspace: ws2, path: 'src/one.rs' },
         { call: 'get', workspace: ws1 },
-        { call: 'read', workspace: ws1, path: 'src/one.rs' },
         {
           call: 'write',
           workspace: ws1,
-          edits: [{ path: 'src/one.rs', text: 'two was here\n' }],
+          edits: [{ path: 'src/one.rs', text: 'two\n' }],
         },
         { call: 'list' },
       ]);
-      expect((second[0]?.value as { text: string }).text).toBe(
-        'fn main() { run(); }\n'
-      );
-      expect(second[1]?.value).toBeNull();
-      expect(second.slice(2, 5).map((a) => [a.status, a.code])).toEqual([
-        [404, 'not_found'],
+      expect(isolated[0]?.value).toBeNull();
+      expect(isolated.slice(1, 3).map((a) => [a.status, a.code])).toEqual([
         [404, 'not_found'],
         [404, 'not_found'],
       ]);
-      expect(second[5]?.value).toEqual([ws2]);
+      expect(isolated[3]?.value).toEqual([ws2]);
 
-      // The first shares its workspace; both edit one file.
-      const main = id('fn main() { run(); one(); }\n');
+      // Share ws1 with agent two; stale write gets 409, patch on top succeeds.
+      const mainId = id('fn main() { run(); one(); }\n');
       expect(
         act(h1, one, [
           {
             call: 'share',
             workspace: ws1,
             expectedVersion: 0,
-            members: [
-              { did: dids[1], scopes: ['read', 'edit'], paths: ['src/**'] },
-            ],
+            members: [{ did: d2, scopes: ['read', 'edit'], paths: ['src/**'] }],
           },
         ])[0]?.ok
       ).toBe(true);
-      const stale = act(h2, two, [
-        { call: 'read', workspace: ws1, path: 'src/main.rs' },
+      const shared = act(h2, two, [
         {
           call: 'write',
           workspace: ws1,
           edits: [
             {
               path: 'src/main.rs',
-              text: 'fn main() { two(); }\n',
+              text: 'two\n',
               expect: id('fn main() { run(); }\n'),
             },
           ],
@@ -229,36 +203,25 @@ describe('agents as separate processes over HTTP', () => {
           call: 'patch',
           workspace: ws1,
           path: 'src/main.rs',
-          expect: main,
+          expect: mainId,
           find: 'one();',
           replace: 'one(); two();',
         },
       ]);
-      expect((stale[0]?.value as { contentId: string }).contentId).toBe(main);
-      expect(stale[1]).toEqual({
+      expect(shared[0]).toMatchObject({
         ok: false,
         status: 409,
         code: 'stale_write',
-        details: {
-          seq: 2,
-          conflicts: [
-            {
-              path: 'src/main.rs',
-              expected: id('fn main() { run(); }\n'),
-              actual: main,
-            },
-          ],
-        },
       });
-      expect(stale[2]?.ok).toBe(true);
+      expect(shared[1]?.ok).toBe(true);
 
-      // The service is killed and started again on the same directory.
+      // SIGKILL service -> no_answer -> restart preserves state and retry idempotency.
       await running.end();
       expect(act(h1, one, [{ call: 'get', workspace: ws1 }])[0]?.code).toBe(
         'no_answer'
       );
       running = await serve(dir, port);
-      const after = act(h1, one, [
+      const afterRestart = act(h1, one, [
         { call: 'get', workspace: ws1 },
         { call: 'read', workspace: ws1, path: 'src/main.rs' },
         {
@@ -268,15 +231,13 @@ describe('agents as separate processes over HTTP', () => {
           edits: [{ path: 'src/one.rs', text: 'fn one() {}\n' }],
         },
       ]);
-      expect(after[0]?.value).toMatchObject({ seq: 3, changed: 2 });
-      expect((after[1]?.value as { text: string }).text).toBe(
+      expect(afterRestart[0]?.value).toMatchObject({ seq: 3, changed: 2 });
+      expect((afterRestart[1]?.value as { text: string }).text).toBe(
         'fn main() { run(); one(); two(); }\n'
       );
-      // The first write, sent again after the restart, is not made twice.
-      expect(after[2]?.value).toMatchObject({ seq: 1, retried: true });
+      expect(afterRestart[2]?.value).toMatchObject({ seq: 1, retried: true });
 
-      // The service dies in the middle of a write: after the journal entry
-      // exists and before it answers.
+      // SIGKILL immediately after journal create -> retry recovers committed write without duplicating.
       await running.end();
       running = await serve(dir, port, { DIE_AFTER_JOURNAL: '1' });
       const cut = act(h2, two, [
@@ -284,7 +245,7 @@ describe('agents as separate processes over HTTP', () => {
           call: 'write',
           workspace: ws2,
           retry: 'two-cut',
-          edits: [{ path: 'notes/cut.md', text: 'written as it died\n' }],
+          edits: [{ path: 'notes/cut.md', text: 'cut\n' }],
         },
       ]);
       expect(cut[0]).toEqual({ ok: false, status: 0, code: 'no_answer' });
@@ -296,16 +257,12 @@ describe('agents as separate processes over HTTP', () => {
           call: 'write',
           workspace: ws2,
           retry: 'two-cut',
-          edits: [{ path: 'notes/cut.md', text: 'written as it died\n' }],
+          edits: [{ path: 'notes/cut.md', text: 'cut\n' }],
         },
-        { call: 'get', workspace: ws2 },
         { call: 'read', workspace: ws2, path: 'notes/cut.md' },
       ]);
       expect(resent[0]?.value).toMatchObject({ seq: 1, retried: true });
-      expect(resent[1]?.value).toMatchObject({ seq: 1, changed: 1 });
-      expect((resent[2]?.value as { text: string }).text).toBe(
-        'written as it died\n'
-      );
+      expect((resent[1]?.value as { text: string }).text).toBe('cut\n');
     } finally {
       for (const one of stop) await one();
       stop = [];

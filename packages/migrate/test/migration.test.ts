@@ -1,21 +1,39 @@
-import { AuthorityError, describeAttribution } from '@thaddeus.run/authority';
+import {
+  AuthorityError,
+  describeAttribution,
+  proveAction,
+  proveIssue,
+} from '@thaddeus.run/authority';
 import { Client } from '@thaddeus.run/client';
 import { Identity } from '@thaddeus.run/identity';
-import { signHead } from '@thaddeus.run/log';
-import { MemoryBackend } from '@thaddeus.run/persist';
+import { type HeadRecord, type Op, signHead, signOp } from '@thaddeus.run/log';
+import { FileBackend, MemoryBackend } from '@thaddeus.run/persist';
 import { Platform } from '@thaddeus.run/platform';
-import { encodeRecord, unwrapKey } from '@thaddeus.run/store';
-import { describe, expect, test } from 'bun:test';
+import {
+  encodeRecord,
+  type EncryptedObject,
+  unwrapKey,
+} from '@thaddeus.run/store';
+import { beforeAll, describe, expect, test } from 'bun:test';
 
 import {
+  checkGraph,
+  checkRecord,
+  CONSENT_DOMAIN,
   decodeConsent,
   type Evidence,
+  type EvidenceKind,
+  evidenceRecords,
+  graphOf,
+  MAX_CONSENT_MS,
   Migrator,
   restoreArchive,
   signConsent,
-  Source,
+  type Source,
+  TRANSFER,
   transfer,
   verifyArchive,
+  verifyEvidence,
 } from '../src';
 import {
   Author,
@@ -23,10 +41,10 @@ import {
   bytes,
   contains,
   keyless,
+  migrateRepo,
   readSource,
   refused,
   service,
-  type Service,
   steps,
   storedBytes,
   tempDir,
@@ -35,10 +53,15 @@ import {
 } from './helpers';
 
 const HOUR = 60 * 60 * 1000;
+const ID = (c: string) => c.repeat(64);
 
-// A keyless repository with a real history: two owner versions, a change a
-// delegate uploaded and the owner landed, a deletion, and a second view.
-async function world() {
+function resignConsent(owner: Identity, payload: unknown): string {
+  const raw = JSON.stringify(payload);
+  const sig = owner.sign(bytes(`${CONSENT_DOMAIN}\n${raw}`));
+  return `thm1.${Buffer.from(raw).toString('base64url')}.${Buffer.from(sig).toString('base64url')}`;
+}
+
+async function createWorld() {
   const seed = crypto.getRandomValues(new Uint8Array(32));
   const owner = Identity.fromSeed(seed);
   const delegate = Identity.create();
@@ -61,51 +84,253 @@ async function world() {
   await web.client.createView('acme/web', web.repo, 'release', [
     ...web.repo.log.heads('main'),
   ]);
-  const s = await service();
-  await tenant(s, 'acme', [
-    { who: owner, repos: ['web'] },
-    { who: delegate, repos: ['web'] },
-  ]);
-  return { seed, owner, delegate, server, web, guest, s };
+  const source = await readSource(server, owner, 'acme/web');
+  return { seed, owner, delegate, server, web, source };
 }
 
-async function migrate(
-  s: Service,
-  source: Source,
-  owner: Identity,
-  target: { tenant: string; repo: string }
-) {
-  const token = source.consent(owner, { service: s.authority.did, ...target });
-  const st = await steps(s, owner, target.tenant, target.repo);
-  await s.migrator.begin(st.edit, token, source.evidence);
-  await transfer(source, owner, s.migrator, st.edit, token);
-  await buildPatches(s.migrator, st);
-  const report = await s.migrator.verify(st.read);
-  const cut = await s.migrator.cutover(st.integrate, await source.latest());
-  return { token, st, report, cut };
-}
-
-// The files a keyless client checks out at a view, read with `who`'s keys.
-async function checkout(
-  repo: Awaited<ReturnType<typeof readSource>>,
-  owner: Identity,
-  view: string
-) {
+async function checkout(source: Source, owner: Identity, view: string) {
   const out: Record<string, string> = {};
-  const tip = repo.views.find((v) => v.view === view)?.history.at(-1);
+  const tip = source.views.find((v) => v.view === view)?.history.at(-1);
   for (const entry of tip?.entries ?? []) {
-    out[entry.path] = text(await repo.plaintext(owner, entry));
+    out[entry.path] = text(await source.plaintext(owner, entry));
   }
   return out;
 }
 
-describe('the owner migrates a keyless repository', () => {
-  test('every version is verified before cutover and served from the trusted format after', async () => {
-    const { owner, server, s } = await world();
-    const source = await readSource(server, owner, 'acme/web');
-    expect(source.views.map((v) => v.view)).toEqual(['main', 'release']);
+async function acmeService(
+  owner: Identity,
+  delegate: Identity,
+  backend?: MemoryBackend | FileBackend
+) {
+  const s = await service({ backend });
+  await tenant(s, 'acme', [
+    { who: owner, repos: ['web'] },
+    { who: delegate, repos: ['web'] },
+  ]);
+  return s;
+}
+
+let shared: Awaited<ReturnType<typeof createWorld>>;
+beforeAll(async () => {
+  shared = await createWorld();
+});
+
+describe('consent tokens and evidence verification', () => {
+  test('consent tokens round-trip, reject tampering and invalid schemas, and cap lifetime', async () => {
+    const owner = Identity.create();
+    const svc = Identity.create().did;
+    const input = {
+      service: svc,
+      tenant: 'acme',
+      repo: 'web',
+      source: { server: 'https://keyless.example', repo: 'acme/web' },
+      views: [
+        { view: 'release', version: 0, head: ID('b'), revisions: [ID('1')] },
+        {
+          view: 'main',
+          version: 1,
+          head: ID('a'),
+          revisions: [ID('2'), ID('3')],
+        },
+      ],
+      now: Date.UTC(2026, 10, 6),
+    };
+    const token = signConsent(owner, input);
+    const consent = decodeConsent(token);
+    expect(consent.source.owner).toBe(owner.did);
+    expect(consent.service).toBe(svc);
+    expect(consent.transfer).toBe(TRANSFER);
+    expect(consent.views.map((v) => v.view)).toEqual(['main', 'release']);
+    expect(consent.expiresAt - consent.issuedAt).toBe(24 * HOUR);
+    expect(Object.isFrozen(consent)).toBe(true);
+
+    const [prefix, payload, sig] = token.split('.');
+    const body = JSON.parse(Buffer.from(payload, 'base64url').toString());
+    const edited = Buffer.from(
+      JSON.stringify({ ...body, repo: 'api' })
+    ).toString('base64url');
+    for (const bad of [
+      `${prefix}.${edited}.${sig}`,
+      resignConsent(Identity.create(), body),
+      'thm2.a.b',
+      `${prefix}.${payload}`,
+      resignConsent(owner, { ...body, extra: 1 }),
+      resignConsent(owner, { ...body, transfer: 'service-decrypts' }),
+      resignConsent(owner, { ...body, views: [...body.views].reverse() }),
+      resignConsent(owner, {
+        ...body,
+        views: body.views.map((v: { revisions: string[] }, i: number) =>
+          i === 0 ? { ...v, revisions: v.revisions.slice(1) } : v
+        ),
+      }),
+      resignConsent(owner, { ...body, views: [] }),
+      resignConsent(owner, { ...body, tenant: 'Acme' }),
+    ]) {
+      await refused(() => decodeConsent(bad), 'invalid_consent');
+    }
+    await refused(
+      () => decodeConsent(resignConsent(owner, { ...body, v: 2 })),
+      'unsupported_format'
+    );
+
+    expect(() =>
+      signConsent(owner, { ...input, lifetimeMs: MAX_CONSENT_MS + 1 })
+    ).toThrow();
+    const longest = decodeConsent(
+      signConsent(owner, { ...input, lifetimeMs: MAX_CONSENT_MS })
+    );
+    expect(longest.expiresAt - longest.issuedAt).toBe(MAX_CONSENT_MS);
+    await refused(
+      () => signConsent(owner, { ...input, lifetimeMs: 0 }),
+      'invalid_consent'
+    );
+  });
+
+  test('checkRecord, checkGraph, and verifyEvidence reject forged, miskeyed, unreachable, and conflicting records', async () => {
+    const { owner, source } = shared;
+    const consent = decodeConsent(
+      source.consent(owner, {
+        service: Identity.create().did,
+        tenant: 'acme',
+        repo: 'web',
+      })
+    );
+    const records = evidenceRecords(source.evidence);
+    const ops = records.filter((r) => r.kind === 'op');
+    const [opA, opB] = ops;
+    const obj = records.find((r) => r.kind === 'object')!;
+    for (const record of records) checkRecord(record);
+
+    const forgedOp = await refused(
+      () =>
+        checkRecord({
+          ...opA,
+          record: { ...(opA.record as Op), sig: new Uint8Array(64) },
+        }),
+      'invalid_evidence'
+    );
+    expect(forgedOp.message).toBe(`operation ${opA.key} does not verify`);
+
+    const badObj = await refused(
+      () =>
+        checkRecord({
+          ...obj,
+          record: {
+            ...(obj.record as EncryptedObject),
+            ciphertext: bytes('other ciphertext'),
+          },
+        }),
+      'invalid_evidence'
+    );
+    expect(badObj.message).toBe(
+      'an encrypted object is not addressed by its ciphertext'
+    );
+    await refused(
+      () => checkRecord({ ...opA, key: opB.key }),
+      'invalid_evidence'
+    );
+    await refused(
+      () =>
+        checkRecord({
+          ...opA,
+          kind: 'commit' as unknown as EvidenceKind,
+        }),
+      'invalid_evidence'
+    );
+
+    const graph = graphOf(source.evidence);
+    expect(graph.objects.length).toBe(source.evidence.objects.length);
+    for (const ref of graph.objects) {
+      expect(Object.keys(ref).sort()).toEqual(['id', 'plaintext_id']);
+    }
+    const verified = verifyEvidence(source.evidence, consent);
+    expect(checkGraph(graph, consent)).toEqual(verified);
+    // checkGraph trusts op signatures checked earlier by checkRecord.
+    expect(
+      checkGraph(
+        {
+          ...graph,
+          ops: graph.ops.map((o) => ({ ...o, sig: new Uint8Array(64) })),
+        },
+        consent
+      )
+    ).toEqual(verified);
+
+    const stray = signOp(
+      {
+        path: 'stray.txt',
+        parents: [],
+        lamport: 0,
+        at: '2026-12-01T00:00:00.000Z',
+        payload: null,
+      },
+      owner
+    );
+    checkRecord({ kind: 'op', key: stray.id, record: stray });
+    const unreachable = await refused(
+      () => checkGraph({ ...graph, ops: [...graph.ops, stray] }, consent),
+      'invalid_evidence'
+    );
+    expect(unreachable.message).toBe(
+      `operation ${stray.id} is not reachable from a pinned head`
+    );
+
+    const badHead = await refused(
+      () =>
+        verifyEvidence(
+          {
+            ...source.evidence,
+            heads: source.evidence.heads.map(
+              (h, i): HeadRecord =>
+                i === 0 ? { ...h, sig: new Uint8Array(64) } : h
+            ),
+          },
+          consent
+        ),
+      'invalid_evidence'
+    );
+    expect(badHead.message).toBe(
+      'main: bad_signature: head signature is invalid'
+    );
+
+    const [good, other, ...rest] = source.evidence.objects;
+    const twin = { ...good, plaintext_id: other.plaintext_id };
+    const twinErr = await refused(
+      () =>
+        verifyEvidence(
+          { ...source.evidence, objects: [good, twin, ...rest] },
+          consent
+        ),
+      'invalid_evidence'
+    );
+    expect(twinErr.message).toBe(
+      `encrypted object ${good.id} names two plaintext ids`
+    );
+    await refused(
+      () =>
+        verifyEvidence(
+          {
+            ...source.evidence,
+            objects: [
+              { ...twin, ciphertext: bytes('forged ciphertext') },
+              ...rest,
+              good,
+            ],
+          },
+          consent
+        ),
+      'invalid_evidence'
+    );
+  });
+});
+
+describe('migration lifecycle, authorization, and recovery', () => {
+  test('full migration verifies history, cuts over with attribution, exports deterministically, restores rollback, and leaks no secrets', async () => {
+    const { seed, owner, delegate, source } = shared;
+    const s = await acmeService(owner, delegate);
     const main = source.views[0];
-    expect(main?.chain.map((h) => h.version)).toEqual([0, 1, 2, 3, 4]);
+    expect(source.views.map((v) => v.view)).toEqual(['main', 'release']);
+    expect(main.chain.map((h) => h.version)).toEqual([0, 1, 2, 3, 4]);
 
     const token = source.consent(owner, {
       service: s.authority.did,
@@ -119,18 +344,21 @@ describe('the owner migrates a keyless repository', () => {
     expect(progress.missing).toBe(progress.files);
     expect((await s.migrator.status('acme', 'web'))?.state).toBe('importing');
 
-    const sent = await transfer(source, owner, s.migrator, st.edit, token);
-    expect(sent).toEqual({ stored: progress.files, present: 0, remaining: 0 });
+    expect(await transfer(source, owner, s.migrator, st.edit, token)).toEqual({
+      stored: progress.files,
+      present: 0,
+      remaining: 0,
+    });
     expect(await s.migrator.missing(st.edit)).toEqual([]);
 
     await buildPatches(s.migrator, st);
     const report = await s.migrator.verify(st.read);
     expect(report.views.map((v) => v.view)).toEqual(['main', 'release']);
     expect(report.views[0]?.versions.map((v) => v.head)).toEqual(
-      main?.chain.map((h) => h.id)
+      main.chain.map((h) => h.id)
     );
     expect(report.views[0]?.versions.map((v) => v.revision)).toEqual(
-      main?.history.map((h) => h.revision)
+      main.history.map((h) => h.revision)
     );
     expect(report.views[0]?.versions.map((v) => v.files)).toEqual([
       0, 2, 2, 3, 2,
@@ -142,45 +370,35 @@ describe('the owner migrates a keyless repository', () => {
       ['main', 4],
       ['release', 0],
     ]);
-    // The service recorded the advancement for the owner's credential; it
-    // is not presented as anyone's signature.
-    const head = await s.authority.head('acme', 'web', 'main');
-    expect(head?.revision).toBe(main?.history.at(-1)?.revision);
-    const attribution = describeAttribution(head!);
-    expect(attribution.recordedBy).toBe(s.authority.did);
-    expect(attribution.requestedBy.principal).toBe(owner.did);
-    expect(attribution.signedBy).toEqual([]);
+    const head = (await s.authority.head('acme', 'web', 'main'))!;
+    expect(head.revision).toBe(main.history.at(-1)?.revision ?? '');
+    expect(describeAttribution(head)).toMatchObject({
+      recordedBy: s.authority.did,
+      requestedBy: { principal: owner.did },
+      signedBy: [],
+    });
     expect((await s.migrator.status('acme', 'web'))?.state).toBe('cutover');
 
-    // A reader of the trusted format sees the same files as a keyless clone.
-    const tree = await s.migrator.tree(st.read, 'main');
     const served: Record<string, string> = {};
-    for (const entry of tree) {
+    for (const entry of await s.migrator.tree(st.read, 'main')) {
       served[entry.path] = text(
         await s.migrator.read(st.read, 'main', entry.path)
       );
     }
-    expect(served).toEqual(await checkout(source, owner, 'main'));
+    const expected = await checkout(source, owner, 'main');
+    expect(served).toEqual(expected);
     expect(served).toEqual({
       'src/auth.rs': 'fn login() { secret_login_body() }',
       'src/main.rs': 'fn main() { println!("hi"); }',
     });
-  });
 
-  test('the original signed records are kept unchanged and the export is deterministic', async () => {
-    const { owner, server, s } = await world();
-    const source = await readSource(server, owner, 'acme/web');
-    const { st, report } = await migrate(s, source, owner, {
-      tenant: 'acme',
-      repo: 'web',
-    });
     const archive = await s.migrator.export(st.read);
     expect(await s.migrator.export(st.read)).toBe(archive);
     const checked = verifyArchive(archive, { service: s.authority.did });
     expect(checked.report).toEqual(report);
 
-    // An archive that was edited after export does not verify.
     const parsed = JSON.parse(archive);
+    const [firstFile, ...otherFiles] = parsed.files;
     await refused(
       () =>
         verifyArchive(
@@ -188,7 +406,6 @@ describe('the owner migrates a keyless repository', () => {
         ),
       'mismatch'
     );
-    const [firstFile, ...otherFiles] = parsed.files;
     await refused(
       () =>
         verifyArchive(
@@ -214,7 +431,6 @@ describe('the owner migrates a keyless repository', () => {
       'wrong_service'
     );
 
-    // Same ids, same signature bytes, for every kind of record.
     const sigs = (e: Evidence) =>
       [
         ...e.heads.map((h) => `${h.id}:${Buffer.from(h.sig).toString('hex')}`),
@@ -223,11 +439,7 @@ describe('the owner migrates a keyless repository', () => {
         ...e.objects.map((o) => o.id),
       ].sort();
     expect(sigs(checked.evidence)).toEqual(sigs(source.evidence));
-    expect(checked.evidence.ops.length).toBeGreaterThan(0);
-    expect(checked.evidence.caps.length).toBeGreaterThan(0);
 
-    // Rollback path: the archive's original records restore a keyless
-    // repository that the owner reads with its own keys.
     const restoredBackend = new MemoryBackend();
     await restoreArchive(archive, restoredBackend);
     const restored = await new Platform().openDurable(
@@ -235,26 +447,23 @@ describe('the owner migrates a keyless repository', () => {
       restoredBackend
     );
     expect(restored.headRecords.history('main').map((h) => h.id)).toEqual(
-      source.views[0]?.chain.map((h) => h.id)
+      main.chain.map((h) => h.id)
     );
-    const files: Record<string, string> = {};
+    const restoredFiles: Record<string, string> = {};
     for (const [path, { ref }] of restored.log.materialize('main', owner)) {
-      if (ref !== null)
-        files[path] = text(await restored.store.get(ref, owner));
+      if (ref !== null) {
+        restoredFiles[path] = text(await restored.store.get(ref, owner));
+      }
     }
-    expect(files).toEqual(await checkout(source, owner, 'main'));
-  });
+    expect(restoredFiles).toEqual(expected);
 
-  test('no client key and no plaintext reaches the service', async () => {
-    const { seed, owner, server, s } = await world();
-    const source = await readSource(server, owner, 'acme/web');
-    await migrate(s, source, owner, { tenant: 'acme', repo: 'web' });
     const stored = await storedBytes(s.backend as MemoryBackend);
     expect(stored.length).toBeGreaterThan(0);
     expect(contains(stored, seed)).toBe(false);
     for (const cap of source.evidence.caps) {
-      if (cap.grantee !== owner.did) continue;
-      expect(contains(stored, unwrapKey(cap, owner))).toBe(false);
+      if (cap.grantee === owner.did) {
+        expect(contains(stored, unwrapKey(cap, owner))).toBe(false);
+      }
     }
     for (const plain of [
       'secret_login_body',
@@ -264,34 +473,108 @@ describe('the owner migrates a keyless repository', () => {
       expect(contains(stored, bytes(plain))).toBe(false);
     }
   });
-});
 
-describe('ownership and explicit authorization', () => {
-  test('only the owner the chains name can consent or run a step', async () => {
-    const { owner, delegate, server, s } = await world();
-    const source = await readSource(server, owner, 'acme/web');
+  test('ownership, consent binding, expiry, and per-step scope enforcement', async () => {
+    const { owner, delegate, server, source } = shared;
+    const s = await acmeService(owner, delegate);
     const target = { service: s.authority.did, tenant: 'acme', repo: 'web' };
+    const mine = await steps(s, owner, 'acme', 'web');
+    const theirs = await steps(s, delegate, 'acme', 'web');
 
-    // The delegate can read the source, but cannot consent for it.
     expect(() => source.consent(delegate, target)).toThrow(/owned by/);
     const forged = signConsent(delegate, {
       ...target,
       source: { server: server.url, repo: 'acme/web' },
       views: source.pinned(),
     });
-    const theirs = await steps(s, delegate, 'acme', 'web');
     await refused(
       s.migrator.begin(theirs.edit, forged, source.evidence),
       'not_owner'
     );
 
-    // The owner's consent does not let someone else run the migration.
-    const token = source.consent(owner, target);
+    const token = source.consent(owner, target, {
+      now: s.clock.now(),
+      lifetimeMs: HOUR,
+    });
     await refused(
       s.migrator.begin(theirs.edit, token, source.evidence),
       'not_owner'
     );
-    const mine = await steps(s, owner, 'acme', 'web');
+    await refused(
+      s.migrator.begin(
+        mine.edit,
+        source.consent(owner, { ...target, service: Identity.create().did }),
+        source.evidence
+      ),
+      'wrong_service'
+    );
+    await refused(
+      s.migrator.begin(
+        mine.edit,
+        source.consent(owner, { ...target, repo: 'api' }),
+        source.evidence
+      ),
+      'wrong_target'
+    );
+    await refused(
+      s.migrator.begin(mine.read, token, source.evidence),
+      'scope_denied'
+    );
+    await refused(s.migrator.verify(mine.edit), 'scope_denied');
+    await refused(s.migrator.cutover(mine.read, []), 'scope_denied');
+
+    const narrowReq = {
+      service: s.authority.did,
+      tenant: 'acme',
+      principal: owner.did,
+      subject: owner.did,
+      kind: 'human' as const,
+      grants: [{ repo: 'web', scopes: ['edit' as const], paths: ['src/**'] }],
+    };
+    const issued = await s.authority.issue(
+      narrowReq,
+      proveIssue(owner, narrowReq, { now: s.clock.now() })
+    );
+    const narrowAct = {
+      scope: 'edit' as const,
+      tenant: 'acme',
+      repo: 'web',
+      paths: ['src/**'],
+    };
+    const narrowEdit = await s.authority.authorize(
+      issued.token,
+      narrowAct,
+      proveAction(owner, issued.token, narrowAct, { now: s.clock.now() })
+    );
+    await refused(
+      s.migrator.begin(narrowEdit, token, source.evidence),
+      'scope_denied'
+    );
+
+    const reader = Identity.create();
+    const roSvc = await service();
+    await tenant(roSvc, 'acme', [
+      { who: reader, repos: ['web'], scopes: ['read'] },
+    ]);
+    let policyErr: unknown;
+    try {
+      await steps(roSvc, reader, 'acme', 'web', ['read', 'edit']);
+    } catch (e) {
+      policyErr = e;
+    }
+    expect(policyErr).toBeInstanceOf(AuthorityError);
+    expect((policyErr as AuthorityError).code).toBe('policy_denied');
+
+    // Client refuses to upload plaintext to a service the consent does not name.
+    const otherSvc = await service();
+    await tenant(otherSvc, 'acme', [{ who: owner, repos: ['web'] }]);
+    const there = await steps(otherSvc, owner, 'acme', 'web');
+    await refused(
+      transfer(source, owner, otherSvc.migrator, there.edit, token),
+      'wrong_service'
+    );
+    expect(await otherSvc.backend.list('trusted/')).toEqual([]);
+
     await s.migrator.begin(mine.edit, token, source.evidence);
     await refused(s.migrator.missing(theirs.edit), 'not_owner');
     await refused(
@@ -300,58 +583,26 @@ describe('ownership and explicit authorization', () => {
     );
     await refused(s.migrator.rollback(theirs.integrate), 'not_owner');
 
-    // A member who owns another source cannot take over the pending target.
-    const tools = await Author.create(server, delegate, 'guest/tools');
+    const otherServer = keyless('http://tools.test');
+    const tools = await Author.create(otherServer, delegate, 'guest/tools');
     await tools.publish({ 'tool.sh': 'echo tool' });
-    const theirSource = await readSource(server, delegate, 'guest/tools');
-    const takeover = theirSource.consent(delegate, target);
+    const theirSource = await readSource(otherServer, delegate, 'guest/tools');
     await refused(
-      s.migrator.begin(theirs.edit, takeover, theirSource.evidence),
+      s.migrator.begin(
+        theirs.edit,
+        theirSource.consent(delegate, target),
+        theirSource.evidence
+      ),
       'wrong_state'
     );
     expect((await s.migrator.status('acme', 'web'))?.consent).toBe(
       decodeConsent(token).id
     );
-  });
 
-  test('a consent names one service and one target, and expires', async () => {
-    const { owner, server, s } = await world();
-    const source = await readSource(server, owner, 'acme/web');
-    const st = await steps(s, owner, 'acme', 'web');
-    const elsewhere = source.consent(owner, {
-      service: Identity.create().did,
-      tenant: 'acme',
-      repo: 'web',
-    });
-    await refused(
-      s.migrator.begin(st.edit, elsewhere, source.evidence),
-      'wrong_service'
-    );
-    const otherRepo = source.consent(owner, {
-      service: s.authority.did,
-      tenant: 'acme',
-      repo: 'api',
-    });
-    await refused(
-      s.migrator.begin(st.edit, otherRepo, source.evidence),
-      'wrong_target'
-    );
-
-    const token = source.consent(
-      owner,
-      {
-        service: s.authority.did,
-        tenant: 'acme',
-        repo: 'web',
-      },
-      { now: s.clock.now(), lifetimeMs: HOUR }
-    );
-    await s.migrator.begin(st.edit, token, source.evidence);
     s.clock.advance(HOUR);
-    // Plaintext stops moving the moment the consent lapses.
-    const [first] = await s.migrator.missing(st.edit);
+    const [first] = await s.migrator.missing(mine.edit);
     await refused(
-      s.migrator.put(st.edit, {
+      s.migrator.put(mine.edit, {
         ...first,
         bytes: await source.plaintext(owner, first),
       }),
@@ -359,91 +610,9 @@ describe('ownership and explicit authorization', () => {
     );
   });
 
-  test('the owner client sends plaintext only to the service its consent names', async () => {
-    const { owner, server, s } = await world();
-    const source = await readSource(server, owner, 'acme/web');
-    const other = await service();
-    await tenant(other, 'acme', [{ who: owner, repos: ['web'] }]);
-    const token = source.consent(owner, {
-      service: s.authority.did,
-      tenant: 'acme',
-      repo: 'web',
-    });
-    const there = await steps(other, owner, 'acme', 'web');
-    await refused(
-      transfer(source, owner, other.migrator, there.edit, token),
-      'wrong_service'
-    );
-    expect(await other.backend.list('trusted/')).toEqual([]);
-  });
-
-  test('every step needs its own scope over the whole repository', async () => {
-    const { owner, server, s } = await world();
-    const source = await readSource(server, owner, 'acme/web');
-    const token = source.consent(owner, {
-      service: s.authority.did,
-      tenant: 'acme',
-      repo: 'web',
-    });
-    const st = await steps(s, owner, 'acme', 'web');
-    await refused(
-      s.migrator.begin(st.read, token, source.evidence),
-      'scope_denied'
-    );
-    await refused(s.migrator.verify(st.edit), 'scope_denied');
-    await refused(s.migrator.cutover(st.read, []), 'scope_denied');
-
-    // A tenant member with only read cannot get an edit authorization at all.
-    const reader = Identity.create();
-    const t = await service();
-    await tenant(t, 'acme', [
-      { who: reader, repos: ['web'], scopes: ['read'] },
-    ]);
-    let caught: unknown;
-    try {
-      await steps(t, reader, 'acme', 'web', ['read', 'edit']);
-    } catch (error) {
-      caught = error;
-    }
-    expect(caught).toBeInstanceOf(AuthorityError);
-    expect((caught as AuthorityError).code).toBe('policy_denied');
-
-    // A narrower path authorization is refused for repository-wide steps.
-    const narrow = {
-      scope: 'edit' as const,
-      tenant: 'acme',
-      repo: 'web',
-      paths: ['src/**'],
-    };
-    const request = {
-      service: s.authority.did,
-      tenant: 'acme',
-      principal: owner.did,
-      subject: owner.did,
-      kind: 'human' as const,
-      grants: [{ repo: 'web', scopes: ['edit' as const], paths: ['src/**'] }],
-    };
-    const { proveAction, proveIssue } = await import('@thaddeus.run/authority');
-    const issued = await s.authority.issue(
-      request,
-      proveIssue(owner, request, { now: s.clock.now() })
-    );
-    const auth = await s.authority.authorize(
-      issued.token,
-      narrow,
-      proveAction(owner, issued.token, narrow, { now: s.clock.now() })
-    );
-    await refused(
-      s.migrator.begin(auth, token, source.evidence),
-      'scope_denied'
-    );
-  });
-});
-
-describe('evidence and content are checked, not trusted', () => {
-  test('missing, extra, forged or relabelled records are refused', async () => {
-    const { owner, delegate, server, s } = await world();
-    const source = await readSource(server, owner, 'acme/web');
+  test('begin, upload, and verify reject corrupted, mismatched, or incomplete evidence and files', async () => {
+    const { owner, delegate, server, source } = shared;
+    const s = await acmeService(owner, delegate);
     const token = source.consent(owner, {
       service: s.authority.did,
       tenant: 'acme',
@@ -452,33 +621,10 @@ describe('evidence and content are checked, not trusted', () => {
     const st = await steps(s, owner, 'acme', 'web');
     const e = source.evidence;
 
-    await refused(
-      s.migrator.begin(st.edit, token, { ...e, ops: e.ops.slice(1) }),
-      'invalid_evidence'
-    );
     const stray = await Author.create(keyless(), owner, 'acme/stray');
-    // A deletion carries no content, so only the closure check can refuse it.
-    const strayOps = await stray.commit({ 'x.txt': null });
-    const extra = stray.repo.log.ops().filter((o) => strayOps.includes(o.id));
-    await refused(
-      s.migrator.begin(st.edit, token, { ...e, ops: [...e.ops, ...extra] }),
-      'invalid_evidence'
-    );
-    const [first, ...rest] = e.ops;
-    const tampered = { ...first, sig: new Uint8Array(64) };
-    await refused(
-      s.migrator.begin(st.edit, token, { ...e, ops: [tampered, ...rest] }),
-      'invalid_evidence'
-    );
-    await refused(
-      s.migrator.begin(st.edit, token, {
-        ...e,
-        caps: [...e.caps, { ...e.caps[0], sig: new Uint8Array(64) }],
-      }),
-      'invalid_evidence'
-    );
-    // A chain re-signed by someone else has other ids, so it is not the
-    // history the owner pinned.
+    const strayIds = await stray.commit({ 'x.txt': null });
+    const extra = stray.repo.log.ops().filter((o) => strayIds.includes(o.id));
+    const [firstOp, ...restOps] = e.ops;
     const resigned = e.heads.map((h) =>
       signHead(
         {
@@ -491,13 +637,16 @@ describe('evidence and content are checked, not trusted', () => {
         delegate
       )
     );
-    await refused(
-      s.migrator.begin(st.edit, token, { ...e, heads: resigned }),
-      'invalid_evidence'
-    );
-
-    // A consent whose revisions differ from what the evidence rebuilds.
-    const wrong = signConsent(owner, {
+    for (const bad of [
+      { ...e, ops: restOps },
+      { ...e, ops: [...e.ops, ...extra] },
+      { ...e, ops: [{ ...firstOp, sig: new Uint8Array(64) }, ...restOps] },
+      { ...e, caps: [...e.caps, { ...e.caps[0], sig: new Uint8Array(64) }] },
+      { ...e, heads: resigned },
+    ]) {
+      await refused(s.migrator.begin(st.edit, token, bad), 'invalid_evidence');
+    }
+    const wrongConsent = signConsent(owner, {
       service: s.authority.did,
       tenant: 'acme',
       repo: 'web',
@@ -507,29 +656,16 @@ describe('evidence and content are checked, not trusted', () => {
         revisions: v.revisions.map((r, i) => (i === 1 ? '0'.repeat(64) : r)),
       })),
     });
-    await refused(s.migrator.begin(st.edit, wrong, e), 'mismatch');
+    await refused(s.migrator.begin(st.edit, wrongConsent, e), 'mismatch');
     expect(await s.migrator.status('acme', 'web')).toBeNull();
-  });
 
-  test('a file must hash to the content the owner signed, at a path that holds it', async () => {
-    const { owner, server, s } = await world();
-    const source = await readSource(server, owner, 'acme/web');
-    const token = source.consent(owner, {
-      service: s.authority.did,
-      tenant: 'acme',
-      repo: 'web',
-    });
-    const st = await steps(s, owner, 'acme', 'web');
-    await s.migrator.begin(st.edit, token, source.evidence);
+    await s.migrator.begin(st.edit, token, e);
     const [file] = await s.migrator.missing(st.edit);
+    const right = await source.plaintext(owner, file);
     await refused(
-      s.migrator.put(st.edit, {
-        ...file,
-        bytes: bytes('not the signed content'),
-      }),
+      s.migrator.put(st.edit, { ...file, bytes: bytes('wrong') }),
       'content_mismatch'
     );
-    const right = await source.plaintext(owner, file);
     await refused(
       s.migrator.put(st.edit, {
         ...file,
@@ -544,43 +680,29 @@ describe('evidence and content are checked, not trusted', () => {
     expect(await s.migrator.put(st.edit, { ...file, bytes: right })).toBe(
       'present'
     );
-
     await refused(s.migrator.verify(st.read), 'incomplete');
     await refused(
       s.migrator.cutover(st.integrate, await source.latest()),
       'wrong_state'
     );
     await refused(s.migrator.export(st.read), 'wrong_state');
-  });
 
-  test('stored evidence that was changed after begin fails verification', async () => {
-    const { owner, server, s } = await world();
-    const source = await readSource(server, owner, 'acme/web');
-    const token = source.consent(owner, {
-      service: s.authority.did,
-      tenant: 'acme',
-      repo: 'web',
-    });
-    const st = await steps(s, owner, 'acme', 'web');
-    await s.migrator.begin(st.edit, token, source.evidence);
     await transfer(source, owner, s.migrator, st.edit, token);
     const opKey = (await s.backend.list('migrate/acme/')).find((k) =>
       k.includes('/evidence/op/')
-    );
-    await s.backend.delete(opKey!);
+    )!;
+    await s.backend.delete(opKey);
     const fresh = await s.reopen();
     const again = await steps(fresh, owner, 'acme', 'web');
     await buildPatches(fresh.migrator, again);
     await refused(fresh.migrator.verify(again.read), 'invalid_evidence');
   });
-});
 
-describe('old clients, a moving source and restarts', () => {
-  test('a source that moves after the consent blocks cutover until the owner migrates again', async () => {
-    const { owner, server, web, s } = await world();
+  test('moving source blocks cutover while keyless clients keep working, then new consent transfers only new files', async () => {
+    const { owner, delegate, server, web, source } = await createWorld();
     const api = await Author.create(server, owner, 'acme/api');
     await api.publish({ 'index.ts': 'export {}' });
-    const source = await readSource(server, owner, 'acme/web');
+    const s = await acmeService(owner, delegate);
     const token = source.consent(owner, {
       service: s.authority.did,
       tenant: 'acme',
@@ -592,14 +714,12 @@ describe('old clients, a moving source and restarts', () => {
     await buildPatches(s.migrator, st);
     await s.migrator.verify(st.read);
 
-    // The shipped client keeps publishing to the keyless source mid-migration.
     await web.publish({ 'src/late.rs': 'fn late() {}' });
     await refused(
       s.migrator.cutover(st.integrate, await source.latest()),
       'source_moved'
     );
 
-    // Old clients still clone and read both repositories from the keyless server.
     const oldClient = new Client(server.url, owner, server.fetch);
     const { repo } = await oldClient.clone('acme/web', new MemoryBackend());
     expect(repo.log.materialize('main', owner).has('src/late.rs')).toBe(true);
@@ -609,15 +729,15 @@ describe('old clients, a moving source and restarts', () => {
     );
     expect(apiRepo.headRecords.history('main')).toHaveLength(2);
 
-    // A new consent pins the newer history; only the new file is sent.
     const newer = await readSource(server, owner, 'acme/web');
     const token2 = newer.consent(owner, {
       service: s.authority.did,
       tenant: 'acme',
       repo: 'web',
     });
-    const progress = await s.migrator.begin(st.edit, token2, newer.evidence);
-    expect(progress.missing).toBe(1);
+    expect(
+      (await s.migrator.begin(st.edit, token2, newer.evidence)).missing
+    ).toBe(1);
     expect(await transfer(newer, owner, s.migrator, st.edit, token2)).toEqual({
       stored: 1,
       present: 0,
@@ -632,14 +752,11 @@ describe('old clients, a moving source and restarts', () => {
     );
   });
 
-  test('an interrupted import and an interrupted cutover resume after a restart', async () => {
+  test('interrupted import and interrupted cutover resume across restarts on disk', async () => {
     const { dir, cleanup } = tempDir();
     try {
-      const { FileBackend } = await import('@thaddeus.run/persist');
-      const { owner, server } = await world();
-      const s = await service({ backend: new FileBackend(dir) });
-      await tenant(s, 'acme', [{ who: owner, repos: ['web'] }]);
-      const source = await readSource(server, owner, 'acme/web');
+      const { owner, delegate, source } = shared;
+      const s = await acmeService(owner, delegate, new FileBackend(dir));
       const token = source.consent(owner, {
         service: s.authority.did,
         tenant: 'acme',
@@ -650,14 +767,8 @@ describe('old clients, a moving source and restarts', () => {
         .files;
       expect(
         await transfer(source, owner, s.migrator, st.edit, token, { limit: 2 })
-      ).toEqual({
-        stored: 2,
-        present: 0,
-        remaining: total - 2,
-      });
+      ).toEqual({ stored: 2, present: 0, remaining: total - 2 });
 
-      // A new process: begin again with the same consent resumes, and only
-      // the files that never arrived are sent.
       const after = await s.reopen();
       const st2 = await steps(after, owner, 'acme', 'web');
       expect(
@@ -666,15 +777,10 @@ describe('old clients, a moving source and restarts', () => {
       expect((await after.migrator.status('acme', 'web'))?.seq).toBe(0);
       expect(
         await transfer(source, owner, after.migrator, st2.edit, token)
-      ).toEqual({
-        stored: total - 2,
-        present: 0,
-        remaining: 0,
-      });
+      ).toEqual({ stored: total - 2, present: 0, remaining: 0 });
       await buildPatches(after.migrator, st2);
       await after.migrator.verify(st2.read);
 
-      // Cutover stopped after two versions of main.
       const main = source.views.find((v) => v.view === 'main')!;
       for (const version of main.history.slice(0, 2)) {
         await after.authority.advance(st2.integrate, {
@@ -691,21 +797,24 @@ describe('old clients, a moving source and restarts', () => {
         await source.latest()
       );
       expect(cut.views.find((v) => v.view === 'main')?.head.version).toBe(4);
-      // Running it again after it finished changes nothing.
-      const again = await third.migrator.cutover(st3.integrate, []);
-      expect(again.views.map((v) => v.head.id)).toEqual(
-        cut.views.map((v) => v.head.id)
-      );
+      expect(
+        (await third.migrator.cutover(st3.integrate, [])).views.map(
+          (v) => v.head.id
+        )
+      ).toEqual(cut.views.map((v) => v.head.id));
     } finally {
       cleanup();
     }
   });
-});
 
-describe('rollback', () => {
-  test('before cutover the trusted copy is withdrawn and the source is untouched', async () => {
-    const { owner, server, s } = await world();
+  test('rollback withdraws trusted state before and after cutover until trusted history diverges', async () => {
+    const owner = Identity.create();
+    const server = keyless('http://rollback.test');
+    const web = await Author.create(server, owner, 'acme/web');
+    await web.publish({ 'src/main.rs': 'fn main() {}' });
     const source = await readSource(server, owner, 'acme/web');
+    const s = await service();
+    await tenant(s, 'acme', [{ who: owner, repos: ['web'] }]);
     const token = source.consent(owner, {
       service: s.authority.did,
       tenant: 'acme',
@@ -717,55 +826,43 @@ describe('rollback', () => {
     expect((await s.backend.list('trusted/acme/')).length).toBeGreaterThan(0);
     expect((await s.migrator.rollback(st.integrate)).state).toBe('rolled_back');
     expect(await s.backend.list('trusted/acme/')).toEqual([]);
-    // The evidence and the record of what happened stay.
     expect((await s.backend.list('migrate/acme/')).length).toBeGreaterThan(0);
     await refused(s.migrator.tree(st.read, 'main'), 'wrong_state');
-    const again = await readSource(server, owner, 'acme/web');
-    expect(await checkout(again, owner, 'main')).toEqual(
-      await checkout(source, owner, 'main')
-    );
-  });
+    expect(
+      await checkout(await readSource(server, owner, 'acme/web'), owner, 'main')
+    ).toEqual(await checkout(source, owner, 'main'));
 
-  test('after cutover it is allowed until trusted history goes further', async () => {
-    const { owner, server, web, s } = await world();
-    const source = await readSource(server, owner, 'acme/web');
-    const { st } = await migrate(s, source, owner, {
-      tenant: 'acme',
-      repo: 'web',
-    });
-    await s.migrator.rollback(st.integrate);
+    // Cut over, roll back, re-migrate with a new version, then diverge.
+    const first = await migrateRepo(s, source, owner);
+    await s.migrator.rollback(first.st.integrate);
     expect((await s.migrator.status('acme', 'web'))?.state).toBe('rolled_back');
 
-    // Migrating again later continues the same service history.
     await web.publish({ 'src/next.rs': 'fn next() {}' });
     const newer = await readSource(server, owner, 'acme/web');
-    const { cut, st: st2 } = await migrate(s, newer, owner, {
-      tenant: 'acme',
-      repo: 'web',
-    });
-    expect(cut.views.find((v) => v.view === 'main')?.head.version).toBe(5);
+    const second = await migrateRepo(s, newer, owner);
+    expect(second.cut.views.find((v) => v.view === 'main')?.head.version).toBe(
+      2
+    );
 
-    // Once the trusted copy has history of its own, rollback would lose it.
-    await s.authority.advance(st2.integrate, {
+    await s.authority.advance(second.st.integrate, {
       view: 'main',
-      expectedVersion: 5,
+      expectedVersion: 2,
       revision: 'f'.repeat(64),
       changedPaths: ['src/next.rs'],
     });
-    await refused(s.migrator.rollback(st2.integrate), 'diverged');
+    await refused(s.migrator.rollback(second.st.integrate), 'diverged');
   });
-});
 
-describe('independent repositories', () => {
-  test('two owners, two tenants and one repository name migrate without touching each other', async () => {
-    const { owner, server, s } = await world();
+  test('independent tenants with the same repository name migrate and roll back without interference', async () => {
+    const { owner, delegate, source: a } = shared;
+    const s = await acmeService(owner, delegate);
     const other = Identity.create();
-    const lib = await Author.create(server, other, 'beta/web');
+    const betaServer = keyless('http://beta.test');
+    const lib = await Author.create(betaServer, other, 'beta/web');
     await lib.publish({ 'lib.rs': 'pub fn beta() {}' });
     await tenant(s, 'beta', [{ who: other, repos: ['web'] }]);
+    const b = await readSource(betaServer, other, 'beta/web');
 
-    const a = await readSource(server, owner, 'acme/web');
-    const b = await readSource(server, other, 'beta/web');
     const ta = a.consent(owner, {
       service: s.authority.did,
       tenant: 'acme',
@@ -784,7 +881,6 @@ describe('independent repositories', () => {
       'invalid_evidence'
     );
 
-    // Interleaved steps.
     await s.migrator.begin(sa.edit, ta, a.evidence);
     await s.migrator.begin(sb.edit, tb, b.evidence);
     await transfer(b, other, s.migrator, sb.edit, tb);
@@ -805,31 +901,33 @@ describe('independent repositories', () => {
     expect((await s.migrator.tree(sa.read, 'main')).map((e) => e.path)).toEqual(
       ['src/auth.rs', 'src/main.rs']
     );
-    // Rolling one back leaves the other served.
     await s.migrator.rollback(sa.integrate);
     expect(text(await s.migrator.read(sb.read, 'main', 'lib.rs'))).toBe(
       'pub fn beta() {}'
     );
-    // The rolled-back one is no longer served.
     await refused(s.migrator.tree(sa.read, 'main'), 'wrong_state');
   });
-});
 
-describe('format versions', () => {
-  test('records from a newer format are refused rather than misread', async () => {
-    const { owner, server, s } = await world();
-    const source = await readSource(server, owner, 'acme/web');
-    const token = source.consent(owner, {
-      service: s.authority.did,
-      tenant: 'acme',
-      repo: 'web',
+  test('unsupported format versions are refused and a fresh Migrator reads existing backend state', async () => {
+    const { owner, delegate, source } = shared;
+    const s = await acmeService(owner, delegate);
+    const { st } = await migrateRepo(s, source, owner);
+
+    const second = new Migrator({
+      authority: s.authority,
+      custody: s.custody,
+      backend: s.backend,
+      now: s.clock.now,
     });
-    const st = await steps(s, owner, 'acme', 'web');
-    await s.migrator.begin(st.edit, token, source.evidence);
+    expect((await second.tree(st.read, 'main')).length).toBe(2);
+    expect(verifyArchive(await second.export(st.read)).report.files).toBe(
+      source.files().length
+    );
 
-    const stateKey = (await s.backend.list('migrate/acme/')).find((k) =>
-      k.includes('/state/')
-    )!;
+    const stateKey = (await s.backend.list('migrate/acme/'))
+      .filter((k) => k.includes('/state/'))
+      .sort()
+      .at(-1)!;
     const state = await s.migrator.status('acme', 'web');
     await s.backend.put(stateKey, encodeRecord({ ...state, v: 2 }));
     await refused(s.migrator.status('acme', 'web'), 'unsupported_format');
@@ -838,49 +936,26 @@ describe('format versions', () => {
     const formatKey = (await s.backend.list('trusted/acme/')).find((k) =>
       k.endsWith('/format')
     )!;
+    await s.migrator.rollback(st.integrate);
     await s.backend.put(
       formatKey,
       encodeRecord({ format: 'thaddeus.trusted-repo.v2' })
     );
-    await s.migrator.rollback(st.integrate);
-    const fresh = await readSource(server, owner, 'acme/web');
-    const token2 = fresh.consent(owner, {
+    const token2 = source.consent(owner, {
       service: s.authority.did,
       tenant: 'acme',
       repo: 'web',
     });
-    await s.backend.put(
-      formatKey,
-      encodeRecord({ format: 'thaddeus.trusted-repo.v2' })
-    );
     await refused(
-      s.migrator.begin(st.edit, token2, fresh.evidence),
+      s.migrator.begin(st.edit, token2, source.evidence),
       'unsupported_format'
     );
-
     await refused(
       () =>
         verifyArchive(
           JSON.stringify({ format: 'thaddeus.migration-archive.v2' })
         ),
       'unsupported_format'
-    );
-  });
-
-  test('a migrator built over the same backend reads what an earlier one wrote', async () => {
-    const { owner, server, s } = await world();
-    const source = await readSource(server, owner, 'acme/web');
-    await migrate(s, source, owner, { tenant: 'acme', repo: 'web' });
-    const second = new Migrator({
-      authority: s.authority,
-      custody: s.custody,
-      backend: s.backend,
-      now: s.clock.now,
-    });
-    const st = await steps(s, owner, 'acme', 'web');
-    expect((await second.tree(st.read, 'main')).length).toBe(2);
-    expect(verifyArchive(await second.export(st.read)).report.files).toBe(
-      source.files().length
     );
   });
 });

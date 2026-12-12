@@ -30,14 +30,6 @@ import {
 import { MemoryBackend } from '@thaddeus.run/persist';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 
-// A fake hub for `thaddeus hub` tests: the real Authority, KeyCustody and
-// Migrator over a MemoryBackend behind the same machine routes ThadHub
-// serves, so no ThadHub code enters this Apache-2.0 package. Its `fetch`
-// takes a Request, so it runs in-process as the CLI's injected fetch or
-// behind Bun.serve. As on ThadHub, an organization's tenant ID is not its
-// handle, so a CLI that names one where the other belongs fails here.
-
-/** The account email every link approves into. */
 export const EMAIL = 'alice@example.com';
 const ALL_SCOPES: Scope[] = ['edit', 'execute', 'integrate', 'read', 'review'];
 const STEPS: Record<string, Scope> = {
@@ -52,26 +44,16 @@ const STEPS: Record<string, Scope> = {
   rollback: 'integrate',
   status: 'read',
 };
-// The steps of thaddeus 0.1.12-alpha and older, which ThadHub answers with
-// 410.
-const RETIRED_STEPS = new Set(['begin', 'put']);
-const CLI_TOO_OLD =
-  'This hub needs a newer thaddeus to migrate: the latest nightly, or 0.1.13-alpha or newer. Update thaddeus and run the command again.';
-
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-// The wire bytes, written out again here rather than imported from
-// src/hub-client.ts, so a change on one side alone fails these tests.
-function hex(bytes: ArrayBuffer): string {
-  return [...new Uint8Array(bytes)]
+const hex = (bytes: ArrayBuffer): string =>
+  [...new Uint8Array(bytes)]
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
-}
 
-function fromBase64url(text: string): Uint8Array {
-  return new Uint8Array(Buffer.from(text, 'base64url'));
-}
+const fromBase64url = (text: string): Uint8Array =>
+  new Uint8Array(Buffer.from(text, 'base64url'));
 
 async function requestDigest(
   method: string,
@@ -110,30 +92,17 @@ class Refusal extends Error {
   }
 }
 
-// ThadHub's answer to a CLI that signs an organization's handle as its
-// tenant.
-function updateCli(): Refusal {
-  return new Refusal(
+const updateCli = (): Refusal =>
+  new Refusal(
     426,
     'update_cli',
     'this organization needs a newer thaddeus CLI; update the CLI and run the command again'
   );
-}
 
-function refuse(status: number, code: string, message: string): Response {
-  return Response.json({ error: code, message }, { status });
-}
+const refuse = (status: number, code: string, message: string): Response =>
+  Response.json({ error: code, message }, { status });
 
-/**
- * Reads a framed step body as ThadHub does: a 4-byte big-endian header
- * length, the header as a store record, then byte segments back to back.
- * `take` hands out the next segment and `end` refuses bytes left over.
- */
-function unframe(body: Uint8Array): {
-  header: unknown;
-  take(length: unknown): Uint8Array;
-  end(): void;
-} {
+function unframe(body: Uint8Array) {
   const malformed = (why: string): never => {
     throw new Refusal(400, 'malformed', `the body ${why}`);
   };
@@ -144,9 +113,9 @@ function unframe(body: Uint8Array): {
   const header = decodeRecord(body.subarray(4, offset));
   return {
     header,
-    take(length) {
+    take(length: unknown): Uint8Array {
       if (typeof length !== 'number' || !Number.isSafeInteger(length)) {
-        return malformed('lists a length that is not a whole number');
+        return malformed('lists a non-integer length');
       }
       if (offset + length > body.byteLength) malformed('ends inside a segment');
       const segment = body.subarray(offset, offset + length);
@@ -154,12 +123,11 @@ function unframe(body: Uint8Array): {
       return segment;
     },
     end() {
-      if (offset !== body.byteLength) malformed('has bytes after its end');
+      if (offset !== body.byteLength) malformed('has trailing bytes');
     },
   };
 }
 
-// An upload body: `{ path, contentId, length }` per file, then the bytes.
 function uploadFiles(body: Uint8Array): FileUpload[] {
   const { header, take, end } = unframe(body);
   const files = (
@@ -173,26 +141,14 @@ function uploadFiles(body: Uint8Array): FileUpload[] {
   return files;
 }
 
-// An evidence part: the records, each encrypted object's ciphertext
-// replaced by its length, then the ciphertexts. A part over
-// EVIDENCE_PART_BYTES must hold one record, and no part holds more than
-// EVIDENCE_PART_RECORDS, as ThadHub requires.
 function evidenceOf(body: Uint8Array): EvidenceRecord[] {
   const { header, take, end } = unframe(body);
   const entries = header as EvidenceRecord[];
   if (body.byteLength > EVIDENCE_PART_BYTES && entries.length !== 1) {
-    throw new Refusal(
-      413,
-      'too_large',
-      `an evidence part over ${EVIDENCE_PART_BYTES} bytes holds one record`
-    );
+    throw new Refusal(413, 'too_large', 'evidence part too large');
   }
   if (entries.length > EVIDENCE_PART_RECORDS) {
-    throw new Refusal(
-      413,
-      'too_large',
-      `an evidence part holds at most ${EVIDENCE_PART_RECORDS} records`
-    );
+    throw new Refusal(413, 'too_large', 'too many evidence records');
   }
   const records = entries.map((entry) => {
     if (entry.kind !== 'object') return entry;
@@ -206,18 +162,15 @@ function evidenceOf(body: Uint8Array): EvidenceRecord[] {
   return records;
 }
 
-// Trusted routes answer in store records: JSON that keeps byte arrays.
-function record(value: unknown): Response {
-  return new Response(new Uint8Array(encodeRecord(value ?? null)), {
+const record = (value: unknown): Response =>
+  new Response(new Uint8Array(encodeRecord(value ?? null)), {
     headers: { 'content-type': 'application/json' },
   });
-}
 
-/** A hub that speaks ThadHub's machine routes over a real trusted service. */
+/** In-process hub speaking ThadHub machine routes over real Authority/KeyCustody/Migrator. */
 export class FakeHub {
   readonly backend: MemoryBackend = new MemoryBackend();
   readonly signer: Identity = Identity.create();
-  // The web key that signs policy changes, as a ThadHub admin's would.
   readonly admin: Identity = Identity.create();
   readonly rootBytes: Uint8Array = crypto.getRandomValues(new Uint8Array(32));
   authority!: Authority;
@@ -227,45 +180,24 @@ export class FakeHub {
   readonly prepared: { org: string; repo: string; source: unknown }[] = [];
   userCode = 'BCDF-GHJK';
   deviceCode: string = 'd'.repeat(40);
-  // How many polls answer authorization_pending before the user approves.
   pendingPolls = 1;
   expiresIn = 600;
   interval = 2;
   polls = 0;
   requests = 0;
-  // Every migration step asked for, in order.
   readonly steps: string[] = [];
-  // Files received in upload batches.
   uploaded = 0;
-  // How many records each evidence request carried, in order.
   readonly evidenceRecords: number[] = [];
-  // The most files one answer to missing lists; ThadHub's is MISSING_LIMIT.
   missingLimit: number = MISSING_LIMIT;
-  // The most pairs one patches slice builds and files one verify slice
-  // checks, below the migrator's own caps, so a test can stop a step
-  // between slices.
   patchLimit: number = Number.POSITIVE_INFINITY;
   verifyLimit: number = Number.POSITIVE_INFINITY;
-  // After `after` requests to `step`, every request to it fails as if the
-  // hub went away.
   dieAt: { step: string; after: number } | undefined;
-  // A step the hub carries out and whose answer is then lost, as when the
-  // connection drops after the hub acted.
   loseAnswerTo: string | undefined;
-  // When set, prepare and issue answer 426 update_cli, as ThadHub does for a
-  // CLI older than an organization needs.
   updateCli = false;
-  // The path of every request, in order.
   readonly paths: string[] = [];
-  // Each tenant the CLI named and where: `prepare`, `issue`, `consent`, or a
-  // step such as `upload`. A step's tenant is the one its proof verified for.
   readonly named: { where: string; tenant: string }[] = [];
-  // Each organization's tenant ID by its current handle.
   readonly #tenants = new Map<string, string>();
-  // Each old handle and the handle it is now.
   readonly #moved = new Map<string, string>();
-  // When set, every trusted route answers this instead, as a proxy in
-  // front of the hub might.
   answerWith: { status: number; body: string } | undefined;
 
   static async open(): Promise<FakeHub> {
@@ -274,7 +206,6 @@ export class FakeHub {
     return hub;
   }
 
-  // Opens the service again over the same storage, as a restarted hub would.
   async restart(): Promise<void> {
     this.authority = await Authority.open({
       backend: this.backend,
@@ -292,11 +223,6 @@ export class FakeHub {
     });
   }
 
-  /**
-   * The tenant ID of the organization with this handle, drawn on first use as
-   * ThadHub draws one for a new organization: `org-` and 36 hex characters,
-   * never equal to a handle.
-   */
   tenantOf(handle: string): string {
     let tenant = this.#tenants.get(handle);
     if (tenant === undefined) {
@@ -306,15 +232,12 @@ export class FakeHub {
     return tenant;
   }
 
-  /** Gives an organization a new handle. The old one resolves to it. */
   rename(from: string, to: string): void {
     this.#tenants.set(to, this.tenantOf(from));
     this.#tenants.delete(from);
     this.#moved.set(from, to);
   }
 
-  // The tenant ID behind a handle in a request path. A handle that is not
-  // current, such as one that moved, names nothing.
   #current(handle: string): string {
     const tenant = this.#tenants.get(handle);
     if (tenant === undefined) throw new Refusal(404, 'not_found', 'not found');
@@ -325,7 +248,6 @@ export class FakeHub {
     return this.migrator.status(this.tenantOf(org), repo);
   }
 
-  // Reads one file of a cut-over repository the way the owner could.
   async read(
     who: Identity,
     org: string,
@@ -333,7 +255,7 @@ export class FakeHub {
     path: string
   ): Promise<string> {
     const tenant = this.tenantOf(org);
-    const request: IssueRequest = {
+    const req: IssueRequest = {
       service: this.authority.did,
       tenant,
       principal: who.did,
@@ -341,19 +263,14 @@ export class FakeHub {
       kind: 'human',
       grants: [{ repo, scopes: ['read'], paths: ['**'] }],
     };
-    const { token } = await this.authority.issue(
-      request,
-      proveIssue(who, request)
-    );
+    const { token } = await this.authority.issue(req, proveIssue(who, req));
     const action: Action = { scope: 'read', tenant, repo, paths: ['**'] };
-    const authorization = await this.authority.authorize(
+    const auth = await this.authority.authorize(
       token,
       action,
       proveAction(who, token, action)
     );
-    return decoder.decode(
-      await this.migrator.read(authorization, 'main', path)
-    );
+    return decoder.decode(await this.migrator.read(auth, 'main', path));
   }
 
   fetch: (request: Request) => Promise<Response> = async (request) => {
@@ -382,16 +299,12 @@ export class FakeHub {
         );
       }
       const [api, trusted, org = '', repo = '', migrate, step = ''] = parts;
-      if (
-        api === 'api' &&
-        trusted === 'trusted' &&
-        this.answerWith !== undefined
-      ) {
-        return new Response(this.answerWith.body, {
-          status: this.answerWith.status,
-        });
-      }
       if (api === 'api' && trusted === 'trusted') {
+        if (this.answerWith !== undefined) {
+          return new Response(this.answerWith.body, {
+            status: this.answerWith.status,
+          });
+        }
         if (parts.length === 4 && repo === 'resolve') {
           return record(this.#resolve(org, body, request));
         }
@@ -403,9 +316,8 @@ export class FakeHub {
             return record(await this.#prepare(org, repo, body, request));
           }
           const answer = await this.#step(org, repo, step, url, body, request);
-          if (this.loseAnswerTo === step) {
+          if (this.loseAnswerTo === step)
             throw new TypeError('the hub went away');
-          }
           return record(answer);
         }
       }
@@ -457,8 +369,6 @@ export class FakeHub {
     return { email: EMAIL, did: body.did, service: this.authority.did };
   }
 
-  // The tenant ID and current handle behind a handle, for a linked key. An
-  // old handle answers with the handle it moved to.
   #resolve(org: string, body: Uint8Array, req: Request) {
     const parsed = JSON.parse(decoder.decode(body)) as {
       did: string;
@@ -483,9 +393,6 @@ export class FakeHub {
     return { tenant: this.tenantOf(handle), handle };
   }
 
-  // Gives the linked key an admin seat and every scope over the repository,
-  // creating the organization's tenant on first use. The body must name the
-  // organization's tenant ID; a CLI too old to send one is told to update.
   async #prepare(org: string, repo: string, body: Uint8Array, req: Request) {
     if (this.updateCli) throw updateCli();
     const tenant = this.#current(org);
@@ -524,11 +431,6 @@ export class FakeHub {
     return { service: this.authority.did };
   }
 
-  /**
-   * Makes `did` an admin of `org` holding every scope over `repo`, creating
-   * the organization's tenant on first use. Prepare does this for the key
-   * that asks.
-   */
   async grant(org: string, repo: string, did: string): Promise<void> {
     const tenant = this.tenantOf(org);
     const full: Grant = { repo, scopes: ALL_SCOPES, paths: ['**'] };
@@ -564,8 +466,6 @@ export class FakeHub {
     );
   }
 
-  // A credential for a signed issue request. A request that names the
-  // handle as the tenant comes from a CLI too old for tenant IDs.
   async #issue(org: string, body: Uint8Array) {
     if (this.updateCli) throw updateCli();
     this.#current(org);
@@ -579,8 +479,6 @@ export class FakeHub {
     return { token: issued.token, expiresAt: issued.claims.expiresAt };
   }
 
-  // One signed migration step: the action carries the digest of exactly this
-  // request, and the authority checks the proof against it.
   async #step(
     org: string,
     repo: string,
@@ -589,8 +487,6 @@ export class FakeHub {
     body: Uint8Array,
     req: Request
   ): Promise<unknown> {
-    if (RETIRED_STEPS.has(step))
-      throw new Refusal(410, 'cli_too_old', CLI_TOO_OLD);
     const scope = STEPS[step];
     if (scope === undefined) throw new Refusal(404, 'not_found', 'not found');
     const tenant = this.#current(org);
@@ -643,7 +539,6 @@ export class FakeHub {
         return outcome;
       }
       case 'patches': {
-        // The read proof in the body covers this request over an empty body.
         const { read } = decodeRecord(body) as {
           read: { action: Action; proof: Proof };
         };
@@ -655,11 +550,7 @@ export class FakeHub {
           digest: await requestDigest('POST', path, new Uint8Array()),
         };
         if (read.action.digest !== readAction.digest) {
-          throw new Refusal(
-            403,
-            'scope_denied',
-            'the read proof is for another request'
-          );
+          throw new Refusal(403, 'scope_denied', 'read proof mismatch');
         }
         const reader = await this.authority.authorize(
           token,

@@ -20,37 +20,127 @@ import {
 } from '@thaddeus.run/migrate';
 import { FileBackend, MemoryBackend } from '@thaddeus.run/persist';
 import { createServer } from '@thaddeus.run/server';
+import { address } from '@thaddeus.run/store';
 import { expect } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { servedBy, WorkspaceError, WorkspaceRefusal, Workspaces } from '../src';
+import {
+  type FileEdit,
+  type FilePatchRequest,
+  servedBy,
+  WorkspaceError,
+  WorkspaceRefusal,
+  Workspaces,
+} from '../src';
 
 await ready();
 
-export const bytes = (text: string): Uint8Array =>
-  new TextEncoder().encode(text);
-export const text = (data: Uint8Array | null | undefined): string =>
-  new TextDecoder().decode(data ?? new Uint8Array());
+export const bytes = (s: string): Uint8Array => new TextEncoder().encode(s);
+export const text = (d: Uint8Array | null | undefined): string =>
+  new TextDecoder().decode(d ?? new Uint8Array());
+export const id = (s: string): string => address(bytes(s));
 
-// A clock the trusted service reads, so a test can expire a credential.
+export const DUMMY_READ: {
+  proof: { timestamp: number; nonce: string; signature: string };
+} = { proof: { timestamp: 0, nonce: 'unused', signature: '' } };
+
+export const put = (
+  path: string,
+  body: string | Uint8Array,
+  expectId?: string | null
+): FileEdit => ({
+  kind: 'write',
+  path,
+  bytes: typeof body === 'string' ? bytes(body) : body,
+  ...(expectId === undefined ? {} : { expect: expectId }),
+});
+
+export const del = (path: string, expectId?: string): FileEdit => ({
+  kind: 'delete',
+  path,
+  ...(expectId === undefined ? {} : { expect: expectId }),
+});
+
+export const fp = (
+  path: string,
+  find: string,
+  replace: string,
+  opts: { all?: boolean; expect?: string } = {}
+): FilePatchRequest => ({
+  path,
+  ...(opts.expect === undefined ? {} : { expect: opts.expect }),
+  edits: [{ find, replace, ...(opts.all === true ? { all: true } : {}) }],
+});
+
 export class Clock {
   #now: number = Date.now();
-  now = (): number => this.#now;
+  now: () => number = (): number => this.#now;
   advance(ms: number): void {
     this.#now += ms;
   }
 }
 
-// The machine's own clock, for a service that runs as a process of its own.
 export class WallClock extends Clock {
-  override now = (): number => Date.now();
+  override now: () => number = (): number => Date.now();
 }
 
 export type TestBackend = MemoryBackend | FileBackend;
 
-/** The trusted service over one backend, as one process runs it. */
+export interface BackendHooks {
+  get?: (
+    key: string,
+    next: () => Promise<Uint8Array | undefined>
+  ) => Promise<Uint8Array | undefined>;
+  put?: (
+    key: string,
+    value: Uint8Array,
+    next: () => Promise<void>
+  ) => Promise<void>;
+  putIfAbsent?: (
+    key: string,
+    value: Uint8Array,
+    next: () => Promise<boolean>
+  ) => Promise<boolean>;
+  delete?: (key: string, next: () => Promise<void>) => Promise<void>;
+}
+
+/** Intercepts selected backend methods for fault and race injection. */
+export function interceptBackend<T extends TestBackend>(
+  inner: T,
+  hooks: BackendHooks
+): T {
+  return new Proxy(inner, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target) as unknown;
+      if (typeof value !== 'function') return value;
+      const call = (...args: unknown[]) =>
+        (value as (...a: unknown[]) => unknown).apply(target, args);
+      if (prop === 'get' && hooks.get !== undefined) {
+        const h = hooks.get;
+        return (k: string) =>
+          h(k, () => call(k) as Promise<Uint8Array | undefined>);
+      }
+      if (prop === 'put' && hooks.put !== undefined) {
+        const h = hooks.put;
+        return (k: string, v: Uint8Array) =>
+          h(k, v, () => call(k, v) as Promise<void>);
+      }
+      if (prop === 'putIfAbsent' && hooks.putIfAbsent !== undefined) {
+        const h = hooks.putIfAbsent;
+        return (k: string, v: Uint8Array) =>
+          h(k, v, () => call(k, v) as Promise<boolean>);
+      }
+      if (prop === 'delete' && hooks.delete !== undefined) {
+        const h = hooks.delete;
+        return (k: string) => h(k, () => call(k) as Promise<void>);
+      }
+      return call;
+    },
+  });
+}
+
 export interface Service {
   readonly clock: Clock;
   readonly identity: Identity;
@@ -60,26 +150,23 @@ export interface Service {
   readonly custody: KeyCustody;
   readonly migrator: Migrator;
   readonly workspaces: Workspaces;
-  /** A second service over the same backend, as another process would be. */
   reopen(over?: TestBackend): Promise<Service>;
 }
 
 export async function service(
-  options: {
+  opts: {
     backend?: TestBackend;
     clock?: Clock;
     identity?: Identity;
     rootBytes?: Uint8Array;
-    // How many paths one listing page looks at, to reach that bound with a
-    // repository of a few files.
     pageInspect?: number;
   } = {}
 ): Promise<Service> {
-  const clock = options.clock ?? new Clock();
-  const identity = options.identity ?? Identity.create();
-  const backend = options.backend ?? new MemoryBackend();
+  const clock = opts.clock ?? new Clock();
+  const identity = opts.identity ?? Identity.create();
+  const backend = opts.backend ?? new MemoryBackend();
   const rootBytes =
-    options.rootBytes ?? crypto.getRandomValues(new Uint8Array(32));
+    opts.rootBytes ?? crypto.getRandomValues(new Uint8Array(32));
   const authority = await Authority.open({
     backend,
     signer: identity,
@@ -102,9 +189,9 @@ export async function service(
     backend,
     served: servedBy(migrator),
     now: clock.now,
-    ...(options.pageInspect === undefined
+    ...(opts.pageInspect === undefined
       ? {}
-      : { pageInspect: options.pageInspect }),
+      : { pageInspect: opts.pageInspect }),
   });
   return {
     clock,
@@ -117,55 +204,48 @@ export async function service(
     workspaces,
     reopen: (over) =>
       service({
+        ...opts,
         backend: over ?? backend,
         clock,
         identity,
         rootBytes,
-        ...(options.pageInspect === undefined
-          ? {}
-          : { pageInspect: options.pageInspect }),
       }),
   };
 }
 
-/** A FileBackend directory, removed by `cleanup`. */
 export function tempDir(): { dir: string; cleanup(): void } {
   const dir = mkdtempSync(join(tmpdir(), 'thaddeus-workspace-'));
   return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-// Publishes each tree in turn as one version of `main` on a keyless server
-// in this process, as its owner's CLI would. A null deletes the file.
 async function publish(
   owner: Identity,
   name: string,
   versions: readonly Record<string, string | null>[],
-  maxRequestBodyBytes?: number
-): Promise<{ url: string; fetch: (req: Request) => Promise<Response> }> {
+  maxBytes?: number
+) {
   const keyless = createServer({
     backend: new MemoryBackend(),
-    // One limit for a push and for a page the server answers.
-    ...(maxRequestBodyBytes === undefined
+    ...(maxBytes === undefined
       ? {}
-      : { maxRequestBodyBytes, maxPageResponseBytes: maxRequestBodyBytes }),
+      : { maxRequestBodyBytes: maxBytes, maxPageResponseBytes: maxBytes }),
   });
   const url = 'http://keyless.test';
   const fetchImpl = keyless.fetch.bind(keyless);
   const client = new Client(url, owner, fetchImpl);
   await client.createRepo(name);
   const { repo } = await client.clone(name, new MemoryBackend());
-  let work = 0;
+  let n = 0;
   for (const files of versions) {
-    const view = `work/${work++}`;
+    const view = `work/${n++}`;
     repo.log.fork(view, 'main');
-    for (const [path, content] of Object.entries(files)) {
-      if (content === null) await repo.log.remove(view, path, owner);
-      else await repo.log.write(view, path, bytes(content), owner);
+    for (const [p, body] of Object.entries(files)) {
+      if (body === null) await repo.log.remove(view, p, owner);
+      else await repo.log.write(view, p, bytes(body), owner);
     }
     const heads = [...repo.log.heads(view)];
     await client.push(name, repo, heads, []);
-    const outcome = await client.land(name, repo, heads, 'main');
-    expect(outcome.landed).toBe(true);
+    expect((await client.land(name, repo, heads, 'main')).landed).toBe(true);
     await client.pull(name, repo, new MemoryBackend(), 'main');
   }
   return { url, fetch: fetchImpl };
@@ -177,10 +257,7 @@ export const VERSIONS: readonly Record<string, string | null>[] = [
     'docs/guide.md': 'guide one\n',
     'src/main.rs': 'fn main() {}\n',
   },
-  {
-    'src/main.rs': 'fn main() { run() }\n',
-    'src/lib.rs': 'pub fn run() {}\n',
-  },
+  { 'src/main.rs': 'fn main() { run() }\n', 'src/lib.rs': 'pub fn run() {}\n' },
   {
     'README.md': null,
     'docs/guide.md': 'guide two\n',
@@ -189,7 +266,6 @@ export const VERSIONS: readonly Record<string, string | null>[] = [
   },
 ];
 
-/** The files of `main` at its newest version, 3. */
 export const HEAD_FILES: Readonly<Record<string, string>> = {
   'docs/guide.md': 'guide two\n',
   'src/lib.rs': 'pub fn run() {}\n',
@@ -210,35 +286,21 @@ export const editor = (paths: string[] = ['**'], repo = 'web'): Grant[] => [
   { repo, scopes: ['read', 'edit'], paths },
 ];
 
-/** A repository moved into tenant `acme` as `web`, and its owner's steps. */
 export interface Migrated {
   readonly owner: Identity;
-  /** Withdraws the trusted copy, as its owner does, on `on` or the first service. */
   rollback(on?: Service): Promise<void>;
-  /** Moves the same source in again and cuts it over. */
   again(on?: Service): Promise<void>;
 }
 
-/**
- * Moves a keyless repository with `versions` into tenant `acme` as `web`
- * and cuts it over, the way a real repository gets there: published by its
- * owner, read and checked by the migrator, sealed, verified, cut over.
- * `members` join the tenant's policy beside the owner.
- */
+/** Publishes and migrates `acme/web` into `s` and cuts it over. */
 export async function migrated(
   s: Service,
   members: readonly Member[] = [],
   versions: readonly Record<string, string | null>[] = VERSIONS,
-  // The keyless server's body limit, for a version that holds a large file.
-  maxRequestBodyBytes?: number
+  maxBytes?: number
 ): Promise<Migrated> {
   const owner = Identity.create();
-  const keyless = await publish(
-    owner,
-    'acme/web',
-    versions,
-    maxRequestBodyBytes
-  );
+  const keyless = await publish(owner, 'acme/web', versions, maxBytes);
   await s.authority.createTenant('acme', {
     admins: [owner.did],
     members: [
@@ -250,32 +312,27 @@ export async function migrated(
       })),
     ],
   });
-  // Moves the source in and cuts it over, on whichever service is asked:
-  // the first time, and again after a rollback.
   const moveIn = async (on: Service): Promise<void> => {
-    const source = await Source.read(
+    const src = await Source.read(
       new Client(keyless.url, owner, keyless.fetch),
       'acme/web',
       { server: keyless.url }
     );
-    const consent = source.consent(owner, {
+    const consent = src.consent(owner, {
       service: on.authority.did,
       tenant: 'acme',
       repo: 'web',
     });
-    const edit = await authorize(on, owner, 'edit', { kind: 'human' });
-    const read = await authorize(on, owner, 'read', { kind: 'human' });
-    const integrate = await authorize(on, owner, 'integrate', {
-      kind: 'human',
-    });
-    await on.migrator.begin(edit, consent, source.evidence);
-    await transfer(source, owner, on.migrator, edit, consent);
-    let done = false;
-    while (!done) {
-      done = (await on.migrator.patches(read, edit, PATCH_FILES)).done;
+    const ed = await authorize(on, owner, 'edit', { kind: 'human' });
+    const rd = await authorize(on, owner, 'read', { kind: 'human' });
+    const ig = await authorize(on, owner, 'integrate', { kind: 'human' });
+    await on.migrator.begin(ed, consent, src.evidence);
+    await transfer(src, owner, on.migrator, ed, consent);
+    while (!(await on.migrator.patches(rd, ed, PATCH_FILES)).done) {
+      /* drain */
     }
-    await on.migrator.verify(read);
-    await on.migrator.cutover(integrate, await source.latest());
+    await on.migrator.verify(rd);
+    await on.migrator.cutover(ig, await src.latest());
   };
   await moveIn(s);
   return {
@@ -289,16 +346,11 @@ export async function migrated(
   };
 }
 
-/**
- * A credential for `who` and one authorization from it: `scope` over
- * `paths` in acme/web. `via` makes it an agent session a member issues to
- * `who`.
- */
 export async function authorize(
   s: Service,
   who: Identity,
   scope: Scope,
-  options: {
+  opts: {
     paths?: string[];
     except?: string[];
     kind?: 'human' | 'agent' | 'worker';
@@ -307,17 +359,17 @@ export async function authorize(
     token?: string;
   } = {}
 ): Promise<Authorization> {
-  const repo = options.repo ?? 'web';
-  const paths = options.paths ?? ['**'];
-  const left = options.except === undefined ? {} : { except: options.except };
+  const repo = opts.repo ?? 'web';
+  const paths = opts.paths ?? ['**'];
+  const ex = opts.except === undefined ? {} : { except: opts.except };
   const token =
-    options.token ??
+    opts.token ??
     (await session(s, who, {
-      ...(options.kind === undefined ? {} : { kind: options.kind }),
-      ...(options.via === undefined ? {} : { via: options.via }),
-      grants: [{ repo, scopes: [scope], paths, ...left }],
+      ...(opts.kind === undefined ? {} : { kind: opts.kind }),
+      ...(opts.via === undefined ? {} : { via: opts.via }),
+      grants: [{ repo, scopes: [scope], paths, ...ex }],
     }));
-  const action = { scope, tenant: 'acme', repo, paths, ...left };
+  const action = { scope, tenant: 'acme', repo, paths, ...ex };
   return s.authority.authorize(
     token,
     action,
@@ -325,35 +377,34 @@ export async function authorize(
   );
 }
 
-/** A credential token for `who` in acme with `grants`. */
 export async function session(
   s: Service,
   who: Identity,
-  options: {
+  opts: {
     grants: readonly Grant[];
     kind?: 'human' | 'agent' | 'worker';
     via?: Identity;
     ttlMs?: number;
   }
 ): Promise<string> {
-  const principal = options.via ?? who;
-  const request = {
+  const principal = opts.via ?? who;
+  const req = {
     service: s.authority.did,
     tenant: 'acme',
     principal: principal.did,
     subject: who.did,
-    kind: options.kind ?? ('agent' as const),
-    grants: options.grants,
-    ...(options.ttlMs === undefined ? {} : { ttlMs: options.ttlMs }),
+    kind: opts.kind ?? ('agent' as const),
+    grants: opts.grants,
+    ...(opts.ttlMs === undefined ? {} : { ttlMs: opts.ttlMs }),
   };
-  const { token } = await s.authority.issue(
-    request,
-    proveIssue(principal, request, { now: s.clock.now() })
-  );
-  return token;
+  return (
+    await s.authority.issue(
+      req,
+      proveIssue(principal, req, { now: s.clock.now() })
+    )
+  ).token;
 }
 
-/** Asserts that `run` is refused with `code`, and returns the refusal. */
 export async function refused(
   run: Promise<unknown> | (() => unknown),
   code: string
@@ -361,33 +412,26 @@ export async function refused(
   let caught: unknown;
   try {
     await (typeof run === 'function' ? run() : run);
-  } catch (error) {
-    caught = error;
+  } catch (e) {
+    caught = e;
   }
   expect(caught).toBeInstanceOf(Error);
-  const known =
+  const ok =
     caught instanceof WorkspaceError ||
     caught instanceof AuthorityError ||
     caught instanceof MigrationError ||
     caught instanceof WorkspaceRefusal;
-  expect(known).toBe(true);
+  expect(ok).toBe(true);
   expect((caught as { code: string }).code).toBe(code);
   return caught as Error & { code: string; details?: Record<string, unknown> };
 }
 
-/** How many keys the backend holds under `prefix`. */
-export async function stored(
-  backend: TestBackend,
-  prefix: string
-): Promise<number> {
-  return (await backend.list(prefix)).length;
-}
+export const stored = async (b: TestBackend, p: string): Promise<number> =>
+  (await b.list(p)).length;
 
-/** One key with one credential, and authorizations cut from it. */
 export interface Holder {
   readonly who: Identity;
   readonly token: string;
-  /** One use of the credential: `scope` over `paths` in acme/web. */
   can(
     scope: Scope,
     paths?: string[],
@@ -395,21 +439,17 @@ export interface Holder {
   ): Promise<Authorization>;
 }
 
-/**
- * A credential for `who` with `grants`, as an agent holds one for a whole
- * task, and a way to authorize uses of it.
- */
 export async function holder(
   s: Service,
   who: Identity,
   grants: readonly Grant[] = editor(),
-  options: {
+  opts: {
     kind?: 'human' | 'agent' | 'worker';
     via?: Identity;
     ttlMs?: number;
   } = {}
 ): Promise<Holder> {
-  const token = await session(s, who, { grants, ...options });
+  const token = await session(s, who, { grants, ...opts });
   return {
     who,
     token,

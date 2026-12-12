@@ -20,61 +20,13 @@ import {
   resolveLimits,
 } from '../src/limits';
 import { CursorRegistry, type PageSource } from '../src/pagination';
-import { createServer } from '../src/server';
-import { signRequest } from '../src/sign';
-import { createRepoBody } from './heads';
+import { createServer, type Server } from '../src/server';
+import { createRepo, enc, expectRejects, get, post } from './helpers';
 
-beforeAll(async () => {
-  await ready();
-});
-
-function createRequest(name: string, owner: Identity): Request {
-  const path = '/repos';
-  const body = new TextEncoder().encode(
-    JSON.stringify(createRepoBody(name, owner))
-  );
-  const signed = signRequest(
-    'POST',
-    path,
-    body,
-    owner,
-    new Date().toISOString()
-  );
-  return new Request(`http://t${path}`, {
-    method: 'POST',
-    body,
-    headers: {
-      'x-thaddeus-did': signed.did,
-      'x-thaddeus-timestamp': signed.timestamp,
-      'x-thaddeus-nonce': signed.nonce,
-      'x-thaddeus-signature': signed.signature,
-    },
-  });
-}
-
-function signedPost(path: string, value: unknown, signer: Identity): Request {
-  const body = new TextEncoder().encode(JSON.stringify(value));
-  const signed = signRequest(
-    'POST',
-    path,
-    body,
-    signer,
-    new Date().toISOString()
-  );
-  return new Request(`http://t${path}`, {
-    method: 'POST',
-    body,
-    headers: {
-      'x-thaddeus-did': signed.did,
-      'x-thaddeus-timestamp': signed.timestamp,
-      'x-thaddeus-nonce': signed.nonce,
-      'x-thaddeus-signature': signed.signature,
-    },
-  });
-}
+beforeAll(ready);
 
 describe('THA-9 limits and pagination', () => {
-  test('exports balanced defaults and rejects types, ranges, and relationships', () => {
+  test('resolveLimits exports balanced defaults and validates types, ranges, and relationships', () => {
     expect(resolveLimits({})).toEqual({
       maxRequestBodyBytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
       maxReputationArchiveBytes: DEFAULT_MAX_REPUTATION_ARCHIVE_BYTES,
@@ -86,18 +38,14 @@ describe('THA-9 limits and pagination', () => {
       paginationCursorCapacity: DEFAULT_PAGINATION_CURSOR_CAPACITY,
       paginationCursorTtlMs: DEFAULT_PAGINATION_CURSOR_TTL_MS,
     });
-    const properties = Object.keys(resolveLimits({})) as Array<
-      keyof ReturnType<typeof resolveLimits>
-    >;
-    for (const property of properties) {
-      expect(() => resolveLimits({ [property]: '1' } as never)).toThrow(
-        TypeError
-      );
-      expect(() => resolveLimits({ [property]: null } as never)).toThrow(
-        TypeError
-      );
-      for (const value of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
-        expect(() => resolveLimits({ [property]: value } as never)).toThrow(
+    for (const prop of Object.keys(resolveLimits({}))) {
+      for (const bad of ['1', null]) {
+        expect(() => resolveLimits({ [prop]: bad } as never)).toThrow(
+          TypeError
+        );
+      }
+      for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+        expect(() => resolveLimits({ [prop]: bad } as never)).toThrow(
           RangeError
         );
       }
@@ -114,10 +62,7 @@ describe('THA-9 limits and pagination', () => {
       })
     ).toThrow(RangeError);
     expect(() =>
-      resolveLimits({
-        maxReputationArchiveBytes: 10,
-        maxFieldBytes: 11,
-      })
+      resolveLimits({ maxReputationArchiveBytes: 10, maxFieldBytes: 11 })
     ).toThrow(RangeError);
     expect(() =>
       resolveLimits({
@@ -128,310 +73,91 @@ describe('THA-9 limits and pagination', () => {
     ).toThrow(RangeError);
   });
 
-  test('real repo pages rotate one-use cursors across empty scan pages', async () => {
-    const server = createServer({
-      backend: new MemoryBackend(),
+  test('one-use cursors rotate with no-store, ignore maxFieldBytes, and survive rejected writes', async () => {
+    const backend = new MemoryBackend();
+    const owner = Identity.create();
+    const attacker = Identity.create();
+    const seed = createServer({ backend });
+    await createRepo(seed, 'z', owner);
+    await createRepo(seed, 'a', owner);
+    await seed.close();
+    const srv = createServer({
+      backend,
       defaultPageSize: 1,
       maxPageSize: 2,
+      maxFieldBytes: 42,
     });
-    const owner = Identity.create();
-    await server.fetch(createRequest('z', owner));
-    await server.fetch(createRequest('a', owner));
 
-    const first = await server.fetch(new Request('http://t/repos?limit=1'));
+    const first = await get(srv, '/repos?limit=1');
     const firstBody = (await first.json()) as {
       repos: string[];
-      nextCursor: string | null;
+      nextCursor: string;
     };
     expect(first.headers.get('cache-control')).toBe('no-store');
     expect(firstBody.repos.length).toBeLessThanOrEqual(1);
-    expect(typeof firstBody.nextCursor).toBe('string');
-    const token = firstBody.nextCursor!;
+    expect(firstBody.nextCursor.length).toBeGreaterThan(42);
 
-    const continued = await server.fetch(
-      new Request(`http://t/repos?cursor=${token}`)
-    );
-    expect(continued.status).toBe(200);
-    const replay = await server.fetch(
-      new Request(`http://t/repos?cursor=${token}`)
-    );
+    expect(
+      (await get(srv, `/repos?cursor=${firstBody.nextCursor}`)).status
+    ).toBe(200);
+    const replay = await get(srv, `/repos?cursor=${firstBody.nextCursor}`);
     expect(replay.status).toBe(410);
     expect(await replay.json()).toMatchObject({
       code: 'pagination_cursor_invalid',
     });
-    await server.close();
-  });
 
-  test('opaque cursors are not constrained by the logical-field byte limit', async () => {
-    const backend = new MemoryBackend();
-    const owner = Identity.create();
-    const seed = createServer({ backend });
-    await seed.fetch(createRequest('a', owner));
-    await seed.fetch(createRequest('b', owner));
-    await seed.close();
-
-    const server = createServer({
-      backend,
-      defaultPageSize: 1,
-      maxPageSize: 1,
-      maxFieldBytes: 42,
-    });
-    const first = (await (
-      await server.fetch(new Request('http://t/repos'))
-    ).json()) as { nextCursor: string };
-    expect(first.nextCursor.length).toBeGreaterThan(42);
+    const viewPage = (await (await get(srv, '/repos/a/views')).json()) as {
+      nextCursor: string;
+    };
     expect(
-      (
-        await server.fetch(
-          new Request(`http://t/repos?cursor=${first.nextCursor}`)
-        )
-      ).status
+      (await post(srv, '/repos/a/push', encodeBundle([], [], []), attacker))
+        .status
+    ).toBe(403);
+    expect(
+      (await get(srv, `/repos/a/views?cursor=${viewPage.nextCursor}`)).status
     ).toBe(200);
-    await server.close();
+    await srv.close();
   });
 
-  test('rejected writes do not invalidate an authorized repository snapshot', async () => {
-    const server = createServer({
-      backend: new MemoryBackend(),
-      defaultPageSize: 1,
-      maxPageSize: 1,
-    });
+  test('enforces cursor capacity 429, concurrency single-winner, TTL cleanup, and shutdown race', async () => {
     const owner = Identity.create();
-    const attacker = Identity.create();
-    await server.fetch(createRequest('guarded', owner));
-    const first = (await (
-      await server.fetch(new Request('http://t/repos/guarded/views'))
-    ).json()) as { nextCursor: string };
-    const rejected = await server.fetch(
-      signedPost('/repos/guarded/push', encodeBundle([], [], []), attacker)
-    );
-    expect(rejected.status).toBe(403);
-    expect(
-      (
-        await server.fetch(
-          new Request(`http://t/repos/guarded/views?cursor=${first.nextCursor}`)
-        )
-      ).status
-    ).toBe(200);
-    await server.close();
-  });
-
-  test('concurrent cursor use has one winner and capacity/TTL release resources', async () => {
-    const server = createServer({
-      backend: new MemoryBackend(),
-      defaultPageSize: 1,
-      maxPageSize: 1,
-      paginationCursorCapacity: 1,
-      paginationCursorTtlMs: 10,
-    });
-    const owner = Identity.create();
-    await server.fetch(createRequest('one', owner));
-    await server.fetch(createRequest('two', owner));
-
-    const first = (await (
-      await server.fetch(new Request('http://t/repos'))
-    ).json()) as { nextCursor: string };
-    const full = await server.fetch(new Request('http://t/repos'));
-    expect(full.status).toBe(429);
-    expect(full.headers.get('retry-after')).not.toBeNull();
-
-    const concurrent = await Promise.all([
-      server.fetch(new Request(`http://t/repos?cursor=${first.nextCursor}`)),
-      server.fetch(new Request(`http://t/repos?cursor=${first.nextCursor}`)),
-    ]);
-    expect(
-      concurrent.map((response) => response.status).sort((a, b) => a - b)
-    ).toEqual([200, 410]);
-    await server.close();
-
-    const expiring = createServer({
+    const srv = createServer({
       backend: new MemoryBackend(),
       defaultPageSize: 1,
       maxPageSize: 1,
       paginationCursorCapacity: 1,
       paginationCursorTtlMs: 5,
     });
-    await expiring.fetch(createRequest('ttl', owner));
-    const expiringFirst = (await (
-      await expiring.fetch(new Request('http://t/repos'))
-    ).json()) as { nextCursor: string };
-    await new Promise((resolve) => setTimeout(resolve, 15));
-    expect(
-      (
-        await expiring.fetch(
-          new Request(`http://t/repos?cursor=${expiringFirst.nextCursor}`)
-        )
-      ).status
-    ).toBe(410);
-    const metrics = await (
-      await expiring.fetch(new Request('http://t/metrics'))
-    ).text();
-    expect(metrics).toContain('thaddeus_pagination_active_cursors 0');
-    await expiring.close();
-  });
+    await createRepo(srv, 'one', owner);
+    await createRepo(srv, 'two', owner);
 
-  test('response bytes are inclusive and an irreducible item returns 422', async () => {
-    const backend = new MemoryBackend();
-    const owner = Identity.create();
-    const roomy = createServer({
-      backend,
-      defaultPageSize: 1,
-      maxPageSize: 1,
-    });
-    await roomy.fetch(createRequest('x'.repeat(64), owner));
-    // Backend internals and shard entries may yield any number of empty pages.
-    const nextItem = async (
-      server: ReturnType<typeof createServer>
-    ): Promise<Response> => {
-      let url = 'http://t/repos';
-      for (let pages = 0; pages < 100; pages++) {
-        const response = await server.fetch(new Request(url));
-        if (response.status !== 200) return response;
-        const body = (await response.clone().json()) as {
-          repos: string[];
-          nextCursor: string | null;
-        };
-        if (body.repos.length > 0 || body.nextCursor === null) return response;
-        url = `http://t/repos?cursor=${body.nextCursor}`;
-      }
-      throw new Error('repository scan did not finish');
+    const first = (await (await get(srv, '/repos')).json()) as {
+      nextCursor: string;
     };
-    const itemResponse = await nextItem(roomy);
-    const itemText = await itemResponse.text();
-    const exactBytes = new TextEncoder().encode(itemText).length;
-    await roomy.close();
+    const full = await get(srv, '/repos');
+    expect(full.status).toBe(429);
+    expect(full.headers.get('retry-after')).not.toBeNull();
 
-    const exact = createServer({
-      backend,
-      defaultPageSize: 1,
-      maxPageSize: 1,
-      maxReputationArchiveBytes: 43,
-      maxFieldBytes: 43,
-      maxPageResponseBytes: exactBytes,
-    });
-    const exactItem = await nextItem(exact);
-    expect(exactItem.status).toBe(200);
-    expect(new TextEncoder().encode(await exactItem.text())).toHaveLength(
-      exactBytes
+    const concurrent = await Promise.all([
+      get(srv, `/repos?cursor=${first.nextCursor}`),
+      get(srv, `/repos?cursor=${first.nextCursor}`),
+    ]);
+    expect(concurrent.map((r) => r.status).sort((a, b) => a - b)).toEqual([
+      200, 410,
+    ]);
+
+    const exp = (await (await get(srv, '/repos')).json()) as {
+      nextCursor: string;
+    };
+    await Bun.sleep(15);
+    expect((await get(srv, `/repos?cursor=${exp.nextCursor}`)).status).toBe(
+      410
     );
-    await exact.close();
-
-    const tooSmall = createServer({
-      backend,
-      defaultPageSize: 1,
-      maxPageSize: 1,
-      maxReputationArchiveBytes: 43,
-      maxFieldBytes: 43,
-      maxPageResponseBytes: exactBytes - 1,
-    });
-    const rejected = await nextItem(tooSmall);
-    expect(rejected.status).toBe(422);
-    expect(await rejected.json()).toMatchObject({
-      code: 'page_item_too_large',
-    });
-    await tooSmall.close();
-  });
-
-  test('rejects malformed queries, wrong-route cursors, and changed snapshots', async () => {
-    const server = createServer({
-      backend: new MemoryBackend(),
-      defaultPageSize: 1,
-      maxPageSize: 2,
-    });
-    const owner = Identity.create();
-    await server.fetch(createRequest('one', owner));
-    await server.fetch(createRequest('two', owner));
-
-    for (const query of [
-      'limit=0',
-      'limit=+1',
-      'limit=01',
-      'limit=3',
-      'limit=1&limit=1',
-      'cursor=',
-    ]) {
-      const response = await server.fetch(
-        new Request(`http://t/repos?${query}`)
-      );
-      expect(response.status).toBe(400);
-      expect(await response.json()).toMatchObject({
-        code: 'invalid_pagination',
-      });
-    }
-
-    const wrongFirst = (await (
-      await server.fetch(new Request('http://t/repos?limit=1'))
-    ).json()) as { nextCursor: string };
-    const wrongRoute = await server.fetch(
-      new Request(`http://t/repos/one/views?cursor=${wrongFirst.nextCursor}`)
+    expect(await (await get(srv, '/metrics')).text()).toContain(
+      'thaddeus_pagination_active_cursors 0'
     );
-    expect(wrongRoute.status).toBe(410);
+    await srv.close();
 
-    const changedFirst = (await (
-      await server.fetch(new Request('http://t/repos?limit=1'))
-    ).json()) as { nextCursor: string };
-    await server.fetch(createRequest('three', owner));
-    const changed = await server.fetch(
-      new Request(`http://t/repos?cursor=${changedFirst.nextCursor}`)
-    );
-    expect(changed.status).toBe(409);
-    expect(await changed.json()).toMatchObject({
-      code: 'pagination_snapshot_changed',
-    });
-    await server.close();
-  });
-
-  test('FileBackend restart invalidates old cursors and serves a fresh scan', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'thaddeus-pagination-'));
-    try {
-      const backend = new FileBackend(root);
-      const owner = Identity.create();
-      const first = createServer({
-        backend,
-        defaultPageSize: 1,
-        maxPageSize: 1,
-      });
-      await first.fetch(createRequest('restart', owner));
-      const page = (await (
-        await first.fetch(new Request('http://t/repos'))
-      ).json()) as { nextCursor: string };
-      await first.close();
-
-      const restarted = createServer({
-        backend: new FileBackend(root),
-        defaultPageSize: 1,
-        maxPageSize: 1,
-      });
-      expect(
-        (
-          await restarted.fetch(
-            new Request(`http://t/repos?cursor=${page.nextCursor}`)
-          )
-        ).status
-      ).toBe(410);
-      const names: string[] = [];
-      let cursor: string | null = null;
-      do {
-        const response = await restarted.fetch(
-          new Request(
-            `http://t/repos${cursor === null ? '' : `?cursor=${cursor}`}`
-          )
-        );
-        const body = (await response.json()) as {
-          repos: string[];
-          nextCursor: string | null;
-        };
-        names.push(...body.repos);
-        cursor = body.nextCursor;
-      } while (cursor !== null);
-      expect(names).toEqual(['restart']);
-      await restarted.close();
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  test('server shutdown wins a race with cursor registration', async () => {
     const registry = new CursorRegistry({
       defaultPageSize: 1,
       maxPageSize: 1,
@@ -451,7 +177,7 @@ describe('THA-9 limits and pagination', () => {
         return Promise.resolve();
       },
     };
-    const page = registry.page({
+    const pending = registry.page({
       request: { limit: 1 },
       binding: 'shutdown-race',
       revisionNow: () => 0,
@@ -461,42 +187,160 @@ describe('THA-9 limits and pagination', () => {
     while (releaseRead === undefined) await Promise.resolve();
     await registry.close();
     releaseRead();
-    let error: unknown;
-    try {
-      await page;
-    } catch (caught) {
-      error = caught;
-    }
-    expect(error).toMatchObject({ code: 'pagination_cursor_invalid' });
+    expect(await expectRejects(pending)).toMatchObject({
+      code: 'pagination_cursor_invalid',
+    });
     expect(registry.activeCount).toBe(0);
     expect(closeCalls).toBe(1);
+  });
+
+  test('response byte cap is inclusive and an irreducible item returns 422', async () => {
+    const backend = new MemoryBackend();
+    const owner = Identity.create();
+    const nextItem = async (srv: Server): Promise<Response> => {
+      let path = '/repos';
+      for (let i = 0; i < 100; i++) {
+        const res = await get(srv, path);
+        if (res.status !== 200) return res;
+        const body = (await res.clone().json()) as {
+          repos: string[];
+          nextCursor: string | null;
+        };
+        if (body.repos.length > 0 || body.nextCursor === null) return res;
+        path = `/repos?cursor=${body.nextCursor}`;
+      }
+      throw new Error('repository scan did not finish');
+    };
+
+    const roomy = createServer({ backend, defaultPageSize: 1, maxPageSize: 1 });
+    await createRepo(roomy, 'x'.repeat(64), owner);
+    const exactBytes = enc(await (await nextItem(roomy)).text()).length;
+    await roomy.close();
+
+    const exact = createServer({
+      backend,
+      defaultPageSize: 1,
+      maxPageSize: 1,
+      maxReputationArchiveBytes: 43,
+      maxFieldBytes: 43,
+      maxPageResponseBytes: exactBytes,
+    });
+    const exactRes = await nextItem(exact);
+    expect(exactRes.status).toBe(200);
+    expect(enc(await exactRes.text())).toHaveLength(exactBytes);
+    await exact.close();
+
+    const tooSmall = createServer({
+      backend,
+      defaultPageSize: 1,
+      maxPageSize: 1,
+      maxReputationArchiveBytes: 43,
+      maxFieldBytes: 43,
+      maxPageResponseBytes: exactBytes - 1,
+    });
+    const rejected = await nextItem(tooSmall);
+    expect(rejected.status).toBe(422);
+    expect(await rejected.json()).toMatchObject({
+      code: 'page_item_too_large',
+    });
+    await tooSmall.close();
+  });
+
+  test('rejects malformed queries, wrong-route cursors, changed snapshots, and restart-invalidated cursors', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'thaddeus-pagination-'));
+    try {
+      const owner = Identity.create();
+      const srv = createServer({
+        backend: new FileBackend(root),
+        defaultPageSize: 1,
+        maxPageSize: 2,
+      });
+      await createRepo(srv, 'one', owner);
+      await createRepo(srv, 'two', owner);
+
+      for (const q of [
+        'limit=0',
+        'limit=+1',
+        'limit=01',
+        'limit=3',
+        'limit=1&limit=1',
+        'cursor=',
+      ]) {
+        const res = await get(srv, `/repos?${q}`);
+        expect(res.status).toBe(400);
+        expect(await res.json()).toMatchObject({ code: 'invalid_pagination' });
+      }
+
+      const c1 = (await (await get(srv, '/repos?limit=1')).json()) as {
+        nextCursor: string;
+      };
+      expect(
+        (await get(srv, `/repos/one/views?cursor=${c1.nextCursor}`)).status
+      ).toBe(410);
+
+      const c2 = (await (await get(srv, '/repos?limit=1')).json()) as {
+        nextCursor: string;
+      };
+      await createRepo(srv, 'three', owner);
+      const changed = await get(srv, `/repos?cursor=${c2.nextCursor}`);
+      expect(changed.status).toBe(409);
+      expect(await changed.json()).toMatchObject({
+        code: 'pagination_snapshot_changed',
+      });
+
+      const beforeRestart = (await (
+        await get(srv, '/repos?limit=1')
+      ).json()) as {
+        nextCursor: string;
+      };
+      await srv.close();
+
+      const restarted = createServer({
+        backend: new FileBackend(root),
+        defaultPageSize: 1,
+        maxPageSize: 1,
+      });
+      expect(
+        (await get(restarted, `/repos?cursor=${beforeRestart.nextCursor}`))
+          .status
+      ).toBe(410);
+      const names: string[] = [];
+      let cursor: string | null = null;
+      do {
+        const body = (await (
+          await get(
+            restarted,
+            `/repos${cursor === null ? '' : `?cursor=${cursor}`}`
+          )
+        ).json()) as { repos: string[]; nextCursor: string | null };
+        names.push(...body.repos);
+        cursor = body.nextCursor;
+      } while (cursor !== null);
+      expect(names.sort()).toEqual(['one', 'three', 'two']);
+      await restarted.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test('reputation storage failures are not mislabeled as invalid DIDs', async () => {
     const memory = new MemoryBackend();
     const backend: Backend & ReplayNonceBackend = {
-      put: (key, bytes) => memory.put(key, bytes),
-      get: (key) => memory.get(key),
-      openScan: (prefix) => memory.openScan(prefix),
-      list: (prefix) =>
-        prefix === 'rep/'
+      put: (k, b) => memory.put(k, b),
+      get: (k) => memory.get(k),
+      openScan: (p) => memory.openScan(p),
+      list: (p) =>
+        p === 'rep/'
           ? Promise.reject(new Error('reputation storage unavailable'))
-          : memory.list(prefix),
-      delete: (key) => memory.delete(key),
-      consumeNonce: (input) => memory.consumeNonce(input),
+          : memory.list(p),
+      delete: (k) => memory.delete(k),
+      consumeNonce: (i) => memory.consumeNonce(i),
     };
-    const server = createServer({ backend });
-    const subject = Identity.create();
-    let error: unknown;
-    try {
-      await server.fetch(
-        new Request(`http://t/reputation/${subject.did}/export`)
-      );
-    } catch (caught) {
-      error = caught;
-    }
-    expect(error).toBeInstanceOf(Error);
-    expect(String(error)).toContain('reputation storage unavailable');
-    await server.close();
+    const srv = createServer({ backend });
+    const err = await expectRejects(
+      get(srv, `/reputation/${Identity.create().did}/export`)
+    );
+    expect(err.message).toContain('reputation storage unavailable');
+    await srv.close();
   });
 });
