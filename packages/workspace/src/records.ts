@@ -83,6 +83,17 @@ export interface RetryMark {
 }
 
 /**
+ * Where a write stands in one client's run of autosave batches. `client`
+ * names the run, such as one editor session, and `seq` counts its batches
+ * from 1 with no gaps. Runs are kept apart per workspace and per key, so
+ * two keys, or two clients of one key, never share a count.
+ */
+export interface BatchSequence {
+  readonly client: string;
+  readonly seq: number;
+}
+
+/**
  * One path a transaction changed: the content id it held before and after,
  * null on the side where the path holds no file.
  */
@@ -123,6 +134,10 @@ export interface JournalEntry {
   // never that actor's signature (ADR 0006).
   readonly actor: WorkspaceActor;
   readonly at: number;
+  // The autosave batch a write was sent as, for `actor.subject`. Left out
+  // of entries that were not sent as one, and of every entry written before
+  // batches existed.
+  readonly batch?: BatchSequence;
   // Hex BLAKE3 over every field above.
   readonly id: string;
 }
@@ -276,7 +291,11 @@ export function workspaceId(
   ).slice(0, 32);
 }
 
-/** The id of a journal entry: a digest of every field but the id itself. */
+/**
+ * The id of a journal entry: a digest of every field but the id itself. A
+ * batch is hashed only where an entry carries one, so an entry without one
+ * keeps the id it had before batches existed.
+ */
 export function entryId(entry: Omit<JournalEntry, 'id'>): string {
   return digest(
     'thaddeus.workspace.entry.v1',
@@ -296,6 +315,9 @@ export function entryId(entry: Omit<JournalEntry, 'id'>): string {
         entry.actor.credential,
       ],
       entry.at,
+      ...(entry.batch === undefined
+        ? []
+        : [[entry.batch.client, entry.batch.seq]]),
     ])
   );
 }

@@ -11,7 +11,11 @@ import { Identity, ready } from '@thaddeus.run/identity';
 import { Migrator, PATCH_FILES, Source, transfer } from '@thaddeus.run/migrate';
 import { MemoryBackend } from '@thaddeus.run/persist';
 import { createServer } from '@thaddeus.run/server';
-import type { Backend, ReplayNonceBackend } from '@thaddeus.run/store';
+import type {
+  Backend,
+  ConditionalBackend,
+  ReplayNonceBackend,
+} from '@thaddeus.run/store';
 import {
   CALL_BYTES,
   createWorkspaceHandler,
@@ -55,6 +59,8 @@ export interface WorkspaceMeasureOptions {
   readonly coldRepeats: number;
   /** A fresh origin: a FileBackend directory or an S3Backend prefix. */
   readonly origin: Origin;
+  /** Private retry store on the agent's machine. */
+  readonly local?: ConditionalBackend;
   readonly originName: string;
   readonly log: (line: string) => void;
 }
@@ -92,6 +98,10 @@ export interface WorkspaceMeasureResult {
   readonly repository: { records: number; bytes: number };
   // The base revision record every first use of the base loads.
   readonly revisionBytes: number;
+  // Mean local writes per batch. The service traffic is in calls, as for
+  // ordinary writes. Divide each byte count by size for write amplification
+  // relative to the final file.
+  readonly autosave: { localWrites: number; localBytes: number };
   readonly calls: CallResult[];
 }
 
@@ -603,6 +613,48 @@ export async function measureWorkspaces(
       agent.query(ws.id, { text: 'export const', prefix: 'src/d0000/' })
     );
 
+    // Eight successive versions of one file, first as separate writes,
+    // then as one autosave. Time the entire burst, including local storage
+    // and the acknowledgment but no idle delay. Separate workspaces and
+    // paths keep the two runs from reusing each other's sealed content.
+    const direct = await agent.create();
+    const batched = await agent.create();
+    const local = options.local ?? new MemoryBackend();
+    let localWrites = 0;
+    let localBytes = 0;
+    const saves = await agent.autosave(batched.id, {
+      delayMs: 60_000,
+      store: {
+        conditionalWrites: local.conditionalWrites,
+        getVersioned: (key) => local.getVersioned(key),
+        putIf(key, bytes, expected) {
+          localWrites++;
+          localBytes += bytes.byteLength;
+          return local.putIf(key, bytes, expected);
+        },
+      },
+    });
+    const version = (i: number, j: number) => {
+      const bytes = encoder.encode(fileText(0, size));
+      bytes.set(encoder.encode(`// edit ${i}.${j}\n`));
+      return bytes;
+    };
+    await measure('write 8 edits', 'warm', repeats, async (i) => {
+      for (let j = 0; j < 8; j++) {
+        await agent.write(
+          direct.id,
+          [{ kind: 'write', path: 'a.ts', bytes: version(i, j) }],
+          { expect: { seq: i * 8 + j } }
+        );
+      }
+    });
+    await measure('autosave 8 edits', 'warm', repeats, async (i) => {
+      for (let j = 0; j < 8; j++) {
+        await saves.edit('b.ts', version(i, j));
+      }
+      await saves.flush();
+    });
+
     // A whole change, as an agent makes it with no checkout: a workspace on
     // the newest version, three files read and then patched, a checkpoint,
     // a proposal and a landing. Each landing moves main, so the next change
@@ -667,6 +719,10 @@ export async function measureWorkspaces(
       startedAt,
       repository: { records: trusted.length, bytes: repositoryBytes },
       revisionBytes,
+      autosave: {
+        localWrites: whole(localWrites / repeats),
+        localBytes: whole(localBytes / repeats),
+      },
       calls,
     };
   } finally {

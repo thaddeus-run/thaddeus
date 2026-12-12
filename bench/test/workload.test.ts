@@ -451,6 +451,13 @@ describe('bench coordination and workspaces', () => {
     expect(call('create', 'warm').origin.puts).toBe(3);
     expect(call('write 1 file', 'warm').origin.puts).toBe(4);
     expect(call('write 3 files', 'warm').origin.puts).toBe(10);
+    const batch = call('autosave 8 edits', 'warm');
+    expect(batch.origin.nonces).toBe(1);
+    expect(batch.origin.puts).toBe(call('write 1 file', 'warm').origin.puts);
+    expect(batch.origin.putBytes).toBeLessThan(
+      call('write 8 edits', 'warm').origin.putBytes
+    );
+    expect(result.autosave.localBytes).toBeGreaterThan(8 * result.size);
     expect(call('read 1 base file', 'warm').origin.puts).toBe(1);
     expect(call('get', 'warm').origin.puts).toBe(0);
     expect(call('patch 1 line', 'warm').origin.nonces).toBe(2);

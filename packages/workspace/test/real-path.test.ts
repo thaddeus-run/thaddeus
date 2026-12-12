@@ -237,15 +237,17 @@ describe('separate service and agent processes over HTTP and FileBackend', () =>
       );
       expect(afterRestart[2]?.value).toMatchObject({ seq: 1, retried: true });
 
-      // SIGKILL immediately after journal create -> retry recovers committed write without duplicating.
+      // Kill the service immediately after journal creation. A fresh agent
+      // has only its local store, not the original bytes, retry id or name.
       await running.end();
       running = await serve(dir, port, { DIE_AFTER_JOURNAL: '1' });
       const cut = act(h2, two, [
         {
-          call: 'write',
+          call: 'autosave',
           workspace: ws2,
-          retry: 'two-cut',
-          edits: [{ path: 'notes/cut.md', text: 'cut\n' }],
+          path: 'notes/cut.md',
+          text: 'cut\n',
+          name: 'cut',
         },
       ]);
       expect(cut[0]).toEqual({ ok: false, status: 0, code: 'no_answer' });
@@ -253,16 +255,50 @@ describe('separate service and agent processes over HTTP and FileBackend', () =>
       expect(running.child.signalCode).toBe('SIGKILL');
       running = await serve(dir, port);
       const resent = act(h2, two, [
-        {
-          call: 'write',
-          workspace: ws2,
-          retry: 'two-cut',
-          edits: [{ path: 'notes/cut.md', text: 'cut\n' }],
-        },
+        { call: 'resume', workspace: ws2 },
         { call: 'read', workspace: ws2, path: 'notes/cut.md' },
       ]);
-      expect(resent[0]?.value).toMatchObject({ seq: 1, retried: true });
-      expect((resent[1]?.value as { text: string }).text).toBe('cut\n');
+      expect(resent[0]?.value).toMatchObject({
+        state: 'checkpointed',
+        checkpoint: 'cut',
+        seq: 1,
+        clientSeq: 1,
+      });
+      expect(resent[1]?.value).toMatchObject({ text: 'cut\n' });
+
+      // Kill the agent before the timer fires. On restart it sends the
+      // unsent draft as the next batch in the same stream.
+      const killed = Bun.spawnSync(['bun', AGENT, 'run', h2], {
+        stdin: new TextEncoder().encode(
+          JSON.stringify({
+            ...two,
+            tenant: 'acme',
+            repo: 'web',
+            steps: [
+              {
+                call: 'autosave',
+                workspace: ws2,
+                path: 'notes/cut.md',
+                text: 'next',
+                dieAfterEdit: true,
+              },
+            ],
+          })
+        ),
+      });
+      expect(killed.signalCode).toBe('SIGKILL');
+      const recovered = act(h2, two, [
+        { call: 'get', workspace: ws2 },
+        { call: 'resume', workspace: ws2 },
+        { call: 'read', workspace: ws2, path: 'notes/cut.md' },
+      ]);
+      expect(recovered[0]?.value).toMatchObject({ seq: 1 });
+      expect(recovered[1]?.value).toMatchObject({
+        state: 'saved',
+        seq: 2,
+        clientSeq: 2,
+      });
+      expect(recovered[2]?.value).toMatchObject({ text: 'next' });
     } finally {
       for (const one of stop) await one();
       stop = [];

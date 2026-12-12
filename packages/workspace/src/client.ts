@@ -11,6 +11,7 @@ import {
 } from '@thaddeus.run/authority';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 
+import { type Autosave, type AutosaveOptions, openAutosave } from './autosave';
 import type { SessionToken } from './dispatch';
 import type { WorkspaceErrorDetails } from './errors';
 import {
@@ -46,6 +47,7 @@ import {
   TOKEN_HEADER,
   type WorkspaceOp,
   type WorkspaceStatus,
+  type WriteInput,
   type WriteResult,
 } from './protocol';
 import type { WorkspaceMember } from './records';
@@ -389,15 +391,27 @@ export class WorkspaceClient {
     return { contentId, bytes: whole };
   }
 
+  /** Opens this key's pending edits, scheduling any unfinished save again. */
+  autosave(workspace: string, options: AutosaveOptions): Promise<Autosave> {
+    return openAutosave(this, this.#key.did, workspace, options);
+  }
+
   /** Commits file edits as one transaction. */
   write(
     workspace: string,
     edits: readonly FileEdit[],
-    options: { readonly retry?: string; readonly expect?: ExpectSeq } = {}
+    options:
+      | {
+          readonly retry?: string;
+          readonly expect?: ExpectSeq;
+          readonly batch?: never;
+        }
+      | Required<Omit<WriteInput, 'edits'>> = {}
   ): Promise<WriteResult> {
     return this.#call('write', workspace, {
       retry: options.retry ?? crypto.randomUUID(),
       ...(options.expect === undefined ? {} : { expect: options.expect }),
+      ...(options.batch === undefined ? {} : { batch: options.batch }),
       edits,
     });
   }

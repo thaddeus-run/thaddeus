@@ -129,9 +129,8 @@ so a change one process acknowledged is seen by the next decision in every
 process. Landings on different views no longer wait for each other. The
 [design](superpowers/specs/2026-12-10-tha-68-multi-node-coordination-design.md)
 defines when each mutation takes effect and is acknowledged, including saves,
-checkpoints and budget updates that THA-153 and THA-116 will build, and the
-[verification](tha-68-verification.md) records contention, faults and tail
-latency across processes.
+checkpoints and budget updates. The [verification](tha-68-verification.md)
+records contention, faults and tail latency across processes.
 
 `@thaddeus.run/cache` ([THA-70](https://linear.app/thaddeus-run/issue/THA-70))
 lets one node fetch an immutable object once and serve it to every workspace. It
@@ -170,24 +169,23 @@ an agent needs. Every CLI command prints JSON with `--json`. The
 [design](superpowers/specs/2026-12-12-tha-169-agent-structured-api-design.md)
 and the [agent guide](agent-guide.md) have the details.
 
+[THA-153](https://linear.app/thaddeus-run/issue/THA-153) adds
+[autosave](../packages/workspace/README.md#autosave) to the workspace SDK. An
+editor keeps pending edits in a private local store and sends numbered batches.
+The service acknowledges a batch once its journal entry commits. The editor
+retries the same batch after a lost reply or restart. A named checkpoint flushes
+pending edits and fixes their journal position, content revision and workspace
+base. The [verification](tha-153-verification.md) records recovery and the cost
+of a batch.
+
 ### Direction
 
-Nothing below has shipped, apart from the parts of the workspace paragraph that
-the section above describes.
-[THA-153](https://linear.app/thaddeus-run/issue/THA-153) owns saves and
-checkpoints, and [THA-155](https://linear.app/thaddeus-run/issue/THA-155) owns
-integration agents. Execution workers and the development interface are ThadHub
-work, which lives under `ee/` and is source-available under the Functional
-Source License (`ee/LICENSE`) rather than Apache-2.0.
+[THA-155](https://linear.app/thaddeus-run/issue/THA-155) owns integration
+agents. Execution workers and the development interface are ThadHub work, which
+lives under `ee/` and is source-available under the Functional Source License
+(`ee/LICENSE`).
 
-**Workspaces.** A workspace points at an immutable base revision and stores only
-what changed, which has shipped. Each save carries a retry identifier and a
-sequence number, and the service acknowledges a save only after it is durably
-committed; THA-152's transactions already work this way, and THA-153 turns them
-into autosave batches. Named checkpoints bind an exact revision to the journal
-entry that produced it. Base updates happen only at explicit safe boundaries.
-Shared workspaces need version-checked writes, so the last writer never silently
-wins.
+**Workspaces.** Base updates will happen only at explicit safe boundaries.
 
 **Execution.** Build and test workers attach on demand. Their concurrency has
 its own limit, separate from the number of workspaces. Suspension keeps files

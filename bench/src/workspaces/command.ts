@@ -115,6 +115,7 @@ export async function workspacesCommand(
           repeats,
           coldRepeats: positive('cold-repeats', values['cold-repeats'], 5),
           origin,
+          local: new FileBackend(join(work, `pending-${files}`)),
           originName:
             match === null
               ? 'FileBackend'

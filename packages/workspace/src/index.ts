@@ -1,3 +1,9 @@
+export type {
+  Autosave,
+  AutosaveOptions,
+  SaveState,
+  SavedPosition,
+} from './autosave';
 export {
   closeSession,
   openSession,
@@ -127,6 +133,7 @@ export {
   workspacePrefix,
 } from './records';
 export type {
+  BatchSequence,
   CheckpointRecord,
   JournalEntry,
   MembersRecord,

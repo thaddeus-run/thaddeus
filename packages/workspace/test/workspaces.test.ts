@@ -8,11 +8,13 @@ import {
   CALL_BYTES,
   CALL_FILES,
   createWorkspaceHandler,
+  entryId,
   FILE_BYTES,
   type FileEdit,
   type FilePatchRequest,
   type JournalEntry,
   journalKey,
+  NAME_LENGTH,
   openSession,
   type QueryCursor,
   WorkspaceClient,
@@ -226,6 +228,75 @@ describe('copy-on-write workspaces over an immutable base', () => {
     });
   });
 
+  test('autosave binds the client and batch number to the request and preserves earlier journal ids (THA-153)', async () => {
+    const ws = await open();
+    const entry = async (n: number) =>
+      decodeRecord(
+        (await s.backend.get(journalKey('acme', 'web', ws.id, n))) as Uint8Array
+      ) as JournalEntry;
+    const save = (
+      retry: string,
+      at: number,
+      batch: { client: string; seq: number } | undefined,
+      edits: FileEdit[] = [put('a.txt', retry)]
+    ) =>
+      s.workspaces.write(edit, ws.id, {
+        retry,
+        expect: { seq: at },
+        edits,
+        ...(batch === undefined ? {} : { batch }),
+      });
+    const tab = (n: number) => ({ client: 'tab', seq: n });
+
+    // A write sent before batches existed hashes as it did then.
+    await save('plain', 0, undefined, [put('a.txt', 'a')]);
+    expect((await entry(1)).retry.digest).toBe(
+      '4ce22b42cfd80bdab82b428686ce154860f17b766f10c3cf971991532723d8fc'
+    );
+    expect((await entry(1)).batch).toBeUndefined();
+
+    const b1 = await save('b1', 1, tab(1));
+    expect(b1).toMatchObject({ seq: 2, retried: false, batch: tab(1) });
+    const kept = await stored(s.backend, prefix);
+    // The committed retry id with another batch, other content, or no
+    // batch at all is another request.
+    for (const changed of [
+      () => save('b1', 1, tab(2)),
+      () => save('b1', 1, tab(1), [put('a.txt', 'other')]),
+      () => save('b1', 1, undefined),
+    ]) {
+      await refused(changed, 'retry_reused');
+    }
+    expect(await stored(s.backend, prefix)).toBe(kept);
+
+    // Another client of the same key counts on its own.
+    expect(await save('c1', 2, { client: 'cli', seq: 1 })).toMatchObject({
+      seq: 3,
+      batch: { client: 'cli', seq: 1 },
+    });
+    // The entry id binds the batch, and leaves an entry without one as it was.
+    const { id: committed, ...body } = await entry(2);
+    expect(entryId({ ...body, batch: tab(9) })).not.toBe(committed);
+    expect(
+      entryId({
+        v: 1,
+        workspace: '0'.repeat(32),
+        seq: 1,
+        previous: null,
+        kind: 'write',
+        changes: [{ path: 'a.txt', before: null, after: 'f'.repeat(64) }],
+        retry: { id: 'r', digest: 'd' },
+        actor: {
+          principal: 'did:p',
+          subject: 'did:s',
+          kind: 'agent',
+          credential: 'c',
+        },
+        at: 1000,
+      })
+    ).toBe('9f813cb4738e1c1ffd6c62e931871e9935957b05002f203088d12000754429bc');
+  });
+
   test('bounded listings, slice reads, size bounds and malformed inputs are enforced', async () => {
     const ws = await open();
     await w(ws.id, [
@@ -299,9 +370,36 @@ describe('copy-on-write workspaces over an immutable base', () => {
       { retry: 'r', edits: [del('a'), put('a', 'x')] },
       { retry: 'r', expect: { seq: -1 }, edits: [del('a')] },
       null,
+      // A batch says where the workspace stood, and is a bounded label with
+      // a positive safe number.
+      { retry: 'r', edits: [del('a')], batch: { client: 'tab', seq: 1 } },
+      ...[
+        { client: '', seq: 1 },
+        { client: 'x'.repeat(NAME_LENGTH + 1), seq: 1 },
+        { client: 'a\nb', seq: 1 },
+        { seq: 1 },
+        { client: 'tab', seq: 0 },
+        { client: 'tab', seq: 1.5 },
+        { client: 'tab', seq: 2 ** 53 },
+        { client: 'tab', seq: '1' },
+        'tab',
+        null,
+      ].map((batch) => ({
+        retry: 'r',
+        expect: { seq: 0 },
+        edits: [del('a')],
+        batch,
+      })),
     ]) {
       await refused(s.workspaces.write(edit, ws.id, bad as never), 'malformed');
     }
+    const badPatch = {
+      files: [fp('src/lib.rs', 'a', 'b')],
+      retry: 'r',
+      read: DUMMY_READ,
+      batch: { client: 'tab', seq: 1 },
+    };
+    await refused(s.workspaces.patch(edit, read, ws.id, badPatch), 'malformed');
     await refused(
       s.workspaces.read(read, ws.id, { files: [{ path: 'a' }, { path: 'a' }] }),
       'malformed'
