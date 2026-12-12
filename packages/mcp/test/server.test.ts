@@ -384,17 +384,26 @@ describe('what a client sends that the service never sees', () => {
     const answers = JSON.parse(lines[0] ?? '') as { id: number }[];
     expect(answers.map((a) => a.id)).toEqual([1, 2]);
     expect(server.initialized).toBe(false);
-    // An empty batch, and an id that is neither a string nor a number, are
-    // invalid requests, answered with id null and never run.
+    // An empty batch, and an id that is neither a string nor a number (null
+    // included, which MCP forbids), are invalid requests, answered with id
+    // null and never run.
     await batched.receive('[]');
     await batched.receive(
       JSON.stringify({ jsonrpc: '2.0', id: true, method: 'ping' })
+    );
+    await batched.receive(
+      JSON.stringify({ jsonrpc: '2.0', id: null, method: 'ping' })
     );
     expect(lines.slice(1).map((line) => JSON.parse(line) as unknown)).toEqual([
       {
         jsonrpc: '2.0',
         id: null,
         error: { code: -32600, message: 'an empty batch' },
+      },
+      {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'an id is a string or a number' },
       },
       {
         jsonrpc: '2.0',

@@ -29,8 +29,12 @@ const pending = new Map<
 >();
 // When the server's stdout ends, every request still waiting fails, so the
 // driver stops instead of waiting for an answer that cannot come.
+// Set once the server's stdout has ended: a request sent after that fails
+// at once.
+let closed: Error | null = null;
 const fail = (why: string): void => {
-  for (const { reject } of pending.values()) reject(new Error(why));
+  closed = new Error(why);
+  for (const { reject } of pending.values()) reject(closed);
   pending.clear();
 };
 void (async () => {
@@ -61,6 +65,7 @@ void (async () => {
 })();
 let next = 1;
 const request = (method: string, params?: unknown): Promise<unknown> => {
+  if (closed !== null) return Promise.reject(closed);
   const id = next++;
   const answered = new Promise((resolve, reject) =>
     pending.set(id, { resolve, reject })

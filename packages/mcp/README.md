@@ -72,12 +72,14 @@ text. A refusal is a result with `isError` set and the service's stable code:
 }
 ```
 
-A call whose request or answer broke off on the network is `unreachable`, and
-every call that changes something takes a `retry` id, so sending the same call
-again with the same id is safe. Arguments of the wrong shape are `malformed`
-before anything is sent. A `read` answers at most 64 KiB of content
-(`READ_BYTES`), so the answer fits in a model's context; a file cut short says
-its whole size and `next`, the byte offset to read on from.
+A call whose request or answer broke off on the network is `unreachable`.
+`create`, `write`, `patch` and `checkpoint` take a `retry` id, so sending the
+same call again with the same id is safe; `propose` and `land` are safe to send
+again as they are, and `share` names the membership version it replaces.
+Arguments of the wrong shape are `malformed` before anything is sent. A `read`
+answers at most 64 KiB of content (`READ_BYTES`), so the answer fits in a
+model's context; a file cut short says its whole size and `next`, the byte
+offset to read on from.
 
 ## As a library
 

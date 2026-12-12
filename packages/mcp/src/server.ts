@@ -152,21 +152,17 @@ export class McpServer {
     }
     const request = message as unknown as Request;
     const id = request.id;
-    // An id is a string or a number; anything else is no request.
-    if (
-      id !== undefined &&
-      id !== null &&
-      typeof id !== 'string' &&
-      typeof id !== 'number'
-    ) {
+    // A notification has no id member. A request's id is a string or a
+    // number: MCP forbids null, which JSON-RPC 2.0 allows.
+    if (id !== undefined && typeof id !== 'string' && typeof id !== 'number') {
       return McpServer.#error(
         null,
         INVALID_REQUEST,
         'an id is a string or a number'
       );
     }
-    // A notification has no id and gets no answer.
-    if (id === undefined || id === null) {
+    // A notification gets no answer.
+    if (id === undefined) {
       if (request.method === 'notifications/initialized') {
         this.#initialized = true;
       }
