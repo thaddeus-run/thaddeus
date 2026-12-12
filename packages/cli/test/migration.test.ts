@@ -21,7 +21,7 @@ const servers = new Set<ReturnType<typeof Bun.spawn>>();
 beforeAll(() => {
   const build = Bun.spawnSync({
     cmd: ['bun', 'build', '--compile', '--outfile', binary, 'src/bin.ts'],
-    cwd: resolve(import.meta.dir, '..', '..', 'cli'),
+    cwd: resolve(import.meta.dir, '..'),
     stdout: 'pipe',
     stderr: 'pipe',
   });

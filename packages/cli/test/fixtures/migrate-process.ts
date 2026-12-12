@@ -17,11 +17,6 @@ import {
 } from '@thaddeus.run/authority';
 import { Client } from '@thaddeus.run/client';
 import { Identity, ready } from '@thaddeus.run/identity';
-import { FileBackend } from '@thaddeus.run/persist';
-import { unwrapKey } from '@thaddeus.run/store';
-import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-
 import {
   MigrationError,
   Migrator,
@@ -30,7 +25,11 @@ import {
   Source,
   transfer,
   verifyArchive,
-} from '../../src';
+} from '@thaddeus.run/migrate';
+import { FileBackend } from '@thaddeus.run/persist';
+import { unwrapKey } from '@thaddeus.run/store';
+import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 await ready();
 
