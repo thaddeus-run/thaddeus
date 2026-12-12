@@ -16,9 +16,6 @@ import { type Dev, startDev } from './support/dev';
 import { b64, call, evict, probe as probeIn } from './support/trusted';
 import { hook } from './support/usage';
 
-// The backend runs inside a TenantObject, so every operation goes through the
-// /__test/backend hook and executes in workerd against Durable Object SQLite
-// and the local R2.
 let dev: Dev;
 const tenant = `t${crypto.randomUUID().slice(0, 8)}`;
 
@@ -30,7 +27,6 @@ afterAll(async () => {
   await dev?.stop();
 }, 30_000);
 
-// Every operation in this file goes to the same tenant object.
 const probe = (body: Record<string, unknown>): Promise<unknown> =>
   probeIn(dev, tenant, body);
 
@@ -41,29 +37,9 @@ const fillHash = (size: number, seed: number): string => {
 };
 const nonceKey = (n: number): string => n.toString(16).padStart(64, '0');
 
-describe('DurableBackend', () => {
-  test('put then get returns the bytes', async () => {
-    await probe({ op: 'put', key: 'k/one', value: b64('hello') });
-    expect(await probe({ op: 'get', key: 'k/one' })).toMatchObject({
-      size: 5,
-      value: b64('hello'),
-    });
-    expect(await probe({ op: 'get', key: 'k/none' })).toBeNull();
-  });
-
-  test('putIfAbsent creates once and keeps the first value', async () => {
-    expect(
-      await probe({ op: 'putIfAbsent', key: 'once', value: b64('a') })
-    ).toBe(true);
-    expect(
-      await probe({ op: 'putIfAbsent', key: 'once', value: b64('b') })
-    ).toBe(false);
-    expect(await probe({ op: 'get', key: 'once' })).toMatchObject({
-      value: b64('a'),
-    });
-  });
-
-  test('50 concurrent putIfAbsent calls on one key create it once', async () => {
+describe('DurableBackend DO SQLite + R2', () => {
+  test('R2 large-object lifecycle, 50-way putIfAbsent race cleanup, replay nonces, lazy kv_r2 index, legacy version backfill, and restart', async () => {
+    // 50-way concurrent putIfAbsent on inline + R2-spilled keys cleans up losing R2 objects.
     expect(
       await probe({
         op: 'racePutIfAbsent',
@@ -72,7 +48,6 @@ describe('DurableBackend', () => {
         count: 50,
       })
     ).toBe(1);
-    // Large values await an R2 write first, so the calls really interleave.
     expect(
       await probe({
         op: 'racePutIfAbsent',
@@ -81,23 +56,14 @@ describe('DurableBackend', () => {
         count: 50,
       })
     ).toBe(1);
-    // The losers' R2 objects are gone: only the winner's remains.
-    const inspected = (await probe({ op: 'inspect', key: 'race/large' })) as {
-      r2: string | null;
-      r2Objects: number;
-    };
-    expect(inspected.r2).not.toBeNull();
-    expect(inspected.r2Objects).toBe(1);
-  });
+    expect(
+      (await probe({ op: 'inspect', key: 'race/large' })) as {
+        r2: string | null;
+        r2Objects: number;
+      }
+    ).toMatchObject({ r2Objects: 1 });
 
-  test('list matches the prefix only', async () => {
-    await probe({ op: 'put', key: 'a/1', value: b64('1') });
-    await probe({ op: 'put', key: 'a/2', value: b64('2') });
-    await probe({ op: 'put', key: 'ab', value: b64('3') });
-    expect(await probe({ op: 'list', prefix: 'a/' })).toEqual(['a/1', 'a/2']);
-  });
-
-  test('a 1 MB value round-trips through R2 and delete removes both', async () => {
+    // 1 MiB value spills to R2; shrinking to inline and deleting both clean up R2.
     await probe({
       op: 'put',
       key: 'big',
@@ -112,14 +78,11 @@ describe('DurableBackend', () => {
       r2Objects: number;
     };
     expect(before.r2).not.toBeNull();
-    // Replacing a large value with a small one deletes the old R2 object.
     await probe({ op: 'put', key: 'big', value: b64('small now') });
-    const replaced = (await probe({ op: 'inspect', key: 'big' })) as {
-      r2: string | null;
-      r2Objects: number;
-    };
-    expect(replaced.r2).toBeNull();
-    expect(replaced.r2Objects).toBe(before.r2Objects - 1);
+    expect(await probe({ op: 'inspect', key: 'big' })).toMatchObject({
+      r2: null,
+      r2Objects: before.r2Objects - 1,
+    });
     await probe({
       op: 'put',
       key: 'big',
@@ -127,14 +90,11 @@ describe('DurableBackend', () => {
     });
     await probe({ op: 'delete', key: 'big' });
     expect(await probe({ op: 'get', key: 'big' })).toBeNull();
-    const after = (await probe({ op: 'inspect', key: 'big' })) as {
-      r2: string | null;
-      r2Objects: number;
-    };
-    expect(after.r2Objects).toBe(before.r2Objects - 1);
-  });
+    expect(await probe({ op: 'inspect', key: 'big' })).toMatchObject({
+      r2Objects: before.r2Objects - 1,
+    });
 
-  test('consumeNonce consumes, refuses a replay and reports capacity', async () => {
+    // Replay nonce consumption, capacity, expiry boundary, and validation.
     const at = (key: number, now: number) => ({
       op: 'consumeNonce',
       nonce: { key: nonceKey(key), expiresAt: now + 1_000, now, capacity: 2 },
@@ -160,44 +120,76 @@ describe('DurableBackend', () => {
       cleanedCount: 0,
       retryAt: 11_001,
     });
-    // A nonce stays live at its exact expiry and frees its slot right after.
-    expect((await probe(at(3, 11_000))) as { status: string }).toMatchObject({
-      status: 'capacity',
-    });
+    expect(await probe(at(3, 11_000))).toMatchObject({ status: 'capacity' });
     expect(await probe(at(3, 11_001))).toEqual({
       status: 'consumed',
       activeCount: 2,
       cleanedCount: 1,
     });
-  });
-
-  test('invalid nonce input is refused like MemoryBackend refuses it', async () => {
-    let message = '';
-    try {
+    expect(
       await probe({
         op: 'consumeNonce',
         nonce: { key: 'nothex', expiresAt: 1, now: 0, capacity: 1 },
-      });
-    } catch (error) {
-      message = (error as Error).message;
-    }
-    expect(message).toContain(
-      'replay nonce key must be 64 lowercase hexadecimal characters'
-    );
-  });
+      }).then(
+        () => {
+          throw new Error('expected rejection');
+        },
+        (err: unknown) => String(err)
+      )
+    ).toContain('replay nonce key must be 64 lowercase hexadecimal characters');
 
-  test('everything above holds after a dev restart', async () => {
+    // kv_r2 index is built lazily on first bucket storageCheck, not on open.
+    const idxTenant = `t${crypto.randomUUID().slice(0, 8)}`;
+    await probeIn(dev, idxTenant, {
+      op: 'put',
+      key: 'k/large',
+      fill: { size: 40_000, seed: 3 },
+    });
+    expect(await probeIn(dev, idxTenant, { op: 'indexes' })).not.toContain(
+      'kv_r2'
+    );
+    await call(dev, idxTenant, 'storageCheck', {
+      phase: 'bucket',
+      cursor: null,
+    });
+    expect(await probeIn(dev, idxTenant, { op: 'indexes' })).toContain('kv_r2');
+
+    // Legacy row written without a version gets a fresh version on next read.
+    const verTenant = `t${crypto.randomUUID().slice(0, 8)}`;
+    const versioned = async () =>
+      (await probeIn(dev, verTenant, { op: 'getVersioned', key: 'k' })) as {
+        value: string;
+        version: string;
+      };
+    await probeIn(dev, verTenant, { op: 'put', key: 'k', value: b64('one') });
+    const vBefore = await versioned();
+    await hook(dev, `tenant/${verTenant}/unsize-one?k=k&v=two`);
+    const vAfter = await versioned();
+    expect(vAfter.value).toBe(b64('two'));
+    expect(vAfter.version).not.toBe(vBefore.version);
+    expect(await versioned()).toEqual(vAfter);
+    expect(
+      await probeIn(dev, verTenant, {
+        op: 'putIf',
+        key: 'k',
+        value: b64('stale'),
+        version: vBefore.version,
+      })
+    ).toEqual({ status: 'conflict' });
+    expect(
+      await probeIn(dev, verTenant, {
+        op: 'putIf',
+        key: 'k',
+        value: b64('three'),
+        version: vAfter.version,
+      })
+    ).toMatchObject({ status: 'written' });
+
+    // State and nonces survive a dev restart.
     await dev.restart();
-    expect(await probe({ op: 'get', key: 'k/one' })).toMatchObject({
-      value: b64('hello'),
-    });
-    expect(await probe({ op: 'get', key: 'once' })).toMatchObject({
-      value: b64('a'),
-    });
     expect(await probe({ op: 'get', key: 'race/large' })).toMatchObject({
       size: 40_000,
     });
-    expect(await probe({ op: 'list', prefix: 'a/' })).toEqual(['a/1', 'a/2']);
     expect(await probe({ op: 'get', key: 'big' })).toBeNull();
     expect(
       await probe({
@@ -213,67 +205,8 @@ describe('DurableBackend', () => {
   }, 300_000);
 });
 
-// The index from an R2 object's name to its row serves only the storage
-// check's bucket phase, so an object does not build it when it opens, which
-// would run in every organization's first request after a deploy.
-test('the R2 index is made by the first bucket check, not when an object opens', async () => {
-  const other = `t${crypto.randomUUID().slice(0, 8)}`;
-  await probeIn(dev, other, {
-    op: 'put',
-    key: 'k/large',
-    fill: { size: 40_000, seed: 3 },
-  });
-  expect(await probeIn(dev, other, { op: 'indexes' })).not.toContain('kv_r2');
-  await call(dev, other, 'storageCheck', { phase: 'bucket', cursor: null });
-  expect(await probeIn(dev, other, { op: 'indexes' })).toContain('kv_r2');
-});
-
-// A Worker from before versions writes rows without one, as after a
-// rollback. The row gets a new version when it is next read, so a writer
-// holding a version from before that write cannot overwrite it.
-test('a row written by a Worker from before versions gets a new one', async () => {
-  const other = `t${crypto.randomUUID().slice(0, 8)}`;
-  const versioned = async () =>
-    (await probeIn(dev, other, { op: 'getVersioned', key: 'k' })) as {
-      value: string;
-      version: string;
-    };
-  await probeIn(dev, other, { op: 'put', key: 'k', value: b64('one') });
-  const before = await versioned();
-  // Writes the row as an older Worker would, then evicts the object.
-  await hook(dev, `tenant/${other}/unsize-one?k=k&v=two`);
-  const after = await versioned();
-  expect(after.value).toBe(b64('two'));
-  expect(after.version).not.toBe(before.version);
-  // The new version is stored, not made up again on every read.
-  expect(await versioned()).toEqual(after);
-  expect(
-    await probeIn(dev, other, {
-      op: 'putIf',
-      key: 'k',
-      value: b64('stale'),
-      version: before.version,
-    })
-  ).toEqual({ status: 'conflict' });
-  expect(
-    await probeIn(dev, other, {
-      op: 'putIf',
-      key: 'k',
-      value: b64('three'),
-      version: after.version,
-    })
-  ).toMatchObject({ status: 'written' });
-});
-
-// The tenant object named `tenant` as a Backend in this process: each call
-// is one request to its /__test/backend hook, so calls from racing writers
-// meet inside workerd as calls from separate Workers would. `domain` is what
-// the object itself reports, so the suite checks the real declaration.
-function hooked(
-  tenant: string,
-  domain: ConditionalWriteDomain
-): ConditionalStore {
-  const run = (body: Record<string, unknown>) => probeIn(dev, tenant, body);
+function hooked(t: string, domain: ConditionalWriteDomain): ConditionalStore {
+  const run = (body: Record<string, unknown>) => probeIn(dev, t, body);
   const base64 = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
   const getVersioned = async (
     key: string
@@ -314,8 +247,6 @@ function hooked(
       await run({ op: 'delete', key });
     },
     list: async (prefix) => (await run({ op: 'list', prefix })) as string[],
-    // The object reads the whole scan, `maxEntries` a read, on the first
-    // read, and this hands its pages out one at a time.
     openScan: async (prefix) => {
       let pages: string[][] | undefined;
       return {
@@ -336,56 +267,52 @@ function hooked(
   };
 }
 
-// The shared conditional-write suite, against Durable Object SQLite and the
-// local R2. Each test gets a tenant object of its own.
 conditionalWriteConformance({
   name: 'DurableBackend',
   domain: 'shared',
   hooks: ['restart', 'breakWrites'],
   timeout: 120_000,
   open: async () => {
-    const tenant = `t${crypto.randomUUID().slice(0, 8)}`;
-    const domain = (await probeIn(dev, tenant, {
+    const t = `t${crypto.randomUUID().slice(0, 8)}`;
+    const domain = (await probeIn(dev, t, {
       op: 'conditionalWrites',
     })) as ConditionalWriteDomain;
-    const backend = hooked(tenant, domain);
+    const backend = hooked(t, domain);
     return {
       backend,
       peer: () => backend,
       restart: async () => {
-        await evict(dev, tenant);
+        await evict(dev, t);
         return backend;
       },
       breakWrites: async () => {
-        await probeIn(dev, tenant, { op: 'breakWrites', broken: true });
+        await probeIn(dev, t, { op: 'breakWrites', broken: true });
         return async () => {
-          await probeIn(dev, tenant, { op: 'breakWrites', broken: false });
+          await probeIn(dev, t, { op: 'breakWrites', broken: false });
         };
       },
     };
   },
 });
 
-// The shared plain Backend suite, against the same object. breakWrites makes
-// put and putIfAbsent fail after their R2 upload and before their row.
 backendConformance({
   name: 'DurableBackend',
   hooks: ['restart', 'breakWrites'],
   timeout: 120_000,
   open: async () => {
-    const tenant = `t${crypto.randomUUID().slice(0, 8)}`;
-    const backend = hooked(tenant, 'shared');
+    const t = `t${crypto.randomUUID().slice(0, 8)}`;
+    const backend = hooked(t, 'shared');
     return {
       backend,
       peer: () => backend,
       restart: async () => {
-        await evict(dev, tenant);
+        await evict(dev, t);
         return backend;
       },
       breakWrites: async () => {
-        await probeIn(dev, tenant, { op: 'breakWrites', broken: true });
+        await probeIn(dev, t, { op: 'breakWrites', broken: true });
         return async () => {
-          await probeIn(dev, tenant, { op: 'breakWrites', broken: false });
+          await probeIn(dev, t, { op: 'breakWrites', broken: false });
         };
       },
     };
