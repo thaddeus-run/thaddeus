@@ -226,27 +226,26 @@ describe('compiled standalone binary', () => {
     const owner = Identity.create();
     const other = Identity.create();
     const store = new MemoryStore();
-    const ref1 = await store.put(new TextEncoder().encode('one'), owner);
-    const obj1 = store.current(ref1.plaintext_id)!;
-    const bundle1 = encodeBundle(
-      [],
-      [obj1],
-      [...store.caps(ref1.plaintext_id)]
-    );
-    const ref2 = await store.put(new TextEncoder().encode('two-bigger'), owner);
-    const obj2 = store.current(ref2.plaintext_id)!;
-    const bundle2 = encodeBundle(
-      [],
-      [obj2],
-      [...store.caps(ref2.plaintext_id)]
-    );
+    const putBundle = async (text: string) => {
+      const ref = await store.put(new TextEncoder().encode(text), owner);
+      const obj = store.current(ref.plaintext_id)!;
+      return {
+        bytes: encodeRecord(obj).byteLength,
+        bundle: encodeBundle([], [obj], [...store.caps(ref.plaintext_id)]),
+      };
+    };
+    const b1 = await putBundle('one');
+    const bExact = await putBundle('two');
+    const bOver = await putBundle('x'.repeat(600));
+    const bThird = await putBundle('3');
+    expect(bOver.bytes).toBeGreaterThan(bExact.bytes);
     const flags = [
       '--max-repositories',
       '1',
       '--max-objects',
-      '1',
+      '2',
       '--max-object-bytes',
-      String(encodeRecord(obj1).byteLength),
+      String(b1.bytes + bExact.bytes),
       '--repository-creation-limit',
       '2',
     ];
@@ -287,18 +286,49 @@ describe('compiled standalone binary', () => {
       ).toBe(201);
 
       expect(
-        (await signedPost(server.url, owner, 'POST', '/repos/r1/push', bundle1))
-          .status
+        (
+          await signedPost(
+            server.url,
+            owner,
+            'POST',
+            '/repos/r1/push',
+            b1.bundle
+          )
+        ).status
       ).toBe(200);
+      // One byte over --max-object-bytes fails while object count has spare capacity.
       const byteOver = await signedPost(
         server.url,
         owner,
         'POST',
         '/repos/r1/push',
-        bundle2
+        bOver.bundle
       );
       expect(byteOver.status).toBe(403);
       expect(await byteOver.json()).toMatchObject({
+        code: 'object_bytes_quota_exceeded',
+      });
+      // Exact --max-object-bytes boundary is accepted, then a 3rd object hits --max-objects.
+      expect(
+        (
+          await signedPost(
+            server.url,
+            owner,
+            'POST',
+            '/repos/r1/push',
+            bExact.bundle
+          )
+        ).status
+      ).toBe(200);
+      const countOver = await signedPost(
+        server.url,
+        owner,
+        'POST',
+        '/repos/r1/push',
+        bThird.bundle
+      );
+      expect(countOver.status).toBe(403);
+      expect(await countOver.json()).toMatchObject({
         code: 'object_quota_exceeded',
       });
 
@@ -344,6 +374,38 @@ describe('compiled standalone binary', () => {
       expect(await new FileBackend(data).list('repo/r1/')).toEqual([]);
     } finally {
       await server.stop();
+    }
+
+    // One byte under an object's encoded size is refused independently of object count.
+    const tight = await serve(mkdtempSync(join(root, 'byte-tight-')), [
+      '--max-object-bytes',
+      String(b1.bytes - 1),
+    ]);
+    try {
+      expect(
+        (
+          await signedPost(
+            tight.url,
+            owner,
+            'POST',
+            '/repos',
+            genesis('bytes', owner)
+          )
+        ).status
+      ).toBe(201);
+      const oneByteOver = await signedPost(
+        tight.url,
+        owner,
+        'POST',
+        '/repos/bytes/push',
+        b1.bundle
+      );
+      expect(oneByteOver.status).toBe(403);
+      expect(await oneByteOver.json()).toMatchObject({
+        code: 'object_bytes_quota_exceeded',
+      });
+    } finally {
+      await tight.stop();
     }
   }, 60_000);
 });

@@ -105,8 +105,29 @@ describe('Client signed-head security', () => {
       ).toContain(code);
     }
 
-    // TOFU owner pin rejects a later substitute owner without moving persisted state.
+    // Independent trust-on-first-use (TOFU) pin: a distinct reader clones
+    // without expectedOwner, pins the first owner durably, and refuses a
+    // later substitute owner without moving persisted state.
+    const reader = Identity.create();
+    const tofuClient = new Client(
+      'http://t',
+      reader,
+      jsonFetch(() => body)
+    );
+    const tofuBackend = new MemoryBackend();
+    body = pullBody([gOwner]);
+    expect(await tofuClient.clone('r', tofuBackend)).toMatchObject({
+      head: { id: gOwner.id },
+    });
     body = pullBody([gOther]);
+    expect(await failMsg(tofuClient.clone('r', tofuBackend))).toContain(
+      'wrong_owner'
+    );
+    const tofuReopened = await new Platform().openDurable('r', tofuBackend);
+    expect(tofuReopened.headRecords.owner).toBe(owner.did);
+    expect(tofuReopened.headRecords.current('main')?.id).toBe(gOwner.id);
+
+    // Explicit expectedOwner pin also rejects a later substitute owner.
     expect(await failMsg(c.clone('r', pinBackend))).toContain('wrong_owner');
     const reopened = await new Platform().openDurable('r', pinBackend);
     expect(reopened.headRecords.owner).toBe(owner.did);

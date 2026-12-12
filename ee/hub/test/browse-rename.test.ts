@@ -147,7 +147,12 @@ beforeAll(async () => {
   await linkKeyByHook(dev, 'alice@hub.test', aliceKey.did);
   await linkKeyByHook(dev, 'bob@hub.test', bobKey.did);
 
-  expect((await createOrg(alice, browseOrg)).status).toBe(201);
+  const mkOrg = async (jar: CookieJar, handle: string) => {
+    const res = await createOrg(jar, handle);
+    await res.text();
+    expect(res.status).toBe(201);
+  };
+  await mkOrg(alice, browseOrg);
   await migrateRepo(dev, aliceKey, browseOrg, 'app', [
     {
       'src/a.ts': 'export const a = 1;\n',
@@ -174,12 +179,12 @@ beforeAll(async () => {
     ).status
   ).toBe(204);
 
-  expect((await createOrg(carol, betaOrg)).status).toBe(201);
+  await mkOrg(carol, betaOrg);
   const carolKey = Identity.create();
   await linkKeyByHook(dev, 'carol@hub.test', carolKey.did);
   await migrateRepo(dev, carolKey, betaOrg, 'app', [{ 'src/a.ts': 'beta\n' }]);
 
-  expect((await createOrg(alice, renFirst)).status).toBe(201);
+  await mkOrg(alice, renFirst);
   renOrgId = await tenantIdOf(dev, renFirst);
   await migrateRepo(dev, aliceKey, renFirst, 'web', [
     { 'src/a.ts': "export const a = 'one';\n" },

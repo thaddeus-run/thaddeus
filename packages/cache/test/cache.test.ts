@@ -451,40 +451,57 @@ describe('ObjectCache disk', () => {
   });
 
   test('recovers cleanly after a writer process is SIGKILLed mid-write', async () => {
-    const [COUNT, SIZE] = [8, 4 * 1024 * 1024];
+    const [COUNT, SIZE] = [12, 8 * 1024 * 1024];
     const obj = (i: number) => new Uint8Array(SIZE).fill(i);
     const names = Array.from({ length: COUNT }, (_, i) => nameOf(obj(i)));
     const idx = new Map(names.map((n, i) => [n, i]));
     const keyHex = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
-    const at = dir();
     const fx = join(import.meta.dir, 'fixtures', 'fill-process.ts');
-    const child = Bun.spawn(
-      [process.execPath, fx, at, keyHex, `${COUNT}`, `${SIZE}`],
-      {
-        stdout: 'pipe',
-        stderr: 'inherit',
+
+    // Catch a real mid-write staging file after at least one entry lands.
+    // Retries up to 3 times in case fast CI disk I/O finishes all writes before SIGSTOP.
+    let at = '';
+    for (let attempt = 0; attempt < 3; attempt++) {
+      at = dir();
+      const child = Bun.spawn(
+        [process.execPath, fx, at, keyHex, `${COUNT}`, `${SIZE}`],
+        { stdout: 'pipe', stderr: 'inherit' }
+      );
+      const reader = child.stdout.getReader();
+      for (let s = ''; !s.includes('ready\n'); ) {
+        const chunk = await reader.read();
+        if (chunk.done) throw new Error(`child exited early: ${s}`);
+        s += dec(chunk.value);
       }
-    );
-    const reader = child.stdout.getReader();
-    for (let s = ''; !s.includes('ready\n'); ) {
-      const chunk = await reader.read();
-      if (chunk.done) throw new Error(`child exited early: ${s}`);
-      s += dec(chunk.value);
+      reader.releaseLock();
+      const staging = join(at, 'v1', 'staging');
+      const deadline = Date.now() + 20_000;
+      let landed = false;
+      let caught = false;
+      for (;;) {
+        if (Date.now() > deadline) throw new Error('never caught a write');
+        if (child.exitCode !== null) break;
+        if (!landed) {
+          landed = entryFiles(at).length >= 1;
+          continue;
+        }
+        if (fs.readdirSync(staging).length === 0) continue;
+        child.kill('SIGSTOP');
+        Bun.sleepSync(2);
+        if (fs.readdirSync(staging).length > 0) {
+          caught = true;
+          break;
+        }
+        child.kill('SIGCONT');
+      }
+      if (caught) {
+        child.kill('SIGKILL');
+        await child.exited;
+        break;
+      }
+      await child.exited;
+      if (attempt === 2) throw new Error('never caught a write');
     }
-    reader.releaseLock();
-    const staging = join(at, 'v1', 'staging');
-    const deadline = Date.now() + 20_000;
-    for (;;) {
-      if (Date.now() > deadline) throw new Error('never caught a write');
-      if (fs.readdirSync(staging).length === 0 || entryFiles(at).length < 1)
-        continue;
-      child.kill('SIGSTOP');
-      Bun.sleepSync(2);
-      if (fs.readdirSync(staging).length > 0) break;
-      child.kill('SIGCONT');
-    }
-    child.kill('SIGKILL');
-    await child.exited;
     expect(fs.readFileSync(join(at, 'lock'), 'utf8').trim()).toMatch(/^\d+$/);
 
     let originReads = 0;
@@ -502,7 +519,7 @@ describe('ObjectCache disk', () => {
       }
     );
     const opened = cache.stats();
-    expect(fs.readdirSync(staging)).toEqual([]);
+    expect(fs.readdirSync(join(at, 'v1', 'staging'))).toEqual([]);
     expect(opened.diskEntries).toBeGreaterThanOrEqual(1);
     for (let i = 0; i < COUNT; i++) {
       const got = await cache.get(names[i]);
@@ -515,5 +532,5 @@ describe('ObjectCache disk', () => {
     });
     expect(originReads).toBe(COUNT - opened.diskEntries);
     await cache.close();
-  }, 30_000);
+  }, 60_000);
 });
