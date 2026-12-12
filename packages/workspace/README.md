@@ -66,20 +66,24 @@ const found = await client.query(ws.id, { text: 'timeout' });
 
 ## Calls
 
-| Call      | Scope             | What it does                                           |
-| --------- | ----------------- | ------------------------------------------------------ |
-| `session` | the one it names  | Says what the credential may do right now              |
-| `create`  | `edit`            | Opens a workspace on a view's version                  |
-| `list`    | `read`            | The workspaces the caller's key owns or is a member of |
-| `get`     | `read`            | Base, sequence, changed-path count and access          |
-| `files`   | `read`            | The files in path order, a page at a time              |
-| `changes` | `read`            | The paths that differ from the base                    |
-| `read`    | `read`            | Files, whole or in slices, at most 8 MiB a call        |
-| `write`   | `edit`            | File edits with exact bytes, as one transaction        |
-| `patch`   | `edit` and `read` | Text edits the service applies, as one transaction     |
-| `query`   | `read`            | Lines that hold a text, a page at a time               |
-| `members` | `read`            | Who the workspace is shared with                       |
-| `share`   | `edit`            | Replaces who it is shared with, for its owner          |
+| Call          | Scope             | What it does                                           |
+| ------------- | ----------------- | ------------------------------------------------------ |
+| `session`     | the one it names  | Says what the credential may do right now              |
+| `create`      | `edit`            | Opens a workspace on a view's version                  |
+| `list`        | `read`            | The workspaces the caller's key owns or is a member of |
+| `get`         | `read`            | Base, sequence, changed-path count and access          |
+| `files`       | `read`            | The files in path order, a page at a time              |
+| `changes`     | `read`            | The paths that differ from the base                    |
+| `read`        | `read`            | Files, whole or in slices, at most 8 MiB a call        |
+| `write`       | `edit`            | File edits with exact bytes, as one transaction        |
+| `patch`       | `edit` and `read` | Text edits the service applies, as one transaction     |
+| `query`       | `read`            | Lines that hold a text, a page at a time               |
+| `members`     | `read`            | Who the workspace is shared with                       |
+| `share`       | `edit`            | Replaces who it is shared with, for its owner          |
+| `checkpoint`  | `edit`            | Names what the workspace holds now                     |
+| `checkpoints` | `read`            | The checkpoints in order, with their proposals         |
+| `propose`     | `edit`            | Offers a checkpoint for landing on its base's view     |
+| `land`        | `integrate`       | Makes a proposed checkpoint the view's next version    |
 
 `openSession` and `closeSession` issue and revoke the credential a session is.
 Every call has a bound, listed in `src/limits.ts`. A call that names more files,
@@ -123,6 +127,30 @@ try {
 }
 ```
 
+## Checkpoints, proposals and landings
+
+A change ends on the service, with nothing to push:
+
+```ts
+const checkpoint = await client.checkpoint(ws.id, 'raise timeout', {
+  expect: { seq: written.seq },
+});
+await client.propose(ws.id, 'raise timeout');
+const landed = await client.land(ws.id, 'raise timeout'); // needs integrate
+// landed.version is the view's new version; a workspace opened now starts there.
+```
+
+A checkpoint names the workspace's exact content, its revision, and stores only
+the changed paths. A name is used once in a workspace. `propose` fixes the
+candidate a landing puts on the view the workspace's base came from, and is
+refused as `stale_base` when that view has moved past the base: open a workspace
+on the newest version and make the change there. `land` writes the new version's
+revision record and lands through `Authority.land`, with the proposal's id as
+the landing attempt, so `land` sent again after a lost answer answers the
+version it wrote and never lands twice. The caller must reach the workspace and
+hold `integrate` over every path it changes; approvals and checks a landing rule
+asks for go in `evidence`.
+
 ## Errors and retries
 
 A refusal carries a stable `code`, a message and, where it helps, `details`.
@@ -130,12 +158,12 @@ Over HTTP it is `{ error, message, details }` with the status `statusOf` gives
 the code. The authority's codes pass through, so `expired` means open a new
 session and `revoked` means the session was closed.
 
-`create`, `write` and `patch` carry a retry id. Sent again with the same id
-after a lost answer, a request answers from what it committed and commits
-nothing twice. The client makes an id for a call that is given none and does not
-hand it back, so such a call cannot be sent again: a second `create` without the
-id opens a second workspace. For every request you may have to repeat, make the
-id yourself, keep it and pass it as `retry`:
+`create`, `write`, `patch` and `checkpoint` carry a retry id. Sent again with
+the same id after a lost answer, a request answers from what it committed and
+commits nothing twice. The client makes an id for a call that is given none and
+does not hand it back, so such a call cannot be sent again: a second `create`
+without the id opens a second workspace. For every request you may have to
+repeat, make the id yourself, keep it and pass it as `retry`:
 
 ```ts
 const retry = crypto.randomUUID();
@@ -195,13 +223,15 @@ second digest, `readDigest`: the digest of the same request with an empty body,
 as the client signs it. A patch without one is refused too.
 
 A host that limits storage passes `storing`, which runs when a `create`,
-`write`, `patch` or `share` is about to store something new. A request sent
-again is answered from what it committed without that check, so a write that
-committed just under the limit still gets its answer.
+`write`, `patch`, `share`, `checkpoint`, `propose` or `land` is about to store
+something new. A request sent again is answered from what it committed without
+that check, so a write that committed just under the limit still gets its
+answer.
 
-Not built here: checkpoints and autosave (THA-153), moving a workspace to a
-newer base (THA-11), discarding one (THA-156), and the CLI and MCP packaging
-(THA-169). The
+Not built here: autosave batches (THA-153), moving a workspace to a newer base
+(THA-11) and discarding one (THA-156). `@thaddeus.run/mcp` serves these calls as
+MCP tools, and [the agent guide](../../docs/agent-guide.md) says how an agent
+uses them. The
 [design](../../docs/superpowers/specs/2026-12-10-tha-152-remote-workspace-api-design.md)
 has the full contract and its limits, and the
 [verification](../../docs/tha-152-verification.md) what was observed.

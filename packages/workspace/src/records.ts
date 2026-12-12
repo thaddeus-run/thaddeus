@@ -10,6 +10,8 @@ import { trustedPrefix } from '@thaddeus.run/migrate';
 //   trusted/<tenant>/<repo digest>/workspace/<id>/meta              create once
 //   trusted/<tenant>/<repo digest>/workspace/<id>/journal/<seq>     log
 //   trusted/<tenant>/<repo digest>/workspace/<id>/members/<version> log
+//   trusted/<tenant>/<repo digest>/workspace/<id>/checkpoint/<seq>  log
+//   trusted/<tenant>/<repo digest>/workspace/<id>/proposal/<seq>    log
 //   trusted/<tenant>/<repo digest>/workspace-of/<key digest>/<id>   index
 //
 // A log is a run of keys numbered from 1, each created once with an atomic
@@ -148,6 +150,58 @@ export interface MembersRecord {
   readonly at: number;
 }
 
+/**
+ * A named, durable binding of a workspace's exact content to the journal
+ * entry that produced it. It names the revision, which hashes every path,
+ * and lists the paths that differ from the base, so a landing needs nothing
+ * but the base and this record. Checkpoints are numbered from 1 with no gaps,
+ * and a name is used once in a workspace.
+ */
+export interface CheckpointRecord {
+  readonly v: 1;
+  readonly workspace: string;
+  readonly seq: number;
+  readonly name: string;
+  // The journal entry whose content this is: its sequence and id, 0 and null
+  // for a workspace that has committed nothing.
+  readonly journal: { readonly seq: number; readonly entry: string | null };
+  readonly base: WorkspaceBase;
+  // The revision id of the workspace's content (`revisionId` of
+  // @thaddeus.run/migrate): the base with `changes` applied.
+  readonly revision: string;
+  // Every path whose content differs from the base, sorted, with what the
+  // base holds and what the workspace holds.
+  readonly changes: readonly PathChange[];
+  readonly retry: RetryMark;
+  readonly actor: WorkspaceActor;
+  readonly at: number;
+  // Hex BLAKE3 over every field above.
+  readonly id: string;
+}
+
+/**
+ * A checkpoint offered for landing on the view its workspace's base came
+ * from. It fixes the candidate a landing puts on that view: the base's head
+ * record, the checkpoint's revision and the paths it changes. Its id is the
+ * attempt a landing names, so a landing sent again never lands twice.
+ */
+export interface ProposalRecord {
+  readonly v: 1;
+  readonly workspace: string;
+  readonly seq: number;
+  readonly checkpoint: { readonly seq: number; readonly id: string };
+  readonly view: string;
+  // The head record the candidate was built on and its version: the
+  // workspace's base.
+  readonly base: string;
+  readonly baseVersion: number;
+  readonly revision: string;
+  readonly paths: readonly string[];
+  readonly actor: WorkspaceActor;
+  readonly at: number;
+  readonly id: string;
+}
+
 export const workspacePrefix = (
   tenant: string,
   repo: string,
@@ -170,6 +224,20 @@ export const membersKey = (
   id: string,
   version: number
 ): string => `${workspacePrefix(tenant, repo, id)}members/${pad(version)}`;
+
+export const checkpointKey = (
+  tenant: string,
+  repo: string,
+  id: string,
+  seq: number
+): string => `${workspacePrefix(tenant, repo, id)}checkpoint/${pad(seq)}`;
+
+export const proposalKey = (
+  tenant: string,
+  repo: string,
+  id: string,
+  seq: number
+): string => `${workspacePrefix(tenant, repo, id)}proposal/${pad(seq)}`;
 
 /** The prefix of the index entries for the workspaces one key reaches. */
 export const indexPrefix = (
@@ -230,4 +298,65 @@ export function entryId(entry: Omit<JournalEntry, 'id'>): string {
       entry.at,
     ])
   );
+}
+
+/** The id of a checkpoint: a digest of every field but the id itself. */
+export function checkpointId(record: Omit<CheckpointRecord, 'id'>): string {
+  return digest(
+    'thaddeus.workspace.checkpoint.v1',
+    JSON.stringify([
+      record.v,
+      record.workspace,
+      record.seq,
+      record.name,
+      [record.journal.seq, record.journal.entry],
+      [
+        record.base.view,
+        record.base.version,
+        record.base.revision,
+        record.base.head,
+      ],
+      record.revision,
+      record.changes.map((c) => [c.path, c.before, c.after]),
+      [record.retry.id, record.retry.digest],
+      [
+        record.actor.principal,
+        record.actor.subject,
+        record.actor.kind,
+        record.actor.credential,
+      ],
+      record.at,
+    ])
+  );
+}
+
+/**
+ * The id of a proposal. It hashes the candidate and the checkpoint, not who
+ * proposed it or when, so two processes proposing one checkpoint at once
+ * name the same proposal, and a landing of it is one attempt.
+ */
+export function proposalId(
+  record: Pick<
+    ProposalRecord,
+    | 'workspace'
+    | 'checkpoint'
+    | 'view'
+    | 'base'
+    | 'baseVersion'
+    | 'revision'
+    | 'paths'
+  >
+): string {
+  return digest(
+    'thaddeus.workspace.proposal.v1',
+    JSON.stringify([
+      record.workspace,
+      [record.checkpoint.seq, record.checkpoint.id],
+      record.view,
+      record.base,
+      record.baseVersion,
+      record.revision,
+      record.paths,
+    ])
+  ).slice(0, 32);
 }

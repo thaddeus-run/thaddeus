@@ -23,8 +23,18 @@ AGENT SKILL: bunx skills add thaddeus-run/thaddeus --skill thaddeus
   Teaches Claude Code, Codex and other coding agents the CLI and ThadHub.
   Source: skills/thaddeus/
 
+AGENTS WITH NO CHECKOUT: docs/agent-guide.md
+  thaddeus hub agent <org>/<repo> --out agent.json, then
+  thaddeus mcp --credential agent.json as an MCP server: an agent opens a
+  workspace on ThadHub, edits, checkpoints, proposes and lands through tools.
+  Skill: bunx skills add thaddeus-run/thaddeus --skill thaddeus-workspace
+
 QUICKSTART: see docs/getting-started.md
   identity init → serve → use → init acme/web → edit → push -m → log / query why
+
+JSON AND ERROR CODES: docs/cli-json.md
+  Every command takes --json; each command's shape, every error code, and the
+  SDK and HTTP calls behind each command.
 
 DIRECTION: docs/agent-first-architecture.md
   Hosted remote workspaces first, external agents before first-party

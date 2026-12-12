@@ -1,6 +1,10 @@
 export {
   Client,
+  ClientError,
   ClientResponseError,
+  probeServerVersion,
+  ServerRefusal,
+  type ServerVersionProbe,
   type AttestationSkipReason,
   type AttestationSummary,
   type LandOutcome,
@@ -19,6 +23,10 @@ export {
   type ViewsPage,
 } from './client';
 export type { RepoPolicyRecord } from '@thaddeus.run/server/protocol';
+export {
+  defaultErrorCode,
+  SERVER_ERROR_CODES,
+} from '@thaddeus.run/server/protocol';
 export type {
   Release,
   ReleaseArtifact,

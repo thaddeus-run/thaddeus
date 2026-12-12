@@ -139,10 +139,13 @@ test('parses intervals, formats all semantic events, and resolves symbol filters
   ).toContain('ambiguous symbol prefix');
 });
 
+// With --json a failure is the error envelope as one stderr line, also one
+// after watch has started, such as a working copy whose home has no identity.
 test('routes all text and JSON preflight diagnostics to stderr with empty stdout', async () => {
   const malformed = mkdtempSync(join(tmp, 'malformed-'));
   mkdirSync(join(malformed, '.thaddeus'));
   writeFileSync(join(malformed, '.thaddeus', 'config.json'), 'not json\n');
+  const { writer } = await seedWatchRepo();
   const cases: [string[], string, number, string][] = [
     [['watch', '--interval', '99ms'], tmp, 2, 'at least 100ms'],
     [
@@ -154,7 +157,8 @@ test('routes all text and JSON preflight diagnostics to stderr with empty stdout
     [['watch', '--json', 'a', 'b'], tmp, 2, 'usage: thaddeus watch'],
     [['watch', '--json', '--unknown'], tmp, 2, '--unknown'],
     [['watch', '--json'], tmp, 2, 'not a thaddeus working copy'],
-    [['watch', '--json'], malformed, 1, 'error:'],
+    [['watch', '--json'], malformed, 1, 'JSON Parse error'],
+    [['watch', '--json'], writer, 1, 'no identity'],
   ];
   for (const [args, cwd, code, msg] of cases) {
     const out: string[] = [];
@@ -170,6 +174,15 @@ test('routes all text and JSON preflight diagnostics to stderr with empty stdout
     expect(out).toEqual([]);
     expect(err).toHaveLength(1);
     expect(err[0]).toContain(msg);
+    if (args.includes('--json')) {
+      const { error } = JSON.parse(err[0] ?? '') as {
+        error: { code: string; message: string };
+      };
+      expect([args.join(' '), typeof error.code]).toEqual([
+        args.join(' '),
+        'string',
+      ]);
+    }
   }
 });
 

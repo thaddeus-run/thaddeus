@@ -55,6 +55,7 @@ export {
   readActionFor,
   REQUEST_DOMAIN,
   requestDigest,
+  scopeOf,
   STORING_OPS,
   TOKEN_HEADER,
   WORKSPACE_OPS,
@@ -62,6 +63,12 @@ export {
 export type {
   ChangesInput,
   ChangesResult,
+  CheckpointInfo,
+  CheckpointInput,
+  CheckpointRef,
+  CheckpointResult,
+  CheckpointsInput,
+  CheckpointsResult,
   Covered,
   CreateInput,
   ExpectSeq,
@@ -73,6 +80,8 @@ export type {
   FilesInput,
   FilesResult,
   GetInput,
+  LandInput,
+  LandResult,
   ListInput,
   ListResult,
   MembersInput,
@@ -81,6 +90,9 @@ export type {
   PageCursor,
   PatchInput,
   PositionCursor,
+  ProposalInfo,
+  ProposeInput,
+  ProposeResult,
   QueryCursor,
   QueryInput,
   QueryMatch,
@@ -100,25 +112,31 @@ export type {
   WriteResult,
 } from './protocol';
 export {
+  checkpointId,
+  checkpointKey,
   entryId,
   indexKey,
   indexPrefix,
   journalKey,
   membersKey,
   metaKey,
+  proposalId,
+  proposalKey,
   WORKSPACE_ID,
   workspaceId,
   workspacePrefix,
 } from './records';
 export type {
+  CheckpointRecord,
   JournalEntry,
   MembersRecord,
   PathChange,
+  ProposalRecord,
   RetryMark,
   WorkspaceActor,
   WorkspaceBase,
   WorkspaceMember,
   WorkspaceMeta,
 } from './records';
-export { servedBy, Workspaces } from './workspaces';
+export { servedBy, whileServedBy, Workspaces } from './workspaces';
 export type { StoringOptions, WorkspacesOptions } from './workspaces';

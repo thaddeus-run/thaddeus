@@ -459,6 +459,31 @@ describe('bench coordination and workspaces', () => {
       call('read 1 base file', 'warm').origin.getBytes +
         result.revisionBytes / 2
     );
+    // THA-169: a whole change moves three files and the edits on the wire,
+    // not the repository. Its landing writes the revision record that lists
+    // every path, and the process that landed keeps that revision, so the
+    // next change's read loads no revision record.
+    const read3 = call('change: read 3 files', 'warm');
+    expect(read3.wire.responseBytes).toBeGreaterThan(3 * 256);
+    expect(read3.wire.responseBytes).toBeLessThan(3 * 256 + 1500);
+    for (const name of [
+      'change: patch 3 files',
+      'change: checkpoint',
+      'change: propose',
+      'change: land',
+    ]) {
+      expect([name, call(name, 'warm').wire.requestBytes < 1500]).toEqual([
+        name,
+        true,
+      ]);
+    }
+    expect(call('change: checkpoint', 'warm').origin.puts).toBe(1);
+    expect(call('change: land', 'warm').origin.putBytes).toBeGreaterThan(
+      result.revisionBytes / 2
+    );
+    expect(read3.origin.getBytes).toBeLessThanOrEqual(
+      3 * call('read 1 base file', 'warm').origin.getBytes + 256
+    );
 
     const lines: string[] = [];
     const host = {

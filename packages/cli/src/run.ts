@@ -18,6 +18,7 @@ import {
 } from '@thaddeus.run/graph';
 import { type Identity, PublicIdentity } from '@thaddeus.run/identity';
 import type { Conflict, Op } from '@thaddeus.run/log';
+import { CredentialError, serveMcp } from '@thaddeus.run/mcp';
 import {
   compareInventories,
   copyBackend,
@@ -109,6 +110,16 @@ import { type FileDiff, fileDiff, isBinary } from './diff';
 import { HELP, USAGE } from './help';
 import { runHub } from './hub';
 import { IdentityMissingError, initIdentity, loadIdentity } from './identity';
+import {
+  CliError,
+  errorBody,
+  errorEnvelope,
+  printCliErrorText,
+  printJson,
+  usageError,
+  wantsJson,
+  withoutJsonFlag,
+} from './json';
 import { runQuery } from './query';
 import { InitConflictError, initRepository } from './repo-init';
 import {
@@ -119,7 +130,7 @@ import {
 } from './s3-store';
 import { type RunningServer, startServer } from './serve';
 import { runTriage, systemTriageDeps } from './triage';
-import { channelOf, runUpdate } from './update';
+import { channelOf, runUpdate, type UpdateResult } from './update';
 import { VERSION } from './version';
 import {
   formatSemanticEvent,
@@ -155,6 +166,9 @@ export interface CliEnv {
   signal?: AbortSignal;
   sleep?: WatchSleep;
   stdin?: () => Promise<string>;
+  // Standard input as a stream, for `mcp`, which answers one line at a time;
+  // process.stdin unless given.
+  input?: AsyncIterable<Uint8Array | string>;
   // Asks one question on the terminal and returns the line typed, for
   // confirmations. bin.ts injects it; without it a prompt reads stdin.
   ask?: (question: string) => Promise<string>;
@@ -163,10 +177,35 @@ export interface CliEnv {
   execPath?: string;
 }
 
-// Detect the `--json` flag a read verb offers for scripting/TUI. Kept simple so
-// verbs that take a bare positional don't all need full parseArgs plumbing.
-function wantsJson(rest: readonly string[]): boolean {
-  return rest.includes('--json');
+// The message every working-copy command prints outside a working copy.
+const NOT_A_WORKING_COPY =
+  "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first";
+
+// The working copy's root above `cwd`, or a `not_a_working_copy` failure
+// (exit 2) carrying the command's usual message.
+function requireRoot(
+  cwd: string,
+  message: string = NOT_A_WORKING_COPY,
+  stream: 'stdout' | 'stderr' = 'stdout'
+): string {
+  const root = findRoot(cwd);
+  if (root === undefined) {
+    throw new CliError('not_a_working_copy', message, { exit: 2, stream });
+  }
+  return root;
+}
+
+/**
+ * What one run of the CLI writes to: `out` for text a person reads (stdout,
+ * or stderr in JSON mode), `err` for diagnostics, and `emit` for the JSON
+ * value (or JSON Lines) that is the only thing on stdout in JSON mode.
+ */
+interface Io {
+  readonly json: boolean;
+  readonly stdout: (line: string) => void;
+  readonly out: (line: string) => void;
+  readonly err: (line: string) => void;
+  readonly emit: (value: unknown) => void;
 }
 
 // Read-only remote view inspection is cached under the land/ internal prefix
@@ -215,27 +254,47 @@ async function syncReviews(
 
 // A confirmed server mutation stays successful even if local persistence or the
 // history read fails. Save its signed evidence first so offline state can advance.
+// Returns the warnings it printed, for a JSON result's `warnings`.
 async function cacheReviewMutation(
   client: Client,
   cfg: Config,
   reviews: ReviewLog,
   save: () => Promise<void>,
   out: (line: string) => void
-): Promise<void> {
+): Promise<string[]> {
+  const warnings: string[] = [];
   try {
     await save();
   } catch (error) {
-    out(
+    warnings.push(
       `warning: server accepted the review change, but its local record could not be saved: ${error instanceof Error ? error.message : String(error)}; run thaddeus pull to refresh`
     );
   }
   try {
     await syncReviews(client, cfg, reviews);
   } catch (error) {
-    out(
+    warnings.push(
       `warning: server accepted the review change, but history refresh failed: ${error instanceof Error ? error.message : String(error)}; run thaddeus pull to refresh`
     );
   }
+  for (const warning of warnings) out(warning);
+  return warnings;
+}
+
+// The one op a prefix names: `not_found` (exit 1) when none matches and
+// `ambiguous` (exit 2) when several do, with the messages log users know.
+function singleOp(matches: readonly Op[], prefix: string): Op {
+  if (matches.length === 0) {
+    throw new CliError('not_found', `no op matching ${prefix}`);
+  }
+  if (matches.length > 1) {
+    throw new CliError(
+      'ambiguous',
+      `ambiguous op prefix ${prefix} (${matches.length} matches)`,
+      { exit: 2 }
+    );
+  }
+  return matches[0];
 }
 
 async function readableSnapshot(
@@ -249,6 +308,8 @@ async function readableSnapshot(
   return { snap, skipped };
 }
 
+// Fetches a remote branch into an internal read-only inspect view and returns
+// that view's name; a branch the server does not have is `not_found`.
 async function fetchInspectView(opts: {
   client: Client;
   repoName: string;
@@ -256,15 +317,14 @@ async function fetchInspectView(opts: {
   backend: Backend;
   remoteView: string;
   views?: Record<string, string[]>;
-  out: (line: string) => void;
-}): Promise<string | null> {
+}): Promise<string> {
   const views =
     opts.views ?? (await opts.client.listViews(opts.repoName, opts.local));
   if (views[opts.remoteView] === undefined) {
-    opts.out(
+    throw new CliError(
+      'not_found',
       `no branch ${opts.remoteView} — create it with 'thaddeus branch ${opts.remoteView}'`
     );
-    return null;
   }
   const localView = inspectViewName(opts.remoteView);
   await opts.client.pull(
@@ -360,6 +420,16 @@ function describePolicy(policy: RepoPolicyRecord): string[] {
     );
   }
   return lines;
+}
+
+// A policy read or write the server refused, worded as `policy set` always
+// has, keeping the refusal's code and status.
+function policyNotSet(error: unknown): CliError {
+  const body = errorBody(error);
+  return new CliError(body.code, `policy not set: ${body.message}`, {
+    ...(body.status === undefined ? {} : { status: body.status }),
+    ...(body.details === undefined ? {} : { details: body.details }),
+  });
 }
 
 function releaseJson(release: Release): Record<string, unknown> {
@@ -507,31 +577,68 @@ function outConflicts(
 }
 
 // Delegates may upload operations but cannot sign shared authority. Normalize
-// that expected handoff across push, land, and rename without hiding real errors.
+// that expected handoff across push, land, and rename without hiding real
+// errors: it fails with `owner_signature_required` (exit 1), naming the
+// uploaded heads for the owner in its details.
 async function landWithOwnerHandoff(
   request: Promise<LandOutcome>,
   heads: readonly string[],
-  out: (line: string) => void
-): Promise<LandOutcome | null> {
+  details: Readonly<Record<string, unknown>> = {}
+): Promise<LandOutcome> {
   try {
     return await request;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (!message.includes('owner signature required')) {
+    const code =
+      error !== null && typeof error === 'object' && 'code' in error
+        ? error.code
+        : undefined;
+    if (
+      !message.includes('owner signature required') &&
+      code !== 'owner_signature_required'
+    ) {
       throw error;
     }
-    out(
-      `owner signature required to publish; uploaded head IDs: ${heads.join(', ')}`
+    throw new CliError(
+      'owner_signature_required',
+      `owner signature required to publish; uploaded head IDs: ${heads.join(', ')}`,
+      { details: { heads: [...heads], ...details } }
     );
-    return null;
   }
 }
 
-function reportAttestationWarnings(
+// A land the server blocked, as a failure (exit 1). Its code is the server's
+// reason code (conflict, vetoed, delegation_denied, policy_denied,
+// nothing_to_land), or `not_landed` from a server older than those codes.
+function notLanded(
+  landed: LandOutcome,
+  fallback: string,
+  options: {
+    suffix?: string;
+    printConflicts?: boolean;
+    details?: Readonly<Record<string, unknown>>;
+  } = {}
+): CliError {
+  const reason = landed.reason ?? fallback;
+  const line = `not landed: ${reason}${options.suffix ?? ''}`;
+  const conflictLines: string[] = [];
+  if (options.printConflicts === true) {
+    outConflicts(landed.conflicts, (l) => conflictLines.push(l));
+  }
+  return new CliError(landed.code ?? 'not_landed', line, {
+    details: { reason, conflicts: landed.conflicts, ...options.details },
+    text: [line, ...conflictLines],
+  });
+}
+
+// The warnings for reputation attestations a land or release skipped. Text
+// mode prints them on stderr; JSON mode also returns them in `warnings`.
+function attestationWarnings(
   summary: AttestationSummary | undefined,
   err: (line: string) => void
-): void {
-  if (summary === undefined) return;
+): string[] {
+  if (summary === undefined) return [];
+  const warnings: string[] = [];
   for (const reason of [
     'rate_limited',
     'limiter_unavailable',
@@ -539,9 +646,13 @@ function reportAttestationWarnings(
   ] as const) {
     const count = summary.skipped[reason];
     if (count > 0) {
-      err(`warning: ${count} reputation attestation(s) skipped: ${reason}`);
+      warnings.push(
+        `warning: ${count} reputation attestation(s) skipped: ${reason}`
+      );
     }
   }
+  for (const warning of warnings) err(warning);
+  return warnings;
 }
 
 // Ops reachable from a view's heads, newest-first (descending lamport, id).
@@ -683,9 +794,19 @@ async function reshareToMembers(
   try {
     dids = await client.members(repoName, local);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(
-      `could not read the repo's members (${msg}) — refusing to publish content collaborators could not decrypt; nothing was uploaded, please retry`
+    // The refusal's code and status stay, so a caller can tell a refusal
+    // from a dropped connection; the message says nothing was uploaded.
+    const cause = errorBody(err);
+    throw new CliError(
+      cause.code,
+      `could not read the repo's members (${cause.message}) — refusing to publish content collaborators could not decrypt; nothing was uploaded, please retry`,
+      {
+        ...(cause.status === undefined ? {} : { status: cause.status }),
+        ...(cause.details === undefined ? {} : { details: cause.details }),
+        text: [
+          `error: could not read the repo's members (${cause.message}) — refusing to publish content collaborators could not decrypt; nothing was uploaded, please retry`,
+        ],
+      }
     );
   }
   const members = dids
@@ -697,8 +818,9 @@ async function reshareToMembers(
   return reshareObjects(local, reachablePids(local, heads), members, identity);
 }
 
-// The snapshot of `view` this working copy can read, or null when the tree is
-// dirty / holds unpublished commits. `pull`, `checkout` and `merge` only ever
+// The snapshot of `view` this working copy can read; a `dirty_tree` or
+// `unpublished_commits` failure (exit 2) when the tree is dirty / holds
+// unpublished commits. `pull`, `checkout` and `merge` only ever
 // advance a clean, not-ahead copy in v1 — merging a divergent local history is
 // deferred. Paths we hold no key for are never materialized, so they must not be
 // mistaken for local additions (a copy left on disk from before a key rotation
@@ -708,9 +830,8 @@ async function readyToSwitch(
   local: Repo,
   cfg: Config,
   view: string,
-  identity: Identity,
-  out: (line: string) => void
-): Promise<Map<string, Uint8Array> | null> {
+  identity: Identity
+): Promise<Map<string, Uint8Array>> {
   const denied = new Set<string>();
   const before = await baseSnapshot(local, view, identity, (p) =>
     denied.add(p)
@@ -721,12 +842,18 @@ async function readyToSwitch(
     modified.length +
     deleted.length;
   if (dirty > 0) {
-    out('uncommitted changes — commit and push (or discard) first');
-    return null;
+    throw new CliError(
+      'dirty_tree',
+      'uncommitted changes — commit and push (or discard) first',
+      { exit: 2 }
+    );
   }
   if (headsAhead(local, cfg.base, view) > 0) {
-    out("unpublished commits — run 'thaddeus push' or 'land' first");
-    return null;
+    throw new CliError(
+      'unpublished_commits',
+      "unpublished commits — run 'thaddeus push' or 'land' first",
+      { exit: 2 }
+    );
   }
   return before;
 }
@@ -776,6 +903,25 @@ function resolveServer(
   return { server, rest };
 }
 
+// resolveServer for a command that needs a server: a bad --server is a usage
+// failure, and no server at all is `no_server` with the first-run hint. Both
+// exit 2.
+function requireServer(
+  flag: string | undefined,
+  positionals: string[],
+  home: string,
+  command: string
+): { server: string; rest: string[] } {
+  if (flag !== undefined && !isServerUrl(flag)) {
+    throw usageError(`invalid --server url: ${flag}`);
+  }
+  const resolved = resolveServer(flag, positionals, home);
+  if (resolved === null) {
+    throw new CliError('no_server', noServerHint(command), { exit: 2 });
+  }
+  return resolved;
+}
+
 // Library callers may run under Node rather than the compiled Bun binary. Read
 // its standard stream without referring to Bun; bin.ts injects Bun.stdin for
 // the real executable while tests can continue injecting a deterministic reader.
@@ -786,7 +932,6 @@ async function readProcessStdin(): Promise<string> {
   return text;
 }
 
-/** Runs the injectable CLI entry point and returns its process exit code. */
 // The --s3-* flags of serve and store-copy, as openS3Backend takes them.
 function s3Flags(values: {
   's3-endpoint'?: string;
@@ -853,32 +998,94 @@ function hasS3Flags(values: {
   return Object.keys(s3Flags(values)).length > 0;
 }
 
+/**
+ * Runs the injectable CLI entry point and returns its process exit code.
+ * With `--json` anywhere before `--`, stdout carries one JSON value (or JSON
+ * Lines for a streaming command) and a failure prints the error envelope
+ * (see json.ts and docs/cli-json.md).
+ */
 export async function run(
   argv: readonly string[],
   env: CliEnv
 ): Promise<number> {
-  const out = env.out ?? ((l: string): void => console.log(l));
+  const stdout = env.out ?? ((l: string): void => console.log(l));
   const err = env.err ?? ((l: string): void => console.error(l));
+  const json = wantsJson(argv);
+  // In JSON mode every line meant for a person goes to stderr. The last one
+  // is kept to word a failure that a command reported only as text.
+  let lastLine: string | undefined;
+  const out = json
+    ? (line: string): void => {
+        lastLine = line;
+        err(line);
+      }
+    : stdout;
+  let emitted = false;
+  const emit = (value: unknown): void => {
+    emitted = true;
+    printJson(stdout, value);
+  };
+  const args = json ? withoutJsonFlag(argv) : [...argv];
+  const code = await dispatch(args, env, { json, stdout, out, err, emit });
+  if (json && !emitted && !STREAM_ONLY.has(args[0] ?? '')) {
+    // Every command emits its own result or error; this only keeps the
+    // promise that stdout holds one JSON value if one ever does not.
+    emit(
+      code === 0
+        ? {}
+        : errorEnvelope(
+            new CliError(
+              'failed',
+              lastLine ?? `${args[0] ?? 'thaddeus'} exited ${code}`,
+              { exit: code }
+            )
+          )
+    );
+  }
+  return code;
+}
+
+// Commands whose stdout is a stream of their own in every mode: `watch`
+// keeps it for its events, as it always has, and `mcp` for the Model Context
+// Protocol's JSON-RPC messages. Their failures go to stderr, with exit code 2
+// or 1: as text, and with --json as the envelope on one line, so stdout stays
+// a clean stream.
+const STREAM_ONLY: ReadonlySet<string> = new Set(['watch', 'mcp']);
+
+// One command, dispatched by name. A failure throws (a CliError names its
+// code and exit) and is printed here, as text or as the JSON envelope.
+async function dispatch(
+  argv: readonly string[],
+  env: CliEnv,
+  io: Io
+): Promise<number> {
+  const { json, out, err, emit } = io;
   const [command, ...rest] = argv;
 
   // Global flags, handled before dispatch so they work with or without a repo.
   if (command === '--version' || command === '-v' || command === 'version') {
-    out(VERSION);
+    if (json) emit({ version: VERSION });
+    else out(VERSION);
     return 0;
   }
   // `thaddeus help [<cmd>]`, bare `thaddeus`, and `thaddeus --help` show the
   // overview or a specific command's detailed help.
   if (command === undefined || command === 'help' || command === '--help') {
-    const topic = command === 'help' ? rest[0] : undefined;
-    out(topic !== undefined && HELP[topic] !== undefined ? HELP[topic] : USAGE);
+    const asked = command === 'help' ? rest[0] : undefined;
+    const topic =
+      asked !== undefined && Object.hasOwn(HELP, asked) ? asked : null;
+    const text = topic === null ? USAGE : HELP[topic];
+    if (json) emit({ topic, text });
+    else out(text);
     return 0;
   }
   // `thaddeus <cmd> --help/-h` prints that command's detailed help.
   if (
     (rest.includes('--help') || rest.includes('-h')) &&
-    HELP[command] !== undefined
+    Object.hasOwn(HELP, command)
   ) {
-    out(HELP[command]);
+    if (json) emit({ topic: command, text: HELP[command] });
+    else out(HELP[command]);
     return 0;
   }
 
@@ -896,18 +1103,17 @@ export async function run(
           positionals[0].trim() === '' ||
           /\p{Cc}/u.test(positionals[0])
         ) {
-          out('usage: thaddeus init <name> [--server <url>]');
-          out('For identity setup, run thaddeus identity init.');
-          return 2;
+          throw usageError([
+            'usage: thaddeus init <name> [--server <url>]',
+            'For identity setup, run thaddeus identity init.',
+          ]);
         }
         const server = values.server ?? loadCliConfig(env.home).defaultServer;
         if (server === undefined) {
-          out(noServerHint('init'));
-          return 2;
+          throw new CliError('no_server', noServerHint('init'), { exit: 2 });
         }
         if (!isServerUrl(server)) {
-          out(`invalid --server url: ${server}`);
-          return 2;
+          throw usageError(`invalid --server url: ${server}`);
         }
         const result = await initRepository({
           cwd: env.cwd,
@@ -916,6 +1122,10 @@ export async function run(
           server,
           fetchImpl: env.fetchImpl,
         });
+        if (json) {
+          emit({ ...result, server });
+          return 0;
+        }
         out(
           `${result.alreadyInitialized ? 'already initialized' : 'initialized'} ${result.repo} in ${result.root}`
         );
@@ -942,58 +1152,56 @@ export async function run(
           allowPositionals: true,
         });
         if (action !== 'init' || positionals.length !== 0) {
-          out('usage: thaddeus identity init [--force]');
-          return 2;
+          throw usageError('usage: thaddeus identity init [--force]');
         }
         const { did, created } = initIdentity(env.home, values.force === true);
-        out(created ? `created identity ${did}` : `identity ${did}`);
+        if (json) emit({ did, created });
+        else out(created ? `created identity ${did}` : `identity ${did}`);
         return 0;
       }
       case 'whoami': {
         const identity = loadIdentity(env.home);
-        out(
-          wantsJson(rest) ? JSON.stringify({ did: identity.did }) : identity.did
-        );
+        if (json) emit({ did: identity.did });
+        else out(identity.did);
         return 0;
       }
       case 'triage':
-        return await runTriage(
-          rest,
-          systemTriageDeps({
+        return await runTriage(rest, {
+          ...systemTriageDeps({
             home: env.home,
             cwd: env.cwd,
             out,
             err,
             fetchImpl: env.fetchImpl,
-          })
-        );
+          }),
+          ...(json ? { emit } : {}),
+        });
       case 'use': {
         const { values, positionals } = parseArgs({
           args: [...rest],
           options: {
             hosted: { type: 'boolean' },
             clear: { type: 'boolean' },
-            json: { type: 'boolean' },
           },
           allowPositionals: true,
         });
         const cfg = loadCliConfig(env.home);
         if (values.clear === true) {
           saveCliConfig(env.home, { ...cfg, defaultServer: undefined });
-          out('cleared the default server');
+          if (json) emit({ defaultServer: null });
+          else out('cleared the default server');
           return 0;
         }
         // `use --hosted` opts in to the official server; `use <url>` sets a
         // custom one; bare `use` shows the current default (never pre-filled).
         // Passing both is ambiguous — reject rather than silently pick one.
         if (values.hosted === true && positionals[0] !== undefined) {
-          out('use either --hosted or a <url>, not both');
-          return 2;
+          throw usageError('use either --hosted or a <url>, not both');
         }
         const url = values.hosted === true ? HOSTED_SERVER : positionals[0];
         if (url === undefined) {
-          if (values.json === true) {
-            out(JSON.stringify({ defaultServer: cfg.defaultServer ?? null }));
+          if (json) {
+            emit({ defaultServer: cfg.defaultServer ?? null });
             return 0;
           }
           out(
@@ -1003,11 +1211,11 @@ export async function run(
           return 0;
         }
         if (!isServerUrl(url)) {
-          out(`invalid server url: ${url}`);
-          return 2;
+          throw usageError(`invalid server url: ${url}`);
         }
         saveCliConfig(env.home, { ...cfg, defaultServer: url });
-        out(`default server set to ${url}`);
+        if (json) emit({ defaultServer: url });
+        else out(`default server set to ${url}`);
         return 0;
       }
       case 'hub':
@@ -1020,7 +1228,46 @@ export async function run(
           signal: env.signal,
           ask: env.ask,
           stdin: env.stdin ?? readProcessStdin,
+          cwd: env.cwd,
+          ...(json ? { emit } : {}),
         });
+      case 'mcp': {
+        // An MCP server over stdio for one agent credential file. Its stdout
+        // carries only JSON-RPC messages, so every failure is text on stderr.
+        let credential: string | undefined;
+        try {
+          const parsed = parseArgs({
+            args: [...rest],
+            options: { credential: { type: 'string' } },
+            allowPositionals: true,
+          });
+          if (parsed.positionals.length === 0) {
+            credential = parsed.values.credential;
+          }
+        } catch {
+          credential = undefined;
+        }
+        if (credential === undefined) {
+          throw usageError('usage: thaddeus mcp --credential <file>', 'stderr');
+        }
+        try {
+          await serveMcp({
+            credential: resolve(env.cwd, credential),
+            version: VERSION,
+            input: env.input ?? process.stdin,
+            write: io.stdout,
+            log: err,
+            ...(env.fetchImpl === undefined ? {} : { fetch: env.fetchImpl }),
+          });
+        } catch (error) {
+          throw new CliError(
+            error instanceof CredentialError ? error.code : 'failed',
+            error instanceof Error ? error.message : String(error),
+            { stream: 'stderr' }
+          );
+        }
+        return 0;
+      }
       case 'update': {
         const { values, positionals } = parseArgs({
           args: [...rest],
@@ -1032,13 +1279,16 @@ export async function run(
           positionals.length !== 0 ||
           (requested !== undefined && !isReleaseChannel(requested))
         ) {
-          out('usage: thaddeus update [--channel release|nightly] [--check]');
-          return 2;
+          throw usageError(
+            'usage: thaddeus update [--channel release|nightly] [--check]'
+          );
         }
         const cfg = loadCliConfig(env.home);
         // --channel is remembered, so a later bare `update` stays on it. With
         // no saved channel, a binary follows the channel it was built from.
-        if (requested !== undefined && requested !== cfg.channel) {
+        const channelChanged =
+          requested !== undefined && requested !== cfg.channel;
+        if (channelChanged) {
           saveCliConfig(env.home, { ...cfg, channel: requested });
           out(`update channel set to ${requested}`);
         }
@@ -1053,6 +1303,12 @@ export async function run(
             arch: process.arch,
             version: VERSION,
             out,
+            ...(json
+              ? {
+                  onResult: (result: UpdateResult): void =>
+                    emit({ ...result, channelChanged }),
+                }
+              : {}),
           },
           { channel, check: values.check === true }
         );
@@ -1063,27 +1319,18 @@ export async function run(
           options: {
             server: { type: 'string' },
             mine: { type: 'boolean' },
-            json: { type: 'boolean' },
           },
           allowPositionals: true,
         });
-        if (values.server !== undefined && !isServerUrl(values.server)) {
-          out(`invalid --server url: ${values.server}`);
-          return 2;
-        }
-        const resolved = resolveServer(values.server, [], env.home);
-        if (resolved === null) {
-          out(noServerHint('repos'));
-          return 2;
-        }
+        const resolved = requireServer(values.server, [], env.home, 'repos');
         const identity = loadIdentity(env.home);
         const client = new Client(resolved.server, identity, env.fetchImpl);
         let repos = await client.listReposWithOwners();
         if (values.mine === true) {
           repos = repos.filter((r) => r.owner === identity.did);
         }
-        if (values.json === true) {
-          out(JSON.stringify(repos));
+        if (json) {
+          emit(repos);
           return 0;
         }
         if (repos.length === 0) {
@@ -1101,27 +1348,26 @@ export async function run(
           options: { server: { type: 'string' }, yes: { type: 'boolean' } },
           allowPositionals: true,
         });
-        if (values.server !== undefined && !isServerUrl(values.server)) {
-          out(`invalid --server url: ${values.server}`);
-          return 2;
-        }
-        const resolved = resolveServer(values.server, positionals, env.home);
-        if (resolved === null) {
-          out(noServerHint('delete'));
-          return 2;
-        }
+        const resolved = requireServer(
+          values.server,
+          positionals,
+          env.home,
+          'delete'
+        );
         const repo = resolved.rest[0];
         if (repo === undefined) {
-          out('usage: thaddeus delete <repo> [--server <url>] --yes');
-          return 2;
+          throw usageError(
+            'usage: thaddeus delete <repo> [--server <url>] --yes'
+          );
         }
         // Destructive and irreversible (no undo/GC yet), so require an explicit
         // --yes; the server independently gates the delete on repo ownership.
         if (values.yes !== true) {
-          out(
-            `refusing to delete ${repo} without --yes (this is irreversible)`
+          throw new CliError(
+            'confirmation_required',
+            `refusing to delete ${repo} without --yes (this is irreversible)`,
+            { exit: 2 }
           );
-          return 2;
         }
         const client = new Client(
           resolved.server,
@@ -1129,7 +1375,8 @@ export async function run(
           env.fetchImpl
         );
         await client.deleteRepo(repo);
-        out(`deleted ${repo}`);
+        if (json) emit({ deleted: repo, server: resolved.server });
+        else out(`deleted ${repo}`);
         return 0;
       }
       case 'create': {
@@ -1138,20 +1385,15 @@ export async function run(
           options: { server: { type: 'string' } },
           allowPositionals: true,
         });
-        if (values.server !== undefined && !isServerUrl(values.server)) {
-          out(`invalid --server url: ${values.server}`);
-          return 2;
-        }
-        const resolved = resolveServer(values.server, positionals, env.home);
-        if (resolved === null) {
-          out(noServerHint('create'));
-          return 2;
-        }
-        const { server, rest: args } = resolved;
+        const { server, rest: args } = requireServer(
+          values.server,
+          positionals,
+          env.home,
+          'create'
+        );
         const repo = args[0];
         if (repo === undefined) {
-          out('usage: thaddeus create <repo> [--server <url>]');
-          return 2;
+          throw usageError('usage: thaddeus create <repo> [--server <url>]');
         }
         const client = new Client(
           server,
@@ -1159,7 +1401,8 @@ export async function run(
           env.fetchImpl
         );
         const created = await client.createRepo(repo);
-        out(`created ${created.name} (owner ${created.owner})`);
+        if (json) emit({ ...created, server });
+        else out(`created ${created.name} (owner ${created.owner})`);
         return 0;
       }
       case 'clone': {
@@ -1171,22 +1414,17 @@ export async function run(
           },
           allowPositionals: true,
         });
-        if (values.server !== undefined && !isServerUrl(values.server)) {
-          out(`invalid --server url: ${values.server}`);
-          return 2;
-        }
-        const resolved = resolveServer(values.server, positionals, env.home);
-        if (resolved === null) {
-          out(noServerHint('clone'));
-          return 2;
-        }
-        const { server, rest: args } = resolved;
+        const { server, rest: args } = requireServer(
+          values.server,
+          positionals,
+          env.home,
+          'clone'
+        );
         const [repo, dirArg] = args;
         if (repo === undefined) {
-          out(
+          throw usageError(
             'usage: thaddeus clone <repo> [dir] [--server <url>] [--owner <did>]'
           );
-          return 2;
         }
         const dir = dirArg ?? repo.split('/').pop() ?? repo;
         // Resolve relative dirs against cwd; absolute paths are used as-is.
@@ -1202,6 +1440,17 @@ export async function run(
         await materializeToDisk(local, 'main', identity, target);
         const cfg: Config = { server, repo, base: [...heads], view: 'main' };
         saveConfig(target, cfg);
+        if (json) {
+          emit({
+            repo,
+            server,
+            dir: target,
+            branch: 'main',
+            owner: local.headRecords.owner ?? null,
+            heads: [...heads],
+          });
+          return 0;
+        }
         out(
           `cloned ${repo} into ${dir} (${heads.length === 0 ? 'empty' : `${heads.length} head(s)`})`
         );
@@ -1213,35 +1462,22 @@ export async function run(
           options: { 'bootstrap-head': { type: 'boolean' } },
           allowPositionals: true,
         });
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const view = viewOf(cfg);
         const identity = loadIdentity(env.home);
         const backend = new FileBackend(storePath(root, cfg));
         const local = await new Platform().openDurable(cfg.repo, backend);
-        const before = await readyToSwitch(
-          root,
-          local,
-          cfg,
-          view,
-          identity,
-          out
-        );
-        if (before === null) {
-          return 2;
-        }
+        const before = await readyToSwitch(root, local, cfg, view, identity);
         const client = new Client(cfg.server, identity, env.fetchImpl);
         let bootstrapped = false;
         if (values['bootstrap-head'] === true) {
           if (local.headRecords.current(view) !== undefined) {
-            out(`signed head history already exists for ${view}`);
-            return 2;
+            throw new CliError(
+              'exists',
+              `signed head history already exists for ${view}`,
+              { exit: 2 }
+            );
           }
           await client.bootstrapHead(cfg.repo, local, view, cfg.base);
           bootstrapped = true;
@@ -1251,23 +1487,38 @@ export async function run(
           ({ heads } = await client.pull(cfg.repo, local, backend, view));
         } catch (error) {
           if (bootstrapped) {
-            out(
-              `head bootstrap succeeded, but pull failed (${error instanceof Error ? error.message : String(error)}); rerun ordinary 'thaddeus pull'`
+            // The pull's own code and status stay; the details add that the
+            // bootstrap went through, so only an ordinary pull is left.
+            const cause = errorBody(error);
+            throw new CliError(
+              cause.code,
+              `head bootstrap succeeded, but pull failed (${cause.message}); rerun ordinary 'thaddeus pull'`,
+              {
+                ...(cause.status === undefined ? {} : { status: cause.status }),
+                details: { ...cause.details, bootstrapped: true },
+              }
             );
-            return 1;
           }
           throw error;
         }
         await retree(root, local, view, identity, before);
         saveConfig(root, { ...cfg, base: [...heads] });
+        if (json) {
+          emit({
+            repo: cfg.repo,
+            branch: view,
+            heads: [...heads],
+            bootstrapped,
+          });
+          return 0;
+        }
         out(`pulled ${cfg.repo}@${view} (${heads.length} head(s))`);
         return 0;
       }
       case 'watch': {
-        const json = wantsJson(rest);
         // Watch streams events on stdout in BOTH text and JSON modes, so every
-        // diagnostic goes to stderr — a redirected stdout stays events-only.
-        const diagnostic = err;
+        // diagnostic goes to stderr — a redirected stdout stays events-only
+        // (see STREAM_ONLY).
         let values: {
           kind?: string[];
           interval?: string;
@@ -1279,28 +1530,32 @@ export async function run(
             options: {
               kind: { type: 'string', multiple: true },
               interval: { type: 'string' },
-              json: { type: 'boolean' },
             },
             allowPositionals: true,
           }));
         } catch (error) {
-          diagnostic(
-            `error: ${error instanceof Error ? error.message : String(error)}`
-          );
-          return 2;
+          const message =
+            error instanceof Error ? error.message : String(error);
+          throw new CliError('usage', message, {
+            exit: 2,
+            stream: 'stderr',
+            text: [`error: ${message}`],
+          });
         }
         if (positionals.length > 1) {
-          diagnostic(
-            'usage: thaddeus watch [symbol] [--kind <event>]... [--interval <duration>] [--json]'
+          throw usageError(
+            'usage: thaddeus watch [symbol] [--kind <event>]... [--interval <duration>] [--json]',
+            'stderr'
           );
-          return 2;
         }
         let intervalMs: number;
         try {
           intervalMs = parseWatchInterval(values.interval);
         } catch (error) {
-          diagnostic(error instanceof Error ? error.message : String(error));
-          return 2;
+          throw usageError(
+            error instanceof Error ? error.message : String(error),
+            'stderr'
+          );
         }
         const allowed: readonly EventKind[] = [
           'defined',
@@ -1314,24 +1569,19 @@ export async function run(
           (kind): boolean => !allowed.includes(kind as EventKind)
         );
         if (invalid !== undefined) {
-          diagnostic(`invalid watch kind: ${invalid}`);
-          return 2;
+          throw usageError(`invalid watch kind: ${invalid}`, 'stderr');
         }
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          diagnostic(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd, NOT_A_WORKING_COPY, 'stderr');
         let cfg: Config;
         try {
           cfg = loadConfig(root);
         } catch (error) {
-          diagnostic(
-            `error: ${error instanceof Error ? error.message : String(error)}`
-          );
-          return 1;
+          const message =
+            error instanceof Error ? error.message : String(error);
+          throw new CliError('failed', message, {
+            stream: 'stderr',
+            text: [`error: ${message}`],
+          });
         }
         const ownedController =
           env.signal === undefined ? new AbortController() : null;
@@ -1352,14 +1602,19 @@ export async function run(
             intervalMs,
             signal,
             sleep: env.sleep,
+            // stdout in both modes: one SemanticEvent per line with --json.
             onEvent: (event) =>
-              out(json ? JSON.stringify(event) : formatSemanticEvent(event)),
+              json ? emit(event) : io.stdout(formatSemanticEvent(event)),
             onError: (error) => err(`watch error: ${error.message}`),
           });
           return 0;
         } catch (error) {
+          // stdout stays events-only: the failure goes to stderr, as the
+          // envelope with --json (see STREAM_ONLY).
           err(
-            `error: ${error instanceof Error ? error.message : String(error)}`
+            json
+              ? JSON.stringify(errorEnvelope(error))
+              : `error: ${error instanceof Error ? error.message : String(error)}`
           );
           return 1;
         } finally {
@@ -1369,13 +1624,7 @@ export async function run(
         }
       }
       case 'branch': {
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const view = viewOf(cfg);
         const identity = loadIdentity(env.home);
@@ -1385,8 +1634,8 @@ export async function run(
         if (name === undefined) {
           const views = await client.listViews(cfg.repo, local);
           const names = Object.keys(views).sort();
-          if (wantsJson(rest)) {
-            out(JSON.stringify({ current: view, branches: names }));
+          if (json) {
+            emit({ current: view, branches: names });
             return 0;
           }
           for (const b of names) {
@@ -1400,11 +1649,18 @@ export async function run(
         // The server only accepts heads it has ingested; local-only commits
         // would fail with a cryptic "unknown head". Ask for a push instead.
         if (headsAhead(local, cfg.base, view) > 0) {
-          out("unpublished commits — run 'thaddeus push' first");
-          return 2;
+          throw new CliError(
+            'unpublished_commits',
+            "unpublished commits — run 'thaddeus push' first",
+            { exit: 2 }
+          );
         }
         const heads = [...local.log.heads(view)];
         const created = await client.createView(cfg.repo, local, name, heads);
+        if (json) {
+          emit({ branch: name, heads: [...created.heads] });
+          return 0;
+        }
         out(
           `created branch ${name} at ${created.heads.length} head(s) — open it with 'thaddeus workspace ${name}'`
         );
@@ -1413,21 +1669,14 @@ export async function run(
       case 'workspace': {
         const { positionals } = parseArgs({
           args: [...rest],
-          options: { json: { type: 'boolean' } },
+          options: {},
           allowPositionals: true,
         });
         const [name, dirArg] = positionals;
         if (name === undefined) {
-          out('usage: thaddeus workspace <branch> [dir]');
-          return 2;
+          throw usageError('usage: thaddeus workspace <branch> [dir]');
         }
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const identity = loadIdentity(env.home);
         // Workspaces share the ORIGIN's object store: if this copy is itself a
@@ -1445,10 +1694,9 @@ export async function run(
         // same directory twice would clobber someone's tree.
         const rel = relative(root, target);
         if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) {
-          out(
+          throw usageError(
             'a workspace cannot live inside another working copy — pick a sibling directory'
           );
-          return 2;
         }
         const backend = new FileBackend(store);
         const local = await new Platform().openDurable(cfg.repo, backend);
@@ -1457,8 +1705,10 @@ export async function run(
         // there); pulling an unknown view would silently repoint to empty.
         const views = await client.listViews(cfg.repo, local);
         if (views[name] === undefined) {
-          out(`no branch ${name} — create it with 'thaddeus branch ${name}'`);
-          return 1;
+          throw new CliError(
+            'not_found',
+            `no branch ${name} — create it with 'thaddeus branch ${name}'`
+          );
         }
         // `base` must be the heads the pull ACTUALLY fetched — a collaborator
         // could land between the existence check and the pull, and a stale base
@@ -1472,8 +1722,9 @@ export async function run(
           mkdirSync(target);
         } catch (err) {
           if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
-            out(`${target} already exists`);
-            return 2;
+            throw new CliError('exists', `${target} already exists`, {
+              exit: 2,
+            });
           }
           throw err;
         }
@@ -1485,6 +1736,10 @@ export async function run(
           base: [...heads],
           store,
         });
+        if (json) {
+          emit({ dir: target, branch: name, heads: [...heads], store });
+          return 0;
+        }
         out(
           `workspace ${target} on ${name} (${heads.length} head(s), shared store — copy-on-write)`
         );
@@ -1495,36 +1750,27 @@ export async function run(
         // Deliberately not a command: switching implies ONE tree that a branch
         // can hijack, plus a clean-tree gate — the worktree model. Working
         // copies here are cheap, so you open another one instead.
-        out(
+        throw usageError(
           'thaddeus has no checkout — you never switch a tree, you open another:\n' +
             '  thaddeus workspace <branch> [dir]   # a second working copy, copy-on-write\n' +
             'Each branch gets its own directory over the same store; the same branch\ncan be open in several at once.'
         );
-        return 2;
       }
       case 'merge': {
-        out(
+        throw usageError(
           'thaddeus has no merge ceremony — landing IS the merge, under policy:\n' +
             '  thaddeus land <branch>   # land that branch into the one you are on'
         );
-        return 2;
       }
       case 'show': {
         const { values, positionals } = parseArgs({
           args: [...rest],
           options: {
             view: { type: 'string' },
-            json: { type: 'boolean' },
           },
           allowPositionals: true,
         });
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const current = viewOf(cfg);
         const identity = loadIdentity(env.home);
@@ -1540,11 +1786,7 @@ export async function run(
             local,
             backend,
             remoteView: values.view,
-            out,
           });
-          if (fetched === null) {
-            return 1;
-          }
           view = fetched;
           inspectViews.push(fetched);
         }
@@ -1560,29 +1802,27 @@ export async function run(
             ? requested.filter((p) => snap.has(p))
             : [...snap.keys()].sort();
 
-        if (values.json === true) {
+        if (json) {
           const decoder = new TextDecoder();
-          out(
-            JSON.stringify({
-              view: values.view ?? current,
-              files: paths.map((path) => {
-                const bytes = snap.get(path);
-                if (bytes === undefined) {
-                  throw new Error(`internal show path missing: ${path}`);
-                }
-                const binary = isBinary(bytes);
-                return {
-                  path,
-                  binary,
-                  bytes: bytes.length,
-                  ...(binary ? {} : { text: decoder.decode(bytes) }),
-                };
-              }),
-              skipped,
-              unreadable,
-              missing,
-            })
-          );
+          emit({
+            view: values.view ?? current,
+            files: paths.map((path) => {
+              const bytes = snap.get(path);
+              if (bytes === undefined) {
+                throw new Error(`internal show path missing: ${path}`);
+              }
+              const binary = isBinary(bytes);
+              return {
+                path,
+                binary,
+                bytes: bytes.length,
+                ...(binary ? {} : { text: decoder.decode(bytes) }),
+              };
+            }),
+            skipped,
+            unreadable,
+            missing,
+          });
           await dropInspectViews(local, inspectViews);
           return missing.length + unreadable.length > 0 ? 1 : 0;
         }
@@ -1627,13 +1867,7 @@ export async function run(
         return missing.length + unreadable.length > 0 ? 1 : 0;
       }
       case 'status': {
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const view = viewOf(cfg);
         const identity = loadIdentity(env.home);
@@ -1652,18 +1886,16 @@ export async function run(
         const ahead = headsAhead(local, cfg.base, view);
         const clean =
           added.length + modified.length + deleted.length === 0 && ahead === 0;
-        if (wantsJson(rest)) {
-          out(
-            JSON.stringify({
-              branch: view,
-              clean,
-              added,
-              modified,
-              deleted,
-              ahead,
-              skipped,
-            })
-          );
+        if (json) {
+          emit({
+            branch: view,
+            clean,
+            added,
+            modified,
+            deleted,
+            ahead,
+            skipped,
+          });
           return 0;
         }
         out(`on branch ${view}`);
@@ -1694,7 +1926,6 @@ export async function run(
             staged: { type: 'boolean' },
             from: { type: 'string' },
             to: { type: 'string' },
-            json: { type: 'boolean' },
           },
           allowPositionals: true,
         });
@@ -1702,16 +1933,9 @@ export async function run(
           values.staged === true &&
           (values.from !== undefined || values.to !== undefined)
         ) {
-          out('diff --staged cannot be combined with --from/--to');
-          return 2;
+          throw usageError('diff --staged cannot be combined with --from/--to');
         }
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const view = viewOf(cfg);
         const identity = loadIdentity(env.home);
@@ -1723,7 +1947,7 @@ export async function run(
           const fetched = new Map<string, string>();
           const resolve = async (
             remoteView: string | undefined
-          ): Promise<string | null> => {
+          ): Promise<string> => {
             if (remoteView === undefined) {
               return view;
             }
@@ -1738,22 +1962,18 @@ export async function run(
               backend,
               remoteView,
               views,
-              out,
             });
-            if (localView !== null) {
-              fetched.set(remoteView, localView);
-            }
+            fetched.set(remoteView, localView);
             return localView;
           };
-          const fromView = await resolve(values.from);
-          if (fromView === null) {
+          let fromView: string;
+          let toView: string;
+          try {
+            fromView = await resolve(values.from);
+            toView = await resolve(values.to);
+          } catch (error) {
             await dropInspectViews(local, fetched.values());
-            return 1;
-          }
-          const toView = await resolve(values.to);
-          if (toView === null) {
-            await dropInspectViews(local, fetched.values());
-            return 1;
+            throw error;
           }
           const { snap: base, skipped: skippedBase } = await readableSnapshot(
             local,
@@ -1785,8 +2005,8 @@ export async function run(
             changed.push(fileDiff(p, b, t));
           }
           await dropInspectViews(local, fetched.values());
-          if (values.json === true) {
-            out(JSON.stringify(changed));
+          if (json) {
+            emit(changed);
             return 0;
           }
           if (changed.length === 0) {
@@ -1850,8 +2070,8 @@ export async function run(
           }
           changed.push(fileDiff(p, b, t));
         }
-        if (values.json === true) {
-          out(JSON.stringify(changed));
+        if (json) {
+          emit(changed);
           return 0;
         }
         if (changed.length === 0) {
@@ -1889,16 +2109,9 @@ export async function run(
           values.message
         );
         if ('error' in actorKind) {
-          out(actorKind.error);
-          return 2;
+          throw usageError(actorKind.error);
         }
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const view = viewOf(cfg);
         const identity = loadIdentity(env.home);
@@ -1911,6 +2124,18 @@ export async function run(
         );
         const ahead = headsAhead(local, cfg.base, view);
         if (!committed && ahead === 0) {
+          if (json) {
+            emit({
+              status: 'nothing_to_publish',
+              branch: view,
+              uploaded: null,
+              rejected: [],
+              heads: [...heads],
+              synced: null,
+              warnings: [],
+            });
+            return 0;
+          }
           out('nothing to publish');
           return 0;
         }
@@ -1958,7 +2183,22 @@ export async function run(
             `rejected ${pushed.rejected.length} item(s): ${pushed.rejected.map((r) => r.reason).join('; ')}`
           );
         }
+        const uploaded = {
+          uploaded: pushed.accepted,
+          rejected: pushed.rejected,
+        };
         if (values['no-land'] === true) {
+          if (json) {
+            emit({
+              status: 'uploaded',
+              branch: view,
+              ...uploaded,
+              heads: [...heads],
+              synced: false,
+              warnings: [],
+            });
+            return 0;
+          }
           out("uploaded (not landed — run 'thaddeus land' to publish)");
           return 0;
         }
@@ -1972,23 +2212,33 @@ export async function run(
             mergeClaims(cfg.repo, whyTarget, identity)
           ),
           heads,
-          out
+          uploaded
         );
-        if (landed === null) {
-          return 1;
-        }
         if (!landed.landed) {
-          out(
-            `not landed: ${landed.reason ?? 'blocked by policy'} (content uploaded)`
-          );
-          return 1;
+          throw notLanded(landed, 'blocked by policy', {
+            suffix: ' (content uploaded)',
+            details: uploaded,
+          });
         }
-        reportAttestationWarnings(landed.attestations, err);
+        const warnings = attestationWarnings(landed.attestations, err);
         const localOps = new Set(local.log.ops().map((o) => o.id));
         const allPresent = landed.heads.every((h) => localOps.has(h));
         if (allPresent) {
           await local.log.repoint(view, landed.heads);
           saveConfig(root, { ...cfg, base: [...landed.heads] });
+        }
+        if (json) {
+          emit({
+            status: 'landed',
+            branch: view,
+            ...uploaded,
+            heads: [...landed.heads],
+            synced: allPresent,
+            warnings,
+          });
+          return 0;
+        }
+        if (allPresent) {
           out(`published to ${view} (${landed.heads.length} head(s))`);
         } else {
           out(
@@ -2002,33 +2252,24 @@ export async function run(
           args: [...rest],
           options: {
             'dry-run': { type: 'boolean' },
-            json: { type: 'boolean' },
           },
           allowPositionals: true,
         });
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const view = viewOf(cfg);
         const identity = loadIdentity(env.home);
         const client = new Client(cfg.server, identity, env.fetchImpl);
         const branch = positionals[0];
         if (values['dry-run'] === true && branch === undefined) {
-          out('usage: thaddeus land <branch> --dry-run [--json]');
-          return 2;
+          throw usageError('usage: thaddeus land <branch> --dry-run [--json]');
         }
         // `land <branch>`: land that branch's ops into the current view, under
         // the server's policy. There is no merge ceremony — landing IS the
         // merge; the ops were signed at commit, this is one governed re-point.
         if (branch !== undefined) {
           if (branch === view) {
-            out(`cannot land ${branch} into itself`);
-            return 2;
+            throw usageError(`cannot land ${branch} into itself`);
           }
           const backend = new FileBackend(storePath(root, cfg));
           const local = await new Platform().openDurable(cfg.repo, backend);
@@ -2040,23 +2281,17 @@ export async function run(
             backend,
             remoteView: branch,
             views,
-            out,
           });
-          if (source === null) {
-            return 1;
-          }
           try {
             if (values['dry-run'] === true) {
               const { incoming, conflicts } = previewLand(local, view, source);
-              if (values.json === true) {
-                out(
-                  JSON.stringify({
-                    from: branch,
-                    into: view,
-                    incoming: incoming.map((op) => op.id),
-                    conflicts,
-                  })
-                );
+              if (json) {
+                emit({
+                  from: branch,
+                  into: view,
+                  incoming: incoming.map((op) => op.id),
+                  conflicts,
+                });
                 return 0;
               }
               out(
@@ -2074,14 +2309,22 @@ export async function run(
               local,
               cfg,
               view,
-              identity,
-              out
+              identity
             );
-            if (before === null) {
-              return 2;
-            }
             const branchHeads = [...local.log.heads(source)];
             if (branchHeads.length === 0) {
+              if (json) {
+                emit({
+                  status: 'nothing_to_land',
+                  from: branch,
+                  into: view,
+                  incoming: [],
+                  heads: [...local.log.heads(view)],
+                  synced: null,
+                  warnings: [],
+                });
+                return 0;
+              }
               out(`branch ${branch} has nothing to land`);
               return 0;
             }
@@ -2094,20 +2337,28 @@ export async function run(
                 view,
                 mergeClaims(cfg.repo, incoming, identity)
               ),
-              branchHeads,
-              out
+              branchHeads
             );
-            if (landed === null) {
-              return 1;
-            }
             if (!landed.landed) {
-              out(`not landed: ${landed.reason ?? 'blocked by policy'}`);
-              outConflicts(landed.conflicts, out);
-              return 1;
+              throw notLanded(landed, 'blocked by policy', {
+                printConflicts: true,
+              });
             }
-            reportAttestationWarnings(landed.attestations, err);
+            const warnings = attestationWarnings(landed.attestations, err);
             const localOps = new Set(local.log.ops().map((o) => o.id));
+            const result = {
+              status: 'landed',
+              from: branch,
+              into: view,
+              incoming: incoming.map((op) => op.id),
+              heads: [...landed.heads],
+              warnings,
+            };
             if (!landed.heads.every((h) => localOps.has(h))) {
+              if (json) {
+                emit({ ...result, synced: false });
+                return 0;
+              }
               out(
                 'landed, but the remote has changes not in your clone — pull'
               );
@@ -2116,6 +2367,10 @@ export async function run(
             await local.log.repoint(view, landed.heads);
             await retree(root, local, view, identity, before);
             saveConfig(root, { ...cfg, base: [...landed.heads] });
+            if (json) {
+              emit({ ...result, synced: true });
+              return 0;
+            }
             out(
               `landed ${branch} into ${view} (${incoming.length} op(s), ${landed.heads.length} head(s))`
             );
@@ -2132,25 +2387,34 @@ export async function run(
           opsAhead(local, cfg.base, view),
           identity
         );
+        const incoming = opsAhead(local, cfg.base, view).map((op) => op.id);
         const landed = await landWithOwnerHandoff(
           client.land(cfg.repo, local, heads, view, claims),
-          heads,
-          out
+          heads
         );
-        if (landed === null) {
-          return 1;
-        }
         if (!landed.landed) {
-          out(`not landed: ${landed.reason ?? 'nothing to land'}`);
-          outConflicts(landed.conflicts, out);
-          return 1;
+          throw notLanded(landed, 'nothing to land', { printConflicts: true });
         }
-        reportAttestationWarnings(landed.attestations, err);
+        const warnings = attestationWarnings(landed.attestations, err);
         const localOps = new Set(local.log.ops().map((o) => o.id));
         const allPresent = landed.heads.every((h) => localOps.has(h));
         if (allPresent) {
           await local.log.repoint(view, landed.heads);
           saveConfig(root, { ...cfg, base: [...landed.heads] });
+        }
+        if (json) {
+          emit({
+            status: 'landed',
+            from: null,
+            into: view,
+            incoming,
+            heads: [...landed.heads],
+            synced: allPresent,
+            warnings,
+          });
+          return 0;
+        }
+        if (allPresent) {
           out(`landed to ${view} (${landed.heads.length} head(s))`);
         } else {
           out(
@@ -2171,24 +2435,16 @@ export async function run(
         });
         const [oldName, newName] = positionals;
         if (oldName === undefined || newName === undefined) {
-          out('usage: thaddeus rename <old> <new> [-m "<why>"]');
-          return 2;
+          throw usageError('usage: thaddeus rename <old> <new> [-m "<why>"]');
         }
         const actorKind = parseCliActorKind(
           values['actor-kind'],
           values.message
         );
         if ('error' in actorKind) {
-          out(actorKind.error);
-          return 2;
+          throw usageError(actorKind.error);
         }
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const view = viewOf(cfg);
         const identity = loadIdentity(env.home);
@@ -2214,8 +2470,7 @@ export async function run(
         await graph.syncRenames(symopLog.all());
         const symbolId = await graph.resolve(oldName);
         if (symbolId === null) {
-          out(`no symbol named ${oldName}`);
-          return 1;
+          throw new CliError('not_found', `no symbol named ${oldName}`);
         }
         // rename mints one signed SymbolOp + rewrites the text as P03 ops.
         const { symbolOp, ops } = await graph.rename(
@@ -2224,6 +2479,20 @@ export async function run(
           identity
         );
         if (ops.length === 0) {
+          if (json) {
+            emit({
+              status: 'nothing_renamed',
+              from: oldName,
+              to: newName,
+              symbol: symbolId,
+              edits: 0,
+              branch: view,
+              heads: [...local.log.heads(view)],
+              synced: null,
+              warnings: [],
+            });
+            return 0;
+          }
           out('nothing renamed');
           return 0;
         }
@@ -2259,10 +2528,29 @@ export async function run(
         const pushed = await client.push(cfg.repo, local, heads, provenance, [
           symbolOp,
         ]);
+        const renamed = {
+          from: oldName,
+          to: newName,
+          symbol: symbolOp.symbol,
+          edits: ops.length,
+          branch: view,
+          uploaded: pushed.accepted,
+          rejected: pushed.rejected,
+        };
         out(
           `renamed ${oldName} → ${newName} (symbol ${symbolOp.symbol.slice(0, 10)}, ${ops.length} edit(s), ${pushed.accepted.symop} symbol op)`
         );
         if (values['no-land'] === true) {
+          if (json) {
+            emit({
+              status: 'uploaded',
+              ...renamed,
+              heads: [...heads],
+              synced: false,
+              warnings: [],
+            });
+            return 0;
+          }
           out("uploaded (not landed — run 'thaddeus land' to publish)");
           return 0;
         }
@@ -2275,22 +2563,32 @@ export async function run(
             mergeClaims(cfg.repo, ops, identity)
           ),
           heads,
-          out
+          renamed
         );
-        if (landed === null) {
-          return 1;
-        }
         if (!landed.landed) {
-          out(
-            `not landed: ${landed.reason ?? 'blocked by policy'} (content uploaded)`
-          );
-          return 1;
+          throw notLanded(landed, 'blocked by policy', {
+            suffix: ' (content uploaded)',
+            details: renamed,
+          });
         }
-        reportAttestationWarnings(landed.attestations, err);
+        const warnings = attestationWarnings(landed.attestations, err);
         const localOps = new Set(local.log.ops().map((o) => o.id));
-        if (landed.heads.every((h) => localOps.has(h))) {
+        const synced = landed.heads.every((h) => localOps.has(h));
+        if (synced) {
           await local.log.repoint(view, landed.heads);
           saveConfig(root, { ...cfg, base: [...landed.heads] });
+        }
+        if (json) {
+          emit({
+            status: 'landed',
+            ...renamed,
+            heads: [...landed.heads],
+            synced,
+            warnings,
+          });
+          return 0;
+        }
+        if (synced) {
           out(`published to ${view} (${landed.heads.length} head(s))`);
         } else {
           out(
@@ -2302,16 +2600,9 @@ export async function run(
       case 'history': {
         const arg = rest.find((a) => !a.startsWith('-'));
         if (arg === undefined) {
-          out('usage: thaddeus history <symbol>');
-          return 2;
+          throw usageError('usage: thaddeus history <symbol>');
         }
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const view = viewOf(cfg);
         const identity = loadIdentity(env.home);
@@ -2338,24 +2629,25 @@ export async function run(
           const ids = [...new Set(symopLog.all().map((o) => o.symbol))];
           const matches = ids.filter((id) => id.startsWith(arg));
           if (matches.length > 1) {
-            out(`ambiguous symbol prefix ${arg} (${matches.length} matches)`);
-            return 2;
+            throw new CliError(
+              'ambiguous',
+              `ambiguous symbol prefix ${arg} (${matches.length} matches)`,
+              { exit: 2 }
+            );
           }
           symbolId = matches.length === 1 ? matches[0] : arg;
         }
         const chain = symopLog.forSymbol(symbolId);
-        if (wantsJson(rest)) {
-          out(
-            JSON.stringify({
-              symbol: symbolId,
-              renames: chain.map((op) => ({
-                from: op.from,
-                to: op.to,
-                verified: symopLog.verify(op),
-                author: op.author,
-              })),
-            })
-          );
+        if (json) {
+          emit({
+            symbol: symbolId,
+            renames: chain.map((op) => ({
+              from: op.from,
+              to: op.to,
+              verified: symopLog.verify(op),
+              author: op.author,
+            })),
+          });
           return 0;
         }
         if (chain.length === 0) {
@@ -2375,17 +2667,10 @@ export async function run(
           options: {
             since: { type: 'string' },
             until: { type: 'string' },
-            json: { type: 'boolean' },
           },
           allowPositionals: true,
         });
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const view = viewOf(cfg);
         const local = await openLocal(root, cfg);
@@ -2404,12 +2689,10 @@ export async function run(
         const untilMs =
           values.until !== undefined ? Date.parse(values.until) : undefined;
         if (sinceMs !== undefined && Number.isNaN(sinceMs)) {
-          out(`invalid --since: ${values.since}`);
-          return 2;
+          throw usageError(`invalid --since: ${values.since}`);
         }
         if (untilMs !== undefined && Number.isNaN(untilMs)) {
-          out(`invalid --until: ${values.until}`);
-          return 2;
+          throw usageError(`invalid --until: ${values.until}`);
         }
         const ops = opsOnView(local, view).filter((op) => {
           const t = Date.parse(op.at);
@@ -2422,23 +2705,21 @@ export async function run(
           [...vetoLog.forOp(op.id), ...reviews.vetoes()].some(
             (v) => reviews.status(v, op) === 'active'
           );
-        if (values.json === true) {
-          out(
-            JSON.stringify(
-              ops.map((op) => ({
-                id: op.id,
-                at: op.at,
-                path: op.path,
-                author: op.author,
-                vetoed: isVetoed(op),
-                reviewState: 'last-synced',
-                why: provLog.forOp(op.id).map((p) => ({
-                  status: provLog.status(p),
-                  actor_kind: p.actor_kind,
-                  intent: p.intent,
-                })),
-              }))
-            )
+        if (json) {
+          emit(
+            ops.map((op) => ({
+              id: op.id,
+              at: op.at,
+              path: op.path,
+              author: op.author,
+              vetoed: isVetoed(op),
+              reviewState: 'last-synced',
+              why: provLog.forOp(op.id).map((p) => ({
+                status: provLog.status(p),
+                actor_kind: p.actor_kind,
+                intent: p.intent,
+              })),
+            }))
           );
           return 0;
         }
@@ -2467,46 +2748,39 @@ export async function run(
         return 0;
       }
       case 'query':
-        return runQuery(rest, env, out);
+        return await runQuery(rest, env, io);
       case 'why':
-        return runQuery(['why', ...rest], env, out);
+        return await runQuery(['why', ...rest], env, io);
       case 'schedule-reveal': {
         const { values, positionals } = parseArgs({
           args: [...rest],
           options: {
             at: { type: 'string' },
-            json: { type: 'boolean' },
           },
           allowPositionals: true,
         });
         const path = positionals[0];
         if (path === undefined || values.at === undefined) {
-          out('usage: thaddeus schedule-reveal <path> --at <ISO> [--json]');
-          return 2;
+          throw usageError(
+            'usage: thaddeus schedule-reveal <path> --at <ISO> [--json]'
+          );
         }
         const atMs = Date.parse(values.at);
         if (Number.isNaN(atMs)) {
-          out(`invalid --at timestamp: ${values.at}`);
-          return 2;
+          throw usageError(`invalid --at timestamp: ${values.at}`);
         }
         if (positionals.length > 1) {
-          out('schedule-reveal accepts exactly one committed path');
-          return 2;
-        }
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
+          throw usageError(
+            'schedule-reveal accepts exactly one committed path'
           );
-          return 2;
         }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const identity = loadIdentity(env.home);
         const local = await openLocal(root, cfg);
         const entry = local.log.materialize(viewOf(cfg), identity).get(path);
         if (entry === undefined || entry.ref === null) {
-          out(`no committed file at ${path}`);
-          return 1;
+          throw new CliError('not_found', `no committed file at ${path}`);
         }
         const at = new Date(atMs).toISOString();
         const result = await new Client(
@@ -2514,8 +2788,8 @@ export async function run(
           identity,
           env.fetchImpl
         ).scheduleReveal(cfg.repo, local.store, entry.ref, at);
-        if (values.json === true) {
-          out(JSON.stringify({ path, ...result }));
+        if (json) {
+          emit({ path, ...result });
         } else if (result.released) {
           out(`revealed ${path} publicly (scheduled for ${result.at})`);
         } else {
@@ -2526,38 +2800,30 @@ export async function run(
         return 0;
       }
       case 'reveal': {
-        const { values, positionals } = parseArgs({
+        const { positionals } = parseArgs({
           args: [...rest],
-          options: { json: { type: 'boolean' } },
+          options: {},
           allowPositionals: true,
         });
         const path = positionals[0];
         if (path === undefined || positionals.length > 1) {
-          out('usage: thaddeus reveal <path> [--json]');
-          return 2;
+          throw usageError('usage: thaddeus reveal <path> [--json]');
         }
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const identity = loadIdentity(env.home);
         const local = await openLocal(root, cfg);
         const entry = local.log.materialize(viewOf(cfg), identity).get(path);
         if (entry === undefined || entry.ref === null) {
-          out(`no committed file at ${path}`);
-          return 1;
+          throw new CliError('not_found', `no committed file at ${path}`);
         }
         const result = await new Client(
           cfg.server,
           identity,
           env.fetchImpl
         ).reveal(cfg.repo, local.store, entry.ref);
-        if (values.json === true) {
-          out(JSON.stringify({ path, ...result }));
+        if (json) {
+          emit({ path, ...result });
         } else if (result.public) {
           out(
             result.released
@@ -2580,18 +2846,11 @@ export async function run(
         });
         const prefix = positionals[0];
         if (prefix === undefined) {
-          out(
+          throw usageError(
             'usage: thaddeus veto <op> [-m "<reason>"] [--grant id] | veto withdraw <veto-id> [-m reason]'
           );
-          return 2;
         }
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const view = viewOf(cfg);
         const identity = loadIdentity(env.home);
@@ -2601,8 +2860,9 @@ export async function run(
         if (prefix === 'withdraw') {
           const id = positionals[1];
           if (id === undefined) {
-            out('usage: thaddeus veto withdraw <veto-id> [-m reason]');
-            return 2;
+            throw usageError(
+              'usage: thaddeus veto withdraw <veto-id> [-m reason]'
+            );
           }
           const withdrawal = signVetoWithdrawal(
             {
@@ -2615,32 +2875,24 @@ export async function run(
           );
           const result = await client.withdrawVeto(cfg.repo, withdrawal);
           if (!result.withdrawn) {
-            out('veto withdrawal not accepted');
-            return 1;
+            throw new CliError('rejected', 'veto withdrawal not accepted');
           }
           out(`withdrew veto ${id}`);
-          await cacheReviewMutation(
+          const warnings = await cacheReviewMutation(
             client,
             cfg,
             reviews,
             () => reviews.import({ kind: 'withdraw', withdrawal }),
             out
           );
+          if (json) emit({ withdrawn: id, warnings });
           return 0;
         }
         // Resolve a short op-id prefix (as printed by `log`) to a full op.
         const matches = opsOnView(local, view).filter((o) =>
           o.id.startsWith(prefix)
         );
-        if (matches.length === 0) {
-          out(`no op matching ${prefix}`);
-          return 1;
-        }
-        if (matches.length > 1) {
-          out(`ambiguous op prefix ${prefix} (${matches.length} matches)`);
-          return 2;
-        }
-        const op = matches[0];
+        const op = singleOp(matches, prefix);
         const reason = values.message ?? 'vetoed';
         let grant = 'owner';
         let selectedCapability: ReviewerCapability | undefined;
@@ -2665,8 +2917,10 @@ export async function run(
               ? grants[0]
               : grants.find((id) => id === values.grant);
           if (selected === undefined) {
-            out('no active reviewer grant covers this operation');
-            return 1;
+            throw new CliError(
+              'forbidden',
+              'no active reviewer grant covers this operation'
+            );
           }
           grant = selected;
           selectedCapability = capabilities.find(
@@ -2685,17 +2939,18 @@ export async function run(
         );
         const pushed = await client.pushVetoes(cfg.repo, [veto]);
         if (pushed.accepted.veto === 0) {
-          out(
+          throw new CliError(
+            'rejected',
             `veto not accepted${
               pushed.rejected.length > 0
                 ? `: ${pushed.rejected.map((r) => r.reason).join('; ')}`
                 : ''
-            }`
+            }`,
+            { details: { rejected: pushed.rejected } }
           );
-          return 1;
         }
         out(`vetoed ${op.id.slice(0, 10)}: ${reason} [${vetoId(veto)}]`);
-        await cacheReviewMutation(
+        const warnings = await cacheReviewMutation(
           client,
           cfg,
           reviews,
@@ -2710,38 +2965,26 @@ export async function run(
           },
           out
         );
+        if (json) {
+          emit({ veto: vetoId(veto), op: op.id, reason, grant, warnings });
+        }
         return 0;
       }
       case 'vetoes': {
         const prefix = rest.find((a) => !a.startsWith('-'));
         if (prefix === undefined) {
-          out('usage: thaddeus vetoes <op>');
-          return 2;
+          throw usageError('usage: thaddeus vetoes <op>');
         }
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const view = viewOf(cfg);
         const local = await openLocal(root, cfg);
         const vetoLog = await VetoLog.load(repoScope(root, cfg));
         const reviews = await localReviews(root, cfg, local);
-        const matches = opsOnView(local, view).filter((o) =>
-          o.id.startsWith(prefix)
+        const op = singleOp(
+          opsOnView(local, view).filter((o) => o.id.startsWith(prefix)),
+          prefix
         );
-        if (matches.length === 0) {
-          out(`no op matching ${prefix}`);
-          return 1;
-        }
-        if (matches.length > 1) {
-          out(`ambiguous op prefix ${prefix} (${matches.length} matches)`);
-          return 2;
-        }
-        const op = matches[0];
         const records = [
           ...new Map(
             [
@@ -2750,21 +2993,19 @@ export async function run(
             ].map((v) => [vetoId(v), v])
           ).values(),
         ];
-        if (wantsJson(rest)) {
-          out(
-            JSON.stringify({
-              op: { id: op.id, path: op.path },
-              reviewState: 'last-synced',
-              vetoes: records.map((v) => ({
-                id: vetoId(v),
-                status: checked(verifyVeto(v)),
-                lifecycle: reviews.status(v, op),
-                reviewer: v.reviewer,
-                reason: v.reason,
-                at: v.at,
-              })),
-            })
-          );
+        if (json) {
+          emit({
+            op: { id: op.id, path: op.path },
+            reviewState: 'last-synced',
+            vetoes: records.map((v) => ({
+              id: vetoId(v),
+              status: checked(verifyVeto(v)),
+              lifecycle: reviews.status(v, op),
+              reviewer: v.reviewer,
+              reason: v.reason,
+              at: v.at,
+            })),
+          });
           return 0;
         }
         if (records.length === 0) {
@@ -2789,28 +3030,19 @@ export async function run(
             'notes-file': { type: 'string' },
             artifact: { type: 'string', multiple: true },
             'artifact-uri': { type: 'string', multiple: true },
-            json: { type: 'boolean' },
           },
           allowPositionals: true,
         });
         const tag = positionals[0];
         if (tag === undefined || tag.length === 0 || positionals.length > 1) {
-          out(
+          throw usageError(
             'usage: thaddeus release <tag> [--view <branch>] [--notes <text>] [--notes-file <path>] [--artifact <path>]... [--artifact-uri <name=uri,sha256=<hex>>]... [--json]'
           );
-          return 2;
         }
         if (values.notes !== undefined && values['notes-file'] !== undefined) {
-          out('use either --notes or --notes-file, not both');
-          return 2;
+          throw usageError('use either --notes or --notes-file, not both');
         }
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const view = values.view ?? viewOf(cfg) ?? 'main';
         let notes = values.notes ?? null;
@@ -2821,8 +3053,7 @@ export async function run(
           notes = readFileSync(path, 'utf8');
         }
         if (notes !== null && notes.length === 0) {
-          out('release notes must not be empty');
-          return 2;
+          throw usageError('release notes must not be empty');
         }
 
         const artifacts: ReleaseArtifact[] = [];
@@ -2841,10 +3072,9 @@ export async function run(
         for (const value of values['artifact-uri'] ?? []) {
           const artifact = parseArtifactUri(value);
           if (artifact === null) {
-            out(
+            throw usageError(
               `invalid --artifact-uri: ${value} (expected name=uri,sha256=<64 hex>)`
             );
-            return 2;
           }
           artifacts.push(artifact);
         }
@@ -2859,9 +3089,7 @@ export async function run(
           local,
           backend,
           remoteView: view,
-          out,
         });
-        if (inspect === null) return 1;
         try {
           const at = new Date().toISOString();
           const release = signRelease(
@@ -2887,9 +3115,9 @@ export async function run(
             claim
           );
           const created = outcome.release;
-          reportAttestationWarnings(outcome.attestations, err);
-          if (values.json === true) {
-            out(JSON.stringify(releaseJson(created)));
+          attestationWarnings(outcome.attestations, err);
+          if (json) {
+            emit(releaseJson(created));
           } else {
             out(
               `released ${created.tag} from ${created.view} (${created.commits.length} commit(s), ${created.artifacts.length} artifact(s))`
@@ -2902,38 +3130,31 @@ export async function run(
         }
       }
       case 'releases': {
-        const { values, positionals } = parseArgs({
+        const { positionals } = parseArgs({
           args: [...rest],
-          options: { json: { type: 'boolean' } },
+          options: {},
           allowPositionals: true,
         });
         if (positionals.length > 1) {
-          out('usage: thaddeus releases [tag] [--json]');
-          return 2;
+          throw usageError('usage: thaddeus releases [tag] [--json]');
         }
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const identity = loadIdentity(env.home);
         const client = new Client(cfg.server, identity, env.fetchImpl);
         const tag = positionals[0];
         if (tag !== undefined) {
           const release = await client.getRelease(cfg.repo, tag);
-          if (values.json === true) {
-            out(JSON.stringify(releaseJson(release)));
+          if (json) {
+            emit(releaseJson(release));
           } else {
             outRelease(release, out);
           }
           return 0;
         }
         const releases = await client.listReleases(cfg.repo);
-        if (values.json === true) {
-          out(JSON.stringify(releases.map(releaseJson)));
+        if (json) {
+          emit(releases.map(releaseJson));
           return 0;
         }
         if (releases.length === 0) {
@@ -2951,7 +3172,6 @@ export async function run(
         const { values, positionals } = parseArgs({
           args: [...rest],
           options: {
-            json: { type: 'boolean' },
             'require-provenance': { type: 'boolean' },
             'require-checks': { type: 'string' },
             protect: { type: 'string' },
@@ -2973,25 +3193,18 @@ export async function run(
           values['forbid-paths'] !== undefined ||
           values['release-creators'] !== undefined ||
           values['release-allow'] !== undefined;
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const identity = loadIdentity(env.home);
         const client = new Client(cfg.server, identity, env.fetchImpl);
 
         if (action === undefined) {
           if (mutationFlag) {
-            out("use 'thaddeus policy set ...' to change policy");
-            return 2;
+            throw usageError("use 'thaddeus policy set ...' to change policy");
           }
           const policy = await client.getPolicy(cfg.repo);
-          if (values.json === true) {
-            out(JSON.stringify(policy));
+          if (json) {
+            emit(policy);
           } else {
             for (const line of describePolicy(policy)) out(line);
           }
@@ -3000,12 +3213,11 @@ export async function run(
 
         if (action === 'clear') {
           if (positionals.length > 1 || mutationFlag) {
-            out('usage: thaddeus policy clear [--json]');
-            return 2;
+            throw usageError('usage: thaddeus policy clear [--json]');
           }
           const policy = await client.setPolicy(cfg.repo, defaultRepoPolicy());
-          if (values.json === true) {
-            out(JSON.stringify(policy));
+          if (json) {
+            emit(policy);
           } else {
             out('policy cleared');
           }
@@ -3013,8 +3225,7 @@ export async function run(
         }
 
         if (action !== 'set' || positionals.length > 1) {
-          out('usage: thaddeus policy [set|clear] [--json]');
-          return 2;
+          throw usageError('usage: thaddeus policy [set|clear] [--json]');
         }
 
         const protect = csv(values.protect);
@@ -3024,29 +3235,28 @@ export async function run(
         const releaseAllow = csv(values['release-allow']);
         const releaseCreators = values['release-creators'];
         if (values.protect !== undefined && protect.length === 0) {
-          out('invalid --protect: expected comma-separated path globs');
-          return 2;
+          throw usageError(
+            'invalid --protect: expected comma-separated path globs'
+          );
         }
         if (values.allow !== undefined && allow.length === 0) {
-          out('invalid --allow: expected comma-separated dids');
-          return 2;
+          throw usageError('invalid --allow: expected comma-separated dids');
         }
         if (values.allow !== undefined && protect.length === 0) {
-          out('--allow requires --protect');
-          return 2;
+          throw usageError('--allow requires --protect');
         }
         if (values['forbid-paths'] !== undefined && forbidPaths.length === 0) {
-          out('invalid --forbid-paths: expected comma-separated path globs');
-          return 2;
+          throw usageError(
+            'invalid --forbid-paths: expected comma-separated path globs'
+          );
         }
         if (
           values['require-checks'] !== undefined &&
           checkerKinds.length === 0
         ) {
-          out(
+          throw usageError(
             'invalid --require-checks: expected comma-separated checker kinds'
           );
-          return 2;
         }
         if (
           releaseCreators !== undefined &&
@@ -3054,24 +3264,25 @@ export async function run(
           releaseCreators !== 'delegates' &&
           releaseCreators !== 'allowList'
         ) {
-          out(
+          throw usageError(
             'invalid --release-creators: expected owner, delegates, or allowList'
           );
-          return 2;
         }
         if (
           values['release-allow'] !== undefined &&
           releaseAllow.length === 0
         ) {
-          out('invalid --release-allow: expected comma-separated dids');
-          return 2;
+          throw usageError(
+            'invalid --release-allow: expected comma-separated dids'
+          );
         }
         if (
           values['release-allow'] !== undefined &&
           releaseCreators !== 'allowList'
         ) {
-          out('--release-allow requires --release-creators allowList');
-          return 2;
+          throw usageError(
+            '--release-allow requires --release-creators allowList'
+          );
         }
 
         const policy: RepoPolicyRecord = {
@@ -3109,20 +3320,17 @@ export async function run(
           },
         };
         if (policyIsDefault(policy)) {
-          out(
+          throw usageError(
             'policy set needs at least one non-default rule — use --require-provenance, --require-checks, --protect, --forbid-deletes, --forbid-paths, or --release-creators'
           );
-          return 2;
         }
         const replacementWarning: string[] = [];
-        if (values.json !== true) {
+        if (!json) {
           let existing: RepoPolicyRecord;
           try {
             existing = await client.getPolicy(cfg.repo);
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            out(`policy not set: ${msg}`);
-            return 1;
+          } catch (error) {
+            throw policyNotSet(error);
           }
           if (!policyIsDefault(existing) && !policyEquals(existing, policy)) {
             replacementWarning.push('replacing existing policy:');
@@ -3138,13 +3346,11 @@ export async function run(
         let saved: RepoPolicyRecord;
         try {
           saved = await client.setPolicy(cfg.repo, policy);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          out(`policy not set: ${msg}`);
-          return 1;
+        } catch (error) {
+          throw policyNotSet(error);
         }
-        if (values.json === true) {
-          out(JSON.stringify(saved));
+        if (json) {
+          emit(saved);
         } else {
           for (const line of replacementWarning) out(line);
           for (const line of describePolicy(saved)) out(line);
@@ -3159,7 +3365,6 @@ export async function run(
             'max-vetoes-per-hour': { type: 'string' },
             'max-active-vetoes': { type: 'string' },
             message: { type: 'string', short: 'm' },
-            json: { type: 'boolean' },
           },
           allowPositionals: true,
         });
@@ -3168,16 +3373,11 @@ export async function run(
           !['grant', 'list', 'revoke'].includes(action ?? '') ||
           (action !== 'list' && target === undefined)
         ) {
-          out(
+          throw usageError(
             'usage: thaddeus reviewer grant <did> --paths a,b | list [--json] | revoke <grant-id> [-m reason]'
           );
-          return 2;
         }
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out('not a thaddeus working copy');
-          return 2;
-        }
+        const root = requireRoot(env.cwd, 'not a thaddeus working copy');
         const cfg = loadConfig(root);
         const local = await openLocal(root, cfg);
         const identity = loadIdentity(env.home);
@@ -3196,7 +3396,7 @@ export async function run(
             maxVetoesPerHour: cap.maxVetoesPerHour,
             maxActiveVetoes: cap.maxActiveVetoes,
           }));
-          if (values.json === true) out(JSON.stringify(rows));
+          if (json) emit(rows);
           else if (rows.length === 0) out('no reviewer grants');
           else
             for (const cap of rows)
@@ -3206,8 +3406,10 @@ export async function run(
           return 0;
         }
         if (identity.did !== local.headRecords.owner) {
-          out('only the repository owner can manage reviewers');
-          return 1;
+          throw new CliError(
+            'not_owner',
+            'only the repository owner can manage reviewers'
+          );
         }
         if (action === 'grant') {
           let cap: ReviewerCapability;
@@ -3227,20 +3429,31 @@ export async function run(
             );
           } catch (error) {
             if (!(error instanceof TypeError)) throw error;
-            out(`invalid reviewer grant options: ${error.message}`);
-            return 2;
+            throw usageError(
+              `invalid reviewer grant options: ${error.message}`
+            );
           }
           const result = await client.grantReviewer(cfg.repo, cap);
           if (result.grant !== reviewerCapabilityId(cap))
             throw new Error('reviewer grant not accepted');
           out(`granted review ${result.grant} to ${target}`);
-          await cacheReviewMutation(
+          const warnings = await cacheReviewMutation(
             client,
             cfg,
             reviews,
             () => reviews.import({ kind: 'grant', capability: cap }),
             out
           );
+          if (json) {
+            emit({
+              grant: result.grant,
+              reviewer: cap.reviewer,
+              paths: cap.paths,
+              maxVetoesPerHour: cap.maxVetoesPerHour,
+              maxActiveVetoes: cap.maxActiveVetoes,
+              warnings,
+            });
+          }
         } else {
           const revocation = signReviewRevocation(
             {
@@ -3253,17 +3466,17 @@ export async function run(
           );
           const result = await client.revokeReviewer(cfg.repo, revocation);
           if (!result.revoked) {
-            out('reviewer revocation not accepted');
-            return 1;
+            throw new CliError('rejected', 'reviewer revocation not accepted');
           }
           out(`revoked review ${target}`);
-          await cacheReviewMutation(
+          const warnings = await cacheReviewMutation(
             client,
             cfg,
             reviews,
             () => reviews.import({ kind: 'revoke', revocation }),
             out
           );
+          if (json) emit({ revoked: target, warnings });
         }
         return 0;
       }
@@ -3279,18 +3492,11 @@ export async function run(
         });
         const did = positionals[0];
         if (did === undefined) {
-          out(
+          throw usageError(
             'usage: thaddeus grant <did> [--paths a,b] [--max-changes N] [--max-changes-per-hour N]'
           );
-          return 2;
         }
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const view = viewOf(cfg);
         const identity = loadIdentity(env.home);
@@ -3312,8 +3518,7 @@ export async function run(
           !Number.isInteger(maxChanges) ||
           maxChanges < 0
         ) {
-          out(`invalid --max-changes: ${rawMaxChanges}`);
-          return 2;
+          throw usageError(`invalid --max-changes: ${rawMaxChanges}`);
         }
         // P9 rate window: absent = no hourly cap (null); 0 is legal (zero
         // changes per hour).
@@ -3325,8 +3530,7 @@ export async function run(
           (maxChangesPerHour !== null &&
             (!Number.isInteger(maxChangesPerHour) || maxChangesPerHour < 0))
         ) {
-          out(`invalid --max-changes-per-hour: ${rawRate}`);
-          return 2;
+          throw usageError(`invalid --max-changes-per-hour: ${rawRate}`);
         }
         const delegation = signDelegation(
           {
@@ -3366,6 +3570,16 @@ export async function run(
         if (shared > 0) {
           await client.push(cfg.repo, local, heads);
         }
+        if (json) {
+          emit({
+            agent: g.agent,
+            paths: [...g.paths],
+            maxChanges: g.maxChanges,
+            maxChangesPerHour: delegation.maxChangesPerHour ?? null,
+            shared,
+          });
+          return 0;
+        }
         out(
           shared > 0
             ? `shared ${shared} object(s) — ${g.agent} can now read this repo`
@@ -3376,16 +3590,9 @@ export async function run(
       case 'revoke': {
         const did = rest[0];
         if (did === undefined) {
-          out('usage: thaddeus revoke <did>');
-          return 2;
+          throw usageError('usage: thaddeus revoke <did>');
         }
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const view = viewOf(cfg);
         const identity = loadIdentity(env.home);
@@ -3401,11 +3608,7 @@ export async function run(
           local,
           backend,
           remoteView: view,
-          out,
         });
-        if (recallView === null) {
-          return 1;
-        }
         try {
           const heads = [...local.log.heads(recallView)];
           const pids = reachablePids(local, heads);
@@ -3423,49 +3626,56 @@ export async function run(
             repo: local,
             heads,
           });
+          const rejected = result.recalled?.rejected ?? [];
+          const outcome = {
+            revoked: did,
+            rotated: recalled.rotated,
+            uploaded: result.recalled?.accepted.objects ?? 0,
+            skipped: recalled.skipped,
+            rejected,
+          };
           out(`revoked ${did}`);
           out(
             `rotated ${recalled.rotated} object(s); uploaded ${result.recalled?.accepted.objects ?? 0} recalled object(s)`
           );
-          const rejected = result.recalled?.rejected ?? [];
+          const problems: string[] = [];
           if (recalled.skipped.length > 0) {
-            out(
+            problems.push(
               `recall incomplete: ${recalled.skipped.length} object(s) were not readable by this identity`
             );
           }
           if (rejected.length > 0) {
-            out(
+            problems.push(
               `recall rejected ${rejected.length} item(s): ${rejected.map((r) => r.reason).join('; ')}`
             );
           }
-          return recalled.skipped.length + rejected.length > 0 ? 1 : 0;
+          if (problems.length > 0) {
+            // The DID is revoked either way; what failed is part of the recall.
+            throw new CliError('recall_incomplete', problems, {
+              details: outcome,
+            });
+          }
+          if (json) emit(outcome);
+          return 0;
         } finally {
           await dropInspectViews(local, [recallView]);
         }
       }
       case 'grants': {
-        const root = findRoot(env.cwd);
-        if (root === undefined) {
-          out(
-            "not a thaddeus working copy — run 'thaddeus init <name>' or 'thaddeus clone' first"
-          );
-          return 2;
-        }
+        const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const identity = loadIdentity(env.home);
         const client = new Client(cfg.server, identity, env.fetchImpl);
         const grants = await client.listGrants(cfg.repo);
-        if (wantsJson(rest)) {
-          out(
-            JSON.stringify(
-              grants.map((g) => ({
-                agent: g.agent,
-                paths: [...g.paths],
-                maxChanges: g.maxChanges,
-                maxSpend: g.maxSpend,
-                maxChangesPerHour: g.maxChangesPerHour ?? null,
-              }))
-            )
+        if (json) {
+          emit(
+            grants.map((g) => ({
+              agent: g.agent,
+              paths: [...g.paths],
+              maxChanges: g.maxChanges,
+              maxSpend: g.maxSpend,
+              maxChangesPerHour: g.maxChangesPerHour ?? null,
+            }))
           );
           return 0;
         }
@@ -3492,53 +3702,61 @@ export async function run(
           args: [...actionArgs],
           options: {
             server: { type: 'string' },
-            json: { type: 'boolean' },
             output: { type: 'string' },
             from: { type: 'string' },
           },
           allowPositionals: true,
         });
         if (values.server !== undefined && !isServerUrl(values.server)) {
-          out(`invalid --server url: ${values.server}`);
-          return 2;
+          throw usageError(`invalid --server url: ${values.server}`);
         }
         let repServer: string | undefined = values.server;
         if (repServer === undefined) {
           const root = findRoot(env.cwd);
           if (root !== undefined) repServer = loadConfig(root).server;
         }
-        if (repServer === undefined) {
-          const resolved = resolveServer(undefined, [], env.home);
-          if (resolved === null) {
-            out(noServerHint('reputation'));
-            return 2;
-          }
-          repServer = resolved.server;
-        }
+        repServer ??= requireServer(
+          undefined,
+          [],
+          env.home,
+          'reputation'
+        ).server;
         const identity = loadIdentity(env.home);
 
         if (action === 'export') {
           const did = positionals[0];
           if (did === undefined || positionals.length !== 1) {
-            out(
+            throw usageError(
               'usage: thaddeus reputation export <did> [--server <url>] [--output <path>]'
             );
-            return 2;
           }
-          if (values.from !== undefined || values.json === true) {
-            out('reputation export accepts --server and --output only');
-            return 2;
+          if (values.from !== undefined) {
+            throw usageError(
+              'reputation export accepts --server and --output only'
+            );
           }
           const client = new Client(repServer, identity, env.fetchImpl);
           const archive = await client.exportReputation(did);
           const encoded = encodeReputationArchive(archive);
-          if (values.output === undefined || values.output === '-') {
+          const toStdout = values.output === undefined || values.output === '-';
+          if (!toStdout) {
+            const path = isAbsolute(values.output!)
+              ? values.output!
+              : join(env.cwd, values.output!);
+            writeFileSync(path, encoded, 'utf8');
+          }
+          if (json) {
+            // The archive itself in its file format (parsed back), unless it
+            // went to --output.
+            emit({
+              subject: archive.subject,
+              contributions: archive.contributions.length,
+              output: toStdout ? null : values.output,
+              archive: toStdout ? (JSON.parse(encoded) as unknown) : null,
+            });
+          } else if (toStdout) {
             out(encoded.trimEnd());
           } else {
-            const path = isAbsolute(values.output)
-              ? values.output
-              : join(env.cwd, values.output);
-            writeFileSync(path, encoded, 'utf8');
             out(
               `exported ${archive.contributions.length} contribution(s) to ${values.output}`
             );
@@ -3552,24 +3770,20 @@ export async function run(
             positionals.length > 1 ||
             (path !== undefined && values.from !== undefined)
           ) {
-            out('use either an archive path or --from, not both');
-            return 2;
+            throw usageError('use either an archive path or --from, not both');
           }
           if (path === undefined && values.from === undefined) {
-            out(
+            throw usageError(
               'usage: thaddeus reputation import <path|-> [--server <url>]\n       thaddeus reputation import --from <source-url> [--server <destination>]'
             );
-            return 2;
           }
           if (values.output !== undefined) {
-            out('reputation import does not accept --output');
-            return 2;
+            throw usageError('reputation import does not accept --output');
           }
           let archive: ReputationArchive;
           if (values.from !== undefined) {
             if (!isServerUrl(values.from)) {
-              out(`invalid --from url: ${values.from}`);
-              return 2;
+              throw usageError(`invalid --from url: ${values.from}`);
             }
             archive = await new Client(
               values.from,
@@ -3596,8 +3810,8 @@ export async function run(
             identity,
             env.fetchImpl
           ).importReputation(archive);
-          if (values.json === true) {
-            out(JSON.stringify(outcome));
+          if (json) {
+            emit(outcome);
           } else {
             out(
               `imported ${outcome.imported} contribution(s) for ${outcome.subject} (${outcome.duplicates} already present, ${outcome.total} total)`
@@ -3608,17 +3822,17 @@ export async function run(
 
         const did = positionals[0];
         if (did === undefined || positionals.length !== 1) {
-          out('usage: thaddeus reputation <did> [--server <url>]');
-          return 2;
+          throw usageError('usage: thaddeus reputation <did> [--server <url>]');
         }
         if (values.output !== undefined || values.from !== undefined) {
-          out('reputation profile accepts --server and --json only');
-          return 2;
+          throw usageError(
+            'reputation profile accepts --server and --json only'
+          );
         }
         const client = new Client(repServer, identity, env.fetchImpl);
         const profile = await client.reputation(did);
-        if (values.json === true) {
-          out(JSON.stringify(profile));
+        if (json) {
+          emit(profile);
           return 0;
         }
         out(profile.subject);
@@ -3645,8 +3859,7 @@ export async function run(
           allowPositionals: false,
         });
         if (values.from === undefined || values.to === undefined) {
-          out(`usage: ${HELP['store-copy'].split('\n')[0]}`);
-          return 2;
+          throw usageError(`usage: ${HELP['store-copy'].split('\n')[0]}`);
         }
         // A directory is relative to the command's working directory.
         const localPath = (location: string): string =>
@@ -3659,12 +3872,20 @@ export async function run(
         } catch (error) {
           const message =
             error instanceof Error ? error.message : String(error);
-          out(`invalid store: ${message}`);
-          return 2;
+          throw usageError(`invalid store: ${message}`);
         }
         const report = await copyBackend(from, to, {
           onProgress: (copied) => err(`copied ${copied} keys`),
         });
+        if (json) {
+          emit({
+            from: values.from,
+            to: values.to,
+            keys: report.keys,
+            bytes: report.bytes,
+          });
+          return 0;
+        }
         out(
           `copied ${report.keys} keys (${report.bytes} bytes) from ${values.from} to ${values.to}, and read every key back from both to compare`
         );
@@ -3683,25 +3904,35 @@ export async function run(
           allowPositionals: false,
         });
         if (values.store === undefined) {
-          out(`usage: ${HELP['store-inventory'].split('\n')[0]}`);
-          return 2;
+          throw usageError(`usage: ${HELP['store-inventory'].split('\n')[0]}`);
         }
         const location = storeLocation(env.cwd, values.store);
         const backend = await openExistingStore(location, s3Flags(values));
         if (typeof backend === 'string') {
-          out(backend);
-          return 2;
+          throw usageError(backend);
         }
         const inventory = await inventoryBackend(backend, {
           onProgress: (read) => err(`read ${read} keys`),
         });
         let wrote = '';
+        let written: string | null = null;
         if (values.out !== undefined) {
           const path = resolve(env.cwd, values.out);
           // 'wx' refuses to overwrite: an inventory is the record a backup
           // is checked against later, so replacing one by mistake loses it.
           writeFileSync(path, serializeInventory(inventory), { flag: 'wx' });
           wrote = `; wrote ${path}`;
+          written = path;
+        }
+        if (json) {
+          emit({
+            store: values.store,
+            keys: inventory.keys,
+            bytes: inventory.bytes,
+            digest: inventory.digest,
+            out: written,
+          });
+          return 0;
         }
         out(
           `inventoried ${inventory.keys} keys (${inventory.bytes} bytes) in ${values.store}, digest ${inventory.digest}${wrote}`
@@ -3721,14 +3952,12 @@ export async function run(
           allowPositionals: false,
         });
         if (values.store === undefined || values.against === undefined) {
-          out(`usage: ${HELP['store-verify'].split('\n')[0]}`);
-          return 2;
+          throw usageError(`usage: ${HELP['store-verify'].split('\n')[0]}`);
         }
         const location = storeLocation(env.cwd, values.store);
         const backend = await openExistingStore(location, s3Flags(values));
         if (typeof backend === 'string') {
-          out(backend);
-          return 2;
+          throw usageError(backend);
         }
         // The other side is a store, read now (dual read), or an inventory
         // file written by store-inventory.
@@ -3744,8 +3973,7 @@ export async function run(
         } else {
           const other = await openExistingStore(againstPath, s3Flags(values));
           if (typeof other === 'string') {
-            out(other);
-            return 2;
+            throw usageError(other);
           }
           expected = inventoryBackend(other);
         }
@@ -3757,27 +3985,55 @@ export async function run(
         ]);
         const diff = compareInventories(wanted, actual);
         if (inventoriesMatch(diff)) {
+          if (json) {
+            emit({
+              store: values.store,
+              against: values.against,
+              match: true,
+              keys: actual.keys,
+              bytes: actual.bytes,
+              digest: actual.digest,
+            });
+            return 0;
+          }
           out(
             `match: ${values.store} holds the same ${actual.keys} keys (${actual.bytes} bytes) as ${values.against}, digest ${actual.digest}`
           );
           return 0;
         }
-        out(
-          `mismatch: ${values.store} lacks ${diff.missing.length} keys of ${values.against}, has ${diff.extra.length} it does not, and ${diff.changed.length} with different bytes`
-        );
+        const summary = `mismatch: ${values.store} lacks ${diff.missing.length} keys of ${values.against}, has ${diff.extra.length} it does not, and ${diff.changed.length} with different bytes`;
+        const lines = [summary];
         for (const [label, keys] of [
           ['missing', diff.missing],
           ['extra', diff.extra],
           ['changed', diff.changed],
         ] as const) {
           for (const key of keys.slice(0, VERIFY_LISTED)) {
-            out(`  ${label} ${JSON.stringify(key)}`);
+            lines.push(`  ${label} ${JSON.stringify(key)}`);
           }
           if (keys.length > VERIFY_LISTED) {
-            out(`  ... and ${keys.length - VERIFY_LISTED} more ${label}`);
+            lines.push(
+              `  ... and ${keys.length - VERIFY_LISTED} more ${label}`
+            );
           }
         }
-        return 1;
+        // The details list the first VERIFY_LISTED keys of each kind, as the
+        // text does, and the full counts.
+        throw new CliError('store_mismatch', summary, {
+          text: lines,
+          details: {
+            store: values.store,
+            against: values.against,
+            missing: diff.missing.length,
+            extra: diff.extra.length,
+            changed: diff.changed.length,
+            keys: {
+              missing: diff.missing.slice(0, VERIFY_LISTED),
+              extra: diff.extra.slice(0, VERIFY_LISTED),
+              changed: diff.changed.slice(0, VERIFY_LISTED),
+            },
+          },
+        });
       }
       case 'serve': {
         const { values } = parseArgs({
@@ -3819,25 +4075,23 @@ export async function run(
         let s3Backend: S3Backend | undefined;
         if (values.s3 !== undefined) {
           if (values.data !== undefined) {
-            out('use either --data or --s3, not both');
-            return 2;
+            throw usageError('use either --data or --s3, not both');
           }
           try {
             s3Backend = openS3Backend(values.s3, s3Flags(values));
           } catch (error) {
             const message =
               error instanceof Error ? error.message : String(error);
-            out(`invalid --s3: ${message}`);
-            return 2;
+            throw usageError(`invalid --s3: ${message}`);
           }
         } else if (hasS3Flags(values)) {
-          out('--s3-endpoint, --s3-region and --s3-path-style need --s3');
-          return 2;
+          throw usageError(
+            '--s3-endpoint, --s3-region and --s3-path-style need --s3'
+          );
         }
         const port = values.port !== undefined ? Number(values.port) : 4000;
         if (!Number.isInteger(port) || port < 0 || port > 65535) {
-          out(`invalid --port: ${values.port}`);
-          return 2;
+          throw usageError(`invalid --port: ${values.port}`);
         }
         const rawMaxRequestBodyBytes = values['max-request-body-bytes'];
         const maxRequestBodyBytes =
@@ -3851,8 +4105,9 @@ export async function run(
           maxRequestBodyBytes <= 0 ||
           maxRequestBodyBytes > Number.MAX_SAFE_INTEGER - 1
         ) {
-          out(`invalid --max-request-body-bytes: ${rawMaxRequestBodyBytes}`);
-          return 2;
+          throw usageError(
+            `invalid --max-request-body-bytes: ${rawMaxRequestBodyBytes}`
+          );
         }
         const configuredLimits = {
           maxReputationArchiveBytes: DEFAULT_MAX_REPUTATION_ARCHIVE_BYTES,
@@ -3883,8 +4138,7 @@ export async function run(
             !Number.isSafeInteger(parsed) ||
             parsed <= 0
           ) {
-            out(`invalid --${flag}: ${raw}`);
-            return 2;
+            throw usageError(`invalid --${flag}: ${raw}`);
           }
           configuredLimits[property] = parsed;
         }
@@ -3893,8 +4147,7 @@ export async function run(
         } catch (error) {
           const message =
             error instanceof Error ? error.message : String(error);
-          out(`invalid server limit configuration: ${message}`);
-          return 2;
+          throw usageError(`invalid server limit configuration: ${message}`);
         }
         const quotas = { ...DEFAULT_QUOTAS } as Record<
           keyof typeof DEFAULT_QUOTAS,
@@ -3912,16 +4165,14 @@ export async function run(
           const raw = values[flag];
           if (raw === undefined) continue;
           if (!/^\d+$/.test(raw)) {
-            out(`invalid --${flag}`);
-            return 2;
+            throw usageError(`invalid --${flag}`);
           }
           quotas[property] = Number(raw);
         }
         try {
           resolveQuotas(quotas);
         } catch {
-          out('invalid quota configuration');
-          return 2;
+          throw usageError('invalid quota configuration');
         }
         const rawReplayNonceCapacity = values['replay-nonce-capacity'];
         const replayNonceCapacity =
@@ -3935,8 +4186,9 @@ export async function run(
           replayNonceCapacity <= 0 ||
           replayNonceCapacity > MAX_REPLAY_NONCE_CAPACITY
         ) {
-          out(`invalid --replay-nonce-capacity: ${rawReplayNonceCapacity}`);
-          return 2;
+          throw usageError(
+            `invalid --replay-nonce-capacity: ${rawReplayNonceCapacity}`
+          );
         }
         const rawRequestSkewMs = values['request-skew-ms'];
         const requestSkewMs =
@@ -3949,13 +4201,13 @@ export async function run(
           requestSkewMs <= 0 ||
           requestSkewMs > REQUEST_SKEW_MS
         ) {
-          out(`invalid --request-skew-ms: ${rawRequestSkewMs}`);
-          return 2;
+          throw usageError(`invalid --request-skew-ms: ${rawRequestSkewMs}`);
         }
         const kmsKeyArn = values['attestation-aws-kms-key-arn'];
         if (values.host === true && kmsKeyArn !== undefined) {
-          out('use either --host or --attestation-aws-kms-key-arn, not both');
-          return 2;
+          throw usageError(
+            'use either --host or --attestation-aws-kms-key-arn, not both'
+          );
         }
         const rawAttestationRateLimit = values['attestation-rate-limit'];
         const configuredAttestationRateLimit =
@@ -3969,18 +4221,18 @@ export async function run(
           configuredAttestationRateLimit < 0 ||
           configuredAttestationRateLimit > MAX_ATTESTATION_RATE_LIMIT
         ) {
-          out(`invalid --attestation-rate-limit: ${rawAttestationRateLimit}`);
-          return 2;
+          throw usageError(
+            `invalid --attestation-rate-limit: ${rawAttestationRateLimit}`
+          );
         }
         if (
           rawAttestationRateLimit !== undefined &&
           values.host !== true &&
           kmsKeyArn === undefined
         ) {
-          out(
+          throw usageError(
             '--attestation-rate-limit requires --host or --attestation-aws-kms-key-arn'
           );
-          return 2;
         }
 
         // `--host` is retained for local development only. Production resolves
@@ -4005,8 +4257,7 @@ export async function run(
         if (values['min-merges'] !== undefined) {
           minMerges = Number(values['min-merges']);
           if (!Number.isInteger(minMerges) || minMerges < 0) {
-            out(`invalid --min-merges: ${values['min-merges']}`);
-            return 2;
+            throw usageError(`invalid --min-merges: ${values['min-merges']}`);
           }
         }
         const trustedReputationHosts = values['trust-host'] ?? [];
@@ -4014,8 +4265,7 @@ export async function run(
           try {
             PublicIdentity.fromDid(did);
           } catch {
-            out(`invalid --trust-host DID: ${did}`);
-            return 2;
+            throw usageError(`invalid --trust-host DID: ${did}`);
           }
         }
         if (s3Backend !== undefined) {
@@ -4024,8 +4274,10 @@ export async function run(
           } catch (error) {
             const message =
               error instanceof Error ? error.message : String(error);
-            out(`cannot reach ${s3Backend.location}: ${message}`);
-            return 1;
+            throw new CliError(
+              'unreachable',
+              `cannot reach ${s3Backend.location}: ${message}`
+            );
           }
         }
         // One server per store: refuse to start beside a running server,
@@ -4069,16 +4321,19 @@ export async function run(
           removeHandlers();
           if (starting.signal.aborted) {
             err('stopped before serving');
+            if (json) emit({ type: 'stopped' });
             return 0;
           }
           if (!(error instanceof NodeRefusedError)) throw error;
-          out(`error: ${error.message}`);
-          return 1;
+          throw new CliError('store_in_use', error.message, {
+            text: [`error: ${error.message}`],
+          });
         }
         if (starting.signal.aborted) {
           removeHandlers();
           await guard.release();
           err('stopped before serving');
+          if (json) emit({ type: 'stopped' });
           return 0;
         }
         running.guard = guard;
@@ -4105,6 +4360,29 @@ export async function run(
           throw error;
         }
         running.server = server;
+        if (json) {
+          emit({
+            type: 'listening',
+            url: server.url,
+            port: server.port,
+            store: s3Backend === undefined ? dataDir : s3Backend.location,
+            backend: s3Backend === undefined ? 'file' : 's3',
+            version: VERSION,
+            attester:
+              attester !== undefined
+                ? attester.did
+                : host !== undefined
+                  ? host.did
+                  : null,
+            limits: {
+              maxRequestBodyBytes,
+              ...configuredLimits,
+              replayNonceCapacity,
+              requestSkewMs,
+            },
+            trustedReputationHosts,
+          });
+        }
         out(
           `thaddeus serving on ${server.url} (${
             s3Backend === undefined
@@ -4124,6 +4402,16 @@ export async function run(
         );
         void guard.lost.then(async (reason) => {
           err(`error: ${reason}. This server has stopped serving.`);
+          if (json) {
+            emit(
+              errorEnvelope(
+                new CliError(
+                  'store_lost',
+                  `${reason}. This server has stopped serving.`
+                )
+              )
+            );
+          }
           await server.stop().catch(() => {});
           process.exit(1);
         });
@@ -4131,23 +4419,40 @@ export async function run(
         return 0; // unreachable
       }
       default:
-        out(`unknown command: ${command}\n\n${USAGE}`);
-        return 2;
+        throw new CliError('usage', `unknown command: ${command}`, {
+          exit: 2,
+          text: [`unknown command: ${command}\n\n${USAGE}`],
+        });
     }
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
-    out(`error: ${msg}`);
-    if (
-      (command === 'init' || command === 'identity') &&
-      e instanceof Error &&
-      'code' in e &&
-      typeof e.code === 'string' &&
-      e.code.startsWith('ERR_PARSE_ARGS')
-    )
-      return 2;
-    return command === 'init' &&
-      (e instanceof IdentityMissingError || e instanceof InitConflictError)
-      ? 2
-      : 1;
+    // The exit code of a failure no command classified is the one the CLI
+    // has always used: 2 for a rejected flag to init or identity, or init
+    // without an identity or with a conflict; 1 otherwise.
+    const exit =
+      e instanceof CliError
+        ? e.exit
+        : (command === 'init' || command === 'identity') &&
+            e instanceof Error &&
+            'code' in e &&
+            typeof e.code === 'string' &&
+            e.code.startsWith('ERR_PARSE_ARGS')
+          ? 2
+          : command === 'init' &&
+              (e instanceof IdentityMissingError ||
+                e instanceof InitConflictError)
+            ? 2
+            : 1;
+    if (json && !STREAM_ONLY.has(command)) {
+      emit(errorEnvelope(e));
+    } else if (json) {
+      // A stream command keeps stdout for its stream; its failure is the
+      // envelope as one JSON line on stderr.
+      err(JSON.stringify(errorEnvelope(e)));
+    } else if (e instanceof CliError) {
+      printCliErrorText(e, io.stdout, err);
+    } else {
+      out(`error: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    return exit;
   }
 }

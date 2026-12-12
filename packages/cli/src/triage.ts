@@ -6,6 +6,7 @@
 // with the user's explicit yes, file a structured issue. Everything the command
 // touches (home, clock, PATH, network, terminal, process spawning) arrives
 // through `TriageDeps`, so the tests drive it without a real agent or server.
+import { probeServerVersion } from '@thaddeus.run/client';
 import { ready } from '@thaddeus.run/identity';
 import { spawn } from 'node:child_process';
 import {
@@ -26,6 +27,7 @@ import {
   readCliConfig,
 } from './config';
 import { IdentityMissingError, identityPath, loadIdentity } from './identity';
+import { CliError, errorEnvelope, printCliErrorText, usageError } from './json';
 import { TRIAGE_PLAYBOOK } from './triage-playbook';
 import { VERSION } from './version';
 import { findRoot, loadConfig, viewOf } from './workcopy';
@@ -60,6 +62,9 @@ export interface AgentLaunch {
   command: string;
   args: string[];
   cwd: string;
+  // With --json, the agent's stdout goes to our stderr, so that our stdout
+  // carries only the JSON result. The agent still runs on the terminal.
+  stdoutToStderr?: boolean;
 }
 
 /** Everything `runTriage` needs: the context facts plus terminal and process IO. */
@@ -72,6 +77,9 @@ export interface TriageDeps extends TriageEnv {
   findCommand: (name: string) => string | undefined;
   ask: (question: string) => Promise<string>;
   spawnAgent: (launch: AgentLaunch) => Promise<number>;
+  // Set only with --json: prints the result or the error envelope as one
+  // JSON value on stdout. JSON mode never asks which agent to use.
+  emit?: (value: unknown) => void;
 }
 
 const AGENTS = [
@@ -140,17 +148,17 @@ function errorText(error: unknown): string {
   return oneLine(message.replace(URL_USERINFO, '$1***@'));
 }
 
-// Ask a server what it is: `GET <server>/version`. Plain fetch with a short
-// timeout and no protocol header (see ProbeInit); any failure becomes a line of
-// text for the agent instead of an exception, since an unreachable or
-// mismatched server is exactly the sort of thing triage exists to look at.
+// Ask a server what it is: `GET <server>/version`, through the client's
+// probeServerVersion, with a short timeout and no protocol header (see
+// ProbeInit); any failure becomes a line of text for the agent instead of an
+// exception, since an unreachable or mismatched server is exactly the sort of
+// thing triage exists to look at.
 async function probeServer(env: TriageEnv, server: string): Promise<string[]> {
   if (!isServerUrl(server)) {
     return [
       `${oneLine(redactUrl(server))}: not a valid http(s) URL, so it was not probed`,
     ];
   }
-  const url = `${server.replace(/\/+$/, '')}/version`;
   // What goes into the context file: the probe URL without any credentials.
   const shown = `${redactUrl(server).replace(/\/+$/, '')}/version`;
   const controller = new AbortController();
@@ -159,11 +167,12 @@ async function probeServer(env: TriageEnv, server: string): Promise<string[]> {
     env.probeTimeoutMs
   );
   try {
-    const res = await env.fetchImpl(url, {
-      signal: controller.signal,
-      headers: { accept: 'application/json' },
-    });
-    const body = await res.text();
+    const res = await probeServerVersion(
+      server,
+      env.fetchImpl,
+      controller.signal
+    );
+    const body = res.body;
     const lines: string[] = [];
     if (res.status === 200) {
       lines.push(`GET ${shown}: HTTP 200 ${describeVersionBody(body)}`);
@@ -174,8 +183,11 @@ async function probeServer(env: TriageEnv, server: string): Promise<string[]> {
         `GET ${shown}: HTTP ${res.status}${reason}, body ${JSON.stringify(oneLine(body))}`
       );
     }
-    const headers = ['x-thaddeus-version', 'x-thaddeus-protocol']
-      .map((name) => [name, res.headers.get(name)] as const)
+    const probed: (readonly [string, string | null])[] = [
+      ['x-thaddeus-version', res.headers.version],
+      ['x-thaddeus-protocol', res.headers.protocol],
+    ];
+    const headers = probed
       .filter((pair): pair is readonly [string, string] => pair[1] !== null)
       .map(([name, value]) => `${name}: ${oneLine(value, 80)}`);
     if (headers.length > 0)
@@ -455,6 +467,12 @@ export async function runTriage(
   argv: string[],
   deps: TriageDeps
 ): Promise<number> {
+  // A failure as text on its stream, or as the JSON envelope; its exit code.
+  const fail = (error: CliError): number => {
+    if (deps.emit !== undefined) deps.emit(errorEnvelope(error));
+    else printCliErrorText(error, deps.out, deps.err);
+    return error.exit;
+  };
   let requested: AgentId | undefined;
   try {
     const { values, positionals } = parseArgs({
@@ -467,13 +485,11 @@ export async function runTriage(
       positionals.length > 0 ||
       (values.agent !== undefined && match === undefined)
     ) {
-      deps.err(USAGE);
-      return 2;
+      return fail(usageError(USAGE, 'stderr'));
     }
     requested = match?.id;
   } catch {
-    deps.err(USAGE);
-    return 2;
+    return fail(usageError(USAGE, 'stderr'));
   }
 
   const installed = AGENTS.flatMap((agent) => {
@@ -485,24 +501,28 @@ export async function runTriage(
   if (requested !== undefined) {
     selected = installed.find((agent) => agent.id === requested);
     if (selected === undefined) {
-      deps.err(
-        `${requested} was not found on PATH. Install it, or run 'thaddeus triage' without --agent to write the prompt files only.`
+      return fail(
+        new CliError(
+          'agent_not_found',
+          `${requested} was not found on PATH. Install it, or run 'thaddeus triage' without --agent to write the prompt files only.`,
+          { stream: 'stderr' }
+        )
       );
-      return 1;
     }
   } else if (installed.length === 1) {
     selected = installed[0];
   } else if (installed.length > 1) {
-    if (!deps.isTTY) {
-      deps.err(
-        'Both claude and codex are installed and there is no terminal to ask which to use. Re-run with --agent claude or --agent codex.'
+    if (!deps.isTTY || deps.emit !== undefined) {
+      return fail(
+        usageError(
+          'Both claude and codex are installed and there is no terminal to ask which to use. Re-run with --agent claude or --agent codex.',
+          'stderr'
+        )
       );
-      return 2;
     }
     selected = await pickAgent(installed, deps.ask);
     if (selected === undefined) {
-      deps.err(`No agent chosen. ${USAGE}`);
-      return 2;
+      return fail(usageError(`No agent chosen. ${USAGE}`, 'stderr'));
     }
   }
 
@@ -513,7 +533,12 @@ export async function runTriage(
   writeFileSync(contextPath, await buildTriageContext(deps), { mode: 0o600 });
   writeFileSync(promptPath, buildSeedPrompt(contextPath), { mode: 0o600 });
 
+  const paths = { dir, prompt: promptPath, context: contextPath };
   if (selected === undefined) {
+    if (deps.emit !== undefined) {
+      deps.emit({ ...paths, agent: null, exitCode: null });
+      return 0;
+    }
     deps.out(
       [
         'No supported agent CLI (claude, codex) was found on PATH.',
@@ -529,16 +554,25 @@ export async function runTriage(
   }
 
   deps.out(`Starting ${selected.label}. It will ask what went wrong.\n`);
+  let exitCode: number;
   try {
-    return await deps.spawnAgent({
+    exitCode = await deps.spawnAgent({
       command: selected.path,
       args: [LAUNCH_ARGUMENT],
       cwd: dir,
+      ...(deps.emit === undefined ? {} : { stdoutToStderr: true }),
     });
   } catch (error) {
-    deps.err(`Could not start ${selected.id}: ${errorText(error)}`);
-    return 1;
+    return fail(
+      new CliError(
+        'agent_failed',
+        `Could not start ${selected.id}: ${errorText(error)}`,
+        { stream: 'stderr', details: paths }
+      )
+    );
   }
+  deps.emit?.({ ...paths, agent: selected.id, exitCode });
+  return exitCode;
 }
 
 // Wrap a value for cmd.exe, which Node needs when spawning a `.cmd`/`.bat`
@@ -560,7 +594,12 @@ function spawnOnTerminal(launch: AgentLaunch): Promise<number> {
     const child = spawn(
       shim ? quoteForCmd(launch.command) : launch.command,
       shim ? launch.args.map(quoteForCmd) : launch.args,
-      { cwd: launch.cwd, stdio: 'inherit', shell: shim }
+      {
+        cwd: launch.cwd,
+        // File descriptor 2 for the child's stdout sends it to our stderr.
+        stdio: launch.stdoutToStderr === true ? [0, 2, 2] : 'inherit',
+        shell: shim,
+      }
     );
     child.once('error', reject);
     // A signal death has no exit code; report it as a failure.

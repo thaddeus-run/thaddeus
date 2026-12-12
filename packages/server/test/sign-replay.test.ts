@@ -244,6 +244,7 @@ describe('request signing and durable replay protection', () => {
     expect(replay.status).toBe(401);
     expect(await replay.json()).toEqual({
       error: 'unsigned or invalid request',
+      code: 'unsigned',
     });
 
     const fresh = envelope(body, signer, ts, 'fresh-duplicate-nonce');

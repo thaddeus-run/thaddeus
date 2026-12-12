@@ -17,6 +17,7 @@ import {
   createWorkspaceHandler,
   openSession,
   servedBy,
+  whileServedBy,
   WorkspaceClient,
   Workspaces,
 } from '@thaddeus.run/workspace';
@@ -310,6 +311,7 @@ export async function measureWorkspaces(
       custody,
       backend: counted.backend,
       served: servedBy(migrator),
+      whileServed: whileServedBy(migrator),
     });
     return { authority, custody, migrator, workspaces };
   };
@@ -425,7 +427,9 @@ export async function measureWorkspaces(
       service: first.authority.did,
       principal: owner,
       subject: agentKey.did,
-      grants: [{ repo: 'web', scopes: ['read', 'edit'], paths: ['**'] }],
+      grants: [
+        { repo: 'web', scopes: ['read', 'edit', 'integrate'], paths: ['**'] },
+      ],
       ttlMs: 60 * 60 * 1000,
     });
     const agent = new WorkspaceClient({
@@ -437,6 +441,76 @@ export async function measureWorkspaces(
     });
 
     const calls: CallResult[] = [];
+    // One call's time and what it moved.
+    interface Sample {
+      readonly ms: number;
+      readonly wire: { requestBytes: number; responseBytes: number };
+      readonly origin: OriginCount;
+    }
+    // Runs `one` once and returns its time and what it moved.
+    const sample = async (one: () => Promise<unknown>): Promise<Sample> => {
+      const wireBefore = { ...wire };
+      const originBefore = counted.snapshot();
+      const started = performance.now();
+      await one();
+      const ms = performance.now() - started;
+      const after = counted.snapshot();
+      return {
+        ms,
+        wire: {
+          requestBytes: wire.requestBytes - wireBefore.requestBytes,
+          responseBytes: wire.responseBytes - wireBefore.responseBytes,
+        },
+        origin: {
+          gets: after.gets - originBefore.gets,
+          getBytes: after.getBytes - originBefore.getBytes,
+          puts: after.puts - originBefore.puts,
+          putBytes: after.putBytes - originBefore.putBytes,
+          lists: after.lists - originBefore.lists,
+          nonces: after.nonces - originBefore.nonces,
+        },
+      };
+    };
+    // Averages samples of one call into a result and logs it.
+    const summarize = (
+      name: string,
+      state: CallResult['state'],
+      samples: readonly Sample[]
+    ): void => {
+      const count = samples.length;
+      const mean = (pick: (s: Sample) => number): number =>
+        whole(samples.reduce((sum, s) => sum + pick(s), 0) / count);
+      const sorted = samples.map((s) => s.ms).sort((a, b) => a - b);
+      const result: CallResult = {
+        name,
+        state,
+        calls: count,
+        ms: {
+          p50: round(percentile(sorted, 50)),
+          p95: round(percentile(sorted, 95)),
+          max: round(sorted.at(-1) ?? 0),
+          mean: round(sorted.reduce((a, b) => a + b, 0) / count),
+        },
+        wire: {
+          requestBytes: mean((s) => s.wire.requestBytes),
+          responseBytes: mean((s) => s.wire.responseBytes),
+        },
+        origin: {
+          gets: mean((s) => s.origin.gets),
+          getBytes: mean((s) => s.origin.getBytes),
+          puts: mean((s) => s.origin.puts),
+          putBytes: mean((s) => s.origin.putBytes),
+          lists: mean((s) => s.origin.lists),
+          nonces: mean((s) => s.origin.nonces),
+        },
+      };
+      calls.push(result);
+      log(
+        `workspaces: ${`${name} (${state})`.padEnd(30)} p50 ${String(result.ms.p50).padStart(8)} ms  ` +
+          `wire ${result.wire.requestBytes}/${result.wire.responseBytes} B  ` +
+          `origin ${result.origin.gets} gets ${result.origin.getBytes} B, ${result.origin.puts} puts ${result.origin.putBytes} B, ${result.origin.nonces} nonces`
+      );
+    };
     // Times `one` `count` times and averages what each call moved. For a
     // cold measurement, `before` runs untimed ahead of every call.
     const measure = async (
@@ -446,63 +520,12 @@ export async function measureWorkspaces(
       one: (i: number) => Promise<unknown>,
       before?: (i: number) => Promise<void>
     ): Promise<void> => {
-      const times: number[] = [];
-      const moved = { requestBytes: 0, responseBytes: 0 };
-      const origin = {
-        gets: 0,
-        getBytes: 0,
-        puts: 0,
-        putBytes: 0,
-        lists: 0,
-        nonces: 0,
-      };
+      const samples: Sample[] = [];
       for (let i = 0; i < count; i += 1) {
         await before?.(i);
-        const wireBefore = { ...wire };
-        const originBefore = counted.snapshot();
-        const started = performance.now();
-        await one(i);
-        times.push(performance.now() - started);
-        const after = counted.snapshot();
-        moved.requestBytes += wire.requestBytes - wireBefore.requestBytes;
-        moved.responseBytes += wire.responseBytes - wireBefore.responseBytes;
-        origin.gets += after.gets - originBefore.gets;
-        origin.getBytes += after.getBytes - originBefore.getBytes;
-        origin.puts += after.puts - originBefore.puts;
-        origin.putBytes += after.putBytes - originBefore.putBytes;
-        origin.lists += after.lists - originBefore.lists;
-        origin.nonces += after.nonces - originBefore.nonces;
+        samples.push(await sample(() => one(i)));
       }
-      const sorted = [...times].sort((a, b) => a - b);
-      const result: CallResult = {
-        name,
-        state,
-        calls: count,
-        ms: {
-          p50: round(percentile(sorted, 50)),
-          p95: round(percentile(sorted, 95)),
-          max: round(sorted.at(-1) ?? 0),
-          mean: round(times.reduce((a, b) => a + b, 0) / count),
-        },
-        wire: {
-          requestBytes: whole(moved.requestBytes / count),
-          responseBytes: whole(moved.responseBytes / count),
-        },
-        origin: {
-          gets: whole(origin.gets / count),
-          getBytes: whole(origin.getBytes / count),
-          puts: whole(origin.puts / count),
-          putBytes: whole(origin.putBytes / count),
-          lists: whole(origin.lists / count),
-          nonces: whole(origin.nonces / count),
-        },
-      };
-      calls.push(result);
-      log(
-        `workspaces: ${`${name} (${state})`.padEnd(26)} p50 ${String(result.ms.p50).padStart(8)} ms  ` +
-          `wire ${result.wire.requestBytes}/${result.wire.responseBytes} B  ` +
-          `origin ${result.origin.gets} gets ${result.origin.getBytes} B, ${result.origin.puts} puts ${result.origin.putBytes} B, ${result.origin.nonces} nonces`
-      );
+      summarize(name, state, samples);
     };
 
     const { repeats, coldRepeats } = options;
@@ -579,6 +602,63 @@ export async function measureWorkspaces(
     await measure('query 100 files', 'warm', Math.min(repeats, 5), () =>
       agent.query(ws.id, { text: 'export const', prefix: 'src/d0000/' })
     );
+
+    // A whole change, as an agent makes it with no checkout: a workspace on
+    // the newest version, three files read and then patched, a checkpoint,
+    // a proposal and a landing. Each landing moves main, so the next change
+    // opens on the version the one before wrote. The landing writes that
+    // version's revision record, which lists every path: the one cost of a
+    // change that grows with the repository.
+    const changes = Math.min(repeats, 10);
+    const steps = [
+      'change: create',
+      'change: read 3 files',
+      'change: patch 3 files',
+      'change: checkpoint',
+      'change: propose',
+      'change: land',
+    ] as const;
+    const taken = new Map<string, Sample[]>(steps.map((n) => [n, []]));
+    const take = async (
+      name: (typeof steps)[number],
+      one: () => Promise<unknown>
+    ): Promise<void> => {
+      taken.get(name)?.push(await sample(one));
+    };
+    // How many landed changes have edited each file so far.
+    const landedEdits = new Map<number, number>();
+    for (let i = 0; i < changes; i += 1) {
+      const chosen = [0, 1, 2]
+        .map((j) => (i * 3 + j) * 13 + 5)
+        .map((n) => n % files);
+      const picked = [...new Set(chosen)];
+      let opened = '';
+      await take('change: create', async () => {
+        opened = (await agent.create({ name: `change ${i}` })).id;
+      });
+      await take('change: read 3 files', () =>
+        agent.read(
+          opened,
+          picked.map((f) => pathOf(f))
+        )
+      );
+      await take('change: patch 3 files', () =>
+        agent.patch(
+          opened,
+          picked.map((f) => ({
+            path: pathOf(f),
+            edits: [patchEdit(f, landedEdits.get(f) ?? 0)],
+          }))
+        )
+      );
+      for (const f of picked) landedEdits.set(f, (landedEdits.get(f) ?? 0) + 1);
+      await take('change: checkpoint', () =>
+        agent.checkpoint(opened, `change ${i}`)
+      );
+      await take('change: propose', () => agent.propose(opened, `change ${i}`));
+      await take('change: land', () => agent.land(opened, `change ${i}`));
+    }
+    for (const name of steps) summarize(name, 'warm', taken.get(name) ?? []);
 
     return {
       files,

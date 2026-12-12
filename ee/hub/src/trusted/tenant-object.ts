@@ -48,6 +48,7 @@ import {
   decodeBody,
   isFault,
   servedBy,
+  whileServedBy,
   type WorkspaceOp,
   type WorkspaceOverview,
   Workspaces,
@@ -259,6 +260,7 @@ export class TenantObject extends DurableObject<HubEnv> {
         custody,
         backend,
         served: servedBy(migrator),
+        whileServed: whileServedBy(migrator),
         now: () => Date.now() + this.#clockOffset,
       });
       this.#service = { backend, authority, custody, migrator, workspaces };

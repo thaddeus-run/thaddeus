@@ -1,8 +1,10 @@
 import {
   type Authority,
+  AuthorityError,
   type Authorization,
   type KeyCustody,
   patternCovers,
+  type ServiceHeadRecord,
 } from '@thaddeus.run/authority';
 import {
   contentKey,
@@ -38,12 +40,20 @@ import {
 import {
   type ChangesInput,
   type ChangesResult,
+  type CheckpointInfo,
+  type CheckpointInput,
+  type CheckpointRef,
+  type CheckpointResult,
+  type CheckpointsInput,
+  type CheckpointsResult,
   type CreateInput,
   type FileContent,
   type FileEntry,
   type FilesInput,
   type FilesResult,
   type GetInput,
+  type LandInput,
+  type LandResult,
   type ListInput,
   type ListResult,
   type MembersInput,
@@ -51,16 +61,23 @@ import {
   type OverviewResult,
   type PageCursor,
   parseChanges,
+  parseCheckpoint,
+  parseCheckpoints,
   parseCovered,
   parseCreate,
   parseFiles,
+  parseLand,
   parseList,
   parsePatch,
+  parsePropose,
   parseQuery,
   parseRead,
   parseShare,
   parseWrite,
   type PatchInput,
+  type ProposalInfo,
+  type ProposeInput,
+  type ProposeResult,
   type QueryCursor,
   type QueryInput,
   type QueryMatch,
@@ -76,6 +93,9 @@ import {
 } from './protocol';
 import {
   byCodeUnit,
+  checkpointId,
+  checkpointKey,
+  type CheckpointRecord,
   digest,
   entryId,
   indexKey,
@@ -86,6 +106,9 @@ import {
   type MembersRecord,
   metaKey,
   type PathChange,
+  proposalId,
+  proposalKey,
+  type ProposalRecord,
   WORKSPACE_ID,
   type WorkspaceActor,
   workspaceId,
@@ -109,6 +132,21 @@ export interface WorkspacesOptions {
    * `servedBy` builds this from a migrator.
    */
   readonly served: (tenant: string, repo: string) => Promise<number | null>;
+  /**
+   * Runs `work` while the repository stays served under `generation`, and
+   * answers null without running it when it no longer is. A landing writes
+   * the new version's records inside it, so a rollback, which takes the same
+   * hold, cannot run between the check and the landing. `whileServedBy`
+   * builds it from a migrator, whose per-repository lock it is; that lock is
+   * the process's own, so a rollback in another process is not held off.
+   * Without it a landing checks `served` once, when it starts.
+   */
+  readonly whileServed?: <T>(
+    tenant: string,
+    repo: string,
+    generation: number,
+    work: () => Promise<T>
+  ) => Promise<T | null>;
   // Where reads find sealed content and base revisions before the backend:
   // an object cache over `backend` whose verifier is `verifyTrustedObject`,
   // the one a migrator takes.
@@ -134,6 +172,14 @@ export interface StoringOptions {
    * call.
    */
   readonly storing?: () => void | Promise<void>;
+}
+
+/** A `whileServed` hold that takes a migrator's lock for the repository. */
+export function whileServedBy(
+  migrator: Pick<Migrator, 'whileServed'>
+): NonNullable<WorkspacesOptions['whileServed']> {
+  return (tenant, repo, generation, work) =>
+    migrator.whileServed(tenant, repo, generation, work);
 }
 
 /** A `served` check that asks a migrator which cutover the repository is under. */
@@ -183,6 +229,11 @@ interface State {
   // A key's retry id (see retryKey) to the sequence of the entry that
   // carries it.
   retries: Map<string, number>;
+  // The checkpoint and proposal logs as far as this process has read them,
+  // each record at its sequence minus one. Only the calls that use them
+  // read them forward.
+  checkpoints: CheckpointRecord[];
+  proposals: ProposalRecord[];
 }
 
 // A base revision as reads use it: every path in order, and its content id.
@@ -347,6 +398,7 @@ export class Workspaces {
   readonly #custody: KeyCustody;
   readonly #backend: Backend;
   readonly #served: (tenant: string, repo: string) => Promise<number | null>;
+  readonly #hold: WorkspacesOptions['whileServed'];
   readonly #cache: TrustedObjectCache | undefined;
   readonly #now: () => number;
   readonly #maxBases: number;
@@ -364,6 +416,7 @@ export class Workspaces {
     this.#custody = options.custody;
     this.#backend = options.backend;
     this.#served = options.served;
+    this.#hold = options.whileServed;
     this.#cache = options.contentCache;
     this.#now = options.now ?? Date.now;
     this.#maxBases = Math.max(1, options.cachedBases ?? 4);
@@ -1232,6 +1285,387 @@ export class Workspaces {
     });
   }
 
+  /**
+   * Names the workspace's content as it stands, under an `edit`
+   * authorization: a checkpoint binds the revision of every path to the
+   * journal entry that produced it. It stores one record that lists the
+   * paths that differ from the base, so it costs what the change costs; the
+   * revision id it names is worked out in memory from the base this process
+   * holds. Sent again with its retry id, the request answers the checkpoint
+   * it created.
+   */
+  async checkpoint(
+    authorization: Authorization,
+    id: string,
+    input: CheckpointInput,
+    options: StoringOptions = {}
+  ): Promise<CheckpointResult> {
+    const request = parseCheckpoint(input);
+    const at = await this.#enter(authorization, 'edit');
+    const { tenant, repo } = at;
+    const retry = {
+      id: request.retry,
+      digest: digest(
+        'thaddeus.workspace.checkpoint.request.v1',
+        JSON.stringify([request.name, request.expect?.seq ?? null])
+      ),
+    };
+    return this.#locked(stateKey(at, id), async () => {
+      const state = await this.#open(at, id);
+      let checked = options.storing === undefined;
+      for (let tries = 0; tries < APPEND_TRIES; tries += 1) {
+        await Promise.all([
+          this.#sync(state, true),
+          this.#syncCheckpoints(state),
+        ]);
+        // Access is settled before the base is loaded, as in #commit, and
+        // read again after, since the load awaits.
+        this.#access(authorization, state);
+        const base = await this.#base(state.meta);
+        await this.#syncCheckpoints(state);
+        const access = this.#access(authorization, state);
+        const earlier = state.checkpoints.find(
+          (c) =>
+            c.actor.subject === authorization.subject && c.retry.id === retry.id
+        );
+        if (earlier !== undefined) {
+          if (earlier.retry.digest !== retry.digest) {
+            throw new WorkspaceError(
+              'retry_reused',
+              `retry id ${retry.id} already created checkpoint ${earlier.seq} from another request`,
+              { checkpoint: earlier.seq }
+            );
+          }
+          return this.#checkpointResult(state, earlier, access, true);
+        }
+        const taken = state.checkpoints.find((c) => c.name === request.name);
+        if (taken !== undefined) {
+          throw new WorkspaceError(
+            'name_taken',
+            `checkpoint ${taken.seq} is already named ${request.name}`,
+            { checkpoint: taken.seq }
+          );
+        }
+        if (request.expect !== undefined && request.expect.seq !== state.seq) {
+          throw new WorkspaceError(
+            'stale_write',
+            `the workspace is at sequence ${state.seq}, not ${request.expect.seq}`,
+            { seq: state.seq, expected: request.expect.seq }
+          );
+        }
+        if (!checked) {
+          // The host's check awaits; decide again on what the workspace
+          // holds after it.
+          await options.storing?.();
+          checked = true;
+          continue;
+        }
+        // From here to the create nothing awaits, so the record describes
+        // one state of the workspace.
+        const changes: PathChange[] = this.#changedPaths(state).map((path) => {
+          const tracked = state.overlay.get(path);
+          return {
+            path,
+            before: tracked?.base ?? null,
+            after: tracked?.now ?? null,
+          };
+        });
+        const body: Omit<CheckpointRecord, 'id'> = {
+          v: 1,
+          workspace: id,
+          seq: state.checkpoints.length + 1,
+          name: request.name,
+          journal: { seq: state.seq, entry: state.head },
+          base: state.meta.base,
+          revision: revisionId(contentOf(base, changes)),
+          changes,
+          retry,
+          actor: actorOf(authorization),
+          at: this.#now(),
+        };
+        const record: CheckpointRecord = { ...body, id: checkpointId(body) };
+        if (
+          !(await this.#create(
+            checkpointKey(tenant, repo, id, record.seq),
+            record
+          ))
+        ) {
+          // Another process created that checkpoint first: read it and
+          // decide again.
+          continue;
+        }
+        if (state.checkpoints.length === record.seq - 1) {
+          state.checkpoints.push(record);
+        }
+        return this.#checkpointResult(state, record, access, false);
+      }
+      throw new WorkspaceError(
+        'conflict',
+        'the workspace kept moving under this checkpoint; send the same request again'
+      );
+    });
+  }
+
+  /** A workspace's checkpoints in order, each with its proposal, a page at a time. */
+  async checkpoints(
+    authorization: Authorization,
+    id: string,
+    input: CheckpointsInput = {}
+  ): Promise<CheckpointsResult> {
+    const request = parseCheckpoints(input);
+    const at = await this.#enter(authorization, 'read');
+    const state = await this.#open(at, id);
+    await Promise.all([this.#sync(state, false), this.#syncCheckpoints(state)]);
+    this.#access(authorization, state);
+    const limit = request.limit ?? PAGE_WORKSPACES;
+    const start = request.after ?? 0;
+    const page = state.checkpoints.slice(start, start + limit);
+    return {
+      checkpoints: page.map((c) => this.#checkpointInfo(state, c)),
+      next:
+        start + limit < state.checkpoints.length
+          ? (page.at(-1)?.seq ?? null)
+          : null,
+    };
+  }
+
+  /**
+   * Offers a checkpoint for landing on the view its workspace's base came
+   * from, under an `edit` authorization. The proposal fixes the candidate:
+   * the base's head record, the checkpoint's revision and the paths it
+   * changes. It is refused as `stale_base` when the view has moved past the
+   * base, since no landing of it could succeed. Proposing a checkpoint that
+   * is proposed already answers the proposal it has.
+   */
+  async propose(
+    authorization: Authorization,
+    id: string,
+    input: ProposeInput,
+    options: StoringOptions = {}
+  ): Promise<ProposeResult> {
+    const request = parsePropose(input);
+    const at = await this.#enter(authorization, 'edit');
+    const { tenant, repo } = at;
+    return this.#locked(stateKey(at, id), async () => {
+      const state = await this.#open(at, id);
+      let checked = options.storing === undefined;
+      for (let tries = 0; tries < APPEND_TRIES; tries += 1) {
+        await Promise.all([
+          this.#sync(state, false),
+          this.#syncCheckpoints(state),
+        ]);
+        this.#access(authorization, state);
+        const checkpoint = this.#checkpointOf(state, request.checkpoint);
+        const view = checkpoint.base.view;
+        const proposed = this.#proposalOf(state, checkpoint);
+        if (proposed !== null) {
+          // Sent again, or proposed by someone else first. Its landing is no
+          // reason to refuse it; any other move of the view is.
+          const head = await this.#viewHead(tenant, repo, view);
+          if (head.id !== proposed.base) {
+            const landed = await this.#landedAs(tenant, repo, proposed);
+            if (landed === null) throw staleBase(checkpoint, head);
+          }
+          return {
+            checkpoint: this.#checkpointInfo(state, checkpoint),
+            proposal: proposalInfo(proposed),
+            head: { version: head.version, id: head.id },
+          };
+        }
+        if (checkpoint.changes.length === 0) {
+          throw new WorkspaceError(
+            'no_changes',
+            `checkpoint ${checkpoint.name} holds what its base holds; there is nothing to land`,
+            { checkpoint: checkpoint.seq }
+          );
+        }
+        const head = await this.#viewHead(tenant, repo, view);
+        if (head.id !== checkpoint.base.head) {
+          throw staleBase(checkpoint, head);
+        }
+        if (!checked) {
+          await options.storing?.();
+          checked = true;
+          continue;
+        }
+        const candidate = {
+          workspace: id,
+          checkpoint: { seq: checkpoint.seq, id: checkpoint.id },
+          view,
+          base: checkpoint.base.head,
+          baseVersion: checkpoint.base.version,
+          revision: checkpoint.revision,
+          paths: checkpoint.changes.map((c) => c.path),
+        };
+        const record: ProposalRecord = {
+          v: 1,
+          seq: state.proposals.length + 1,
+          ...candidate,
+          actor: actorOf(authorization),
+          at: this.#now(),
+          id: proposalId(candidate),
+        };
+        if (
+          !(await this.#create(
+            proposalKey(tenant, repo, id, record.seq),
+            record
+          ))
+        ) {
+          continue;
+        }
+        if (state.proposals.length === record.seq - 1) {
+          state.proposals.push(record);
+        }
+        return {
+          checkpoint: this.#checkpointInfo(state, checkpoint),
+          proposal: proposalInfo(this.#proposalOf(state, checkpoint) ?? record),
+          head: { version: head.version, id: head.id },
+        };
+      }
+      throw new WorkspaceError(
+        'conflict',
+        'the workspace kept moving under this proposal; send the same request again'
+      );
+    });
+  }
+
+  /**
+   * Lands a proposed checkpoint on its view under an `integrate`
+   * authorization, through the authority's compare-and-swap (`land`). The
+   * caller must reach the workspace, as its owner or a member, or be the
+   * member whose grants the owner's session was cut from; its credential must
+   * cover every path the checkpoint changes. The landing
+   * attempt is the proposal's id, so a landing sent again after a lost
+   * answer is answered with the version it wrote and never lands twice.
+   *
+   * The revision a landing puts on the view is stored first, as one record
+   * that lists every path, the format the migrator writes. That record is
+   * the one cost here that grows with the repository.
+   */
+  async land(
+    authorization: Authorization,
+    id: string,
+    input: LandInput,
+    options: StoringOptions = {}
+  ): Promise<LandResult> {
+    const request = parseLand(input);
+    const at = await this.#enter(authorization, 'integrate');
+    const { tenant, repo } = at;
+    const state = await this.#open(at, id);
+    await Promise.all([this.#sync(state, false), this.#syncCheckpoints(state)]);
+    // The owner and the members reach it, and so does the member whose
+    // grants the owner's session was cut from: the person or service that
+    // runs an agent lands what the agent proposed without a share.
+    if (
+      !this.#reaches(authorization, state) &&
+      authorization.subject !== state.meta.owner.principal
+    ) {
+      throw unknown(id);
+    }
+    const checkpoint = this.#checkpointOf(state, request.checkpoint);
+    const proposal = this.#proposalOf(state, checkpoint);
+    if (proposal === null) {
+      throw new WorkspaceError(
+        'not_proposed',
+        `checkpoint ${checkpoint.name} has not been proposed; propose it first`,
+        { checkpoint: checkpoint.seq }
+      );
+    }
+    const answer = (record: ServiceHeadRecord): LandResult => ({
+      view: record.view,
+      version: record.version,
+      head: record.id,
+      revision: record.revision,
+      previous: record.previous,
+      attempt: proposal.id,
+      checkpoint: { seq: checkpoint.seq, name: checkpoint.name },
+    });
+    const landing = {
+      view: proposal.view,
+      attempt: proposal.id,
+      base: proposal.base,
+      revision: proposal.revision,
+      changedPaths: proposal.paths,
+      ...(request.evidence === undefined ? {} : { evidence: request.evidence }),
+    };
+    // A landing that already happened stores nothing new. Sent again by the
+    // same member's credential, it goes to the authority, which answers it
+    // from its own record of the attempt, writes the audit entry, and
+    // refuses one that asks for something else (`attempt_reused`). Sent by
+    // anyone else, whose attempt the authority does not know, it is answered
+    // from the record the landing wrote.
+    const head = await this.#viewHead(tenant, repo, proposal.view);
+    if (head.id !== proposal.base) {
+      const landed = await this.#landedAs(tenant, repo, proposal);
+      if (landed === null) throw staleBase(checkpoint, head);
+      if (landed.requestedBy.principal === authorization.principal) {
+        return answer(await this.#authority.land(authorization, landing));
+      }
+      return answer(landed);
+    }
+    // A path the credential cannot integrate is refused here, before the
+    // revision record is written, as the authority would refuse it after.
+    for (const path of proposal.paths) {
+      if (!authorization.allows(path)) {
+        throw new WorkspaceError(
+          'scope_denied',
+          `${path} changed but is outside the paths your credential may integrate`,
+          { path }
+        );
+      }
+    }
+    await options.storing?.();
+    const base = await this.#base(state.meta);
+    const entries = contentOf(base, checkpoint.changes);
+    if (revisionId(entries) !== proposal.revision) {
+      throw new WorkspaceError(
+        'invalid_record',
+        `checkpoint ${checkpoint.seq} does not hold the revision it names`
+      );
+    }
+    const key = revisionKey(tenant, repo, proposal.revision);
+    try {
+      // The revision record and the head record are written while the
+      // repository stays served under the cutover this call entered under,
+      // so a rollback cannot delete the repository's records between this
+      // check and the landing and leave a head with nothing under it.
+      const landed = await this.#whileServed(at, async () => {
+        await this.#create(key, {
+          v: 1,
+          id: proposal.revision,
+          entries: entries.map((e) => [e.path, e.contentId]),
+        });
+        return this.#authority.land(authorization, landing);
+      });
+      if (landed === null) {
+        throw new WorkspaceError(
+          'wrong_state',
+          `${repo} was withdrawn while this landing waited; nothing landed`
+        );
+      }
+      // The next workspace on the landed version has this revision for its
+      // base. This process holds it already, so it keeps it parsed rather
+      // than reading back the record it just wrote.
+      this.#keepBase(key, {
+        paths: entries.map((e) => e.path),
+        ids: new Map(entries.map((e) => [e.path, e.contentId])),
+      });
+      return answer(landed);
+    } catch (error) {
+      if (!(error instanceof AuthorityError) || error.code !== 'stale_head') {
+        throw error;
+      }
+      // Another landing won the version. It may be this proposal's, sent by
+      // another key whose answer was lost.
+      const landed = await this.#landedAs(tenant, repo, proposal);
+      if (landed !== null) return answer(landed);
+      throw staleBase(
+        checkpoint,
+        await this.#viewHead(tenant, repo, proposal.view)
+      );
+    }
+  }
+
   // One transaction, from its checks to its journal entry. `expects` are the
   // paths it touches with what the caller expects each to hold, and `build`
   // answers what each holds afterwards, sealing new content on the way.
@@ -1449,7 +1883,7 @@ export class Workspaces {
   // scope the call needs, and that the repository is served.
   async #enter(
     authorization: Authorization,
-    scope: 'read' | 'edit'
+    scope: 'read' | 'edit' | 'integrate'
   ): Promise<Served> {
     await this.#authority.recheck(authorization);
     if (authorization.scope !== scope) {
@@ -1621,6 +2055,8 @@ export class Workspaces {
       overlay: new Map(),
       sorted: null,
       retries: new Map(),
+      checkpoints: [],
+      proposals: [],
     };
     this.#states.set(key, state);
     for (const oldest of this.#states.keys()) {
@@ -1630,6 +2066,178 @@ export class Workspaces {
       if (!this.#locks.has(oldest)) this.#states.delete(oldest);
     }
     return state;
+  }
+
+  // Reads the checkpoint and proposal logs forward from what this process
+  // has: one read of each that finds no key when nothing is new. Each
+  // record must be the one its place calls for.
+  async #syncCheckpoints(state: State): Promise<void> {
+    const { tenant, repo, id } = state.meta;
+    await Promise.all([
+      (async () => {
+        for (;;) {
+          const seq = state.checkpoints.length + 1;
+          const record = await this.#read<CheckpointRecord>(
+            checkpointKey(tenant, repo, id, seq)
+          );
+          if (record === undefined) return;
+          const { id: recordId, ...body } = record;
+          if (
+            record.v !== 1 ||
+            record.workspace !== id ||
+            record.seq !== seq ||
+            checkpointId(body) !== recordId
+          ) {
+            throw new WorkspaceError(
+              'invalid_record',
+              `the record stored as checkpoint ${seq} is not that checkpoint`
+            );
+          }
+          // Another call in this process may have read it meanwhile.
+          if (state.checkpoints.length === seq - 1) {
+            state.checkpoints.push(record);
+          }
+        }
+      })(),
+      (async () => {
+        for (;;) {
+          const seq = state.proposals.length + 1;
+          const record = await this.#read<ProposalRecord>(
+            proposalKey(tenant, repo, id, seq)
+          );
+          if (record === undefined) return;
+          if (
+            record.v !== 1 ||
+            record.workspace !== id ||
+            record.seq !== seq ||
+            proposalId(record) !== record.id
+          ) {
+            throw new WorkspaceError(
+              'invalid_record',
+              `the record stored as proposal ${seq} is not that proposal`
+            );
+          }
+          if (state.proposals.length === seq - 1) {
+            state.proposals.push(record);
+          }
+        }
+      })(),
+    ]);
+  }
+
+  // A checkpoint by name or number, or an `unknown_checkpoint` refusal.
+  #checkpointOf(state: State, ref: CheckpointRef): CheckpointRecord {
+    const found =
+      typeof ref === 'number'
+        ? state.checkpoints[ref - 1]
+        : state.checkpoints.find((c) => c.name === ref);
+    if (found === undefined) {
+      throw new WorkspaceError(
+        'unknown_checkpoint',
+        `this workspace has no checkpoint ${typeof ref === 'number' ? ref : `named ${ref}`}`
+      );
+    }
+    return found;
+  }
+
+  // The first proposal of a checkpoint, null when nobody proposed it. Two
+  // processes that propose it at once write the same candidate, so the
+  // first one in the log stands for both. A proposal must be for exactly
+  // the checkpoint it names.
+  #proposalOf(
+    state: State,
+    checkpoint: CheckpointRecord
+  ): ProposalRecord | null {
+    const found = state.proposals.find(
+      (p) => p.checkpoint.seq === checkpoint.seq
+    );
+    if (found === undefined) return null;
+    if (
+      found.checkpoint.id !== checkpoint.id ||
+      found.revision !== checkpoint.revision ||
+      found.base !== checkpoint.base.head ||
+      found.view !== checkpoint.base.view
+    ) {
+      throw new WorkspaceError(
+        'invalid_record',
+        `proposal ${found.seq} does not match checkpoint ${checkpoint.seq}`
+      );
+    }
+    return found;
+  }
+
+  #checkpointInfo(state: State, record: CheckpointRecord): CheckpointInfo {
+    const proposal = this.#proposalOf(state, record);
+    return {
+      seq: record.seq,
+      id: record.id,
+      name: record.name,
+      journal: record.journal,
+      base: record.base,
+      revision: record.revision,
+      changed: record.changes.length,
+      createdAt: record.at,
+      createdBy: { subject: record.actor.subject, kind: record.actor.kind },
+      proposal: proposal === null ? null : proposalInfo(proposal),
+    };
+  }
+
+  // A checkpoint with the changed paths the caller reaches, at most a page
+  // of them.
+  #checkpointResult(
+    state: State,
+    record: CheckpointRecord,
+    access: Access,
+    retried: boolean
+  ): CheckpointResult {
+    const visible = record.changes.filter((c) => access.allows(c.path));
+    return {
+      ...this.#checkpointInfo(state, record),
+      changes: visible.slice(0, PAGE_ENTRIES),
+      hidden: record.changes.length - visible.length,
+      more: visible.length > PAGE_ENTRIES,
+      retried,
+    };
+  }
+
+  // The newest head record of a view a workspace was opened on. It has one,
+  // since the workspace's base is one of its versions.
+  async #viewHead(
+    tenant: string,
+    repo: string,
+    view: string
+  ): Promise<ServiceHeadRecord> {
+    const head = await this.#authority.head(tenant, repo, view);
+    if (head === null) {
+      throw new WorkspaceError(
+        'invalid_record',
+        `${view} has no head record, though a workspace was opened on it`
+      );
+    }
+    return head;
+  }
+
+  // The head record a landing of `proposal` wrote, null when the version
+  // after its base holds something else or nothing. A landing goes right
+  // after its base, so that one version is where to look.
+  async #landedAs(
+    tenant: string,
+    repo: string,
+    proposal: ProposalRecord
+  ): Promise<ServiceHeadRecord | null> {
+    const record = await this.#authority.headAt(
+      tenant,
+      repo,
+      proposal.view,
+      proposal.baseVersion + 1
+    );
+    return record !== null &&
+      record.v === 2 &&
+      record.attempt === proposal.id &&
+      record.previous === proposal.base &&
+      record.revision === proposal.revision
+      ? record
+      : null;
   }
 
   // A meta record must be the one its key names, so a record copied under
@@ -1851,6 +2459,25 @@ export class Workspaces {
       if (oldest !== key) this.#bases.delete(oldest);
     }
     return loading;
+  }
+
+  // Runs `work` while the repository stays served under the cutover a call
+  // entered under, through the host's hold when it gave one; null when it is
+  // served no more.
+  #whileServed<T>(at: Served, work: () => Promise<T>): Promise<T | null> {
+    if (this.#hold === undefined) return work();
+    return this.#hold(at.tenant, at.repo, at.generation, work);
+  }
+
+  // Keeps a base revision this process built itself, as #base keeps one it
+  // loaded, unless one is kept already.
+  #keepBase(key: string, tree: BaseTree): void {
+    if (this.#bases.has(key)) return;
+    this.#bases.set(key, Promise.resolve(tree));
+    for (const oldest of this.#bases.keys()) {
+      if (this.#bases.size <= this.#maxBases) break;
+      if (oldest !== key) this.#bases.delete(oldest);
+    }
   }
 
   async #loadBase(key: string, revision: string): Promise<BaseTree> {
@@ -2159,4 +2786,54 @@ function tooLarge(path: string): WorkspaceError {
     `${path} would be over ${FILE_BYTES} bytes`,
     { path, limit: FILE_BYTES }
   );
+}
+
+// What a workspace holds once `changes` apply to its base: every path with
+// content, in path order, as a revision lists them.
+function contentOf(
+  base: BaseTree,
+  changes: readonly PathChange[]
+): { path: string; contentId: string }[] {
+  const changed = new Map(changes.map((c) => [c.path, c.after]));
+  const entries: { path: string; contentId: string }[] = [];
+  for (const path of base.paths) {
+    if (changed.has(path)) continue;
+    const contentId = base.ids.get(path);
+    if (contentId !== undefined) entries.push({ path, contentId });
+  }
+  for (const [path, contentId] of changed) {
+    if (contentId !== null) entries.push({ path, contentId });
+  }
+  return entries.sort((a, b) => byCodeUnit(a.path, b.path));
+}
+
+// The refusal for a checkpoint whose view moved past its base: what it was
+// built on and where the view is now, so the caller can open a workspace on
+// the new head.
+function staleBase(
+  checkpoint: CheckpointRecord,
+  head: ServiceHeadRecord
+): WorkspaceError {
+  const { base } = checkpoint;
+  return new WorkspaceError(
+    'stale_base',
+    `${base.view} is at version ${head.version}, past this workspace's base, version ${base.version}; open a workspace on version ${head.version} and make the change there`,
+    {
+      view: base.view,
+      base: { version: base.version, head: base.head },
+      head: { version: head.version, id: head.id },
+    }
+  );
+}
+
+function proposalInfo(record: ProposalRecord): ProposalInfo {
+  return {
+    id: record.id,
+    view: record.view,
+    base: { version: record.baseVersion, head: record.base },
+    revision: record.revision,
+    changed: record.paths.length,
+    proposedAt: record.at,
+    proposedBy: { subject: record.actor.subject, kind: record.actor.kind },
+  };
 }

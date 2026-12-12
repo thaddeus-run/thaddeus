@@ -158,7 +158,17 @@ serves the calls from each organization's tenant object. The
 holds the contract and its limits, and the
 [verification](tha-152-verification.md) what two agents did, each its own
 process with its own key on one machine, and what each call cost. A workspace's
-base never moves, nothing names a checkpoint, and no view lands a workspace yet.
+base never moves.
+
+[THA-169](https://linear.app/thaddeus-run/issue/THA-169) (build order 025a)
+makes it a whole change. A checkpoint names a workspace's exact content on the
+service, a proposal fixes the candidate a landing puts on the base's view, and
+`land` lands it through `Authority.land`, so an agent's work reaches shared
+history with nothing to push. `@thaddeus.run/mcp` serves the calls as MCP tools
+under their own names, and `thaddeus hub agent` writes the one credential file
+an agent needs. Every CLI command prints JSON with `--json`. The
+[design](superpowers/specs/2026-12-12-tha-169-agent-structured-api-design.md)
+and the [agent guide](agent-guide.md) have the details.
 
 ### Direction
 

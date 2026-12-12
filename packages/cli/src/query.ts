@@ -10,6 +10,7 @@ import { trustMark } from '@thaddeus.run/trust';
 import { parseArgs } from 'node:util';
 
 import { loadIdentity } from './identity';
+import { CliError, usageError } from './json';
 import type { CliEnv } from './run';
 import {
   type Config,
@@ -38,6 +39,13 @@ interface QueryOp {
 
 const QUERY_USAGE =
   'usage: thaddeus query <why|touched-since|by|callers|references> ...';
+
+/** Where a query writes: text lines, or one JSON value with --json. */
+export interface QueryIo {
+  readonly json: boolean;
+  readonly out: (line: string) => void;
+  readonly emit: (value: unknown) => void;
+}
 
 // The working copy's durable metadata shares the same per-repo namespace as
 // Platform.openDurable, so query can join code, history, and provenance offline.
@@ -81,14 +89,14 @@ function opsOnView(repo: Repo, view: string): Op[] {
 // Build the live CodeDB over the current committed view. Workspace.open forks
 // only an in-memory view in this short-lived process: it never persists, pulls,
 // commits, or overlays dirty files from disk.
-async function openQueryContext(
-  env: CliEnv,
-  out: (line: string) => void
-): Promise<QueryContext | null> {
+async function openQueryContext(env: CliEnv): Promise<QueryContext> {
   const root = findRoot(env.cwd);
   if (root === undefined) {
-    out("not a thaddeus working copy — run 'thaddeus clone' first");
-    return null;
+    throw new CliError(
+      'not_a_working_copy',
+      "not a thaddeus working copy — run 'thaddeus clone' first",
+      { exit: 2 }
+    );
   }
   const cfg = loadConfig(root);
   const view = viewOf(cfg);
@@ -127,13 +135,10 @@ function queryOp(op: Op): QueryOp {
   };
 }
 
-function outputOps(
-  ops: readonly Op[],
-  json: boolean,
-  out: (line: string) => void
-): void {
-  if (json) {
-    out(JSON.stringify(ops.map(queryOp)));
+function outputOps(ops: readonly Op[], io: QueryIo): void {
+  const { out } = io;
+  if (io.json) {
+    io.emit(ops.map(queryOp));
     return;
   }
   if (ops.length === 0) {
@@ -149,16 +154,11 @@ function outputOps(
   }
 }
 
-function parseInstant(
-  label: string,
-  value: string | undefined,
-  out: (line: string) => void
-): value is string | undefined {
+// A usage failure for a time bound that is not an ISO-8601 instant.
+function checkInstant(label: string, value: string | undefined): void {
   if (value !== undefined && Number.isNaN(Date.parse(value))) {
-    out(`invalid ${label}: ${value}`);
-    return false;
+    throw usageError(`invalid ${label}: ${value}`);
   }
-  return true;
 }
 
 function scopedNewest(context: QueryContext, ops: readonly Op[]): Op[] {
@@ -171,36 +171,34 @@ function scopedNewest(context: QueryContext, ops: readonly Op[]): Op[] {
 async function whyQuery(
   args: readonly string[],
   env: CliEnv,
-  out: (line: string) => void
+  io: QueryIo
 ): Promise<number> {
-  const { values, positionals } = parseArgs({
+  const { out } = io;
+  const { positionals } = parseArgs({
     args: [...args],
-    options: { json: { type: 'boolean' } },
+    options: {},
     allowPositionals: true,
   });
   const prefix = positionals[0];
   if (prefix === undefined || positionals.length !== 1) {
-    out('usage: thaddeus query why <op> [--json]');
-    return 2;
+    throw usageError('usage: thaddeus query why <op> [--json]');
   }
-  const context = await openQueryContext(env, out);
-  if (context === null) {
-    return 2;
-  }
+  const context = await openQueryContext(env);
   const matches = context.ops.filter((op) => op.id.startsWith(prefix));
   if (matches.length === 0) {
-    out(`no op matching ${prefix}`);
-    return 1;
+    throw new CliError('not_found', `no op matching ${prefix}`);
   }
   if (matches.length > 1) {
-    out(`ambiguous op prefix ${prefix} (${matches.length} matches)`);
-    return 2;
+    throw new CliError(
+      'ambiguous',
+      `ambiguous op prefix ${prefix} (${matches.length} matches)`,
+      { exit: 2 }
+    );
   }
   const answer = context.db.why(matches[0].id);
   const op = answer.op;
   if (op === null) {
-    out(`no op matching ${prefix}`);
-    return 1;
+    throw new CliError('not_found', `no op matching ${prefix}`);
   }
   const records = answer.why.map((record) => ({
     status: context.provenance.status(record),
@@ -210,14 +208,12 @@ async function whyQuery(
     reasoning: record.reasoning,
     task: record.task,
   }));
-  if (values.json === true) {
-    out(
-      JSON.stringify({
-        op: queryOp(op),
-        verified: answer.verified,
-        records,
-      })
-    );
+  if (io.json) {
+    io.emit({
+      op: queryOp(op),
+      verified: answer.verified,
+      records,
+    });
     return 0;
   }
   out(`op ${op.id.slice(0, 10)}  ${op.at}  ${op.path}  by ${op.author}`);
@@ -240,69 +236,50 @@ async function whyQuery(
 async function touchedSinceQuery(
   args: readonly string[],
   env: CliEnv,
-  out: (line: string) => void
+  io: QueryIo
 ): Promise<number> {
-  const { values, positionals } = parseArgs({
+  const { positionals } = parseArgs({
     args: [...args],
-    options: { json: { type: 'boolean' } },
+    options: {},
     allowPositionals: true,
   });
   const at = positionals[0];
   if (at === undefined || positionals.length !== 1) {
-    out('usage: thaddeus query touched-since <ISO> [--json]');
-    return 2;
+    throw usageError('usage: thaddeus query touched-since <ISO> [--json]');
   }
-  if (!parseInstant('timestamp', at, out)) {
-    return 2;
-  }
-  const context = await openQueryContext(env, out);
-  if (context === null) {
-    return 2;
-  }
-  outputOps(
-    scopedNewest(context, context.db.touchedSince(at)),
-    values.json === true,
-    out
-  );
+  checkInstant('timestamp', at);
+  const context = await openQueryContext(env);
+  outputOps(scopedNewest(context, context.db.touchedSince(at)), io);
   return 0;
 }
 
 async function byQuery(
   args: readonly string[],
   env: CliEnv,
-  out: (line: string) => void
+  io: QueryIo
 ): Promise<number> {
   const { values, positionals } = parseArgs({
     args: [...args],
     options: {
       since: { type: 'string' },
       until: { type: 'string' },
-      json: { type: 'boolean' },
     },
     allowPositionals: true,
   });
   const did = positionals[0];
   if (did === undefined || positionals.length !== 1) {
-    out(
+    throw usageError(
       'usage: thaddeus query by <did> [--since <ISO>] [--until <ISO>] [--json]'
     );
-    return 2;
   }
-  if (
-    !parseInstant('--since', values.since, out) ||
-    !parseInstant('--until', values.until, out)
-  ) {
-    return 2;
-  }
-  const context = await openQueryContext(env, out);
-  if (context === null) {
-    return 2;
-  }
+  checkInstant('--since', values.since);
+  checkInstant('--until', values.until);
+  const context = await openQueryContext(env);
   const matches = context.db.by(did, {
     from: values.since,
     to: values.until,
   });
-  outputOps(scopedNewest(context, matches), values.json === true, out);
+  outputOps(scopedNewest(context, matches), io);
   return 0;
 }
 
@@ -310,53 +287,48 @@ async function byQuery(
 // prefix. This mirrors `history` and lets callers consume ids printed as JSON.
 async function resolveSymbol(
   graph: SymbolGraph,
-  value: string,
-  out: (line: string) => void
-): Promise<{ id: string } | { code: number }> {
+  value: string
+): Promise<string> {
   const named = await graph.resolve(value);
   if (named !== null) {
-    return { id: named };
+    return named;
   }
   const matches = (await graph.symbols()).filter((symbol) =>
     symbol.id.startsWith(value)
   );
   if (matches.length === 0) {
-    out(`no symbol matching ${value}`);
-    return { code: 1 };
+    throw new CliError('not_found', `no symbol matching ${value}`);
   }
   if (matches.length > 1) {
-    out(`ambiguous symbol prefix ${value} (${matches.length} matches)`);
-    return { code: 2 };
+    throw new CliError(
+      'ambiguous',
+      `ambiguous symbol prefix ${value} (${matches.length} matches)`,
+      { exit: 2 }
+    );
   }
-  return { id: matches[0].id };
+  return matches[0].id;
 }
 
 async function callersQuery(
   args: readonly string[],
   env: CliEnv,
-  out: (line: string) => void
+  io: QueryIo
 ): Promise<number> {
-  const { values, positionals } = parseArgs({
+  const { out } = io;
+  const { positionals } = parseArgs({
     args: [...args],
-    options: { json: { type: 'boolean' } },
+    options: {},
     allowPositionals: true,
   });
   const value = positionals[0];
   if (value === undefined || positionals.length !== 1) {
-    out('usage: thaddeus query callers <symbol> [--json]');
-    return 2;
+    throw usageError('usage: thaddeus query callers <symbol> [--json]');
   }
-  const context = await openQueryContext(env, out);
-  if (context === null) {
-    return 2;
-  }
-  const resolved = await resolveSymbol(context.graph, value, out);
-  if ('code' in resolved) {
-    return resolved.code;
-  }
-  const callers = await context.db.callers(resolved.id);
-  if (values.json === true) {
-    out(JSON.stringify(callers));
+  const context = await openQueryContext(env);
+  const resolved = await resolveSymbol(context.graph, value);
+  const callers = await context.db.callers(resolved);
+  if (io.json) {
+    io.emit(callers);
     return 0;
   }
   if (callers.length === 0) {
@@ -377,29 +349,25 @@ async function callersQuery(
 async function referencesQuery(
   args: readonly string[],
   env: CliEnv,
-  out: (line: string) => void
+  io: QueryIo
 ): Promise<number> {
-  const { values, positionals } = parseArgs({
+  const { out } = io;
+  const { positionals } = parseArgs({
     args: [...args],
-    options: { json: { type: 'boolean' } },
+    options: {},
     allowPositionals: true,
   });
   const name = positionals[0];
   if (name === undefined || positionals.length !== 1) {
-    out('usage: thaddeus query references <name> [--json]');
-    return 2;
+    throw usageError('usage: thaddeus query references <name> [--json]');
   }
-  const context = await openQueryContext(env, out);
-  if (context === null) {
-    return 2;
-  }
+  const context = await openQueryContext(env);
   if ((await context.graph.resolve(name)) === null) {
-    out(`no symbol named ${name}`);
-    return 1;
+    throw new CliError('not_found', `no symbol named ${name}`);
   }
   const references = await context.db.references(name);
-  if (values.json === true) {
-    out(JSON.stringify(references));
+  if (io.json) {
+    io.emit(references);
     return 0;
   }
   if (references.length === 0) {
@@ -417,22 +385,21 @@ async function referencesQuery(
 export async function runQuery(
   args: readonly string[],
   env: CliEnv,
-  out: (line: string) => void
+  io: QueryIo
 ): Promise<number> {
   const [query, ...rest] = args;
   switch (query) {
     case 'why':
-      return whyQuery(rest, env, out);
+      return whyQuery(rest, env, io);
     case 'touched-since':
-      return touchedSinceQuery(rest, env, out);
+      return touchedSinceQuery(rest, env, io);
     case 'by':
-      return byQuery(rest, env, out);
+      return byQuery(rest, env, io);
     case 'callers':
-      return callersQuery(rest, env, out);
+      return callersQuery(rest, env, io);
     case 'references':
-      return referencesQuery(rest, env, out);
+      return referencesQuery(rest, env, io);
     default:
-      out(QUERY_USAGE);
-      return 2;
+      throw usageError(QUERY_USAGE);
   }
 }

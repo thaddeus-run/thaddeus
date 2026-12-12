@@ -729,6 +729,27 @@ export class Migrator {
   }
 
   /**
+   * Runs `work` while the repository stays served under the cutover
+   * `generation` (as `served` answers it): under this migrator's lock for
+   * the repository, which `cutover` and `rollback` take too, after reading
+   * the migration state log forward. Answers null without running `work`
+   * when the repository is no longer served under that cutover. Remote
+   * workspaces land inside it, so a rollback in this process waits for a
+   * landing that began, and a landing waits for a rollback that began and
+   * then finds the repository withdrawn. The lock is this process's own.
+   */
+  whileServed<T>(
+    tenant: string,
+    repo: string,
+    generation: number,
+    work: () => Promise<T>
+  ): Promise<T | null> {
+    return this.#lock(tenant, repo, async () =>
+      (await this.served(tenant, repo)) === generation ? work() : null
+    );
+  }
+
+  /**
    * Accepts the owner's consent and the original signed records in one
    * call, for a caller that holds the whole evidence in memory. It checks
    * the whole evidence before anything is stored, so evidence that would be
