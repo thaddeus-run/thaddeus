@@ -571,8 +571,9 @@ describe('thaddeus hub agent', () => {
       did: credential.did,
       org: 'acme',
       repo: 'small',
-      scopes: ['read', 'edit', 'integrate'],
-      paths: ['src/**', 'docs/**'],
+      // The grant as the service signed it: sorted, each once.
+      scopes: ['edit', 'integrate', 'read'],
+      paths: ['docs/**', 'src/**'],
       except: [],
       principal: owner.did,
       expiresAt: new Date(credential.expiresAt).toISOString(),
@@ -596,6 +597,13 @@ describe('thaddeus hub agent', () => {
       principal: owner.did,
       kind: 'agent',
       tenant: hub.tenantOf('acme'),
+      grants: [
+        {
+          repo: 'small',
+          scopes: ['edit', 'integrate', 'read'],
+          paths: ['docs/**', 'src/**'],
+        },
+      ],
     });
   });
 
@@ -619,6 +627,17 @@ describe('thaddeus hub agent', () => {
     });
     expect(readCredential(out)).toEqual(first);
 
+    // The file is the agent's to edit. A renewal asks for what the service
+    // signed, checked against the service this machine linked to, so the
+    // widened scopes and the agent's own DID as the service are ignored.
+    writeFileSync(
+      out,
+      JSON.stringify({
+        ...first,
+        scopes: ['read', 'edit', 'integrate'],
+        service: first.did,
+      })
+    );
     const renewed = await cli(ownerHome, hub, ['agent', '--renew', out]);
     expect(renewed.code).toBe(0);
     expect(renewed.out[0]).toBe(`wrote ${out}`);

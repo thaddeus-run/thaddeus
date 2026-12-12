@@ -1,3 +1,4 @@
+import { decodeCredential } from '@thaddeus.run/authority';
 import { Identity } from '@thaddeus.run/identity';
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { readdirSync, statSync, writeFileSync } from 'node:fs';
@@ -63,6 +64,7 @@ test('a file that is not a credential, or whose seed is another key, is refused'
 test('a renewal keeps the key and the grants, and only the member that opened the session renews it', async () => {
   const { credential } = await service.agent({ scopes: ['read', 'edit'] });
   const renewed = await renewAgentCredential(credential, service.member, {
+    service: service.authority.did,
     ttlMs: 30 * 60_000,
   });
   expect(renewed.token).not.toBe(credential.token);
@@ -71,16 +73,46 @@ test('a renewal keeps the key and the grants, and only the member that opened th
     token: '',
     expiresAt: 0,
   });
-  expect(() => renewAgentCredential(credential, Identity.create())).toThrow(
-    'only that key renews it'
+  expect(() =>
+    renewAgentCredential(credential, Identity.create(), {
+      service: service.authority.did,
+    })
+  ).toThrow('only that key renews it');
+});
+
+// The file is the agent's: what it says it may do is not what a renewal asks
+// for. The grants come from the session the service signed.
+test('a renewal asks for the signed grants, whatever the agent wrote into its file', async () => {
+  const { credential } = await service.agent({ scopes: ['read'] });
+  const widened = {
+    ...credential,
+    repo: 'other',
+    scopes: ['read', 'edit', 'integrate'] as const,
+    paths: ['**'],
+  };
+  const renewed = await renewAgentCredential(widened, service.member, {
+    service: service.authority.did,
+  });
+  expect(renewed).toMatchObject({ repo: 'web', scopes: ['read'] });
+  expect(decodeCredential(renewed.token, service.authority.did).grants).toEqual(
+    [{ repo: 'web', scopes: ['read'], paths: ['**'] }]
   );
+  // A token checked against another service, as one the agent forged with
+  // its own key would be, is refused before anything is signed.
+  expect(() =>
+    renewAgentCredential(credential, service.member, {
+      service: Identity.create().did,
+    })
+  ).toThrow('was not issued by');
 });
 
 test('the credential is read again when its file changes, and kept while it does not', async () => {
   const { file, credential } = await service.agent();
   const watched = new CredentialFile(file);
   expect(watched.current().token).toBe(credential.token);
-  const renewed = await renewAgentCredential(credential, service.member);
+  const renewed = await renewAgentCredential(credential, service.member, {
+    service: service.authority.did,
+  });
   writeFileSync(file, JSON.stringify(renewed));
   expect(watched.current().token).toBe(renewed.token);
 });

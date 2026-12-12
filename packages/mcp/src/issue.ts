@@ -1,4 +1,9 @@
-import type { HolderKey, Scope } from '@thaddeus.run/authority';
+import {
+  type CredentialClaims,
+  decodeCredential,
+  type HolderKey,
+  type Scope,
+} from '@thaddeus.run/authority';
 import { Identity } from '@thaddeus.run/identity';
 import { type FetchLike, openSession } from '@thaddeus.run/workspace';
 
@@ -30,7 +35,50 @@ export interface IssueAgentOptions {
   readonly fetch?: FetchLike;
 }
 
-// Opens a session for `key` and returns the credential file's content.
+// The one grant an agent session holds, as the service signed it into
+// `token`. The token is checked against `service`, the DID the member
+// trusts; a token that fails the check, or holds another shape of session,
+// is refused.
+function signedGrant(
+  token: string,
+  service: string,
+  expect: {
+    readonly principal: string;
+    readonly subject: string;
+    readonly tenant: string;
+  }
+): CredentialClaims['grants'][number] {
+  let claims: CredentialClaims;
+  try {
+    claims = decodeCredential(token, service);
+  } catch {
+    throw new CredentialError(
+      `the session in this credential was not issued by ${service}`
+    );
+  }
+  if (claims.principal !== expect.principal) {
+    throw new CredentialError(
+      `this credential was opened by ${claims.principal}; only that key renews it`
+    );
+  }
+  const [grant, ...more] = claims.grants;
+  if (
+    claims.kind !== 'agent' ||
+    claims.subject !== expect.subject ||
+    claims.tenant !== expect.tenant ||
+    grant === undefined ||
+    more.length > 0
+  ) {
+    throw new CredentialError(
+      'the credential file does not match the agent session the service signed'
+    );
+  }
+  return grant;
+}
+
+// Opens a session for `key` and returns the credential file's content. The
+// file's repo, scopes and paths are the grant the service signed, in the
+// service's order, so an issued file and a renewed one read the same.
 async function sessionFor(
   options: IssueAgentOptions,
   key: Identity,
@@ -58,20 +106,27 @@ async function sessionFor(
     ...(options.ttlMs === undefined ? {} : { ttlMs: options.ttlMs }),
     ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
   });
+  const grant = signedGrant(token, options.service, {
+    principal: options.principal.did,
+    subject: key.did,
+    tenant: options.tenant,
+  });
   return {
     v: 1,
     type: CREDENTIAL_TYPE,
     url: options.url.replace(/\/+$/, ''),
     tenant: options.tenant,
-    repo: options.repo,
+    repo: grant.repo,
     service: options.service,
     did: key.did,
     seed,
     token,
     expiresAt,
-    scopes: [...options.scopes],
-    paths: [...options.paths],
-    ...(except === undefined ? {} : { except }),
+    scopes: [...grant.scopes],
+    paths: [...grant.paths],
+    ...(grant.except === undefined || grant.except.length === 0
+      ? {}
+      : { except: [...grant.except] }),
     principal: options.principal.did,
   };
 }
@@ -85,20 +140,29 @@ export function issueAgentCredential(
 }
 
 /**
- * A new session for the agent key in `credential`, with the same repository,
- * scopes and paths. Only the member that opened the first session renews it,
- * so the agent's work stays charged to the same member.
+ * A new session for the agent key in `credential`, with the repository,
+ * scopes and paths of the session it holds. The file is the agent's, and an
+ * agent can edit it, so none of what the renewal asks for comes from the
+ * file's fields: the grants are the ones the service signed into the old
+ * token, checked against `service`, the DID the member trusts (from its own
+ * hub link, never from the file). Only the member that opened that session
+ * renews it, so the agent's work stays charged to the same member. An
+ * expired token renews; a token the service did not sign does not.
  */
 export function renewAgentCredential(
   credential: AgentCredential,
   principal: HolderKey,
-  options: { readonly ttlMs?: number; readonly fetch?: FetchLike } = {}
-): Promise<AgentCredential> {
-  if (principal.did !== credential.principal) {
-    throw new CredentialError(
-      `this credential was opened by ${credential.principal}; only that key renews it`
-    );
+  options: {
+    readonly service: string;
+    readonly ttlMs?: number;
+    readonly fetch?: FetchLike;
   }
+): Promise<AgentCredential> {
+  const grant = signedGrant(credential.token, options.service, {
+    principal: principal.did,
+    subject: credential.did,
+    tenant: credential.tenant,
+  });
   const seed = Uint8Array.from(Buffer.from(credential.seed, 'base64'));
   const key = Identity.fromSeed(seed);
   if (key.did !== credential.did) {
@@ -110,12 +174,12 @@ export function renewAgentCredential(
     {
       url: credential.url,
       tenant: credential.tenant,
-      repo: credential.repo,
-      service: credential.service,
+      repo: grant.repo,
+      service: options.service,
       principal,
-      scopes: credential.scopes,
-      paths: credential.paths,
-      ...(credential.except === undefined ? {} : { except: credential.except }),
+      scopes: grant.scopes,
+      paths: grant.paths,
+      ...(grant.except === undefined ? {} : { except: grant.except }),
       ...(options.ttlMs === undefined ? {} : { ttlMs: options.ttlMs }),
       ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
     },

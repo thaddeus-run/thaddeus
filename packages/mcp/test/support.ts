@@ -243,6 +243,7 @@ export async function startService(): Promise<TestService> {
       writeCredential(
         file,
         await renewAgentCredential(credential, member, {
+          service: authority.did,
           ...(ttlMs === undefined ? {} : { ttlMs }),
         })
       );

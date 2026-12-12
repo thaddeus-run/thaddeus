@@ -45,7 +45,10 @@ thaddeus hub agent --renew ./agent.json --ttl 1h
 
 That writes a new token into the same file. The agent's workspaces belong to its
 key, so nothing is lost, and a running MCP server picks the new token up on its
-next call.
+next call. The renewal asks for the repository, scopes and paths the service
+signed into the old session, never what the file says, so an agent that edits
+its own file cannot widen what it may do. Only the member that opened the
+session can renew it.
 
 ## 2. Connect the agent
 

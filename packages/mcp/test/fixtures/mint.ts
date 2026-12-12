@@ -45,7 +45,11 @@ if (mode === 'issue') {
   console.log(credential.did);
 } else if (mode === 'renew') {
   const [file = '', ttl] = rest;
-  const renewed = await renewAgentCredential(readCredential(file), member, {
+  const credential = readCredential(file);
+  // The service is the one the member trusts; the fixture names the one the
+  // file was first issued by, as a member's hub link would.
+  const renewed = await renewAgentCredential(credential, member, {
+    service: credential.service,
     ...(ttl === undefined ? {} : { ttlMs: Number(ttl) }),
   });
   writeCredential(file, renewed);

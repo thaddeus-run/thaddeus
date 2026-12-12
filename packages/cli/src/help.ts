@@ -156,8 +156,9 @@ thaddeus hub agent --renew <file> [--ttl 15m] [--json]
   the agent land its own changes). --paths and --except narrow it to path
   patterns. --ttl is at most 1h for an agent; the default is 15m. An existing
   file is refused unless --force. --renew <file> opens a new session for the
-  same key and writes it into the same file, so the agent goes on in its
-  workspaces. See docs/agent-guide.md.`,
+  same key, with the grants the service signed into the old one, and writes
+  it into the same file, so the agent goes on in its workspaces. See
+  docs/agent-guide.md.`,
 
   mcp: `thaddeus mcp --credential <file>
 

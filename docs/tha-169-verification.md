@@ -246,6 +246,21 @@ Codex's code and security reviews found two issues, both fixed with a test: a
 and an MCP delete with `expect: null` ran unchecked. Its review of the fixes
 found nothing.
 
+A later Codex security review (P1) found that `--renew` asked for the
+repository, scopes and paths written in the credential file, which the agent can
+edit. A renewal now decodes the old token against the service this machine
+linked to, and asks for the grant the service signed. Both issued and renewed
+files record that grant. Tests:
+
+- `credential.test.ts`: a file widened to `integrate` and another repository
+  renews with `read` on `web` only. A token checked against another service DID
+  is refused.
+- `hub.test.ts`: a file with widened scopes and the agent's own DID as `service`
+  renews to the original grants. With the CLI changed back to trust the file's
+  `service`, that test fails.
+- The two-agent walkthrough ran again with the fix (`mint.ts renew` mid-change).
+  The same `write` then answered `seq` 2, and agent two landed version 5.
+
 CodeRabbit left 18 findings and one outside the diff, reviewed against the code.
 Fixed, each with a test where it changes behaviour:
 

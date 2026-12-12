@@ -454,7 +454,7 @@ async function agent(args: readonly string[], env: HubEnv): Promise<number> {
       values.except !== undefined
     ) {
       throw usageError(
-        `--renew keeps the file's repository, scopes and paths\n${USAGE}`
+        `--renew keeps the repository, scopes and paths of the session it renews\n${USAGE}`
       );
     }
     const file = at(values.renew);
@@ -464,6 +464,14 @@ async function agent(args: readonly string[], env: HubEnv): Promise<number> {
       throw new CliError(
         'failed',
         `${file} is for ${new URL(before.url).origin}, not the hub this machine is linked to, ${session.login.url}`,
+        { stream: 'stderr' }
+      );
+    }
+    const trustedService = session.login.service;
+    if (trustedService === undefined) {
+      throw new CliError(
+        'not_logged_in',
+        `this machine's link to ${session.login.url} does not name the hub's service; run thaddeus hub login again`,
         { stream: 'stderr' }
       );
     }
@@ -492,6 +500,9 @@ async function agent(args: readonly string[], env: HubEnv): Promise<number> {
         { ...before, url: `${session.login.url}/api/trusted/${resolved.org}` },
         session.identity,
         {
+          // The service this machine linked to, never the file's: the file
+          // is the agent's to edit.
+          service: trustedService,
           ...(ttlMs === undefined ? {} : { ttlMs }),
           ...(env.fetchImpl === undefined ? {} : { fetch: env.fetchImpl }),
         }

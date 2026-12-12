@@ -151,7 +151,9 @@ is signed by that key, and the service checks every call against the session.
 makes a new agent key, opens an agent session for it on the hub's issue route
 (cut from the member's grants, as THA-152's sessions are), and writes the file
 readable by its owner only. `--renew <file>` opens a new session for the same
-key and replaces the token in the file. The MCP server reads the file again
+key and replaces the token in the file. It asks for the grant signed into the
+old token, checked against the service this machine linked to, and never for the
+file's own fields, which the agent can edit. The MCP server reads the file again
 whenever it changes, so an agent whose session expired mid-change goes on in the
 same workspaces once it is renewed.
 
