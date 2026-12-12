@@ -46,6 +46,15 @@ Set a default server with `thaddeus use <url>`, or select one for a command with
 `--server URL`. The explicit positional forms `create <server> <repo>` and
 `clone <server> <repo> [dir] [--owner DID]` also remain supported.
 
+## JSON output for scripts and agents
+
+Every command takes `--json`. Stdout then carries exactly one JSON value (JSON
+Lines for `watch`, `serve`, `hub login` and `hub migrate`), text a person would
+read goes to stderr, and a failure prints
+`{"error":{"code":"...","message":"...","status":...}}` with a stable code.
+[JSON output and error codes](../../docs/cli-json.md) lists each command's
+shape, every error code, and the SDK method and HTTP route behind each command.
+
 ## Signed remote heads
 
 `push -m` and `rename -m` accept an explicit signer declaration:

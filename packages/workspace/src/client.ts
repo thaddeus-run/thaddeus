@@ -17,6 +17,10 @@ import {
   actionFor,
   type ChangesInput,
   type ChangesResult,
+  type CheckpointRef,
+  type CheckpointResult,
+  type CheckpointsInput,
+  type CheckpointsResult,
   type Covered,
   type CreateInput,
   encodeProof,
@@ -26,11 +30,13 @@ import {
   type FileRequest,
   type FilesInput,
   type FilesResult,
+  type LandResult,
   type ListInput,
   type ListResult,
   type MembersResult,
   type PatchInput,
   PROOF_HEADER,
+  type ProposeResult,
   type QueryInput,
   type QueryResult,
   readActionFor,
@@ -431,5 +437,70 @@ export class WorkspaceClient {
     expectedVersion: number
   ): Promise<MembersResult> {
     return this.#call('share', workspace, { expectedVersion, members }, true);
+  }
+
+  /**
+   * Names the workspace's content as it stands. With `expect`, only if the
+   * workspace is still at that sequence. Sent again with the same retry id,
+   * it answers the checkpoint it created.
+   */
+  checkpoint(
+    workspace: string,
+    name: string,
+    options: { readonly retry?: string; readonly expect?: ExpectSeq } = {}
+  ): Promise<CheckpointResult> {
+    return this.#call(
+      'checkpoint',
+      workspace,
+      {
+        name,
+        retry: options.retry ?? crypto.randomUUID(),
+        ...(options.expect === undefined ? {} : { expect: options.expect }),
+      },
+      true
+    );
+  }
+
+  /** The workspace's checkpoints in order, each with its proposal. */
+  checkpoints(
+    workspace: string,
+    input: Omit<CheckpointsInput, 'paths' | 'except'> = {}
+  ): Promise<CheckpointsResult> {
+    return this.#call('checkpoints', workspace, { ...input }, true);
+  }
+
+  /**
+   * Offers a checkpoint, by name or number, for landing on the view the
+   * workspace's base came from. Refused as `stale_base` when the view has
+   * moved past that base.
+   */
+  propose(
+    workspace: string,
+    checkpoint: CheckpointRef
+  ): Promise<ProposeResult> {
+    return this.#call('propose', workspace, { checkpoint }, true);
+  }
+
+  /**
+   * Lands a proposed checkpoint on its view. Needs a credential with
+   * `integrate` over the paths it changes. Safe to send again: the landing
+   * attempt is the proposal's id.
+   */
+  land(
+    workspace: string,
+    checkpoint: CheckpointRef,
+    options: { readonly evidence?: readonly string[] } = {}
+  ): Promise<LandResult> {
+    return this.#call(
+      'land',
+      workspace,
+      {
+        checkpoint,
+        ...(options.evidence === undefined
+          ? {}
+          : { evidence: options.evidence }),
+      },
+      true
+    );
   }
 }

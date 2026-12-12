@@ -54,6 +54,21 @@ export type QuotaCode =
   | 'quota_storage_unavailable'
   | 'repository_not_found'
   | 'repository_exists';
+/**
+ * The quota setting behind each quota or creation-window refusal, as `serve`
+ * names it in its config. A refusal body carries it as `quota` with its
+ * configured `limit`, so a caller can tell which budget ran out.
+ */
+export const QUOTA_OF_CODE: Partial<
+  Record<QuotaCode, keyof typeof DEFAULT_QUOTAS>
+> = {
+  repository_quota_exceeded: 'maxRepositories',
+  object_quota_exceeded: 'maxObjects',
+  object_bytes_quota_exceeded: 'maxObjectBytes',
+  repository_creation_rate_limited: 'repositoryCreationLimit',
+  object_creation_rate_limited: 'objectCreationLimit',
+};
+
 export class QuotaError extends Error {
   constructor(
     readonly code: QuotaCode,

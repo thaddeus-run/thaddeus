@@ -3,7 +3,8 @@
 //
 //   setup <dir>            migrates a repository into <dir>/state, writes
 //                          the member's key to <dir>/member.key and prints
-//                          the service's DID
+//                          the service's DID. The member may read, edit and
+//                          integrate everywhere.
 //   serve <dir> <port> [host]
 //                          serves the API on <host>:<port> (127.0.0.1 unless
 //                          given) and prints `listening` once it answers.
@@ -17,7 +18,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { createWorkspaceHandler } from '../../src';
-import { editor, migrated, service, WallClock } from '../helpers';
+import { everything, migrated, service, WallClock } from '../helpers';
 
 await ready();
 
@@ -67,7 +68,9 @@ const s = await service({
 
 if (mode === 'setup') {
   const member = Identity.fromSeed(secret('member'));
-  await migrated(s, [{ who: member, kind: 'human', grants: editor() }]);
+  // The member holds every scope, so an agent session it opens can be cut
+  // for landing too; each session names the scopes it gets.
+  await migrated(s, [{ who: member, kind: 'human', grants: everything() }]);
   console.log(s.authority.did);
 } else if (mode === 'serve') {
   const handler = createWorkspaceHandler({

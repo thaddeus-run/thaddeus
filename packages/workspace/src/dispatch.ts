@@ -10,14 +10,18 @@ import { WorkspaceError } from './errors';
 import {
   actionFor,
   type ChangesInput,
+  type CheckpointInput,
+  type CheckpointsInput,
   type CreateInput,
   type FilesInput,
   type GetInput,
+  type LandInput,
   type ListInput,
   type MembersInput,
   OPS,
   parseInput,
   type PatchInput,
+  type ProposeInput,
   type QueryInput,
   readActionFor,
   type ReadInput,
@@ -63,8 +67,7 @@ export interface WorkspaceService {
   readonly workspaces: Workspaces;
   readonly now?: () => number;
   /**
-   * Called when a `create`, `write`, `patch` or `share` is about to store
-   * something new: after its credential and proof are accepted and its
+   * Called when a call of STORING_OPS is about to store something new: after its credential and proof are accepted and its
    * access is checked, and not for a request sent again that is answered
    * from what it committed. A host puts its storage limit here, whose
    * answer only an authorized caller may learn; what it throws refuses the
@@ -177,6 +180,28 @@ export async function callWorkspace(
       return workspaces.members(authorization, id, input as MembersInput);
     case 'share':
       return workspaces.share(authorization, id, input as ShareInput, options);
+    case 'checkpoint':
+      return workspaces.checkpoint(
+        authorization,
+        id,
+        input as CheckpointInput,
+        options
+      );
+    case 'checkpoints':
+      return workspaces.checkpoints(
+        authorization,
+        id,
+        input as CheckpointsInput
+      );
+    case 'propose':
+      return workspaces.propose(
+        authorization,
+        id,
+        input as ProposeInput,
+        options
+      );
+    case 'land':
+      return workspaces.land(authorization, id, input as LandInput, options);
   }
 }
 

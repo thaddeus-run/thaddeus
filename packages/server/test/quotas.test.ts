@@ -114,6 +114,8 @@ describe('server quotas', () => {
     expect(await res.find((r) => r.status === 403)!.json()).toEqual({
       code: 'repository_quota_exceeded',
       error: 'repository_quota_exceeded',
+      quota: 'maxRepositories',
+      limit: 2,
     });
     expect((await createRepo(srv, 'independent', other, iso())).status).toBe(
       201

@@ -44,6 +44,7 @@ import {
   decodeReviewRecord,
   DEFAULT_MAX_REPUTATION_ARCHIVE_BYTES,
   DEFAULT_MAX_REPUTATION_CONTRIBUTIONS,
+  defaultErrorCode,
   encodeBundle,
   encodeCapability,
   encodeClaim,
@@ -53,6 +54,7 @@ import {
   PROTOCOL_HEADER,
   PROTOCOL_VERSION,
   type RepoPolicyRecord,
+  SERVER_ERROR_CODES,
   signRequest,
 } from '@thaddeus.run/server/protocol';
 import {
@@ -130,6 +132,10 @@ export interface LandOutcome {
   heads: string[];
   conflicts: Conflict[];
   reason?: string;
+  // Why a land was blocked, when `landed` is false: conflict, vetoed,
+  // delegation_denied, policy_denied or nothing_to_land. A server older than
+  // these codes sends none.
+  code?: string;
   attestations?: AttestationSummary;
 }
 
@@ -169,10 +175,20 @@ export interface ReputationExportPage {
   readonly nextCursor: string | null;
 }
 
-/** Preserves stable server error metadata for client retry decisions. */
-export class ClientResponseError extends Error {
+/**
+ * A refusal the server answered: its HTTP status, its stable `code`, its
+ * human message, and the whole parsed error body as `details` (which holds
+ * any extra fields, such as a limit). The message is the body's `error` text,
+ * unchanged, so callers that match on it keep working. A server older than
+ * error codes sends no `code`. Where its `error` text is itself one of the
+ * server's codes, as the review refusals always were, that is the code;
+ * otherwise `code` is the default for the status (see defaultErrorCode),
+ * which is coarser than a code a current server names: an older server's
+ * taken repository name is `conflict`, where a current one says `exists`.
+ */
+export class ServerRefusal extends Error {
   readonly status: number;
-  readonly code?: string;
+  readonly code: string;
   readonly details: Readonly<Record<string, unknown>>;
 
   constructor(
@@ -181,17 +197,54 @@ export class ClientResponseError extends Error {
     details: Readonly<Record<string, unknown>>
   ) {
     super(message);
-    this.name = 'ClientResponseError';
+    this.name = 'ServerRefusal';
     this.status = status;
     this.details = details;
-    if (typeof details.code === 'string') this.code = details.code;
+    this.code =
+      typeof details.code === 'string' && details.code.length > 0
+        ? details.code
+        : typeof details.error === 'string' &&
+            Object.hasOwn(SERVER_ERROR_CODES, details.error)
+          ? details.error
+          : defaultErrorCode(status);
+  }
+}
+
+/** The earlier name of ServerRefusal, kept so existing imports still work. */
+export const ClientResponseError: typeof ServerRefusal = ServerRefusal;
+/** The earlier name of ServerRefusal, kept so existing imports still work. */
+export type ClientResponseError = ServerRefusal;
+
+/**
+ * A failure the client found itself, without a server refusal: a record that
+ * does not verify, a history that forks or rolls back, an answer that does
+ * not match what was signed, or an action only the owner may take. `code` is
+ * stable; the message is the human text (some start with the code, as they
+ * always have).
+ */
+export class ClientError extends Error {
+  readonly code: string;
+  readonly details?: Readonly<Record<string, unknown>>;
+
+  constructor(
+    code: string,
+    message: string,
+    details?: Readonly<Record<string, unknown>>
+  ) {
+    super(message);
+    this.name = 'ClientError';
+    this.code = code;
+    if (details !== undefined) this.details = details;
   }
 }
 
 /** Signals that independently paged view phases observed different heads. */
-class ViewSnapshotChangedError extends Error {
+class ViewSnapshotChangedError extends ClientError {
   constructor() {
-    super('pagination_snapshot_changed: view list changed during read');
+    super(
+      'pagination_snapshot_changed',
+      'pagination_snapshot_changed: view list changed during read'
+    );
     this.name = 'ViewSnapshotChangedError';
   }
 }
@@ -249,7 +302,7 @@ function withWireProtocol(inner: FetchLike): FetchLike {
       serverProtocol > PROTOCOL_VERSION
         ? 'update the CLI'
         : 'the server is older than this CLI, so update the server or install an older CLI';
-    throw new ClientResponseError(
+    throw new ServerRefusal(
       `the server speaks thaddeus protocol ${serverProtocol} and this CLI speaks ${PROTOCOL_VERSION}; ${remedy}`,
       426,
       details as Record<string, unknown>
@@ -266,7 +319,10 @@ interface HeadResponse {
 function verificationError(
   verification: Exclude<ReturnType<typeof verifyHeadChain>, { ok: true }>
 ): Error {
-  return new Error(`${verification.code}: ${verification.message}`);
+  return new ClientError(
+    verification.code,
+    `${verification.code}: ${verification.message}`
+  );
 }
 
 function decodeVerifiedChain(
@@ -279,7 +335,10 @@ function decodeVerifiedChain(
   }
 ): { head: HeadRecord; chain: HeadRecord[] } {
   if (body.view !== view || !Array.isArray(body.chain)) {
-    throw new Error('wrong_view: remote returned a different view');
+    throw new ClientError(
+      'wrong_view',
+      'wrong_view: remote returned a different view'
+    );
   }
   let head: HeadRecord;
   let chain: HeadRecord[];
@@ -287,7 +346,8 @@ function decodeVerifiedChain(
     head = decodeHeadRecord(body.head);
     chain = body.chain.map(decodeHeadRecord);
   } catch (error) {
-    throw new Error(
+    throw new ClientError(
+      'malformed_record',
       `malformed_record: ${error instanceof Error ? error.message : 'invalid head response'}`
     );
   }
@@ -299,7 +359,10 @@ function decodeVerifiedChain(
   });
   if (!verification.ok) throw verificationError(verification);
   if (chain.at(-1)?.id !== head.id) {
-    throw new Error('fork: current head does not match the returned chain');
+    throw new ClientError(
+      'fork',
+      'fork: current head does not match the returned chain'
+    );
   }
   return { head, chain };
 }
@@ -315,9 +378,72 @@ function verifiedRelease(
     release.repo !== expectedRepo ||
     (expectedTag !== undefined && release.tag !== expectedTag)
   ) {
-    throw new Error('invalid release record');
+    throw new ClientError('invalid_record', 'invalid release record');
   }
   return release;
+}
+
+/** What `GET /version` answered, as probeServerVersion reports it. */
+export interface ServerVersionProbe {
+  readonly status: number;
+  readonly statusText: string;
+  // The raw body, so a caller can show an answer that is not the usual shape.
+  readonly body: string;
+  // From a 200 JSON body `{ version, protocol }`; null when absent.
+  readonly version: string | null;
+  readonly protocol: number | null;
+  // The x-thaddeus-version and x-thaddeus-protocol response headers.
+  readonly headers: {
+    readonly version: string | null;
+    readonly protocol: string | null;
+  };
+}
+
+/**
+ * Asks a server what it is: `GET <server>/version`, unsigned. Unlike Client it
+ * sends no protocol header, because a mismatched one makes the server answer
+ * 426 instead of its version, which is what a diagnosis wants to see. A
+ * network failure rejects; any HTTP answer resolves. `fetchImpl` takes a URL
+ * and init so a caller can pass the global fetch or a test double.
+ */
+export async function probeServerVersion(
+  server: string,
+  fetchImpl: (
+    url: string,
+    init: { signal: AbortSignal; headers: Record<string, string> }
+  ) => Promise<Response>,
+  signal: AbortSignal = new AbortController().signal
+): Promise<ServerVersionProbe> {
+  const res = await fetchImpl(`${server.replace(/\/+$/, '')}/version`, {
+    signal,
+    headers: { accept: 'application/json' },
+  });
+  const body = await res.text();
+  let version: string | null = null;
+  let protocol: number | null = null;
+  if (res.status === 200) {
+    try {
+      const parsed = JSON.parse(body) as {
+        version?: unknown;
+        protocol?: unknown;
+      };
+      if (typeof parsed.version === 'string') version = parsed.version;
+      if (typeof parsed.protocol === 'number') protocol = parsed.protocol;
+    } catch {
+      // Not JSON: the caller still has the raw body.
+    }
+  }
+  return {
+    status: res.status,
+    statusText: res.statusText,
+    body,
+    version,
+    protocol,
+    headers: {
+      version: res.headers.get('x-thaddeus-version'),
+      protocol: res.headers.get('x-thaddeus-protocol'),
+    },
+  };
 }
 
 /**
@@ -383,7 +509,8 @@ export class Client {
       repo.headRecords.owner !== undefined &&
       options.expectedOwner !== repo.headRecords.owner
     ) {
-      throw new Error(
+      throw new ClientError(
+        'wrong_owner',
         'wrong_owner: expected owner conflicts with the local pin'
       );
     }
@@ -520,7 +647,10 @@ export class Client {
   async members(name: string, repo: Repo): Promise<string[]> {
     const owner = repo.headRecords.owner;
     if (owner === undefined) {
-      throw new Error('wrong_owner: repository owner is not locally pinned');
+      throw new ClientError(
+        'wrong_owner',
+        'wrong_owner: repository owner is not locally pinned'
+      );
     }
     const delegates: string[] = [];
     for (const delegation of await this.listGrants(name)) {
@@ -571,7 +701,10 @@ export class Client {
       typeof body.views !== 'object' ||
       Array.isArray(body.views)
     ) {
-      throw new Error('malformed_record: views must be an object');
+      throw new ClientError(
+        'malformed_record',
+        'malformed_record: views must be an object'
+      );
     }
     const expectedOwner = repo.headRecords.owner;
     let listedOwner = expectedOwner;
@@ -580,23 +713,38 @@ export class Client {
       const verification = verifyHead(head);
       if (!verification.ok) throw verificationError(verification);
       if (head.repo !== name)
-        throw new Error('wrong_repo: view is for another repo');
+        throw new ClientError(
+          'wrong_repo',
+          'wrong_repo: view is for another repo'
+        );
       if (head.view !== view)
-        throw new Error('wrong_view: view name does not match');
+        throw new ClientError(
+          'wrong_view',
+          'wrong_view: view name does not match'
+        );
       listedOwner ??= head.owner;
       if (head.owner !== listedOwner) {
-        throw new Error('wrong_owner: listed views have inconsistent owners');
+        throw new ClientError(
+          'wrong_owner',
+          'wrong_owner: listed views have inconsistent owners'
+        );
       }
       const pinned = repo.headRecords.current(view);
       if (pinned !== undefined && head.version < pinned.version) {
-        throw new Error('rollback: listed view is older than the local pin');
+        throw new ClientError(
+          'rollback',
+          'rollback: listed view is older than the local pin'
+        );
       }
       if (
         pinned !== undefined &&
         head.version === pinned.version &&
         head.id !== pinned.id
       ) {
-        throw new Error('fork: listed view conflicts with the local pin');
+        throw new ClientError(
+          'fork',
+          'fork: listed view conflicts with the local pin'
+        );
       }
       if (pinned?.id !== head.id) {
         const detail = await this.#viewDetail(name, view);
@@ -632,14 +780,18 @@ export class Client {
       typeof body.views !== 'object' ||
       Array.isArray(body.views)
     ) {
-      throw new Error('malformed_record: views must be an object');
+      throw new ClientError(
+        'malformed_record',
+        'malformed_record: views must be an object'
+      );
     }
     const views: Record<string, HeadRecord> = {};
     for (const [view, wire] of Object.entries(body.views)) {
       try {
         views[view] = decodeHeadRecord(wire as HeadRecordWire);
       } catch (error) {
-        throw new Error(
+        throw new ClientError(
+          'malformed_record',
           `malformed_record: ${error instanceof Error ? error.message : 'invalid head record'}`
         );
       }
@@ -698,7 +850,10 @@ export class Client {
     };
     const created = verifiedRelease(body.release, name, release.tag);
     if (created.id !== release.id) {
-      throw new Error('server returned a different release record');
+      throw new ClientError(
+        'server_mismatch',
+        'server returned a different release record'
+      );
     }
     return {
       release: created,
@@ -775,7 +930,10 @@ export class Client {
       repo.headRecords.owner !== undefined &&
       repo.headRecords.owner !== this.#identity.did
     ) {
-      throw new Error('owner signature required to create a shared view');
+      throw new ClientError(
+        'owner_signature_required',
+        'owner signature required to create a shared view'
+      );
     }
     const sortedHeads = [...new Set(heads)].sort();
     const head = signHead(
@@ -799,7 +957,10 @@ export class Client {
     };
     const returned = decodeHeadRecord(body.head);
     if (body.view !== view || returned.id !== head.id) {
-      throw new Error('server returned a different signed view head');
+      throw new ClientError(
+        'server_mismatch',
+        'server returned a different signed view head'
+      );
     }
     await repo.headRecords.bootstrap(returned);
     await repo.log.repoint(view, returned.heads);
@@ -943,7 +1104,7 @@ export class Client {
         total.rejected.push(...(outcome.rejected ?? []));
         next += count;
       } catch (error) {
-        if (!(error instanceof ClientResponseError) || error.status !== 413) {
+        if (!(error instanceof ServerRefusal) || error.status !== 413) {
           throw error;
         }
         const limit = error.details.maxBytes;
@@ -952,7 +1113,7 @@ export class Client {
             ? limit
             : undefined;
         if (count <= 1) {
-          throw new ClientResponseError(
+          throw new ServerRefusal(
             `${batch[0]?.label ?? 'the push'} is too large to push: ${
               reported === undefined
                 ? 'the server refused it even on its own'
@@ -982,7 +1143,10 @@ export class Client {
   ): Promise<ScheduleRevealOutcome> {
     const current = store.current(ref.plaintext_id);
     if (current === undefined) {
-      throw new Error(`no object for ${ref.plaintext_id}`);
+      throw new ClientError(
+        'missing_object',
+        `no object for ${ref.plaintext_id}`
+      );
     }
     const capability = await store.scheduleReveal(ref, at, this.#identity);
     const res = await this.#signed(
@@ -1062,7 +1226,10 @@ export class Client {
   async reveal(name: string, store: Store, ref: Ref): Promise<RevealOutcome> {
     const current = store.current(ref.plaintext_id);
     if (current === undefined) {
-      throw new Error(`no object for ${ref.plaintext_id}`);
+      throw new ClientError(
+        'missing_object',
+        `no object for ${ref.plaintext_id}`
+      );
     }
     const res = await this.#signed(
       'POST',
@@ -1188,7 +1355,10 @@ export class Client {
       nextCursor?: unknown;
     };
     if (!Array.isArray(body.records))
-      throw new Error('malformed_review_history');
+      throw new ClientError(
+        'malformed_review_history',
+        'malformed_review_history'
+      );
     return {
       records: body.records.map((entry) => ({
         ...entry,
@@ -1216,7 +1386,10 @@ export class Client {
     });
     const first = pages[0];
     if (first === undefined)
-      throw new Error('malformed_record: missing view detail');
+      throw new ClientError(
+        'malformed_record',
+        'malformed_record: missing view detail'
+      );
     return {
       ...first,
       chain: pages.flatMap((page) => [...page.chain]),
@@ -1242,8 +1415,10 @@ export class Client {
     });
     await repo.headRecords.import(current.chain, repo.headRecords.owner);
     if (current.head.owner !== this.#identity.did) {
-      throw new Error(
-        `owner signature required to land shared heads; uploaded heads: ${fromHeads.join(', ')}`
+      throw new ClientError(
+        'owner_signature_required',
+        `owner signature required to land shared heads; uploaded heads: ${fromHeads.join(', ')}`,
+        { heads: [...fromHeads] }
       );
     }
     const heads = [...new Set([...current.head.heads, ...fromHeads])].sort();
@@ -1280,14 +1455,21 @@ export class Client {
         heads: [...current.head.heads],
         conflicts: body.conflicts,
         ...(body.reason === undefined ? {} : { reason: body.reason }),
+        ...(body.code === undefined ? {} : { code: body.code }),
       };
     }
     if (body.head === undefined) {
-      throw new Error('land response omitted the signed head record');
+      throw new ClientError(
+        'server_mismatch',
+        'land response omitted the signed head record'
+      );
     }
     const returned = decodeHeadRecord(body.head);
     if (returned.id !== signed.id) {
-      throw new Error('server returned a different head than the owner signed');
+      throw new ClientError(
+        'server_mismatch',
+        'server returned a different head than the owner signed'
+      );
     }
     await repo.headRecords.advance(returned);
     return { ...body, head: returned, heads: [...returned.heads] };
@@ -1300,13 +1482,19 @@ export class Client {
     heads: readonly string[]
   ): Promise<HeadRecord> {
     if (repo.headRecords.current(view) !== undefined) {
-      throw new Error(`signed head history already exists for ${view}`);
+      throw new ClientError(
+        'exists',
+        `signed head history already exists for ${view}`
+      );
     }
     if (
       repo.headRecords.owner !== undefined &&
       repo.headRecords.owner !== this.#identity.did
     ) {
-      throw new Error('owner signature required to bootstrap a shared head');
+      throw new ClientError(
+        'owner_signature_required',
+        'owner signature required to bootstrap a shared head'
+      );
     }
     const signed = signHead(
       {
@@ -1326,7 +1514,10 @@ export class Client {
     const body = (await this.#ok(res)) as { head: HeadRecordWire };
     const returned = decodeHeadRecord(body.head);
     if (returned.id !== signed.id) {
-      throw new Error('server returned a different bootstrap head');
+      throw new ClientError(
+        'server_mismatch',
+        'server returned a different bootstrap head'
+      );
     }
     await repo.headRecords.bootstrap(returned);
     return returned;
@@ -1369,7 +1560,10 @@ export class Client {
       nextCursor?: unknown;
     };
     if (typeof body.archive !== 'string') {
-      throw new Error('malformed reputation archive page');
+      throw new ClientError(
+        'malformed_record',
+        'malformed reputation archive page'
+      );
     }
     return {
       archive: decodeReputationArchive(body.archive),
@@ -1411,7 +1605,7 @@ export class Client {
         offset += chunk.contributions.length;
         sentEmpty = true;
       } catch (error) {
-        if (!(error instanceof ClientResponseError)) throw error;
+        if (!(error instanceof ServerRefusal)) throw error;
         if (error.code === 'field_too_large') throw error;
         const key =
           error.code === 'archive_too_large'
@@ -1562,7 +1756,10 @@ export class Client {
     });
     const first = pages[0];
     if (first === undefined)
-      throw new Error('malformed_record: missing pull page');
+      throw new ClientError(
+        'malformed_record',
+        'malformed_record: missing pull page'
+      );
     const unique = (
       field: keyof Parameters<typeof decodeBundle>[0]
     ): string[] => [...new Set(pages.flatMap((page) => page[field] ?? []))];
@@ -1634,17 +1831,20 @@ export class Client {
           const next = page.nextCursor;
           if (next === null) return pages;
           if (seen.has(next)) {
-            throw new Error('pagination cursor repeated');
+            throw new ClientError('bad_cursor', 'pagination cursor repeated');
           }
           seen.add(next);
           if (pages.length >= 10_000) {
-            throw new Error('pagination page limit exceeded');
+            throw new ClientError(
+              'page_limit_exceeded',
+              'pagination page limit exceeded'
+            );
           }
           cursor = next;
         }
       } catch (error) {
         const retryable =
-          error instanceof ClientResponseError &&
+          error instanceof ServerRefusal &&
           (error.code === 'pagination_snapshot_changed' ||
             error.code === 'pagination_cursor_invalid');
         if (!retryable || attempt >= 2) throw error;
@@ -1666,7 +1866,7 @@ export class Client {
   #nextCursor(value: unknown): string | null {
     if (value === undefined || value === null) return null;
     if (typeof value !== 'string' || value.length === 0) {
-      throw new Error('malformed pagination cursor');
+      throw new ClientError('bad_cursor', 'malformed pagination cursor');
     }
     return value;
   }
@@ -1727,7 +1927,7 @@ export class Client {
           : text.length > 0
             ? text.slice(0, 200)
             : `request failed: ${res.status}`;
-      throw new ClientResponseError(msg, res.status, details);
+      throw new ServerRefusal(msg, res.status, details);
     }
     return parsed ?? {};
   }

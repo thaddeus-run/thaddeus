@@ -345,6 +345,7 @@ describe('startServer and CLI serve options', () => {
       expect(overs.map((r) => r.status)).toEqual([413, 413, 413, 413]);
       expect(await overs[0].json()).toEqual({
         error: 'request body too large',
+        code: 'too_large',
         maxBytes: limit,
       });
 
@@ -418,6 +419,7 @@ describe('startServer and CLI serve options', () => {
       expect(replayed.status).toBe(401);
       expect(await replayed.json()).toEqual({
         error: 'unsigned or invalid request',
+        code: 'unsigned',
       });
       expect(
         (

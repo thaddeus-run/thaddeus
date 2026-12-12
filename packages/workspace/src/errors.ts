@@ -29,6 +29,17 @@ export type WorkspaceErrorCode =
   | 'too_large'
   // The workspace kept moving under this call; ask again.
   | 'conflict'
+  // The view moved past the workspace's base: what it would land was built
+  // on a version that is no longer the view's head.
+  | 'stale_base'
+  // The workspace already has a checkpoint with that name.
+  | 'name_taken'
+  // No checkpoint with that name or number in the workspace.
+  | 'unknown_checkpoint'
+  // A landing names a checkpoint nobody proposed.
+  | 'not_proposed'
+  // The checkpoint holds what its base holds, so there is nothing to land.
+  | 'no_changes'
   // A stored record is missing or is not the one its place in the workspace
   // calls for. This is a fault in the store, not something the caller did:
   // a host logs it and answers 500.
@@ -65,6 +76,11 @@ const STATUS: Readonly<Record<string, number>> = {
   stale_members: 409,
   retry_reused: 409,
   conflict: 409,
+  stale_base: 409,
+  name_taken: 409,
+  not_proposed: 409,
+  unknown_checkpoint: 404,
+  no_changes: 422,
   too_large: 413,
   patch_failed: 422,
   expectation_required: 428,

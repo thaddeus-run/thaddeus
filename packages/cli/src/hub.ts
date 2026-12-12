@@ -1,6 +1,14 @@
 import { Client } from '@thaddeus.run/client';
 import type { Identity } from '@thaddeus.run/identity';
 import {
+  type AgentCredential,
+  CredentialError,
+  issueAgentCredential,
+  readCredential,
+  renewAgentCredential,
+  writeCredential,
+} from '@thaddeus.run/mcp';
+import {
   type Consent,
   type Cutover,
   decodeConsent,
@@ -24,7 +32,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { hostname } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { parseArgs, type ParseArgsConfig } from 'node:util';
 
 import { cliConfigDir, isServerUrl } from './config';
@@ -38,6 +46,7 @@ import {
   type Linked,
 } from './hub-client';
 import { loadIdentity } from './identity';
+import { CliError, errorBody, printCliErrorText, usageError } from './json';
 import { abortableSleep, type WatchSleep } from './watch';
 
 // `thaddeus hub`: link this machine's key to an account on a hub, then move
@@ -64,6 +73,8 @@ const USAGE = [
   '       thaddeus hub migrate <server-url> <source-repo> --to <org>/<repo>',
   '       thaddeus hub status <org>/<repo>',
   '       thaddeus hub rollback <org>/<repo> [--yes]',
+  '       thaddeus hub agent <org>/<repo> --out <file> [--scope read,edit] [--paths a,b] [--except a,b] [--ttl 15m] [--force]',
+  '       thaddeus hub agent --renew <file> [--ttl 15m]',
 ].join('\n');
 
 // How `hub status` words each migration state, followed by its time.
@@ -91,6 +102,12 @@ export interface HubEnv {
   // line of `stdin`, which reads to the end of input.
   readonly ask?: (question: string) => Promise<string>;
   readonly stdin: () => Promise<string>;
+  // Set only with --json: prints one JSON value (a line of JSON Lines for
+  // login and migrate) on stdout. Text lines then go to `out`, which the
+  // CLI points at stderr.
+  readonly emit?: (value: unknown) => void;
+  // Where relative paths, such as an agent credential file, are resolved.
+  readonly cwd?: string;
 }
 
 /** What `~/.config/thaddeus/hub.json` holds once this machine is linked. */
@@ -292,22 +309,24 @@ function positive(value: unknown, fallback: number): number {
     : fallback;
 }
 
-// The saved link and this machine's key, or null after printing why the
-// command cannot go on.
-function signedIn(
-  env: HubEnv
-): { login: HubLogin; identity: Identity; hub: HubClient } | null {
+// The saved link and this machine's key; `not_logged_in` or `key_changed`
+// when the command cannot go on.
+function signedIn(env: HubEnv): {
+  login: HubLogin;
+  identity: Identity;
+  hub: HubClient;
+} {
   const login = loadHubLogin(env.home);
   if (login === null) {
-    env.err(NOT_LOGGED_IN);
-    return null;
+    throw new CliError('not_logged_in', NOT_LOGGED_IN, { stream: 'stderr' });
   }
   const identity = loadIdentity(env.home);
   if (identity.did !== login.did) {
-    env.err(
-      `this machine's key changed since it was linked to ${login.url}; run thaddeus hub login again`
+    throw new CliError(
+      'key_changed',
+      `this machine's key changed since it was linked to ${login.url}; run thaddeus hub login again`,
+      { stream: 'stderr' }
     );
-    return null;
   }
   return {
     login,
@@ -316,14 +335,15 @@ function signedIn(
   };
 }
 
-// The service DID status and rollback need, or null after saying how to
-// learn it.
-function knownService(env: HubEnv, login: HubLogin): string | null {
+// The service DID status and rollback need; `not_migrated`, saying how to
+// learn it, when this machine has none yet.
+function knownService(login: HubLogin): string {
   if (login.service !== undefined) return login.service;
-  env.err(
-    `this machine has not moved a repository into ${login.url} yet; run thaddeus hub migrate first`
+  throw new CliError(
+    'not_migrated',
+    `this machine has not moved a repository into ${login.url} yet; run thaddeus hub migrate first`,
+    { stream: 'stderr' }
   );
-  return null;
 }
 
 // The organization behind the handle the user typed, as the hub knows it
@@ -331,13 +351,222 @@ function knownService(env: HubEnv, login: HubLogin): string | null {
 // handle, which every URL uses. A handle the organization no longer has is
 // named once, before anything else the command prints.
 async function resolveTarget(
-  env: HubEnv,
   hub: HubClient,
-  typed: { org: string; repo: string }
+  typed: { org: string; repo: string },
+  say: (line: string) => void
 ): Promise<HubTarget> {
   const { tenant, handle } = await hub.resolve(typed.org);
-  if (handle !== typed.org) env.out(`${typed.org} is now ${handle}`);
+  if (handle !== typed.org) say(`${typed.org} is now ${handle}`);
   return { org: handle, tenant, repo: typed.repo };
+}
+
+// The scopes an agent session can be cut for: what the workspace calls use.
+const AGENT_SCOPES = ['read', 'edit', 'integrate'] as const;
+type AgentScope = (typeof AGENT_SCOPES)[number];
+
+// A duration as `--ttl` takes it: a whole number of ms, s, m or h.
+function duration(value: string): number | null {
+  const match = /^(\d+)(ms|s|m|h)$/.exec(value);
+  if (match === null) return null;
+  const units: Readonly<Record<string, number>> = {
+    ms: 1,
+    s: 1000,
+    m: 60_000,
+    h: 3_600_000,
+  };
+  const ms = Number(match[1]) * (units[match[2] ?? ''] ?? 0);
+  return Number.isSafeInteger(ms) && ms > 0 ? ms : null;
+}
+
+// A comma-separated list as a flag takes it, empty entries dropped.
+const list = (value: string | undefined): string[] =>
+  (value ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s !== '');
+
+// What `hub agent` reports about a credential file, in text and as JSON.
+function describeCredential(
+  file: string,
+  credential: AgentCredential,
+  org: string,
+  env: HubEnv
+): void {
+  const expiresAt = new Date(credential.expiresAt).toISOString();
+  env.emit?.({
+    file,
+    did: credential.did,
+    org,
+    repo: credential.repo,
+    scopes: credential.scopes,
+    paths: credential.paths,
+    except: credential.except ?? [],
+    principal: credential.principal,
+    expiresAt,
+  });
+  env.out(`wrote ${file}`);
+  env.out(
+    `  agent ${credential.did}: ${credential.scopes.join(', ')} over ${credential.paths.join(', ')}${
+      credential.except === undefined
+        ? ''
+        : ` except ${credential.except.join(', ')}`
+    } in ${org}/${credential.repo}, until ${expiresAt}`
+  );
+  env.out(`  serve it to the agent: thaddeus mcp --credential ${file}`);
+  env.out(`  renew it before then: thaddeus hub agent --renew ${file}`);
+}
+
+/**
+ * `thaddeus hub agent`: writes the one file an agent needs to work in a
+ * repository on the hub, with no checkout. It makes a new agent key and asks
+ * the hub, signed by this machine's linked key, for an agent session cut
+ * from the member's own grants; `thaddeus mcp --credential <file>` then
+ * serves the workspace tools with it. With `--renew <file>` it opens a new
+ * session for the same key and replaces the token in the file, so an agent
+ * whose session ran out goes on in the same workspaces.
+ */
+async function agent(args: readonly string[], env: HubEnv): Promise<number> {
+  const parsed = parse(args, {
+    out: { type: 'string' },
+    scope: { type: 'string' },
+    paths: { type: 'string' },
+    except: { type: 'string' },
+    ttl: { type: 'string' },
+    renew: { type: 'string' },
+    force: { type: 'boolean' },
+  });
+  if (parsed === null) throw usageError(USAGE);
+  const { values, positionals } = parsed;
+  const ttlMs = values.ttl === undefined ? undefined : duration(values.ttl);
+  if (ttlMs === null) {
+    throw usageError(
+      `--ttl takes a duration such as 900s, 15m or 1h\n${USAGE}`
+    );
+  }
+  const at = (file: string): string => resolve(env.cwd ?? process.cwd(), file);
+
+  if (values.renew !== undefined) {
+    if (
+      positionals.length !== 0 ||
+      values.out !== undefined ||
+      values.scope !== undefined ||
+      values.paths !== undefined ||
+      values.except !== undefined
+    ) {
+      throw usageError(
+        `--renew keeps the file's repository, scopes and paths\n${USAGE}`
+      );
+    }
+    const file = at(values.renew);
+    const session = signedIn(env);
+    const before = readCredential(file);
+    if (new URL(before.url).origin !== new URL(session.login.url).origin) {
+      throw new CliError(
+        'failed',
+        `${file} is for ${new URL(before.url).origin}, not the hub this machine is linked to, ${session.login.url}`,
+        { stream: 'stderr' }
+      );
+    }
+    // The organization may have a new handle since the file was written.
+    // The hub resolves the old one to it; the session is asked for under the
+    // current one, and the file names it from now on, for the MCP server's
+    // calls too. A handle that now names another organization is refused.
+    const written = decodeURIComponent(
+      new URL(before.url).pathname.split('/').at(-1) ?? ''
+    );
+    const resolved = await resolveTarget(
+      session.hub,
+      { org: written, repo: before.repo },
+      env.out
+    );
+    if (resolved.tenant !== before.tenant) {
+      throw new CliError(
+        'failed',
+        `${written} now names another organization than the one ${file} was written for`,
+        { stream: 'stderr' }
+      );
+    }
+    let renewed: AgentCredential;
+    try {
+      renewed = await renewAgentCredential(
+        { ...before, url: `${session.login.url}/api/trusted/${resolved.org}` },
+        session.identity,
+        {
+          ...(ttlMs === undefined ? {} : { ttlMs }),
+          ...(env.fetchImpl === undefined ? {} : { fetch: env.fetchImpl }),
+        }
+      );
+    } catch (error) {
+      if (error instanceof CredentialError) {
+        throw new CliError('failed', error.message, { stream: 'stderr' });
+      }
+      throw error;
+    }
+    writeCredential(file, renewed);
+    describeCredential(file, renewed, resolved.org, env);
+    return 0;
+  }
+
+  const target = parseTarget(positionals[0]);
+  if (positionals.length !== 1 || target === null || values.out === undefined) {
+    throw usageError(USAGE);
+  }
+  const scopes = list(values.scope ?? 'read,edit');
+  const unknown = scopes.filter(
+    (s) => !(AGENT_SCOPES as readonly string[]).includes(s)
+  );
+  if (scopes.length === 0 || unknown.length > 0) {
+    throw usageError(
+      `--scope takes ${AGENT_SCOPES.join(', ')}, comma-separated\n${USAGE}`
+    );
+  }
+  const paths = list(values.paths ?? '**');
+  const except = list(values.except);
+  const file = at(values.out);
+  if (existsSync(file) && values.force !== true) {
+    throw new CliError(
+      'exists',
+      `${file} exists; pass --force to replace it, or --renew ${values.out} to renew it`,
+      { exit: 2, stream: 'stderr' }
+    );
+  }
+  const session = signedIn(env);
+  const service = session.login.service;
+  if (service === undefined) {
+    throw new CliError(
+      'not_logged_in',
+      `this machine's link to ${session.login.url} does not name the hub's service; run thaddeus hub login again`,
+      { stream: 'stderr' }
+    );
+  }
+  const resolved = await resolveTarget(session.hub, target, env.out);
+  const credential = await issueAgentCredential({
+    url: `${session.login.url}/api/trusted/${resolved.org}`,
+    tenant: resolved.tenant,
+    repo: resolved.repo,
+    service,
+    principal: session.identity,
+    scopes: scopes as AgentScope[],
+    paths,
+    ...(except.length === 0 ? {} : { except }),
+    ...(ttlMs === undefined ? {} : { ttlMs }),
+    ...(env.fetchImpl === undefined ? {} : { fetch: env.fetchImpl }),
+  });
+  try {
+    writeCredential(file, credential, { replace: values.force === true });
+  } catch (error) {
+    // Another run wrote the file since the check above.
+    if ((error as { code?: unknown }).code === 'EEXIST') {
+      throw new CliError(
+        'exists',
+        `${file} exists; pass --force to replace it, or --renew ${values.out} to renew it`,
+        { exit: 2, stream: 'stderr' }
+      );
+    }
+    throw error;
+  }
+  describeCredential(file, credential, resolved.org, env);
+  return 0;
 }
 
 /** Runs `thaddeus hub <action> ...` and returns the exit code. */
@@ -360,12 +589,26 @@ export async function runHub(
         return await status(rest, env);
       case 'rollback':
         return await rollback(rest, env);
+      case 'agent':
+        return await agent(rest, env);
       default:
-        env.out(USAGE);
-        return 2;
+        throw usageError(USAGE);
     }
   } catch (error) {
-    if (error instanceof HubRefusal) {
+    const exit = error instanceof CliError ? error.exit : 1;
+    if (env.emit !== undefined) {
+      // The envelope; a HubRefusal keeps its code and status.
+      const body = errorBody(error);
+      env.emit({
+        error: progress.resumable
+          ? { ...body, details: { ...body.details, resumable: true } }
+          : body,
+      });
+      return exit;
+    }
+    if (error instanceof CliError) {
+      printCliErrorText(error, env.out, env.err);
+    } else if (error instanceof HubRefusal) {
       env.err(`refused: ${error.message} (${error.code})`);
     } else {
       env.err(
@@ -375,7 +618,7 @@ export async function runHub(
     if (progress.resumable) {
       env.err('Run the same command again to pick up where it stopped.');
     }
-    return 1;
+    return exit;
   }
 }
 
@@ -387,20 +630,26 @@ export async function runHub(
 async function login(args: readonly string[], env: HubEnv): Promise<number> {
   const parsed = parse(args, {});
   if (parsed === null || parsed.positionals.length > 1) {
-    env.out(USAGE);
-    return 2;
+    throw usageError(USAGE);
   }
   const url = parsed.positionals[0] ?? DEFAULT_HUB;
   const problem = hubUrlProblem(url);
   if (problem !== null) {
-    env.err(problem);
-    return 2;
+    throw usageError(problem, 'stderr');
   }
   const identity = loadIdentity(env.home);
   const hub = new HubClient(url, identity, env.fetchImpl);
   const name = hostname().trim();
   const machine = name === '' ? 'this machine' : name;
   const start = await hub.startLink(machine);
+  env.emit?.({
+    type: 'code',
+    verifyUrl: start.verifyUrl,
+    userCode: start.userCode,
+    did: identity.did,
+    machine,
+    expiresIn: start.expiresIn,
+  });
   env.out(`Open ${start.verifyUrl} and enter ${start.userCode}`);
   env.out(`This links the key ${identity.did} on ${machine} to your account.`);
   env.out('Waiting for approval...');
@@ -409,23 +658,22 @@ async function login(args: readonly string[], env: HubEnv): Promise<number> {
   const expiresIn = positive(start.expiresIn, 600);
   const sleep = env.sleep ?? abortableSleep;
   const signal = env.signal ?? new AbortController().signal;
-  const expired = (): number => {
-    env.err('the code expired; run thaddeus hub login again');
-    return 1;
-  };
+  const expired = (): CliError =>
+    new CliError('expired', 'the code expired; run thaddeus hub login again', {
+      stream: 'stderr',
+    });
   let linked: Linked | null = null;
   for (let waited = 0; linked === null; waited += interval) {
-    if (waited + interval > expiresIn) return expired();
+    if (waited + interval > expiresIn) throw expired();
     await sleep(interval * 1000, signal);
     if (signal.aborted) {
-      env.err('login cancelled');
-      return 1;
+      throw new CliError('cancelled', 'login cancelled', { stream: 'stderr' });
     }
     try {
       linked = await hub.completeLink(start.deviceCode);
     } catch (error) {
       if (error instanceof HubRefusal && error.code === 'expired_token') {
-        return expired();
+        throw expired();
       }
       throw error;
     }
@@ -454,6 +702,13 @@ async function login(args: readonly string[], env: HubEnv): Promise<number> {
     did: identity.did,
     ...(service === undefined ? {} : { service }),
   });
+  env.emit?.({
+    type: 'linked',
+    did: identity.did,
+    email: linked.email,
+    url: hub.url,
+    service: service ?? null,
+  });
   env.out(`linked ${identity.did} to ${linked.email} on ${hub.url}`);
   return 0;
 }
@@ -463,11 +718,11 @@ async function login(args: readonly string[], env: HubEnv): Promise<number> {
 function logout(args: readonly string[], env: HubEnv): number {
   const parsed = parse(args, {});
   if (parsed === null || parsed.positionals.length !== 0) {
-    env.out(USAGE);
-    return 2;
+    throw usageError(USAGE);
   }
   const path = hubPath(env.home);
   if (!existsSync(path)) {
+    env.emit?.({ removed: false, path, url: null, email: null });
     env.out('not logged in to a hub; nothing to remove');
     return 0;
   }
@@ -478,6 +733,12 @@ function logout(args: readonly string[], env: HubEnv): number {
     // An unreadable link is still removed.
   }
   rmSync(path, { force: true });
+  env.emit?.({
+    removed: true,
+    path,
+    url: previous?.url ?? null,
+    email: previous?.email ?? null,
+  });
   env.out(
     previous === null
       ? `removed ${path}; your identity is unchanged`
@@ -511,26 +772,37 @@ async function migrate(
     sourceRepo === undefined ||
     target === null
   ) {
-    env.out(USAGE);
-    return 2;
+    throw usageError(USAGE);
   }
-  const session = signedIn(env);
-  if (session === null) return 1;
-  const { login: saved, identity, hub } = session;
-  const resolved = await resolveTarget(env, hub, target);
+  // Each line a person reads is also a progress line with --json.
+  const say = (line: string): void => {
+    env.out(line);
+    env.emit?.({ type: 'progress', message: line });
+  };
+  const { login: saved, identity, hub } = signedIn(env);
+  const resolved = await resolveTarget(hub, target, say);
   const { org, repo } = resolved;
   const earlier = await cutOverEarlier(env, hub, resolved, identity, {
     server,
     repo: sourceRepo,
   });
   if (earlier !== null) {
+    env.emit?.({
+      type: 'result',
+      org,
+      repo,
+      alreadyCutOver: true,
+      at: new Date(earlier.at).toISOString(),
+      files: null,
+      version: null,
+    });
     env.out(
       `${org}/${repo} was already cut over at ${new Date(earlier.at).toISOString()}, under the consent this machine signed for it`
     );
     return 0;
   }
 
-  env.out(`reading ${sourceRepo} from ${server}`);
+  say(`reading ${sourceRepo} from ${server}`);
   const source = await Source.read(
     new Client(
       server,
@@ -542,10 +814,11 @@ async function migrate(
   );
   // Only the owner can consent; stop before the hub records anything.
   if (source.owner !== identity.did) {
-    env.err(
-      `${sourceRepo} is owned by ${source.owner}, not this machine's key ${identity.did}`
+    throw new CliError(
+      'not_owner',
+      `${sourceRepo} is owned by ${source.owner}, not this machine's key ${identity.did}`,
+      { stream: 'stderr' }
     );
-    return 1;
   }
   const service = await hub.prepare(resolved, {
     server,
@@ -567,9 +840,9 @@ async function migrate(
   });
   const opened = await migration.open(consent.token);
   progress.resumable = true;
-  env.out(`opened the migration into ${org}/${repo}`);
+  say(`opened the migration into ${org}/${repo}`);
   if (consent.reused !== null) {
-    env.out(
+    say(
       `continuing under the consent signed at ${new Date(consent.reused.issuedAt).toISOString()}`
     );
   }
@@ -579,9 +852,18 @@ async function migrate(
     identity,
     consent.token,
     consent.receiving ? opened.received : Number.POSITIVE_INFINITY,
-    env.out
+    say
   );
   forgetConsent(env, hub.url, resolved.tenant, repo);
+  env.emit?.({
+    type: 'result',
+    org,
+    repo,
+    alreadyCutOver: false,
+    at: null,
+    files,
+    version: mainVersion(cutover),
+  });
   env.out(
     `migrated ${files} files, cut over at version ${mainVersion(cutover)}`
   );
@@ -832,17 +1114,20 @@ async function status(args: readonly string[], env: HubEnv): Promise<number> {
   const parsed = parse(args, {});
   const target = parseTarget(parsed?.positionals[0]);
   if (parsed === null || parsed.positionals.length !== 1 || target === null) {
-    env.out(USAGE);
-    return 2;
+    throw usageError(USAGE);
   }
   const session = signedIn(env);
-  if (session === null) return 1;
-  const service = knownService(env, session.login);
-  if (service === null) return 1;
-  const resolved = await resolveTarget(env, session.hub, target);
+  const service = knownService(session.login);
+  const resolved = await resolveTarget(session.hub, target, env.out);
   const { org, repo } = resolved;
   const token = await session.hub.issue(resolved, service);
   const state = await session.hub.migration(resolved, token, service).status();
+  env.emit?.({
+    org,
+    repo,
+    state: state?.state ?? null,
+    at: state === null ? null : new Date(state.at).toISOString(),
+  });
   env.out(
     state === null
       ? `${org}/${repo}: no migration`
@@ -857,15 +1142,20 @@ async function rollback(args: readonly string[], env: HubEnv): Promise<number> {
   const parsed = parse(args, { yes: { type: 'boolean' } });
   const target = parseTarget(parsed?.positionals[0]);
   if (parsed === null || parsed.positionals.length !== 1 || target === null) {
-    env.out(USAGE);
-    return 2;
+    throw usageError(USAGE);
   }
   const session = signedIn(env);
-  if (session === null) return 1;
-  const service = knownService(env, session.login);
-  if (service === null) return 1;
-  const resolved = await resolveTarget(env, session.hub, target);
+  const service = knownService(session.login);
+  const resolved = await resolveTarget(session.hub, target, env.out);
   const { org, repo } = resolved;
+  if (parsed.values.yes !== true && env.emit !== undefined) {
+    // JSON mode never prompts.
+    throw new CliError(
+      'confirmation_required',
+      `rollback withdraws ${org}/${repo} from ${session.login.url}; pass --yes to confirm`,
+      { stream: 'stderr' }
+    );
+  }
   if (parsed.values.yes !== true) {
     const question = `Withdraw ${org}/${repo} from ${session.login.url}? The keyless source stays as it is. [y/N] `;
     let answer: string;
@@ -876,13 +1166,15 @@ async function rollback(args: readonly string[], env: HubEnv): Promise<number> {
       answer = await env.ask(question);
     }
     if (!['y', 'yes'].includes(answer.trim().toLowerCase())) {
-      env.err('rollback cancelled');
-      return 1;
+      throw new CliError('cancelled', 'rollback cancelled', {
+        stream: 'stderr',
+      });
     }
   }
   const token = await session.hub.issue(resolved, service);
   await session.hub.migration(resolved, token, service).rollback();
   forgetConsent(env, session.hub.url, resolved.tenant, repo);
+  env.emit?.({ org, repo, url: session.login.url, withdrawn: true });
   env.out(
     `withdrew ${org}/${repo} from ${session.login.url}; the keyless source is the only copy again`
   );

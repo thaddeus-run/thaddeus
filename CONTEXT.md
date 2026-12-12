@@ -107,6 +107,16 @@ change journal entry that produced it, used for review, execution and
 integration. _Avoid_: Commit, before the record is proposed for landing;
 autosave, which is unnamed.
 
+**Proposal**: A checkpoint offered for landing on the view its workspace's base
+came from. It fixes one candidate, and its id is the landing attempt, so landing
+it again lands nothing twice. _Avoid_: Pull request or merge request, which
+suggest a branch that follows new commits.
+
+**Stale base**: A workspace whose base is no longer the head of its view, so
+nothing it proposes can land. The change is made again in a workspace on the
+newest version. _Avoid_: Stale write, which is about one path or the workspace's
+own sequence.
+
 **Revision**: The exact content of every path in a workspace at one point,
 identified by that content alone. _Avoid_: Snapshot, commit, version.
 
@@ -205,6 +215,11 @@ Anonymous user, guest.
 **Agent session**: A credential a member issues to an agent key it runs, cut
 from the member's own grants. Revoking the member revokes it. _Avoid_:
 Delegation, which names the shipped signed grant for uploads.
+
+**Agent credential file**: The one file an agent is given: its own key, the
+agent session a member opened for it, and where the service is. A renewal
+replaces the session in the same file and keeps the key. _Avoid_: API key or
+token, which suggest a bearer secret.
 
 **Service record**: A record the trusted service signs about what it did and for
 whom, such as a history advancement. It names who asked but is never that

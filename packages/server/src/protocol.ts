@@ -50,6 +50,7 @@ export {
   encodeRelease,
   encodeReviewRecord,
 } from './dto';
+export { defaultErrorCode, SERVER_ERROR_CODES, withErrorCode } from './errors';
 export {
   PROTOCOL_HEADER,
   PROTOCOL_VERSION,

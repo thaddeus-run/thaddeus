@@ -84,6 +84,7 @@ import {
   encodeRelease,
   encodeReviewRecord,
 } from './dto';
+import { withErrorCode } from './errors';
 import {
   inputLimitBody,
   InputLimitError,
@@ -101,7 +102,12 @@ import {
   paginationErrorBody,
   parsePagination,
 } from './pagination';
-import { QuotaAccounting, type QuotaConfig, QuotaError } from './quotas';
+import {
+  QUOTA_OF_CODE,
+  QuotaAccounting,
+  type QuotaConfig,
+  QuotaError,
+} from './quotas';
 import {
   DEFAULT_REPO_POLICY,
   normalizeRepoPolicy,
@@ -367,6 +373,20 @@ function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
   const right = [...b].sort();
   return left.every((value, index) => value === right[index]);
 }
+
+/**
+ * Why a land was blocked, sent as `code` beside `landed: false`: `conflict`
+ * (the default conflict policy), `vetoed` (a standing veto), `delegation_denied`
+ * (a delegate's scope, budget or hourly window), `policy_denied` (the repo's
+ * land policy, a reputation floor or a custom server policy), or
+ * `nothing_to_land` (no incoming operations).
+ */
+export type LandRefusalCode =
+  | 'conflict'
+  | 'vetoed'
+  | 'delegation_denied'
+  | 'policy_denied'
+  | 'nothing_to_land';
 
 // Compose LandPolicies: allow only if every policy allows; the first rejection
 // (with its reason) wins. Each policy is awaited since policies may be async.
@@ -1164,8 +1184,11 @@ export function createServer(config: ServerConfig): Server {
     }
   }
 
+  // Every JSON answer goes through here. An error body (status 400 and up,
+  // with an `error` message) that names no `code` gets the default code for
+  // its status, so every refusal carries a stable code (see errors.ts).
   const json = (status: number, body: unknown): Response =>
-    new Response(JSON.stringify(body), {
+    new Response(JSON.stringify(withErrorCode(status, body)), {
       status,
       headers: { 'content-type': 'application/json' },
     });
@@ -1566,7 +1589,10 @@ export function createServer(config: ServerConfig): Server {
       return decoded;
     }
     if (decoded.owner !== signer) {
-      return json(403, { error: 'head signer is not the repository owner' });
+      return json(403, {
+        error: 'head signer is not the repository owner',
+        code: 'wrong_owner',
+      });
     }
     if (
       decoded.repo !== name ||
@@ -1585,7 +1611,10 @@ export function createServer(config: ServerConfig): Server {
     // (TOCTOU). The second request sees the meta written by the first → 409.
     return withRepoLock(name, async () => {
       if ((await readMeta(name)) !== undefined) {
-        return json(409, { error: `repo ${name} already exists` });
+        return json(409, {
+          error: `repo ${name} already exists`,
+          code: 'exists',
+        });
       }
       const finishCatalogMutation = beginRevision(catalogRevision);
       try {
@@ -1673,6 +1702,7 @@ export function createServer(config: ServerConfig): Server {
     if (current === undefined || current.id !== objectId) {
       return json(409, {
         error: 'local ciphertext is stale; pull and retry',
+        code: 'stale',
       });
     }
     return undefined;
@@ -1699,7 +1729,7 @@ export function createServer(config: ServerConfig): Server {
       return json(404, { error: `no repo ${name}` });
     }
     if (signer !== meta.owner) {
-      return json(403, { error: 'not the repo owner' });
+      return json(403, { error: 'not the repo owner', code: 'not_owner' });
     }
     const parsed = safeParseJson(body);
     if (parsed === undefined || parsed === null || typeof parsed !== 'object') {
@@ -1720,7 +1750,10 @@ export function createServer(config: ServerConfig): Server {
       return json(400, { error: 'malformed reveal capability' });
     }
     if (capability.granted_by !== signer) {
-      return json(403, { error: 'reveal was not granted by the repo owner' });
+      return json(403, {
+        error: 'reveal was not granted by the repo owner',
+        code: 'not_owner',
+      });
     }
     let validSignature = false;
     try {
@@ -1797,7 +1830,7 @@ export function createServer(config: ServerConfig): Server {
       return json(404, { error: `no repo ${name}` });
     }
     if (signer !== meta.owner) {
-      return json(403, { error: 'not the repo owner' });
+      return json(403, { error: 'not the repo owner', code: 'not_owner' });
     }
     const parsed = safeParseJson(body);
     if (parsed === undefined || parsed === null || typeof parsed !== 'object') {
@@ -1886,7 +1919,7 @@ export function createServer(config: ServerConfig): Server {
     }
     if (signer !== meta.owner) {
       if (!continuation) {
-        return json(403, { error: 'not the repo owner' });
+        return json(403, { error: 'not the repo owner', code: 'not_owner' });
       }
       // Let the registry reject the signer-bound token using the stable cursor
       // contract without exposing which owner or repository minted it.
@@ -1970,7 +2003,7 @@ export function createServer(config: ServerConfig): Server {
         return json(404, { error: `no repo ${name}` });
       }
       if (signer !== meta.owner) {
-        return json(403, { error: 'not the repo owner' });
+        return json(403, { error: 'not the repo owner', code: 'not_owner' });
       }
       return quotaMutation(name, meta.owner, false, async () => {
         const clock = repoRevisionClock(name);
@@ -2055,7 +2088,10 @@ export function createServer(config: ServerConfig): Server {
     const head = repo.headRecords.current(view);
     if (head === undefined) {
       return unsignedView(repo, view)
-        ? json(428, { error: `view ${view} requires owner head bootstrap` })
+        ? json(428, {
+            error: `view ${view} requires owner head bootstrap`,
+            code: 'bootstrap_required',
+          })
         : json(404, { error: `no view ${view}` });
     }
     return paged({
@@ -2253,6 +2289,7 @@ export function createServer(config: ServerConfig): Server {
       if ((await backend.get(key)) !== undefined) {
         return json(409, {
           error: `release tag ${release.tag} already exists`,
+          code: 'exists',
         });
       }
       const repo = await getRepo(name);
@@ -2264,6 +2301,7 @@ export function createServer(config: ServerConfig): Server {
         return unsignedView(repo, release.view)
           ? json(428, {
               error: `view ${release.view} requires owner head bootstrap`,
+              code: 'bootstrap_required',
             })
           : json(404, { error: `no branch ${release.view}` });
       }
@@ -2275,6 +2313,7 @@ export function createServer(config: ServerConfig): Server {
       ) {
         return json(409, {
           error: `view ${release.view} changed; refresh and retry release`,
+          code: 'stale',
         });
       }
 
@@ -2392,7 +2431,7 @@ export function createServer(config: ServerConfig): Server {
       return json(404, { error: `no repo ${name}` });
     }
     if (signer !== meta.owner) {
-      return json(403, { error: 'not the repo owner' });
+      return json(403, { error: 'not the repo owner', code: 'not_owner' });
     }
     return withRepoLock(name, async () => {
       const lockedMeta = await readMeta(name);
@@ -2400,7 +2439,10 @@ export function createServer(config: ServerConfig): Server {
         return json(404, { error: `no repo ${name}` });
       }
       if (lockedMeta.owner !== meta.owner) {
-        return json(409, { error: 'repo changed; retry policy set' });
+        return json(409, {
+          error: 'repo changed; retry policy set',
+          code: 'stale',
+        });
       }
       return withRepoRevision(name, async () => {
         await metaBackend(name).put('meta/policy', encodeRecord(next));
@@ -2443,6 +2485,7 @@ export function createServer(config: ServerConfig): Server {
       if (signer !== meta.owner || decoded.owner !== meta.owner) {
         return json(403, {
           error: 'shared view creation requires the repo owner',
+          code: 'owner_signature_required',
         });
       }
       const repo = await getRepo(name);
@@ -2453,7 +2496,10 @@ export function createServer(config: ServerConfig): Server {
         repo.headRecords.current(view) !== undefined ||
         repo.log.hasView(view)
       ) {
-        return json(409, { error: `view ${view} already exists` });
+        return json(409, {
+          error: `view ${view} already exists`,
+          code: 'exists',
+        });
       }
       if (
         decoded.repo !== name ||
@@ -2507,12 +2553,18 @@ export function createServer(config: ServerConfig): Server {
       const meta = await readMeta(name);
       if (meta === undefined) return json(404, { error: `no repo ${name}` });
       if (signer !== meta.owner || decoded.owner !== meta.owner) {
-        return json(403, { error: 'head bootstrap requires the repo owner' });
+        return json(403, {
+          error: 'head bootstrap requires the repo owner',
+          code: 'owner_signature_required',
+        });
       }
       const repo = await getRepo(name);
       if (repo === undefined) return json(404, { error: `no repo ${name}` });
       if (repo.headRecords.current(decoded.view) !== undefined) {
-        return json(409, { error: `view ${decoded.view} is already signed` });
+        return json(409, {
+          error: `view ${decoded.view} is already signed`,
+          code: 'exists',
+        });
       }
       if (!repo.log.hasView(decoded.view)) {
         return json(404, { error: `no legacy view ${decoded.view}` });
@@ -2553,7 +2605,10 @@ export function createServer(config: ServerConfig): Server {
     const head = repo.headRecords.current(view);
     if (head === undefined) {
       return unsignedView(repo, view)
-        ? json(428, { error: `view ${view} requires owner head bootstrap` })
+        ? json(428, {
+            error: `view ${view} requires owner head bootstrap`,
+            code: 'bootstrap_required',
+          })
         : json(404, { error: `no view ${view}` });
     }
     if (buildRevision % 2 !== 0 || revisionNow() !== buildRevision) {
@@ -2744,7 +2799,7 @@ export function createServer(config: ServerConfig): Server {
     if (signer instanceof Response) return signer;
     const parsed = safeParseJson(body);
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
-      return json(400, { error: 'malformed_review' });
+      return json(400, { error: 'malformed_review', code: 'malformed_review' });
     const data = parsed as Record<string, unknown>;
     const field =
       action === 'reviewers'
@@ -2755,7 +2810,10 @@ export function createServer(config: ServerConfig): Server {
             ? 'withdrawal'
             : 'veto';
     if (Object.keys(data).some((key) => key !== field))
-      return json(400, { error: 'unexpected_review_payload' });
+      return json(400, {
+        error: 'unexpected_review_payload',
+        code: 'unexpected_review_payload',
+      });
     let record:
       | ReviewerCapability
       | ReviewRevocation
@@ -2769,7 +2827,10 @@ export function createServer(config: ServerConfig): Server {
           data.veto.length === 0 ||
           data.veto.some((v) => typeof v !== 'string')
         )
-          return json(400, { error: 'malformed_review' });
+          return json(400, {
+            error: 'malformed_review',
+            code: 'malformed_review',
+          });
         vetoes = decodeBundle({
           ops: [],
           objects: [],
@@ -2778,7 +2839,10 @@ export function createServer(config: ServerConfig): Server {
         }).veto;
       } else {
         if (typeof data[field] !== 'string')
-          return json(400, { error: 'malformed_review' });
+          return json(400, {
+            error: 'malformed_review',
+            code: 'malformed_review',
+          });
         record = validateDecoded(
           decodeReviewRecord<
             ReviewerCapability | ReviewRevocation | VetoWithdrawal
@@ -2789,26 +2853,32 @@ export function createServer(config: ServerConfig): Server {
           typeof record !== 'object' ||
           Array.isArray(record)
         )
-          return json(400, { error: 'malformed_review' });
+          return json(400, {
+            error: 'malformed_review',
+            code: 'malformed_review',
+          });
       }
     } catch (error) {
       if (error instanceof InputLimitError) return inputLimitResponse(error);
-      return json(400, { error: 'malformed_review' });
+      return json(400, { error: 'malformed_review', code: 'malformed_review' });
     }
     return withRepoLock(name, async () => {
       const meta = await readMeta(name);
       if (meta === undefined)
-        return json(404, { error: 'repository_not_found' });
+        return json(404, {
+          error: 'repository_not_found',
+          code: 'repository_not_found',
+        });
       if (
         (action === 'reviewers' || action === 'reviewer-revocations') &&
         signer !== meta.owner
       )
-        return json(403, { error: 'not the repo owner' });
+        return json(403, { error: 'not the repo owner', code: 'not_owner' });
       if (
         record !== undefined &&
         ('actor' in record ? record.actor : record.issuer) !== signer
       )
-        return json(403, { error: 'signer_mismatch' });
+        return json(403, { error: 'signer_mismatch', code: 'signer_mismatch' });
       return quotaMutation(name, meta.owner, false, () =>
         withRepoRevision(name, async () => {
           const log = await reviewFor(name, meta.owner);
@@ -2829,13 +2899,16 @@ export function createServer(config: ServerConfig): Server {
             }
             const repo = await getRepo(name);
             if (repo === undefined)
-              return json(404, { error: 'repository_not_found' });
+              return json(404, {
+                error: 'repository_not_found',
+                code: 'repository_not_found',
+              });
             return json(200, await ingestVetoes(name, repo, vetoes, signer));
           } catch (error) {
             // Expected authorization failures must not become storage failures
             // or evict caches. Storage exceptions still abort the quota journal.
             if (error instanceof ReviewError)
-              return json(403, { error: error.code });
+              return json(403, { error: error.code, code: error.code });
             throw error;
           }
         })
@@ -2850,9 +2923,17 @@ export function createServer(config: ServerConfig): Server {
     url: URL
   ): Promise<Response> {
     const meta = await readMeta(name);
-    if (meta === undefined) return json(404, { error: 'repository_not_found' });
+    if (meta === undefined)
+      return json(404, {
+        error: 'repository_not_found',
+        code: 'repository_not_found',
+      });
     const repo = await getRepo(name);
-    if (repo === undefined) return json(404, { error: 'repository_not_found' });
+    if (repo === undefined)
+      return json(404, {
+        error: 'repository_not_found',
+        code: 'repository_not_found',
+      });
     return paged({
       url,
       binding: `${action}:${name}`,
@@ -3289,7 +3370,10 @@ export function createServer(config: ServerConfig): Server {
       // was validly authored and uploaded by a delegate.
       const reg = await registryFor(name);
       if (signer !== meta.owner || decoded.owner !== meta.owner) {
-        return json(403, { error: 'shared landing requires the repo owner' });
+        return json(403, {
+          error: 'shared landing requires the repo owner',
+          code: 'owner_signature_required',
+        });
       }
       const repo = await getRepo(name);
       if (repo === undefined) {
@@ -3310,6 +3394,7 @@ export function createServer(config: ServerConfig): Server {
       if (fromHeads.some((h) => !known.has(h))) {
         return json(400, {
           error: 'fromHeads references an op the server has not ingested',
+          code: 'unknown_heads',
         });
       }
       // Capture the target frontier BEFORE land re-points the view; the
@@ -3321,7 +3406,10 @@ export function createServer(config: ServerConfig): Server {
       const current = history.at(-1);
       if (current === undefined) {
         return unsignedView(repo, target)
-          ? json(428, { error: `view ${target} requires owner head bootstrap` })
+          ? json(428, {
+              error: `view ${target} requires owner head bootstrap`,
+              code: 'bootstrap_required',
+            })
           : json(404, { error: `no view ${target}` });
       }
       if (decoded.repo !== name || decoded.view !== target) {
@@ -3397,17 +3485,39 @@ export function createServer(config: ServerConfig): Server {
       } catch (err) {
         return policyReadFailure(err);
       }
+      // Each gate is tagged with the code a blocked land reports, so a
+      // caller can tell a conflict from a veto from a policy rule. The first
+      // gate that refuses sets it (`all` stops there).
+      const refusal: { code?: LandRefusalCode } = {};
+      const tagged =
+        (code: LandRefusalCode, gate: LandPolicy): LandPolicy =>
+        async (p) => {
+          const decision = await gate(p);
+          if (!decision.allow) refusal.code ??= code;
+          return decision;
+        };
       const gates: LandPolicy[] = [
-        policy,
-        ...repoPolicyGates(repoPolicy, provLog),
-        delegationPolicy(reg, (a) => a === meta.owner),
-        blockOnVeto(
-          {
-            forOp: (id) => [...vetoLog.forOp(id), ...currentVetoes.forOp(id)],
-            status: (v) => (verifyVeto(v) ? 'verified' : 'unverified'),
-          },
-          reviewLog.reviewers(),
-          (v, op) => reviewLog.status(v, op) === 'active'
+        tagged(
+          config.policy === undefined ? 'conflict' : 'policy_denied',
+          policy
+        ),
+        ...repoPolicyGates(repoPolicy, provLog).map((gate) =>
+          tagged('policy_denied', gate)
+        ),
+        tagged(
+          'delegation_denied',
+          delegationPolicy(reg, (a) => a === meta.owner)
+        ),
+        tagged(
+          'vetoed',
+          blockOnVeto(
+            {
+              forOp: (id) => [...vetoLog.forOp(id), ...currentVetoes.forOp(id)],
+              status: (v) => (verifyVeto(v) ? 'verified' : 'unverified'),
+            },
+            reviewLog.reviewers(),
+            (v, op) => reviewLog.status(v, op) === 'active'
+          )
         ),
       ];
       // When configured with a reputation floor, add a durable tier gate: every
@@ -3416,10 +3526,13 @@ export function createServer(config: ServerConfig): Server {
       // Loaded lazily, and only when the floor has an actual trust source.
       if (config.minMerges !== undefined && trustedReputationHosts.size > 0) {
         gates.push(
-          requireReputationTier(
-            await reputationLog(),
-            config.minMerges,
-            trustedReputationHosts
+          tagged(
+            'policy_denied',
+            requireReputationTier(
+              await reputationLog(),
+              config.minMerges,
+              trustedReputationHosts
+            )
           )
         );
       }
@@ -3525,10 +3638,13 @@ export function createServer(config: ServerConfig): Server {
           attestationSummary.issued = prepared.contributions.length;
           recordAttestationSummary(attestationSummary);
         }
+        // A blocked land is an answer, not an error (200, landed: false);
+        // `code` says why. No gate refusing means nothing was new to land.
         return json(200, {
           ...result,
           ...(result.landed ? { head: encodeHeadRecord(decoded) } : {}),
           ...(result.landed ? { attestations: attestationSummary } : {}),
+          ...(result.landed ? {} : { code: refusal.code ?? 'nothing_to_land' }),
         });
       });
     });
@@ -3556,7 +3672,7 @@ export function createServer(config: ServerConfig): Server {
       return json(404, { error: `no repo ${name}` });
     }
     if (signer !== meta.owner) {
-      return json(403, { error: 'not the repo owner' });
+      return json(403, { error: 'not the repo owner', code: 'not_owner' });
     }
     const parsed = safeParseJson(body);
     if (parsed === undefined || parsed === null || typeof parsed !== 'object') {
@@ -3574,7 +3690,10 @@ export function createServer(config: ServerConfig): Server {
       return json(400, { error: 'malformed delegation' });
     }
     if (d.operator !== meta.owner) {
-      return json(403, { error: 'delegation operator is not the repo owner' });
+      return json(403, {
+        error: 'delegation operator is not the repo owner',
+        code: 'not_owner',
+      });
     }
     if (!verifyDelegation(d)) {
       return json(400, { error: 'invalid delegation signature' });
@@ -3589,6 +3708,7 @@ export function createServer(config: ServerConfig): Server {
         return json(409, {
           error:
             'agent is revoked; revocation is terminal — grant a fresh identity',
+          code: 'revoked',
         });
       }
       // register() can throw on a malformed delegation; map it to a 400 rather
@@ -3631,7 +3751,7 @@ export function createServer(config: ServerConfig): Server {
       return json(404, { error: `no repo ${name}` });
     }
     if (signer !== meta.owner) {
-      return json(403, { error: 'not the repo owner' });
+      return json(403, { error: 'not the repo owner', code: 'not_owner' });
     }
     const parsed = safeParseJson(body);
     if (parsed === undefined || parsed === null || typeof parsed !== 'object') {
@@ -4199,8 +4319,15 @@ export function createServer(config: ServerConfig): Server {
                 : error.code === 'quota_batch_too_large'
                   ? 413
                   : 403;
+      const quota = QUOTA_OF_CODE[error.code];
       return new Response(
-        JSON.stringify({ error: error.code, code: error.code }),
+        JSON.stringify({
+          error: error.code,
+          code: error.code,
+          ...(quota === undefined
+            ? {}
+            : { quota, limit: quotas.limits[quota] }),
+        }),
         {
           status,
           headers: {

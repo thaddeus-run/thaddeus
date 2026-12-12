@@ -3,6 +3,7 @@ import {
   assertPath,
   assertPattern,
   AuthorityError,
+  MAX_EVIDENCE,
   type Proof,
   type Scope,
   SCOPES,
@@ -52,6 +53,10 @@ export const OPS = [
   'query',
   'members',
   'share',
+  'checkpoint',
+  'checkpoints',
+  'propose',
+  'land',
 ] as const;
 export type WorkspaceOp = (typeof OPS)[number];
 
@@ -66,6 +71,10 @@ export const WORKSPACE_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
   'query',
   'members',
   'share',
+  'checkpoint',
+  'checkpoints',
+  'propose',
+  'land',
 ]);
 
 /** The calls that store something, which a host at a storage limit refuses. */
@@ -74,6 +83,9 @@ export const STORING_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
   'write',
   'patch',
   'share',
+  'checkpoint',
+  'propose',
+  'land',
 ]);
 
 // The scope each call's action carries. `session` names its own; `patch`
@@ -90,7 +102,16 @@ const OP_SCOPE: Readonly<Record<Exclude<WorkspaceOp, 'session'>, Scope>> = {
   query: 'read',
   members: 'read',
   share: 'edit',
+  checkpoint: 'edit',
+  checkpoints: 'read',
+  propose: 'edit',
+  land: 'integrate',
 };
+
+/** The scope the action of `op` carries: what a credential must hold for it. */
+export function scopeOf(op: Exclude<WorkspaceOp, 'session'>): Scope {
+  return OP_SCOPE[op];
+}
 
 /**
  * The patterns a caller signs for on a call that names no file: the paths
@@ -252,6 +273,41 @@ export interface ShareInput extends Covered {
   readonly members: readonly WorkspaceMember[];
 }
 
+/**
+ * Binds the workspace's content as it stands to a name. With `expect`, the
+ * workspace must be at that sequence, so a caller checkpoints exactly what
+ * it last saw.
+ */
+export interface CheckpointInput extends Covered {
+  readonly name: string;
+  readonly retry: string;
+  readonly expect?: ExpectSeq;
+}
+
+export interface CheckpointsInput extends Covered {
+  // The `seq` of the last checkpoint of the page before.
+  readonly after?: number;
+  readonly limit?: number;
+}
+
+/** A checkpoint by its name, or by its number in the workspace. */
+export type CheckpointRef = string | number;
+
+/** Offers a checkpoint for landing on the view the workspace's base is from. */
+export interface ProposeInput extends Covered {
+  readonly checkpoint: CheckpointRef;
+}
+
+/**
+ * Lands a proposed checkpoint on its view. `evidence` names approvals and
+ * check results recorded for the proposal's candidate, for a view whose
+ * landing rule asks for them.
+ */
+export interface LandInput extends Covered {
+  readonly checkpoint: CheckpointRef;
+  readonly evidence?: readonly string[];
+}
+
 /** A workspace as a listing names it. */
 export interface WorkspaceInfo {
   readonly id: string;
@@ -395,6 +451,74 @@ export interface MembersResult {
   readonly version: number;
   readonly owner: WorkspaceInfo['owner'];
   readonly members: readonly WorkspaceMember[];
+}
+
+/** A proposal as a checkpoint listing names it. */
+export interface ProposalInfo {
+  // The landing attempt a landing of it names.
+  readonly id: string;
+  readonly view: string;
+  // The view's head record the candidate was built on, and its version.
+  readonly base: { readonly version: number; readonly head: string };
+  readonly revision: string;
+  // How many paths it changes against the base.
+  readonly changed: number;
+  readonly proposedAt: number;
+  readonly proposedBy: { readonly subject: string; readonly kind: string };
+}
+
+/** A checkpoint as the checkpoint calls answer it. */
+export interface CheckpointInfo {
+  readonly seq: number;
+  readonly id: string;
+  readonly name: string;
+  // The journal entry whose content it binds.
+  readonly journal: { readonly seq: number; readonly entry: string | null };
+  readonly base: WorkspaceBase;
+  readonly revision: string;
+  // How many paths differ from the base, whatever the caller may read.
+  readonly changed: number;
+  readonly createdAt: number;
+  readonly createdBy: { readonly subject: string; readonly kind: string };
+  // Null until someone proposes it.
+  readonly proposal: ProposalInfo | null;
+}
+
+export interface CheckpointResult extends CheckpointInfo {
+  // The paths that differ from the base that the caller may read, sorted,
+  // at most PAGE_ENTRIES of them; `hidden` counts the ones left out because
+  // the caller may not read them, `more` whether others are past the bound.
+  readonly changes: readonly PathChange[];
+  readonly hidden: number;
+  readonly more: boolean;
+  // True when this answer comes from a checkpoint an earlier send created.
+  readonly retried: boolean;
+}
+
+export interface CheckpointsResult {
+  readonly checkpoints: readonly CheckpointInfo[];
+  // The `seq` to pass as `after` for the next page, null on the last.
+  readonly next: number | null;
+}
+
+export interface ProposeResult {
+  readonly checkpoint: CheckpointInfo;
+  readonly proposal: ProposalInfo;
+  // The view's head when the proposal was checked: its base, or the call
+  // was refused as `stale_base`.
+  readonly head: { readonly version: number; readonly id: string };
+}
+
+export interface LandResult {
+  readonly view: string;
+  // The version the landing wrote, its head record and revision.
+  readonly version: number;
+  readonly head: string;
+  readonly revision: string;
+  readonly previous: string | null;
+  // The landing attempt, which is the proposal's id.
+  readonly attempt: string;
+  readonly checkpoint: { readonly seq: number; readonly name: string };
 }
 
 /** What a credential may do right now, as `session` answers. */
@@ -838,6 +962,65 @@ export function parseShare(value: unknown): ShareInput {
   };
 }
 
+export function parseCheckpoint(value: unknown): CheckpointInput {
+  const input = object('the request', value);
+  const expect = expectSeq(input.expect);
+  return {
+    name: label('name', input.name),
+    retry: label('retry', input.retry),
+    ...(expect === undefined ? {} : { expect }),
+    ...covered(input),
+  };
+}
+
+export function parseCheckpoints(value: unknown): CheckpointsInput {
+  const input = object('the request', value);
+  return {
+    ...(input.after === undefined
+      ? {}
+      : { after: whole('after', input.after) }),
+    ...(input.limit === undefined
+      ? {}
+      : { limit: count('limit', input.limit, PAGE_WORKSPACES) }),
+    ...covered(input),
+  };
+}
+
+// A checkpoint by name, or by its number counted from 1.
+function checkpointRef(value: unknown): CheckpointRef {
+  if (typeof value === 'number') return count('checkpoint', value, 2 ** 53 - 1);
+  return label('checkpoint', value);
+}
+
+export function parsePropose(value: unknown): ProposeInput {
+  const input = object('the request', value);
+  return { checkpoint: checkpointRef(input.checkpoint), ...covered(input) };
+}
+
+export function parseLand(value: unknown): LandInput {
+  const input = object('the request', value);
+  let evidence: string[] | undefined;
+  if (input.evidence !== undefined) {
+    if (
+      !Array.isArray(input.evidence) ||
+      input.evidence.length > MAX_EVIDENCE
+    ) {
+      malformed(`evidence must list at most ${MAX_EVIDENCE} record ids`);
+    }
+    evidence = input.evidence.map((id: unknown) => {
+      if (typeof id !== 'string' || !CONTENT_ID.test(id)) {
+        malformed('evidence lists record ids');
+      }
+      return id;
+    });
+  }
+  return {
+    checkpoint: checkpointRef(input.checkpoint),
+    ...(evidence === undefined ? {} : { evidence }),
+    ...covered(input),
+  };
+}
+
 /** The parsed input of `op`, or a `malformed` refusal. */
 export function parseInput(op: WorkspaceOp, value: unknown): unknown {
   switch (op) {
@@ -864,6 +1047,14 @@ export function parseInput(op: WorkspaceOp, value: unknown): unknown {
       return parseQuery(value);
     case 'share':
       return parseShare(value);
+    case 'checkpoint':
+      return parseCheckpoint(value);
+    case 'checkpoints':
+      return parseCheckpoints(value);
+    case 'propose':
+      return parsePropose(value);
+    case 'land':
+      return parseLand(value);
   }
 }
 

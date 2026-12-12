@@ -9,6 +9,7 @@ import {
 import { dirname, join } from 'node:path';
 
 import type { ReleaseChannel } from './config';
+import { CliError } from './json';
 
 // The GitHub repository whose releases carry the CLI binaries, as in install.sh.
 const REPO = 'thaddeus-run/thaddeus';
@@ -23,6 +24,20 @@ export interface UpdateDeps {
   arch: string;
   version: string;
   out: (line: string) => void;
+  // Receives the outcome as data, for `update --json`.
+  onResult?: (result: UpdateResult) => void;
+}
+
+/** What `thaddeus update` found and did, as `update --json` prints it. */
+export interface UpdateResult {
+  readonly channel: ReleaseChannel;
+  // Tags such as v0.1.14-alpha.
+  readonly installed: string;
+  readonly newest: string;
+  // up_to_date: nothing newer; available: --check found another build;
+  // updated: the other build replaced this one.
+  readonly action: 'up_to_date' | 'available' | 'updated';
+  readonly warnings: readonly string[];
 }
 
 /** How this CLI was installed, which decides whether it can replace itself. */
@@ -179,31 +194,44 @@ export async function runUpdate(
   const { out } = deps;
   const current = `v${deps.version}`;
   const tag = await latestTag(deps, opts.channel);
+  const warnings: string[] = [];
+  const report = (action: UpdateResult['action']): number => {
+    deps.onResult?.({
+      channel: opts.channel,
+      installed: current,
+      newest: tag,
+      action,
+      warnings,
+    });
+    return 0;
+  };
   out(`channel ${opts.channel}: installed ${current}, newest ${tag}`);
   if (tag === current) {
     out('already up to date');
-    return 0;
+    return report('up_to_date');
   }
   if (opts.check) {
     out(`run 'thaddeus update' to install ${tag}`);
-    return 0;
+    return report('available');
   }
 
   const execPath = realpathSync(deps.execPath);
   const kind = installKind(execPath);
   if (kind === 'npm') {
     const distTag = opts.channel === 'nightly' ? 'nightly' : 'latest';
-    out('this thaddeus was installed with npm; update it with:');
-    out(
-      `  npm install -g @thaddeus.run/cli@${distTag} @thaddeus.run/lazythad@${distTag}`
+    const command = `npm install -g @thaddeus.run/cli@${distTag} @thaddeus.run/lazythad@${distTag}`;
+    throw new CliError(
+      'not_updatable',
+      ['this thaddeus was installed with npm; update it with:', `  ${command}`],
+      { details: { install: 'npm', command } }
     );
-    return 1;
   }
   if (kind === 'source') {
-    out(
-      `this thaddeus runs from source (${execPath}), not an installed binary; nothing was replaced`
+    throw new CliError(
+      'not_updatable',
+      `this thaddeus runs from source (${execPath}), not an installed binary; nothing was replaced`,
+      { details: { install: 'source' } }
     );
-    return 1;
   }
   const target = assetTarget(deps.platform, deps.arch);
   if (target === null) {
@@ -241,6 +269,7 @@ export async function runUpdate(
     const res = await get(deps, `${base}/${asset}`);
     if (res === null) {
       if (tool === 'thaddeus') throw new Error(`${tag} has no ${asset}`);
+      warnings.push(`${tag} has no ${asset}; lazythad was left as it is`);
       out(`${tag} has no ${asset}; lazythad was left as it is`);
       continue;
     }
@@ -260,5 +289,5 @@ export async function runUpdate(
     for (const dest of dests) replaceFile(dest, bytes, target.ext === '.exe');
   }
   out(`updated ${current} → ${tag}`);
-  return 0;
+  return report('updated');
 }

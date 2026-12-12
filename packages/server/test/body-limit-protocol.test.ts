@@ -90,6 +90,7 @@ describe('request body limits and wire protocol version', () => {
     expect(over.status).toBe(413);
     expect(await over.json()).toEqual({
       error: 'request body too large',
+      code: 'too_large',
       maxBytes: 4,
     });
     expect(counts).toEqual({ pulls: 0, cancels: 1 });
@@ -118,6 +119,7 @@ describe('request body limits and wire protocol version', () => {
       expect(res.status).toBe(400);
       expect(await res.json()).toEqual({
         error: 'invalid content-length header',
+        code: 'malformed',
       });
     }
     expect(counts).toEqual({ pulls: 0, cancels: 1 + invalid.length });
@@ -262,7 +264,10 @@ describe('request body limits and wire protocol version', () => {
       })
     );
     expect(malformed.status).toBe(400);
-    expect(await malformed.json()).toEqual({ error: 'malformed path' });
+    expect(await malformed.json()).toEqual({
+      error: 'malformed path',
+      code: 'malformed',
+    });
     expect(counts).toEqual({ pulls: 0, cancels: 2 });
 
     const broken = await server.fetch(
@@ -276,7 +281,10 @@ describe('request body limits and wire protocol version', () => {
       })
     );
     expect(broken.status).toBe(400);
-    expect(await broken.json()).toEqual({ error: 'invalid request body' });
+    expect(await broken.json()).toEqual({
+      error: 'invalid request body',
+      code: 'malformed',
+    });
     expect(await (await get(server, '/repos')).json()).toEqual({
       repos: [],
       owners: {},
@@ -347,11 +355,13 @@ describe('request body limits and wire protocol version', () => {
     expect(signedRes.headers.get(SERVER_VERSION_HEADER)).toBe(VERSION);
     const body = (await signedRes.json()) as {
       error: string;
+      code: string;
       serverProtocol: number;
       clientProtocol: string;
     };
     expect(body).toEqual({
       error: `protocol mismatch: this server speaks protocol 1 (thaddeus ${VERSION}) and the client sent 2. Install a thaddeus CLI that speaks protocol 1.`,
+      code: 'protocol_mismatch',
       serverProtocol: 1,
       clientProtocol: '2',
     });

@@ -344,5 +344,7 @@ only dismisses that modal overlay.
 - `bunx skills add thaddeus-run/thaddeus --skill thaddeus` installs the
   [Thaddeus skill](../skills/thaddeus/SKILL.md), which teaches your coding agent
   the CLI and ThadHub.
+- The [agent guide](agent-guide.md) sets an agent up to change a ThadHub
+  repository with no checkout, through `thaddeus mcp`.
 - [ARCHITECTURE.md](../ARCHITECTURE.md) for how the substrate fits together.
 - [CONTRIBUTING.md](../CONTRIBUTING.md) to build and hack on it.

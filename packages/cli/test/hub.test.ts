@@ -1,5 +1,7 @@
+import { decodeCredential } from '@thaddeus.run/authority';
 import { Client } from '@thaddeus.run/client';
 import { type Identity, ready } from '@thaddeus.run/identity';
+import { credentialKey, readCredential } from '@thaddeus.run/mcp';
 import {
   decodeConsent,
   EVIDENCE_PART_RECORDS,
@@ -523,5 +525,169 @@ describe('thaddeus hub status, rollback, and tenant IDs', () => {
     expect(rb.out[0]).toBe('acme is now acme-two');
     expect((await hub.status('acme-two', 'small'))?.state).toBe('rolled_back');
     expect(new Set(hub.named.map((n) => n.tenant))).toEqual(new Set([tenant]));
+  });
+});
+
+describe('thaddeus hub agent', () => {
+  // A hub with `me/small` moved into acme/small by the owner, whose linked
+  // machine then opens sessions for agents in it.
+  async function migrated(): Promise<FakeHub> {
+    const hub = await FakeHub.open();
+    await login(ownerHome, hub);
+    const moved = await cli(ownerHome, hub, [
+      'migrate',
+      KEYLESS,
+      'me/small',
+      '--to',
+      'acme/small',
+    ]);
+    expect(moved.code).toBe(0);
+    return hub;
+  }
+
+  test('writes one credential file, readable by its owner only, for a new agent key', async () => {
+    const hub = await migrated();
+    const out = join(ownerHome, 'agent-one.json');
+    const before = Date.now();
+    const result = await cli(ownerHome, hub, [
+      'agent',
+      'acme/small',
+      '--out',
+      'agent-one.json',
+      '--scope',
+      'read,edit,integrate',
+      '--paths',
+      'src/**,docs/**',
+      '--ttl',
+      '10m',
+      '--json',
+    ]);
+    expect(result.code).toBe(0);
+    expect(result.out).toHaveLength(1);
+    const printed = JSON.parse(result.out[0] ?? '') as Record<string, unknown>;
+    const credential = readCredential(out);
+    expect(printed).toEqual({
+      file: out,
+      did: credential.did,
+      org: 'acme',
+      repo: 'small',
+      scopes: ['read', 'edit', 'integrate'],
+      paths: ['src/**', 'docs/**'],
+      except: [],
+      principal: owner.did,
+      expiresAt: new Date(credential.expiresAt).toISOString(),
+    });
+    expect(statSync(out).mode & 0o777).toBe(0o600);
+    // The URL names the organization's handle, the signed tenant its ID.
+    expect(credential).toMatchObject({
+      url: `${HUB}/api/trusted/acme`,
+      tenant: hub.tenantOf('acme'),
+      repo: 'small',
+      principal: owner.did,
+    });
+    expect(credential.did).not.toBe(owner.did);
+    expect(credentialKey(credential).did).toBe(credential.did);
+    expect(credential.expiresAt).toBeGreaterThan(before + 9 * 60_000);
+    expect(credential.expiresAt).toBeLessThan(before + 11 * 60_000);
+    // The session is the agent's, cut from the owner's grants.
+    const claims = decodeCredential(credential.token, credential.service);
+    expect(claims).toMatchObject({
+      subject: credential.did,
+      principal: owner.did,
+      kind: 'agent',
+      tenant: hub.tenantOf('acme'),
+    });
+  });
+
+  test('an existing file is kept unless --force, and --renew opens a new session for the same key', async () => {
+    const hub = await migrated();
+    const out = join(ownerHome, 'agent-two.json');
+    expect(
+      (await cli(ownerHome, hub, ['agent', 'acme/small', '--out', out])).code
+    ).toBe(0);
+    const first = readCredential(out);
+    const again = await cli(ownerHome, hub, [
+      'agent',
+      'acme/small',
+      '--out',
+      out,
+      '--json',
+    ]);
+    expect(again.code).toBe(2);
+    expect(JSON.parse(again.out[0] ?? '')).toMatchObject({
+      error: { code: 'exists' },
+    });
+    expect(readCredential(out)).toEqual(first);
+
+    const renewed = await cli(ownerHome, hub, ['agent', '--renew', out]);
+    expect(renewed.code).toBe(0);
+    expect(renewed.out[0]).toBe(`wrote ${out}`);
+    const after = readCredential(out);
+    expect(after.token).not.toBe(first.token);
+    expect({ ...after, token: '', expiresAt: 0 }).toEqual({
+      ...first,
+      token: '',
+      expiresAt: 0,
+    });
+
+    const forced = await cli(ownerHome, hub, [
+      'agent',
+      'acme/small',
+      '--out',
+      out,
+      '--force',
+    ]);
+    expect(forced.code).toBe(0);
+    expect(readCredential(out).did).not.toBe(first.did);
+  });
+
+  test('a renewal after the organization was renamed asks under its new handle and writes it into the file', async () => {
+    const hub = await migrated();
+    const out = join(ownerHome, 'agent-renamed.json');
+    expect(
+      (await cli(ownerHome, hub, ['agent', 'acme/small', '--out', out])).code
+    ).toBe(0);
+    const first = readCredential(out);
+    hub.rename('acme', 'acme-two');
+    const from = hub.paths.length;
+    const renewed = await cli(ownerHome, hub, ['agent', '--renew', out]);
+    expect(renewed.code).toBe(0);
+    expect(renewed.out[0]).toBe('acme is now acme-two');
+    const after = readCredential(out);
+    expect(after.url).toBe(`${HUB}/api/trusted/acme-two`);
+    expect(after.tenant).toBe(first.tenant);
+    expect(after.token).not.toBe(first.token);
+    expect(
+      hub.paths.slice(from).filter((p) => p.startsWith('/api/trusted/'))
+    ).toEqual(['/api/trusted/acme/resolve', '/api/trusted/acme-two/issue']);
+  });
+
+  test('a scope, a ttl or a target it cannot take is a usage error, and no login stops it', async () => {
+    const hub = await migrated();
+    for (const argv of [
+      ['agent', 'acme/small', '--out', 'x.json', '--scope', 'admin'],
+      ['agent', 'acme/small', '--out', 'x.json', '--ttl', 'soon'],
+      ['agent', 'acme/small'],
+      ['agent', '--renew', 'x.json', '--scope', 'read'],
+    ]) {
+      const result = await cli(ownerHome, hub, [...argv, '--json']);
+      expect([argv.join(' '), result.code]).toEqual([argv.join(' '), 2]);
+      expect(JSON.parse(result.out[0] ?? '')).toMatchObject({
+        error: { code: 'usage' },
+      });
+    }
+    const stranger = await newHome('stranger');
+    const result = await cli(stranger, hub, [
+      'agent',
+      'acme/small',
+      '--out',
+      'x.json',
+      '--json',
+    ]);
+    expect(result.code).toBe(1);
+    expect(JSON.parse(result.out[0] ?? '')).toMatchObject({
+      error: { code: 'not_logged_in' },
+    });
+    expect(existsSync(join(stranger, 'x.json'))).toBe(false);
   });
 });

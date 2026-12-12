@@ -48,6 +48,10 @@ Access & trust
 Hub
   hub login|logout|migrate|status|rollback  move a repository into a hub
 
+Agents
+  hub agent <org>/<repo> --out <file>  write an agent's credential file (--renew it)
+  mcp --credential <file>       serve workspace tools to a coding agent over MCP
+
 Support
   triage [--agent claude|codex]   hand a broken setup to your own coding agent
   update [--channel release|nightly] [--check]  install the newest thaddeus build
@@ -61,7 +65,10 @@ Server
 Global flags
   --version, -v                 print the version
   --help,    -h                 print help (per command when after a command)
-  --json                        machine-readable output (read commands)
+  --json                        print one JSON value on stdout, for every command
+                                (JSON Lines for watch, serve, hub login and hub
+                                migrate); errors carry a stable code. See
+                                docs/cli-json.md
 
 Hosted server (optional)
   There is an official server at https://ams1.thaddeus.run. It is never set for
@@ -71,14 +78,14 @@ Hosted server (optional)
 // Per-command detailed help, shown by `thaddeus <cmd> --help` or
 // `thaddeus help <cmd>`. Each entry is a self-contained usage block.
 export const HELP: Record<string, string> = {
-  identity: `thaddeus identity init [--force]
+  identity: `thaddeus identity init [--force] [--json]
 
   Create a self-owned identity (a did:key) under the config home. No server or
   repository is needed. Re-running prints the existing DID. --force explicitly
   replaces it with a fresh identity. Use 'thaddeus whoami' to read your DID.
   Identity setup was previously 'thaddeus init' without a repository name.`,
 
-  init: `thaddeus init <name> [--server <url>]
+  init: `thaddeus init <name> [--server <url>] [--json]
 
   Adopt the current directory without moving or overwriting its files. First
   create your identity with 'thaddeus identity init'. Choose --server or a saved
@@ -108,34 +115,65 @@ export const HELP: Record<string, string> = {
   (https://ams1.thaddeus.run); --clear removes the default. The server is always
   your explicit choice — nothing is pre-filled.`,
 
-  hub: `thaddeus hub login [url]
-thaddeus hub logout
-thaddeus hub migrate <server-url> <source-repo> --to <org>/<repo>
-thaddeus hub status <org>/<repo>
-thaddeus hub rollback <org>/<repo> [--yes]
+  hub: `thaddeus hub login [url] [--json]
+thaddeus hub logout [--json]
+thaddeus hub migrate <server-url> <source-repo> --to <org>/<repo> [--json]
+thaddeus hub status <org>/<repo> [--json]
+thaddeus hub rollback <org>/<repo> [--yes] [--json]
+thaddeus hub agent <org>/<repo> --out <file> [--scope read,edit] [--paths a,b]
+                   [--except a,b] [--ttl 15m] [--force] [--json]
+thaddeus hub agent --renew <file> [--ttl 15m] [--json]
 
   Move a repository you own from a keyless server into an organization on a
-  hub, such as ThadHub, and withdraw it again.
+  hub, such as ThadHub, and withdraw it again, and give agents credentials to
+  work in a repository there with no checkout.
 
   login links this machine's key to your hub account. It prints a code to
   enter in the browser and waits until you approve it. The URL defaults to
   https://hub.thaddeus.run and must use https, except on localhost or
   127.0.0.1. The link is saved in ~/.config/thaddeus/hub.json. logout deletes
   that file and keeps your identity; the hub keeps the key linked until you
-  remove it there.
+  remove it there. With --json, login prints JSON Lines: the code to enter,
+  then the link.
 
   migrate reads and verifies <source-repo> on <server-url>, signs your consent
   for the hub, uploads every file and cuts the repository over. Files are
   decrypted on this machine and sent to the hub, which stores them under its
   own keys. If it stops partway, run it again: it uploads only what the hub
-  does not have yet.
+  does not have yet. With --json, migrate prints JSON Lines: one per step of
+  progress, then the result.
 
   status prints where a migration stands. rollback asks first (--yes skips
-  the question), then withdraws the repository from the hub. The migration
-  never changed the keyless source, so it is the only copy again. Both need a
-  migrate to this hub from this machine first.`,
+  the question; with --json it never asks and needs --yes), then withdraws
+  the repository from the hub. The migration never changed the keyless
+  source, so it is the only copy again. Both need a migrate to this hub from
+  this machine first.
 
-  update: `thaddeus update [--channel release|nightly] [--check]
+  agent makes a new agent key and writes it, with a session cut from your own
+  grants in <org>/<repo>, to one credential file readable only by you. Give
+  the file to the agent and serve it with 'thaddeus mcp --credential <file>'.
+  --scope takes read, edit and integrate (default read,edit; integrate lets
+  the agent land its own changes). --paths and --except narrow it to path
+  patterns. --ttl is at most 1h for an agent; the default is 15m. An existing
+  file is refused unless --force. --renew <file> opens a new session for the
+  same key and writes it into the same file, so the agent goes on in its
+  workspaces. See docs/agent-guide.md.`,
+
+  mcp: `thaddeus mcp --credential <file>
+
+  Serve the remote workspace tools to a coding agent over the Model Context
+  Protocol, on stdin and stdout, for one agent credential file from
+  'thaddeus hub agent'. The tools are the workspace calls under their own
+  names: session, create, list, get, files, changes, read, write, patch,
+  query, members, share, checkpoint, checkpoints, propose and land. Each call
+  is signed with the agent's key in the file. The file is read again when it
+  changes, so a session renewed with 'thaddeus hub agent --renew' takes
+  effect at the next call. stdout carries only JSON-RPC messages, in every
+  mode; diagnostics and failures go to stderr. Add it to Claude Code with
+  'claude mcp add thaddeus -- thaddeus mcp --credential /abs/path/file.json'.
+  See docs/agent-guide.md.`,
+
+  update: `thaddeus update [--channel release|nightly] [--check] [--json]
 
   Replace this thaddeus binary, and a lazythad beside it, with the newest build
   on your update channel. release is the newest tagged release; nightly is the
@@ -146,14 +184,14 @@ thaddeus hub rollback <org>/<repo> [--yes]
   download is checked against the release's SHA256SUMS before anything is
   replaced. An npm install prints the npm command to run instead.`,
 
-  create: `thaddeus create <repo> [--server <url>]
+  create: `thaddeus create <repo> [--server <url>] [--json]
 
   Create a repo you own on a server. The server is, in order: --server, else a
   leading https:// argument (create <url> <repo>), else your default
   ('thaddeus use'). You become its owner and sign the empty 'main' head.
   Delegates may upload signed operations, but only you can sign shared heads.`,
 
-  clone: `thaddeus clone <repo> [dir] [--server <url>] [--owner <did>]
+  clone: `thaddeus clone <repo> [dir] [--server <url>] [--owner <did>] [--json]
 
   Clone <repo> into [dir] (defaults to the repo's last path segment) from a
   server resolved like 'create' (--server, else a leading https:// argument,
@@ -166,12 +204,12 @@ thaddeus hub rollback <org>/<repo> [--yes]
   List the repos on a server (resolved like 'create': --server, else your
   default). --mine shows only repos your identity owns.`,
 
-  delete: `thaddeus delete <repo> [--server <url>] --yes
+  delete: `thaddeus delete <repo> [--server <url>] --yes [--json]
 
   Delete a repo you own. Irreversible — there is no undo or GC yet — so --yes is
   required. The server rejects a delete from anyone but the repo's owner.`,
 
-  pull: `thaddeus pull [--bootstrap-head]
+  pull: `thaddeus pull [--bootstrap-head] [--json]
 
   Verify the complete owner-signed head chain and exact operation closure, then
   fetch landed changes into this working copy and update files on disk. Refuses
@@ -204,7 +242,7 @@ thaddeus hub rollback <org>/<repo> [--yes]
   adds no operations and needs no land policy. Open it in its own directory with
   'thaddeus workspace <name>'; land it back with 'thaddeus land <name>'.`,
 
-  workspace: `thaddeus workspace <branch> [dir]
+  workspace: `thaddeus workspace <branch> [dir] [--json]
 
   Open <branch> as its OWN working copy in [dir] (default: a sibling of this
   working copy, named <copy>-<branch>, e.g. web-feature). Copy-on-write over the origin's object store: the new
@@ -228,7 +266,7 @@ thaddeus hub rollback <org>/<repo> [--yes]
   With no path, lists readable files. With paths, prints text content and
   reports binary files by size. Missing or unreadable requested paths exit 1.`,
 
-  diff: `thaddeus diff [--staged] [path...]
+  diff: `thaddeus diff [--staged] [path...] [--json]
 thaddeus diff [--from <branch>] [--to <branch>] [path...] [--json]
 
   Show a line-level diff of the working tree against the base snapshot. With
@@ -238,7 +276,7 @@ thaddeus diff [--from <branch>] [--to <branch>] [path...] [--json]
   side means this working copy's current branch. --staged cannot be combined
   with --from/--to.`,
 
-  push: `thaddeus push [-m "<why>"] [--actor-kind human|agent:<name>@<version>] [--no-land]
+  push: `thaddeus push [-m "<why>"] [--actor-kind human|agent:<name>@<version>] [--no-land] [--json]
 
   Commit the working-tree diff, upload it, and land it on 'main'. -m attaches a
   signed provenance "why" to each uploaded op. --no-land uploads without
@@ -307,15 +345,15 @@ thaddeus query references <name> [--json]
   its own trusted clock, so calling this early leaves the content private.
   Normal servers also scan for due reveals automatically. Owner-only.`,
 
-  reviewer: `thaddeus reviewer grant <did> --paths a,b [--max-vetoes-per-hour N] [--max-active-vetoes N]
+  reviewer: `thaddeus reviewer grant <did> --paths a,b [--max-vetoes-per-hour N] [--max-active-vetoes N] [--json]
   thaddeus reviewer list [--json]
-  thaddeus reviewer revoke <grant-id> [-m reason]
+  thaddeus reviewer revoke <grant-id> [-m reason] [--json]
 
   The owner grants scoped review authority. Defaults are 60 vetoes/hour and 256
   active vetoes. Scopes accept exact paths, prefix/**, or **. Review authority
   does not grant write access, read access, or decryption keys.`,
-  veto: `thaddeus veto <op> [-m "<reason>"] [--grant id]
-  thaddeus veto withdraw <veto-id> [-m reason]
+  veto: `thaddeus veto <op> [-m "<reason>"] [--grant id] [--json]
+  thaddeus veto withdraw <veto-id> [-m reason] [--json]
 
   Lodge a standing veto on an op (resolved by id prefix). Active review authority blocks
   any subsequent land of that op. Requires repository owner authority or an active
@@ -326,7 +364,7 @@ thaddeus query references <name> [--json]
   List veto IDs, signature validity, and lifecycle for an op resolved by prefix.
   Offline log and vetoes show last-synced review state; pull refreshes history.`,
 
-  rename: `thaddeus rename <old> <new> [-m "<why>"] [--actor-kind human|agent:<name>@<version>] [--no-land]
+  rename: `thaddeus rename <old> <new> [-m "<why>"] [--actor-kind human|agent:<name>@<version>] [--no-land] [--json]
 
   Rename a symbol as ONE signed SymbolOp rendered across its definition and
   every reference, then push + land. -m attaches a why; --no-land uploads only.
@@ -355,7 +393,7 @@ thaddeus query references <name> [--json]
   List immutable releases newest-first, or show one release with its signer,
   view snapshot, notes, and artifact metadata. JSON signatures are base64.`,
 
-  grant: `thaddeus grant <did> [--paths a,b] [--max-changes N] [--max-changes-per-hour N]
+  grant: `thaddeus grant <did> [--paths a,b] [--max-changes N] [--max-changes-per-hour N] [--json]
 
   Grant <did> push access to the repo, scoped to --paths (globs, default **)
   and capped at --max-changes ops (default 1,000,000). Also shares the
@@ -367,7 +405,7 @@ thaddeus query references <name> [--json]
   --max-changes-per-hour caps how many delegate-authored ops the owner may land
   within any trailing hour (default: no hourly cap).`,
 
-  revoke: `thaddeus revoke <did>
+  revoke: `thaddeus revoke <did> [--json]
 
   Revoke a delegate's access. Revocation is terminal — issue a fresh identity
   to re-grant. Revoke fetches the current branch into an internal inspect view,
@@ -400,7 +438,7 @@ thaddeus policy clear [--json]
   take effect on the next land or release; no server restart.`,
 
   reputation: `thaddeus reputation <did> [--server <url>] [--json]
-  thaddeus reputation export <did> [--server <url>] [--output <path>]
+  thaddeus reputation export <did> [--server <url>] [--output <path>] [--json]
   thaddeus reputation import <path|-> [--server <url>] [--json]
   thaddeus reputation import --from <source-url> [--server <destination>] [--json]
 
@@ -417,7 +455,7 @@ thaddeus policy clear [--json]
   --attestation-aws-kms-key-arn; --host loads a local private seed and is for
   development only. A non-attesting server reports attested: 0.`,
 
-  triage: `thaddeus triage [--agent claude|codex]
+  triage: `thaddeus triage [--agent claude|codex] [--json]
 
   Diagnose a broken setup with your own coding agent. Writes context.md (this
   CLI's version, OS, runtime, your configured servers and what their /version
@@ -432,10 +470,11 @@ thaddeus policy clear [--json]
   both and a terminal you are asked, and with both and no terminal the command
   exits 2. With neither on PATH, it prints both file paths so you can paste the
   prompt into any agent, and exits 0. An explicit --agent that is not on PATH, or
-  an agent that fails to start, exits 1. Otherwise it exits with the agent's
-  code.`,
+    an agent that fails to start, exits 1. Otherwise it exits with the agent's
+  code. With --json it never asks which agent to use, sends the agent's own
+  output to stderr, and prints the file paths and the agent's exit code.`,
 
-  serve: `thaddeus serve [--port N] [--data DIR | --s3 s3://<bucket>/<prefix> [--s3-endpoint URL] [--s3-region R] [--s3-path-style]] [--attestation-aws-kms-key-arn <exact-key-arn>] [--attestation-rate-limit <0..20>] [--host] [--min-merges N] [--trust-host <did> ...] [--max-request-body-bytes N] [--replay-nonce-capacity N] [--request-skew-ms N]
+  serve: `thaddeus serve [--port N] [--data DIR | --s3 s3://<bucket>/<prefix> [--s3-endpoint URL] [--s3-region R] [--s3-path-style]] [--attestation-aws-kms-key-arn <exact-key-arn>] [--attestation-rate-limit <0..20>] [--host] [--min-merges N] [--trust-host <did> ...] [--max-request-body-bytes N] [--replay-nonce-capacity N] [--request-skew-ms N] [--json]
 
   Run a durable Thaddeus server over a FileBackend at --data (default
   ./thaddeus-data) on --port (default 4000). --s3 keeps the store in an
@@ -468,11 +507,13 @@ thaddeus policy clear [--json]
   fail startup with "invalid quota configuration" and exit code 2.
   Delegated uploads consume the repository owner's budget. Quotas and windows
   persist across restart; deleting data frees storage, but not creation rate.
-  --max-request-body-bytes sets the inclusive request-body limit (default
+    --max-request-body-bytes sets the inclusive request-body limit (default
   16777216, or 16 MiB) and must be a positive integer no greater than
-  Number.MAX_SAFE_INTEGER - 1.`,
+  Number.MAX_SAFE_INTEGER - 1. With --json, serve prints one line,
+  {"type":"listening",...} with its url and store, and nothing more until it
+  stops.`,
 
-  'store-copy': `thaddeus store-copy --from <DIR|s3://bucket/prefix> --to <DIR|s3://bucket/prefix> [--s3-endpoint URL] [--s3-region R] [--s3-path-style]
+  'store-copy': `thaddeus store-copy --from <DIR|s3://bucket/prefix> --to <DIR|s3://bucket/prefix> [--s3-endpoint URL] [--s3-region R] [--s3-path-style] [--json]
 
   Copy every record of a server's store into an empty one, then read each
   record back from both and compare. Moves a server from a data directory to a
@@ -483,7 +524,7 @@ thaddeus policy clear [--json]
   each. The --s3-* flags and credentials
   work as for serve. See docs/s3-backend.md.`,
 
-  'store-inventory': `thaddeus store-inventory --store <DIR|s3://bucket/prefix> [--out FILE] [--s3-endpoint URL] [--s3-region R] [--s3-path-style]
+  'store-inventory': `thaddeus store-inventory --store <DIR|s3://bucket/prefix> [--out FILE] [--s3-endpoint URL] [--s3-region R] [--s3-path-style] [--json]
 
   Read every record of a stopped server's store and print how many there are,
   their bytes and one digest over every key and its SHA-256. Two stores with
@@ -493,7 +534,7 @@ thaddeus policy clear [--json]
   Replay nonces are not listed. A directory that does not exist is refused.
   See docs/backend-recovery.md.`,
 
-  'store-verify': `thaddeus store-verify --store <DIR|s3://bucket/prefix> --against <DIR|s3://bucket/prefix|FILE> [--s3-endpoint URL] [--s3-region R] [--s3-path-style]
+  'store-verify': `thaddeus store-verify --store <DIR|s3://bucket/prefix> --against <DIR|s3://bucket/prefix|FILE> [--s3-endpoint URL] [--s3-region R] [--s3-path-style] [--json]
 
   Check that a stopped server's store holds exactly the records of another
   store, read now from both, or of an inventory FILE from store-inventory.

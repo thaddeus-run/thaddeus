@@ -30,6 +30,7 @@ import {
   type FileEdit,
   type FilePatchRequest,
   servedBy,
+  whileServedBy,
   WorkspaceError,
   WorkspaceRefusal,
   Workspaces,
@@ -188,6 +189,7 @@ export async function service(
     custody,
     backend,
     served: servedBy(migrator),
+    whileServed: whileServedBy(migrator),
     now: clock.now,
     ...(opts.pageInspect === undefined
       ? {}

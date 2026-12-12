@@ -181,7 +181,10 @@ async function withSql<T>(fn: (db: postgres.Sql) => Promise<T>): Promise<T> {
   }
 }
 
-async function agent(machine: Identity) {
+async function agent(
+  machine: Identity,
+  scopes: ('read' | 'edit' | 'integrate')[] = ['read', 'edit']
+) {
   const key = Identity.create();
   const url = `${dev.base}/api/trusted/${org}`;
   const session = await openSession({
@@ -190,7 +193,7 @@ async function agent(machine: Identity) {
     service: orgService,
     principal: machine,
     subject: key.did,
-    grants: [{ repo: 'app', scopes: ['read', 'edit'], paths: ['**'] }],
+    grants: [{ repo: 'app', scopes, paths: ['**'] }],
   });
   const client = new WorkspaceClient({
     url,
@@ -1250,6 +1253,66 @@ describe('remote workspaces through signed hub routes', () => {
     } finally {
       await setLimit(dev, org, { storage: null });
     }
+  });
+
+  // THA-169: a whole change through the hub's routes, from a workspace to a
+  // version on main, and what refuses one.
+  test('lands a change with no checkout, shows it on the versions and change pages, and refuses a full store, a stale base and a credential without integrate', async () => {
+    const lander = await agent(aliceKey, ['read', 'edit', 'integrate']);
+    const editor = await agent(aliceKey);
+    const stale = await editor.client.create({ name: 'stale' });
+    const ws = await lander.client.create({ name: 'lands' });
+    await lander.client.write(ws.id, [
+      { kind: 'write', path: 'docs/landed.md', bytes: enc('landed\n') },
+    ]);
+    const checkpoint = await lander.client.checkpoint(ws.id, 'ready');
+    await lander.client.propose(ws.id, 'ready');
+    const full = async <T>(work: () => Promise<T>): Promise<T> => {
+      await setLimit(dev, org, { storage: (await usageOf(dev, org)).bytes });
+      try {
+        return await work();
+      } finally {
+        await setLimit(dev, org, { storage: null });
+      }
+    };
+    expect(
+      (await full(() => wsRefusal(lander.client.land(ws.id, 'ready')))).code
+    ).toBe('storage_limit');
+    const landed = await lander.client.land(ws.id, 'ready');
+    expect(landed).toMatchObject({
+      version: ws.base.version + 1,
+      revision: checkpoint.revision,
+    });
+    // Sent again, even at the limit, it answers the version it wrote.
+    expect(await full(() => lander.client.land(ws.id, 'ready'))).toEqual(
+      landed
+    );
+
+    const versions = await alice.fetch(`/api/versions/${org}/app`);
+    const listed: { version: number }[] = await versions.json();
+    expect(listed[0]?.version).toBe(landed.version);
+    const part = await alice.fetch(
+      `/api/changes/${org}/app/${landed.version}?part=0`
+    );
+    const lines = (await part.text())
+      .split('\n')
+      .filter((line) => line !== '')
+      .map((line) => JSON.parse(line) as { path: string; patch: string });
+    expect(lines.map((l) => l.path)).toEqual(['docs/landed.md']);
+    expect(lines[0]?.patch).toContain('+landed');
+
+    await editor.client.write(stale.id, [
+      { kind: 'write', path: 'late.md', bytes: enc('late\n') },
+    ]);
+    await editor.client.checkpoint(stale.id, 'late');
+    const refused = await wsRefusal(editor.client.propose(stale.id, 'late'));
+    expect([refused.status, refused.code]).toEqual([409, 'stale_base']);
+    expect(refused.details).toMatchObject({
+      head: { version: landed.version, id: landed.head },
+    });
+    expect((await wsRefusal(editor.client.land(stale.id, 'late'))).code).toBe(
+      'scope_denied'
+    );
   });
 });
 

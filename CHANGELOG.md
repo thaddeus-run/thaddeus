@@ -7,6 +7,35 @@ All notable changes to Thaddeus. Format follows
 
 ### Added
 
+- An external agent can make a whole change through structured calls, with no
+  checkout and nothing to push: open a workspace, read, edit, checkpoint,
+  propose and land (build order 025a, THA-169). The workspace API gains
+  `checkpoint`, which names a workspace's exact content on the service and
+  stores only the changed paths; `checkpoints`; `propose`, which fixes the
+  candidate a landing puts on the base's view and is refused as `stale_base`
+  when that view has moved on; and `land`, which needs `integrate` and goes
+  through the authority's compare-and-swap with the proposal's id as the
+  attempt, so a landing sent again after a lost answer never lands twice. A new
+  package, `@thaddeus.run/mcp`, is a Model Context Protocol server over stdio
+  with one tool per workspace call under the same name, run as
+  `thaddeus mcp --credential <file>`. `thaddeus hub agent <org>/<repo>` writes
+  the one credential file an agent needs (its own key and a session a member
+  opened for it), and `--renew` replaces the token in place, so an agent whose
+  session expired goes on in the same workspaces. `bench workspaces` now
+  measures whole changes. The [agent guide](docs/agent-guide.md) and the
+  `thaddeus-workspace` skill say how to set an agent up and how it recovers from
+  each refusal. The
+  [design](docs/superpowers/specs/2026-12-12-tha-169-agent-structured-api-design.md)
+  has the contract and the decisions, and
+  [docs/tha-169-verification.md](docs/tha-169-verification.md) what was
+  observed.
+
+- Every `thaddeus` command takes `--json` and prints one documented shape, and a
+  failure prints `{"error": {"code", "message"}}` with a stable code
+  ([docs/cli-json.md](docs/cli-json.md)). The keyless server gives every refusal
+  a `code` beside its message, and `@thaddeus.run/client` throws `ServerRefusal`
+  with it.
+
 - An external agent can open a remote workspace on a repository in the trusted
   service and read and edit it through signed calls, with no checkout (THA-152).
   The new `@thaddeus.run/workspace` package has the service (`Workspaces`), an
