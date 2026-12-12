@@ -530,6 +530,17 @@ describe('durable autosave (THA-153)', () => {
     expect(text((await client.readFile(ws.id, 'later'))?.bytes)).toBe(
       'still here'
     );
+
+    // An explicit checkpoint can also reach the old refusal before the
+    // recovery timer runs. Its caller needs the result for the new name.
+    drop = true;
+    await fails(reopened.checkpoint('taken'), 'answer lost');
+    drop = false;
+    const again = await client.autosave(ws.id, { store, delayMs: 60_000 });
+    const point = await again.checkpoint('after reopen');
+    expect(point.name).toBe('after reopen');
+    expect(point.journal.seq).toBe(1);
+    expect(again.state).toBe('checkpointed');
   });
 
   test('a second local handle cannot overwrite a draft, a damaged draft cannot be sent, and a checkpoint drains more than one batch', async () => {

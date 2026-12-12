@@ -194,7 +194,8 @@ export async function openAutosave(
   // The head request and its starting position survive until the service
   // answers. A retry signs the same payload with a fresh proof.
   async function send(
-    request: PendingRequest
+    request: PendingRequest,
+    skipTaken: boolean
   ): Promise<CheckpointResult | undefined> {
     const { saved } = box;
     const expect = { seq: saved.seq };
@@ -240,6 +241,7 @@ export async function openAutosave(
             ...current,
             queue: current.queue.slice(1),
           }));
+          if (skipTaken) return;
         }
         throw failure;
       }
@@ -284,7 +286,9 @@ export async function openAutosave(
       try {
         for (;;) {
           const head = box.queue[0];
-          const result = await send(head);
+          // A new checkpoint reports its own result, even if recovery
+          // first encounters a refused name from an earlier call.
+          const result = await send(head, name !== undefined && head !== end);
           if (head === end) return result;
         }
       } finally {
