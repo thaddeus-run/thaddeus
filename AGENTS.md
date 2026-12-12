@@ -61,6 +61,9 @@ Project skills:
 
 - `contribution-triage` moderates PRs against `CONTRIBUTING.md`: it closes
   ineligible ones and labels eligible ones `triage:eligible`.
+- `lean-tests` keeps the test suite small and fast by testing each contract once
+  at the layer that owns it, without dropping security, isolation, or durability
+  coverage.
 - `verify-thaddeus` exercises a CLI, server or client change through the real
   CLI against an isolated local server.
 
