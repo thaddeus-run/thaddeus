@@ -50,10 +50,12 @@ repository in or change its settings.
 thaddeus hub login                 # https://hub.thaddeus.run unless you pass a URL
 ```
 
-It prints `Open <url> and enter <code>`, then waits until someone approves the
-code in a signed-in browser. Run it in the background, give the user the URL and
-the code, and wait for `linked <did> to <email> on <hub>`. A hub URL must use
-https, except on localhost.
+The user runs this in their own terminal, not you. It prints
+`Open <url> and enter <code>`, and the code links this machine's key to the
+user's account, so it must not pass through your context. Ask the user to run
+it, approve the code at `/link` in a signed-in browser, and tell you when it
+prints `linked <did> to <email> on <hub>`. Then go on with the next `hub`
+command. A hub URL must use https, except on localhost.
 
 `thaddeus hub logout` deletes the saved link and keeps the identity. The hub
 keeps the key linked until the user removes it at `/settings/keys`.
@@ -87,12 +89,14 @@ thaddeus hub status <org>/<repo>
 
 A second `migrate` to the same repository is refused with
 `<org>/<repo> is already in ThadHub (exists)`. To show versions pushed since the
-move, roll back and migrate again. Ask the user first: between the two commands
-the repository is gone from the hub, and a rollback makes it private, so a
-public repository has to be made public again on its settings page.
+move, roll back and migrate again. Between the two commands the repository is
+gone from the hub, and a rollback makes it private, so a public repository has
+to be made public again on its settings page. Tell the user this. The user runs
+the rollback in their own terminal and answers its y/N question; you may run the
+`migrate` after they confirm it finished.
 
 ```sh
-thaddeus hub rollback <org>/<repo>       # asks y/N; --yes skips the question
+thaddeus hub rollback <org>/<repo>       # the user runs this; it asks y/N
 thaddeus hub migrate <server-url> <owner>/<repo> --to <org>/<repo>
 ```
 
@@ -104,7 +108,7 @@ copy of the files and patches but keeps the migration's evidence: the
 owner-signed records it read from the source, which hold every path and every
 signed why in the clear. So a rollback does not remove every trace of the
 repository from the hub, and it frees only part of the storage the usage page
-shows. Ask the user before running it.
+shows. Only the user runs it.
 
 ## Limits
 
