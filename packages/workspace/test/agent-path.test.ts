@@ -1,8 +1,10 @@
 import { Identity } from '@thaddeus.run/identity';
+import { MemoryBackend } from '@thaddeus.run/persist';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 
 import {
   BODY_LIMIT,
+  CALL_FILES,
   createWorkspaceHandler,
   type FetchLike,
   openSession,
@@ -12,6 +14,7 @@ import {
   bytes,
   everything,
   HEAD_FILES,
+  id,
   migrated,
   refused,
   type Service,
@@ -343,5 +346,174 @@ describe('what a change costs on the wire', () => {
       expect(call.sent).toBeLessThan(4096);
       expect(call.received).toBeLessThan(4096);
     }
+  });
+});
+
+describe('durable autosave (THA-153)', () => {
+  test('the timer coalesces edits and a checkpoint excludes later edits, even during a save', async () => {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const { client } = await agent({
+      fetch: async (request) => {
+        if (request.url.endsWith('/write')) {
+          started.resolve();
+          await release.promise;
+        }
+        return fetch(request);
+      },
+    });
+    const ws = await client.create();
+    const store = new MemoryBackend();
+    const autosave = await client.autosave(ws.id, { store, delayMs: 40 });
+    expect(autosave.state).toBe('saved');
+    const data = bytes('two');
+    await autosave.edit('notes', bytes('one'));
+    const edit = autosave.edit('notes', data);
+    data.fill(0);
+    await edit;
+    expect(autosave.state).toBe('unsaved');
+    await started.promise;
+    expect(autosave.state).toBe('saving');
+    expect((await client.get(ws.id)).seq).toBe(0);
+    const checkpoint = autosave.checkpoint('keep two');
+    // Editing stays local while the first request awaits the service.
+    await autosave.edit('notes', bytes('three'));
+    release.resolve();
+    const cut = await checkpoint;
+    expect(cut.base).toEqual(ws.base);
+    expect(cut.journal).toMatchObject({ seq: 1 });
+    expect(cut.changes).toEqual([
+      { path: 'notes', before: null, after: id('two') },
+    ]);
+    await autosave.flush();
+    const now = await client.get(ws.id);
+    expect(autosave.saved).toMatchObject({
+      seq: 2,
+      clientSeq: 2,
+      entry: now.head,
+    });
+    expect(autosave.state).toBe('saved');
+    expect(text((await client.readFile(ws.id, 'notes'))?.bytes)).toBe('three');
+
+    await autosave.edit('notes', null);
+    await autosave.edit('other', bytes('four'));
+    const last = await autosave.checkpoint('final');
+    expect(last.journal).toEqual({ seq: 3, entry: autosave.saved.entry });
+    expect(last.changes).toEqual([
+      { path: 'other', before: null, after: id('four') },
+    ]);
+    expect(autosave.state).toBe('checkpointed');
+    const reopened = await client.autosave(ws.id, { store });
+    expect(reopened.state).toBe('checkpointed');
+    expect(reopened.saved).toEqual(autosave.saved);
+  });
+
+  test('lost answers leave both the frozen batch and the checkpoint retryable after restart', async () => {
+    const lose = new Set(['write', 'checkpoint']);
+    const { client, renew } = await agent({
+      fetch: async (request) => {
+        const response = await fetch(request);
+        if (
+          lose.delete(new URL(request.url).pathname.split('/').at(-1) ?? '')
+        ) {
+          throw new TypeError('lost answer');
+        }
+        return response;
+      },
+    });
+    const ws = await client.create();
+    const options = { store: new MemoryBackend(), delayMs: 60_000 };
+    const first = await client.autosave(ws.id, options);
+    await first.edit('a', bytes('before'));
+    await fails(first.checkpoint('point'), 'lost answer');
+    expect(first.state).toBe('unsaved');
+    expect(first.saved.seq).toBe(0);
+    client.renew(await renew());
+    const second = await client.autosave(ws.id, options);
+    await second.edit('a', bytes('after'));
+    await fails(second.flush(), 'lost answer');
+    expect(second.saved.seq).toBe(1);
+    expect(second.state).toBe('unsaved');
+    const recovered = await client.autosave(ws.id, options);
+    await recovered.flush();
+    expect(recovered.saved).toMatchObject({ seq: 2, clientSeq: 2 });
+    expect(
+      (await client.checkpoints(ws.id)).checkpoints.map((c) => [
+        c.name,
+        c.journal.seq,
+      ])
+    ).toEqual([['point', 1]]);
+    expect(text((await client.readFile(ws.id, 'a'))?.bytes)).toBe('after');
+  });
+
+  test('a name collision leaves the saved batch available for a different name, and a stale writer keeps its edits', async () => {
+    const { client } = await agent();
+    const peer = await agent();
+    const ws = await client.create();
+    await client.share(
+      ws.id,
+      [{ did: peer.key.did, paths: ['**'], scopes: ['read', 'edit'] }],
+      0
+    );
+    const store = new MemoryBackend();
+    const options = { store, delayMs: 60_000 };
+    const first = await client.autosave(ws.id, options);
+    const second = await peer.client.autosave(ws.id, options);
+    await first.edit('file', bytes('a'));
+    await second.edit('file', bytes('b'));
+    const [cut, same] = await Promise.all([
+      first.checkpoint('a'),
+      first.checkpoint('a'),
+    ]);
+    expect(cut.id).toBe(same.id);
+    await first.edit('file', bytes('c'));
+    await refused(first.checkpoint('a'), 'name_taken');
+    expect(first.state).toBe('saved');
+    const next = await first.checkpoint('c');
+    expect(next.journal.seq).toBe(2);
+
+    await refused(second.checkpoint('b'), 'stale_write');
+    const reopened = await peer.client.autosave(ws.id, options);
+    await refused(reopened.flush(), 'stale_write');
+    expect(reopened.state).toBe('unsaved');
+    expect(reopened.pending).toEqual([
+      { kind: 'write', path: 'file', bytes: bytes('b') },
+    ]);
+    expect(
+      (await client.checkpoints(ws.id)).checkpoints.map((c) => c.name)
+    ).toEqual(['a', 'c']);
+    expect(text((await client.readFile(ws.id, 'file'))?.bytes)).toBe('c');
+  });
+
+  test('a second local handle cannot overwrite a draft, a damaged draft cannot be sent, and a checkpoint drains more than one batch', async () => {
+    const { client } = await agent();
+    const ws = await client.create();
+    const store = new MemoryBackend();
+    const options = { store, delayMs: 60_000 };
+    const first = await client.autosave(ws.id, options);
+    const stale = await client.autosave(ws.id, options);
+    await first.edit('a', bytes('mine'));
+    await refused(stale.edit('a', bytes('other')), 'conflict');
+    await refused(stale.flush(), 'conflict');
+    expect(stale.state).toBe('unsaved');
+
+    const [key] = await store.list('autosave/');
+    const original = (await store.get(key))!;
+    const corrupt = original.slice();
+    // Change a byte inside the base64 data while leaving the JSON intact.
+    const offset = Buffer.from(corrupt).indexOf(
+      Buffer.from('mine').toString('base64')
+    );
+    expect(offset).toBeGreaterThan(0);
+    corrupt[offset] ^= 1;
+    const damaged = new MemoryBackend();
+    await damaged.put(key, corrupt);
+    await refused(client.autosave(ws.id, { store: damaged }), 'invalid_record');
+    for (let i = 0; i < CALL_FILES; i++) await first.edit('gone-' + i, null);
+    const result = await first.checkpoint('many');
+    expect(result.journal.seq).toBe(2);
+    expect(result.changes).toEqual([
+      { path: 'a', before: null, after: id('mine') },
+    ]);
   });
 });

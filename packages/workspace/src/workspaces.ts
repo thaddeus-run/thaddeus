@@ -52,6 +52,7 @@ import {
   type FilesInput,
   type FilesResult,
   type GetInput,
+  isBatchSequence,
   type LandInput,
   type LandResult,
   type ListInput,
@@ -92,6 +93,7 @@ import {
   type WriteResult,
 } from './protocol';
 import {
+  type BatchSequence,
   byCodeUnit,
   checkpointId,
   checkpointKey,
@@ -226,9 +228,12 @@ interface State {
   // The overlay's paths in order, built when a listing first needs them and
   // dropped when an entry changes which paths the overlay holds.
   sorted: readonly string[] | null;
-  // A key's retry id (see retryKey) to the sequence of the entry that
+  // A key's retry id (see writerKey) to the sequence of the entry that
   // carries it.
   retries: Map<string, number>;
+  // A key's autosave client (see writerKey) to the number of the last batch
+  // it committed.
+  batches: Map<string, number>;
   // The checkpoint and proposal logs as far as this process has read them,
   // each record at its sequence minus one. Only the calls that use them
   // read them forward.
@@ -305,10 +310,10 @@ const FILE_POOL = 8;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const encoder = new TextEncoder();
 
-// A retry id belongs to the key that sent it: two keys in a shared
-// workspace may use the same id for different requests.
-const retryKey = (subject: string, retry: string): string =>
-  `${subject}\n${retry}`;
+// Retry ids and autosave client labels belong to the key that sent them.
+// Two writers can use the same label without sharing a count or a retry.
+const writerKey = (subject: string, label: string): string =>
+  `${subject}\n${label}`;
 
 function actorOf(authorization: Authorization): WorkspaceActor {
   return {
@@ -807,7 +812,9 @@ export class Workspaces {
    * every edit applies or none does. New content is sealed under the
    * repository's content names first; the journal entry that refers to it is
    * created last, and the call returns once it exists. Sent again with the
-   * same retry id, the request answers from the entry it committed.
+   * same retry id, the request answers from the entry it committed. A write
+   * sent as an autosave batch commits only as the next batch of its client,
+   * and its entry records the batch.
    */
   async write(
     authorization: Authorization,
@@ -840,6 +847,9 @@ export class Workspaces {
         contentId: bytes === null ? null : address(bytes),
       };
     });
+    // A batch is hashed only when the write carries one, so a write without
+    // one keeps the digest it had before batches existed, and the retry of
+    // a write committed then still matches.
     const requestDigest = digest(
       'thaddeus.workspace.write.v1',
       JSON.stringify([
@@ -850,6 +860,9 @@ export class Workspaces {
           contentId,
           edit.expect === undefined ? 'any' : edit.expect,
         ]),
+        ...(request.batch === undefined
+          ? []
+          : [[request.batch.client, request.batch.seq]]),
       ])
     );
     const sealed = new Set<string>();
@@ -863,6 +876,7 @@ export class Workspaces {
       id,
       'write',
       { id: request.retry, digest: requestDigest },
+      request.batch,
       request.expect?.seq,
       request.edits.map((edit) => ({ path: edit.path, expect: edit.expect })),
       async (state, base) => {
@@ -939,6 +953,7 @@ export class Workspaces {
       id,
       'patch',
       { id: request.retry, digest: requestDigest },
+      undefined,
       request.expect?.seq,
       request.files.map((file) => ({ path: file.path, expect: file.expect })),
       async (state, base) => {
@@ -1666,16 +1681,18 @@ export class Workspaces {
     }
   }
 
-  // One transaction, from its checks to its journal entry. `expects` are the
-  // paths it touches with what the caller expects each to hold, and `build`
-  // answers what each holds afterwards, sealing new content on the way.
-  // When another process appends first, it reads what won and starts over.
+  // One transaction, from its checks to its journal entry. `batch` is the
+  // autosave batch a write was sent as, `expects` are the paths it touches
+  // with what the caller expects each to hold, and `build` answers what each
+  // holds afterwards, sealing new content on the way. When another process
+  // appends first, it reads what won and starts over.
   #commit(
     authorization: Authorization,
     at: Served,
     id: string,
     kind: JournalEntry['kind'],
     retry: JournalEntry['retry'],
+    batch: BatchSequence | undefined,
     expectedSeq: number | undefined,
     expects: readonly {
       readonly path: string;
@@ -1706,7 +1723,7 @@ export class Workspaces {
         const access = this.#access(authorization, state);
         for (const { path } of expects) this.#within(access, path, 'edit');
         const earlier = state.retries.get(
-          retryKey(authorization.subject, retry.id)
+          writerKey(authorization.subject, retry.id)
         );
         if (earlier !== undefined) {
           return this.#retried(
@@ -1718,9 +1735,11 @@ export class Workspaces {
             expects.map((e) => e.path)
           );
         }
-        // A write that is stale is told so before the host is asked about
-        // storage: the caller can act on what the paths hold, and it stores
-        // nothing either way.
+        // A batch out of order, or a write that is stale, is told so before
+        // the host is asked about storage: the caller can act on what the
+        // refusal says, and it stores nothing either way. The order comes
+        // first, since it is the client's own and no other writer moves it.
+        this.#inOrder(state, authorization.subject, batch);
         this.#fresh(state, base, expectedSeq, expects);
         if (!checked) {
           // No entry carries this retry id, so the request stores something
@@ -1760,6 +1779,7 @@ export class Workspaces {
           retry,
           actor: actorOf(authorization),
           at: this.#now(),
+          ...(batch === undefined ? {} : { batch }),
         };
         const entry: JournalEntry = { ...body, id: entryId(body) };
         if (
@@ -1779,6 +1799,7 @@ export class Workspaces {
           })),
           changed: changes,
           retried: false,
+          ...(batch === undefined ? {} : { batch }),
         };
       }
       throw new WorkspaceError(
@@ -1829,7 +1850,30 @@ export class Workspaces {
       })),
       changed: entry.changes,
       retried: true,
+      ...(entry.batch === undefined ? {} : { batch: entry.batch }),
     };
+  }
+
+  // Refuses an autosave batch that is not the next one its client sends:
+  // a number another request already committed, or one past the next,
+  // which would leave a gap. A batch sent again with its retry id is
+  // answered from its entry before this check.
+  #inOrder(
+    state: State,
+    subject: string,
+    batch: BatchSequence | undefined
+  ): void {
+    if (batch === undefined) return;
+    const expected =
+      (state.batches.get(writerKey(subject, batch.client)) ?? 0) + 1;
+    if (batch.seq === expected) return;
+    throw new WorkspaceError(
+      'batch_sequence',
+      batch.seq < expected
+        ? `batch ${batch.seq} of ${batch.client} was committed by another request; the next is ${expected}`
+        : `batch ${batch.seq} of ${batch.client} skips a batch; the next is ${expected}`,
+      { expected, received: batch.seq }
+    );
   }
 
   // Refuses a transaction whose expectations the workspace no longer meets:
@@ -2055,6 +2099,7 @@ export class Workspaces {
       overlay: new Map(),
       sorted: null,
       retries: new Map(),
+      batches: new Map(),
       checkpoints: [],
       proposals: [],
     };
@@ -2330,14 +2375,24 @@ export class Workspaces {
   }
 
   // Applies the next journal entry to a workspace's state, after checking it
-  // is the entry that place in the journal calls for.
+  // is the entry that place in the journal calls for. An entry that carries
+  // a batch must be a write and the next batch of its key's client, as the
+  // service only ever commits one.
   #apply(state: State, entry: JournalEntry): void {
     const { v, id, ...body } = entry;
+    const { batch } = entry;
     if (
       v !== 1 ||
       entry.workspace !== state.meta.id ||
       entry.seq !== state.seq + 1 ||
       entry.previous !== state.head ||
+      (batch !== undefined &&
+        (entry.kind !== 'write' ||
+          !isBatchSequence(batch) ||
+          batch.seq !==
+            (state.batches.get(writerKey(entry.actor.subject, batch.client)) ??
+              0) +
+              1)) ||
       entryId({ v, ...body }) !== id
     ) {
       throw new WorkspaceError(
@@ -2369,7 +2424,16 @@ export class Workspaces {
         state.sorted = null;
       }
     }
-    state.retries.set(retryKey(entry.actor.subject, entry.retry.id), entry.seq);
+    state.retries.set(
+      writerKey(entry.actor.subject, entry.retry.id),
+      entry.seq
+    );
+    if (batch !== undefined) {
+      state.batches.set(
+        writerKey(entry.actor.subject, batch.client),
+        batch.seq
+      );
+    }
     state.seq = entry.seq;
     state.head = entry.id;
     state.updatedAt = entry.at;

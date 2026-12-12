@@ -23,6 +23,7 @@ import {
   QUERY_TEXT,
 } from './limits';
 import {
+  type BatchSequence,
   byCodeUnit,
   type PathChange,
   type WorkspaceBase,
@@ -209,10 +210,18 @@ export interface ExpectSeq {
   readonly seq: number;
 }
 
+/**
+ * A write sent as an autosave batch carries `batch`: the next number in its
+ * client's run, which must also say in `expect.seq` where the workspace
+ * stood. The service commits a client's batches only in order and each
+ * once. A batch whose response was lost is sent again with the same retry
+ * id and answered from what it committed.
+ */
 export interface WriteInput {
   readonly retry: string;
   readonly expect?: ExpectSeq;
   readonly edits: readonly FileEdit[];
+  readonly batch?: BatchSequence;
 }
 
 /**
@@ -426,6 +435,8 @@ export interface WriteResult {
   readonly changed: readonly PathChange[];
   // True when this answer comes from an entry an earlier send committed.
   readonly retried: boolean;
+  // The autosave batch the entry committed, on a write sent as one.
+  readonly batch?: BatchSequence;
 }
 
 export interface QueryMatch {
@@ -610,13 +621,17 @@ function contentId(what: string, value: unknown): string {
   return value;
 }
 
+function isLabel(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= NAME_LENGTH &&
+    !CONTROL.test(value)
+  );
+}
+
 function label(what: string, value: unknown): string {
-  if (
-    typeof value !== 'string' ||
-    value.length === 0 ||
-    value.length > NAME_LENGTH ||
-    CONTROL.test(value)
-  ) {
+  if (!isLabel(value)) {
     malformed(
       `${what} must be 1-${NAME_LENGTH} characters with no control characters`
     );
@@ -646,6 +661,18 @@ function whole(what: string, value: unknown): number {
 function expectSeq(value: unknown): ExpectSeq | undefined {
   if (value === undefined) return undefined;
   return { seq: whole('expect.seq', object('expect', value).seq) };
+}
+
+// An autosave batch: a client label and its number in that client's run,
+// counted from 1.
+export function isBatchSequence(value: unknown): value is BatchSequence {
+  return (
+    isObject(value) &&
+    isLabel(value.client) &&
+    typeof value.seq === 'number' &&
+    Number.isSafeInteger(value.seq) &&
+    value.seq > 0
+  );
 }
 
 export function parseSession(value: unknown): SessionInput {
@@ -806,15 +833,31 @@ export function parseWrite(value: unknown): WriteInput {
     edits.map((e) => e.path)
   );
   const expect = expectSeq(input.expect);
+  const batch = input.batch;
+  if (batch !== undefined && !isBatchSequence(batch)) {
+    malformed(
+      'a batch requires a client label and a positive safe integer seq'
+    );
+  }
+  // A batch is built on what its client last saw, so it says where the
+  // workspace stood, and another writer's change in between refuses it.
+  if (batch !== undefined && expect === undefined) {
+    malformed('a batch must say in expect.seq where the workspace stood');
+  }
   return {
     retry: label('retry', input.retry),
     ...(expect === undefined ? {} : { expect }),
     edits,
+    ...(batch === undefined
+      ? {}
+      : { batch: { client: batch.client, seq: batch.seq } }),
   };
 }
 
 export function parsePatch(value: unknown): PatchInput {
   const input = object('the request', value);
+  if (input.batch !== undefined)
+    malformed('only a write can be an autosave batch');
   if (!Array.isArray(input.files) || input.files.length > PATCH_FILES) {
     malformed(`files must be a list of at most ${PATCH_FILES} files`);
   }

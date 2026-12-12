@@ -11,6 +11,7 @@
 // `write` takes `{ path, text, expect? }` edits and `read` answers text.
 
 import { Identity, ready } from '@thaddeus.run/identity';
+import { FileBackend } from '@thaddeus.run/persist';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -61,6 +62,24 @@ async function run(client: WorkspaceClient, step: Step): Promise<unknown> {
             contentId: read.contentId,
             text: new TextDecoder().decode(read.bytes),
           };
+    }
+    case 'autosave':
+    case 'resume': {
+      const saves = await client.autosave(ws, {
+        store: new FileBackend(join(home, 'pending')),
+        delayMs: 60_000,
+      });
+      if (step.call === 'autosave') {
+        await saves.edit(
+          step.path as string,
+          new TextEncoder().encode(step.text as string)
+        );
+        if (step.dieAfterEdit === true) process.kill(process.pid, 'SIGKILL');
+        await saves.checkpoint(step.name as string);
+      } else {
+        await saves.flush();
+      }
+      return { state: saves.state, ...saves.saved };
     }
     case 'write':
       return client.write(

@@ -1,13 +1,20 @@
 import { Identity } from '@thaddeus.run/identity';
 import { FileBackend, MemoryBackend } from '@thaddeus.run/persist';
-import { decodeRecord } from '@thaddeus.run/store';
+import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { describe, expect, test } from 'bun:test';
 
-import { APPEND_TRIES, type JournalEntry, workspacePrefix } from '../src';
+import {
+  APPEND_TRIES,
+  entryId,
+  type JournalEntry,
+  journalKey,
+  workspacePrefix,
+} from '../src';
 import {
   bytes,
   editor,
   HEAD_FILES,
+  type Holder,
   holder,
   id,
   interceptBackend,
@@ -235,6 +242,121 @@ describe('multi-process coordination over a shared backend', () => {
       (await fresh.workspaces.get(await reader.can('read'), ws.id)).head
     ).toBe(journal.at(-1)?.id as string);
   });
+
+  test('autosave batch order holds across processes, restarts and concurrent sends, and each key counts its own (THA-153)', async () => {
+    const { dir, cleanup } = tempDir();
+    try {
+      const { services, alice, bob } = await fleet(2, new FileBackend(dir));
+      const [one, two] = services as [Service, Service];
+      const a1 = await holder(one, alice);
+      const a2 = await holder(two, alice);
+      const ws = await one.workspaces.create(await a1.can('edit'), {
+        retry: 'ws',
+      });
+      const save = async (
+        s: Service,
+        h: Holder,
+        retry: string,
+        at: number,
+        seq: number
+      ) =>
+        s.workspaces.write(await h.can('edit'), ws.id, {
+          retry,
+          expect: { seq: at },
+          batch: { client: 'tab', seq },
+          edits: [{ kind: 'write', path: 'a.txt', bytes: bytes(retry) }],
+        });
+
+      await save(one, a1, 't1', 0, 1);
+      const t2 = await save(one, a1, 't2', 1, 2);
+      // A process that never served the workspace reads the order from the
+      // journal.
+      for (const seq of [2, 4]) {
+        expect(
+          (await refused(save(two, a2, `x${seq}`, 2, seq), 'batch_sequence'))
+            .details
+        ).toEqual({ expected: 3, received: seq });
+      }
+
+      // One batch sent to both processes at once commits once.
+      const twice = await Promise.all([
+        save(one, a1, 't3', 2, 3),
+        save(two, a2, 't3', 2, 3),
+      ]);
+      expect(twice.filter((r) => !r.retried)).toHaveLength(1);
+      expect(twice[0].entry).toBe(twice[1].entry);
+      // Two sends of one number under different retry ids: one commits.
+      const clash = await Promise.allSettled([
+        save(one, a1, 't4-one', 3, 4),
+        save(two, a2, 't4-two', 3, 4),
+      ]);
+      expect(clash.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      expect(
+        (clash.find((r) => r.status === 'rejected') as PromiseRejectedResult)
+          .reason
+      ).toMatchObject({
+        code: 'batch_sequence',
+        details: { expected: 5, received: 4 },
+      });
+
+      // After a restart a lost response still replays, and the run goes on.
+      const three = await one.reopen();
+      const a3 = await holder(three, alice);
+      expect(await save(three, a3, 't2', 1, 2)).toEqual({
+        ...t2,
+        retried: true,
+      });
+      await refused(save(three, a3, 't6', 4, 6), 'batch_sequence');
+      expect((await save(three, a3, 't5', 4, 5)).seq).toBe(5);
+
+      // A second key runs its own count under the same client label, and
+      // its write makes the first key's next batch stale without using up
+      // that batch's number.
+      await three.workspaces.share(await a3.can('edit'), ws.id, {
+        expectedVersion: 0,
+        members: [{ did: bob.did, scopes: ['read', 'edit'], paths: ['**'] }],
+      });
+      const b2 = await holder(two, bob);
+      expect((await save(two, b2, 'bob-1', 5, 1)).seq).toBe(6);
+      await refused(save(three, a3, 't6', 5, 6), 'stale_write');
+      expect((await save(three, a3, 't6', 6, 6)).seq).toBe(7);
+
+      const journal = await journalOf(three, ws.id);
+      expect(
+        journal.map((e) => [
+          e.actor.subject === bob.did ? 'bob' : 'alice',
+          e.batch?.seq,
+        ])
+      ).toEqual([
+        ['alice', 1],
+        ['alice', 2],
+        ['alice', 3],
+        ['alice', 4],
+        ['alice', 5],
+        ['bob', 1],
+        ['alice', 6],
+      ]);
+
+      // A stored entry whose batch skips a number is refused on fold, even
+      // with its id hashed again.
+      const { id: _, ...last } = journal.at(-1) as JournalEntry;
+      const forged = { ...last, batch: { client: 'tab', seq: 8 } };
+      await three.backend.put(
+        journalKey('acme', 'web', ws.id, 7),
+        encodeRecord({ ...forged, id: entryId(forged) })
+      );
+      const four = await one.reopen();
+      await refused(
+        four.workspaces.get(
+          await (await holder(four, alice)).can('read'),
+          ws.id
+        ),
+        'invalid_record'
+      );
+    } finally {
+      cleanup();
+    }
+  });
 });
 
 describe('commit-point faults, index repair and race recovery', () => {
@@ -257,6 +379,8 @@ describe('commit-point faults, index repair and race recovery', () => {
 
     const preFail = {
       retry: 'before-commit',
+      batch: { client: 'editor', seq: 1 },
+      expect: { seq: 0 },
       edits: [
         { kind: 'write' as const, path: 'a.txt', bytes: bytes('a\n') },
         { kind: 'delete' as const, path: 'src/util.rs' },
@@ -278,6 +402,8 @@ describe('commit-point faults, index repair and race recovery', () => {
 
     const lostAck = {
       retry: 'after-commit',
+      batch: { client: 'editor', seq: 2 },
+      expect: { seq: 1 },
       edits: [{ kind: 'write' as const, path: 'b.txt', bytes: bytes('b\n') }],
     };
     fault = { match: /\/journal\//, after: true };

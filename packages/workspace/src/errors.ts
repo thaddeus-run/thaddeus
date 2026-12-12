@@ -23,6 +23,9 @@ export type WorkspaceErrorCode =
   | 'stale_members'
   // A retry id came back with a different request than it first carried.
   | 'retry_reused'
+  // An autosave batch is not the next one its client sends: its number was
+  // already committed by another request, or batches before it are missing.
+  | 'batch_sequence'
   // A text edit could not be applied to the file as it is now.
   | 'patch_failed'
   // The request passes a bound, such as the bytes of one write.
@@ -75,6 +78,7 @@ const STATUS: Readonly<Record<string, number>> = {
   stale_write: 409,
   stale_members: 409,
   retry_reused: 409,
+  batch_sequence: 409,
   conflict: 409,
   stale_base: 409,
   name_taken: 409,
