@@ -1,45 +1,29 @@
-import { signDelegation } from '@thaddeus.run/agent';
 import { Identity, ready } from '@thaddeus.run/identity';
 import { signOp } from '@thaddeus.run/log';
 import { MemoryBackend } from '@thaddeus.run/persist';
 import { signRelease } from '@thaddeus.run/platform';
-import { signClaim } from '@thaddeus.run/reputation';
+import {
+  encodeReputationArchive,
+  REPUTATION_ARCHIVE_FORMAT,
+  signClaim,
+  signContribution,
+} from '@thaddeus.run/reputation';
+import { encodeRecord } from '@thaddeus.run/store';
 import { beforeAll, describe, expect, test } from 'bun:test';
 
-import {
-  encodeBundle,
-  encodeClaim,
-  encodeDelegation,
-  encodeRelease,
-} from '../src/dto';
+import { AttestationRateLimiter } from '../src/attestation-rate';
+import { encodeBundle, encodeClaim, encodeRelease } from '../src/dto';
 import { createServer, type Server } from '../src/server';
-import { signRequest } from '../src/sign';
-import { createRepoBody, landBody } from './heads';
+import {
+  createRepo,
+  expectRejects,
+  get,
+  grantAgent,
+  landBody,
+  post,
+} from './helpers';
 
-beforeAll(async () => {
-  await ready();
-});
-
-function signedPost(path: string, value: unknown, signer: Identity): Request {
-  const body = new TextEncoder().encode(JSON.stringify(value));
-  const signed = signRequest(
-    'POST',
-    path,
-    body,
-    signer,
-    new Date().toISOString()
-  );
-  return new Request(`http://t${path}`, {
-    method: 'POST',
-    body,
-    headers: {
-      'x-thaddeus-did': signed.did,
-      'x-thaddeus-timestamp': signed.timestamp,
-      'x-thaddeus-nonce': signed.nonce,
-      'x-thaddeus-signature': signed.signature,
-    },
-  });
-}
+beforeAll(ready);
 
 class FailingAttestationRateBackend extends MemoryBackend {
   override list(prefix: string): Promise<readonly string[]> {
@@ -50,46 +34,87 @@ class FailingAttestationRateBackend extends MemoryBackend {
   }
 }
 
-async function createDelegatedRepo(
-  server: Server,
+async function setupDelegated(
+  srv: Server,
   name: string,
   owner: Identity,
   author: Identity
-): Promise<void> {
-  expect(
-    (
-      await server.fetch(
-        signedPost('/repos', createRepoBody(name, owner), owner)
-      )
-    ).status
-  ).toBe(201);
-  expect(
-    (
-      await server.fetch(
-        signedPost(
-          `/repos/${name}/grants`,
-          {
-            delegation: encodeDelegation(
-              signDelegation(
-                {
-                  agent: author.did,
-                  paths: ['**'],
-                  maxChanges: 100,
-                  maxSpend: 100,
-                },
-                owner
-              )
-            ),
-          },
-          owner
-        )
-      )
-    ).status
-  ).toBe(200);
+) {
+  expect((await createRepo(srv, name, owner)).status).toBe(201);
+  expect((await grantAgent(srv, name, author, owner)).status).toBe(200);
 }
 
-describe('reputation attestation security', () => {
-  test('rejects conflicting signers and unsafe rate limits', () => {
+const makeOp = (
+  path: string,
+  author: Identity,
+  parents: string[] = [],
+  lamport = 0,
+  at = '2026-07-14T00:00:00.000Z'
+) => signOp({ path, parents, lamport, at, payload: null }, author);
+
+describe('attestation rate limiter, security, and portable reputation', () => {
+  test('AttestationRateLimiter enforces opaque keys, durable hourly ceiling, expiry, concurrency, release, and corrupt fail-closed', async () => {
+    const b20 = new MemoryBackend();
+    const l20 = new AttestationRateLimiter(b20, 20);
+    for (let i = 0; i < 20; i += 1) {
+      expect(
+        (await l20.reserve('did:key:sensitive-subject', `event-${i}`, 1_000))
+          .status
+      ).toBe('reserved');
+    }
+    expect(
+      (await l20.reserve('did:key:sensitive-subject', 'event-20', 1_000)).status
+    ).toBe('rate_limited');
+    const keys = await b20.list('attestation-rate/v1/');
+    expect(keys).toHaveLength(20);
+    expect(keys.join('\n')).not.toContain('sensitive-subject');
+    expect(keys.join('\n')).not.toContain('event-');
+
+    const backend = new MemoryBackend();
+    const first = new AttestationRateLimiter(backend, 1);
+    const race = await Promise.all([
+      first.reserve('subject', 'one', 1_000),
+      first.reserve('subject', 'two', 1_000),
+    ]);
+    expect(race.filter((r) => r.status === 'reserved')).toHaveLength(1);
+    expect(race.filter((r) => r.status === 'rate_limited')).toHaveLength(1);
+
+    const [subKey] = await backend.list('attestation-rate/v1/');
+    const reopened = new AttestationRateLimiter(backend, 1);
+    expect((await reopened.reserve('subject', 'three', 2_000)).status).toBe(
+      'rate_limited'
+    );
+    expect((await reopened.reserve('other', 'three', 2_000)).status).toBe(
+      'reserved'
+    );
+    expect(
+      await reopened.reserve('subject', 'boundary', 1_000 + 60 * 60 * 1_000)
+    ).toMatchObject({ status: 'reserved', cleaned: 1 });
+
+    const reserved = await reopened.reserve(
+      'release-sub',
+      'a',
+      1_000 + 60 * 60 * 1_000
+    );
+    if (reserved.status !== 'reserved') throw new Error('expected reservation');
+    await reopened.release(reserved.key);
+    expect(
+      (await reopened.reserve('release-sub', 'b', 1_001 + 60 * 60 * 1_000))
+        .status
+    ).toBe('reserved');
+
+    const prefix = subKey?.split('/').slice(0, 3).join('/');
+    await backend.put(
+      `${prefix}/corrupt`,
+      encodeRecord({ issuedAt: 'not-a-number' })
+    );
+    const err = await expectRejects(
+      reopened.reserve('subject', 'corrupt-check', 2_000 + 60 * 60 * 1_000)
+    );
+    expect(err.message).toContain('stored attestation rate record is invalid');
+  });
+
+  test('validates attestation config, allows minMerges without trust source, and disables issuance at limit 0', async () => {
     const host = Identity.create();
     expect(() =>
       createServer({
@@ -114,97 +139,68 @@ describe('reputation attestation security', () => {
       createServer({
         backend: new MemoryBackend(),
         trustedReputationHosts: [host.did, host.did],
-      })
-    ).not.toThrow();
-    expect(() =>
-      createServer({ backend: new MemoryBackend(), minMerges: 1 })
-    ).not.toThrow();
-    expect(() =>
-      createServer({
-        backend: new MemoryBackend(),
         minMerges: 1,
-        trustedReputationHosts: [host.did],
       })
     ).not.toThrow();
-  });
 
-  test('does not install a reputation gate without a trust source', async () => {
     const owner = Identity.create();
     const author = Identity.create();
-    const server = createServer({
+    const noTrust = createServer({
       backend: new MemoryBackend(),
       minMerges: 1,
     });
-    await createDelegatedRepo(server, 'no-trust-source', owner, author);
-    const op = signOp(
-      {
-        path: 'available.ts',
-        parents: [],
-        lamport: 0,
-        at: '2026-07-14T00:00:00.000Z',
-        payload: null,
-      },
+    await setupDelegated(noTrust, 'no-trust', owner, author);
+    const op1 = makeOp('available.ts', author);
+    await post(
+      noTrust,
+      '/repos/no-trust/push',
+      encodeBundle([op1], [], []),
       author
     );
-    await server.fetch(
-      signedPost(
-        '/repos/no-trust-source/push',
-        encodeBundle([op], [], []),
-        author
-      )
-    );
-    const response = await server.fetch(
-      signedPost(
-        '/repos/no-trust-source/land',
-        await landBody(server.fetch, 'no-trust-source', [op.id], owner, 'main'),
-        owner
-      )
-    );
-    expect(await response.json()).toMatchObject({ landed: true });
-  });
+    expect(
+      await (
+        await post(
+          noTrust,
+          '/repos/no-trust/land',
+          await landBody(noTrust.fetch, 'no-trust', [op1.id], owner),
+          owner
+        )
+      ).json()
+    ).toMatchObject({ landed: true });
 
-  test('reports issuance disabled when the configured ceiling is zero', async () => {
-    const owner = Identity.create();
-    const author = Identity.create();
-    const server = createServer({
+    const disabled = createServer({
       backend: new MemoryBackend(),
       host: Identity.create(),
       attestationRateLimit: 0,
     });
-    const metrics = await (
-      await server.fetch(new Request('http://t/metrics'))
-    ).text();
+    const metrics = await (await get(disabled, '/metrics')).text();
     expect(metrics).toContain('thaddeus_attestation_enabled 0');
     expect(metrics).toContain('thaddeus_attestation_rate_limit 0');
 
-    await createDelegatedRepo(server, 'disabled', owner, author);
-    const op = signOp(
-      {
-        path: 'disabled.ts',
-        parents: [],
-        lamport: 0,
-        at: '2026-07-14T00:00:00.000Z',
-        payload: null,
-      },
+    await setupDelegated(disabled, 'disabled', owner, author);
+    const op2 = makeOp('disabled.ts', author);
+    await post(
+      disabled,
+      '/repos/disabled/push',
+      encodeBundle([op2], [], []),
       author
-    );
-    await server.fetch(
-      signedPost('/repos/disabled/push', encodeBundle([op], [], []), author)
     );
     const claim = signClaim(
-      { repo: 'disabled', ref: op.id, kind: 'merge', at: op.at },
+      { repo: 'disabled', ref: op2.id, kind: 'merge', at: op2.at },
       author
     );
-    const response = await server.fetch(
-      signedPost(
-        '/repos/disabled/land',
-        await landBody(server.fetch, 'disabled', [op.id], owner, 'main', {
-          contrib: [encodeClaim(claim)],
-        }),
-        owner
-      )
-    );
-    expect(await response.json()).toMatchObject({
+    expect(
+      await (
+        await post(
+          disabled,
+          '/repos/disabled/land',
+          await landBody(disabled.fetch, 'disabled', [op2.id], owner, 'main', {
+            contrib: [encodeClaim(claim)],
+          }),
+          owner
+        )
+      ).json()
+    ).toMatchObject({
       landed: true,
       attestations: {
         received: 1,
@@ -214,196 +210,102 @@ describe('reputation attestation security', () => {
     });
   });
 
-  test('does not attest an owner-authored merge into the owner repository', async () => {
-    const backend = new MemoryBackend();
+  test('owner self-merge is ineligible for attestation', async () => {
     const owner = Identity.create();
-    const host = Identity.create();
-    const server = createServer({ backend, host });
-    await server.fetch(
-      signedPost('/repos', createRepoBody('owned', owner), owner)
-    );
-    const op = signOp(
-      {
-        path: 'README.md',
-        parents: [],
-        lamport: 0,
-        at: '2026-07-14T00:00:00.000Z',
-        payload: null,
-      },
-      owner
-    );
-    await server.fetch(
-      signedPost('/repos/owned/push', encodeBundle([op], [], []), owner)
-    );
+    const srv = createServer({
+      backend: new MemoryBackend(),
+      host: Identity.create(),
+    });
+    await createRepo(srv, 'owned', owner);
+    const op = makeOp('README.md', owner);
+    await post(srv, '/repos/owned/push', encodeBundle([op], [], []), owner);
     const claim = signClaim(
       { repo: 'owned', ref: op.id, kind: 'merge', at: op.at },
       owner
     );
-    const response = await server.fetch(
-      signedPost(
-        '/repos/owned/land',
-        await landBody(server.fetch, 'owned', [op.id], owner, 'main', {
-          contrib: [encodeClaim(claim)],
-        }),
-        owner
-      )
+    const res = await post(
+      srv,
+      '/repos/owned/land',
+      await landBody(srv.fetch, 'owned', [op.id], owner, 'main', {
+        contrib: [encodeClaim(claim)],
+      }),
+      owner
     );
-    expect(await response.json()).toMatchObject({
+    expect(await res.json()).toMatchObject({
       landed: true,
       attestations: { received: 1, issued: 0, skipped: { ineligible: 1 } },
     });
     const profile = (await (
-      await server.fetch(
-        new Request(`http://t/reputation/${encodeURIComponent(owner.did)}`)
-      )
+      await get(srv, `/reputation/${encodeURIComponent(owner.did)}`)
     ).json()) as { counted: number };
     expect(profile.counted).toBe(0);
   });
 
-  test('fails closed for proofs but still lands when limiter storage is unavailable', async () => {
+  test('binds repo/kind/ref/subject/sig, deduplicates claims, and shares rate limit across merge and release', async () => {
     const owner = Identity.create();
     const author = Identity.create();
-    const host = Identity.create();
-    const errors: string[] = [];
-    const server = createServer({
-      backend: new FailingAttestationRateBackend(),
-      host,
-      onError: (_error, context) => errors.push(context.operation),
+    const srv = createServer({
+      backend: new MemoryBackend(),
+      host: Identity.create(),
+      attestationRateLimit: 1,
     });
-    await createDelegatedRepo(server, 'limiter-outage', owner, author);
-    const op = signOp(
-      {
-        path: 'limited.ts',
-        parents: [],
-        lamport: 0,
-        at: '2026-07-14T00:00:00.000Z',
-        payload: null,
-      },
+    await setupDelegated(srv, 'delegated', owner, author);
+    const first = makeOp('one.ts', author);
+    const second = makeOp(
+      'two.ts',
+      author,
+      [first.id],
+      1,
+      '2026-07-14T00:00:01.000Z'
+    );
+    await post(
+      srv,
+      '/repos/delegated/push',
+      encodeBundle([first, second], [], []),
       author
     );
-    await server.fetch(
-      signedPost(
-        '/repos/limiter-outage/push',
-        encodeBundle([op], [], []),
-        author
-      )
-    );
-    const claim = signClaim(
-      {
-        repo: 'limiter-outage',
-        ref: op.id,
-        kind: 'merge',
-        at: op.at,
-      },
-      author
-    );
-    const response = await server.fetch(
-      signedPost(
-        '/repos/limiter-outage/land',
-        await landBody(server.fetch, 'limiter-outage', [op.id], owner, 'main', {
-          contrib: [encodeClaim(claim)],
-        }),
-        owner
-      )
-    );
-    expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({
-      landed: true,
-      attestations: {
-        received: 1,
-        issued: 0,
-        skipped: { limiter_unavailable: 1 },
-      },
-    });
-    expect(errors).toContain('attestation-rate-store');
-  });
 
-  test('binds repo, deduplicates events, and rate-limits eligible delegated merges', async () => {
-    const backend = new MemoryBackend();
-    const owner = Identity.create();
-    const author = Identity.create();
-    const host = Identity.create();
-    const server = createServer({ backend, host, attestationRateLimit: 1 });
-    await createDelegatedRepo(server, 'delegated', owner, author);
-    const first = signOp(
-      {
-        path: 'one.ts',
-        parents: [],
-        lamport: 0,
-        at: '2026-07-14T00:00:00.000Z',
-        payload: null,
-      },
-      author
-    );
-    const second = signOp(
-      {
-        path: 'two.ts',
-        parents: [first.id],
-        lamport: 1,
-        at: '2026-07-14T00:00:01.000Z',
-        payload: null,
-      },
-      author
-    );
-    await server.fetch(
-      signedPost(
-        '/repos/delegated/push',
-        encodeBundle([first, second], [], []),
-        author
-      )
-    );
-    const firstClaim = signClaim(
+    const c1 = signClaim(
       { repo: 'delegated', ref: first.id, kind: 'merge', at: first.at },
       author
     );
-    const secondClaim = signClaim(
+    const c2 = signClaim(
       { repo: 'delegated', ref: second.id, kind: 'merge', at: second.at },
       author
     );
-    const wrongRepo = signClaim(
-      { repo: 'other', ref: first.id, kind: 'merge', at: first.at },
-      author
-    );
-    const wrongKind = signClaim(
-      { repo: 'delegated', ref: first.id, kind: 'review', at: first.at },
-      author
-    );
-    const wrongRef = signClaim(
-      {
-        repo: 'delegated',
-        ref: 'not-an-incoming-op',
-        kind: 'merge',
-        at: first.at,
-      },
-      author
-    );
-    const wrongSubject = signClaim(
-      { repo: 'delegated', ref: first.id, kind: 'merge', at: first.at },
+    const badClaims = [
+      signClaim(
+        { repo: 'other', ref: first.id, kind: 'merge', at: first.at },
+        author
+      ),
+      signClaim(
+        { repo: 'delegated', ref: first.id, kind: 'review', at: first.at },
+        author
+      ),
+      signClaim(
+        {
+          repo: 'delegated',
+          ref: 'not-an-incoming-op',
+          kind: 'merge',
+          at: first.at,
+        },
+        author
+      ),
+      signClaim(
+        { repo: 'delegated', ref: first.id, kind: 'merge', at: first.at },
+        owner
+      ),
+      { ...c1, subj_sig: new Uint8Array(64) },
+    ];
+    const landRes = await post(
+      srv,
+      '/repos/delegated/land',
+      await landBody(srv.fetch, 'delegated', [second.id], owner, 'main', {
+        contrib: [c1, c1, c2, ...badClaims].map(encodeClaim),
+      }),
       owner
     );
-    const invalidSignature = {
-      ...firstClaim,
-      subj_sig: new Uint8Array(64),
-    };
-    const response = await server.fetch(
-      signedPost(
-        '/repos/delegated/land',
-        await landBody(server.fetch, 'delegated', [second.id], owner, 'main', {
-          contrib: [
-            encodeClaim(firstClaim),
-            encodeClaim(firstClaim),
-            encodeClaim(secondClaim),
-            encodeClaim(wrongRepo),
-            encodeClaim(wrongKind),
-            encodeClaim(wrongRef),
-            encodeClaim(wrongSubject),
-            encodeClaim(invalidSignature),
-          ],
-        }),
-        owner
-      )
-    );
-    expect(await response.json()).toMatchObject({
+    expect(await landRes.json()).toMatchObject({
       landed: true,
       attestations: {
         received: 8,
@@ -411,26 +313,24 @@ describe('reputation attestation security', () => {
         skipped: { duplicate: 1, ineligible: 5, rate_limited: 1 },
       },
     });
-    const profile = (await (
-      await server.fetch(
-        new Request(`http://t/reputation/${encodeURIComponent(author.did)}`)
-      )
-    ).json()) as { attested: number; counted: number };
-    expect(profile).toMatchObject({ attested: 1, counted: 1 });
+    expect(
+      await (
+        await get(srv, `/reputation/${encodeURIComponent(author.did)}`)
+      ).json()
+    ).toMatchObject({ attested: 1, counted: 1 });
 
     expect(
       (
-        await server.fetch(
-          signedPost(
-            '/repos/delegated/policy',
-            {
-              policy: {
-                version: 1,
-                release: { creators: 'delegates', allow: [] },
-              },
+        await post(
+          srv,
+          '/repos/delegated/policy',
+          {
+            policy: {
+              version: 1,
+              release: { creators: 'delegates', allow: [] },
             },
-            owner
-          )
+          },
+          owner
         )
       ).status
     ).toBe(200);
@@ -447,24 +347,18 @@ describe('reputation attestation security', () => {
       },
       author
     );
-    const releaseClaim = signClaim(
-      {
-        repo: 'delegated',
-        ref: release.id,
-        kind: 'release',
-        at: release.at,
-      },
+    const relClaim = signClaim(
+      { repo: 'delegated', ref: release.id, kind: 'release', at: release.at },
       author
     );
-    const releaseResponse = await server.fetch(
-      signedPost(
-        '/repos/delegated/releases',
-        { release: encodeRelease(release), claim: encodeClaim(releaseClaim) },
-        author
-      )
+    const relRes = await post(
+      srv,
+      '/repos/delegated/releases',
+      { release: encodeRelease(release), claim: encodeClaim(relClaim) },
+      author
     );
-    expect(releaseResponse.status).toBe(201);
-    expect(await releaseResponse.json()).toMatchObject({
+    expect(relRes.status).toBe(201);
+    expect(await relRes.json()).toMatchObject({
       attestations: {
         received: 1,
         issued: 0,
@@ -473,13 +367,51 @@ describe('reputation attestation security', () => {
     });
   });
 
-  test('continues landing when the asynchronous signer is unavailable', async () => {
+  test('limiter storage outage and async signer outage fail closed on proofs without blocking land', async () => {
     const owner = Identity.create();
     const author = Identity.create();
     const host = Identity.create();
-    const errors: string[] = [];
+
+    const rateErrors: string[] = [];
+    const rateOutage = createServer({
+      backend: new FailingAttestationRateBackend(),
+      host,
+      onError: (_e, ctx) => rateErrors.push(ctx.operation),
+    });
+    await setupDelegated(rateOutage, 'rate-outage', owner, author);
+    const op1 = makeOp('limited.ts', author);
+    await post(
+      rateOutage,
+      '/repos/rate-outage/push',
+      encodeBundle([op1], [], []),
+      author
+    );
+    const c1 = signClaim(
+      { repo: 'rate-outage', ref: op1.id, kind: 'merge', at: op1.at },
+      author
+    );
+    const res1 = await post(
+      rateOutage,
+      '/repos/rate-outage/land',
+      await landBody(rateOutage.fetch, 'rate-outage', [op1.id], owner, 'main', {
+        contrib: [encodeClaim(c1)],
+      }),
+      owner
+    );
+    expect(res1.status).toBe(200);
+    expect(await res1.json()).toMatchObject({
+      landed: true,
+      attestations: {
+        received: 1,
+        issued: 0,
+        skipped: { limiter_unavailable: 1 },
+      },
+    });
+    expect(rateErrors).toContain('attestation-rate-store');
+
+    const signErrors: string[] = [];
     let signerCalls = 0;
-    const server = createServer({
+    const signOutage = createServer({
       backend: new MemoryBackend(),
       attester: {
         did: host.did,
@@ -488,50 +420,39 @@ describe('reputation attestation security', () => {
           return Promise.reject(new Error('KMS throttled'));
         },
       },
-      onError: (_error, context) => errors.push(context.operation),
+      onError: (_e, ctx) => signErrors.push(ctx.operation),
     });
-    await createDelegatedRepo(server, 'outage', owner, author);
-    const op = signOp(
-      {
-        path: 'outage.ts',
-        parents: [],
-        lamport: 0,
-        at: '2026-07-14T00:00:00.000Z',
-        payload: null,
-      },
+    await setupDelegated(signOutage, 'sign-outage', owner, author);
+    const a = makeOp('a.ts', author);
+    const b = makeOp('b.ts', author, [a.id], 1, '2026-07-14T00:00:01.000Z');
+    await post(
+      signOutage,
+      '/repos/sign-outage/push',
+      encodeBundle([a, b], [], []),
       author
     );
-    const next = signOp(
-      {
-        path: 'outage-next.ts',
-        parents: [op.id],
-        lamport: 1,
-        at: '2026-07-14T00:00:01.000Z',
-        payload: null,
-      },
-      author
+    const res2 = await post(
+      signOutage,
+      '/repos/sign-outage/land',
+      await landBody(signOutage.fetch, 'sign-outage', [b.id], owner, 'main', {
+        contrib: [
+          encodeClaim(
+            signClaim(
+              { repo: 'sign-outage', ref: a.id, kind: 'merge', at: a.at },
+              author
+            )
+          ),
+          encodeClaim(
+            signClaim(
+              { repo: 'sign-outage', ref: b.id, kind: 'merge', at: b.at },
+              author
+            )
+          ),
+        ],
+      }),
+      owner
     );
-    await server.fetch(
-      signedPost('/repos/outage/push', encodeBundle([op, next], [], []), author)
-    );
-    const claim = signClaim(
-      { repo: 'outage', ref: op.id, kind: 'merge', at: op.at },
-      author
-    );
-    const nextClaim = signClaim(
-      { repo: 'outage', ref: next.id, kind: 'merge', at: next.at },
-      author
-    );
-    const response = await server.fetch(
-      signedPost(
-        '/repos/outage/land',
-        await landBody(server.fetch, 'outage', [next.id], owner, 'main', {
-          contrib: [encodeClaim(claim), encodeClaim(nextClaim)],
-        }),
-        owner
-      )
-    );
-    expect(await response.json()).toMatchObject({
+    expect(await res2.json()).toMatchObject({
       landed: true,
       attestations: {
         received: 2,
@@ -540,12 +461,71 @@ describe('reputation attestation security', () => {
       },
     });
     expect(signerCalls).toBe(1);
-    expect(errors).toContain('attestation-sign');
-    const metrics = await (
-      await server.fetch(new Request('http://t/metrics'))
-    ).text();
-    expect(metrics).toContain(
+    expect(signErrors).toContain('attestation-sign');
+    expect(await (await get(signOutage, '/metrics')).text()).toContain(
       'thaddeus_attestation_outcomes_total{outcome="signer_unavailable"} 2'
     );
+  });
+
+  test('portable reputation import/export requires auth, rejects bad batches atomically, and trusts local host', async () => {
+    const subject = Identity.create();
+    const host = Identity.create();
+    const contribution = signContribution(
+      { repo: 'r', ref: 'op', kind: 'merge', at: '2026-07-11T00:00:00Z' },
+      subject,
+      host
+    );
+    const archive = encodeReputationArchive({
+      format: REPUTATION_ARCHIVE_FORMAT,
+      subject: subject.did,
+      contributions: [contribution],
+    });
+    const srv = createServer({ backend: new MemoryBackend(), host });
+
+    expect(
+      (
+        await srv.fetch(
+          new Request('http://t/reputation/import', {
+            method: 'POST',
+            body: JSON.stringify({ archive }),
+          })
+        )
+      ).status
+    ).toBe(401);
+
+    const wire = JSON.parse(archive) as {
+      contributions: { host_sig: string }[];
+    };
+    wire.contributions[0].host_sig = Buffer.from(new Uint8Array(64)).toString(
+      'base64'
+    );
+    expect(
+      (
+        await post(
+          srv,
+          '/reputation/import',
+          { archive: JSON.stringify(wire) },
+          subject
+        )
+      ).status
+    ).toBe(400);
+    expect(
+      await (
+        await get(srv, `/reputation/${encodeURIComponent(subject.did)}`)
+      ).json()
+    ).toMatchObject({ untrusted: 0 });
+
+    expect(
+      (await post(srv, '/reputation/import', { archive }, subject)).status
+    ).toBe(200);
+    expect(
+      await (
+        await get(srv, `/reputation/${encodeURIComponent(subject.did)}`)
+      ).json()
+    ).toMatchObject({ attested: 1, untrusted: 0 });
+    const exported = (await (
+      await get(srv, `/reputation/${encodeURIComponent(subject.did)}/export`)
+    ).json()) as { archive: string };
+    expect(exported.archive).toContain(REPUTATION_ARCHIVE_FORMAT);
   });
 });

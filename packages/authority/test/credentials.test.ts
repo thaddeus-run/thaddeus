@@ -1,19 +1,28 @@
 import { describe, expect, test } from 'bun:test';
 
-import { Authority, decodeCredential, DEFAULT_TTL, proveIssue } from '../src';
 import {
+  Authority,
+  checkActionProof,
+  decodeCredential,
+  DEFAULT_TTL,
+  proveAction,
+  proveIssue,
+} from '../src';
+import {
+  act,
+  grant,
   HOUR,
   Identity,
   issue,
+  kmsSigner,
   member,
   MINUTE,
   policy,
   refused,
+  TENANT,
   use,
   world,
 } from './helpers';
-
-const TENANT = 'acme';
 
 async function acme() {
   const w = await world();
@@ -26,152 +35,96 @@ async function acme() {
     policy(
       [admin],
       [
-        member(alice, 'human', [
-          { repo: 'app', scopes: ['read', 'edit', 'review'], paths: ['**'] },
-        ]),
-        member(agent, 'agent', [
-          { repo: 'app', scopes: ['read', 'edit'], paths: ['src/**'] },
-        ]),
-        member(worker, 'worker', [
-          {
-            repo: 'app',
-            scopes: ['read', 'execute', 'integrate'],
-            paths: ['**'],
-          },
-        ]),
+        member(alice, 'human', [grant(['read', 'edit', 'review'])]),
+        member(agent, 'agent', [grant(['read', 'edit'], ['src/**'])]),
+        member(worker, 'worker', [grant(['read', 'execute', 'integrate'])]),
       ]
     )
   );
   return { w, admin, alice, agent, worker };
 }
 
-describe('a credential through a key store that signs at most 4096 bytes', () => {
-  test('one carrying grants on 60 repositories is signed as a digest and verifies', async () => {
-    const key = Identity.create();
-    const lengths: number[] = [];
-    const w = await world({
-      signer: {
-        did: key.did,
-        sign: (bytes) => {
-          lengths.push(bytes.length);
-          if (bytes.length > 4096)
-            throw new Error('KMS: message over 4096 bytes');
-          return key.sign(bytes);
-        },
-      },
-    });
+describe('scoped credentials and action proofs', () => {
+  test('large credential through a 4096-byte KMS signer is signed as a digest and verifies', async () => {
+    const { signer, lengths } = kmsSigner();
+    const w = await world({ signer });
     const admin = Identity.create();
-    const grants = Array.from({ length: 60 }, (_, i) => ({
-      repo: `repository-${i}`,
-      scopes: ['edit', 'execute', 'integrate', 'read', 'review'] as const,
-      paths: ['**'],
-    }));
+    const grants = Array.from({ length: 60 }, (_, i) =>
+      grant(
+        ['edit', 'execute', 'integrate', 'read', 'review'],
+        ['**'],
+        `repository-${i}`
+      )
+    );
     await w.authority.createTenant(
       TENANT,
-      policy(
-        [admin],
-        [
-          member(
-            admin,
-            'human',
-            grants.map((g) => ({ ...g, scopes: [...g.scopes] }))
-          ),
-        ]
-      )
+      policy([admin], [member(admin, 'human', grants)])
     );
     const token = await issue(w, admin, {
       tenant: TENANT,
       kind: 'human',
-      grants: grants.map((g) => ({ ...g, scopes: [...g.scopes] })),
+      grants,
     });
     expect(token.length).toBeGreaterThan(4096);
     expect(decodeCredential(token, w.authority.did).grants).toHaveLength(60);
     expect(Math.max(...lengths)).toBeLessThanOrEqual(4096);
   });
-});
 
-describe('issuing credentials', () => {
-  test('a member gets a holder-bound credential cut from its policy grants', async () => {
-    const { w, agent } = await acme();
+  test('holder-bound credentials enforce policy bounds and scope separation', async () => {
+    const { w, agent, worker } = await acme();
     const token = await issue(w, agent, {
       tenant: TENANT,
       kind: 'agent',
-      grants: [{ repo: 'app', scopes: ['read'], paths: ['src/lib/**'] }],
+      grants: [grant(['read'], ['src/lib/**'])],
     });
     const claims = decodeCredential(token, w.authority.did);
-    expect(claims.subject).toBe(agent.did);
-    expect(claims.principal).toBe(agent.did);
-    expect(claims.kind).toBe('agent');
-    expect(claims.policyVersion).toBe(0);
-    // Agents default to 15 minutes.
+    expect(claims).toMatchObject({
+      subject: agent.did,
+      principal: agent.did,
+      kind: 'agent',
+      policyVersion: 0,
+    });
     expect(claims.expiresAt - claims.issuedAt).toBe(15 * MINUTE);
 
-    const auth = await use(w, agent, token, {
-      scope: 'read',
-      tenant: TENANT,
-      repo: 'app',
-      paths: ['src/lib/a.ts'],
-    });
-    expect(auth.subject).toBe(agent.did);
+    const auth = await use(w, agent, token, act('read', ['src/lib/a.ts']));
     expect(auth.allows('src/lib/a.ts')).toBe(true);
     expect(auth.allows('src/lib/deep/b.ts')).toBe(false);
-  });
 
-  test('grants beyond the policy are refused, by scope, path and repository', async () => {
-    const { w, agent } = await acme();
     for (const grants of [
-      [{ repo: 'app', scopes: ['integrate'] as const, paths: ['src/**'] }],
-      [{ repo: 'app', scopes: ['read'] as const, paths: ['docs/**'] }],
-      [{ repo: 'app', scopes: ['read'] as const, paths: ['**'] }],
-      [{ repo: 'other', scopes: ['read'] as const, paths: ['src/**'] }],
+      [grant(['integrate'], ['src/**'])],
+      [grant(['read'], ['docs/**'])],
+      [grant(['read'], ['**'])],
+      [grant(['read'], ['src/**'], 'other')],
     ]) {
       await refused(
         issue(w, agent, { tenant: TENANT, kind: 'agent', grants }),
         'policy_denied'
       );
     }
-  });
 
-  test('scopes are separate: edit does not read, read does not integrate', async () => {
-    const { w, agent, worker } = await acme();
     const editor = await issue(w, agent, {
       tenant: TENANT,
       kind: 'agent',
-      grants: [{ repo: 'app', scopes: ['edit'], paths: ['src/**'] }],
+      grants: [grant(['edit'], ['src/**'])],
     });
-    await refused(
-      use(w, agent, editor, {
-        scope: 'read',
-        tenant: TENANT,
-        repo: 'app',
-        paths: ['src/a.ts'],
-      }),
-      'scope_denied'
-    );
+    await refused(use(w, agent, editor, act('read')), 'scope_denied');
+
     const reader = await issue(w, worker, {
       tenant: TENANT,
       kind: 'worker',
-      grants: [{ repo: 'app', scopes: ['read'], paths: ['**'] }],
+      grants: [grant(['read'])],
     });
     for (const scope of ['edit', 'execute', 'review', 'integrate'] as const) {
-      await refused(
-        use(w, worker, reader, {
-          scope,
-          tenant: TENANT,
-          repo: 'app',
-          paths: ['src/a.ts'],
-        }),
-        'scope_denied'
-      );
+      await refused(use(w, worker, reader, act(scope)), 'scope_denied');
     }
   });
 
-  test('path restrictions hold for exact paths and whole-repository requests', async () => {
+  test('path restrictions reject out-of-scope, wildcard, and escaping paths', async () => {
     const { w, agent } = await acme();
     const token = await issue(w, agent, {
       tenant: TENANT,
       kind: 'agent',
-      grants: [{ repo: 'app', scopes: ['read'], paths: ['src/**'] }],
+      grants: [grant(['read'], ['src/**'])],
     });
     for (const paths of [
       ['docs/a.md'],
@@ -179,130 +132,90 @@ describe('issuing credentials', () => {
       ['src'],
       ['src/a.ts', 'README'],
     ]) {
-      await refused(
-        use(w, agent, token, {
-          scope: 'read',
-          tenant: TENANT,
-          repo: 'app',
-          paths,
-        }),
-        'scope_denied'
-      );
+      await refused(use(w, agent, token, act('read', paths)), 'scope_denied');
     }
-    // The holder's own client refuses to sign an escaping path.
     await refused(
-      () =>
-        use(w, agent, token, {
-          scope: 'read',
-          tenant: TENANT,
-          repo: 'app',
-          paths: ['src/../secrets'],
-        }),
+      () => use(w, agent, token, act('read', ['src/../secrets'])),
       'malformed'
     );
   });
 
-  test('lifetimes stay under the ceiling for the subject kind', async () => {
+  test('lifetimes enforce per-kind ceilings and exact expiry boundary', async () => {
     const { w, agent, alice } = await acme();
-    const grants = [
-      { repo: 'app', scopes: ['read'] as const, paths: ['src/**'] },
-    ];
+    const g = [grant(['read'], ['src/**'])];
     await refused(
       issue(w, agent, {
         tenant: TENANT,
         kind: 'agent',
-        grants,
+        grants: g,
         ttlMs: 2 * HOUR,
       }),
       'malformed'
     );
-    const hour = await issue(w, agent, {
+    const agentTok = await issue(w, agent, {
       tenant: TENANT,
       kind: 'agent',
-      grants,
+      grants: g,
       ttlMs: HOUR,
     });
-    expect(decodeCredential(hour, w.authority.did).expiresAt).toBe(
+    expect(decodeCredential(agentTok, w.authority.did).expiresAt).toBe(
       w.clock.now() + HOUR
     );
-    const session = await issue(w, alice, {
+    const humanTok = await issue(w, alice, {
       tenant: TENANT,
       kind: 'human',
-      grants,
+      grants: g,
       ttlMs: 12 * HOUR,
     });
-    expect(decodeCredential(session, w.authority.did).expiresAt).toBe(
+    expect(decodeCredential(humanTok, w.authority.did).expiresAt).toBe(
       w.clock.now() + 12 * HOUR
     );
     await refused(
       issue(w, alice, {
         tenant: TENANT,
         kind: 'human',
-        grants,
+        grants: g,
         ttlMs: 13 * HOUR,
       }),
       'malformed'
     );
-  });
 
-  test('a credential expires: usable 1 ms before, refused at expiry', async () => {
-    const { w, agent } = await acme();
-    const token = await issue(w, agent, {
+    const shortTok = await issue(w, agent, {
       tenant: TENANT,
       kind: 'agent',
-      grants: [{ repo: 'app', scopes: ['read'], paths: ['src/**'] }],
+      grants: g,
     });
-    const action = {
-      scope: 'read' as const,
-      tenant: TENANT,
-      repo: 'app',
-      paths: ['src/a.ts'],
-    };
     w.clock.advance(15 * MINUTE - 1);
-    await use(w, agent, token, action);
+    await use(w, agent, shortTok, act('read'));
     w.clock.advance(1);
-    await refused(use(w, agent, token, action), 'expired');
+    await refused(use(w, agent, shortTok, act('read')), 'expired');
   });
 
-  test('a human issues a narrower agent session to an agent key it runs', async () => {
-    const { w, alice } = await acme();
+  test('delegated agent sessions bind to holder key and reject kind escalation or widening', async () => {
+    const { w, alice, agent } = await acme();
     const helper = Identity.create();
     const token = await issue(w, alice, {
       tenant: TENANT,
       subject: helper.did,
       kind: 'agent',
-      grants: [{ repo: 'app', scopes: ['edit'], paths: ['docs/**'] }],
+      grants: [grant(['edit'], ['docs/**'])],
     });
     const claims = decodeCredential(token, w.authority.did);
-    expect(claims.principal).toBe(alice.did);
-    expect(claims.subject).toBe(helper.did);
-    const auth = await use(w, helper, token, {
-      scope: 'edit',
-      tenant: TENANT,
-      repo: 'app',
-      paths: ['docs/guide.md'],
-    });
-    expect(auth.principal).toBe(alice.did);
-    expect(auth.kind).toBe('agent');
+    expect([claims.principal, claims.subject]).toEqual([alice.did, helper.did]);
+    const auth = await use(w, helper, token, act('edit', ['docs/guide.md']));
+    expect([auth.principal, auth.kind]).toEqual([alice.did, 'agent']);
 
-    // Only the agent key can use it, even the human who issued it cannot.
     await refused(
-      use(w, alice, token, {
-        scope: 'edit',
-        tenant: TENANT,
-        repo: 'app',
-        paths: ['docs/guide.md'],
-      }),
+      use(w, alice, token, act('edit', ['docs/guide.md'])),
       'bad_proof'
     );
-    // A delegated session can be an agent session only, and never wider.
     for (const kind of ['human', 'worker'] as const) {
       await refused(
         issue(w, alice, {
           tenant: TENANT,
           subject: helper.did,
           kind,
-          grants: [{ repo: 'app', scopes: ['read'], paths: ['**'] }],
+          grants: [grant(['read'])],
         }),
         'policy_denied'
       );
@@ -312,49 +225,41 @@ describe('issuing credentials', () => {
         tenant: TENANT,
         subject: helper.did,
         kind: 'agent',
-        grants: [{ repo: 'app', scopes: ['integrate'], paths: ['**'] }],
+        grants: [grant(['integrate'])],
       }),
       'policy_denied'
     );
-  });
-
-  test('a member cannot claim another kind for itself', async () => {
-    const { w, agent } = await acme();
     await refused(
       issue(w, agent, {
         tenant: TENANT,
         kind: 'human',
-        grants: [{ repo: 'app', scopes: ['read'], paths: ['src/**'] }],
+        grants: [grant(['read'], ['src/**'])],
       }),
       'policy_denied'
     );
   });
 
-  test('strangers, forged requests, forged tokens and other services are refused', async () => {
+  test('strangers, forged requests, tampered tokens, and foreign services are refused and audited', async () => {
     const { w, agent } = await acme();
     const stranger = Identity.create();
+    const g = [grant(['read'], ['src/**'])];
     await refused(
-      issue(w, stranger, {
-        tenant: TENANT,
-        kind: 'agent',
-        grants: [{ repo: 'app', scopes: ['read'], paths: ['src/**'] }],
-      }),
+      issue(w, stranger, { tenant: TENANT, kind: 'agent', grants: g }),
       'not_a_member'
     );
 
-    // A request naming the agent as principal but signed by the stranger.
-    const request = {
+    const forgedReq = {
       service: w.authority.did,
       tenant: TENANT,
       principal: agent.did,
       subject: stranger.did,
       kind: 'agent' as const,
-      grants: [{ repo: 'app', scopes: ['read' as const], paths: ['src/**'] }],
+      grants: g,
     };
     await refused(
       w.authority.issue(
-        request,
-        proveIssue(stranger, request, { now: w.clock.now() })
+        forgedReq,
+        proveIssue(stranger, forgedReq, { now: w.clock.now() })
       ),
       'bad_proof'
     );
@@ -362,73 +267,56 @@ describe('issuing credentials', () => {
     const token = await issue(w, agent, {
       tenant: TENANT,
       kind: 'agent',
-      grants: [{ repo: 'app', scopes: ['read'], paths: ['src/**'] }],
+      grants: g,
     });
-    // Widen the grant inside the token without the service's signature.
+    await refused(
+      issue(w, agent, {
+        tenant: TENANT,
+        kind: 'agent',
+        grants: [grant(['integrate'], ['src/**'])],
+      }),
+      'policy_denied'
+    );
+    const issues = (await w.authority.audit(TENANT)).filter(
+      (r) => r.event === 'credential.issue'
+    );
+    expect(issues.map((r) => [r.outcome, r.subject, r.code])).toEqual([
+      ['allow', agent.did, undefined],
+      ['deny', agent.did, 'policy_denied'],
+    ]);
+    expect(issues[0]?.credential).toMatch(/^[0-9a-f]{32}$/);
+
     const [prefix, body, sig] = token.split('.');
     const claims = JSON.parse(Buffer.from(body ?? '', 'base64url').toString());
     claims.grants[0].paths = ['**'];
     const forged = `${prefix}.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.${sig}`;
     await refused(
-      use(w, agent, forged, {
-        scope: 'read',
-        tenant: TENANT,
-        repo: 'app',
-        paths: ['secrets'],
-      }),
+      use(w, agent, forged, act('read', ['secrets'])),
       'bad_credential'
     );
 
-    // Another service over the same state does not honor this one's tokens.
     const other = await Authority.open({
       backend: w.backend,
       signer: Identity.create(),
       now: w.clock.now,
     });
     await refused(
-      other.authorize(
-        token,
-        { scope: 'read', tenant: TENANT, repo: 'app', paths: ['src/a.ts'] },
-        { timestamp: w.clock.now(), nonce: 'n', signature: 'AA' }
-      ),
+      other.authorize(token, act('read'), {
+        timestamp: w.clock.now(),
+        nonce: 'n',
+        signature: 'AA',
+      }),
       'bad_credential'
     );
   });
 
-  test('issuance and refusals are audited', async () => {
-    const { w, agent } = await acme();
-    await issue(w, agent, {
-      tenant: TENANT,
-      kind: 'agent',
-      grants: [{ repo: 'app', scopes: ['read'], paths: ['src/**'] }],
-    });
-    await refused(
-      issue(w, agent, {
-        tenant: TENANT,
-        kind: 'agent',
-        grants: [{ repo: 'app', scopes: ['integrate'], paths: ['src/**'] }],
-      }),
-      'policy_denied'
-    );
-    const log = await w.authority.audit(TENANT);
-    const issues = log.filter((r) => r.event === 'credential.issue');
-    expect(issues.map((r) => [r.outcome, r.subject, r.code])).toEqual([
-      ['allow', agent.did, undefined],
-      ['deny', agent.did, 'policy_denied'],
-    ]);
-    expect(issues[0]?.credential).toMatch(/^[0-9a-f]{32}$/);
-  });
-});
-
-describe('what the authority hands out', () => {
-  test('policies and lifetime ceilings cannot be edited in place', async () => {
+  test('returned policies and DEFAULT_TTL ceilings are frozen against mutation', async () => {
     const { w, agent } = await acme();
     const current = w.authority.policy(TENANT);
-    const grant = current.members.find((m) => m.subject === agent.did)
-      ?.grants[0];
-    if (grant === undefined) throw new Error('expected the agent grant');
+    const g = current.members.find((m) => m.subject === agent.did)?.grants[0];
+    if (g === undefined) throw new Error('expected agent grant');
     expect(() => {
-      (grant.paths as string[]).push('**');
+      (g.paths as string[]).push('**');
     }).toThrow(TypeError);
     expect(() => {
       (current.admins as string[]).push(agent.did);
@@ -436,14 +324,62 @@ describe('what the authority hands out', () => {
     expect(() => {
       (DEFAULT_TTL.agent as { maxMs: number }).maxMs = 1000 * HOUR;
     }).toThrow(TypeError);
-    // The authority still decides with the policy it stored.
     await refused(
       issue(w, agent, {
         tenant: TENANT,
         kind: 'agent',
-        grants: [{ repo: 'app', scopes: ['read'], paths: ['**'] }],
+        grants: [grant(['read'])],
       }),
       'policy_denied'
     );
+  });
+
+  test('checkActionProof verifies holder, action, and token binding without spending nonces', async () => {
+    const { w, alice } = await acme();
+    const action = { ...act('read', ['**']), digest: 'request-1' };
+    const token = await issue(w, alice, {
+      tenant: TENANT,
+      kind: 'human',
+      grants: [grant(['read'])],
+    });
+    const other = await issue(w, alice, {
+      tenant: TENANT,
+      kind: 'human',
+      grants: [grant(['read'])],
+    });
+    const proof = proveAction(alice, token, action, { now: w.clock.now() });
+    expect(() =>
+      checkActionProof(alice.did, token, action, proof)
+    ).not.toThrow();
+
+    await refused(
+      () =>
+        checkActionProof(
+          alice.did,
+          token,
+          action,
+          proveAction(Identity.create(), token, action, { now: w.clock.now() })
+        ),
+      'bad_proof'
+    );
+    await refused(
+      () =>
+        checkActionProof(
+          alice.did,
+          token,
+          { ...action, digest: 'request-2' },
+          proof
+        ),
+      'bad_proof'
+    );
+    await refused(
+      () => checkActionProof(alice.did, other, action, proof),
+      'bad_proof'
+    );
+
+    const auth = await w.authority.authorize(token, action, proof);
+    expect(auth.principal).toBe(alice.did);
+    await refused(w.authority.authorize(token, action, proof), 'replayed');
+    await use(w, alice, token, action);
   });
 });

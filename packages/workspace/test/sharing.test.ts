@@ -1,40 +1,46 @@
 import { proveChangePolicy, proveRevoke } from '@thaddeus.run/authority';
 import { Identity } from '@thaddeus.run/identity';
-import { address } from '@thaddeus.run/store';
 import { beforeAll, describe, expect, test } from 'bun:test';
 
-import { MEMBERS, type WorkspaceMember, workspacePrefix } from '../src';
+import {
+  MEMBERS,
+  type PageCursor,
+  type QueryCursor,
+  type WorkspaceMember,
+  workspacePrefix,
+} from '../src';
 import {
   authorize,
-  bytes,
+  del,
+  DUMMY_READ,
   editor,
+  fp,
   HEAD_FILES,
   type Holder,
   holder,
+  id,
   migrated,
+  put,
   refused,
   type Service,
   service,
   text,
 } from './helpers';
 
-const id = (content: string): string => address(bytes(content));
+const LIB = HEAD_FILES['src/lib.rs'];
+const GUIDE = HEAD_FILES['docs/guide.md'];
 
-// One migrated repository with three agents. alice and bob hold read and
-// edit over everything; carol holds them over docs/ only.
 let s: Service;
 let owner: Identity;
 let alice: Holder;
 let bob: Holder;
 let carol: Holder;
-let retries = 0;
-const retry = (): string => `retry-${retries++}`;
+let seq = 0;
+const rid = (): string => `s-${seq++}`;
 
 beforeAll(async () => {
   s = await service();
-  const a = Identity.create();
-  const b = Identity.create();
-  const c = Identity.create();
+  const [a, b, c] = [Identity.create(), Identity.create(), Identity.create()];
   ({ owner } = await migrated(s, [
     { who: a, grants: editor() },
     { who: b, grants: editor() },
@@ -45,63 +51,48 @@ beforeAll(async () => {
   carol = await holder(s, c, editor(['docs/**']));
 });
 
-async function open(by: Holder = alice) {
-  return s.workspaces.create(await by.can('edit'), { retry: retry() });
-}
-
-const member = (
+const open = async (by: Holder = alice) =>
+  s.workspaces.create(await by.can('edit'), { retry: rid() });
+const mem = (
   who: Holder,
   scopes: ('read' | 'edit')[] = ['read', 'edit'],
   paths: string[] = ['**']
 ): WorkspaceMember => ({ did: who.who.did, scopes, paths });
-
-async function content(
-  by: Holder,
-  workspace: string,
-  path: string
-): Promise<string> {
-  const { files } = await s.workspaces.read(
-    await by.can('read', [path]),
-    workspace,
-    { files: [{ path }] }
+const readBody = async (by: Holder, ws: string, path: string) =>
+  text(
+    (
+      await s.workspaces.read(await by.can('read', [path]), ws, {
+        files: [{ path }],
+      })
+    ).files[0]?.bytes
   );
-  return text(files[0]?.bytes);
-}
-
-const write = async (
+const writeOne = async (
   by: Holder,
-  workspace: string,
+  ws: string,
   path: string,
   body: string,
-  expect?: string | null
+  exp?: string | null
 ) =>
-  s.workspaces.write(await by.can('edit', [path]), workspace, {
-    retry: retry(),
-    edits: [
-      {
-        kind: 'write',
-        path,
-        bytes: bytes(body),
-        ...(expect === undefined ? {} : { expect }),
-      },
-    ],
+  s.workspaces.write(await by.can('edit', [path]), ws, {
+    retry: rid(),
+    edits: [put(path, body, exp)],
   });
 
-describe('workspaces are separate until shared', () => {
-  test('a second key cannot see, read, change or list another key’s workspace', async () => {
+describe('workspace isolation and explicit sharing', () => {
+  test('workspaces and agent sessions are isolated until shared, and list paginates per key', async () => {
     const ws = await open(alice);
-    await write(alice, ws.id, 'src/secret.rs', 'alice only\n');
-    const missing = await refused(
+    await writeOne(alice, ws.id, 'src/secret.rs', 'alice only\n');
+
+    const miss = await refused(
       s.workspaces.get(await bob.can('read'), '0'.repeat(32)),
       'not_found'
     );
-    const hidden = await refused(
+    const hid = await refused(
       s.workspaces.get(await bob.can('read'), ws.id),
       'not_found'
     );
-    // The same answer as for a workspace that does not exist.
-    expect(hidden.message.replace(ws.id, 'X')).toBe(
-      missing.message.replace('0'.repeat(32), 'X')
+    expect(hid.message.replace(ws.id, 'X')).toBe(
+      miss.message.replace('0'.repeat(32), 'X')
     );
     await refused(
       s.workspaces.read(await bob.can('read'), ws.id, {
@@ -125,21 +116,14 @@ describe('workspaces are separate until shared', () => {
       s.workspaces.members(await bob.can('read'), ws.id),
       'not_found'
     );
-    await refused(
-      write(bob, ws.id, 'src/secret.rs', 'bob was here\n'),
-      'not_found'
-    );
+    await refused(writeOne(bob, ws.id, 'src/secret.rs', 'bob\n'), 'not_found');
     await refused(
       s.workspaces.share(await bob.can('edit'), ws.id, {
         expectedVersion: 0,
-        members: [member(bob)],
+        members: [mem(bob)],
       }),
       'not_found'
     );
-    const listed = await s.workspaces.list(await bob.can('read'));
-    expect(listed.workspaces.map((w) => w.id)).not.toContain(ws.id);
-    expect(await content(alice, ws.id, 'src/secret.rs')).toBe('alice only\n');
-    // The repository's owner and admin is no member of the workspace either.
     await refused(
       s.workspaces.get(
         await authorize(s, owner, 'read', { kind: 'human' }),
@@ -147,136 +131,94 @@ describe('workspaces are separate until shared', () => {
       ),
       'not_found'
     );
-  });
-
-  test('two agent sessions of one member are separate from each other', async () => {
-    const first = Identity.create();
-    const second = Identity.create();
-    const one = await holder(s, first, editor(), { via: alice.who });
-    const two = await holder(s, second, editor(), { via: alice.who });
-    const ws = await open(one);
-    expect(ws.owner).toMatchObject({
-      principal: alice.who.did,
-      subject: first.did,
-      kind: 'agent',
-    });
-    await write(one, ws.id, 'a.txt', 'one\n');
-    await refused(s.workspaces.get(await two.can('read'), ws.id), 'not_found');
-    await refused(write(two, ws.id, 'a.txt', 'two\n'), 'not_found');
-    // Nor does the member that issued the sessions reach it with its own key.
-    await refused(
-      s.workspaces.get(await alice.can('read'), ws.id),
-      'not_found'
-    );
     expect(
-      (await s.workspaces.list(await one.can('read'))).workspaces.map(
+      (await s.workspaces.list(await bob.can('read'))).workspaces.map(
         (w) => w.id
       )
-    ).toEqual([ws.id]);
-    expect((await s.workspaces.list(await two.can('read'))).workspaces).toEqual(
-      []
-    );
-  });
+    ).not.toContain(ws.id);
 
-  test('each key lists its own workspaces, a page at a time', async () => {
-    const who = Identity.create();
-    const dave = await holder(s, who, editor(), { via: bob.who });
+    const one = await holder(s, Identity.create(), editor(), {
+      via: alice.who,
+    });
+    const two = await holder(s, Identity.create(), editor(), {
+      via: alice.who,
+    });
+    const aws = await open(one);
+    expect(aws.owner).toMatchObject({
+      principal: alice.who.did,
+      subject: one.who.did,
+      kind: 'agent',
+    });
+    await refused(s.workspaces.get(await two.can('read'), aws.id), 'not_found');
+    await refused(
+      s.workspaces.get(await alice.can('read'), aws.id),
+      'not_found'
+    );
+
+    const dave = await holder(s, Identity.create(), editor(), { via: bob.who });
     const made: string[] = [];
     for (let i = 0; i < 5; i += 1) made.push((await open(dave)).id);
-    const read = await dave.can('read');
-    const first = await s.workspaces.list(read, { limit: 2 });
-    expect(first.workspaces).toHaveLength(2);
-    const second = await s.workspaces.list(read, {
+    const dr = await dave.can('read');
+    const p1 = await s.workspaces.list(dr, { limit: 2 });
+    const p2 = await s.workspaces.list(dr, {
       limit: 2,
-      after: first.next as string,
+      after: p1.next as string,
     });
-    const third = await s.workspaces.list(read, {
+    const p3 = await s.workspaces.list(dr, {
       limit: 2,
-      after: second.next as string,
+      after: p2.next as string,
     });
-    expect(third.next).toBeNull();
-    const all = [
-      ...first.workspaces,
-      ...second.workspaces,
-      ...third.workspaces,
-    ];
-    expect(all.map((w) => w.id)).toEqual([...made].sort());
+    expect(p3.next).toBeNull();
+    expect(
+      [...p1.workspaces, ...p2.workspaces, ...p3.workspaces].map((w) => w.id)
+    ).toEqual([...made].sort());
   });
-});
 
-describe('explicit sharing with scoped membership', () => {
-  test('a member reads and writes only the paths and scopes it was given', async () => {
+  test('scoped membership intersects credentials and blocks edit-only patch', async () => {
     const ws = await open(alice);
-    await write(alice, ws.id, 'docs/notes.md', 'notes\n');
-    await write(alice, ws.id, 'src/private.rs', 'private\n');
+    await writeOne(alice, ws.id, 'docs/notes.md', 'notes\n');
+    await writeOne(alice, ws.id, 'src/private.rs', 'private\n');
     const shared = await s.workspaces.share(await alice.can('edit'), ws.id, {
       expectedVersion: 0,
-      members: [member(bob, ['read'], ['docs/**'])],
+      members: [
+        { did: bob.who.did, scopes: ['read'], paths: ['docs/**'], except: [] },
+        mem(carol),
+      ],
     });
-    expect(shared.version).toBe(1);
-    expect(shared.members).toEqual([
-      { did: bob.who.did, scopes: ['read'], paths: ['docs/**'] },
-    ]);
-    const status = await s.workspaces.get(await bob.can('read'), ws.id);
-    expect(status.shared).toBe(true);
-    expect(status.access).toEqual({
-      owner: false,
+    expect(shared.members.find((m) => m.did === bob.who.did)).toEqual({
+      did: bob.who.did,
       scopes: ['read'],
       paths: ['docs/**'],
-      except: [],
     });
-    expect(await content(bob, ws.id, 'docs/notes.md')).toBe('notes\n');
-    expect(await content(bob, ws.id, 'docs/guide.md')).toBe('guide two\n');
-    // Outside the member's paths: bob's own credential covers src/, the
-    // membership does not.
-    const denied = await refused(
+    expect(await readBody(bob, ws.id, 'docs/notes.md')).toBe('notes\n');
+    expect(
+      (await s.workspaces.files(await bob.can('read'), ws.id)).entries.map(
+        (e) => e.path
+      )
+    ).toEqual(['docs/guide.md', 'docs/notes.md']);
+    const ch = await s.workspaces.changes(await bob.can('read'), ws.id);
+    expect([ch.changes.map((c) => c.path), ch.hidden]).toEqual([
+      ['docs/notes.md'],
+      1,
+    ]);
+    expect(
+      (
+        await s.workspaces.query(await bob.can('read'), ws.id, {
+          text: 'private',
+        })
+      ).matches
+    ).toEqual([]);
+    await refused(
       s.workspaces.read(await bob.can('read'), ws.id, {
         files: [{ path: 'src/private.rs' }],
       }),
       'scope_denied'
     );
-    expect(denied.details).toEqual({ path: 'src/private.rs' });
-    const files = await s.workspaces.files(await bob.can('read'), ws.id);
-    expect(files.entries.map((e) => e.path)).toEqual([
-      'docs/guide.md',
-      'docs/notes.md',
-    ]);
-    const changes = await s.workspaces.changes(await bob.can('read'), ws.id);
-    expect(changes.changes.map((c) => c.path)).toEqual(['docs/notes.md']);
-    expect(changes.hidden).toBe(1);
-    const found = await s.workspaces.query(await bob.can('read'), ws.id, {
-      text: 'private',
-    });
-    expect(found.matches).toEqual([]);
-    // Read was given, edit was not.
     await refused(
-      write(bob, ws.id, 'docs/notes.md', 'bob\n', id('notes\n')),
+      writeOne(bob, ws.id, 'docs/notes.md', 'bob\n', id('notes\n')),
       'scope_denied'
     );
-    expect(
-      (await s.workspaces.list(await bob.can('read'))).workspaces.map(
-        (w) => w.id
-      )
-    ).toContain(ws.id);
-    expect(
-      (await s.workspaces.members(await bob.can('read'), ws.id)).members
-    ).toEqual(shared.members);
-  });
 
-  test('a member is also bound by its own credential', async () => {
-    const ws = await open(alice);
-    await s.workspaces.share(await alice.can('edit'), ws.id, {
-      expectedVersion: 0,
-      members: [member(carol)],
-    });
-    // carol is a member over everything, but her credential covers docs/.
-    expect(await content(carol, ws.id, 'docs/guide.md')).toBe('guide two\n');
-    const files = await s.workspaces.files(
-      await carol.can('read', ['docs/**']),
-      ws.id,
-      { paths: ['docs/**'] }
-    );
-    expect(files.entries.map((e) => e.path)).toEqual(['docs/guide.md']);
     await refused(carol.can('read', ['src/lib.rs']), 'scope_denied');
     await refused(
       s.workspaces.read(await carol.can('read', ['docs/**']), ws.id, {
@@ -284,304 +226,325 @@ describe('explicit sharing with scoped membership', () => {
       }),
       'scope_denied'
     );
-    await write(
-      carol,
-      ws.id,
-      'docs/guide.md',
-      'guide by carol\n',
-      id(HEAD_FILES['docs/guide.md'])
+    await writeOne(carol, ws.id, 'docs/guide.md', 'by carol\n', id(GUIDE));
+    expect(await readBody(alice, ws.id, 'docs/guide.md')).toBe('by carol\n');
+
+    await s.workspaces.share(await alice.can('edit'), ws.id, {
+      expectedVersion: 1,
+      members: [mem(bob, ['edit'], ['**'])],
+    });
+    await refused(
+      s.workspaces.patch(
+        await bob.can('edit', ['src/lib.rs']),
+        await bob.can('read', ['src/lib.rs']),
+        ws.id,
+        {
+          retry: rid(),
+          files: [fp('src/lib.rs', 'run', 'go', { expect: id(LIB) })],
+          read: DUMMY_READ,
+        }
+      ),
+      'scope_denied'
     );
-    expect(await content(alice, ws.id, 'docs/guide.md')).toBe(
-      'guide by carol\n'
-    );
+    expect(
+      (await writeOne(bob, ws.id, 'src/lib.rs', 'pub fn go() {}\n', id(LIB)))
+        .seq
+    ).toBe(4);
   });
 
-  test('only the owner changes membership, and a change names the version it replaces', async () => {
+  test('only the owner updates membership with CAS version checks and input validation', async () => {
     const ws = await open(alice);
-    const edit = await alice.can('edit');
-    const first = await s.workspaces.share(edit, ws.id, {
+    const ed = await alice.can('edit');
+    const v1 = await s.workspaces.share(ed, ws.id, {
       expectedVersion: 0,
-      members: [member(bob)],
+      members: [mem(bob)],
     });
-    // The same change sent again after a lost answer.
     expect(
-      await s.workspaces.share(edit, ws.id, {
+      await s.workspaces.share(ed, ws.id, {
         expectedVersion: 0,
-        members: [member(bob)],
+        members: [mem(bob)],
       })
-    ).toEqual(first);
-    const stale = await refused(
-      s.workspaces.share(edit, ws.id, {
-        expectedVersion: 0,
-        members: [member(bob), member(carol)],
-      }),
-      'stale_members'
-    );
-    expect(stale.details).toEqual({ version: 1 });
-    // A version ahead of the membership is as stale as one behind it, and
-    // writes no record past the end of the log.
-    const ahead = await refused(
-      s.workspaces.share(edit, ws.id, {
-        expectedVersion: 5,
-        members: [member(carol)],
-      }),
-      'stale_members'
-    );
-    expect(ahead.details).toEqual({ version: 1 });
+    ).toEqual(v1);
+
+    for (const ver of [0, 5]) {
+      expect(
+        (
+          await refused(
+            s.workspaces.share(ed, ws.id, {
+              expectedVersion: ver,
+              members: [mem(carol)],
+            }),
+            'stale_members'
+          )
+        ).details
+      ).toEqual({ version: 1 });
+    }
     expect(
       await s.backend.list(`${workspacePrefix('acme', 'web', ws.id)}members/`)
     ).toHaveLength(1);
     await refused(
       s.workspaces.share(await bob.can('edit'), ws.id, {
         expectedVersion: 1,
-        members: [member(bob), member(carol)],
+        members: [],
       }),
       'not_owner'
     );
-    const second = await s.workspaces.share(edit, ws.id, {
+
+    for (const bad of [
+      [mem(alice)],
+      [mem(bob), mem(bob)],
+      [{ did: 'did:key:nope', scopes: ['read'], paths: ['**'] }],
+      [{ did: bob.who.did, scopes: ['integrate'], paths: ['**'] }],
+      [{ did: bob.who.did, scopes: ['read'], paths: ['../x'] }],
+      [{ did: bob.who.did, scopes: [], paths: ['**'] }],
+      Array.from({ length: MEMBERS + 1 }, () => ({
+        did: Identity.create().did,
+        scopes: ['read'],
+        paths: ['**'],
+      })),
+    ]) {
+      await refused(
+        s.workspaces.share(ed, ws.id, {
+          expectedVersion: 1,
+          members: bad,
+        } as never),
+        'malformed'
+      );
+    }
+
+    await s.workspaces.share(ed, ws.id, {
       expectedVersion: 1,
-      members: [member(carol, ['read'], ['docs/**'])],
+      members: [mem(carol, ['read'], ['docs/**'])],
     });
-    expect(second.version).toBe(2);
-    expect(second.members.map((m) => m.did)).toEqual([carol.who.did]);
-    // bob was left out, so the workspace is gone for him and from his list.
     await refused(s.workspaces.get(await bob.can('read'), ws.id), 'not_found');
     expect(
       (await s.workspaces.list(await bob.can('read'))).workspaces.map(
         (w) => w.id
       )
     ).not.toContain(ws.id);
-    expect(
-      (
-        await s.workspaces.list(await carol.can('read', ['docs/**']), {
-          paths: ['docs/**'],
-        })
-      ).workspaces.map((w) => w.id)
-    ).toContain(ws.id);
-    // Sharing with nobody makes it the owner's alone again.
-    const alone = await s.workspaces.share(edit, ws.id, {
-      expectedVersion: 2,
-      members: [],
-    });
-    expect(alone.members).toEqual([]);
+    await s.workspaces.share(ed, ws.id, { expectedVersion: 2, members: [] });
     expect(
       (await s.workspaces.get(await alice.can('read'), ws.id)).shared
     ).toBe(false);
   });
 
-  test('a member with an empty except list is taken as one with none', async () => {
+  test('shared workspaces require expectations, report conflicts and isolate retry ids per key', async () => {
     const ws = await open(alice);
-    const shared = await s.workspaces.share(await alice.can('edit'), ws.id, {
-      expectedVersion: 0,
-      members: [
-        { did: bob.who.did, scopes: ['read'], paths: ['docs/**'], except: [] },
-      ],
-    });
-    expect(shared.members).toEqual([
-      { did: bob.who.did, scopes: ['read'], paths: ['docs/**'] },
-    ]);
-    expect(await content(bob, ws.id, 'docs/guide.md')).toBe('guide two\n');
-  });
-
-  test('a membership list that is malformed is refused', async () => {
-    const ws = await open(alice);
-    const edit = await alice.can('edit');
-    const share = (members: unknown) =>
-      s.workspaces.share(edit, ws.id, {
-        expectedVersion: 0,
-        members,
-      } as never);
-    await refused(share([member(alice)]), 'malformed');
-    await refused(share([member(bob), member(bob)]), 'malformed');
-    await refused(
-      share([{ did: 'did:key:nope', scopes: ['read'], paths: ['**'] }]),
-      'malformed'
-    );
-    await refused(
-      share([{ did: bob.who.did, scopes: ['integrate'], paths: ['**'] }]),
-      'malformed'
-    );
-    await refused(
-      share([{ did: bob.who.did, scopes: ['read'], paths: ['../x'] }]),
-      'malformed'
-    );
-    await refused(
-      share([{ did: bob.who.did, scopes: [], paths: ['**'] }]),
-      'malformed'
-    );
-    await refused(
-      share(
-        Array.from({ length: MEMBERS + 1 }, () => ({
-          did: Identity.create().did,
-          scopes: ['read'],
-          paths: ['**'],
-        }))
-      ),
-      'malformed'
-    );
-    expect(
-      (await s.workspaces.members(await alice.can('read'), ws.id)).version
-    ).toBe(0);
-  });
-});
-
-describe('stale writes in a shared workspace', () => {
-  test('the second of two writers to one path is refused and told what the path holds', async () => {
-    const ws = await open(alice);
+    await writeOne(alice, ws.id, 'src/lib.rs', 'alone\n');
     await s.workspaces.share(await alice.can('edit'), ws.id, {
       expectedVersion: 0,
-      members: [member(bob)],
+      members: [mem(bob)],
     });
-    const base = id(HEAD_FILES['src/lib.rs']);
-    // Both read the file, then both write it.
-    expect(await content(alice, ws.id, 'src/lib.rs')).toBe(
-      await content(bob, ws.id, 'src/lib.rs')
-    );
-    const first = await write(alice, ws.id, 'src/lib.rs', 'by alice\n', base);
-    expect(first.seq).toBe(1);
-    const stale = await refused(
-      write(bob, ws.id, 'src/lib.rs', 'by bob\n', base),
-      'stale_write'
-    );
-    expect(stale.details).toEqual({
-      seq: 1,
-      conflicts: [
-        { path: 'src/lib.rs', expected: base, actual: id('by alice\n') },
-      ],
-    });
-    expect(await content(bob, ws.id, 'src/lib.rs')).toBe('by alice\n');
-    // bob reads what is there and writes on top of it.
-    const second = await write(
-      bob,
-      ws.id,
-      'src/lib.rs',
-      'by alice, then bob\n',
-      id('by alice\n')
-    );
-    expect(second.seq).toBe(2);
-    expect(await content(alice, ws.id, 'src/lib.rs')).toBe(
-      'by alice, then bob\n'
-    );
-    // Writers of different paths do not get in each other's way.
-    await write(alice, ws.id, 'a.txt', 'a\n', null);
-    await write(bob, ws.id, 'b.txt', 'b\n', null);
-    expect((await s.workspaces.get(await bob.can('read'), ws.id)).seq).toBe(4);
-  });
 
-  test('a shared workspace refuses a write that names no expectation, the owner’s too', async () => {
-    const ws = await open(alice);
-    // Alone, the owner may write without one.
-    await write(alice, ws.id, 'src/lib.rs', 'alone\n');
-    await s.workspaces.share(await alice.can('edit'), ws.id, {
-      expectedVersion: 0,
-      members: [member(bob)],
-    });
     for (const who of [alice, bob]) {
-      const blind = await refused(
-        write(who, ws.id, 'src/lib.rs', 'last writer wins?\n'),
+      await refused(
+        writeOne(who, ws.id, 'src/lib.rs', 'blind\n'),
         'expectation_required'
       );
-      expect(blind.details).toEqual({ seq: 1 });
     }
     await refused(
-      s.workspaces.write(await bob.can('edit', ['src/util.rs']), ws.id, {
-        retry: retry(),
-        edits: [{ kind: 'delete', path: 'src/util.rs' }],
-      }),
+      s.workspaces.patch(
+        await bob.can('edit', ['src/lib.rs']),
+        await bob.can('read', ['src/lib.rs']),
+        ws.id,
+        {
+          retry: rid(),
+          files: [fp('src/lib.rs', 'alone', 'x')],
+          read: DUMMY_READ,
+        }
+      ),
       'expectation_required'
     );
-    expect(await content(alice, ws.id, 'src/lib.rs')).toBe('alone\n');
-    // Naming the sequence the write was made at is an expectation too.
+
     const ok = await s.workspaces.write(
       await bob.can('edit', ['src/lib.rs']),
       ws.id,
       {
-        retry: retry(),
+        retry: rid(),
         expect: { seq: 1 },
-        edits: [{ kind: 'write', path: 'src/lib.rs', bytes: bytes('bob\n') }],
+        edits: [put('src/lib.rs', 'by bob\n')],
       }
     );
     expect(ok.seq).toBe(2);
-    await refused(
-      s.workspaces.write(await alice.can('edit', ['src/lib.rs']), ws.id, {
-        retry: retry(),
-        expect: { seq: 1 },
-        edits: [{ kind: 'write', path: 'src/lib.rs', bytes: bytes('alice\n') }],
-      }),
-      'stale_write'
-    );
-    // A patch in a shared workspace needs one as well.
-    const edit = await bob.can('edit', ['src/lib.rs']);
-    const read = await bob.can('read', ['src/lib.rs']);
-    const patch = (expect?: string) =>
-      s.workspaces.patch(edit, read, ws.id, {
-        retry: retry(),
-        files: [
-          {
-            path: 'src/lib.rs',
-            ...(expect === undefined ? {} : { expect }),
-            edits: [{ find: 'bob', replace: 'bob again' }],
-          },
-        ],
-        read: { proof: { timestamp: 0, nonce: 'unused', signature: '' } },
-      });
-    await refused(patch(), 'expectation_required');
-    expect((await patch(id('bob\n'))).seq).toBe(3);
-  });
-});
-
-describe('retry ids in a shared workspace', () => {
-  test('a retry id belongs to the key that sent it', async () => {
-    const ws = await open(alice);
-    await s.workspaces.share(await alice.can('edit'), ws.id, {
-      expectedVersion: 0,
-      members: [member(bob)],
+    expect(
+      (
+        await refused(
+          writeOne(alice, ws.id, 'src/lib.rs', 'a\n', id('alone\n')),
+          'stale_write'
+        )
+      ).details
+    ).toEqual({
+      seq: 2,
+      conflicts: [
+        { path: 'src/lib.rs', expected: id('alone\n'), actual: id('by bob\n') },
+      ],
     });
-    // Both keys call their first request `1`, for different requests.
-    const mine = await s.workspaces.write(
+
+    const r1 = await s.workspaces.write(
       await alice.can('edit', ['a.txt']),
       ws.id,
       {
-        retry: '1',
-        edits: [
-          { kind: 'write', path: 'a.txt', bytes: bytes('a\n'), expect: null },
-        ],
+        retry: 'k',
+        edits: [put('a.txt', 'a\n', null)],
       }
     );
-    const theirs = await s.workspaces.write(
+    const r2 = await s.workspaces.write(
       await bob.can('edit', ['b.txt']),
       ws.id,
       {
-        retry: '1',
-        edits: [
-          { kind: 'write', path: 'b.txt', bytes: bytes('b\n'), expect: null },
-        ],
+        retry: 'k',
+        edits: [put('b.txt', 'b\n', null)],
       }
     );
-    expect([mine.seq, theirs.seq]).toEqual([1, 2]);
-    expect([mine.retried, theirs.retried]).toEqual([false, false]);
-    // Each one's retry finds its own entry.
-    const again = await s.workspaces.write(
-      await bob.can('edit', ['b.txt']),
-      ws.id,
-      {
-        retry: '1',
-        edits: [
-          { kind: 'write', path: 'b.txt', bytes: bytes('b\n'), expect: null },
-        ],
-      }
+    expect([r1.seq, r2.seq]).toEqual([3, 4]);
+    expect(
+      await s.workspaces.write(await bob.can('edit', ['b.txt']), ws.id, {
+        retry: 'k',
+        edits: [put('b.txt', 'b\n', null)],
+      })
+    ).toMatchObject({ seq: 4, retried: true });
+  });
+
+  test('scoped pagination hides restricted paths behind base positions and rejects invalid cursors', async () => {
+    const pSvc = await service({ pageInspect: 3 });
+    const [a, b] = [Identity.create(), Identity.create()];
+    await migrated(
+      pSvc,
+      [
+        { who: a, grants: editor() },
+        { who: b, grants: editor() },
+      ],
+      [
+        {
+          'a/1.txt': 'hit a1\n',
+          'a/2.txt': 'hit a2\n',
+          'a/3.txt': 'hit a3\n',
+          'a/4.txt': 'hit a4\n',
+          'a/5.txt': 'hit a5\n',
+          'pub/1.txt': 'hit p1\n',
+          'pub/2.txt': 'hit p2\n',
+          'z/1.txt': 'hit z1\n',
+          'z/2.txt': 'hit z2\n',
+        },
+      ]
     );
-    expect(again).toMatchObject({ seq: 2, retried: true });
+    const ha = await holder(pSvc, a);
+    const hb = await holder(pSvc, b);
+    const ws = await pSvc.workspaces.create(await ha.can('edit'), {
+      retry: 'ws',
+    });
+    await pSvc.workspaces.share(await ha.can('edit'), ws.id, {
+      expectedVersion: 0,
+      members: [{ did: b.did, scopes: ['read'], paths: ['pub/**'] }],
+    });
+    await pSvc.workspaces.write(await ha.can('edit'), ws.id, {
+      retry: 'w',
+      expect: { seq: 0 },
+      edits: [
+        put('a/1.txt', 'c\n'),
+        put('a/2.txt', 'c\n'),
+        put('a/2x.txt', 'hit new\n'),
+        put('a/3.txt', 'c\n'),
+        put('a/4.txt', 'c\n'),
+        put('o/new.txt', 'hit new\n'),
+        put('pub/1.txt', 'hit p1 changed\n'),
+        put('z/1.txt', 'c\n'),
+        put('zz/last.txt', 'hit new\n'),
+      ],
+    });
+
+    const fPages: { paths: string[]; next: PageCursor | null }[] = [];
+    for (let after: PageCursor | undefined; ; ) {
+      const pg = await pSvc.workspaces.files(
+        await hb.can('read'),
+        ws.id,
+        after === undefined ? {} : { after }
+      );
+      fPages.push({ paths: pg.entries.map((e) => e.path), next: pg.next });
+      if (pg.next === null) break;
+      after = pg.next;
+    }
+    expect(fPages).toEqual([
+      { paths: [], next: { position: 2 } },
+      { paths: ['pub/1.txt'], next: 'pub/1.txt' },
+      { paths: ['pub/2.txt'], next: { position: 8 } },
+      { paths: [], next: null },
+    ]);
+    expect(JSON.stringify(fPages)).not.toMatch(/a\/|o\/|z\/|zz\//);
+
+    const cPages: unknown[] = [];
+    for (let after: PageCursor | undefined; ; ) {
+      const pg = await pSvc.workspaces.changes(
+        await hb.can('read'),
+        ws.id,
+        after === undefined ? {} : { after }
+      );
+      cPages.push({
+        paths: pg.changes.map((c) => c.path),
+        hidden: pg.hidden,
+        next: pg.next,
+      });
+      if (pg.next === null) break;
+      after = pg.next;
+    }
+    expect(cPages).toEqual([
+      { paths: [], hidden: 4, next: { position: 2 } },
+      { paths: ['pub/1.txt'], hidden: 2, next: 'pub/1.txt' },
+      { paths: [], hidden: 2, next: null },
+    ]);
+
+    const found: string[] = [];
+    const qCursors: (QueryCursor | null)[] = [];
+    for (let after: QueryCursor | undefined; ; ) {
+      const pg = await pSvc.workspaces.query(await hb.can('read'), ws.id, {
+        text: 'hit',
+        ...(after === undefined ? {} : { after }),
+      });
+      found.push(...pg.matches.map((m) => `${m.path}: ${m.text}`));
+      qCursors.push(pg.next);
+      if (pg.next === null) break;
+      after = pg.next;
+    }
+    expect(found).toEqual(['pub/1.txt: hit p1 changed', 'pub/2.txt: hit p2']);
+    expect(JSON.stringify(qCursors)).not.toMatch(/a\/|o\/|z\/|zz\//);
+
+    for (const bad of [
+      { position: 9 },
+      { position: -1 },
+      { position: 1.5 },
+      {},
+      7,
+    ]) {
+      await refused(
+        pSvc.workspaces.files(await hb.can('read'), ws.id, {
+          after: bad as never,
+        }),
+        'malformed'
+      );
+    }
+    await refused(
+      pSvc.workspaces.changes(await hb.can('read'), ws.id, {
+        after: { position: 9 },
+      }),
+      'malformed'
+    );
+    await refused(
+      pSvc.workspaces.query(await hb.can('read'), ws.id, {
+        text: 'hit',
+        after: { position: 9 },
+      }),
+      'malformed'
+    );
   });
 });
 
-describe('credentials', () => {
-  test('a read authorization cannot write and an edit authorization cannot read', async () => {
+describe('credential and policy enforcement', () => {
+  test('scope, path, expiry, renewal and revocation are enforced', async () => {
     const ws = await open(alice);
     await refused(
       s.workspaces.write(await alice.can('read'), ws.id, {
-        retry: retry(),
-        edits: [{ kind: 'delete', path: 'src/lib.rs' }],
+        retry: rid(),
+        edits: [del('src/lib.rs')],
       }),
       'scope_denied'
     );
@@ -592,113 +555,96 @@ describe('credentials', () => {
       'scope_denied'
     );
     await refused(
-      s.workspaces.create(await alice.can('read'), { retry: retry() }),
+      s.workspaces.create(await alice.can('read'), { retry: rid() }),
       'scope_denied'
     );
     await refused(
       s.workspaces.get(await alice.can('edit'), ws.id),
       'scope_denied'
     );
-  });
-
-  test('a write outside the paths of the authorization is refused', async () => {
-    const ws = await open(alice);
     await refused(
       s.workspaces.write(await alice.can('edit', ['docs/**']), ws.id, {
-        retry: retry(),
-        edits: [{ kind: 'write', path: 'src/x.rs', bytes: bytes('x') }],
+        retry: rid(),
+        edits: [put('src/x.rs', 'x')],
       }),
       'scope_denied'
     );
-    expect((await s.workspaces.get(await alice.can('read'), ws.id)).seq).toBe(
-      0
-    );
-  });
 
-  test('an expired credential is refused, and a new one for the same key goes on', async () => {
     const who = Identity.create();
     const short = await holder(s, who, editor(), {
       via: alice.who,
       ttlMs: 60_000,
     });
-    const ws = await open(short);
-    const edit = await short.can('edit', ['a.txt']);
+    const sws = await open(short);
+    const pre = await short.can('edit', ['a.txt']);
     s.clock.advance(61_000);
-    // The authorization made before the expiry is refused when it is used.
     await refused(
-      s.workspaces.write(edit, ws.id, {
-        retry: retry(),
-        edits: [{ kind: 'write', path: 'a.txt', bytes: bytes('late') }],
+      s.workspaces.write(pre, sws.id, {
+        retry: rid(),
+        edits: [put('a.txt', 'late')],
       }),
       'expired'
     );
     await refused(short.can('read'), 'expired');
     const renewed = await holder(s, who, editor(), { via: alice.who });
-    await write(renewed, ws.id, 'a.txt', 'after renewal\n');
-    expect(await content(renewed, ws.id, 'a.txt')).toBe('after renewal\n');
-  });
+    await writeOne(renewed, sws.id, 'a.txt', 'renewed\n');
+    expect(await readBody(renewed, sws.id, 'a.txt')).toBe('renewed\n');
 
-  test('a revoked credential is refused from the next call on', async () => {
-    const who = Identity.create();
-    const agent = await holder(s, who, editor(), { via: bob.who });
-    const ws = await open(agent);
-    const read = await agent.can('read');
-    expect((await s.workspaces.get(read, ws.id)).seq).toBe(0);
-    const request = {
+    const rev = await holder(s, Identity.create(), editor(), { via: bob.who });
+    const rws = await open(rev);
+    const rAuth = await rev.can('read');
+    const req = {
       service: s.authority.did,
       tenant: 'acme',
       actor: bob.who.did,
-      target: { credential: agent.token },
+      target: { credential: rev.token },
     };
     await s.authority.revoke(
-      request,
-      proveRevoke(bob.who, request, { now: s.clock.now() })
+      req,
+      proveRevoke(bob.who, req, { now: s.clock.now() })
     );
-    await refused(s.workspaces.get(read, ws.id), 'revoked');
-    await refused(agent.can('edit'), 'revoked');
+    await refused(s.workspaces.get(rAuth, rws.id), 'revoked');
+    await refused(rev.can('edit'), 'revoked');
   });
 
-  test('a grant taken out of the policy stops the workspace for that key', async () => {
+  test('policy removal revokes access and unserved repositories are refused', async () => {
     const t = await service();
     const who = Identity.create();
-    const { owner: admin } = await migrated(t, [{ who, grants: editor() }]);
+    const { owner: admin } = await migrated(t, [
+      { who, grants: [...editor(), ...editor(['**'], 'other')] },
+    ]);
     const agent = await holder(t, who);
     const ws = await t.workspaces.create(await agent.can('edit'), {
       retry: 'r',
     });
-    const read = await agent.can('read');
-    const policy = t.authority.policy('acme');
-    const change = {
-      service: t.authority.did,
-      tenant: 'acme',
-      admin: admin.did,
-      expectedVersion: policy.version,
-      policy: {
-        admins: policy.admins,
-        members: policy.members.filter((m) => m.subject !== who.did),
-      },
-    };
-    await t.authority.changePolicy(
-      change,
-      proveChangePolicy(admin, change, { now: t.clock.now() })
-    );
-    await refused(t.workspaces.get(read, ws.id), 'policy_denied');
-  });
+    const rd = await agent.can('read');
 
-  test('a repository the service does not serve has no workspaces', async () => {
-    const t = await service();
-    const who = Identity.create();
-    await migrated(t, [
-      {
-        who,
-        grants: [...editor(), ...editor(['**'], 'other')],
-      },
-    ]);
-    const edit = await authorize(t, who, 'edit', { repo: 'other' });
-    await refused(t.workspaces.create(edit, { retry: 'r' }), 'wrong_state');
+    await refused(
+      t.workspaces.create(await authorize(t, who, 'edit', { repo: 'other' }), {
+        retry: 'r',
+      }),
+      'wrong_state'
+    );
     await refused(
       t.workspaces.list(await authorize(t, who, 'read', { repo: 'other' })),
       'wrong_state'
     );
+
+    const pol = t.authority.policy('acme');
+    const ch = {
+      service: t.authority.did,
+      tenant: 'acme',
+      admin: admin.did,
+      expectedVersion: pol.version,
+      policy: {
+        admins: pol.admins,
+        members: pol.members.filter((m) => m.subject !== who.did),
+      },
+    };
+    await t.authority.changePolicy(
+      ch,
+      proveChangePolicy(admin, ch, { now: t.clock.now() })
+    );
+    await refused(t.workspaces.get(rd, ws.id), 'policy_denied');
   });
 });

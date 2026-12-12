@@ -21,8 +21,14 @@ export const clientDir = join(distDir, 'client');
 // dist/server with dist/client as its assets instead of Vite's dev server.
 // workerd runs those files unchanged, with the same local Postgres, Durable
 // Object and R2 storage, environment and test hooks as startDev.
+let builtProd: Promise<void> | undefined;
+
 export async function startProd(options: DevOptions = {}): Promise<Dev> {
-  await buildProd();
+  builtProd ??= buildProd().catch((err) => {
+    builtProd = undefined;
+    throw err;
+  });
+  await builtProd;
   return startDev({
     ...options,
     env: { ...options.env, HUB_SERVE_BUILD: '1' },

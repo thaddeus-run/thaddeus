@@ -27,25 +27,53 @@ import {
   Migrator,
   PATCH_FILES,
   Source,
+  transfer,
 } from '../src';
 
 await ready();
 
-export const bytes = (text: string): Uint8Array =>
-  new TextEncoder().encode(text);
-export const text = (data: Uint8Array): string =>
-  new TextDecoder().decode(data);
+export const ACME = { tenant: 'acme', repo: 'web' } as const;
+export const ALL: Scope[] = ['read', 'edit', 'integrate'];
+export const bytes = (s: string): Uint8Array => new TextEncoder().encode(s);
+export const text = (d: Uint8Array): string => new TextDecoder().decode(d);
 
-// A clock the trusted service reads, so tests can expire a consent.
 export class Clock {
-  #now: number = Date.now();
+  #now = Date.now();
   now = (): number => this.#now;
   advance(ms: number): void {
     this.#now += ms;
   }
 }
 
-/** A keyless server in this process, reached through `fetch`. */
+/** MemoryBackend that records reads, writes, and prefix scans. */
+export class CountingBackend extends MemoryBackend {
+  readonly gets: string[] = [];
+  readonly scans: string[] = [];
+  readonly writes: string[] = [];
+
+  override async get(key: string): Promise<Uint8Array | undefined> {
+    this.gets.push(key);
+    return super.get(key);
+  }
+  override async put(key: string, value: Uint8Array): Promise<void> {
+    this.writes.push(key);
+    return super.put(key, value);
+  }
+  override async putIfAbsent(key: string, value: Uint8Array): Promise<boolean> {
+    this.writes.push(key);
+    return super.putIfAbsent(key, value);
+  }
+  override async openScan(
+    prefix: string
+  ): ReturnType<MemoryBackend['openScan']> {
+    this.scans.push(prefix);
+    return super.openScan(prefix);
+  }
+  forget(): void {
+    this.gets.length = this.scans.length = this.writes.length = 0;
+  }
+}
+
 export interface Keyless {
   readonly url: string;
   readonly fetch: (req: Request) => Promise<Response>;
@@ -56,11 +84,6 @@ export function keyless(url = 'http://keyless.test'): Keyless {
   return { url, fetch: server.fetch.bind(server) };
 }
 
-/**
- * The "why" `push -m` signs for each operation it publishes: what it says,
- * the actor kind (human by default), an optional task and prompt, and the
- * actor who signs it (the pushing author by default).
- */
 export interface Why {
   readonly intent: string;
   readonly reasoning?: string;
@@ -70,55 +93,43 @@ export interface Why {
   readonly actor?: Identity;
 }
 
-/** One identity's view of a source repository: its client and a clone. */
+/** One identity's view of a keyless source repository. */
 export class Author {
-  readonly identity: Identity;
-  readonly client: Client;
-  readonly name: string;
-  repo: Repo;
   #work = 0;
-
-  constructor(identity: Identity, client: Client, name: string, repo: Repo) {
-    this.identity = identity;
-    this.client = client;
-    this.name = name;
-    this.repo = repo;
-  }
+  constructor(
+    readonly identity: Identity,
+    readonly client: Client,
+    readonly name: string,
+    public repo: Repo
+  ) {}
 
   static async create(
-    server: Keyless,
+    srv: Keyless,
     owner: Identity,
     name: string
   ): Promise<Author> {
-    const client = new Client(server.url, owner, server.fetch);
+    const client = new Client(srv.url, owner, srv.fetch);
     await client.createRepo(name);
     const { repo } = await client.clone(name, new MemoryBackend());
     return new Author(owner, client, name, repo);
   }
 
   static async join(
-    server: Keyless,
+    srv: Keyless,
     who: Identity,
     name: string
   ): Promise<Author> {
-    const client = new Client(server.url, who, server.fetch);
+    const client = new Client(srv.url, who, srv.fetch);
     const { repo } = await client.clone(name, new MemoryBackend());
     return new Author(who, client, name, repo);
   }
 
-  /**
-   * Commits `files` (null deletes) on a fresh view forked from `base` and
-   * uploads them. `shareWith` also gets a capability for each new file, as
-   * the CLI does for the owner when a delegate pushes. `why` attaches a
-   * signed provenance claim to every operation, as `push -m` does: by this
-   * author unless it names another actor.
-   */
   async commit(
     files: Record<string, string | null>,
-    options: { base?: string; shareWith?: Identity; why?: Why } = {}
+    opts: { base?: string; shareWith?: Identity; why?: Why } = {}
   ): Promise<string[]> {
     const view = `work/${this.#work++}`;
-    this.repo.log.fork(view, options.base ?? 'main');
+    this.repo.log.fork(view, opts.base ?? 'main');
     const ops: Op[] = [];
     for (const [path, content] of Object.entries(files)) {
       if (content === null) {
@@ -132,17 +143,17 @@ export class Author {
         this.identity
       );
       ops.push(op);
-      if (options.shareWith !== undefined && op.payload !== null) {
+      if (opts.shareWith !== undefined && op.payload !== null) {
         await this.repo.store.grant(
           op.payload,
-          options.shareWith.toPublic(),
+          opts.shareWith.toPublic(),
           this.identity
         );
       }
     }
     const provenance: Provenance[] = [];
-    const { why } = options;
-    if (why !== undefined) {
+    if (opts.why !== undefined) {
+      const { why } = opts;
       const log = new ProvenanceLog(this.repo.store);
       for (const op of ops) {
         provenance.push(
@@ -165,10 +176,10 @@ export class Author {
     return heads;
   }
 
-  /** Lands heads onto a shared view; only the owner can sign that. */
   async land(heads: readonly string[], into = 'main'): Promise<void> {
-    const outcome = await this.client.land(this.name, this.repo, heads, into);
-    expect(outcome.landed).toBe(true);
+    expect(
+      (await this.client.land(this.name, this.repo, heads, into)).landed
+    ).toBe(true);
   }
 
   async publish(
@@ -196,7 +207,6 @@ export class Author {
   }
 }
 
-/** The trusted service: authority, key custody and migrator over one backend. */
 export interface Service {
   readonly clock: Clock;
   readonly identity: Identity;
@@ -209,18 +219,18 @@ export interface Service {
 }
 
 export async function service(
-  options: {
+  opts: {
     backend?: MemoryBackend | FileBackend;
     clock?: Clock;
     identity?: Identity;
     rootBytes?: Uint8Array;
   } = {}
 ): Promise<Service> {
-  const clock = options.clock ?? new Clock();
-  const identity = options.identity ?? Identity.create();
-  const backend = options.backend ?? new MemoryBackend();
+  const clock = opts.clock ?? new Clock();
+  const identity = opts.identity ?? Identity.create();
+  const backend = opts.backend ?? new MemoryBackend();
   const rootBytes =
-    options.rootBytes ?? crypto.getRandomValues(new Uint8Array(32));
+    opts.rootBytes ?? crypto.getRandomValues(new Uint8Array(32));
   const authority = await Authority.open({
     backend,
     signer: identity,
@@ -249,9 +259,6 @@ export async function service(
   };
 }
 
-export const ALL: Scope[] = ['read', 'edit', 'integrate'];
-
-/** Creates a tenant whose members get every migration scope on `repos`. */
 export async function tenant(
   s: Service,
   name: string,
@@ -275,15 +282,50 @@ export interface Steps {
   readonly integrate: Authorization;
 }
 
-/** A human session for `who` and one authorization per migration scope. */
+/** Issues a session for `who` and returns an authorizer for scopes on `paths`. */
+export async function grantAuth(
+  s: Service,
+  who: Identity,
+  scope: Scope,
+  paths: string[] = ['**'],
+  except: string[] = [],
+  target: { tenant: string; repo: string } = ACME
+): Promise<Authorization> {
+  const ex = except.length === 0 ? {} : { except };
+  const req = {
+    service: s.authority.did,
+    tenant: target.tenant,
+    principal: who.did,
+    subject: who.did,
+    kind: 'human' as const,
+    grants: [{ repo: target.repo, scopes: [scope], paths, ...ex }],
+  };
+  const now = s.clock.now();
+  const { token } = await s.authority.issue(req, proveIssue(who, req, { now }));
+  const act = { scope, tenant: target.tenant, repo: target.repo, paths, ...ex };
+  return s.authority.authorize(
+    token,
+    act,
+    proveAction(who, token, act, { now })
+  );
+}
+
+export const readOnly = (
+  s: Service,
+  who: Identity,
+  paths: string[],
+  except: string[] = [],
+  target: { tenant: string; repo: string } = ACME
+): Promise<Authorization> => grantAuth(s, who, 'read', paths, except, target);
+
 export async function steps(
   s: Service,
   who: Identity,
-  tenantName: string,
-  repo: string,
+  tenantName: string = ACME.tenant,
+  repo: string = ACME.repo,
   scopes: Scope[] = ALL
 ): Promise<Steps> {
-  const request = {
+  const req = {
     service: s.authority.did,
     tenant: tenantName,
     principal: who.did,
@@ -291,16 +333,14 @@ export async function steps(
     kind: 'human' as const,
     grants: [{ repo, scopes, paths: ['**'] }],
   };
-  const { token } = await s.authority.issue(
-    request,
-    proveIssue(who, request, { now: s.clock.now() })
-  );
+  const now = s.clock.now();
+  const { token } = await s.authority.issue(req, proveIssue(who, req, { now }));
   const use = (scope: Scope) => {
-    const action = { scope, tenant: tenantName, repo, paths: ['**'] };
+    const act = { scope, tenant: tenantName, repo, paths: ['**'] };
     return s.authority.authorize(
       token,
-      action,
-      proveAction(who, token, action, { now: s.clock.now() })
+      act,
+      proveAction(who, token, act, { now })
     );
   };
   return {
@@ -310,58 +350,46 @@ export async function steps(
   };
 }
 
-/**
- * Runs the patches step to the end, as the CLI does between the uploads and
- * verify. Verify refuses until it has.
- */
 export async function buildPatches(
   migrator: Migrator,
   st: Pick<Steps, 'read' | 'edit'>
 ): Promise<void> {
   let done = false;
-  while (!done) {
+  while (!done)
     done = (await migrator.patches(st.read, st.edit, PATCH_FILES)).done;
-  }
 }
 
-// A read authorization for `who` in acme/web that covers only `paths`, less
-// the patterns in `except`.
-export async function readOnly(
+export const consentFor = (
+  source: Source,
+  owner: Identity,
   s: Service,
-  who: Identity,
-  paths: string[],
-  except: string[] = []
-): Promise<Authorization> {
-  const left = except.length === 0 ? {} : { except };
-  const request = {
-    service: s.authority.did,
-    tenant: 'acme',
-    principal: who.did,
-    subject: who.did,
-    kind: 'human' as const,
-    grants: [{ repo: 'web', scopes: ['read' as const], paths, ...left }],
-  };
-  const { token } = await s.authority.issue(
-    request,
-    proveIssue(who, request, { now: s.clock.now() })
-  );
-  const action = {
-    scope: 'read' as const,
-    tenant: 'acme',
-    repo: 'web',
-    paths,
-    ...left,
-  };
-  return s.authority.authorize(
-    token,
-    action,
-    proveAction(who, token, action, { now: s.clock.now() })
-  );
+  target: { tenant: string; repo: string } = ACME,
+  opts?: { now?: number; lifetimeMs?: number }
+): string =>
+  source.consent(owner, { service: s.authority.did, ...target }, opts);
+
+/** Runs consent, begin, transfer, patches, verify, and cutover for `source`. */
+export async function migrateRepo(
+  s: Service,
+  source: Source,
+  owner: Identity,
+  target: { tenant: string; repo: string } = ACME
+): Promise<{
+  token: string;
+  st: Steps;
+  report: Awaited<ReturnType<Migrator['verify']>>;
+  cut: Awaited<ReturnType<Migrator['cutover']>>;
+}> {
+  const token = consentFor(source, owner, s, target);
+  const st = await steps(s, owner, target.tenant, target.repo);
+  await s.migrator.begin(st.edit, token, source.evidence);
+  await transfer(source, owner, s.migrator, st.edit, token);
+  await buildPatches(s.migrator, st);
+  const report = await s.migrator.verify(st.read);
+  const cut = await s.migrator.cutover(st.integrate, await source.latest());
+  return { token, st, report, cut };
 }
 
-// How many plaintext reads or writes key custody has audited for acme. Each
-// open and each seal writes one record, so a step's opens are the
-// difference across it.
 export async function audited(
   s: Service,
   event: 'plaintext.read' | 'plaintext.write'
@@ -370,18 +398,13 @@ export async function audited(
     .length;
 }
 
-/** Reads `author`'s repository as its owner's client would for migration. */
-export function readSource(
-  server: Keyless,
+export const readSource = (
+  srv: Keyless,
   owner: Identity,
   name: string
-): Promise<Source> {
-  return Source.read(new Client(server.url, owner, server.fetch), name, {
-    server: server.url,
-  });
-}
+): Promise<Source> =>
+  Source.read(new Client(srv.url, owner, srv.fetch), name, { server: srv.url });
 
-/** Asserts that `promise` rejects with a MigrationError carrying `code`. */
 export async function refused(
   promise: Promise<unknown> | (() => unknown),
   code: MigrationErrorCode
@@ -389,45 +412,43 @@ export async function refused(
   let caught: unknown;
   try {
     await (typeof promise === 'function' ? promise() : promise);
-  } catch (error) {
-    caught = error;
+  } catch (e) {
+    caught = e;
   }
   expect(caught).toBeInstanceOf(MigrationError);
   expect((caught as MigrationError).code).toBe(code);
   return caught as MigrationError;
 }
 
-/** A FileBackend directory, removed by `cleanup`. */
 export function tempDir(): { dir: string; cleanup(): void } {
   const dir = mkdtempSync(join(tmpdir(), 'thaddeus-migrate-'));
   return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
-/** Every byte the service has stored, for scanning. */
 export async function storedBytes(
   backend: MemoryBackend | FileBackend
 ): Promise<Uint8Array[]> {
   const out: Uint8Array[] = [];
   for (const key of await backend.list('')) {
-    const value = await backend.get(key);
-    if (value !== undefined) out.push(value);
+    const val = await backend.get(key);
+    if (val !== undefined) out.push(val);
   }
   return out;
 }
 
-/** True when `needle` occurs in any of `haystack`, raw or as hex or base64. */
 export function contains(
   haystack: readonly Uint8Array[],
   needle: Uint8Array
 ): boolean {
+  const buf = Buffer.from(needle);
   const forms = [
-    Buffer.from(needle),
-    Buffer.from(Buffer.from(needle).toString('hex')),
-    Buffer.from(Buffer.from(needle).toString('base64')),
-    Buffer.from(Buffer.from(needle).toString('base64url')),
+    buf,
+    Buffer.from(buf.toString('hex')),
+    Buffer.from(buf.toString('base64')),
+    Buffer.from(buf.toString('base64url')),
   ];
-  return haystack.some((bytesIn) => {
-    const hay = Buffer.from(bytesIn);
-    return forms.some((form) => hay.includes(form));
+  return haystack.some((b) => {
+    const hay = Buffer.from(b);
+    return forms.some((f) => hay.includes(f));
   });
 }

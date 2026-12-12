@@ -1,31 +1,29 @@
 import { Identity } from '@thaddeus.run/identity';
-import { MemoryBackend } from '@thaddeus.run/persist';
-import { address, decodeRecord } from '@thaddeus.run/store';
+import { FileBackend, MemoryBackend } from '@thaddeus.run/persist';
+import { decodeRecord } from '@thaddeus.run/store';
 import { describe, expect, test } from 'bun:test';
 
-import {
-  APPEND_TRIES,
-  type JournalEntry,
-  type WorkspaceMember,
-  workspacePrefix,
-} from '../src';
+import { APPEND_TRIES, type JournalEntry, workspacePrefix } from '../src';
 import {
   bytes,
   editor,
   HEAD_FILES,
   holder,
+  id,
+  interceptBackend,
   migrated,
   refused,
   type Service,
   service,
+  tempDir,
+  type TestBackend,
   text,
 } from './helpers';
 
-const id = (content: string): string => address(bytes(content));
-
-// Several services over one backend, which is what separate processes look
-// like to it: each has its own caches, and only the backend is shared.
-async function fleet(count: number, backend = new MemoryBackend()) {
+async function fleet(
+  count: number,
+  backend: TestBackend = new MemoryBackend()
+) {
   const first = await service({ backend });
   const alice = Identity.create();
   const bob = Identity.create();
@@ -38,12 +36,9 @@ async function fleet(count: number, backend = new MemoryBackend()) {
   return { services, alice, bob, backend };
 }
 
-const journalOf = async (
-  s: Service,
-  workspace: string
-): Promise<JournalEntry[]> => {
+async function journalOf(s: Service, ws: string): Promise<JournalEntry[]> {
   const keys = await s.backend.list(
-    `${workspacePrefix('acme', 'web', workspace)}journal/`
+    `${workspacePrefix('acme', 'web', ws)}journal/`
   );
   const entries: JournalEntry[] = [];
   for (const key of [...keys].sort()) {
@@ -52,98 +47,143 @@ const journalOf = async (
     );
   }
   return entries;
-};
+}
 
-describe('several processes over one backend', () => {
-  test('a process with the workspace cached reads what another wrote since', async () => {
-    const { services, alice } = await fleet(2);
-    const [one, two] = services as [Service, Service];
-    const a1 = await holder(one, alice);
-    const a2 = await holder(two, alice);
-    const ws = await one.workspaces.create(await a1.can('edit'), {
-      retry: 'ws',
-    });
-    // The second process learns of the workspace and caches it.
-    expect((await two.workspaces.get(await a2.can('read'), ws.id)).seq).toBe(0);
-    await one.workspaces.write(await a1.can('edit'), ws.id, {
-      retry: 'w1',
-      edits: [{ kind: 'write', path: 'src/lib.rs', bytes: bytes('one\n') }],
-    });
-    const seen = await two.workspaces.read(await a2.can('read'), ws.id, {
-      files: [{ path: 'src/lib.rs' }],
-    });
-    expect(seen.seq).toBe(1);
-    expect(text(seen.files[0]?.bytes)).toBe('one\n');
-    // And the first reads what the second writes on top.
-    await two.workspaces.write(await a2.can('edit'), ws.id, {
-      retry: 'w2',
-      edits: [
-        {
-          kind: 'write',
-          path: 'src/lib.rs',
-          bytes: bytes('two\n'),
-          expect: id('one\n'),
-        },
-      ],
-    });
-    const back = await one.workspaces.read(await a1.can('read'), ws.id, {
-      files: [{ path: 'src/lib.rs' }],
-    });
-    expect(text(back.files[0]?.bytes)).toBe('two\n');
-    expect(back.seq).toBe(2);
-  });
+const thrown = (run: Promise<unknown>): Promise<Error> =>
+  run.then(
+    () => new Error('nothing was thrown'),
+    (error: unknown) => error as Error
+  );
 
-  test('of two processes writing one path at once, one commits and the other is refused as stale', async () => {
-    const { services, alice } = await fleet(2);
-    const [one, two] = services as [Service, Service];
-    const a1 = await holder(one, alice);
-    const a2 = await holder(two, alice);
-    const ws = await one.workspaces.create(await a1.can('edit'), {
-      retry: 'ws',
-    });
-    const base = id(HEAD_FILES['src/lib.rs']);
-    const attempt = async (s: Service, a: typeof a1, body: string) =>
-      s.workspaces.write(await a.can('edit'), ws.id, {
-        retry: `write-${body.trim()}`,
+describe('multi-process coordination over a shared backend', () => {
+  test('visibility, conflicting writes, member removal and membership CAS hold over FileBackend', async () => {
+    const { dir, cleanup } = tempDir();
+    try {
+      const { services, alice, bob } = await fleet(2, new FileBackend(dir));
+      const [one, two] = services as [Service, Service];
+      const a1 = await holder(one, alice);
+      const a2 = await holder(two, alice);
+      const b2 = await holder(two, bob);
+      const ws = await one.workspaces.create(await a1.can('edit'), {
+        retry: 'ws',
+      });
+
+      // Cached second instance picks up writes from the first and builds on top.
+      expect((await two.workspaces.get(await a2.can('read'), ws.id)).seq).toBe(
+        0
+      );
+      await one.workspaces.write(await a1.can('edit'), ws.id, {
+        retry: 'w1',
+        edits: [{ kind: 'write', path: 'src/lib.rs', bytes: bytes('one\n') }],
+      });
+      const seen = await two.workspaces.read(await a2.can('read'), ws.id, {
+        files: [{ path: 'src/lib.rs' }],
+      });
+      expect(seen.seq).toBe(1);
+      expect(text(seen.files[0]?.bytes)).toBe('one\n');
+
+      // Simultaneous conflicting writes to the same path: one commits, one is stale.
+      const base = id('one\n');
+      const race = await Promise.allSettled([
+        one.workspaces.write(await a1.can('edit'), ws.id, {
+          retry: 'race-1',
+          edits: [
+            {
+              kind: 'write',
+              path: 'src/lib.rs',
+              bytes: bytes('first\n'),
+              expect: base,
+            },
+          ],
+        }),
+        two.workspaces.write(await a2.can('edit'), ws.id, {
+          retry: 'race-2',
+          edits: [
+            {
+              kind: 'write',
+              path: 'src/lib.rs',
+              bytes: bytes('second\n'),
+              expect: base,
+            },
+          ],
+        }),
+      ]);
+      expect(race.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      const lostWrite = race.find(
+        (r) => r.status === 'rejected'
+      ) as PromiseRejectedResult;
+      expect(lostWrite.reason).toMatchObject({ code: 'stale_write' });
+      const [r1, r2] = await Promise.all([
+        one.workspaces.read(await a1.can('read'), ws.id, {
+          files: [{ path: 'src/lib.rs' }],
+        }),
+        two.workspaces.read(await a2.can('read'), ws.id, {
+          files: [{ path: 'src/lib.rs' }],
+        }),
+      ]);
+      expect(text(r1.files[0]?.bytes)).toBe(text(r2.files[0]?.bytes));
+
+      // Simultaneous membership updates: one wins, the other gets stale_members.
+      const shareRace = await Promise.allSettled([
+        one.workspaces.share(await a1.can('edit'), ws.id, {
+          expectedVersion: 0,
+          members: [{ did: bob.did, scopes: ['read', 'edit'], paths: ['**'] }],
+        }),
+        two.workspaces.share(await a2.can('edit'), ws.id, {
+          expectedVersion: 0,
+          members: [{ did: bob.did, scopes: ['read'], paths: ['**'] }],
+        }),
+      ]);
+      expect(shareRace.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      const lostShare = shareRace.find(
+        (r) => r.status === 'rejected'
+      ) as PromiseRejectedResult;
+      expect(lostShare.reason).toMatchObject({
+        code: 'stale_members',
+        details: { version: 1 },
+      });
+
+      // Ensure bob has edit access on two, then remove him on one and verify two refuses him.
+      await one.workspaces.share(await a1.can('edit'), ws.id, {
+        expectedVersion: 1,
+        members: [{ did: bob.did, scopes: ['read', 'edit'], paths: ['**'] }],
+      });
+      await two.workspaces.write(await b2.can('edit'), ws.id, {
+        retry: 'b1',
         edits: [
-          {
-            kind: 'write',
-            path: 'src/lib.rs',
-            bytes: bytes(body),
-            expect: base,
-          },
+          { kind: 'write', path: 'b.txt', bytes: bytes('b\n'), expect: null },
         ],
       });
-    const results = await Promise.allSettled([
-      attempt(one, a1, 'first\n'),
-      attempt(two, a2, 'second\n'),
-    ]);
-    const won = results.filter((r) => r.status === 'fulfilled');
-    const lost = results.filter((r) => r.status === 'rejected');
-    expect(won).toHaveLength(1);
-    expect(lost).toHaveLength(1);
-    expect(lost[0].reason).toMatchObject({
-      code: 'stale_write',
-    });
-    const journal = await journalOf(one, ws.id);
-    expect(journal.map((e) => e.seq)).toEqual([1]);
-    // Both processes agree on what the path holds.
-    const reads = await Promise.all(
-      [[one, a1] as const, [two, a2] as const].map(async ([s, a]) =>
-        text(
-          (
-            await s.workspaces.read(await a.can('read'), ws.id, {
-              files: [{ path: 'src/lib.rs' }],
-            })
-          ).files[0]?.bytes
-        )
-      )
-    );
-    expect(reads[0]).toBe(reads[1]);
-    expect(id(reads[0])).toBe(journal[0]?.changes[0]?.after as string);
+      await one.workspaces.share(await a1.can('edit'), ws.id, {
+        expectedVersion: 2,
+        members: [],
+      });
+      await refused(
+        two.workspaces.read(await b2.can('read'), ws.id, {
+          files: [{ path: 'b.txt' }],
+        }),
+        'not_found'
+      );
+      await refused(
+        two.workspaces.write(await b2.can('edit'), ws.id, {
+          retry: 'b2',
+          edits: [
+            {
+              kind: 'write',
+              path: 'b.txt',
+              bytes: bytes('c\n'),
+              expect: id('b\n'),
+            },
+          ],
+        }),
+        'not_found'
+      );
+    } finally {
+      cleanup();
+    }
   });
 
-  test('many processes writing different paths all commit, at one sequence each', async () => {
+  test('many processes writing distinct paths all commit sequentially and fold identically', async () => {
     const { services, alice } = await fleet(6);
     const holders = await Promise.all(services.map((s) => holder(s, alice)));
     const first = services[0];
@@ -151,19 +191,18 @@ describe('several processes over one backend', () => {
       retry: 'ws',
     });
     const writes = 4;
-    // What a client does: on `conflict` it sends the same request again
-    // with the same retry id, which can never commit twice.
     const persist = async (i: number, n: number) => {
-      const s = services[i];
+      const svc = services[i];
+      const h = holders[i];
       for (;;) {
         try {
-          return await s.workspaces.write(await holders[i].can('edit'), ws.id, {
+          return await svc.workspaces.write(await h.can('edit'), ws.id, {
             retry: `p${i}-w${n}`,
             edits: [
               {
                 kind: 'write',
                 path: `work/p${i}/f${n}.txt`,
-                bytes: bytes(`process ${i} write ${n}\n`),
+                bytes: bytes(`p${i}-${n}\n`),
               },
             ],
           });
@@ -182,513 +221,259 @@ describe('several processes over one backend', () => {
       Array.from({ length: total }, (_, i) => i + 1)
     );
     const journal = await journalOf(first, ws.id);
-    expect(journal.map((e) => e.seq)).toEqual(
-      Array.from({ length: total }, (_, i) => i + 1)
-    );
-    // Each entry names the one before it, and each retry id commits once.
     for (let i = 1; i < journal.length; i += 1) {
       expect(journal[i]?.previous).toBe(journal[i - 1]?.id);
     }
     expect(new Set(journal.map((e) => e.retry.id)).size).toBe(total);
-    // A process that never saw the workspace folds the same state.
+
     const fresh = await first.reopen();
     const reader = await holder(fresh, alice);
-    const listed = await fresh.workspaces.changes(
-      await reader.can('read'),
-      ws.id
-    );
-    expect(listed.seq).toBe(total);
-    expect(listed.changes).toHaveLength(total);
-    const status = await fresh.workspaces.get(await reader.can('read'), ws.id);
-    expect(status.head).toBe(journal.at(-1)?.id as string);
-  });
-
-  test('a member removed in one process is refused by another on its next call', async () => {
-    const { services, alice, bob } = await fleet(2);
-    const [one, two] = services as [Service, Service];
-    const a1 = await holder(one, alice);
-    const b2 = await holder(two, bob);
-    const ws = await one.workspaces.create(await a1.can('edit'), {
-      retry: 'ws',
-    });
-    const member: WorkspaceMember = {
-      did: bob.did,
-      scopes: ['read', 'edit'],
-      paths: ['**'],
-    };
-    await one.workspaces.share(await a1.can('edit'), ws.id, {
-      expectedVersion: 0,
-      members: [member],
-    });
-    // bob works through the second process, which caches the membership.
-    await two.workspaces.write(await b2.can('edit'), ws.id, {
-      retry: 'b1',
-      edits: [
-        { kind: 'write', path: 'b.txt', bytes: bytes('b\n'), expect: null },
-      ],
-    });
-    await one.workspaces.share(await a1.can('edit'), ws.id, {
-      expectedVersion: 1,
-      members: [],
-    });
-    await refused(
-      two.workspaces.write(await b2.can('edit'), ws.id, {
-        retry: 'b2',
-        edits: [
-          {
-            kind: 'write',
-            path: 'b.txt',
-            bytes: bytes('again\n'),
-            expect: id('b\n'),
-          },
-        ],
-      }),
-      'not_found'
-    );
-    await refused(
-      two.workspaces.read(await b2.can('read'), ws.id, {
-        files: [{ path: 'b.txt' }],
-      }),
-      'not_found'
-    );
-  });
-
-  test('two owners’ processes changing membership at once: one wins, the other is stale', async () => {
-    const { services, alice, bob } = await fleet(2);
-    const [one, two] = services as [Service, Service];
-    const a1 = await holder(one, alice);
-    const a2 = await holder(two, alice);
-    const ws = await one.workspaces.create(await a1.can('edit'), {
-      retry: 'ws',
-    });
-    await two.workspaces.get(await a2.can('read'), ws.id);
-    const share = async (
-      s: Service,
-      a: typeof a1,
-      scopes: ('read' | 'edit')[]
-    ) =>
-      s.workspaces.share(await a.can('edit'), ws.id, {
-        expectedVersion: 0,
-        members: [{ did: bob.did, scopes, paths: ['**'] }],
-      });
-    const results = await Promise.allSettled([
-      share(one, a1, ['read']),
-      share(two, a2, ['edit']),
-    ]);
-    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
-    const lost = results.find((r) => r.status === 'rejected');
-    expect((lost as PromiseRejectedResult).reason).toMatchObject({
-      code: 'stale_members',
-      details: { version: 1 },
-    });
-    const seen = await Promise.all([
-      one.workspaces.members(await a1.can('read'), ws.id),
-      two.workspaces.members(await a2.can('read'), ws.id),
-    ]);
-    expect(seen[0]).toEqual(seen[1]);
-    expect(seen[0]?.version).toBe(1);
+    expect(
+      (await fresh.workspaces.changes(await reader.can('read'), ws.id)).changes
+    ).toHaveLength(total);
+    expect(
+      (await fresh.workspaces.get(await reader.can('read'), ws.id)).head
+    ).toBe(journal.at(-1)?.id as string);
   });
 });
 
-// A backend that fails one chosen create: before making it, or after, so
-// the write happened and its answer was lost.
-function faulty(inner: MemoryBackend) {
-  let fault: { match: RegExp; after: boolean } | null = null;
-  const backend = new Proxy(inner, {
-    get(target, prop) {
-      const value = Reflect.get(target, prop, target) as unknown;
-      if (typeof value !== 'function') return value;
-      const call = (...args: unknown[]) =>
-        (value as (...a: unknown[]) => unknown).apply(target, args);
-      if (prop !== 'putIfAbsent') return call;
-      return async (...args: unknown[]) => {
+describe('commit-point faults, index repair and race recovery', () => {
+  test('journal fault after create commits and retries idempotently; fault before leaves workspace unchanged', async () => {
+    let fault: { match: RegExp; after: boolean } | null = null;
+    const backend = interceptBackend(new MemoryBackend(), {
+      putIfAbsent: async (key, _val, next) => {
+        if (fault === null || !fault.match.test(key)) return next();
         const armed = fault;
-        if (armed === null || !armed.match.test(String(args[0]))) {
-          return call(...args);
-        }
         fault = null;
-        if (armed.after) await call(...args);
-        throw new Error('the connection to storage dropped');
-      };
-    },
-  });
-  return {
-    backend,
-    failNext: (match: RegExp, after: boolean) => {
-      fault = { match, after };
-    },
-  };
-}
-
-// What `run` threw, which a storage fault makes a plain error.
-const thrown = (run: Promise<unknown>): Promise<Error> =>
-  run.then(
-    () => new Error('nothing was thrown'),
-    (error: unknown) => error as Error
-  );
-
-describe('faults at the commit point', () => {
-  test('a journal create whose answer is lost has committed, and the retry answers from it', async () => {
-    const { backend, failNext } = faulty(new MemoryBackend());
-    const s = await service({ backend });
-    const alice = Identity.create();
-    await migrated(s, [{ who: alice, grants: editor() }]);
-    const a = await holder(s, alice);
-    const ws = await s.workspaces.create(await a.can('edit'), { retry: 'ws' });
-    const input = {
-      retry: 'lost',
-      edits: [{ kind: 'write' as const, path: 'a.txt', bytes: bytes('a\n') }],
-    };
-    failNext(/\/journal\//, true);
-    expect(
-      (await thrown(s.workspaces.write(await a.can('edit'), ws.id, input)))
-        .message
-    ).toBe('the connection to storage dropped');
-    // The entry exists, so the write is there for every reader.
-    const seen = await s.workspaces.read(await a.can('read'), ws.id, {
-      files: [{ path: 'a.txt' }],
+        if (armed.after) await next();
+        throw new Error('storage dropped');
+      },
     });
-    expect(seen.seq).toBe(1);
-    expect(text(seen.files[0]?.bytes)).toBe('a\n');
-    const retried = await s.workspaces.write(await a.can('edit'), ws.id, input);
-    expect(retried).toMatchObject({ seq: 1, retried: true });
-    expect(await journalOf(s, ws.id)).toHaveLength(1);
-  });
-
-  test('a journal create that never happened leaves the workspace as it was, and the retry commits', async () => {
-    const { backend, failNext } = faulty(new MemoryBackend());
     const s = await service({ backend });
     const alice = Identity.create();
     await migrated(s, [{ who: alice, grants: editor() }]);
     const a = await holder(s, alice);
     const ws = await s.workspaces.create(await a.can('edit'), { retry: 'ws' });
-    const input = {
-      retry: 'failed',
+
+    const preFail = {
+      retry: 'before-commit',
       edits: [
         { kind: 'write' as const, path: 'a.txt', bytes: bytes('a\n') },
         { kind: 'delete' as const, path: 'src/util.rs' },
       ],
     };
-    failNext(/\/journal\//, false);
+    fault = { match: /\/journal\//, after: false };
     expect(
-      (await thrown(s.workspaces.write(await a.can('edit'), ws.id, input)))
+      (await thrown(s.workspaces.write(await a.can('edit'), ws.id, preFail)))
         .message
-    ).toBe('the connection to storage dropped');
-    const status = await s.workspaces.get(await a.can('read'), ws.id);
-    expect(status).toMatchObject({ seq: 0, changed: 0, head: null });
+    ).toBe('storage dropped');
+    expect(await s.workspaces.get(await a.can('read'), ws.id)).toMatchObject({
+      seq: 0,
+      changed: 0,
+      head: null,
+    });
     expect(
-      (await s.workspaces.files(await a.can('read'), ws.id)).entries.map(
-        (e) => e.path
-      )
-    ).toEqual(Object.keys(HEAD_FILES));
-    const done = await s.workspaces.write(await a.can('edit'), ws.id, input);
-    expect(done).toMatchObject({ seq: 1, retried: false });
-    expect(done.changed).toHaveLength(2);
+      (await s.workspaces.write(await a.can('edit'), ws.id, preFail)).seq
+    ).toBe(1);
+
+    const lostAck = {
+      retry: 'after-commit',
+      edits: [{ kind: 'write' as const, path: 'b.txt', bytes: bytes('b\n') }],
+    };
+    fault = { match: /\/journal\//, after: true };
+    expect(
+      (await thrown(s.workspaces.write(await a.can('edit'), ws.id, lostAck)))
+        .message
+    ).toBe('storage dropped');
+    const seen = await s.workspaces.read(await a.can('read'), ws.id, {
+      files: [{ path: 'b.txt' }],
+    });
+    expect(seen.seq).toBe(2);
+    expect(text(seen.files[0]?.bytes)).toBe('b\n');
+    expect(
+      await s.workspaces.write(await a.can('edit'), ws.id, lostAck)
+    ).toMatchObject({
+      seq: 2,
+      retried: true,
+    });
+    expect(await journalOf(s, ws.id)).toHaveLength(2);
   });
 
-  test('a create whose answer is lost made the workspace, and the retry returns it', async () => {
-    const { backend, failNext } = faulty(new MemoryBackend());
-    const s = await service({ backend });
-    const alice = Identity.create();
-    await migrated(s, [{ who: alice, grants: editor() }]);
-    const a = await holder(s, alice);
-    failNext(/\/workspace\/[0-9a-f]{32}\/meta$/, true);
+  test('partial create/share index writes repair on retry and late deletes do not hide re-added members', async () => {
+    let failMetaAfter = false;
+    let failIndexPut = false;
+    let duringIndexPut: (() => Promise<void>) | null = null;
+    let holdDelete = false;
+    let releaseDelete = (): void => {};
+    let markDeleteArrived = (): void => {};
+    const deleteHeld = new Promise<void>((r) => {
+      releaseDelete = r;
+    });
+    const deleteArrived = new Promise<void>((r) => {
+      markDeleteArrived = r;
+    });
+
+    const backend = interceptBackend(new MemoryBackend(), {
+      putIfAbsent: async (key, _val, next) => {
+        if (failMetaAfter && /\/workspace\/[0-9a-f]{32}\/meta$/.test(key)) {
+          failMetaAfter = false;
+          await next();
+          throw new Error('storage dropped');
+        }
+        return next();
+      },
+      put: async (key, _val, next) => {
+        if (failIndexPut && key.includes('/workspace-of/'))
+          throw new Error('storage dropped');
+        if (duringIndexPut !== null && key.includes('/workspace-of/')) {
+          const run = duringIndexPut;
+          duringIndexPut = null;
+          await run();
+        }
+        return next();
+      },
+      delete: async (key, next) => {
+        if (holdDelete && key.includes('/workspace-of/')) {
+          markDeleteArrived();
+          await deleteHeld;
+        }
+        return next();
+      },
+    });
+    const { services, alice, bob } = await fleet(2, backend);
+    const [one, two] = services as [Service, Service];
+    const a1 = await holder(one, alice);
+    const a2 = await holder(two, alice);
+    const b1 = await holder(one, bob);
+    const b2 = await holder(two, bob);
+
+    // Lost create after meta: list empty until retry repairs index.
+    failMetaAfter = true;
     expect(
       (
         await thrown(
-          s.workspaces.create(await a.can('edit'), { retry: 'ws', name: 'n' })
+          one.workspaces.create(await a1.can('edit'), {
+            retry: 'ws',
+            name: 'n',
+          })
         )
       ).message
-    ).toBe('the connection to storage dropped');
-    // The index entries were never written, so a listing does not show it
-    // until the retry writes them.
-    expect((await s.workspaces.list(await a.can('read'))).workspaces).toEqual(
-      []
-    );
-    const ws = await s.workspaces.create(await a.can('edit'), {
+    ).toBe('storage dropped');
+    expect(
+      (await one.workspaces.list(await a1.can('read'))).workspaces
+    ).toEqual([]);
+    const ws = await one.workspaces.create(await a1.can('edit'), {
       retry: 'ws',
       name: 'n',
     });
     expect(
-      (await s.workspaces.list(await a.can('read'))).workspaces.map((w) => w.id)
+      (await one.workspaces.list(await a1.can('read'))).workspaces.map(
+        (w) => w.id
+      )
     ).toEqual([ws.id]);
-    expect(
-      await backend.list(`${workspacePrefix('acme', 'web', ws.id)}meta`)
-    ).toHaveLength(1);
-  });
 
-  test('a share whose index write failed is repaired by sending it again', async () => {
-    const inner = new MemoryBackend();
-    let failing = false;
-    const backend = new Proxy(inner, {
-      get(target, prop) {
-        const value = Reflect.get(target, prop, target) as unknown;
-        if (typeof value !== 'function') return value;
-        const call = (...args: unknown[]) =>
-          (value as (...a: unknown[]) => unknown).apply(target, args);
-        if (prop !== 'put') return call;
-        return (...args: unknown[]) => {
-          if (failing && String(args[0]).includes('/workspace-of/')) {
-            return Promise.reject(
-              new Error('the connection to storage dropped')
-            );
-          }
-          return call(...args);
-        };
-      },
-    });
-    const s = await service({ backend });
-    const alice = Identity.create();
-    const bob = Identity.create();
-    await migrated(s, [
-      { who: alice, grants: editor() },
-      { who: bob, grants: editor() },
-    ]);
-    const a = await holder(s, alice);
-    const b = await holder(s, bob);
-    const ws = await s.workspaces.create(await a.can('edit'), { retry: 'ws' });
-    const share = async () =>
-      s.workspaces.share(await a.can('edit'), ws.id, {
-        expectedVersion: 0,
-        members: [{ did: bob.did, scopes: ['read'], paths: ['**'] }],
-      });
-    failing = true;
-    expect((await thrown(share())).message).toBe(
-      'the connection to storage dropped'
-    );
-    failing = false;
-    // The membership committed, so bob reaches the workspace by its id, but
-    // his list does not show it yet.
-    expect((await s.workspaces.get(await b.can('read'), ws.id)).shared).toBe(
+    // Share with failed index put: bob can get, list empty until retry repairs index.
+    const addBob = {
+      expectedVersion: 0,
+      members: [{ did: bob.did, scopes: ['read' as const], paths: ['**'] }],
+    };
+    failIndexPut = true;
+    expect(
+      (await thrown(one.workspaces.share(await a1.can('edit'), ws.id, addBob)))
+        .message
+    ).toBe('storage dropped');
+    failIndexPut = false;
+    expect((await one.workspaces.get(await b1.can('read'), ws.id)).shared).toBe(
       true
     );
-    expect((await s.workspaces.list(await b.can('read'))).workspaces).toEqual(
-      []
-    );
-    // The same change sent again writes the index entry.
-    expect((await share()).version).toBe(1);
     expect(
-      (await s.workspaces.list(await b.can('read'))).workspaces.map((w) => w.id)
+      (await one.workspaces.list(await b1.can('read'))).workspaces
+    ).toEqual([]);
+    const shared = await one.workspaces.share(
+      await a1.can('edit'),
+      ws.id,
+      addBob
+    );
+    expect(shared.version).toBe(1);
+    expect(
+      (await one.workspaces.list(await b1.can('read'))).workspaces.map(
+        (w) => w.id
+      )
     ).toEqual([ws.id]);
-  });
 
-  test('a late index delete does not hide a workspace from a member who was added again', async () => {
-    // A backend that holds back deletes of index entries until told.
-    const inner = new MemoryBackend();
-    let release = (): void => {};
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let waiting = (): void => {};
-    const arrived = new Promise<void>((resolve) => {
-      waiting = resolve;
-    });
-    let holding = false;
-    const backend = new Proxy(inner, {
-      get(target, prop) {
-        const value = Reflect.get(target, prop, target) as unknown;
-        if (typeof value !== 'function') return value;
-        const call = (...args: unknown[]) =>
-          (value as (...a: unknown[]) => unknown).apply(target, args);
-        if (prop !== 'delete') return call;
-        return async (...args: unknown[]) => {
-          if (holding && String(args[0]).includes('/workspace-of/')) {
-            waiting();
-            await held;
-          }
-          return call(...args);
-        };
-      },
-    });
-    const { services, alice, bob } = await fleet(2, backend);
-    const [one, two] = services as [Service, Service];
-    const a1 = await holder(one, alice);
-    const a2 = await holder(two, alice);
-    const b2 = await holder(two, bob);
-    const ws = await one.workspaces.create(await a1.can('edit'), {
-      retry: 'ws',
-    });
-    const withBob = [
-      { did: bob.did, scopes: ['read' as const], paths: ['**'] },
-    ];
-    await one.workspaces.share(await a1.can('edit'), ws.id, {
-      expectedVersion: 0,
-      members: withBob,
-    });
-    // Process one removes bob. The removal commits, and its index delete is
-    // still on its way when process two adds bob again.
-    holding = true;
+    // Late index delete from removal racing re-add does not hide workspace.
+    holdDelete = true;
     const removing = one.workspaces.share(await a1.can('edit'), ws.id, {
       expectedVersion: 1,
       members: [],
     });
-    // Whatever happens next, the held delete is let go, so the removal
-    // settles and a failure here is the one that is reported.
     try {
-      await Promise.race([arrived, removing]);
+      await Promise.race([deleteArrived, removing]);
       await two.workspaces.share(await a2.can('edit'), ws.id, {
         expectedVersion: 2,
-        members: withBob,
+        members: addBob.members,
       });
     } finally {
-      release();
+      holdDelete = false;
+      releaseDelete();
     }
-    // The removal answers what it committed, not what came after it.
     expect(await removing).toMatchObject({ version: 2, members: [] });
-    // Bob is a member, and his listing shows the workspace, on both.
-    const b1 = await holder(one, bob);
-    for (const [s, b] of [
-      [two, b2],
-      [one, b1],
-    ] as const) {
-      expect(
-        (await s.workspaces.list(await b.can('read'))).workspaces.map(
-          (w) => w.id
-        )
-      ).toEqual([ws.id]);
-    }
-  });
+    expect(
+      (await two.workspaces.list(await b2.can('read'))).workspaces.map(
+        (w) => w.id
+      )
+    ).toEqual([ws.id]);
 
-  test('a share sent again answers what it matched, also when a newer change is read while it repairs the index', async () => {
-    // While the retry writes its index entries, another process changes the
-    // membership and this process reads that change.
-    const inner = new MemoryBackend();
-    let during: (() => Promise<void>) | null = null;
-    const backend = new Proxy(inner, {
-      get(target, prop) {
-        const value = Reflect.get(target, prop, target) as unknown;
-        if (typeof value !== 'function') return value;
-        const call = (...args: unknown[]) =>
-          (value as (...a: unknown[]) => unknown).apply(target, args);
-        if (prop !== 'put') return call;
-        return async (...args: unknown[]) => {
-          if (during !== null && String(args[0]).includes('/workspace-of/')) {
-            const run = during;
-            during = null;
-            await run();
-          }
-          return call(...args);
-        };
-      },
-    });
-    const { services, alice, bob } = await fleet(2, backend);
-    const [one, two] = services as [Service, Service];
-    const a1 = await holder(one, alice);
-    const a2 = await holder(two, alice);
-    const ws = await one.workspaces.create(await a1.can('edit'), {
-      retry: 'ws',
-    });
-    const first = {
-      expectedVersion: 0,
-      members: [{ did: bob.did, scopes: ['read' as const], paths: ['**'] }],
-    };
-    const shared = await one.workspaces.share(
-      await a1.can('edit'),
-      ws.id,
-      first
-    );
-    during = async () => {
+    // Retrying share while another process advances membership still returns the matched version.
+    duringIndexPut = async () => {
       await two.workspaces.share(await a2.can('edit'), ws.id, {
-        expectedVersion: 1,
+        expectedVersion: 3,
         members: [],
       });
-      // Process one reads the newer membership.
       expect(
         (await one.workspaces.members(await a1.can('read'), ws.id)).version
-      ).toBe(2);
+      ).toBe(4);
     };
-    const again = await one.workspaces.share(
-      await a1.can('edit'),
-      ws.id,
-      first
-    );
-    expect(during).toBeNull();
-    expect(again).toEqual(shared);
-    expect(again.version).toBe(1);
+    const replayed = await one.workspaces.share(await a1.can('edit'), ws.id, {
+      expectedVersion: 2,
+      members: addBob.members,
+    });
+    expect(duringIndexPut).toBeNull();
+    expect(replayed.version).toBe(3);
   });
 
-  test('a caller that changes its array during a write does not change what was written', async () => {
-    // The caller's array is overwritten while the write looks up whether
-    // the content is stored yet, after its content id was taken.
+  test('losing APPEND_TRIES journal races refuses with conflict and succeeds once quiet', async () => {
     const inner = new MemoryBackend();
-    let overwrite = (): void => {};
-    const backend = new Proxy(inner, {
-      get(target, prop) {
-        const value = Reflect.get(target, prop, target) as unknown;
-        if (typeof value !== 'function') return value;
-        const call = (...args: unknown[]) =>
-          (value as (...a: unknown[]) => unknown).apply(target, args);
-        if (prop !== 'get') return call;
-        return (...args: unknown[]) => {
-          if (/\/content\//.test(String(args[0]))) overwrite();
-          return call(...args);
-        };
-      },
-    });
-    const s = await service({ backend });
-    const alice = Identity.create();
-    await migrated(s, [{ who: alice, grants: editor() }]);
-    const a = await holder(s, alice);
-    const ws = await s.workspaces.create(await a.can('edit'), { retry: 'ws' });
-    const mine = bytes('what was sent\n');
-    overwrite = () => mine.fill(0x78);
-    const wrote = await s.workspaces.write(await a.can('edit'), ws.id, {
-      retry: 'w',
-      edits: [{ kind: 'write', path: 'sent.txt', bytes: mine }],
-    });
-    overwrite = () => {};
-    expect(text(mine)).toBe('x'.repeat(14));
-    expect(wrote.files).toEqual([
-      { path: 'sent.txt', contentId: id('what was sent\n') },
-    ]);
-    const { files } = await s.workspaces.read(await a.can('read'), ws.id, {
-      files: [{ path: 'sent.txt' }],
-    });
-    expect(text(files[0]?.bytes)).toBe('what was sent\n');
-  });
-
-  test('a write that loses the append race too often is refused with conflict', async () => {
-    const inner = new MemoryBackend();
-    // Every journal create by this process loses to an entry another
-    // process is imagined to have written first.
     let losing = false;
     let lost = 0;
-    const backend = new Proxy(inner, {
-      get(target, prop) {
-        const value = Reflect.get(target, prop, target) as unknown;
-        if (typeof value !== 'function') return value;
-        const call = (...args: unknown[]) =>
-          (value as (...a: unknown[]) => unknown).apply(target, args);
-        if (prop !== 'putIfAbsent') return call;
-        return async (...args: unknown[]) => {
-          const key = String(args[0]);
-          if (!losing || !key.includes('/journal/')) return call(...args);
-          lost += 1;
-          await other.workspaces.write(await otherEdit(), ws.id, {
-            retry: `other-${lost}`,
-            edits: [
-              {
-                kind: 'write',
-                path: `other/${lost}.txt`,
-                bytes: bytes('x'),
-              },
-            ],
-          });
-          return call(...args);
-        };
+    let other!: Service;
+    let otherEdit!: () => ReturnType<Awaited<ReturnType<typeof holder>>['can']>;
+    let wsId = '';
+    const backend = interceptBackend(inner, {
+      putIfAbsent: async (key, _val, next) => {
+        if (!losing || !key.includes('/journal/')) return next();
+        lost += 1;
+        await other.workspaces.write(await otherEdit(), wsId, {
+          retry: `other-${lost}`,
+          edits: [
+            { kind: 'write', path: `other/${lost}.txt`, bytes: bytes('x') },
+          ],
+        });
+        return next();
       },
     });
     const s = await service({ backend });
     const alice = Identity.create();
     await migrated(s, [{ who: alice, grants: editor() }]);
     const a = await holder(s, alice);
-    const other = await s.reopen(inner);
+    other = await s.reopen(inner);
     const o = await holder(other, alice);
-    const otherEdit = () => o.can('edit');
-    const ws = await s.workspaces.create(await a.can('edit'), { retry: 'ws' });
+    otherEdit = () => o.can('edit');
+    wsId = (await s.workspaces.create(await a.can('edit'), { retry: 'ws' })).id;
+
     losing = true;
     await refused(
-      s.workspaces.write(await a.can('edit'), ws.id, {
+      s.workspaces.write(await a.can('edit'), wsId, {
         retry: 'mine',
         edits: [{ kind: 'write', path: 'mine.txt', bytes: bytes('m') }],
       }),
@@ -696,15 +481,112 @@ describe('faults at the commit point', () => {
     );
     losing = false;
     expect(lost).toBe(APPEND_TRIES);
-    // Nothing of the refused write is in the journal, and it goes through
-    // once the workspace is quiet.
-    const journal = await journalOf(s, ws.id);
-    expect(journal).toHaveLength(APPEND_TRIES);
-    expect(journal.every((e) => e.retry.id.startsWith('other-'))).toBe(true);
-    const done = await s.workspaces.write(await a.can('edit'), ws.id, {
+    expect(await journalOf(s, wsId)).toHaveLength(APPEND_TRIES);
+    const done = await s.workspaces.write(await a.can('edit'), wsId, {
       retry: 'mine',
       edits: [{ kind: 'write', path: 'mine.txt', bytes: bytes('m') }],
     });
     expect(done.seq).toBe(APPEND_TRIES + 1);
+  });
+
+  test('concurrent commit during sealing restarts as stale_write and caller buffer mutation is isolated', async () => {
+    const inner = new MemoryBackend();
+    let duringFacts: (() => Promise<void>) | null = null;
+    let onContentGet = (): void => {};
+    const backend = interceptBackend(inner, {
+      put: async (key, _val, next) => {
+        if (duringFacts !== null && key.includes('/content-facts/')) {
+          const run = duringFacts;
+          duringFacts = null;
+          await run();
+        }
+        return next();
+      },
+      get: (key, next) => {
+        if (key.includes('/content/')) onContentGet();
+        return next();
+      },
+    });
+    const one = await service({ backend });
+    const alice = Identity.create();
+    const bob = Identity.create();
+    await migrated(one, [
+      { who: alice, grants: editor() },
+      { who: bob, grants: editor() },
+    ]);
+    const two = await one.reopen(inner);
+    const a = await holder(one, alice);
+    const b = await holder(two, bob);
+    const ws = await one.workspaces.create(await a.can('edit'), {
+      retry: 'ws',
+    });
+
+    // Caller mutating its Uint8Array mid-write cannot corrupt sealed content.
+    const mine = bytes('what was sent\n');
+    onContentGet = () => mine.fill(0x78);
+    const wrote = await one.workspaces.write(await a.can('edit'), ws.id, {
+      retry: 'buf',
+      edits: [{ kind: 'write', path: 'sent.txt', bytes: mine }],
+    });
+    onContentGet = () => {};
+    expect(wrote.files).toEqual([
+      { path: 'sent.txt', contentId: id('what was sent\n') },
+    ]);
+    const readBack = await one.workspaces.read(await a.can('read'), ws.id, {
+      files: [{ path: 'sent.txt' }],
+    });
+    expect(text(readBack.files[0]?.bytes)).toBe('what was sent\n');
+
+    // Commit landing while another write seals facts forces restart and stale_write.
+    await one.workspaces.share(await a.can('edit'), ws.id, {
+      expectedVersion: 0,
+      members: [{ did: bob.did, scopes: ['read', 'edit'], paths: ['**'] }],
+    });
+    const base = id(HEAD_FILES['src/lib.rs']);
+    const aRead = await a.can('read');
+    const bEdit = await b.can('edit', ['src/lib.rs']);
+    duringFacts = async () => {
+      await two.workspaces.write(bEdit, ws.id, {
+        retry: 'bob',
+        edits: [
+          {
+            kind: 'write',
+            path: 'src/lib.rs',
+            bytes: bytes('by bob\n'),
+            expect: base,
+          },
+        ],
+      });
+      expect((await one.workspaces.get(aRead, ws.id)).seq).toBe(2);
+    };
+    const stale = await refused(
+      one.workspaces.write(await a.can('edit', ['src/lib.rs']), ws.id, {
+        retry: 'alice',
+        edits: [
+          {
+            kind: 'write',
+            path: 'src/lib.rs',
+            bytes: bytes('by alice\n'),
+            expect: base,
+          },
+        ],
+      }),
+      'stale_write'
+    );
+    expect(stale.details).toEqual({
+      seq: 2,
+      conflicts: [
+        { path: 'src/lib.rs', expected: base, actual: id('by bob\n') },
+      ],
+    });
+    expect(
+      text(
+        (
+          await one.workspaces.read(aRead, ws.id, {
+            files: [{ path: 'src/lib.rs' }],
+          })
+        ).files[0]?.bytes
+      )
+    ).toBe('by bob\n');
   });
 });

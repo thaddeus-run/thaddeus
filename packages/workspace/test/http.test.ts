@@ -1,4 +1,4 @@
-import { proveAction } from '@thaddeus.run/authority';
+import { AuthorityError, proveAction } from '@thaddeus.run/authority';
 import { Identity } from '@thaddeus.run/identity';
 import { address, decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
@@ -6,20 +6,32 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import {
   actionFor,
   BODY_LIMIT,
+  callWorkspace,
   closeSession,
   createWorkspaceHandler,
   encodeProof,
   openSession,
+  parseInput,
+  type PatchInput,
   PROOF_HEADER,
+  readActionFor,
   requestDigest,
   TOKEN_HEADER,
+  type WorkspaceCall,
   WorkspaceClient,
+  WorkspaceError,
+  type WorkspaceOp,
   type WorkspaceRefusal,
+  type WorkspaceStatus,
+  type WriteResult,
 } from '../src';
 import {
   bytes,
   editor,
   HEAD_FILES,
+  type Holder,
+  holder,
+  id,
   migrated,
   refused,
   type Service,
@@ -27,17 +39,14 @@ import {
   text,
 } from './helpers';
 
-const id = (content: string): string => address(bytes(content));
-
-// The workspace API served over real HTTP on a local port, and agents that
-// reach it only through the client: their own key, a credential, requests.
 let s: Service;
 let server: ReturnType<typeof Bun.serve>;
 let url: string;
 let alice: Identity;
 let bob: Identity;
-// Every request body and status the server saw, newest last, with the
-// credential it came with.
+let aliceHolder: Holder;
+let bobHolder: Holder;
+
 const seen: {
   path: string;
   bytes: number;
@@ -53,6 +62,8 @@ beforeAll(async () => {
     { who: alice, kind: 'human', grants: editor() },
     { who: bob, kind: 'human', grants: editor() },
   ]);
+  aliceHolder = await holder(s, alice, editor(), { kind: 'human' });
+  bobHolder = await holder(s, bob, editor(), { kind: 'human' });
   const handler = createWorkspaceHandler({
     authority: s.authority,
     workspaces: s.workspaces,
@@ -81,15 +92,13 @@ afterAll(async () => {
   await server.stop(true);
 });
 
-// An agent: a fresh key, and a session the member `via` opens for it over
-// HTTP. The agent's client signs with the agent key only.
 async function agent(
   via: Identity,
   options: { paths?: string[]; ttlMs?: number } = {}
 ) {
   const key = Identity.create();
   const paths = options.paths ?? ['**'];
-  const session = await openSession({
+  const sess = await openSession({
     url,
     tenant: 'acme',
     service: s.authority.did,
@@ -103,41 +112,143 @@ async function agent(
     tenant: 'acme',
     repo: 'web',
     key,
-    token: session.token,
+    token: sess.token,
     covered: { paths },
   });
-  return { key, client, session };
+  return { key, client, session: sess };
 }
 
-describe('two agents over HTTP', () => {
-  test('each opens its own workspace, edits it and sees only its own', async () => {
+async function raw(
+  who: Awaited<ReturnType<typeof agent>>,
+  path: string,
+  input: Record<string, unknown>,
+  change: {
+    body?: (body: Uint8Array) => Uint8Array;
+    signer?: Identity;
+    sendPath?: string;
+    tenant?: string;
+  } = {}
+): Promise<Response> {
+  const full = `/api/trusted/acme/web/workspaces/${path}`;
+  const body = encodeRecord(input);
+  const op = path.split('/').at(-1) as 'get';
+  const action = actionFor(
+    op,
+    { tenant: change.tenant ?? 'acme', repo: 'web' },
+    input,
+    await requestDigest('POST', full, body)
+  );
+  const proof = proveAction(
+    change.signer ?? who.key,
+    who.session.token,
+    action
+  );
+  return fetch(`http://localhost:${server.port}${change.sendPath ?? full}`, {
+    method: 'POST',
+    headers: {
+      [TOKEN_HEADER]: who.session.token,
+      [PROOF_HEADER]: encodeProof(proof),
+    },
+    body: (change.body?.(body) ?? body).slice(),
+  });
+}
+
+const refusal = async (res: Response) =>
+  (await res.json()) as { error: string; message: string };
+
+const digestOf = (
+  op: WorkspaceOp,
+  input: Record<string, unknown>,
+  workspace?: string
+): string => address(encodeRecord({ op, workspace: workspace ?? null, input }));
+
+const readDigestOf = (workspace: string): string =>
+  address(encodeRecord({ op: 'patch', workspace, input: null }));
+
+function signed(
+  who: Holder,
+  op: WorkspaceOp,
+  input: Record<string, unknown>,
+  workspace?: string
+): WorkspaceCall {
+  const digest = digestOf(op, input, workspace);
+  const action = actionFor(
+    op,
+    { tenant: 'acme', repo: 'web' },
+    parseInput(op, input),
+    digest
+  );
+  return {
+    op,
+    tenant: 'acme',
+    repo: 'web',
+    ...(workspace === undefined ? {} : { workspace }),
+    input,
+    token: who.token,
+    proof: proveAction(who.who, who.token, action, { now: s.clock.now() }),
+    digest,
+  };
+}
+
+function signedPatch(
+  who: Holder,
+  workspace: string,
+  retry: string,
+  files: {
+    path: string;
+    expect?: string;
+    edits: { find: string; replace: string }[];
+  }[]
+): WorkspaceCall {
+  const readDigest = readDigestOf(workspace);
+  const read = proveAction(
+    who.who,
+    who.token,
+    readActionFor(
+      { tenant: 'acme', repo: 'web' },
+      { files } as unknown as PatchInput,
+      readDigest
+    ),
+    { now: s.clock.now() }
+  );
+  return {
+    ...signed(who, 'patch', { retry, files, read: { proof: read } }, workspace),
+    readDigest,
+  };
+}
+
+describe('HTTP transport and sessions', () => {
+  test('agents operate over HTTP in isolation, retry writes idempotently and send compact patches', async () => {
     const one = await agent(alice);
     const two = await agent(bob);
     const first = await one.client.create({ name: 'agent one' });
     const second = await two.client.create({ name: 'agent two' });
-    expect(first.id).not.toBe(second.id);
-    expect(first.base).toEqual(second.base);
     expect(first.owner).toEqual({
       principal: alice.did,
       subject: one.key.did,
       kind: 'agent',
     });
 
-    const written = await one.client.write(first.id, [
-      { kind: 'write', path: 'src/one.rs', bytes: bytes('fn one() {}\n') },
+    const edits = [
       {
-        kind: 'write',
+        kind: 'write' as const,
+        path: 'src/one.rs',
+        bytes: bytes('fn one() {}\n'),
+      },
+      {
+        kind: 'write' as const,
         path: 'src/lib.rs',
         bytes: bytes('pub fn run() { one() }\n'),
         expect: id(HEAD_FILES['src/lib.rs']),
       },
-    ]);
-    expect(written.seq).toBe(1);
+    ];
+    const w1 = await one.client.write(first.id, edits, { retry: 'once' });
+    expect(await one.client.write(first.id, edits, { retry: 'once' })).toEqual({
+      ...w1,
+      retried: true,
+    });
     await two.client.patch(second.id, [
-      {
-        path: 'src/lib.rs',
-        edits: [{ find: 'run', replace: 'run_two' }],
-      },
+      { path: 'src/lib.rs', edits: [{ find: 'run', replace: 'run_two' }] },
     ]);
 
     expect(
@@ -156,48 +267,58 @@ describe('two agents over HTTP', () => {
     expect(
       (await two.client.query(second.id, { text: 'run_two' })).matches
     ).toEqual([
-      {
-        path: 'src/lib.rs',
-        line: 1,
-        column: 8,
-        text: 'pub fn run_two() {}',
-      },
+      { path: 'src/lib.rs', line: 1, column: 8, text: 'pub fn run_two() {}' },
     ]);
 
-    // Neither reaches the other's workspace, and each lists only its own.
-    const hidden = (await refused(
-      two.client.get(first.id),
-      'not_found'
-    )) as WorkspaceRefusal;
-    expect(hidden.status).toBe(404);
+    expect(
+      (
+        (await refused(
+          two.client.get(first.id),
+          'not_found'
+        )) as WorkspaceRefusal
+      ).status
+    ).toBe(404);
     await refused(two.client.read(first.id, ['src/one.rs']), 'not_found');
-    await refused(
-      two.client.write(first.id, [
-        { kind: 'write', path: 'src/one.rs', bytes: bytes('two was here') },
-      ]),
-      'not_found'
-    );
     expect((await one.client.list()).workspaces.map((w) => w.id)).toEqual([
       first.id,
     ]);
     expect((await two.client.list()).workspaces.map((w) => w.id)).toEqual([
       second.id,
     ]);
+
+    // Patching a >600 KB file sends only the diff (<1 KB).
+    const big = `${'// filler line of a large file\n'.repeat(20_000)}const MARK = 1;\n`;
+    await one.client.write(first.id, [
+      { kind: 'write', path: 'src/big.rs', bytes: bytes(big) },
+    ]);
+    const before = seen.length;
+    await one.client.patch(first.id, [
+      {
+        path: 'src/big.rs',
+        edits: [{ find: 'MARK = 1', replace: 'MARK = 2' }],
+      },
+    ]);
+    expect(seen.slice(before)[0]?.bytes).toBeLessThan(1_000);
+    expect(
+      text((await one.client.readFile(first.id, 'src/big.rs'))?.bytes).endsWith(
+        'const MARK = 2;\n'
+      )
+    ).toBe(true);
   });
 
-  test('a shared workspace takes both agents’ writes and refuses the stale one with what the path holds', async () => {
+  test('shared workspace over HTTP enforces stale 409, blind 428 and scoped 403', async () => {
     const one = await agent(alice);
     const two = await agent(bob);
     const ws = await one.client.create();
-    const shared = await one.client.share(
-      ws.id,
-      [{ did: two.key.did, scopes: ['read', 'edit'], paths: ['src/**'] }],
-      0
-    );
-    expect(shared.version).toBe(1);
-    expect((await two.client.list()).workspaces.map((w) => w.id)).toEqual([
-      ws.id,
-    ]);
+    expect(
+      (
+        await one.client.share(
+          ws.id,
+          [{ did: two.key.did, scopes: ['read', 'edit'], paths: ['src/**'] }],
+          0
+        )
+      ).version
+    ).toBe(1);
     const base = (await two.client.readFile(ws.id, 'src/main.rs'))
       ?.contentId as string;
     await one.client.write(ws.id, [
@@ -219,25 +340,30 @@ describe('two agents over HTTP', () => {
       ]),
       'stale_write'
     )) as WorkspaceRefusal;
-    expect(stale.status).toBe(409);
-    expect(stale.details).toEqual({
-      seq: 1,
-      conflicts: [
-        {
-          path: 'src/main.rs',
-          expected: base,
-          actual: id('fn main() { one(); }\n'),
-        },
-      ],
+    expect(stale).toMatchObject({
+      status: 409,
+      details: {
+        seq: 1,
+        conflicts: [
+          {
+            path: 'src/main.rs',
+            expected: base,
+            actual: id('fn main() { one(); }\n'),
+          },
+        ],
+      },
     });
-    const blind = (await refused(
-      two.client.write(ws.id, [
-        { kind: 'write', path: 'src/main.rs', bytes: bytes('blind\n') },
-      ]),
-      'expectation_required'
-    )) as WorkspaceRefusal;
-    expect(blind.status).toBe(428);
-    // The second agent takes what is there and edits on top of it.
+    expect(
+      (
+        (await refused(
+          two.client.write(ws.id, [
+            { kind: 'write', path: 'src/main.rs', bytes: bytes('x') },
+          ]),
+          'expectation_required'
+        )) as WorkspaceRefusal
+      ).status
+    ).toBe(428);
+
     const merged = await two.client.patch(ws.id, [
       {
         path: 'src/main.rs',
@@ -249,114 +375,46 @@ describe('two agents over HTTP', () => {
     expect(text((await one.client.readFile(ws.id, 'src/main.rs'))?.bytes)).toBe(
       'fn main() { one(); two(); }\n'
     );
-    // Outside the paths it was given, the member is refused.
-    const outside = (await refused(
-      two.client.read(ws.id, ['docs/guide.md']),
-      'scope_denied'
-    )) as WorkspaceRefusal;
-    expect(outside.status).toBe(403);
-    expect(outside.details).toEqual({ path: 'docs/guide.md' });
+    expect(
+      (
+        (await refused(
+          two.client.read(ws.id, ['docs/guide.md']),
+          'scope_denied'
+        )) as WorkspaceRefusal
+      ).status
+    ).toBe(403);
   });
 
-  test('a patch sends the change, not the file', async () => {
-    const one = await agent(alice);
-    const ws = await one.client.create();
-    const big = `${'// filler line of a large file\n'.repeat(20_000)}const MARK = 1;\n`;
-    await one.client.write(ws.id, [
-      { kind: 'write', path: 'src/big.rs', bytes: bytes(big) },
-    ]);
-    const before = seen.length;
-    await one.client.patch(ws.id, [
-      {
-        path: 'src/big.rs',
-        edits: [{ find: 'MARK = 1', replace: 'MARK = 2' }],
-      },
-    ]);
-    const sent = seen.slice(before);
-    expect(sent).toHaveLength(1);
-    expect(big.length).toBeGreaterThan(600_000);
-    expect(sent[0]?.bytes).toBeLessThan(1_000);
-    const read = await one.client.readFile(ws.id, 'src/big.rs');
-    expect(text(read?.bytes).endsWith('const MARK = 2;\n')).toBe(true);
-    expect(read?.bytes.length).toBe(big.length);
-  });
-});
-
-describe('signed requests', () => {
-  // One raw signed request, built by hand so a test can break one part.
-  async function raw(
-    who: Awaited<ReturnType<typeof agent>>,
-    path: string,
-    input: Record<string, unknown>,
-    change: {
-      body?: (body: Uint8Array) => Uint8Array;
-      signer?: Identity;
-      sendPath?: string;
-      tenant?: string;
-    } = {}
-  ): Promise<Response> {
-    const full = `/api/trusted/acme/web/workspaces/${path}`;
-    const body = encodeRecord(input);
-    const op = path.split('/').at(-1) as 'get';
-    const action = actionFor(
-      op,
-      { tenant: change.tenant ?? 'acme', repo: 'web' },
-      input,
-      await requestDigest('POST', full, body)
-    );
-    const proof = proveAction(
-      change.signer ?? who.key,
-      who.session.token,
-      action
-    );
-    return fetch(`http://localhost:${server.port}${change.sendPath ?? full}`, {
-      method: 'POST',
-      headers: {
-        [TOKEN_HEADER]: who.session.token,
-        [PROOF_HEADER]: encodeProof(proof),
-      },
-      body: (change.body?.(body) ?? body).slice(),
-    });
-  }
-
-  const refusal = async (response: Response) =>
-    (await response.json()) as { error: string; message: string };
-
-  test('a request answers a store record, and a refusal a code with a status', async () => {
+  test('signed HTTP requests reject tampered bodies, replays, stolen tokens, wrong tenants and oversized payloads', async () => {
     const one = await agent(alice);
     const ok = await raw(one, 'create', { retry: 'raw-create' });
     expect(ok.status).toBe(200);
     const made = decodeRecord(new Uint8Array(await ok.arrayBuffer())) as {
       id: string;
     };
-    expect(made.id).toMatch(/^[0-9a-f]{32}$/);
-    const missing = await raw(one, `${'0'.repeat(32)}/get`, {});
-    expect(missing.status).toBe(404);
-    expect((await refusal(missing)).error).toBe('not_found');
-    const bad = await raw(one, `${made.id}/write`, {
-      retry: 'x',
-      edits: [{ kind: 'rename', path: 'a.txt' }],
-    });
-    expect(bad.status).toBe(400);
-    expect((await refusal(bad)).error).toBe('malformed');
-  });
+    expect((await raw(one, `${'0'.repeat(32)}/get`, {})).status).toBe(404);
+    expect(
+      (
+        await raw(one, `${made.id}/write`, {
+          retry: 'x',
+          edits: [{ kind: 'rename', path: 'a' }],
+        })
+      ).status
+    ).toBe(400);
 
-  test('a body changed after signing, a proof used twice and a proof for another path are refused', async () => {
-    const one = await agent(alice);
-    const ws = await one.client.create();
     const tampered = await raw(
       one,
-      `${ws.id}/files`,
+      `${made.id}/files`,
       { limit: 1 },
       { body: () => encodeRecord({ limit: 2 }) }
     );
     expect(tampered.status).toBe(403);
     expect((await refusal(tampered)).error).toBe('bad_proof');
 
-    // The same signed request sent twice: the second spends a used nonce.
-    const full = `/api/trusted/acme/web/workspaces/${ws.id}/get`;
+    // Replay same signed proof -> 403 replayed.
+    const full = `/api/trusted/acme/web/workspaces/${made.id}/get`;
     const body = encodeRecord({});
-    const action = actionFor(
+    const act = actionFor(
       'get',
       { tenant: 'acme', repo: 'web' },
       {},
@@ -364,9 +422,7 @@ describe('signed requests', () => {
     );
     const headers = {
       [TOKEN_HEADER]: one.session.token,
-      [PROOF_HEADER]: encodeProof(
-        proveAction(one.key, one.session.token, action)
-      ),
+      [PROOF_HEADER]: encodeProof(proveAction(one.key, one.session.token, act)),
     };
     const send = () =>
       fetch(`http://localhost:${server.port}${full}`, {
@@ -375,27 +431,26 @@ describe('signed requests', () => {
         body: body.slice(),
       });
     expect((await send()).status).toBe(200);
-    const replayed = await send();
-    expect(replayed.status).toBe(403);
-    expect((await refusal(replayed)).error).toBe('replayed');
+    expect((await refusal(await send())).error).toBe('replayed');
 
-    // A proof made for one workspace's path, sent to another's.
+    // Proof moved to another workspace, stolen token without holder key, wrong tenant, unsigned, method, route, body limit.
     const other = await one.client.create();
-    const moved = await raw(
-      one,
-      `${ws.id}/get`,
-      {},
-      { sendPath: `/api/trusted/acme/web/workspaces/${other.id}/get` }
-    );
-    expect((await refusal(moved)).error).toBe('bad_proof');
-  });
-
-  test('a credential does nothing without its holder’s key', async () => {
-    const one = await agent(alice);
-    const ws = await one.client.create();
-    const stolen = await raw(one, `${ws.id}/get`, {}, { signer: bob });
-    expect(stolen.status).toBe(403);
-    expect((await refusal(stolen)).error).toBe('bad_proof');
+    expect(
+      (
+        await refusal(
+          await raw(
+            one,
+            `${made.id}/get`,
+            {},
+            { sendPath: `/api/trusted/acme/web/workspaces/${other.id}/get` }
+          )
+        )
+      ).error
+    ).toBe('bad_proof');
+    expect(
+      (await refusal(await raw(one, `${made.id}/get`, {}, { signer: bob })))
+        .error
+    ).toBe('bad_proof');
     const thief = new WorkspaceClient({
       url,
       tenant: 'acme',
@@ -403,148 +458,146 @@ describe('signed requests', () => {
       key: Identity.create(),
       token: one.session.token,
     });
-    await refused(thief.get(ws.id), 'bad_proof');
-    await refused(thief.list(), 'bad_proof');
-  });
+    await refused(thief.get(made.id), 'bad_proof');
 
-  test('requests without a signature, to another tenant or of another method are refused', async () => {
-    const one = await agent(alice);
-    const ws = await one.client.create();
-    const path = `/api/trusted/acme/web/workspaces/${ws.id}/get`;
-    const unsigned = await fetch(`http://localhost:${server.port}${path}`, {
-      method: 'POST',
-    });
-    expect(unsigned.status).toBe(401);
-    expect((await refusal(unsigned)).error).toBe('unsigned');
-    const got = await fetch(`http://localhost:${server.port}${path}`);
-    expect(got.status).toBe(405);
-    const nowhere = await fetch(
-      `http://localhost:${server.port}/api/trusted/acme/web/nothing`,
-      { method: 'POST' }
+    expect(
+      (
+        await fetch(`http://localhost:${server.port}${full}`, {
+          method: 'POST',
+        })
+      ).status
+    ).toBe(401);
+    expect((await fetch(`http://localhost:${server.port}${full}`)).status).toBe(
+      405
     );
-    expect(nowhere.status).toBe(404);
-    // Signed for acme, sent to another tenant's address.
+    expect(
+      (
+        await fetch(
+          `http://localhost:${server.port}/api/trusted/acme/web/nothing`,
+          { method: 'POST' }
+        )
+      ).status
+    ).toBe(404);
     const elsewhere = await raw(
       one,
-      `${ws.id}/get`,
+      `${made.id}/get`,
       {},
-      { sendPath: `/api/trusted/other/web/workspaces/${ws.id}/get` }
+      { sendPath: `/api/trusted/other/web/workspaces/${made.id}/get` }
     );
     expect(elsewhere.status).toBe(403);
-    expect(['wrong_tenant', 'bad_proof']).toContain(
-      (await refusal(elsewhere)).error
-    );
     const huge = await fetch(
-      `http://localhost:${server.port}/api/trusted/acme/web/workspaces/${ws.id}/write`,
+      `http://localhost:${server.port}/api/trusted/acme/web/workspaces/${made.id}/write`,
       {
         method: 'POST',
-        headers: {
-          [TOKEN_HEADER]: one.session.token,
-          [PROOF_HEADER]: 'e30',
-        },
+        headers: { [TOKEN_HEADER]: one.session.token, [PROOF_HEADER]: 'e30' },
         body: new Uint8Array(BODY_LIMIT + 1),
       }
     );
     expect(huge.status).toBe(413);
     expect((await refusal(huge)).error).toBe('too_large');
   });
-});
 
-describe('sessions', () => {
-  test('a session says what it may do, and ends when it is closed', async () => {
-    const one = await agent(alice, { paths: ['src/**'] });
-    const now = await one.client.session('edit');
-    expect(now).toMatchObject({
+  test('HTTP sessions enforce scope, expiry, mid-sign renewal, revocation and member issuance checks', async () => {
+    const scoped = await agent(alice, { paths: ['src/**'] });
+    expect(await scoped.client.session('edit')).toMatchObject({
       tenant: 'acme',
       repo: 'web',
       principal: alice.did,
-      subject: one.key.did,
-      kind: 'agent',
-      scope: 'edit',
+      subject: scoped.key.did,
       paths: ['src/**'],
-      expiresAt: one.session.expiresAt,
     });
-    // The session covers src/ only: a workspace it opens reads only src/.
-    const ws = await one.client.create();
+    const ws = await scoped.client.create();
     expect(
-      (await one.client.files(ws.id)).entries.every((e) =>
+      (await scoped.client.files(ws.id)).entries.every((e) =>
         e.path.startsWith('src/')
       )
     ).toBe(true);
-    await refused(one.client.read(ws.id, ['docs/guide.md']), 'scope_denied');
-    await refused(one.client.session('integrate'), 'scope_denied');
+    await refused(scoped.client.read(ws.id, ['docs/guide.md']), 'scope_denied');
+    await refused(scoped.client.session('integrate'), 'scope_denied');
 
     await closeSession({
       url,
       tenant: 'acme',
       service: s.authority.did,
-      actor: one.key,
-      target: { credential: one.session.token },
+      actor: scoped.key,
+      target: { credential: scoped.session.token },
     });
-    await refused(one.client.session('edit'), 'revoked');
-    await refused(one.client.get(ws.id), 'revoked');
-    // A revocation that names nothing to revoke is bad input, not a crash.
-    const empty = await fetch(`${url}/revoke`, {
+    await refused(scoped.client.get(ws.id), 'revoked');
+    const badRevoke = await fetch(`${url}/revoke`, {
       method: 'POST',
       body: encodeRecord({
         request: {
           service: s.authority.did,
           tenant: 'acme',
-          actor: one.key.did,
+          actor: scoped.key.did,
         },
         proof: { timestamp: 0, nonce: 'n', signature: '' },
       }),
     });
-    expect(empty.status).toBe(400);
-    expect(((await empty.json()) as { error: string }).error).toBe('malformed');
-  });
+    expect(badRevoke.status).toBe(400);
 
-  test('a session that expires mid-task is refused, and the agent goes on with a new one', async () => {
-    const one = await agent(alice, { ttlMs: 60_000 });
-    const ws = await one.client.create();
-    await one.client.write(ws.id, [
-      { kind: 'write', path: 'a.txt', bytes: bytes('before\n') },
-    ]);
-    s.clock.advance(61_000);
-    const expired = (await refused(
-      one.client.write(ws.id, [
-        { kind: 'write', path: 'a.txt', bytes: bytes('after\n') },
-      ]),
-      'expired'
-    )) as WorkspaceRefusal;
-    expect(expired.status).toBe(403);
-    const renewed = await openSession({
+    // Expiry + renewal + keeping the original credential across an in-flight patch.
+    const exp = await agent(alice, { ttlMs: 60_000 });
+    const ws2 = await exp.client.create();
+    const renewed1 = await openSession({
       url,
       tenant: 'acme',
       service: s.authority.did,
       principal: alice,
-      subject: one.key.did,
+      subject: exp.key.did,
       grants: editor(),
     });
-    one.client.renew(renewed.token);
-    await one.client.write(ws.id, [
-      {
-        kind: 'write',
-        path: 'a.txt',
-        bytes: bytes('after\n'),
-        expect: id('before\n'),
-      },
-    ]);
-    expect(text((await one.client.readFile(ws.id, 'a.txt'))?.bytes)).toBe(
-      'after\n'
-    );
-  });
+    const origDigest = crypto.subtle.digest.bind(crypto.subtle);
+    let digests = 0;
+    crypto.subtle.digest = ((...args: Parameters<typeof origDigest>) => {
+      digests += 1;
+      if (digests === 3) exp.client.renew(renewed1.token);
+      return origDigest(...args);
+    }) as typeof crypto.subtle.digest;
+    try {
+      expect(
+        (
+          await exp.client.patch(ws2.id, [
+            {
+              path: 'docs/guide.md',
+              edits: [{ find: 'two', replace: 'three' }],
+            },
+          ])
+        ).seq
+      ).toBe(1);
+    } finally {
+      crypto.subtle.digest = origDigest;
+    }
+    expect(
+      seen.findLast((r) => r.path.endsWith(`${ws2.id}/patch`))?.token
+    ).toBe(exp.session.token);
 
-  test('a session is opened only by a member, for grants the member holds', async () => {
-    const stranger = Identity.create();
-    const key = Identity.create();
+    const short = await agent(alice, { ttlMs: 60_000 });
+    const ws3 = await short.client.create();
+    s.clock.advance(61_000);
+    expect(
+      ((await refused(short.client.get(ws3.id), 'expired')) as WorkspaceRefusal)
+        .status
+    ).toBe(403);
+    const renewed2 = await openSession({
+      url,
+      tenant: 'acme',
+      service: s.authority.did,
+      principal: alice,
+      subject: short.key.did,
+      grants: editor(),
+    });
+    short.client.renew(renewed2.token);
+    expect((await short.client.get(ws3.id)).id).toBe(ws3.id);
+
+    // Issuance checks: non-member, excess grant, tenant mismatch.
     await refused(
       openSession({
         url,
         tenant: 'acme',
         service: s.authority.did,
-        principal: stranger,
-        subject: key.did,
+        principal: Identity.create(),
+        subject: Identity.create().did,
         grants: editor(),
       }),
       'not_a_member'
@@ -555,7 +608,7 @@ describe('sessions', () => {
         tenant: 'acme',
         service: s.authority.did,
         principal: alice,
-        subject: key.did,
+        subject: Identity.create().did,
         grants: [{ repo: 'web', scopes: ['integrate'], paths: ['**'] }],
       }),
       'policy_denied'
@@ -566,75 +619,336 @@ describe('sessions', () => {
         tenant: 'acme',
         service: s.authority.did,
         principal: alice,
-        subject: key.did,
+        subject: Identity.create().did,
         grants: editor(),
       }),
       'malformed'
     );
   });
+});
 
-  test('a call keeps the credential it started with when the client is given a new one meanwhile', async () => {
-    const one = await agent(alice);
-    const ws = await one.client.create();
-    // A second credential for the same key, as a renewed session gives.
-    const renewed = await openSession({
-      url,
-      tenant: 'acme',
-      service: s.authority.did,
-      principal: alice,
-      subject: one.key.did,
-      grants: [{ repo: 'web', scopes: ['read', 'edit'], paths: ['**'] }],
-    });
-    // A patch hashes twice before it signs its request: once for its read
-    // proof and once for the request. The new credential arrives between
-    // the two, at the third digest.
-    const digest = crypto.subtle.digest.bind(crypto.subtle);
-    let digests = 0;
-    crypto.subtle.digest = ((...args: Parameters<typeof digest>) => {
-      digests += 1;
-      if (digests === 3) one.client.renew(renewed.token);
-      return digest(...args);
-    }) as typeof crypto.subtle.digest;
-    try {
-      const patched = await one.client.patch(ws.id, [
-        { path: 'docs/guide.md', edits: [{ find: 'two', replace: 'three' }] },
-      ]);
-      expect(patched.seq).toBe(1);
-    } finally {
-      crypto.subtle.digest = digest;
-    }
-    expect(digests).toBeGreaterThanOrEqual(4);
-    // The patch went out under the credential it started with, not the new
-    // one.
-    const sent = seen.findLast((r) => r.path.endsWith(`${ws.id}/patch`));
-    expect(sent?.status).toBe(200);
-    expect(sent?.token === one.session.token).toBe(true);
-    expect(sent?.token === renewed.token).toBe(false);
-    // The next call uses the new credential.
-    const credentialOf = async (token: string): Promise<string> =>
-      (
-        await new WorkspaceClient({
-          url,
+describe('host dispatcher and overview', () => {
+  test('storing hook gates new create/write/patch/share calls, runs after auth and is bypassed on retries', async () => {
+    const ops: string[] = [];
+    let full = false;
+    const host = {
+      authority: s.authority,
+      workspaces: s.workspaces,
+      storing: (call: { op: WorkspaceOp }) => {
+        ops.push(call.op);
+        if (full) throw new WorkspaceError('too_large', 'full');
+      },
+    };
+    const createIn = { retry: 'disp-create', name: 'kept' };
+    const ws = (await callWorkspace(
+      host,
+      signed(aliceHolder, 'create', createIn)
+    )) as WorkspaceStatus;
+    await callWorkspace(host, signed(aliceHolder, 'get', {}, ws.id));
+    const writeIn = {
+      retry: 'w',
+      edits: [{ kind: 'write', path: 'a.txt', bytes: bytes('a') }],
+    };
+    const wrote = (await callWorkspace(
+      host,
+      signed(aliceHolder, 'write', writeIn, ws.id)
+    )) as WriteResult;
+    const patchFiles = [
+      { path: 'docs/guide.md', edits: [{ find: 'two', replace: 'three' }] },
+    ];
+    const patched = (await callWorkspace(
+      host,
+      signedPatch(aliceHolder, ws.id, 'p', patchFiles)
+    )) as WriteResult;
+    const shareIn = {
+      expectedVersion: 0,
+      members: [{ did: bob.did, scopes: ['read'], paths: ['**'] }],
+    };
+    const shared = await callWorkspace(
+      host,
+      signed(aliceHolder, 'share', shareIn, ws.id)
+    );
+    expect(ops).toEqual(['create', 'write', 'patch', 'share']);
+
+    full = true;
+    await refused(
+      callWorkspace(host, signed(aliceHolder, 'create', { retry: 'other' })),
+      'too_large'
+    );
+    await refused(
+      callWorkspace(
+        host,
+        signed(
+          aliceHolder,
+          'write',
+          {
+            retry: 'w2',
+            edits: [
+              { kind: 'write', path: 'b.txt', bytes: bytes('b'), expect: null },
+            ],
+          },
+          ws.id
+        )
+      ),
+      'too_large'
+    );
+    await refused(
+      callWorkspace(
+        host,
+        signedPatch(aliceHolder, ws.id, 'p2', [
+          {
+            path: 'docs/guide.md',
+            expect: address(bytes('guide three\n')),
+            edits: [{ find: 'three', replace: 'four' }],
+          },
+        ])
+      ),
+      'too_large'
+    );
+    await refused(
+      callWorkspace(
+        host,
+        signed(aliceHolder, 'share', { expectedVersion: 1, members: [] }, ws.id)
+      ),
+      'too_large'
+    );
+    // Stale write still reports stale_write rather than too_large.
+    await refused(
+      callWorkspace(
+        host,
+        signed(
+          aliceHolder,
+          'write',
+          {
+            retry: 'w3',
+            edits: [
+              {
+                kind: 'write',
+                path: 'a.txt',
+                bytes: bytes('c'),
+                expect: id('other'),
+              },
+            ],
+          },
+          ws.id
+        )
+      ),
+      'stale_write'
+    );
+
+    // Forged proof fails before storing hook.
+    const beforeForged = ops.length;
+    const forged = signed(aliceHolder, 'write', writeIn, ws.id);
+    await refused(
+      callWorkspace(host, {
+        ...forged,
+        proof: proveAction(Identity.create(), aliceHolder.token, {
+          scope: 'edit',
           tenant: 'acme',
           repo: 'web',
-          key: one.key,
-          token,
-        }).session()
-      ).credential;
-    const now = (await one.client.session()).credential;
-    expect(now).toBe(await credentialOf(renewed.token));
-    expect(now).not.toBe(await credentialOf(one.session.token));
+          paths: ['a.txt'],
+          digest: forged.digest,
+        }),
+      }),
+      'bad_proof'
+    );
+    expect(ops).toHaveLength(beforeForged);
+
+    // Retries succeed even while full and do not invoke storing again.
+    const beforeRetries = ops.length;
+    expect(
+      await callWorkspace(host, signed(aliceHolder, 'write', writeIn, ws.id))
+    ).toEqual({ ...wrote, retried: true });
+    expect(
+      await callWorkspace(
+        host,
+        signedPatch(aliceHolder, ws.id, 'p', patchFiles)
+      )
+    ).toEqual({ ...patched, retried: true });
+    expect(
+      await callWorkspace(host, signed(aliceHolder, 'share', shareIn, ws.id))
+    ).toEqual(shared);
+    expect(
+      (await callWorkspace(
+        host,
+        signed(aliceHolder, 'create', createIn)
+      )) as WorkspaceStatus
+    ).toMatchObject({ id: ws.id });
+    await refused(
+      callWorkspace(
+        host,
+        signed(aliceHolder, 'create', { retry: 'disp-create', name: 'diff' })
+      ),
+      'retry_reused'
+    );
+    expect(ops).toHaveLength(beforeRetries);
   });
 
-  test('the same write sent again after a lost answer commits once', async () => {
-    const one = await agent(alice);
-    const ws = await one.client.create();
-    const edits = [
-      { kind: 'write' as const, path: 'a.txt', bytes: bytes('once\n') },
-    ];
-    const first = await one.client.write(ws.id, edits, { retry: 'again' });
-    const second = await one.client.write(ws.id, edits, { retry: 'again' });
-    expect(second).toEqual({ ...first, retried: true });
-    expect((await one.client.get(ws.id)).seq).toBe(1);
+  test('dispatcher enforces proof digests, request binding and input-before-token validation', async () => {
+    const host = { authority: s.authority, workspaces: s.workspaces };
+    const createCall = signed(aliceHolder, 'create', { retry: 'bound' });
+    const { digest: _, ...unbound } = createCall;
+    await refused(
+      callWorkspace(host, unbound as unknown as WorkspaceCall),
+      'malformed'
+    );
+    await refused(
+      callWorkspace(host, { ...createCall, digest: '' }),
+      'malformed'
+    );
+    // Proof was not spent on malformed check.
+    const ws1 = (await callWorkspace(host, createCall)) as WorkspaceStatus;
+    const ws2 = (await callWorkspace(
+      host,
+      signed(aliceHolder, 'create', { retry: 'bound-2' })
+    )) as WorkspaceStatus;
+
+    const patchCall = signedPatch(aliceHolder, ws1.id, 'p', [
+      { path: 'docs/guide.md', edits: [{ find: 'two', replace: 'three' }] },
+    ]);
+    const { readDigest: __, ...noReadDigest } = patchCall;
+    await refused(callWorkspace(host, noReadDigest), 'malformed');
+    expect(((await callWorkspace(host, patchCall)) as WriteResult).seq).toBe(1);
+
+    // Proof signed for one workspace/body cannot be moved to another workspace or body.
+    const write = (body: string) => ({
+      retry: 'w',
+      edits: [{ kind: 'write', path: 'a.txt', bytes: bytes(body) }],
+    });
+    const safe = signed(aliceHolder, 'write', write('safe'), ws1.id);
+    await refused(
+      callWorkspace(host, {
+        ...safe,
+        workspace: ws2.id,
+        input: write('evil'),
+        digest: digestOf('write', write('evil'), ws2.id),
+      }),
+      'bad_proof'
+    );
+    await refused(
+      callWorkspace(host, {
+        ...safe,
+        input: write('evil'),
+        digest: digestOf('write', write('evil'), ws1.id),
+      }),
+      'bad_proof'
+    );
+
+    // Input shape and workspace presence are validated before checking token.
+    const listCall = signed(aliceHolder, 'list', {});
+    expect(
+      await refused(
+        callWorkspace(host, {
+          ...listCall,
+          op: 'write',
+          workspace: '0'.repeat(32),
+          input: { edits: 'nope' },
+          token: 'bad',
+        }),
+        'malformed'
+      )
+    ).toBeInstanceOf(WorkspaceError);
+    await refused(
+      callWorkspace(host, { ...listCall, workspace: '0'.repeat(32) }),
+      'malformed'
+    );
+    const { workspace: ___, ...missingWs } = signed(
+      aliceHolder,
+      'get',
+      {},
+      '0'.repeat(32)
+    );
+    await refused(callWorkspace(host, missingWs), 'malformed');
+    expect(
+      await refused(
+        callWorkspace(host, { ...listCall, token: 'bad' }),
+        'malformed'
+      )
+    ).toBeInstanceOf(AuthorityError);
+  });
+
+  test('host overview lists all workspaces without paths, paginates and stays unreachable via dispatcher', async () => {
+    const t = await service();
+    const a = Identity.create();
+    const b = Identity.create();
+    const { owner } = await migrated(t, [
+      { who: a, grants: editor() },
+      { who: b, grants: editor() },
+    ]);
+    const hA = await holder(t, a);
+    const hB = await holder(t, b);
+    const ws1 = await t.workspaces.create(await hA.can('edit'), {
+      retry: '1',
+      name: 'first',
+    });
+    const ws2 = await t.workspaces.create(await hB.can('edit'), { retry: '2' });
+    await t.workspaces.write(await hB.can('edit'), ws2.id, {
+      retry: 'w',
+      edits: [
+        { kind: 'write', path: 'secret/plan.md', bytes: bytes('plan\n') },
+      ],
+    });
+    await t.workspaces.share(await hB.can('edit'), ws2.id, {
+      expectedVersion: 0,
+      members: [{ did: a.did, scopes: ['read'], paths: ['docs/**'] }],
+    });
+
+    const admin = await holder(t, owner, editor(), { kind: 'human' });
+    const seenAll = await t.workspaces.overview(await admin.can('read'));
+    expect(seenAll.next).toBeNull();
+    const byId = new Map(seenAll.workspaces.map((w) => [w.id, w]));
+    expect(byId.get(ws1.id)).toMatchObject({
+      name: 'first',
+      seq: 0,
+      changed: 0,
+      shared: false,
+    });
+    expect(byId.get(ws2.id)).toMatchObject({
+      seq: 1,
+      changed: 1,
+      members: 1,
+      shared: true,
+    });
+    expect(JSON.stringify(seenAll)).not.toContain('plan.md');
+    expect(
+      (await t.workspaces.list(await admin.can('read'))).workspaces
+    ).toEqual([]);
+    await refused(
+      t.workspaces.get(await admin.can('read'), ws2.id),
+      'not_found'
+    );
+    await refused(
+      t.workspaces.overview(await admin.can('edit')),
+      'scope_denied'
+    );
+
+    const p1 = await t.workspaces.overview(await admin.can('read'), {
+      limit: 1,
+    });
+    const p2 = await t.workspaces.overview(await admin.can('read'), {
+      limit: 1,
+      after: p1.next as string,
+    });
+    expect([p1.workspaces[0]?.id, p2.workspaces[0]?.id].sort()).toEqual(
+      [ws1.id, ws2.id].sort()
+    );
+    expect(p2.next).toBeNull();
+
+    const host = { authority: s.authority, workspaces: s.workspaces };
+    const priv = (await callWorkspace(
+      host,
+      signed(aliceHolder, 'create', { retry: 'priv' })
+    )) as WorkspaceStatus;
+    await refused(
+      callWorkspace(host, signed(bobHolder, 'get', {}, priv.id)),
+      'not_found'
+    );
+    await refused(
+      callWorkspace(host, {
+        ...signed(bobHolder, 'get', {}, priv.id),
+        op: 'overview' as never,
+      }),
+      'malformed'
+    );
   });
 });

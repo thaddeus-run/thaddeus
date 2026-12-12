@@ -1,0 +1,1332 @@
+import {
+  LocalRootKey,
+  type PolicyBody,
+  proveAction,
+  proveChangePolicy,
+  proveIssue,
+  proveRevoke,
+} from '@thaddeus.run/authority';
+import { Identity, ready } from '@thaddeus.run/identity';
+import {
+  EVIDENCE_PART_BYTES,
+  EVIDENCE_PART_RECORDS,
+  MISSING_LIMIT,
+} from '@thaddeus.run/migrate';
+import { address, decodeRecord, encodeRecord } from '@thaddeus.run/store';
+import {
+  closeSession,
+  openSession,
+  WorkspaceClient,
+  WorkspaceRefusal,
+} from '@thaddeus.run/workspace';
+import {
+  afterAll,
+  beforeAll,
+  describe,
+  expect,
+  setDefaultTimeout,
+  test,
+} from 'bun:test';
+import postgres from 'postgres';
+
+import {
+  base64url,
+  HubClient,
+  HubRefusal,
+  type HubTarget,
+  PREPARE_DOMAIN,
+  requestDigest,
+  RESOLVE_DOMAIN,
+  signBody,
+} from '../../../packages/cli/src/hub-client';
+import {
+  Author,
+  keyless,
+  type Keyless,
+} from '../../../packages/migrate/test/helpers';
+import { TENANT_ID } from '../src/server/orgs';
+import type { WorkspaceRow } from '../src/server/workspace';
+import { type CookieJar, signInByMagicLink } from './support/browser';
+import { type Dev, randomHex, startDev } from './support/dev';
+import {
+  createOrg,
+  linkKeyByHook,
+  seedOrg,
+  setMember,
+  tenantIdOf,
+  userIdOf,
+  webDid,
+} from './support/hub';
+import {
+  evidenceParts,
+  migrateRepo,
+  migrateSteps,
+  type Stop,
+} from './support/migrate';
+import {
+  evidenceRecords,
+  readSource,
+  sourceRepo,
+  transferTo,
+} from './support/source';
+import {
+  call,
+  evict,
+  type Outcome,
+  codeOf as outcomeCode,
+  probe as probeIn,
+  value,
+} from './support/trusted';
+import {
+  meter,
+  rowsOf,
+  setLimit,
+  settled,
+  type TransferReport,
+  usageOf,
+} from './support/usage';
+
+setDefaultTimeout(120_000);
+
+let dev: Dev;
+let alice: CookieJar;
+let bob: CookieJar;
+let aliceKey: Identity;
+let bobKey: Identity;
+let aliceWeb = '';
+let source: Keyless;
+
+const ROOT_KEY = randomHex(32);
+const org = `acme-${randomHex(6)}`;
+let orgId = '';
+let orgService = '';
+const legacy = `old-${randomHex(6)}`;
+const doTenant = `do-${randomHex(4)}`;
+const doOther = `do-other-${randomHex(4)}`;
+const NOT_FOUND = '{"error":"not_found"}';
+const UPDATE_CLI =
+  'this organization needs a newer thaddeus CLI; update the CLI and run the command again';
+
+const enc = (s: string): Uint8Array => new TextEncoder().encode(s);
+const dec = (b: Uint8Array | undefined): string =>
+  new TextDecoder().decode(b ?? new Uint8Array());
+const cid = (s: string): string => address(enc(s));
+const at = (repo: string): HubTarget => ({ org, tenant: orgId, repo });
+const readAll = [{ repo: 'web', scopes: ['read'], paths: ['**'] }];
+
+const WS_FILES = {
+  'README.md': 'hello\n',
+  'src/main.rs': 'fn main() { run(); }\n',
+  'src/lib.rs': 'pub fn run() {}\n',
+};
+
+async function hubRefusal(work: Promise<unknown>): Promise<HubRefusal> {
+  try {
+    await work;
+  } catch (e) {
+    if (e instanceof HubRefusal) return e;
+    throw e;
+  }
+  throw new Error('expected HubRefusal');
+}
+
+async function refusedWith(work: Promise<unknown>): Promise<string> {
+  try {
+    await work;
+    return 'ok';
+  } catch (e) {
+    if (e instanceof HubRefusal) return `${e.status} ${e.code}`;
+    throw e;
+  }
+}
+
+async function wsRefusal(work: Promise<unknown>): Promise<WorkspaceRefusal> {
+  const caught = await work.then(
+    () => null,
+    (e: unknown) => e
+  );
+  expect(caught).toBeInstanceOf(WorkspaceRefusal);
+  return caught as WorkspaceRefusal;
+}
+
+async function signedPost(
+  path: string,
+  domain: string,
+  body: unknown,
+  signer: Identity
+): Promise<{ status: number; text: string }> {
+  const bytes = enc(JSON.stringify(body));
+  const res = await fetch(`${dev.base}${path}`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-thaddeus-signature': signBody(signer, domain, bytes),
+    },
+    body: Buffer.from(bytes),
+  });
+  return { status: res.status, text: await res.text() };
+}
+
+function httpCode(res: { status: number; text: string }): string {
+  if (res.status === 200) return '200';
+  return `${res.status} ${(JSON.parse(res.text) as { error: string }).error}`;
+}
+
+async function withSql<T>(fn: (db: postgres.Sql) => Promise<T>): Promise<T> {
+  const db = postgres(dev.postgres.url, { max: 1 });
+  try {
+    return await fn(db);
+  } finally {
+    await db.end();
+  }
+}
+
+async function agent(machine: Identity) {
+  const key = Identity.create();
+  const url = `${dev.base}/api/trusted/${org}`;
+  const session = await openSession({
+    url,
+    tenant: orgId,
+    service: orgService,
+    principal: machine,
+    subject: key.did,
+    grants: [{ repo: 'app', scopes: ['read', 'edit'], paths: ['**'] }],
+  });
+  const client = new WorkspaceClient({
+    url,
+    tenant: orgId,
+    repo: 'app',
+    key,
+    token: session.token,
+  });
+  return { key, client, session, url };
+}
+
+beforeAll(async () => {
+  await ready();
+  dev = await startDev({ env: { HUB_ROOT_KEY: ROOT_KEY } });
+  alice = await signInByMagicLink(dev.base, 'alice@hub.test');
+  bob = await signInByMagicLink(dev.base, 'bob@hub.test');
+  aliceWeb = await webDid(dev, await userIdOf(dev, 'alice@hub.test'));
+  aliceKey = Identity.create();
+  bobKey = Identity.create();
+  await linkKeyByHook(dev, 'alice@hub.test', aliceKey.did);
+  await linkKeyByHook(dev, 'bob@hub.test', bobKey.did);
+  expect((await createOrg(alice, org)).status).toBe(201);
+  orgId = await tenantIdOf(dev, org);
+  orgService = await call<string>(dev, orgId, 'did');
+  await seedOrg(dev, {
+    id: legacy,
+    handle: legacy,
+    adminEmail: 'alice@hub.test',
+  });
+  source = await sourceRepo(aliceKey, 'acme/web', [
+    { 'src/a.ts': 'export const a = 1;\n', 'README.md': '# web\n' },
+    { 'src/a.ts': 'export const a = 2;\n', 'secret/key.txt': 'hunter2\n' },
+  ]);
+  await migrateRepo(dev, aliceKey, org, 'app', [WS_FILES]);
+  expect(
+    (
+      await setMember(alice, org, 'bob@hub.test', [
+        { repo: 'app', scopes: ['read', 'edit'], paths: ['**'] },
+      ])
+    ).status
+  ).toBe(204);
+}, 300_000);
+
+afterAll(async () => {
+  await dev?.stop();
+}, 30_000);
+
+// Shared state verified across the single dev.restart() at the end.
+let doAdmin: Identity;
+let doMember: Identity;
+let doService = '';
+let doRevokedToken = '';
+let durableWsAgent: Awaited<ReturnType<typeof agent>>;
+let durableWsId = '';
+let durableWsEntry = '';
+
+describe('tenant object, tenant ID secrecy, and legacy handle orgs', () => {
+  test('TenantObject isolates tenants and enforces create, issue, admin policy change, and revocation', async () => {
+    doAdmin = Identity.create();
+    doMember = Identity.create();
+    const stranger = Identity.create();
+    doService = await call<string>(dev, doTenant, 'did');
+    const grant = { repo: 'app', scopes: ['read' as const], paths: ['src/**'] };
+    const mkBody = (...members: Identity[]): PolicyBody => ({
+      admins: [doAdmin.did],
+      members: [
+        {
+          subject: doAdmin.did,
+          kind: 'human',
+          grants: [{ repo: 'app', scopes: ['read', 'edit'], paths: ['**'] }],
+        },
+        ...members.map((m) => ({
+          subject: m.did,
+          kind: 'human' as const,
+          grants: [grant],
+        })),
+      ],
+    });
+    const issueFor = (who: Identity, tenant = doTenant) => {
+      const req = {
+        service: doService,
+        tenant,
+        principal: who.did,
+        subject: who.did,
+        kind: 'human' as const,
+        grants: [grant],
+      };
+      return call<Outcome<{ token: string }>>(
+        dev,
+        tenant,
+        'issue',
+        req,
+        proveIssue(who, req)
+      );
+    };
+    const use = (who: Identity, token: string) => {
+      const action = {
+        scope: 'read' as const,
+        tenant: doTenant,
+        repo: 'app',
+        paths: ['src/a.ts'],
+      };
+      return call<Outcome>(dev, doTenant, 'whoCan', {
+        token,
+        action,
+        proof: proveAction(who, token, action),
+      });
+    };
+
+    expect(
+      value(
+        await call<Outcome<{ version: number }>>(
+          dev,
+          doTenant,
+          'createTenant',
+          mkBody(doMember)
+        )
+      ).version
+    ).toBe(0);
+    expect(
+      outcomeCode(await call(dev, doTenant, 'createTenant', mkBody(doMember)))
+    ).toBe('tenant_exists');
+
+    doRevokedToken = value(await issueFor(doMember)).token;
+    expect(doRevokedToken.startsWith('thc1.')).toBe(true);
+    expect(outcomeCode(await issueFor(stranger))).toBe('not_a_member');
+    expect(outcomeCode(await use(doMember, doRevokedToken))).toBe('ok');
+
+    const ch = (who: Identity) => ({
+      service: doService,
+      tenant: doTenant,
+      admin: who.did,
+      expectedVersion: 0,
+      policy: mkBody(doMember, stranger),
+    });
+    expect(
+      outcomeCode(
+        await call(
+          dev,
+          doTenant,
+          'changePolicy',
+          ch(doMember),
+          proveChangePolicy(doMember, ch(doMember))
+        )
+      )
+    ).toBe('not_an_admin');
+    expect(
+      value(
+        await call<Outcome<{ version: number }>>(
+          dev,
+          doTenant,
+          'changePolicy',
+          ch(doAdmin),
+          proveChangePolicy(doAdmin, ch(doAdmin))
+        )
+      ).version
+    ).toBe(1);
+
+    const revReq = {
+      service: doService,
+      tenant: doTenant,
+      actor: doAdmin.did,
+      target: { credential: doRevokedToken },
+    };
+    expect(
+      outcomeCode(
+        await call(
+          dev,
+          doTenant,
+          'revoke',
+          revReq,
+          proveRevoke(doAdmin, revReq)
+        )
+      )
+    ).toBe('ok');
+    expect(outcomeCode(await use(doMember, doRevokedToken))).toBe('revoked');
+
+    const wrongReq = {
+      service: doService,
+      tenant: doOther,
+      principal: doMember.did,
+      subject: doMember.did,
+      kind: 'human' as const,
+      grants: [grant],
+    };
+    expect(
+      outcomeCode(
+        await call(
+          dev,
+          doTenant,
+          'issue',
+          wrongReq,
+          proveIssue(doMember, wrongReq)
+        )
+      )
+    ).toBe('wrong_tenant');
+    expect(value(await call<Outcome<null>>(dev, doOther, 'policy'))).toBeNull();
+    expect(outcomeCode(await issueFor(doMember, doOther))).toBe(
+      'unknown_tenant'
+    );
+  });
+
+  test('random tenant ID stays out of browser/refusals, binds wrapped data key AAD, and legacy orgs keep handle IDs', async () => {
+    expect(orgId).toMatch(TENANT_ID);
+    const bigBlob = randomHex(48 * 1024);
+    await migrateRepo(dev, aliceKey, org, 'idcheck', [
+      { 'src/a.ts': "export const a = 'one';\n", 'blob.txt': bigBlob },
+      { 'src/a.ts': "export const a = 'two';\n", 'blob.txt': bigBlob },
+    ]);
+
+    const found = (await probeIn(dev, orgId, {
+      op: 'find',
+      needles: [btoa(org), btoa(orgId)],
+    })) as { rows: number; objects: number; hits: { needle: number }[] };
+    expect(found.rows).toBeGreaterThan(10);
+    expect(found.objects).toBeGreaterThan(0);
+    expect(found.hits.filter((h) => h.needle === 0)).toEqual([]);
+    expect(found.hits.filter((h) => h.needle === 1).length).toBeGreaterThan(0);
+
+    const objects = (await probeIn(dev, orgId, { op: 'objects' })) as {
+      key: string;
+    }[];
+    expect(objects.some((o) => o.key.startsWith(`${orgId}/`))).toBe(true);
+    expect(objects.some((o) => o.key.startsWith(`${org}/`))).toBe(false);
+    expect(value(await call<Outcome>(dev, org, 'policy'))).toBeNull();
+
+    // Wrapped data key opens under tenant ID AAD, never under handle.
+    const [dataKey] = (await probeIn(dev, orgId, {
+      op: 'list',
+      prefix: `authority/key/${orgId}/`,
+    })) as string[];
+    const stored = (await probeIn(dev, orgId, { op: 'get', key: dataKey })) as {
+      value: string;
+    };
+    const { wrapped } = decodeRecord(Buffer.from(stored.value, 'base64')) as {
+      wrapped: Uint8Array;
+    };
+    const root = LocalRootKey.fromBytes(Buffer.from(ROOT_KEY, 'hex'));
+    const ctx = (t: string) =>
+      enc(JSON.stringify(['thaddeus.authority.data-key.v1', t, 'app', 1]));
+    const ctxId = (t: string) =>
+      enc(JSON.stringify(['thaddeus.authority.data-key.v1', t, 'idcheck', 1]));
+    const opens = async (t: string) =>
+      (await root.unwrap(wrapped, ctx(t)).then(
+        () => true,
+        () => false
+      )) ||
+      (await root.unwrap(wrapped, ctxId(t)).then(
+        () => true,
+        () => false
+      ));
+    expect(await opens(orgId)).toBe(true);
+    expect(await opens(org)).toBe(false);
+
+    // Browser JSON never names tenant ID; outsider gets shared 404.
+    for (const p of [
+      '/api/orgs',
+      `/api/orgs/${org}/members`,
+      `/api/tree/${org}/idcheck`,
+    ]) {
+      const r = await alice.fetch(p);
+      expect(r.status).toBe(200);
+      expect(await r.text()).not.toContain(orgId);
+    }
+    const carol = await signInByMagicLink(dev.base, 'carol@hub.test');
+    expect((await createOrg(carol, `other-${randomHex(4)}`)).status).toBe(201);
+    expect(
+      await (await carol.fetch(`/api/raw/${org}/idcheck/src/a.ts`)).text()
+    ).toBe(NOT_FOUND);
+
+    // Machine and browser refusals name the handle, never the tenant ID.
+    const foreign = `org-${randomHex(18)}`;
+    const wrongT = await hubRefusal(
+      new HubClient(dev.base, aliceKey).issue(
+        { org, tenant: foreign, repo: 'idcheck' },
+        orgService
+      )
+    );
+    expect([wrongT.status, wrongT.code]).toEqual([403, 'wrong_tenant']);
+    expect(wrongT.message).toContain(org);
+    expect(wrongT.message).not.toContain(orgId);
+    expect(wrongT.message).not.toContain(foreign);
+
+    expect((await setMember(alice, org, 'dave@hub.test', readAll)).status).toBe(
+      204
+    );
+    const dave = await signInByMagicLink(dev.base, 'dave@hub.test');
+    const daveId = await userIdOf(dev, 'dave@hub.test');
+    await withSql(
+      (db) =>
+        db`update member set admin = true where org = ${orgId} and user_id = ${daveId}`
+    );
+    try {
+      const res = await setMember(dave, org, 'erin@hub.test', readAll);
+      const body = await res.json<{ error: string; message: string }>();
+      expect([res.status, body.error]).toEqual([500, 'not_an_admin']);
+      expect(body.message).toContain(org);
+      expect(body.message).not.toContain(orgId);
+    } finally {
+      await withSql(
+        (db) =>
+          db`update member set admin = false where org = ${orgId} and user_id = ${daveId}`
+      );
+    }
+
+    // Legacy handle-as-ID org works with handle-signing CLIs and legacy R2 keys.
+    const legacyPrep = await signedPost(
+      `/api/trusted/${legacy}/web/migrate/prepare`,
+      PREPARE_DOMAIN,
+      {
+        did: aliceKey.did,
+        org: legacy,
+        repo: 'web',
+        source: { server: source.url, repo: 'acme/web' },
+        at: Date.now(),
+      },
+      aliceKey
+    );
+    expect(legacyPrep.status).toBe(200);
+    const { service: legacySvc } = decodeRecord(enc(legacyPrep.text)) as {
+      service: string;
+    };
+    const legacyTarget: HubTarget = {
+      org: legacy,
+      tenant: legacy,
+      repo: 'web',
+    };
+    const legacyTok = await new HubClient(dev.base, aliceKey).issue(
+      legacyTarget,
+      legacySvc
+    );
+    expect(
+      await new HubClient(dev.base, aliceKey)
+        .migration(legacyTarget, legacyTok, legacySvc)
+        .status()
+    ).toBeNull();
+    await migrateRepo(dev, aliceKey, legacy, 'hist', [
+      { 'src/a.ts': "export const a = 'old';\n", 'blob.txt': bigBlob },
+    ]);
+    expect(
+      await (await alice.fetch(`/api/raw/${legacy}/hist/src/a.ts`)).text()
+    ).toBe("export const a = 'old';\n");
+    expect(
+      (
+        (await probeIn(dev, legacy, { op: 'objects' })) as { key: string }[]
+      ).some((o) => o.key.startsWith(`${legacy}/`))
+    ).toBe(true);
+    expect(aliceWeb.startsWith('did:key:')).toBe(true);
+  });
+});
+
+describe('resolve, signed migration routes, limits, and recovery', () => {
+  test('resolve checks membership/proofs/domain/clock and enforces 426 update_cli and 404 for unknown orgs', async () => {
+    const hub = new HubClient(dev.base, aliceKey);
+    expect(await hub.resolve(org)).toEqual({ tenant: orgId, handle: org });
+
+    await signInByMagicLink(dev.base, 'erin@hub.test');
+    const erinKey = Identity.create();
+    await linkKeyByHook(dev, 'erin@hub.test', erinKey.did);
+    const ask = (handle: string, key: Identity) =>
+      signedPost(
+        `/api/trusted/${handle}/resolve`,
+        RESOLVE_DOMAIN,
+        { did: key.did, org: handle, at: Date.now() },
+        key
+      );
+    expect(await ask(org, erinKey)).toEqual({ status: 404, text: NOT_FOUND });
+    expect(await ask('no-such-org', aliceKey)).toEqual({
+      status: 404,
+      text: NOT_FOUND,
+    });
+
+    const rPath = `/api/trusted/${org}/resolve`;
+    const rBody = (over: Record<string, unknown> = {}) => ({
+      did: aliceKey.did,
+      org,
+      at: Date.now(),
+      ...over,
+    });
+    expect(
+      await refusedWith(new HubClient(dev.base, Identity.create()).resolve(org))
+    ).toBe('403 not_linked');
+    expect(
+      httpCode(
+        await signedPost(rPath, RESOLVE_DOMAIN, rBody(), Identity.create())
+      )
+    ).toBe('403 bad_proof');
+    expect(
+      httpCode(await signedPost(rPath, PREPARE_DOMAIN, rBody(), aliceKey))
+    ).toBe('403 bad_proof');
+    expect(
+      httpCode(
+        await signedPost(
+          rPath,
+          RESOLVE_DOMAIN,
+          rBody({ at: Date.now() - 10 * 60_000 }),
+          aliceKey
+        )
+      )
+    ).toBe('403 stale_proof');
+    expect(
+      httpCode(
+        await signedPost(
+          rPath,
+          RESOLVE_DOMAIN,
+          rBody({ org: legacy }),
+          aliceKey
+        )
+      )
+    ).toBe('400 malformed');
+
+    // Old CLI omitting tenant ID against random-ID org gets 426 update_cli.
+    const oldPrep = await signedPost(
+      `/api/trusted/${org}/oldcli/migrate/prepare`,
+      PREPARE_DOMAIN,
+      {
+        did: aliceKey.did,
+        org,
+        repo: 'oldcli',
+        source: { server: source.url, repo: 'acme/web' },
+        at: Date.now(),
+      },
+      aliceKey
+    );
+    expect(oldPrep.status).toBe(426);
+    expect(JSON.parse(oldPrep.text)).toEqual({
+      error: 'update_cli',
+      message: UPDATE_CLI,
+    });
+    expect(
+      await refusedWith(
+        hub.issue({ org, tenant: org, repo: 'oldcli' }, orgService)
+      )
+    ).toBe('426 update_cli');
+    expect(
+      await refusedWith(
+        hub.prepare(
+          { org, tenant: `org-${randomHex(18)}`, repo: 'bad' },
+          { server: source.url, repo: 'acme/web' }
+        )
+      )
+    ).toBe('400 malformed');
+    expect(
+      await refusedWith(
+        hub.issue(
+          { org: 'no-such-org', tenant: 'no-such-org', repo: 'web' },
+          'did:key:zX'
+        )
+      )
+    ).toBe('404 not_found');
+  });
+
+  test('step-by-step migration, patch read-proof checks, retired 410 steps, part/upload size bounds, and streaming cutoff', async () => {
+    const hub = new HubClient(dev.base, aliceKey, (r) =>
+      fetch(r, { keepalive: false })
+    );
+    const service = await hub.prepare(at('web'), {
+      server: source.url,
+      repo: 'acme/web',
+    });
+    const token = await hub.issue(at('web'), service);
+    const mig = hub.migration(at('web'), token, service);
+    const read = await readSource(source, aliceKey, 'acme/web');
+    const consent = read.consent(aliceKey, {
+      service,
+      tenant: orgId,
+      repo: 'web',
+    });
+
+    // Retired steps answer 410 cli_too_old without creating state.
+    for (const step of ['begin', 'put?path=a&content=b']) {
+      const r = await fetch(
+        `${dev.base}/api/trusted/${org}/web/migrate/${step}`,
+        {
+          method: 'POST',
+          body: new Uint8Array([1, 2, 3]),
+        }
+      );
+      expect(r.status).toBe(410);
+      expect(await r.json()).toMatchObject({
+        code: 'cli_too_old',
+      });
+    }
+    expect(await mig.status()).toBeNull();
+
+    // Open, test part size/record caps, then upload valid evidence parts.
+    const opened = await mig.open(consent);
+    expect(opened.received).toBe(0);
+    const half = EVIDENCE_PART_BYTES / 2;
+    expect(
+      await refusedWith(
+        mig.evidence([
+          { kind: 'op', key: 'p0', record: 'x'.repeat(half) },
+          { kind: 'op', key: 'p1', record: 'x'.repeat(half) },
+        ])
+      )
+    ).toBe('413 too_large');
+    expect(
+      await refusedWith(
+        mig.evidence([
+          {
+            kind: 'object',
+            key: 'big',
+            record: {
+              id: 'big',
+              ciphertext: new Uint8Array(17 * 1024 * 1024 + 1),
+            },
+          },
+        ])
+      )
+    ).toBe('413 too_large');
+    expect(
+      await refusedWith(
+        mig.evidence(
+          Array.from({ length: EVIDENCE_PART_RECORDS + 1 }, (_, i) => ({
+            kind: 'op' as const,
+            key: `k-${i}`,
+            record: 'x',
+          }))
+        )
+      )
+    ).toBe('413 too_large');
+
+    const records = evidenceRecords(read.evidence);
+    for (const part of evidenceParts(records, 1024)) {
+      await mig.evidence(part);
+    }
+    expect(await mig.finish()).toMatchObject({ files: 4, missing: 4 });
+    expect((await mig.missingPage(2)).more).toBe(true);
+    const allMissing = await mig.missingPage(MISSING_LIMIT + 1);
+    expect(allMissing.files).toHaveLength(4);
+    expect(allMissing.more).toBe(false);
+
+    // Oversized file > 16 MiB gets 413; 16 MiB wrong bytes gets 403 content_mismatch.
+    expect(
+      await refusedWith(
+        mig.putMany([
+          {
+            path: 'big.bin',
+            contentId: 'x',
+            bytes: new Uint8Array(16 * 1024 * 1024 + 1),
+          },
+        ])
+      )
+    ).toBe('413 too_large');
+    expect(
+      await refusedWith(
+        mig.putMany([
+          {
+            path: allMissing.files[0].path,
+            contentId: allMissing.files[0].contentId,
+            bytes: new Uint8Array(16 * 1024 * 1024),
+          },
+        ])
+      )
+    ).toBe('403 content_mismatch');
+
+    const sent = await transferTo(read, aliceKey, mig, consent);
+    expect(sent).toEqual({ stored: 4, present: 0, remaining: 0 });
+    expect(await mig.missing()).toEqual([]);
+
+    // patches requires a fresh read proof matching step/scope/holder.
+    const q = { limit: '1' };
+    const patchStep = (b: Uint8Array) =>
+      refusedWith(hub.step(at('web'), token, 'patches', 'edit', b, q));
+    const readProof = (
+      c: HubClient,
+      step = 'patches',
+      scope: 'read' | 'edit' = 'read'
+    ) => c.prove(at('web'), token, step, scope, new Uint8Array(), q);
+    expect(await patchStep(encodeRecord({}))).toBe('400 malformed');
+    expect(
+      await patchStep(
+        encodeRecord({
+          read: await readProof(new HubClient(dev.base, Identity.create())),
+        })
+      )
+    ).toBe('403 bad_proof');
+    expect(
+      await patchStep(
+        encodeRecord({ read: await readProof(hub, 'patches', 'edit') })
+      )
+    ).toBe('403 scope_denied');
+    expect(
+      await patchStep(encodeRecord({ read: await readProof(hub, 'verify') }))
+    ).toBe('403 scope_denied');
+    const once = await readProof(hub);
+    expect(await patchStep(encodeRecord({ read: once }))).toBe('ok');
+    expect(await patchStep(encodeRecord({ read: once }))).toBe('403 replayed');
+    while (!(await mig.patches(2)).done);
+
+    let vp = await mig.verifyNext(2);
+    while (!vp.done) vp = await mig.verifyNext(2);
+    expect(vp.report.target).toEqual({ service, tenant: orgId, repo: 'web' });
+    await mig.cutover(await read.latest());
+    expect((await mig.status())?.state).toBe('cutover');
+
+    // Proof bound to path & body and single-use replay protection.
+    const statusPath = `/api/trusted/${org}/web/migrate/status`;
+    const sendStatus = async (
+      digestPath: string,
+      body: Uint8Array,
+      proof?: string
+    ) => {
+      const action = {
+        scope: 'read' as const,
+        tenant: orgId,
+        repo: 'web',
+        paths: ['**'],
+        digest: await requestDigest('POST', digestPath, body),
+      };
+      const signed =
+        proof ??
+        base64url(enc(JSON.stringify(proveAction(aliceKey, token, action))));
+      const r = await fetch(`${dev.base}${statusPath}`, {
+        method: 'POST',
+        headers: { 'x-thaddeus-token': token, 'x-thaddeus-proof': signed },
+        body: new Uint8Array(),
+      });
+      return { status: r.status, body: await r.text(), proof: signed };
+    };
+    expect(
+      (
+        await sendStatus(
+          `/api/trusted/${org}/web/migrate/verify`,
+          new Uint8Array()
+        )
+      ).status
+    ).toBe(403);
+    expect((await sendStatus(statusPath, new Uint8Array([1, 2]))).status).toBe(
+      403
+    );
+    const okStatus = await sendStatus(statusPath, new Uint8Array());
+    expect(okStatus.status).toBe(200);
+    const replay = await sendStatus(
+      statusPath,
+      new Uint8Array(),
+      okStatus.proof
+    );
+    expect([replay.status, replay.body.includes('replayed')]).toEqual([
+      403,
+      true,
+    ]);
+
+    // Streaming body over 32 MiB is cut off before reading all 200 MiB.
+    const chunk = new Uint8Array(1024 * 1024);
+    let chunksSent = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(ctrl) {
+        if (chunksSent >= 200) return ctrl.close();
+        await Bun.sleep(5);
+        chunksSent += 1;
+        ctrl.enqueue(chunk);
+      },
+    });
+    const cut = await fetch(
+      `${dev.base}/api/trusted/${org}/web/migrate/upload`,
+      {
+        method: 'POST',
+        body: stream,
+        keepalive: false,
+      }
+    );
+    expect([413, 502]).toContain(cut.status);
+    expect(chunksSent).toBeLessThan(100);
+  });
+
+  test('auth boundaries, prepare concurrency, rollback/cutover repair, and killed-step recovery across eviction', async () => {
+    const hub = new HubClient(dev.base, aliceKey);
+    expect(
+      await refusedWith(
+        new HubClient(dev.base, Identity.create()).prepare(at('nope'), {
+          server: source.url,
+          repo: 'acme/web',
+        })
+      )
+    ).toBe('403 not_linked');
+    expect(
+      await refusedWith(
+        new HubClient(dev.base, bobKey).prepare(at('bobrepo'), {
+          server: source.url,
+          repo: 'acme/web',
+        })
+      )
+    ).toBe('403 not_an_admin');
+
+    // Another admin cannot open a consent signed by aliceKey.
+    expect(
+      (await setMember(alice, org, 'carol@hub.test', [], true)).status
+    ).toBe(204);
+    const admin2Key = Identity.create();
+    await linkKeyByHook(dev, 'carol@hub.test', admin2Key.did);
+    const admin2 = new HubClient(dev.base, admin2Key);
+    const svc2 = await admin2.prepare(at('a2repo'), {
+      server: source.url,
+      repo: 'acme/web',
+    });
+    const tok2 = await admin2.issue(at('a2repo'), svc2);
+    const read = await readSource(source, aliceKey, 'acme/web');
+    expect(
+      await refusedWith(
+        admin2.migration(at('a2repo'), tok2, svc2).open(
+          read.consent(aliceKey, {
+            service: svc2,
+            tenant: orgId,
+            repo: 'a2repo',
+          })
+        )
+      )
+    ).toBe('403 not_owner');
+
+    // Concurrent prepare: different sources race cleanly, and parallel repos keep both grants.
+    const otherAlice = Identity.create();
+    await linkKeyByHook(dev, 'alice@hub.test', otherAlice.did);
+    const [m1, m2] = await Promise.all([
+      refusedWith(
+        hub.prepare(at('race'), { server: source.url, repo: 'acme/web' })
+      ),
+      refusedWith(
+        new HubClient(dev.base, otherAlice).prepare(at('race'), {
+          server: 'http://other.test',
+          repo: 'x/y',
+        })
+      ),
+    ]);
+    expect([m1, m2].sort()).toEqual(['409 pending', 'ok']);
+    await Promise.all(
+      ['parA', 'parB'].map((n) =>
+        hub.prepare(at(n), { server: source.url, repo: 'acme/web' })
+      )
+    );
+    const [grantRow] = await withSql(
+      (db) => db<{ grants: { repo: string }[] }[]>`
+        select m.grants from member m join "user" u on u.id = m.user_id
+        where m.org = ${orgId} and u.email = 'alice@hub.test'`
+    );
+    expect(grantRow?.grants.map((g) => g.repo)).toEqual(
+      expect.arrayContaining(['parA', 'parB'])
+    );
+
+    // Unused reservation rollback frees the name for a different source.
+    const spareTok = await hub.issue(at('parA'), orgService);
+    expect(
+      await refusedWith(
+        hub.migration(at('parA'), spareTok, orgService).rollback()
+      )
+    ).toBe('ok');
+    expect(
+      await refusedWith(
+        hub.prepare(at('parA'), { server: 'http://new.test', repo: 'new/repo' })
+      )
+    ).toBe('ok');
+
+    // Lost Postgres cutover_at is repaired on next prepare; rollback withdraws, retries if unrecorded, and pins withdrawn source.
+    await withSql(
+      (db) =>
+        db`update repository set cutover_at = null where org = ${orgId} and name = 'web'`
+    );
+    expect(
+      await refusedWith(
+        hub.prepare(at('web'), { server: source.url, repo: 'acme/web' })
+      )
+    ).toBe('409 exists');
+    const [repaired] = await withSql(
+      (db) =>
+        db<
+          { cutover_at: Date | null }[]
+        >`select cutover_at from repository where org = ${orgId} and name = 'web'`
+    );
+    expect(repaired?.cutover_at).not.toBeNull();
+
+    const webTok = await hub.issue(at('web'), orgService);
+    await hub.migration(at('web'), webTok, orgService).rollback();
+    await withSql(
+      (db) =>
+        db`update repository set withdrawn_at = null where org = ${orgId} and name = 'web'`
+    );
+    expect(
+      await refusedWith(hub.migration(at('web'), webTok, orgService).rollback())
+    ).toBe('ok');
+    expect(
+      await refusedWith(
+        hub.prepare(at('web'), { server: 'http://other.test', repo: 'x/y' })
+      )
+    ).toBe('409 withdrawn');
+    expect(
+      await refusedWith(
+        hub.prepare(at('web'), { server: source.url, repo: 'acme/web' })
+      )
+    ).toBe('ok');
+
+    // Recovery after kill + DO eviction at evidence, upload, and verify stops.
+    for (const [stop, left] of [
+      ['evidence', 5],
+      ['upload', 2],
+      ['verify', 0],
+    ] as [Stop, number][]) {
+      const repo = `kill-${stop}`;
+      const kSrc = keyless(`http://keyless-${randomHex(4)}.test`);
+      const author = await Author.create(kSrc, aliceKey, `acme/${repo}`);
+      await author.publish({
+        'a.txt': 'one\n',
+        'b.txt': 'bee\n',
+        'c.txt': 'c\n',
+      });
+      await author.publish({ 'a.txt': 'two\n', 'd.txt': 'dee\n' });
+      const runOnce = async (stopAt?: Stop) => {
+        const svc = await hub.prepare(at(repo), {
+          server: kSrc.url,
+          repo: `acme/${repo}`,
+        });
+        const tok = await hub.issue(at(repo), svc);
+        const r = await readSource(kSrc, aliceKey, `acme/${repo}`);
+        const c = r.consent(aliceKey, { service: svc, tenant: orgId, repo });
+        return migrateSteps(hub.migration(at(repo), tok, svc), r, aliceKey, c, {
+          ...(stopAt === undefined ? {} : { stop: stopAt }),
+          partBytes: 1024,
+        });
+      };
+      expect((await runOnce(stop)).cutover).toBeNull();
+      await evict(dev, orgId);
+      const done = await runOnce();
+      expect(
+        done.cutover?.views.find((v) => v.view === 'main')?.head.version
+      ).toBe(2);
+      expect(done.finished).toMatchObject({ files: 5, missing: left });
+      expect(
+        await (await alice.fetch(`/api/raw/${org}/${repo}/a.txt`)).text()
+      ).toBe('two\n');
+    }
+  }, 240_000);
+});
+
+describe('remote workspaces through signed hub routes', () => {
+  test('isolates agents, enforces shared CAS/scoping, and restricts admin workspace listing', async () => {
+    const one = await agent(aliceKey);
+    const two = await agent(bobKey);
+    const first = await one.client.create({ name: 'agent one' });
+    const second = await two.client.create({ name: 'agent two' });
+    expect(first.base).toMatchObject({ view: 'main', version: 1 });
+    expect(
+      (await one.client.files(first.id)).entries.map((e) => e.path)
+    ).toEqual(Object.keys(WS_FILES).sort());
+
+    const wrote = await one.client.write(first.id, [
+      { kind: 'write', path: 'src/one.rs', bytes: enc('fn one() {}\n') },
+      {
+        kind: 'write',
+        path: 'src/lib.rs',
+        bytes: enc('pub fn run() { one() }\n'),
+        expect: cid(WS_FILES['src/lib.rs']),
+      },
+    ]);
+    expect(wrote.seq).toBe(1);
+    await two.client.patch(second.id, [
+      { path: 'src/lib.rs', edits: [{ find: 'run', replace: 'run_two' }] },
+    ]);
+    expect(
+      dec((await one.client.readFile(first.id, 'src/lib.rs'))?.bytes)
+    ).toBe('pub fn run() { one() }\n');
+    expect(
+      dec((await two.client.readFile(second.id, 'src/lib.rs'))?.bytes)
+    ).toBe('pub fn run_two() {}\n');
+    expect(
+      (await two.client.query(second.id, { text: 'run_two' })).matches
+    ).toHaveLength(1);
+    expect((await one.client.changes(first.id)).changes).toHaveLength(2);
+    expect((await wsRefusal(two.client.get(first.id))).code).toBe('not_found');
+
+    // Shared workspace CAS, expectation_required, path scope, and removal.
+    const shared = await one.client.create({ name: 'shared' });
+    await one.client.share(
+      shared.id,
+      [{ did: two.key.did, scopes: ['read', 'edit'], paths: ['src/**'] }],
+      0
+    );
+    const baseId = cid(WS_FILES['src/main.rs']);
+    await one.client.write(shared.id, [
+      {
+        kind: 'write',
+        path: 'src/main.rs',
+        bytes: enc('fn main() { one(); }\n'),
+        expect: baseId,
+      },
+    ]);
+    const stale = await wsRefusal(
+      two.client.write(shared.id, [
+        {
+          kind: 'write',
+          path: 'src/main.rs',
+          bytes: enc('fn main() { two(); }\n'),
+          expect: baseId,
+        },
+      ])
+    );
+    expect([stale.status, stale.code]).toEqual([409, 'stale_write']);
+    expect(
+      (
+        await wsRefusal(
+          two.client.write(shared.id, [
+            { kind: 'write', path: 'src/main.rs', bytes: enc('blind\n') },
+          ])
+        )
+      ).status
+    ).toBe(428);
+    expect(
+      (await wsRefusal(two.client.read(shared.id, ['README.md']))).code
+    ).toBe('scope_denied');
+    await two.client.patch(shared.id, [
+      {
+        path: 'src/main.rs',
+        expect: cid('fn main() { one(); }\n'),
+        edits: [{ find: 'one();', replace: 'one(); two();' }],
+      },
+    ]);
+    expect(
+      dec((await one.client.readFile(shared.id, 'src/main.rs'))?.bytes)
+    ).toBe('fn main() { one(); two(); }\n');
+    await one.client.share(shared.id, [], 1);
+    expect((await wsRefusal(two.client.get(shared.id))).code).toBe('not_found');
+
+    // Admin sees workspace summaries without file paths; non-admin gets 404, anon 401.
+    const adminRes = await alice.fetch(`/api/workspaces/${org}/app`);
+    expect(adminRes.status).toBe(200);
+    const { workspaces } = await adminRes.json<{
+      workspaces: WorkspaceRow[];
+    }>();
+    expect(workspaces.find((w) => w.id === first.id)).toMatchObject({
+      name: 'agent one',
+      seq: 1,
+      changed: 2,
+    });
+    expect(JSON.stringify(workspaces)).not.toContain('src/one.rs');
+    expect((await bob.fetch(`/api/workspaces/${org}/app`)).status).toBe(404);
+    expect((await fetch(`${dev.base}/api/workspaces/${org}/app`)).status).toBe(
+      401
+    );
+  });
+
+  test('enforces session close/renewal, member removal, machine usage metering, and storage limits', async () => {
+    const aliceId = await userIdOf(dev, 'alice@hub.test');
+    const report = () => meter(dev, `org|${orgId}`, 'report');
+    const machineCount = (r: TransferReport) =>
+      rowsOf(r, `user:${aliceId}`, 'machine').requests;
+    const before = await settled(() => report());
+
+    durableWsAgent = await agent(aliceKey);
+    const ws = await durableWsAgent.client.create({
+      name: 'survives',
+      retry: 'before-limit',
+    });
+    durableWsId = ws.id;
+    const keptEdit = [
+      { kind: 'write' as const, path: 'notes/a.md', bytes: enc('before\n') },
+    ];
+    const wrote = await durableWsAgent.client.write(ws.id, keptEdit, {
+      retry: 'kept',
+    });
+    durableWsEntry = wrote.entry;
+    await durableWsAgent.client.read(ws.id, ['notes/a.md']);
+
+    const after = await settled(async () => {
+      const now = await report();
+      return machineCount(now) >= machineCount(before) + 4 ? now : undefined;
+    });
+    expect(machineCount(after)).toBeGreaterThanOrEqual(
+      machineCount(before) + 4
+    );
+
+    // Stolen token, unsigned request, session close, and renewal.
+    const thief = new WorkspaceClient({
+      url: durableWsAgent.url,
+      tenant: orgId,
+      repo: 'app',
+      key: Identity.create(),
+      token: durableWsAgent.session.token,
+    });
+    expect((await wsRefusal(thief.get(ws.id))).code).toBe('bad_proof');
+    expect(
+      (
+        await fetch(`${durableWsAgent.url}/app/workspaces/${ws.id}/get`, {
+          method: 'POST',
+        })
+      ).status
+    ).toBe(401);
+    await closeSession({
+      url: durableWsAgent.url,
+      tenant: orgId,
+      service: orgService,
+      actor: durableWsAgent.key,
+      target: { credential: durableWsAgent.session.token },
+    });
+    expect((await wsRefusal(durableWsAgent.client.get(ws.id))).code).toBe(
+      'revoked'
+    );
+    const renewed = await openSession({
+      url: durableWsAgent.url,
+      tenant: orgId,
+      service: orgService,
+      principal: aliceKey,
+      subject: durableWsAgent.key.did,
+      grants: [{ repo: 'app', scopes: ['read', 'edit'], paths: ['**'] }],
+    });
+    durableWsAgent.client.renew(renewed.token);
+    expect((await durableWsAgent.client.get(ws.id)).id).toBe(ws.id);
+
+    // Removing a member's repository grant cuts off their agents.
+    const bobAgent = await agent(bobKey);
+    const bobWs = await bobAgent.client.create();
+    expect((await setMember(alice, org, 'bob@hub.test', [])).status).toBe(204);
+    const denied = await wsRefusal(bobAgent.client.get(bobWs.id));
+    expect(['policy_denied', 'revoked']).toContain(denied.code);
+
+    // Storage limit blocks new writes/creates, allows reads and idempotent retries, and does not leak to strangers.
+    const used = (await usageOf(dev, org)).bytes;
+    await setLimit(dev, org, { storage: used });
+    try {
+      expect(
+        (
+          await wsRefusal(
+            durableWsAgent.client.write(ws.id, [
+              { kind: 'write', path: 'more.txt', bytes: enc('x\n') },
+            ])
+          )
+        ).code
+      ).toBe('storage_limit');
+      expect((await wsRefusal(durableWsAgent.client.create())).code).toBe(
+        'storage_limit'
+      );
+      expect(
+        dec((await durableWsAgent.client.readFile(ws.id, 'notes/a.md'))?.bytes)
+      ).toBe('before\n');
+      expect(
+        await durableWsAgent.client.write(ws.id, keptEdit, { retry: 'kept' })
+      ).toMatchObject({
+        seq: 1,
+        retried: true,
+        entry: durableWsEntry,
+      });
+      expect(
+        (
+          await durableWsAgent.client.create({
+            name: 'survives',
+            retry: 'before-limit',
+          })
+        ).id
+      ).toBe(ws.id);
+      expect(
+        (
+          await wsRefusal(
+            thief.write(ws.id, [
+              { kind: 'write', path: 'x.txt', bytes: enc('x') },
+            ])
+          )
+        ).code
+      ).toBe('bad_proof');
+    } finally {
+      await setLimit(dev, org, { storage: null });
+    }
+  });
+});
+
+describe('durability across eviction and dev restart', () => {
+  test('TenantObject policy/revocation and workspace state/retries survive eviction and restart', async () => {
+    await evict(dev, doTenant);
+    await evict(dev, orgId);
+    expect(
+      value(await call<Outcome<{ version: number }>>(dev, doTenant, 'policy'))
+        .version
+    ).toBe(1);
+    expect(
+      dec(
+        (await durableWsAgent.client.readFile(durableWsId, 'notes/a.md'))?.bytes
+      )
+    ).toBe('before\n');
+
+    await dev.restart();
+
+    expect(
+      value(await call<Outcome<{ version: number }>>(dev, doTenant, 'policy'))
+        .version
+    ).toBe(1);
+    expect(await call<string>(dev, doTenant, 'did')).toBe(doService);
+    const use = (token: string) => {
+      const action = {
+        scope: 'read' as const,
+        tenant: doTenant,
+        repo: 'app',
+        paths: ['src/a.ts'],
+      };
+      return call<Outcome>(dev, doTenant, 'whoCan', {
+        token,
+        action,
+        proof: proveAction(doMember, token, action),
+      });
+    };
+    expect(outcomeCode(await use(doRevokedToken))).toBe('revoked');
+    const req = {
+      service: doService,
+      tenant: doTenant,
+      principal: doMember.did,
+      subject: doMember.did,
+      kind: 'human' as const,
+      grants: [{ repo: 'app', scopes: ['read' as const], paths: ['src/**'] }],
+    };
+    const fresh = value(
+      await call<Outcome<{ token: string }>>(
+        dev,
+        doTenant,
+        'issue',
+        req,
+        proveIssue(doMember, req)
+      )
+    ).token;
+    expect(outcomeCode(await use(fresh))).toBe('ok');
+
+    expect(await durableWsAgent.client.get(durableWsId)).toMatchObject({
+      name: 'survives',
+      seq: 1,
+      changed: 1,
+      head: durableWsEntry,
+    });
+    expect(
+      await durableWsAgent.client.write(
+        durableWsId,
+        [{ kind: 'write', path: 'notes/a.md', bytes: enc('before\n') }],
+        { retry: 'kept' }
+      )
+    ).toMatchObject({ seq: 1, retried: true, entry: durableWsEntry });
+    await durableWsAgent.client.patch(durableWsId, [
+      { path: 'notes/a.md', edits: [{ find: 'before', replace: 'after' }] },
+    ]);
+    expect(
+      dec(
+        (await durableWsAgent.client.readFile(durableWsId, 'notes/a.md'))?.bytes
+      )
+    ).toBe('after\n');
+  }, 300_000);
+});

@@ -10,21 +10,63 @@ import {
   verifyHeadRecord,
 } from '../src';
 import { evidenceId } from '../src/evidence';
-import { changePolicy, refused, revoke } from './helpers';
 import {
   candidate,
+  changePolicy,
+  FaultyBackend,
+  grant,
+  HOUR,
+  issue,
+  type Landing,
   landingWorld,
+  refused,
   rejectsWith,
+  revoke,
   TENANT,
-} from './landing-helpers';
+} from './helpers';
 
-describe('landing a candidate', () => {
-  test('writes a format 2 record naming its attempt, base and evidence', async () => {
+const FORMAT_1_KEYS = [
+  'actorClaims',
+  'at',
+  'id',
+  'paths',
+  'policyVersion',
+  'previous',
+  'repo',
+  'requestedBy',
+  'revision',
+  'service',
+  'signature',
+  'tenant',
+  'v',
+  'version',
+  'view',
+];
+
+class NoCasBackend extends MemoryBackend {
+  override readonly conditionalWrites = undefined as never;
+}
+
+const AUTH_LAND = {
+  attempt: 'auth',
+  changedPaths: ['src/auth/token.ts'],
+} as const;
+
+async function vetoAuth(l: Landing) {
+  const authorization = await l.authorize(l.alice, 'review', ['src/auth/**']);
+  return () =>
+    l.w.authority.veto(authorization, {
+      view: 'main',
+      reason: 'the token check is wrong',
+    });
+}
+
+describe('landing policy and evidence', () => {
+  test('writes chained verified format 2 records with audit; ruleless views need no evidence', async () => {
     const l = await landingWorld();
-    const first = candidate(null);
-    const evidence = await l.evidence(first);
-    const record = await l.land({ attempt: 'a-1', evidence });
-    expect(record).toMatchObject({
+    const evidence = await l.evidence(candidate(null));
+    const first = await l.land({ attempt: 'a-1', evidence });
+    expect(first).toMatchObject({
       v: 2,
       version: 0,
       previous: null,
@@ -34,39 +76,35 @@ describe('landing a candidate', () => {
       evidence: [...evidence].sort(),
       policyVersion: 0,
     });
-    expect(record.requestedBy).toMatchObject({
+    expect(first.requestedBy).toMatchObject({
       principal: l.integrator.did,
       kind: 'worker',
     });
-    verifyHeadRecord(record, l.w.authority.did);
-    // The service recorded who asked; nobody signed it themselves.
-    expect(describeAttribution(record).signedBy).toEqual([]);
-    expect(await l.w.authority.head(TENANT, 'app', 'main')).toEqual(record);
+    verifyHeadRecord(first, l.w.authority.did);
+    expect(describeAttribution(first).signedBy).toEqual([]);
+    expect(await l.w.authority.head(TENANT, 'app', 'main')).toEqual(first);
 
-    const second = candidate(record.id, 'rev-2', ['src/b.ts']);
     const next = await l.land({
       attempt: 'a-2',
-      base: record.id,
+      base: first.id,
       revision: 'rev-2',
       changedPaths: ['src/b.ts'],
-      evidence: await l.evidence(second),
+      evidence: await l.evidence(candidate(first.id, 'rev-2', ['src/b.ts'])),
     });
-    expect(next.version).toBe(1);
-    expect(next.previous).toBe(record.id);
+    expect([next.version, next.previous]).toEqual([1, first.id]);
+    const dev = await l.land({ attempt: 'dev-1', view: 'dev' });
+    expect(dev.evidence).toEqual([]);
+
     const audit = (await l.w.authority.audit(TENANT)).filter(
       (r) => r.event === 'history.land'
     );
-    expect(audit.map((r) => r.outcome)).toEqual(['allow', 'allow']);
+    expect(audit.map((r) => r.outcome)).toEqual(['allow', 'allow', 'allow']);
     expect(audit[0]?.detail).toContain('attempt a-1');
   });
 
-  test('a landing changes at least one path', async () => {
+  test('validates changed paths, integrate scope, rule evidence cap, and conditionalWrites', async () => {
     const l = await landingWorld({ rules: [] });
     await refused(l.land({ attempt: 'empty', changedPaths: [] }), 'malformed');
-  });
-
-  test('a rule that needs more evidence than a landing may cite is refused', async () => {
-    const l = await landingWorld();
     await refused(
       () =>
         changePolicy(
@@ -80,16 +118,6 @@ describe('landing a candidate', () => {
         ),
       'malformed'
     );
-  });
-
-  test('a view without a rule needs no evidence', async () => {
-    const l = await landingWorld();
-    const record = await l.land({ attempt: 'dev-1', view: 'dev' });
-    expect(record.evidence).toEqual([]);
-  });
-
-  test('every changed path must be inside the integrate authorization', async () => {
-    const l = await landingWorld({ rules: [] });
     const narrow = await l.authorize(l.integrator, 'integrate', ['src/**']);
     await refused(
       l.w.authority.land(narrow, {
@@ -102,74 +130,68 @@ describe('landing a candidate', () => {
       'scope_denied'
     );
     expect(await l.w.backend.list('authority/head/')).toEqual([]);
+
+    const noCas = await landingWorld({
+      backend: new NoCasBackend(),
+      rules: [],
+    });
+    await rejectsWith(noCas.land({ attempt: 'n' }), 'conditional writes');
   });
 
-  test('refuses a landing that does not meet its rule, and stores nothing', async () => {
+  test('enforces distinct non-self approvals, required checks, and failing checks without writes', async () => {
     const l = await landingWorld();
     const c = candidate(null);
     const alice = (await l.approve(l.alice, c)).id;
-    const pass = (await l.check(c)).id;
+    const alice2 = (await l.approve(l.alice, c)).id;
     const bob = (await l.approve(l.bob, c)).id;
-    const error = await refused(
-      l.land({ attempt: 'one-approval', evidence: [alice, pass] }),
-      'requirements_unmet'
-    );
-    expect(error.message).toContain('needs approvals from 2 principals');
+    const own = (await l.approve(l.lead, c)).id;
+    const pass = (await l.check(c)).id;
+    const fail = (await l.check(c, { name: 'lint', outcome: 'fail' })).id;
+
     expect(
       (
         await refused(
-          l.land({ attempt: 'no-check', evidence: [alice, bob] }),
+          l.land({ attempt: 'one', evidence: [alice, pass] }),
+          'requirements_unmet'
+        )
+      ).message
+    ).toContain('needs approvals from 2 principals');
+    expect(
+      (
+        await refused(
+          l.land({ attempt: 'nocheck', evidence: [alice, bob] }),
           'requirements_unmet'
         )
       ).message
     ).toContain('needs a passing test check');
-    // Two approvals from the same reviewer are one approving principal.
-    const alice2 = (await l.approve(l.alice, c)).id;
     await refused(
-      l.land({ attempt: 'same-reviewer', evidence: [alice, alice2, pass] }),
+      l.land({ attempt: 'dup', evidence: [alice, alice2, pass] }),
       'requirements_unmet'
     );
-    expect(await l.w.authority.head(TENANT, 'app', 'main')).toBeNull();
-    expect(await l.w.backend.list('authority/head/')).toEqual([]);
-  });
-
-  test("the landing principal's own approval does not count", async () => {
-    const l = await landingWorld();
-    const c = candidate(null);
-    const own = (await l.approve(l.lead, c)).id;
-    const bob = (await l.approve(l.bob, c)).id;
-    const pass = (await l.check(c)).id;
     await refused(
       l.land({ attempt: 'self', evidence: [own, bob, pass] }, l.lead),
       'requirements_unmet'
     );
-    const alice = (await l.approve(l.alice, c)).id;
-    const record = await l.land(
+    expect(
+      (
+        await refused(
+          l.land({ attempt: 'fail', evidence: [alice, bob, pass, fail] }),
+          'requirements_unmet'
+        )
+      ).message
+    ).toContain('check lint failed');
+    expect(await l.w.backend.list('authority/head/')).toEqual([]);
+
+    const rec = await l.land(
       { attempt: 'self', evidence: [own, bob, pass, alice] },
       l.lead
     );
-    expect(record.evidence).toHaveLength(4);
+    expect(rec.evidence).toHaveLength(4);
   });
 
-  test('a cited failing check refuses the landing, even beside a pass', async () => {
+  test('stale base and policy changes invalidate evidence until re-recorded', async () => {
     const l = await landingWorld();
-    const c = candidate(null);
-    const evidence = await l.evidence(c);
-    const fail = (await l.check(c, { name: 'lint', outcome: 'fail' })).id;
-    const error = await refused(
-      l.land({ attempt: 'f', evidence: [...evidence, fail] }),
-      'requirements_unmet'
-    );
-    expect(error.message).toContain('check lint failed');
-  });
-});
-
-describe('evidence is bound to the exact candidate and policy version', () => {
-  test('when the base moves, evidence goes stale until it is recorded again', async () => {
-    const l = await landingWorld();
-    const mine = candidate(null);
-    const stale = await l.evidence(mine);
-    // Another landing takes the view first.
+    const stale = await l.evidence(candidate(null));
     const theirs = candidate(null, 'rev-other', ['src/other.ts']);
     const won = await l.land(
       {
@@ -181,47 +203,56 @@ describe('evidence is bound to the exact candidate and policy version', () => {
       l.integrator2
     );
     await refused(l.land({ attempt: 'mine', evidence: stale }), 'stale_head');
-    // Rebuilt on the new head, the old evidence names the old base.
+    expect(
+      (
+        await refused(
+          l.land({
+            attempt: 'mine',
+            base: won.id,
+            revision: 'rev-2',
+            evidence: stale,
+          }),
+          'stale_evidence'
+        )
+      ).message
+    ).toContain('record it again for the new base');
+
     const rebuilt = candidate(won.id, 'rev-2', ['src/a.ts']);
-    const error = await refused(
-      l.land({
-        attempt: 'mine',
-        base: won.id,
-        revision: 'rev-2',
-        evidence: stale,
-      }),
-      'stale_evidence'
-    );
-    expect(error.message).toContain('record it again for the new base');
-    const record = await l.land({
+    const fresh = await l.evidence(rebuilt);
+    await changePolicy(l.w, TENANT, l.admin, 0, l.body());
+    expect(
+      (
+        await refused(
+          l.land({
+            attempt: 'mine',
+            base: won.id,
+            revision: 'rev-2',
+            evidence: fresh,
+          }),
+          'stale_evidence'
+        )
+      ).message
+    ).toContain('policy version 0');
+    const rec = await l.land({
       attempt: 'mine',
       base: won.id,
       revision: 'rev-2',
       evidence: await l.evidence(rebuilt),
     });
-    expect(record.version).toBe(1);
+    expect([rec.version, rec.policyVersion]).toEqual([1, 1]);
   });
 
-  test('a policy change makes earlier evidence stale', async () => {
+  test('evidence binds to exact candidate, id, signature, and storage key', async () => {
     const l = await landingWorld();
     const c = candidate(null);
-    const evidence = await l.evidence(c);
-    await changePolicy(l.w, TENANT, l.admin, 0, l.body());
-    const error = await refused(
-      l.land({ attempt: 'p', evidence }),
-      'stale_evidence'
-    );
-    expect(error.message).toContain('policy version 0');
-    const record = await l.land({
-      attempt: 'p',
-      evidence: await l.evidence(c),
-    });
-    expect(record.policyVersion).toBe(1);
-  });
+    const approval = await l.approve(l.alice, c);
+    const evidence = [
+      approval.id,
+      (await l.approve(l.bob, c)).id,
+      (await l.check(c)).id,
+    ];
+    verifyEvidenceRecord(approval, l.w.authority.did);
 
-  test('evidence for other content, another view or nothing is refused', async () => {
-    const l = await landingWorld();
-    const evidence = await l.evidence(candidate(null));
     await refused(
       l.land({ attempt: 'r', revision: 'rev-9', evidence }),
       'stale_evidence'
@@ -243,12 +274,34 @@ describe('evidence is bound to the exact candidate and policy version', () => {
       }),
       'invalid_claim'
     );
-  });
 
-  test('evidence edited in storage is refused', async () => {
-    const l = await landingWorld();
-    const evidence = await l.evidence(candidate(null));
-    const key = `authority/evidence/${TENANT}/${evidence[0]}`;
+    await refused(
+      () =>
+        verifyEvidenceRecord(
+          { ...approval, id: 'ab'.repeat(32) },
+          l.w.authority.did
+        ),
+      'invalid_claim'
+    );
+    const { id: _id, signature, ...unsigned } = approval;
+    const edited = { ...unsigned, paths: ['src/other.ts'] };
+    await refused(
+      () =>
+        verifyEvidenceRecord(
+          { ...edited, id: evidenceId(edited), signature },
+          l.w.authority.did
+        ),
+      'invalid_claim'
+    );
+
+    const key = `authority/evidence/${TENANT}/${approval.id}`;
+    const other = 'cd'.repeat(32);
+    await l.w.backend.put(
+      `authority/evidence/${TENANT}/${other}`,
+      (await l.w.backend.get(key)) as Uint8Array
+    );
+    await refused(l.w.authority.evidence(TENANT, other), 'invalid_claim');
+
     const stored = decodeRecord(
       (await l.w.backend.get(key)) as Uint8Array
     ) as EvidenceRecord;
@@ -259,58 +312,20 @@ describe('evidence is bound to the exact candidate and policy version', () => {
     await refused(l.land({ attempt: 'e', evidence }), 'invalid_claim');
   });
 
-  test('evidence is checked by its own id, signature and place in storage', async () => {
+  test('evidence recording enforces scope, path coverage, and revocation; revoked approver goes stale', async () => {
     const l = await landingWorld();
     const c = candidate(null);
-    const record = await l.approve(l.alice, c);
-    const service = l.w.authority.did;
-    verifyEvidenceRecord(record, service);
-    // A forged id over genuine content.
-    await refused(
-      () => verifyEvidenceRecord({ ...record, id: 'ab'.repeat(32) }, service),
-      'invalid_claim'
-    );
-    // Edited content whose id was recomputed to match.
-    const { id: _id, signature, ...unsigned } = record;
-    const edited = { ...unsigned, paths: ['src/other.ts'] };
-    await refused(
-      () =>
-        verifyEvidenceRecord(
-          { ...edited, id: evidenceId(edited), signature },
-          service
-        ),
-      'invalid_claim'
-    );
-    // A genuine record copied under another id.
-    const other = 'cd'.repeat(32);
-    await l.w.backend.put(
-      `authority/evidence/${TENANT}/${other}`,
-      (await l.w.backend.get(
-        `authority/evidence/${TENANT}/${record.id}`
-      )) as Uint8Array
-    );
-    await refused(l.w.authority.evidence(TENANT, other), 'invalid_claim');
-  });
+    const docsAuth = () => l.authorize(l.docs, 'review', ['docs/**']);
+    await refused(l.w.authority.approve(await docsAuth(), c), 'scope_denied');
+    expect(
+      (
+        await l.w.authority.approve(
+          await docsAuth(),
+          candidate(null, 'r', ['docs/a.md'])
+        )
+      ).kind
+    ).toBe('approval');
 
-  test('recording evidence re-checks the authorization when it records', async () => {
-    const l = await landingWorld();
-    const review = await l.authorize(l.alice, 'review');
-    await revoke(l.w, TENANT, l.admin, { did: l.alice.did });
-    await refused(l.w.authority.approve(review, candidate(null)), 'revoked');
-  });
-
-  test('recording evidence needs the right scope over every changed path', async () => {
-    const l = await landingWorld();
-    const c = candidate(null);
-    const docs = () => l.authorize(l.docs, 'review', ['docs/**']);
-    await refused(l.w.authority.approve(await docs(), c), 'scope_denied');
-    const approval = await l.w.authority.approve(
-      await docs(),
-      candidate(null, 'r', ['docs/a.md'])
-    );
-    expect(approval.kind).toBe('approval');
-    // A review authorization cannot record a check, nor an execute one an
-    // approval, nor an integrate one either.
     await refused(
       l.w.authority.recordCheck(await l.authorize(l.alice, 'review'), c, {
         name: 'test',
@@ -326,30 +341,25 @@ describe('evidence is bound to the exact candidate and policy version', () => {
       l.w.authority.approve(await l.authorize(l.lead, 'integrate'), c),
       'scope_denied'
     );
-    // The path refusal is audited. A wrong-scope authorization is refused
-    // before the gate starts, as `advance` refuses one.
     const denied = (await l.w.authority.audit(TENANT)).filter(
       (r) => r.event === 'evidence.record' && r.outcome === 'deny'
     );
     expect(denied.map((r) => r.code)).toEqual(['scope_denied']);
-  });
 
-  test("a revoked approver's evidence no longer counts", async () => {
-    const l = await landingWorld();
-    const evidence = await l.evidence(candidate(null));
+    const evidence = await l.evidence(c);
+    const bobReview = await l.authorize(l.bob, 'review');
     await revoke(l.w, TENANT, l.admin, { did: l.bob.did });
-    const error = await refused(
-      l.land({ attempt: 'r', evidence }),
-      'stale_evidence'
-    );
-    expect(error.message).toContain('revoked');
+    await refused(l.w.authority.approve(bobReview, c), 'revoked');
+    expect(
+      (await refused(l.land({ attempt: 'rev', evidence }), 'stale_evidence'))
+        .message
+    ).toContain('revoked');
   });
 
-  test('advance passes the same gate and still writes format 1', async () => {
+  test('advance passes the landing gate and still writes format 1', async () => {
     const l = await landingWorld();
-    const integrate = await l.authorize(l.integrator, 'integrate');
     await refused(
-      l.w.authority.advance(integrate, {
+      l.w.authority.advance(await l.authorize(l.integrator, 'integrate'), {
         view: 'main',
         expectedVersion: null,
         revision: 'rev-1',
@@ -357,7 +367,7 @@ describe('evidence is bound to the exact candidate and policy version', () => {
       }),
       'requirements_unmet'
     );
-    const record = await l.w.authority.advance(
+    const rec = await l.w.authority.advance(
       await l.authorize(l.integrator, 'integrate'),
       {
         view: 'dev',
@@ -366,143 +376,212 @@ describe('evidence is bound to the exact candidate and policy version', () => {
         changedPaths: ['src/a.ts'],
       }
     );
-    expect(record.v).toBe(1);
-    expect(Object.keys(record).sort()).toEqual(FORMAT_1_KEYS);
+    expect(rec.v).toBe(1);
+    expect(Object.keys(rec).sort()).toEqual(FORMAT_1_KEYS);
   });
 });
 
-describe('retrying a landing', () => {
-  test('a retry of a landed attempt gets the same record and lands nothing new', async () => {
+describe('landing retries and recovery', () => {
+  test('retries are idempotent per principal even after policy change and reject attempt reuse', async () => {
     const l = await landingWorld();
     const evidence = await l.evidence(candidate(null));
     const first = await l.land({ attempt: 'once', evidence });
-    const again = await l.land({ attempt: 'once', evidence });
-    expect(again).toEqual(first);
-    expect(await l.w.backend.list('authority/head/')).toHaveLength(1);
-    // Still the record, after a policy change that makes the evidence stale.
+    expect(await l.land({ attempt: 'once', evidence })).toEqual(first);
     await changePolicy(l.w, TENANT, l.admin, 0, l.body());
     expect(await l.land({ attempt: 'once', evidence })).toEqual(first);
-  });
 
-  test('reusing an attempt for anything else is refused, whatever base it names', async () => {
-    const l = await landingWorld({ rules: [] });
-    const first = await l.land({ attempt: 'x' });
     await refused(
-      l.land({ attempt: 'x', revision: 'rev-2' }),
+      l.land({ attempt: 'once', revision: 'rev-2', evidence }),
       'attempt_reused'
     );
-    // Naming the new head does not let the attempt land a second time.
     await refused(
-      l.land({ attempt: 'x', base: first.id, revision: 'rev-2' }),
+      l.land({ attempt: 'once', base: first.id, revision: 'rev-2' }),
       'attempt_reused'
     );
     expect(await l.w.backend.list('authority/head/')).toHaveLength(1);
-  });
 
-  test('attempts belong to their principal', async () => {
-    const l = await landingWorld({ rules: [] });
-    const a = await l.land({ attempt: 'same' });
-    const b = await l.land(
-      { attempt: 'same', base: a.id, revision: 'rev-2' },
+    const next = await l.land(
+      {
+        attempt: 'once',
+        base: first.id,
+        revision: 'rev-2',
+        evidence: await l.evidence(candidate(first.id, 'rev-2')),
+      },
       l.integrator2
     );
-    expect([a.version, b.version]).toEqual([0, 1]);
+    expect([first.version, next.version]).toEqual([0, 1]);
   });
 
-  test('a landing that died after reserving its version lands once on retry', async () => {
-    const backend = new FlakyBackend();
-    const l = await landingWorld({ backend, rules: [] });
-    backend.failHeadCreate = 'before';
-    await rejectsWith(l.land({ attempt: 'r' }), 'connection lost');
-    expect(await l.w.backend.list('authority/head/')).toEqual([]);
-    expect(await l.w.backend.list('authority/attempt/')).toHaveLength(1);
-    const record = await l.land({ attempt: 'r' });
-    expect(record.version).toBe(0);
-  });
+  test('recovers from pre-write and post-write head failures under contention and policy change', async () => {
+    const b1 = new FaultyBackend();
+    const l1 = await landingWorld({ backend: b1, rules: [] });
+    b1.arm('authority/head/', 'before');
+    await rejectsWith(l1.land({ attempt: 'r' }), 'connection lost');
+    expect(await b1.list('authority/head/')).toEqual([]);
+    expect(await b1.list('authority/attempt/')).toHaveLength(1);
+    expect((await l1.land({ attempt: 'r' })).version).toBe(0);
 
-  test('when another landing took the reserved version, the retry lands on top', async () => {
-    const backend = new FlakyBackend();
-    const l = await landingWorld({ backend, rules: [] });
-    backend.failHeadCreate = 'before';
-    await rejectsWith(l.land({ attempt: 'r' }), 'connection lost');
-    const other = await l.land(
+    const b2 = new FaultyBackend();
+    const l2 = await landingWorld({ backend: b2, rules: [] });
+    b2.arm('authority/head/', 'before');
+    await rejectsWith(l2.land({ attempt: 'r' }), 'connection lost');
+    const other = await l2.land(
       { attempt: 'o', revision: 'rev-o' },
-      l.integrator2
+      l2.integrator2
     );
-    await refused(l.land({ attempt: 'r' }), 'stale_head');
-    const record = await l.land({ attempt: 'r', base: other.id });
-    expect(record.version).toBe(1);
-  });
+    await refused(l2.land({ attempt: 'r' }), 'stale_head');
+    expect((await l2.land({ attempt: 'r', base: other.id })).version).toBe(1);
 
-  test('a lost answer and then a policy change: the exact retry still gets its record', async () => {
-    const backend = new FlakyBackend();
-    const l = await landingWorld({ backend });
-    const evidence = await l.evidence(candidate(null));
-    backend.failHeadCreate = 'after';
-    await rejectsWith(l.land({ attempt: 'lost', evidence }), 'connection lost');
-    // The evidence is now stale, but the attempt has already landed.
-    await changePolicy(l.w, TENANT, l.admin, 0, l.body());
-    const record = await l.land({ attempt: 'lost', evidence });
-    expect(record.version).toBe(0);
-    expect(await l.w.backend.list('authority/head/')).toHaveLength(1);
-  });
-
-  test('when the record was written but the answer lost, the retry finds it', async () => {
-    const backend = new FlakyBackend();
-    const l = await landingWorld({ backend, rules: [] });
-    backend.failHeadCreate = 'after';
-    await rejectsWith(l.land({ attempt: 'lost' }), 'connection lost');
-    const [key] = await l.w.backend.list('authority/head/');
+    const b3 = new FaultyBackend();
+    const l3 = await landingWorld({ backend: b3 });
+    const evidence = await l3.evidence(candidate(null));
+    b3.arm('authority/head/', 'after');
+    await rejectsWith(
+      l3.land({ attempt: 'lost', evidence }),
+      'connection lost'
+    );
+    const [key] = await b3.list('authority/head/');
     const stored = decodeRecord(
-      (await l.w.backend.get(key ?? '')) as Uint8Array
+      (await b3.get(key ?? '')) as Uint8Array
     ) as ServiceHeadRecord;
-    const record = await l.land({ attempt: 'lost' });
-    expect(record.id).toBe(stored.id);
-    expect(await l.w.backend.list('authority/head/')).toHaveLength(1);
-  });
-
-  test('landing needs a backend with conditional writes', async () => {
-    const l = await landingWorld({ backend: new NoCasBackend(), rules: [] });
-    await rejectsWith(l.land({ attempt: 'n' }), 'conditional writes');
+    await changePolicy(l3.w, TENANT, l3.admin, 0, l3.body());
+    const retried = await l3.land({ attempt: 'lost', evidence });
+    expect([retried.id, retried.version]).toEqual([stored.id, 0]);
+    expect(await b3.list('authority/head/')).toHaveLength(1);
   });
 });
 
-const FORMAT_1_KEYS = [
-  'actorClaims',
-  'at',
-  'id',
-  'paths',
-  'policyVersion',
-  'previous',
-  'repo',
-  'requestedBy',
-  'revision',
-  'service',
-  'signature',
-  'tenant',
-  'v',
-  'version',
-  'view',
-];
+describe('standing vetoes', () => {
+  test('standing veto blocks matching paths on land and advance, ignores others, and validates inputs', async () => {
+    const l = await landingWorld({ rules: [] });
+    await refused(
+      () =>
+        l.w.authority.veto(l.authorize(l.integrator, 'integrate') as never, {
+          view: 'main',
+          reason: 'no',
+        }),
+      'bad_credential'
+    );
+    const integrate = await l.authorize(l.integrator, 'integrate');
+    await refused(
+      () => l.w.authority.veto(integrate, { view: 'main', reason: 'no' }),
+      'scope_denied'
+    );
+    await refused(
+      async () =>
+        l.w.authority.veto(await l.authorize(l.alice, 'review'), {
+          view: 'main',
+          reason: '',
+        }),
+      'malformed'
+    );
 
-// A MemoryBackend whose next head-record create fails, either before it
-// writes (`before`) or after (`after`), the way a lost connection or a dying
-// process leaves a write.
-class FlakyBackend extends MemoryBackend {
-  failHeadCreate: 'before' | 'after' | undefined;
+    const veto = await (await vetoAuth(l))();
+    expect(veto.paths).toEqual(['src/auth/**']);
+    const err = await refused(l.land(AUTH_LAND), 'vetoed');
+    expect(err.message).toContain('the token check is wrong');
+    expect(err.message).toContain(veto.id);
+    expect(
+      (await l.land({ attempt: 'other', changedPaths: ['src/a.ts'] })).version
+    ).toBe(0);
+    await refused(
+      l.w.authority.advance(await l.authorize(l.integrator, 'integrate'), {
+        view: 'main',
+        expectedVersion: 0,
+        revision: 'rev-2',
+        changedPaths: ['src/auth/token.ts'],
+      }),
+      'vetoed'
+    );
+    await l.land({ ...AUTH_LAND, view: 'dev' });
 
-  override async putIfAbsent(key: string, bytes: Uint8Array): Promise<boolean> {
-    const fail = key.startsWith('authority/head/')
-      ? this.failHeadCreate
-      : undefined;
-    if (fail === undefined) return super.putIfAbsent(key, bytes);
-    this.failHeadCreate = undefined;
-    if (fail === 'after') await super.putIfAbsent(key, bytes);
-    throw new Error('connection lost');
-  }
-}
+    const audit = (await l.w.authority.audit(TENANT)).filter(
+      (r) => r.event === 'veto.record'
+    );
+    expect(audit).toHaveLength(1);
+    expect(audit[0]?.paths).toEqual(['src/auth/**']);
+  });
 
-// A MemoryBackend that offers no conditional writes.
-class NoCasBackend extends MemoryBackend {
-  override readonly conditionalWrites = undefined as never;
-}
+  test('veto withdrawal is restricted to its author and vetoes/withdrawals survive restart', async () => {
+    const l = await landingWorld({ rules: [] });
+    const veto = await vetoAuth(l);
+    const kept = await veto();
+    const { id } = await veto();
+    await refused(
+      l.w.authority.withdrawVeto(await l.authorize(l.bob, 'review'), {
+        view: 'main',
+        veto: id,
+      }),
+      'policy_denied'
+    );
+    await l.w.authority.withdrawVeto(await l.authorize(l.alice, 'review'), {
+      view: 'main',
+      veto: id,
+    });
+    const reopened = await l.w.reopen();
+    const states = await reopened.authority.vetoes(TENANT, 'app', 'main');
+    expect(
+      Object.fromEntries(states.map((s) => [s.veto.id, s.status]))
+    ).toEqual({ [kept.id]: 'standing', [id]: 'withdrawn' });
+
+    await l.w.authority.withdrawVeto(await l.authorize(l.alice, 'review'), {
+      view: 'main',
+      veto: kept.id,
+    });
+    expect((await l.land(AUTH_LAND)).version).toBe(0);
+  });
+
+  test('veto outlives credential expiry but lapses on reviewer revocation or grant narrowing', async () => {
+    const l1 = await landingWorld({ rules: [] });
+    await (
+      await vetoAuth(l1)
+    )();
+    l1.w.clock.advance(13 * HOUR);
+    l1.tokens.set(
+      l1.integrator.did,
+      await issue(l1.w, l1.integrator, {
+        tenant: TENANT,
+        kind: 'worker',
+        grants: [grant(['integrate'])],
+      })
+    );
+    await refused(l1.land(AUTH_LAND), 'vetoed');
+    expect(
+      (await l1.w.authority.vetoes(TENANT, 'app', 'main'))[0]?.status
+    ).toBe('standing');
+    await revoke(l1.w, TENANT, l1.admin, { did: l1.alice.did });
+    expect(
+      (await l1.w.authority.vetoes(TENANT, 'app', 'main'))[0]?.status
+    ).toBe('lapsed');
+    expect((await l1.land(AUTH_LAND)).version).toBe(0);
+
+    const l2 = await landingWorld({ rules: [] });
+    await (
+      await vetoAuth(l2)
+    )();
+    const body2 = l2.body([]);
+    await changePolicy(l2.w, TENANT, l2.admin, 0, {
+      ...body2,
+      members: body2.members.filter((m) => m.subject !== l2.alice.did),
+    });
+    expect((await l2.land(AUTH_LAND)).version).toBe(0);
+
+    const l3 = await landingWorld({ rules: [] });
+    await (
+      await vetoAuth(l3)
+    )();
+    const body3 = l3.body([]);
+    await changePolicy(l3.w, TENANT, l3.admin, 0, {
+      ...body3,
+      members: body3.members.map((m) =>
+        m.subject === l3.alice.did
+          ? { ...m, grants: [grant(['review'], ['docs/**'])] }
+          : m
+      ),
+    });
+    expect(
+      (await l3.w.authority.vetoes(TENANT, 'app', 'main'))[0]?.status
+    ).toBe('lapsed');
+    expect((await l3.land(AUTH_LAND)).version).toBe(0);
+  });
+});

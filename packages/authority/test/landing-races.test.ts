@@ -1,134 +1,188 @@
 import { describe, expect, test } from 'bun:test';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
+import { type AuthorityError, type ServiceHeadRecordV2 } from '../src';
 import {
-  Authority,
-  type AuthorityError,
-  type ServiceHeadRecordV2,
-} from '../src';
-import { changePolicy, refused, revoke, use } from './helpers';
-import {
+  another,
+  authorizeOn,
   candidate,
+  changePolicy,
+  holdBackend,
   type Landing,
   landingWorld,
+  landInput,
+  refused,
+  revoke,
+  runFixture,
+  settle,
+  spawnFixture,
+  tempDir,
   TENANT,
-} from './landing-helpers';
+  waitForFile,
+} from './helpers';
 
-async function settle<T>(
-  promises: Promise<T>[]
-): Promise<{ won: T[]; lost: string[] }> {
-  const results = await Promise.allSettled(promises);
-  const won: T[] = [];
-  const lost: string[] = [];
-  for (const result of results) {
-    if (result.status === 'fulfilled') won.push(result.value);
-    else lost.push((result.reason as AuthorityError).code);
-  }
-  return { won, lost };
-}
-
-// Starts a landing of the first candidate on `main` with its evidence
-// already recorded, so the next call can race it.
 async function readyToLand(l: Landing) {
   const evidence = await l.evidence(candidate(null));
-  const authorization = await l.authorize(l.integrator, 'integrate');
+  const auth = await l.authorize(l.integrator, 'integrate');
   return () =>
-    l.w.authority.land(authorization, {
-      view: 'main',
-      attempt: 'race',
-      base: null,
-      revision: 'rev-1',
-      changedPaths: ['src/a.ts'],
-      evidence,
-    });
+    l.w.authority.land(auth, landInput({ attempt: 'race', evidence }));
 }
 
-describe('landing against revocation and policy changes', () => {
-  test('a landing that enters the lock before the integrator is revoked lands', async () => {
-    const l = await landingWorld();
-    const land = await readyToLand(l);
-    const landing = land();
-    const revoking = revoke(l.w, TENANT, l.admin, { did: l.integrator.did });
-    const record = await landing;
-    await revoking;
-    expect(record.version).toBe(0);
-    // The record names the credential that is now revoked.
-    expect(record.requestedBy.principal).toBe(l.integrator.did);
+const json = (result: ReturnType<typeof runFixture>) =>
+  JSON.parse(result.stdout.toString()) as {
+    chain: { version: number; id: string; attempt: string }[];
+    audit: string[];
+    landed?: string;
+    version?: number;
+    refused?: string;
+  };
+
+async function raceProcesses(
+  dir: string,
+  a: string[],
+  b: string[]
+): Promise<{ landed?: string; refused?: string }[]> {
+  const go = join(dir, 'go');
+  const r1 = join(dir, 'r1');
+  const r2 = join(dir, 'r2');
+  const p1 = spawnFixture<{ landed?: string; refused?: string }>(
+    { READY_FILE: r1, GO_FILE: go },
+    ...a
+  );
+  await waitForFile(r1);
+  const p2 = spawnFixture<{ landed?: string; refused?: string }>(
+    { READY_FILE: r2, GO_FILE: go },
+    ...b
+  );
+  await waitForFile(r2);
+  writeFileSync(go, '');
+  return Promise.all([p1, p2]);
+}
+
+describe('lock ordering against gates', () => {
+  test('lock ordering against integrator revocation and standing veto', async () => {
+    const l1 = await landingWorld();
+    const land1 = await readyToLand(l1);
+    const p1 = land1();
+    const rev1 = revoke(l1.w, TENANT, l1.admin, { did: l1.integrator.did });
+    const rec = await p1;
+    await rev1;
+    expect([rec.version, rec.requestedBy.principal]).toEqual([
+      0,
+      l1.integrator.did,
+    ]);
+
+    const l2 = await landingWorld();
+    const land2 = await readyToLand(l2);
+    const rev2 = revoke(l2.w, TENANT, l2.admin, { did: l2.integrator.did });
+    const p2 = land2();
+    await rev2;
+    await refused(p2, 'revoked');
+    expect(await l2.w.authority.head(TENANT, 'app', 'main')).toBeNull();
+
+    const l3 = await landingWorld({ rules: [] });
+    const vAuth3 = await l3.authorize(l3.alice, 'review', ['src/auth/**']);
+    const iAuth3 = await l3.authorize(l3.integrator, 'integrate');
+    const vetoing = l3.w.authority.veto(vAuth3, { view: 'main', reason: 'no' });
+    const landing3 = l3.w.authority.land(
+      iAuth3,
+      landInput({ attempt: 'a', changedPaths: ['src/auth/t.ts'] })
+    );
+    await vetoing;
+    await refused(landing3, 'vetoed');
+
+    const l4 = await landingWorld({ rules: [] });
+    const vAuth4 = await l4.authorize(l4.alice, 'review', ['src/auth/**']);
+    const iAuth4 = await l4.authorize(l4.integrator, 'integrate');
+    const landed4 = l4.w.authority.land(
+      iAuth4,
+      landInput({ attempt: 'a', changedPaths: ['src/auth/t.ts'] })
+    );
+    const veto4 = l4.w.authority.veto(vAuth4, { view: 'main', reason: 'no' });
+    const first4 = await landed4;
+    await veto4;
+    expect(first4.version).toBe(0);
+    await refused(
+      l4.land({
+        attempt: 'next',
+        base: first4.id,
+        revision: 'rev-2',
+        changedPaths: ['src/auth/t.ts'],
+      }),
+      'vetoed'
+    );
   });
 
-  test('a revocation that enters the lock first refuses the landing', async () => {
-    const l = await landingWorld();
-    const land = await readyToLand(l);
-    const revoking = revoke(l.w, TENANT, l.admin, { did: l.integrator.did });
-    const landing = land();
-    await revoking;
-    await refused(landing, 'revoked');
-    expect(await l.w.authority.head(TENANT, 'app', 'main')).toBeNull();
-  });
+  test('lock ordering against approver revocation and policy change', async () => {
+    const l1 = await landingWorld();
+    const land1 = await readyToLand(l1);
+    const rev1 = revoke(l1.w, TENANT, l1.admin, { did: l1.bob.did });
+    const p1 = land1();
+    await rev1;
+    await refused(p1, 'stale_evidence');
 
-  test('revoking an approver: before the landing refuses it, after leaves it', async () => {
-    const l = await landingWorld();
-    const land = await readyToLand(l);
-    const revoking = revoke(l.w, TENANT, l.admin, { did: l.bob.did });
-    const landing = land();
-    await revoking;
-    await refused(landing, 'stale_evidence');
+    const l2 = await landingWorld();
+    const land2 = await readyToLand(l2);
+    const p2 = land2();
+    const rev2 = revoke(l2.w, TENANT, l2.admin, { did: l2.bob.did });
+    expect((await p2).version).toBe(0);
+    await rev2;
 
-    const m = await landingWorld();
-    const landM = await readyToLand(m);
-    const landed = landM();
-    const revoked = revoke(m.w, TENANT, m.admin, { did: m.bob.did });
-    expect((await landed).version).toBe(0);
-    await revoked;
-  });
+    const l3 = await landingWorld();
+    const land3 = await readyToLand(l3);
+    const ch3 = changePolicy(l3.w, TENANT, l3.admin, 0, l3.body());
+    const p3 = land3();
+    await ch3;
+    await refused(p3, 'stale_evidence');
 
-  test('a policy change: before the landing makes its evidence stale, after leaves it', async () => {
-    const l = await landingWorld();
-    const land = await readyToLand(l);
-    const changing = changePolicy(l.w, TENANT, l.admin, 0, l.body());
-    const landing = land();
-    await changing;
-    await refused(landing, 'stale_evidence');
-
-    const m = await landingWorld();
-    const landM = await readyToLand(m);
-    const landed = landM();
-    const changed = changePolicy(m.w, TENANT, m.admin, 0, m.body());
-    expect((await landed).policyVersion).toBe(0);
-    await changed;
+    const l4 = await landingWorld();
+    const land4 = await readyToLand(l4);
+    const p4 = land4();
+    const ch4 = changePolicy(l4.w, TENANT, l4.admin, 0, l4.body());
+    expect((await p4).policyVersion).toBe(0);
+    await ch4;
   });
 });
 
 describe('concurrent landings', () => {
-  test('twenty landings from one base: exactly one wins', async () => {
-    const l = await landingWorld({ rules: [] });
-    const authorizations = await Promise.all(
-      Array.from({ length: 20 }, () => l.authorize(l.integrator, 'integrate'))
+  test('twenty landings from one base produce one winner; duplicate attempt bursts return one record', async () => {
+    const l1 = await landingWorld({ rules: [] });
+    const auths1 = await Promise.all(
+      Array.from({ length: 20 }, () => l1.authorize(l1.integrator, 'integrate'))
     );
     const { won, lost } = await settle(
-      authorizations.map((authorization, i) =>
-        l.w.authority.land(authorization, {
-          view: 'main',
-          attempt: `a-${i}`,
-          base: null,
-          revision: `rev-${i}`,
-          changedPaths: ['src/a.ts'],
-        })
+      auths1.map((a, i) =>
+        l1.w.authority.land(
+          a,
+          landInput({ attempt: `a-${i}`, revision: `r-${i}` })
+        )
       )
     );
     expect(won).toHaveLength(1);
     expect(lost).toEqual(Array(19).fill('stale_head'));
-    expect(await l.w.backend.list('authority/head/')).toHaveLength(1);
+    expect(await l1.w.backend.list('authority/head/')).toHaveLength(1);
+
+    const l2 = await landingWorld({ rules: [] });
+    const auths2 = await Promise.all(
+      Array.from({ length: 20 }, () => l2.authorize(l2.integrator, 'integrate'))
+    );
+    const records = await Promise.all(
+      auths2.map((a) => l2.w.authority.land(a, landInput({ attempt: 'one' })))
+    );
+    expect(new Set(records.map((r) => r.id)).size).toBe(1);
+    expect(await l2.w.backend.list('authority/head/')).toHaveLength(1);
   });
 
-  test('contending integrators each rebuild, revalidate and land exactly once', async () => {
+  test('contending integrators rebuild, revalidate evidence on new bases, and form one chain', async () => {
     const l = await landingWorld();
     const names = ['one', 'two', 'three', 'four', 'five'];
     let rounds = 0;
     const integrate = async (name: string, i: number) => {
       for (let round = 0; round < 20; round++) {
         rounds++;
-        const tip = await l.w.authority.head(TENANT, 'app', 'main');
-        const base = tip?.id ?? null;
+        const base =
+          (await l.w.authority.head(TENANT, 'app', 'main'))?.id ?? null;
         const c = candidate(base, `${name}-${round}`, [`src/${name}.ts`]);
         const evidence = await l.evidence(c);
         try {
@@ -137,7 +191,7 @@ describe('concurrent landings', () => {
               attempt: name,
               base,
               revision: c.revision,
-              changedPaths: c.paths as string[],
+              changedPaths: [...c.paths],
               evidence,
             },
             i % 2 === 0 ? l.integrator : l.integrator2
@@ -150,325 +204,209 @@ describe('concurrent landings', () => {
       throw new Error(`${name} never landed`);
     };
     const records = await Promise.all(names.map(integrate));
-    // The race really happened: some rounds lost.
     expect(rounds).toBeGreaterThan(names.length);
     const chain = [...records].sort((a, b) => a.version - b.version);
     expect(chain.map((r) => r.version)).toEqual([0, 1, 2, 3, 4]);
     expect(new Set(chain.map((r) => r.attempt)).size).toBe(5);
-    for (const [i, record] of chain.entries()) {
-      expect(record.previous).toBe(i === 0 ? null : (chain[i - 1]?.id ?? ''));
-      // Every cited piece of evidence was recorded on the base it landed on.
-      for (const id of record.evidence) {
+    for (const [i, rec] of chain.entries()) {
+      expect(rec.previous).toBe(i === 0 ? null : (chain[i - 1]?.id ?? ''));
+      for (const id of rec.evidence) {
         expect((await l.w.authority.evidence(TENANT, id))?.base).toBe(
-          record.previous
+          rec.previous
         );
       }
     }
   });
-
-  test('twenty tries of one attempt land it once and all get its record', async () => {
-    const l = await landingWorld({ rules: [] });
-    const authorizations = await Promise.all(
-      Array.from({ length: 20 }, () => l.authorize(l.integrator, 'integrate'))
-    );
-    const records = await Promise.all(
-      authorizations.map((authorization) =>
-        l.w.authority.land(authorization, {
-          view: 'main',
-          attempt: 'one',
-          base: null,
-          revision: 'rev-1',
-          changedPaths: ['src/a.ts'],
-        })
-      )
-    );
-    expect(new Set(records.map((r) => r.id)).size).toBe(1);
-    expect(await l.w.backend.list('authority/head/')).toHaveLength(1);
-  });
 });
 
-describe('two authorities over one backend', () => {
-  async function pair() {
-    const l = await landingWorld({ rules: [] });
-    const second = await Authority.open({
-      backend: l.w.backend,
-      signer: l.w.service,
-      now: l.w.clock.now,
-    });
-    const other = { ...l.w, authority: second };
-    const action = {
-      scope: 'integrate' as const,
-      tenant: TENANT,
-      repo: 'app',
-      paths: ['**'],
-    };
-    const token = l.tokens.get(l.integrator.did) ?? '';
-    const onFirst = () => use(l.w, l.integrator, token, action);
-    const onSecond = () => use(other, l.integrator, token, action);
-    return { l, second, onFirst, onSecond };
-  }
-
-  const input = (attempt: string, base: string | null, revision: string) => ({
-    view: 'main',
-    attempt,
-    base,
-    revision,
-    changedPaths: ['src/a.ts'],
-  });
-
-  test('landings from one base through both: exactly one wins', async () => {
-    const { l, second, onFirst, onSecond } = await pair();
+describe('two authorities racing', () => {
+  test('two authorities racing from one base or stale cache never fork or double-land', async () => {
+    const l1 = await landingWorld({ rules: [] });
+    const b1 = await another(l1.w);
     const { won, lost } = await settle([
-      l.w.authority.land(await onFirst(), input('a', null, 'ra')),
-      second.land(await onSecond(), input('b', null, 'rb')),
+      l1.w.authority.land(
+        await authorizeOn(l1, l1.w, l1.integrator),
+        landInput({ attempt: 'a', revision: 'ra' })
+      ),
+      b1.authority.land(
+        await authorizeOn(l1, b1, l1.integrator),
+        landInput({ attempt: 'b', revision: 'rb' })
+      ),
     ]);
     expect(won).toHaveLength(1);
     expect(lost).toEqual(['stale_head']);
-    expect(await l.w.backend.list('authority/head/')).toHaveLength(1);
+    expect(await l1.w.backend.list('authority/head/')).toHaveLength(1);
+
+    const l2 = await landingWorld({ rules: [] });
+    const b2 = await another(l2.w);
+    expect(await b2.authority.head(TENANT, 'app', 'main')).toBeNull();
+    const k = await l2.land({ attempt: 'k', revision: 'rk' }, l2.integrator2);
+    const a = await b2.authority.land(
+      await authorizeOn(l2, b2, l2.integrator),
+      landInput({ attempt: 'a', base: k.id, revision: 'ra1' })
+    );
+    expect([a.version, a.previous]).toEqual([1, k.id]);
+    await refused(
+      b2.authority.land(
+        await authorizeOn(l2, b2, l2.integrator),
+        landInput({ attempt: 'a', base: null, revision: 'ra0' })
+      ),
+      'attempt_reused'
+    );
+    await refused(
+      l2.land({ attempt: 'a', base: a.id, revision: 'ra2' }),
+      'attempt_reused'
+    );
+    expect(await l2.w.backend.list('authority/head/')).toHaveLength(2);
   });
 
-  test('one attempt through both lands once', async () => {
-    const { l, second, onFirst, onSecond } = await pair();
-    const results = await Promise.allSettled([
-      l.w.authority.land(await onFirst(), input('same', null, 'r')),
-      second.land(await onSecond(), input('same', null, 'r')),
+  test('two authorities racing same attempt land once and reject reservation races cleanly', async () => {
+    const l1 = await landingWorld({ rules: [] });
+    const b1 = await another(l1.w);
+    const res = await Promise.allSettled([
+      l1.w.authority.land(
+        await authorizeOn(l1, l1.w, l1.integrator),
+        landInput({ attempt: 'same', revision: 'r' })
+      ),
+      b1.authority.land(
+        await authorizeOn(l1, b1, l1.integrator),
+        landInput({ attempt: 'same', revision: 'r' })
+      ),
     ]);
-    const landed = results
+    const landed = res
       .filter(
         (r): r is PromiseFulfilledResult<ServiceHeadRecordV2> =>
           r.status === 'fulfilled'
       )
       .map((r) => r.value);
-    // A try that lost the reservation race is told to retry; it never
-    // lands a second record.
-    for (const r of results) {
+    for (const r of res) {
       if (r.status === 'rejected') {
         expect((r.reason as AuthorityError).code).toBe('conflict');
       }
     }
     expect(new Set(landed.map((r) => r.id)).size).toBe(1);
-    expect(await l.w.backend.list('authority/head/')).toHaveLength(1);
-    // The retry gets the record from whichever authority it reaches.
-    const retry = await second.land(await onSecond(), input('same', null, 'r'));
+    const retry = await b1.authority.land(
+      await authorizeOn(l1, b1, l1.integrator),
+      landInput({ attempt: 'same', revision: 'r' })
+    );
     expect(retry.id).toBe(landed[0]?.id ?? '');
-  });
 
-  test('a try that missed the reservation still finds its attempt once landed', async () => {
-    const l = await landingWorld({ rules: [] });
-    // The second authority's backend pauses right after its first read of
-    // the attempt's reservation, so another try can land in between.
-    let release = () => {};
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let reached = () => {};
-    const atGate = new Promise<void>((resolve) => {
-      reached = resolve;
-    });
-    let paused = false;
-    const backend = l.w.backend;
-    const held = new Proxy(backend, {
-      get(target, prop) {
-        const value = Reflect.get(target, prop, target) as unknown;
-        if (typeof value !== 'function') return value;
-        const call = (...args: unknown[]) =>
-          (value as (...a: unknown[]) => unknown).apply(target, args);
-        if (prop !== 'getVersioned') return call;
-        return async (...args: unknown[]) => {
-          const result = await call(...args);
-          if (!paused && String(args[0]).startsWith('authority/attempt/')) {
-            paused = true;
-            reached();
-            await gate;
-          }
-          return result;
-        };
-      },
-    });
-    const second = await Authority.open({
-      backend: held,
-      signer: l.w.service,
-      now: l.w.clock.now,
-    });
-    const action = {
-      scope: 'integrate' as const,
-      tenant: TENANT,
-      repo: 'app',
-      paths: ['**'],
-    };
-    const token = l.tokens.get(l.integrator.did) ?? '';
-    const late = second.land(
-      await use({ ...l.w, authority: second }, l.integrator, token, action),
-      input('same', null, 'r')
+    const l2 = await landingWorld({ rules: [] });
+    const held = holdBackend(l2.w.backend, 'putIf', 'authority/attempt/');
+    const b2 = await another(l2.w, { backend: held.backend });
+    const paused = b2.authority.land(
+      await authorizeOn(l2, b2, l2.integrator),
+      landInput({ attempt: 'same', revision: 'r' })
     );
-    await atGate;
-    const record = await l.w.authority.land(
-      await use(l.w, l.integrator, token, action),
-      input('same', null, 'r')
-    );
-    release();
-    expect((await late).id).toBe(record.id);
-    expect(await backend.list('authority/head/')).toHaveLength(1);
-  });
-
-  test('a try whose reservation changed under it is told to retry', async () => {
-    const l = await landingWorld({ rules: [] });
-    // The second authority's backend holds its reservation write until the
-    // test lets it go.
-    let release = () => {};
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let reached = () => {};
-    const atGate = new Promise<void>((resolve) => {
-      reached = resolve;
-    });
-    const backend = l.w.backend;
-    const held = new Proxy(backend, {
-      get(target, prop) {
-        const value = Reflect.get(target, prop, target) as unknown;
-        if (typeof value !== 'function') return value;
-        const call = (...args: unknown[]) =>
-          (value as (...a: unknown[]) => unknown).apply(target, args);
-        if (prop !== 'putIf') return call;
-        return async (...args: unknown[]) => {
-          if (String(args[0]).startsWith('authority/attempt/')) {
-            reached();
-            await gate;
-          }
-          return call(...args);
-        };
-      },
-    });
-    const second = await Authority.open({
-      backend: held,
-      signer: l.w.service,
-      now: l.w.clock.now,
-    });
-    const action = {
-      scope: 'integrate' as const,
-      tenant: TENANT,
-      repo: 'app',
-      paths: ['**'],
-    };
-    const token = l.tokens.get(l.integrator.did) ?? '';
-    const paused = second.land(
-      await use({ ...l.w, authority: second }, l.integrator, token, action),
-      input('same', null, 'r')
-    );
-    await atGate;
-    const record = await l.w.authority.land(
-      await use(l.w, l.integrator, token, action),
-      input('same', null, 'r')
-    );
-    release();
+    await held.entered;
+    const rec = await l2.land({ attempt: 'same', revision: 'r' });
+    held.release();
     await refused(paused, 'conflict');
-    expect(await backend.list('authority/head/')).toHaveLength(1);
-    expect(record.version).toBe(0);
+    expect([
+      rec.version,
+      (await l2.w.backend.list('authority/head/')).length,
+    ]).toEqual([0, 1]);
   });
 
-  test('a stale duplicate through an authority with an old cache cannot land an attempt twice', async () => {
-    const { l, second, onSecond } = await pair();
-    const onFirst = (who: typeof l.integrator) =>
-      use(l.w, who, l.tokens.get(who.did) ?? '', {
-        scope: 'integrate',
-        tenant: TENANT,
-        repo: 'app',
-        paths: ['**'],
-      });
-    // The second authority caches "no head yet".
-    expect(await second.head(TENANT, 'app', 'main')).toBeNull();
-    const k = await l.w.authority.land(
-      await onFirst(l.integrator2),
-      input('k', null, 'rk')
+  test('paused attempt reads or head creates reconcile cleanly with winner of same attempt', async () => {
+    const l1 = await landingWorld({ rules: [] });
+    const h1 = holdBackend(
+      l1.w.backend,
+      'getVersioned',
+      'authority/attempt/',
+      'after'
     );
-    const a = await l.w.authority.land(
-      await onFirst(l.integrator),
-      input('a', k.id, 'ra1')
+    const b1 = await another(l1.w, { backend: h1.backend });
+    const late = b1.authority.land(
+      await authorizeOn(l1, b1, l1.integrator),
+      landInput({ attempt: 'same', revision: 'r' })
     );
-    // A delayed try of attempt a from before k landed reaches the second
-    // authority, and then the caller rebuilds on the head and tries again.
-    await refused(
-      second.land(await onSecond(), input('a', null, 'ra0')),
-      'attempt_reused'
-    );
-    await refused(
-      l.w.authority.land(await onFirst(l.integrator), input('a', a.id, 'ra2')),
-      'attempt_reused'
-    );
-    expect(await l.w.backend.list('authority/head/')).toHaveLength(2);
-  });
+    await h1.entered;
+    const rec1 = await l1.land({ attempt: 'same', revision: 'r' });
+    h1.release();
+    expect((await late).id).toBe(rec1.id);
+    expect(await l1.w.backend.list('authority/head/')).toHaveLength(1);
 
-  test('a try that loses the create to another try of its attempt gets that record', async () => {
-    const l = await landingWorld({ rules: [] });
-    // The first authority's backend holds its head-record create until the
-    // test lets it go, after its reservation is written.
-    let release = () => {};
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let reached = () => {};
-    const atGate = new Promise<void>((resolve) => {
-      reached = resolve;
-    });
-    const backend = l.w.backend;
-    const held = new Proxy(backend, {
-      get(target, prop) {
-        const value = Reflect.get(target, prop, target) as unknown;
-        if (typeof value !== 'function') return value;
-        const call = (...args: unknown[]) =>
-          (value as (...a: unknown[]) => unknown).apply(target, args);
-        if (prop !== 'putIfAbsent') return call;
-        return async (...args: unknown[]) => {
-          if (String(args[0]).startsWith('authority/head/')) {
-            reached();
-            await gate;
-          }
-          return call(...args);
-        };
-      },
-    });
-    const first = await Authority.open({
-      backend: held,
-      signer: l.w.service,
-      now: l.w.clock.now,
-    });
-    const action = {
-      scope: 'integrate' as const,
-      tenant: TENANT,
-      repo: 'app',
-      paths: ['**'],
-    };
-    const token = l.tokens.get(l.integrator.did) ?? '';
-    const held1 = first.land(
-      await use({ ...l.w, authority: first }, l.integrator, token, action),
-      input('same', null, 'r')
+    const l2 = await landingWorld({ rules: [] });
+    const h2 = holdBackend(l2.w.backend, 'putIfAbsent', 'authority/head/');
+    const b2 = await another(l2.w, { backend: h2.backend });
+    const heldCreate = b2.authority.land(
+      await authorizeOn(l2, b2, l2.integrator),
+      landInput({ attempt: 'same', revision: 'r' })
     );
-    await atGate;
-    // The second try reads the first one's reservation, finds no record yet
-    // and wins the create.
-    const record = await l.w.authority.land(
-      await use(l.w, l.integrator, token, action),
-      input('same', null, 'r')
-    );
-    release();
-    expect((await held1).id).toBe(record.id);
-    expect(await backend.list('authority/head/')).toHaveLength(1);
+    await h2.entered;
+    const rec2 = await l2.land({ attempt: 'same', revision: 'r' });
+    h2.release();
+    expect((await heldCreate).id).toBe(rec2.id);
+    expect(await l2.w.backend.list('authority/head/')).toHaveLength(1);
   });
+});
 
-  test('an authority with an old cached head still lands on the real one', async () => {
-    const { l, second, onFirst, onSecond } = await pair();
-    // The second authority caches "no head yet".
-    expect(await second.head(TENANT, 'app', 'main')).toBeNull();
-    const first = await l.w.authority.land(
-      await onFirst(),
-      input('a', null, 'ra')
-    );
-    const next = await second.land(
-      await onSecond(),
-      input('b', first.id, 'rb')
-    );
-    expect(next.version).toBe(1);
-    expect(next.previous).toBe(first.id);
-  });
+describe('multi-process OS landings', () => {
+  test('SIGKILL after reserve or head write recovers cleanly on retry', () => {
+    const d1 = tempDir();
+    const d2 = tempDir();
+    try {
+      runFixture('land-setup', d1.dir);
+      expect(runFixture('land', d1.dir, 'a-1', 'reserve').signalCode).toBe(
+        'SIGKILL'
+      );
+      expect(json(runFixture('land-inspect', d1.dir)).chain).toEqual([]);
+      const r1 = json(runFixture('land', d1.dir, 'a-1'));
+      expect(r1.version).toBe(0);
+      expect(json(runFixture('land-inspect', d1.dir)).chain).toEqual([
+        { version: 0, id: r1.landed ?? '', attempt: 'a-1' },
+      ]);
+
+      runFixture('land-setup', d2.dir);
+      expect(runFixture('land', d2.dir, 'a-1', 'record').signalCode).toBe(
+        'SIGKILL'
+      );
+      const before = json(runFixture('land-inspect', d2.dir));
+      expect(before.chain).toHaveLength(1);
+      expect(before.audit).toEqual([]);
+      const r2 = json(runFixture('land', d2.dir, 'a-1'));
+      expect(r2.landed).toBe(before.chain[0]?.id ?? '');
+      const after = json(runFixture('land-inspect', d2.dir));
+      expect(after.chain).toEqual(before.chain);
+      expect(after.audit).toEqual(['allow']);
+    } finally {
+      d1.cleanup();
+      d2.cleanup();
+    }
+  }, 60_000);
+
+  test('concurrent OS processes racing from one base or retrying same attempt land once', async () => {
+    const d1 = tempDir();
+    const d2 = tempDir();
+    try {
+      runFixture('land-setup', d1.dir);
+      const baseRace = await raceProcesses(
+        d1.dir,
+        ['land', d1.dir, 'p-1'],
+        ['land', d1.dir, 'p-2']
+      );
+      expect(baseRace.filter((r) => r.landed !== undefined)).toHaveLength(1);
+      expect(baseRace.filter((r) => r.refused === 'stale_head')).toHaveLength(
+        1
+      );
+      expect(json(runFixture('land-inspect', d1.dir)).chain).toHaveLength(1);
+
+      runFixture('land-setup', d2.dir);
+      const dupRace = await raceProcesses(
+        d2.dir,
+        ['land', d2.dir, 'same'],
+        ['land', d2.dir, 'same']
+      );
+      const chain = json(runFixture('land-inspect', d2.dir)).chain;
+      expect(chain).toHaveLength(1);
+      for (const r of dupRace) {
+        if (r.landed === undefined) expect(r.refused).toBe('conflict');
+        else expect(r.landed).toBe(chain[0]?.id ?? '');
+      }
+    } finally {
+      d1.cleanup();
+      d2.cleanup();
+    }
+  }, 60_000);
 });

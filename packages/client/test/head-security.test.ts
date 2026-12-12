@@ -1,6 +1,7 @@
 import { Identity, ready } from '@thaddeus.run/identity';
 import {
   encodeHeadRecord,
+  type HeadFields,
   type HeadRecord,
   signHead,
   signOp,
@@ -12,489 +13,269 @@ import { beforeAll, describe, expect, test } from 'bun:test';
 
 import { Client } from '../src/client';
 
-beforeAll(async () => {
-  await ready();
-});
+beforeAll(ready);
+
+const mkHead = (owner: Identity, over: Partial<HeadFields> = {}) =>
+  signHead(
+    { repo: 'r', view: 'main', version: 0, previous: null, heads: [], ...over },
+    owner
+  );
+
+const mkOp = (
+  author: Identity,
+  path: string,
+  parents: string[] = [],
+  lamport = 0
+) =>
+  signOp(
+    { path, parents, lamport, at: '2026-07-13T00:00:00.000Z', payload: null },
+    author
+  );
 
 function pullBody(
-  repo: string,
-  view: string,
   chain: readonly HeadRecord[],
-  ops: Parameters<typeof encodeBundle>[0]
+  ops: Parameters<typeof encodeBundle>[0] = []
 ): Record<string, unknown> {
-  const head = chain.at(-1);
-  if (head === undefined) throw new Error('test head chain must not be empty');
   return {
-    view,
-    head: encodeHeadRecord(head),
+    view: 'main',
+    head: encodeHeadRecord(chain.at(-1)!),
     chain: chain.map(encodeHeadRecord),
     ...encodeBundle(ops, [], []),
   };
 }
 
-function responseFetch(
-  body: () => unknown
-): (request: Request) => Promise<Response> {
-  return () =>
-    Promise.resolve(
-      new Response(JSON.stringify(body()), {
-        status: 200,
-        headers: { 'content-type': 'application/json' },
-      })
-    );
-}
+const jsonFetch = (body: () => unknown) => () =>
+  Promise.resolve(Response.json(body()));
 
-// Awaits the real promise so rejection assertions remain lint-clean with Bun.
-async function failureOf(promise: Promise<unknown>): Promise<Error> {
+async function failMsg(p: Promise<unknown>): Promise<string> {
   try {
-    await promise;
-  } catch (error) {
-    return error instanceof Error ? error : new Error(String(error));
+    await p;
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
   }
-  throw new Error('expected promise to reject, but it resolved');
+  throw new Error('expected rejection');
 }
 
-describe('Client signed-head verification', () => {
-  test('listViewsPage rejects malformed head entries', async () => {
-    const client = new Client(
-      'http://t',
-      Identity.create(),
-      responseFetch(() => ({ views: { main: {} }, nextCursor: null }))
-    );
-    expect((await failureOf(client.listViewsPage('r'))).message).toContain(
-      'malformed_record'
-    );
-  });
-
-  test('expected owner accepts the match and rejects owner, scope, and record substitution', async () => {
+describe('Client signed-head security', () => {
+  test('validates malformed entries, expectedOwner, repo scope, and durable TOFU pinning', async () => {
     const owner = Identity.create();
-    const stranger = Identity.create();
-    const ownerGenesis = signHead(
-      {
-        repo: 'r',
-        view: 'main',
-        version: 0,
-        previous: null,
-        heads: [],
-      },
-      owner
-    );
-    const strangerGenesis = signHead(
-      {
-        repo: 'r',
-        view: 'main',
-        version: 0,
-        previous: null,
-        heads: [],
-      },
-      stranger
-    );
-    let body = pullBody('r', 'main', [ownerGenesis], []);
-    const client = new Client(
+    const other = Identity.create();
+    const badList = new Client(
       'http://t',
       owner,
-      responseFetch(() => body)
+      jsonFetch(() => ({ views: { main: {} }, nextCursor: null }))
     );
-    expect(
-      await client.clone('r', new MemoryBackend(), 'main', {
-        expectedOwner: owner.did,
-      })
-    ).toMatchObject({ head: { id: ownerGenesis.id } });
-
-    body = pullBody('r', 'main', [strangerGenesis], []);
-    expect(
-      (
-        await failureOf(
-          client.clone('r', new MemoryBackend(), 'main', {
-            expectedOwner: owner.did,
-          })
-        )
-      ).message
-    ).toContain('wrong_owner');
-
-    const wrongRepo = signHead(
-      {
-        repo: 'other',
-        view: 'main',
-        version: 0,
-        previous: null,
-        heads: [],
-      },
-      owner
+    expect(await failMsg(badList.listViewsPage('r'))).toContain(
+      'malformed_record'
     );
-    body = pullBody('r', 'main', [wrongRepo], []);
-    expect(
-      (
-        await failureOf(
-          client.clone('r', new MemoryBackend(), 'main', {
-            expectedOwner: owner.did,
-          })
-        )
-      ).message
-    ).toContain('wrong_repo');
 
-    const forged = pullBody('r', 'main', [ownerGenesis], []);
-    forged.head = {
-      ...(forged.head as object),
-      id: '0'.repeat(64),
-    };
-    body = forged;
+    const gOwner = mkHead(owner);
+    const gOther = mkHead(other);
+    const gRepo = mkHead(owner, { repo: 'other' });
+    let body = pullBody([gOwner]);
+    const c = new Client(
+      'http://t',
+      owner,
+      jsonFetch(() => body)
+    );
+    const pinBackend = new MemoryBackend();
     expect(
-      (await failureOf(client.clone('r', new MemoryBackend(), 'main'))).message
-    ).toContain('malformed_record');
-  });
+      await c.clone('r', pinBackend, 'main', { expectedOwner: owner.did })
+    ).toMatchObject({ head: { id: gOwner.id } });
 
-  test('trust on first use pins the owner durably and rejects a later change', async () => {
-    const firstOwner = Identity.create();
-    const substitute = Identity.create();
-    const reader = Identity.create();
-    const genesis = (owner: Identity) =>
-      signHead(
+    const badBodies: [Record<string, unknown>, string][] = [
+      [pullBody([gOther]), 'wrong_owner'],
+      [pullBody([gRepo]), 'wrong_repo'],
+      [
         {
-          repo: 'r',
-          view: 'main',
-          version: 0,
-          previous: null,
-          heads: [],
+          ...pullBody([gOwner]),
+          head: { ...(pullBody([gOwner]).head as object), id: '0'.repeat(64) },
         },
-        owner
-      );
-    const first = genesis(firstOwner);
-    let body = pullBody('r', 'main', [first], []);
-    const backend = new MemoryBackend();
-    const client = new Client(
+        'malformed_record',
+      ],
+    ];
+    for (const [b, code] of badBodies) {
+      body = b;
+      expect(
+        await failMsg(
+          c.clone('r', new MemoryBackend(), 'main', {
+            expectedOwner: owner.did,
+          })
+        )
+      ).toContain(code);
+    }
+
+    // Independent trust-on-first-use (TOFU) pin: a distinct reader clones
+    // without expectedOwner, pins the first owner durably, and refuses a
+    // later substitute owner without moving persisted state.
+    const reader = Identity.create();
+    const tofuClient = new Client(
       'http://t',
       reader,
-      responseFetch(() => body)
+      jsonFetch(() => body)
     );
-    await client.clone('r', backend);
-
-    body = pullBody('r', 'main', [genesis(substitute)], []);
-    expect((await failureOf(client.clone('r', backend))).message).toContain(
+    const tofuBackend = new MemoryBackend();
+    body = pullBody([gOwner]);
+    expect(await tofuClient.clone('r', tofuBackend)).toMatchObject({
+      head: { id: gOwner.id },
+    });
+    body = pullBody([gOther]);
+    expect(await failMsg(tofuClient.clone('r', tofuBackend))).toContain(
       'wrong_owner'
     );
-    const reopened = await new Platform().openDurable('r', backend);
-    expect(reopened.headRecords.owner).toBe(firstOwner.did);
-    expect(reopened.headRecords.current('main')?.id).toBe(first.id);
+    const tofuReopened = await new Platform().openDurable('r', tofuBackend);
+    expect(tofuReopened.headRecords.owner).toBe(owner.did);
+    expect(tofuReopened.headRecords.current('main')?.id).toBe(gOwner.id);
+
+    // Explicit expectedOwner pin also rejects a later substitute owner.
+    expect(await failMsg(c.clone('r', pinBackend))).toContain('wrong_owner');
+    const reopened = await new Platform().openDurable('r', pinBackend);
+    expect(reopened.headRecords.owner).toBe(owner.did);
+    expect(reopened.headRecords.current('main')?.id).toBe(gOwner.id);
   });
 
-  test('view listing rejects pinned rollback and forks and verifies newer chains', async () => {
+  test('listViews rejects rollback, fork, snapshot drift, and retries when list/detail cross snapshots', async () => {
     const owner = Identity.create();
-    const genesis = signHead(
-      {
-        repo: 'r',
-        view: 'main',
-        version: 0,
-        previous: null,
-        heads: [],
-      },
-      owner
-    );
-    const next = signHead(
-      {
-        repo: 'r',
-        view: 'main',
-        version: 1,
-        previous: genesis.id,
-        heads: [],
-      },
-      owner
-    );
-    const fork = signHead(
-      {
-        repo: 'r',
-        view: 'main',
-        version: 1,
-        previous: genesis.id,
-        heads: ['f'.repeat(64)],
-      },
-      owner
-    );
-    const backend = new MemoryBackend();
-    const repo = await new Platform().openDurable('r', backend);
-    await repo.headRecords.import([genesis, next], owner.did);
-    let listed = next;
-    let chain: readonly HeadRecord[] = [genesis, next];
-    const client = new Client('http://t', Identity.create(), (request) => {
-      const path = new URL(request.url).pathname;
-      const response = path.endsWith('/views')
-        ? { views: { main: encodeHeadRecord(listed) } }
-        : {
-            view: 'main',
-            head: encodeHeadRecord(chain.at(-1) as HeadRecord),
-            chain: chain.map(encodeHeadRecord),
-          };
+    const g = mkHead(owner);
+    const n1 = mkHead(owner, { version: 1, previous: g.id });
+    const n2 = mkHead(owner, { version: 2, previous: n1.id });
+    const fork = mkHead(owner, {
+      version: 1,
+      previous: g.id,
+      heads: ['f'.repeat(64)],
+    });
+
+    const repo = await new Platform().openDurable('r', new MemoryBackend());
+    await repo.headRecords.import([g, n1], owner.did);
+    let listed = g;
+    let chain: readonly HeadRecord[] = [g, n1];
+    const c = new Client('http://t', Identity.create(), (req) => {
+      const isList = new URL(req.url).pathname.endsWith('/views');
       return Promise.resolve(
-        new Response(JSON.stringify(response), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        })
+        Response.json(
+          isList
+            ? { views: { main: encodeHeadRecord(listed) } }
+            : {
+                view: 'main',
+                head: encodeHeadRecord(chain.at(-1)!),
+                chain: chain.map(encodeHeadRecord),
+              }
+        )
       );
     });
 
-    listed = genesis;
-    expect((await failureOf(client.listViews('r', repo))).message).toContain(
-      'rollback'
-    );
+    expect(await failMsg(c.listViews('r', repo))).toContain('rollback');
     listed = fork;
-    expect((await failureOf(client.listViews('r', repo))).message).toContain(
-      'fork'
-    );
-
-    const higher = signHead(
-      {
-        repo: 'r',
-        view: 'main',
-        version: 2,
-        previous: next.id,
-        heads: [],
-      },
-      owner
-    );
-    listed = higher;
-    chain = [genesis, next];
-    expect((await failureOf(client.listViews('r', repo))).message).toContain(
+    expect(await failMsg(c.listViews('r', repo))).toContain('fork');
+    listed = n2;
+    expect(await failMsg(c.listViews('r', repo))).toContain(
       'pagination_snapshot_changed'
     );
-    chain = [genesis, next, higher];
-    expect(await client.listViews('r', repo)).toEqual({ main: [] });
-    expect(repo.headRecords.current('main')?.id).toBe(next.id);
-  });
+    chain = [g, n1, n2];
+    expect(await c.listViews('r', repo)).toEqual({ main: [] });
+    expect(repo.headRecords.current('main')?.id).toBe(n1.id);
 
-  test('restarts the complete view read when list and detail cross snapshots', async () => {
-    const owner = Identity.create();
-    const genesis = signHead(
-      {
-        repo: 'r',
-        view: 'main',
-        version: 0,
-        previous: null,
-        heads: [],
-      },
-      owner
-    );
-    const next = signHead(
-      {
-        repo: 'r',
-        view: 'main',
-        version: 1,
-        previous: genesis.id,
-        heads: [],
-      },
-      owner
-    );
-    const higher = signHead(
-      {
-        repo: 'r',
-        view: 'main',
-        version: 2,
-        previous: next.id,
-        heads: [],
-      },
-      owner
-    );
-    const repo = await new Platform().openDurable('r', new MemoryBackend());
-    await repo.headRecords.bootstrap(genesis);
+    // Retry complete view read when list and detail cross snapshots.
+    const r2 = await new Platform().openDurable('r', new MemoryBackend());
+    await r2.headRecords.bootstrap(g);
     let listCalls = 0;
-    const client = new Client('http://t', Identity.create(), (request) => {
-      const list = new URL(request.url).pathname.endsWith('/views');
-      if (list) listCalls += 1;
-      const response = list
-        ? {
-            views: {
-              main: encodeHeadRecord(listCalls === 1 ? next : higher),
-            },
-            nextCursor: null,
-          }
-        : {
-            view: 'main',
-            head: encodeHeadRecord(higher),
-            chain: [genesis, next, higher].map(encodeHeadRecord),
-            nextCursor: null,
-          };
-      return Promise.resolve(Response.json(response));
+    const retryClient = new Client('http://t', Identity.create(), (req) => {
+      const isList = new URL(req.url).pathname.endsWith('/views');
+      if (isList) listCalls += 1;
+      return Promise.resolve(
+        Response.json(
+          isList
+            ? {
+                views: { main: encodeHeadRecord(listCalls === 1 ? n1 : n2) },
+                nextCursor: null,
+              }
+            : {
+                view: 'main',
+                head: encodeHeadRecord(n2),
+                chain: [g, n1, n2].map(encodeHeadRecord),
+                nextCursor: null,
+              }
+        )
+      );
     });
-
-    expect(await client.listViews('r', repo)).toEqual({ main: [] });
+    expect(await retryClient.listViews('r', r2)).toEqual({ main: [] });
     expect(listCalls).toBe(2);
   });
 
-  test('rejects rollback, a pinned-version fork, and broken or gapped chains', async () => {
+  test('pull rejects chain and snapshot attacks without moving local view, and dedups duplicate wire ops', async () => {
     const owner = Identity.create();
     const author = Identity.create();
-    const root = signOp(
-      {
-        path: 'root',
-        parents: [],
-        lamport: 0,
-        at: '2026-07-13T00:00:00.000Z',
-        payload: null,
-      },
-      author
-    );
-    const genesis = signHead(
-      {
-        repo: 'r',
-        view: 'main',
-        version: 0,
-        previous: null,
-        heads: [],
-      },
-      owner
-    );
-    const next = signHead(
-      {
-        repo: 'r',
-        view: 'main',
-        version: 1,
-        previous: genesis.id,
-        heads: [root.id],
-      },
-      owner
-    );
-    let body = pullBody('r', 'main', [genesis, next], [root]);
+    const root = mkOp(author, 'root');
+    const child = mkOp(author, 'child', [root.id], 1);
+    const extra = mkOp(author, 'extra');
+    const g = mkHead(owner);
+    const n1 = mkHead(owner, { version: 1, previous: g.id, heads: [root.id] });
+    const nextFromG = mkHead(owner, {
+      version: 1,
+      previous: g.id,
+      heads: [child.id],
+    });
+
+    // Chain integrity attacks from a repo already at n1.
+    let body = pullBody([g, n1], [root]);
     const backend = new MemoryBackend();
-    const client = new Client(
+    const c = new Client(
       'http://t',
       owner,
-      responseFetch(() => body)
+      jsonFetch(() => body)
     );
-    const { repo } = await client.clone('r', backend);
-
-    const fork = signHead(
-      {
-        repo: 'r',
-        view: 'main',
-        version: 1,
-        previous: genesis.id,
-        heads: [],
-      },
-      owner
-    );
-    const gap = signHead(
-      {
-        repo: 'r',
-        view: 'main',
-        version: 2,
-        previous: next.id,
-        heads: [root.id],
-      },
-      owner
-    );
-    const broken = signHead(
-      {
-        repo: 'r',
-        view: 'main',
-        version: 1,
-        previous: 'f'.repeat(64),
-        heads: [root.id],
-      },
-      owner
-    );
-    const attacks = [
-      { chain: [genesis], ops: [], code: 'rollback' },
-      { chain: [genesis, fork], ops: [], code: 'fork' },
-      { chain: [genesis, gap], ops: [root], code: 'gap' },
-      {
-        chain: [genesis, broken],
-        ops: [root],
-        code: 'broken_previous',
-      },
-    ] as const;
-    for (const attack of attacks) {
-      body = pullBody('r', 'main', attack.chain, attack.ops);
-      expect(
-        (await failureOf(client.pull('r', repo, backend))).message
-      ).toContain(attack.code);
-      expect(repo.headRecords.current('main')?.id).toBe(next.id);
+    const { repo } = await c.clone('r', backend);
+    const chainAttacks: [readonly HeadRecord[], (typeof root)[], string][] = [
+      [[g], [], 'rollback'],
+      [[g, mkHead(owner, { version: 1, previous: g.id })], [], 'fork'],
+      [
+        [g, mkHead(owner, { version: 2, previous: n1.id, heads: [root.id] })],
+        [root],
+        'gap',
+      ],
+      [
+        [
+          g,
+          mkHead(owner, {
+            version: 1,
+            previous: 'f'.repeat(64),
+            heads: [root.id],
+          }),
+        ],
+        [root],
+        'broken_previous',
+      ],
+    ];
+    for (const [chain, ops, code] of chainAttacks) {
+      body = pullBody(chain, ops);
+      expect(await failMsg(c.pull('r', repo, backend))).toContain(code);
+      expect(repo.headRecords.current('main')?.id).toBe(n1.id);
       expect(repo.log.heads('main')).toEqual([root.id]);
     }
-  });
 
-  test('withheld, forged, duplicate, and injected operations cannot move a local view', async () => {
-    const owner = Identity.create();
-    const author = Identity.create();
-    const root = signOp(
-      {
-        path: 'root',
-        parents: [],
-        lamport: 0,
-        at: '2026-07-13T00:00:00.000Z',
-        payload: null,
-      },
-      author
-    );
-    const child = signOp(
-      {
-        path: 'child',
-        parents: [root.id],
-        lamport: 1,
-        at: '2026-07-13T00:00:01.000Z',
-        payload: null,
-      },
-      author
-    );
-    const extra = signOp(
-      {
-        path: 'extra',
-        parents: [],
-        lamport: 0,
-        at: '2026-07-13T00:00:02.000Z',
-        payload: null,
-      },
-      author
-    );
-    const genesis = signHead(
-      {
-        repo: 'r',
-        view: 'main',
-        version: 0,
-        previous: null,
-        heads: [],
-      },
-      owner
-    );
-    const next = signHead(
-      {
-        repo: 'r',
-        view: 'main',
-        version: 1,
-        previous: genesis.id,
-        heads: [child.id],
-      },
-      owner
-    );
-    let body = pullBody('r', 'main', [genesis], []);
-    const backend = new MemoryBackend();
-    const client = new Client(
-      'http://t',
-      owner,
-      responseFetch(() => body)
-    );
-    const { repo } = await client.clone('r', backend);
-    const forged = { ...child, path: 'forged' };
-    const attacks = [
-      { ops: [], code: 'missing_operation' },
-      { ops: [child], code: 'missing_operation' },
-      { ops: [root, child, extra], code: 'extra_operation' },
-      { ops: [root, forged], code: 'invalid_operation' },
+    // Operation completeness and integrity attacks from genesis.
+    body = pullBody([g], []);
+    const b2 = new MemoryBackend();
+    const { repo: r2 } = await c.clone('r', b2);
+    const opAttacks: [(typeof root)[], string][] = [
+      [[], 'missing_operation'],
+      [[child], 'missing_operation'],
+      [[root, child, extra], 'extra_operation'],
+      [[root, { ...child, path: 'forged' }], 'invalid_operation'],
     ];
-    for (const attack of attacks) {
-      body = pullBody('r', 'main', [genesis, next], attack.ops);
-      expect(
-        (await failureOf(client.pull('r', repo, backend))).message
-      ).toContain(attack.code);
-      expect(repo.headRecords.current('main')?.id).toBe(genesis.id);
-      expect(repo.log.heads('main')).toEqual([]);
+    for (const [ops, code] of opAttacks) {
+      body = pullBody([g, nextFromG], ops);
+      expect(await failMsg(c.pull('r', r2, b2))).toContain(code);
+      expect(r2.headRecords.current('main')?.id).toBe(g.id);
+      expect(r2.log.heads('main')).toEqual([]);
     }
 
-    // Page reassembly deliberately deduplicates identical wire records before
-    // final completeness verification.
-    body = pullBody('r', 'main', [genesis, next], [root, child, child]);
-    const pulled = await client.pull('r', repo, backend);
-    expect(pulled.head.id).toBe(next.id);
-    expect(repo.log.heads('main')).toEqual([child.id]);
-    const reopened = await new Platform().openDurable('r', backend);
-    expect(reopened.headRecords.current('main')?.id).toBe(next.id);
+    body = pullBody([g, nextFromG], [root, child, child]);
+    expect((await c.pull('r', r2, b2)).head.id).toBe(nextFromG.id);
+    expect(r2.log.heads('main')).toEqual([child.id]);
+    expect(
+      (await new Platform().openDurable('r', b2)).headRecords.current('main')
+        ?.id
+    ).toBe(nextFromG.id);
   });
 });

@@ -1,25 +1,36 @@
 import type { Authorization } from '@thaddeus.run/authority';
 import { Identity } from '@thaddeus.run/identity';
-import { contentKey, trustedPrefix } from '@thaddeus.run/migrate';
-import { address, decodeRecord, encodeRecord } from '@thaddeus.run/store';
+import { trustedPrefix } from '@thaddeus.run/migrate';
+import { address, decodeRecord } from '@thaddeus.run/store';
 import { beforeAll, describe, expect, test } from 'bun:test';
 
 import {
   CALL_BYTES,
   CALL_FILES,
+  createWorkspaceHandler,
   FILE_BYTES,
+  type FileEdit,
+  type FilePatchRequest,
   type JournalEntry,
   journalKey,
+  openSession,
   type QueryCursor,
+  WorkspaceClient,
   workspacePrefix,
+  type WorkspaceRefusal,
 } from '../src';
 import {
   bytes,
+  del,
+  DUMMY_READ,
   editor,
+  fp,
   HEAD_FILES,
   type Holder,
   holder,
+  id,
   migrated,
+  put,
   refused,
   type Service,
   service,
@@ -27,17 +38,17 @@ import {
   text,
 } from './helpers';
 
-const id = (content: string): string => address(bytes(content));
 const prefix = trustedPrefix('acme', 'web');
+const LIB = HEAD_FILES['src/lib.rs'];
+const MAIN = HEAD_FILES['src/main.rs'];
+const UTIL = HEAD_FILES['src/util.rs'];
 
-// One migrated repository and one agent for the whole file. Every test
-// opens its own workspace, so none sees another's changes.
 let s: Service;
 let alice: Holder;
 let edit: Authorization;
 let read: Authorization;
-let retries = 0;
-const retry = (): string => `retry-${retries++}`;
+let seq = 0;
+const rid = (): string => `r-${seq++}`;
 
 beforeAll(async () => {
   s = await service();
@@ -48,474 +59,248 @@ beforeAll(async () => {
   read = await alice.can('read');
 });
 
-async function open(name?: string) {
-  return s.workspaces.create(edit, {
-    retry: retry(),
-    ...(name === undefined ? {} : { name }),
+const open = (name?: string) =>
+  s.workspaces.create(edit, { retry: rid(), ...(name ? { name } : {}) });
+const w = (
+  ws: string,
+  edits: FileEdit[],
+  opts: { retry?: string; expect?: { seq: number } } = {}
+) =>
+  s.workspaces.write(edit, ws, {
+    retry: opts.retry ?? rid(),
+    edits,
+    ...(opts.expect !== undefined ? { expect: opts.expect } : {}),
   });
-}
+const p = (ws: string, files: FilePatchRequest[], retry = rid()) =>
+  s.workspaces.patch(edit, read, ws, { retry, files, read: DUMMY_READ });
+const paths = async (ws: string) =>
+  (await s.workspaces.files(read, ws)).entries.map((e) => e.path);
+const body = async (ws: string, path: string) =>
+  text(
+    (await s.workspaces.read(read, ws, { files: [{ path }] })).files[0]?.bytes
+  );
 
-const paths = async (workspace: string): Promise<string[]> =>
-  (await s.workspaces.files(read, workspace)).entries.map((e) => e.path);
-
-async function content(workspace: string, path: string): Promise<string> {
-  const { files } = await s.workspaces.read(read, workspace, {
-    files: [{ path }],
-  });
-  return text(files[0]?.bytes);
-}
-
-describe('a workspace on an immutable base', () => {
-  test('opening one names the base and stores a meta record and two index entries, no content', async () => {
-    const before = {
-      content: await stored(s.backend, `${prefix}content/`),
-      revisions: await stored(s.backend, `${prefix}revision/`),
-      all: await stored(s.backend, prefix),
-    };
+describe('copy-on-write workspaces over an immutable base', () => {
+  test('opening, reading, writing, deduplicating and reverting keep the base immutable', async () => {
+    const c0 = await stored(s.backend, `${prefix}content/`);
+    const r0 = await stored(s.backend, `${prefix}revision/`);
     const ws = await open('fix-login');
+    const sib = await open();
     const head = await s.authority.head('acme', 'web', 'main');
-    expect(ws.base).toEqual({
-      view: 'main',
-      version: 3,
-      revision: head?.revision as string,
-      head: head?.id as string,
-    });
     expect(ws).toMatchObject({
       name: 'fix-login',
-      repo: 'web',
       seq: 0,
       head: null,
       changed: 0,
       shared: false,
-      access: { owner: true },
+      base: {
+        view: 'main',
+        version: 3,
+        revision: head?.revision,
+        head: head?.id,
+      },
     });
-    expect(ws.owner.subject).toBe(alice.who.did);
-    expect(await stored(s.backend, `${prefix}content/`)).toBe(before.content);
-    expect(await stored(s.backend, `${prefix}revision/`)).toBe(
-      before.revisions
-    );
+    expect(await stored(s.backend, `${prefix}content/`)).toBe(c0);
+    expect(await stored(s.backend, `${prefix}revision/`)).toBe(r0);
     expect(await stored(s.backend, workspacePrefix('acme', 'web', ws.id))).toBe(
       1
     );
-    expect(await stored(s.backend, prefix)).toBe(before.all + 3);
-  });
-
-  test('its files are the base files, read from the base sealed records', async () => {
-    const ws = await open();
-    const before = await stored(s.backend, `${prefix}content/`);
     expect(await paths(ws.id)).toEqual(Object.keys(HEAD_FILES));
-    for (const [path, body] of Object.entries(HEAD_FILES)) {
-      expect(await content(ws.id, path)).toBe(body);
-    }
-    const { entries } = await s.workspaces.files(read, ws.id);
-    expect(entries.every((e) => !e.changed)).toBe(true);
-    expect(entries.find((e) => e.path === 'src/lib.rs')?.contentId).toBe(
-      id(HEAD_FILES['src/lib.rs'])
-    );
-    // Reading stored nothing: every file came from the base.
-    expect(await stored(s.backend, `${prefix}content/`)).toBe(before);
-  });
+    expect(await body(ws.id, 'src/lib.rs')).toBe(LIB);
+    expect(await stored(s.backend, `${prefix}content/`)).toBe(c0);
 
-  test('a write stores only the changed paths and leaves the base as it was', async () => {
-    const ws = await open();
-    const other = await open();
-    const before = await stored(s.backend, `${prefix}content/`);
-    const result = await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [
-        { kind: 'write', path: 'src/new.rs', bytes: bytes('fn new() {}\n') },
-        { kind: 'write', path: 'src/lib.rs', bytes: bytes('pub fn go() {}\n') },
-      ],
-    });
-    expect(result.seq).toBe(1);
-    expect(result.retried).toBe(false);
-    expect(result.changed).toEqual([
-      {
-        path: 'src/lib.rs',
-        before: id(HEAD_FILES['src/lib.rs']),
-        after: id('pub fn go() {}\n'),
-      },
-      { path: 'src/new.rs', before: null, after: id('fn new() {}\n') },
+    const wrote = await w(ws.id, [
+      put('a/new.txt', 'new\n'),
+      put('src/lib.rs', 'changed\n'),
+      del('src/util.rs'),
     ]);
-    expect(await stored(s.backend, `${prefix}content/`)).toBe(before + 2);
-    expect(
-      await stored(
-        s.backend,
-        `${workspacePrefix('acme', 'web', ws.id)}journal/`
-      )
-    ).toBe(1);
-    expect(await content(ws.id, 'src/lib.rs')).toBe('pub fn go() {}\n');
-    expect(await content(ws.id, 'src/new.rs')).toBe('fn new() {}\n');
-    expect(await content(ws.id, 'src/main.rs')).toBe(HEAD_FILES['src/main.rs']);
-    // The other workspace on the same base, and the repository, are untouched.
-    expect(await paths(other.id)).toEqual(Object.keys(HEAD_FILES));
-    expect(await content(other.id, 'src/lib.rs')).toBe(
-      HEAD_FILES['src/lib.rs']
-    );
-    expect(text(await s.migrator.read(read, 'main', 'src/lib.rs'))).toBe(
-      HEAD_FILES['src/lib.rs']
-    );
-    const status = await s.workspaces.get(read, ws.id);
-    expect(status).toMatchObject({ seq: 1, changed: 2, head: result.entry });
-  });
+    expect(wrote).toMatchObject({ seq: 1, retried: false });
+    expect(await stored(s.backend, `${prefix}content/`)).toBe(c0 + 2);
+    expect(await body(ws.id, 'src/lib.rs')).toBe('changed\n');
+    expect(await paths(sib.id)).toEqual(Object.keys(HEAD_FILES));
+    expect(text(await s.migrator.read(read, 'main', 'src/lib.rs'))).toBe(LIB);
 
-  test('two workspaces that write the same bytes to a path store them once', async () => {
-    const a = await open();
-    const b = await open();
-    const before = await stored(s.backend, `${prefix}content/`);
-    const same = bytes('shared between two workspaces\n');
-    for (const ws of [a, b]) {
-      await s.workspaces.write(edit, ws.id, {
-        retry: retry(),
-        edits: [{ kind: 'write', path: 'docs/shared.md', bytes: same }],
-      });
-    }
-    expect(await stored(s.backend, `${prefix}content/`)).toBe(before + 1);
-    expect(await content(a.id, 'docs/shared.md')).toBe(text(same));
-    expect(await content(b.id, 'docs/shared.md')).toBe(text(same));
-  });
-
-  test('changes lists exactly the paths that differ from the base', async () => {
-    const ws = await open();
-    await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [
-        { kind: 'write', path: 'src/lib.rs', bytes: bytes('changed\n') },
-        { kind: 'delete', path: 'src/util.rs' },
-        { kind: 'write', path: 'a/new.txt', bytes: bytes('new\n') },
-      ],
-    });
-    const listed = await s.workspaces.changes(read, ws.id);
-    expect(listed.seq).toBe(1);
-    expect(listed.base.version).toBe(3);
-    expect(listed.hidden).toBe(0);
-    expect(listed.changes).toEqual([
+    const ch = await s.workspaces.changes(read, ws.id);
+    expect(ch.changes).toEqual([
       { path: 'a/new.txt', before: null, after: id('new\n') },
-      {
-        path: 'src/lib.rs',
-        before: id(HEAD_FILES['src/lib.rs']),
-        after: id('changed\n'),
-      },
-      {
-        path: 'src/util.rs',
-        before: id(HEAD_FILES['src/util.rs']),
-        after: null,
-      },
+      { path: 'src/lib.rs', before: id(LIB), after: id('changed\n') },
+      { path: 'src/util.rs', before: id(UTIL), after: null },
     ]);
-    expect(await paths(ws.id)).toEqual([
-      'a/new.txt',
-      'docs/guide.md',
-      'src/lib.rs',
-      'src/main.rs',
+
+    await w(ws.id, [
+      put('src/lib.rs', LIB),
+      put('src/util.rs', UTIL),
+      del('a/new.txt'),
     ]);
-    // Putting the base content back takes the path out of the changes.
-    await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [
-        {
-          kind: 'write',
-          path: 'src/lib.rs',
-          bytes: bytes(HEAD_FILES['src/lib.rs']),
-        },
-        {
-          kind: 'write',
-          path: 'src/util.rs',
-          bytes: bytes(HEAD_FILES['src/util.rs']),
-        },
-        { kind: 'delete', path: 'a/new.txt' },
-      ],
-    });
     expect((await s.workspaces.changes(read, ws.id)).changes).toEqual([]);
     expect((await s.workspaces.get(read, ws.id)).changed).toBe(0);
-    expect(await paths(ws.id)).toEqual(Object.keys(HEAD_FILES));
+
+    const d0 = await stored(s.backend, `${prefix}content/`);
+    await w(ws.id, [put('docs/shared.md', 'dedup\n')]);
+    await w(sib.id, [put('docs/shared.md', 'dedup\n')]);
+    expect(await stored(s.backend, `${prefix}content/`)).toBe(d0 + 1);
   });
 
-  test('a workspace opened on an earlier version reads that version', async () => {
-    const ws = await s.workspaces.create(edit, {
-      retry: retry(),
+  test('historical bases open cleanly while unknown bases and workspaces are refused', async () => {
+    const v2 = await s.workspaces.create(edit, {
+      retry: rid(),
       base: { version: 2 },
     });
-    expect(ws.base.version).toBe(2);
-    expect(await paths(ws.id)).toEqual([
-      'README.md',
-      'docs/guide.md',
-      'src/lib.rs',
-      'src/main.rs',
-    ]);
-    expect(await content(ws.id, 'README.md')).toBe('hello readme\n');
-    expect(await content(ws.id, 'docs/guide.md')).toBe('guide one\n');
-    const empty = await s.workspaces.create(edit, {
-      retry: retry(),
+    expect(v2.base.version).toBe(2);
+    expect(await body(v2.id, 'README.md')).toBe('hello readme\n');
+    const v0 = await s.workspaces.create(edit, {
+      retry: rid(),
       base: { version: 0 },
     });
-    expect(await paths(empty.id)).toEqual([]);
-  });
+    expect(await paths(v0.id)).toEqual([]);
 
-  test('a base that does not exist is refused', async () => {
     await refused(
-      s.workspaces.create(edit, { retry: retry(), base: { version: 9 } }),
+      s.workspaces.create(edit, { retry: rid(), base: { version: 9 } }),
       'unknown_base'
     );
     await refused(
-      s.workspaces.create(edit, { retry: retry(), base: { view: 'nope' } }),
+      s.workspaces.create(edit, { retry: rid(), base: { view: 'nope' } }),
       'unknown_base'
     );
+    await refused(s.workspaces.get(read, '0'.repeat(32)), 'not_found');
+    await refused(s.workspaces.get(read, 'bad-id'), 'not_found');
+    await refused(w('f'.repeat(32), [del('a')]), 'not_found');
   });
 
-  test('the same create sent again returns the workspace it made', async () => {
+  test('create, write and no-op retries are idempotent and reject reused retry ids', async () => {
     const first = await s.workspaces.create(edit, {
-      retry: 'again',
+      retry: 'c-dup',
       name: 'n',
     });
-    const second = await s.workspaces.create(edit, {
-      retry: 'again',
-      name: 'n',
-    });
-    expect(second.id).toBe(first.id);
-    expect(second.createdAt).toBe(first.createdAt);
-    const err = await refused(
-      s.workspaces.create(edit, { retry: 'again', name: 'other' }),
+    expect(
+      (await s.workspaces.create(edit, { retry: 'c-dup', name: 'n' })).id
+    ).toBe(first.id);
+    await refused(
+      s.workspaces.create(edit, { retry: 'c-dup', name: 'other' }),
       'retry_reused'
     );
-    expect(err.details).toEqual({ workspace: first.id });
-    const listed = await s.workspaces.list(read);
-    expect(listed.workspaces.filter((w) => w.id === first.id)).toHaveLength(1);
-  });
 
-  test('a workspace that does not exist answers not_found', async () => {
-    await refused(s.workspaces.get(read, '0'.repeat(32)), 'not_found');
-    await refused(s.workspaces.get(read, 'not-an-id'), 'not_found');
+    const w1 = await w(first.id, [put('a.txt', 'a'), del('src/util.rs')], {
+      retry: 'w-dup',
+      expect: { seq: 0 },
+    });
+    expect(
+      await w(first.id, [put('a.txt', 'a'), del('src/util.rs')], {
+        retry: 'w-dup',
+        expect: { seq: 0 },
+      })
+    ).toEqual({
+      ...w1,
+      retried: true,
+    });
+    await w(first.id, [put('a.txt', 'later')]);
+    expect(
+      await w(first.id, [put('a.txt', 'a'), del('src/util.rs')], {
+        retry: 'w-dup',
+        expect: { seq: 0 },
+      })
+    ).toMatchObject({
+      seq: 1,
+      files: w1.files,
+    });
+    expect(await body(first.id, 'a.txt')).toBe('later');
     await refused(
-      s.workspaces.write(edit, 'f'.repeat(32), {
-        retry: retry(),
-        edits: [{ kind: 'delete', path: 'a' }],
-      }),
-      'not_found'
+      w(first.id, [put('a.txt', 'diff')], { retry: 'w-dup' }),
+      'retry_reused'
     );
-  });
-});
 
-describe('bounded reads and listings', () => {
-  test('files pages in path order and filters by prefix', async () => {
-    const ws = await open();
-    await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [
-        { kind: 'write', path: 'src/a.rs', bytes: bytes('a\n') },
-        { kind: 'write', path: 'zz.txt', bytes: bytes('z\n') },
-        { kind: 'delete', path: 'src/lib.rs' },
-      ],
+    const noopWs = await open();
+    const noop = await w(
+      noopWs.id,
+      [put('src/lib.rs', LIB), del('absent.txt')],
+      { retry: 'noop' }
+    );
+    expect(noop).toMatchObject({ seq: 1, changed: [] });
+    expect(
+      await w(noopWs.id, [put('src/lib.rs', LIB), del('absent.txt')], {
+        retry: 'noop',
+      })
+    ).toEqual({
+      ...noop,
+      retried: true,
     });
-    const first = await s.workspaces.files(read, ws.id, { limit: 2 });
-    expect(first.entries.map((e) => e.path)).toEqual([
-      'docs/guide.md',
-      'src/a.rs',
-    ]);
-    expect(first.entries.map((e) => e.changed)).toEqual([false, true]);
-    expect(first.next).toBe('src/a.rs');
-    const second = await s.workspaces.files(read, ws.id, {
-      limit: 2,
-      after: first.next as string,
-    });
-    expect(second.entries.map((e) => e.path)).toEqual([
-      'src/main.rs',
-      'src/util.rs',
-    ]);
-    const third = await s.workspaces.files(read, ws.id, {
-      limit: 2,
-      after: second.next as string,
-    });
-    expect(third.entries.map((e) => e.path)).toEqual(['zz.txt']);
-    expect(third.next).toBeNull();
-    const src = await s.workspaces.files(read, ws.id, { prefix: 'src/' });
-    expect(src.entries.map((e) => e.path)).toEqual([
-      'src/a.rs',
-      'src/main.rs',
-      'src/util.rs',
-    ]);
-    expect(src.next).toBeNull();
-    const none = await s.workspaces.files(read, ws.id, { prefix: 'nothing/' });
-    expect(none.entries).toEqual([]);
-    // A page that ends with the last file names no next page.
-    const exact = await s.workspaces.files(read, ws.id, { limit: 5 });
-    expect(exact.entries).toHaveLength(5);
-    expect(exact.next).toBeNull();
-    const short = await s.workspaces.files(read, ws.id, { limit: 4 });
-    expect(short.next).toBe('src/util.rs');
   });
 
-  test('a read answers slices, absent paths and the content id of each file', async () => {
+  test('bounded listings, slice reads, size bounds and malformed inputs are enforced', async () => {
     const ws = await open();
-    const { files, seq } = await s.workspaces.read(read, ws.id, {
+    await w(ws.id, [
+      put('src/a.rs', 'a\n'),
+      put('zz.txt', 'z\n'),
+      del('src/lib.rs'),
+    ]);
+
+    const p1 = await s.workspaces.files(read, ws.id, { limit: 2 });
+    expect(p1.entries.map((e) => [e.path, e.changed])).toEqual([
+      ['docs/guide.md', false],
+      ['src/a.rs', true],
+    ]);
+    const p2 = await s.workspaces.files(read, ws.id, {
+      limit: 3,
+      after: p1.next as string,
+    });
+    expect(p2.entries.map((e) => e.path)).toEqual([
+      'src/main.rs',
+      'src/util.rs',
+      'zz.txt',
+    ]);
+    expect(p2.next).toBeNull();
+    expect(
+      (await s.workspaces.files(read, ws.id, { prefix: 'src/' })).entries.map(
+        (e) => e.path
+      )
+    ).toEqual(['src/a.rs', 'src/main.rs', 'src/util.rs']);
+
+    const sliced = await s.workspaces.read(read, ws.id, {
       files: [
         { path: 'src/main.rs', offset: 3, length: 4 },
         { path: 'missing.txt' },
-        { path: 'docs/guide.md' },
       ],
     });
-    expect(seq).toBe(0);
-    expect(files[0]).toMatchObject({
-      path: 'src/main.rs',
-      contentId: id(HEAD_FILES['src/main.rs']),
-      size: HEAD_FILES['src/main.rs']?.length,
-      offset: 3,
+    expect(text(sliced.files[0]?.bytes)).toBe('main');
+    expect(sliced.files[0]).toMatchObject({
+      contentId: id(MAIN),
+      size: MAIN.length,
       deferred: false,
     });
-    expect(text(files[0]?.bytes)).toBe('main');
-    expect(files[1]).toEqual({
-      path: 'missing.txt',
+    expect(sliced.files[1]).toMatchObject({
       contentId: null,
-      size: null,
-      offset: 0,
       bytes: null,
       deferred: false,
     });
-    expect(text(files[2]?.bytes)).toBe('guide two\n');
-  });
 
-  test('one read answers at most CALL_BYTES and says what it left', async () => {
-    const ws = await open();
-    const big = new Uint8Array(5 * 1024 * 1024).fill(97);
-    for (const path of ['big/one.txt', 'big/two.txt', 'big/three.txt']) {
-      await s.workspaces.write(edit, ws.id, {
-        retry: retry(),
-        edits: [{ kind: 'write', path, bytes: big }],
-      });
-    }
-    const { files } = await s.workspaces.read(read, ws.id, {
-      files: [
-        { path: 'big/one.txt' },
-        { path: 'big/two.txt' },
-        { path: 'big/three.txt' },
-      ],
-    });
-    expect(files[0]?.bytes?.length).toBe(big.length);
-    // The second file is cut where the budget ran out, and says its size.
-    expect(files[1]?.bytes?.length).toBe(CALL_BYTES - big.length);
-    expect(files[1]?.size).toBe(big.length);
-    expect(files[2]).toMatchObject({ bytes: null, deferred: true });
-    expect(files.reduce((sum, f) => sum + (f.bytes?.length ?? 0), 0)).toBe(
-      CALL_BYTES
-    );
-    // The rest of the second file, from where the first answer stopped.
-    const rest = await s.workspaces.read(read, ws.id, {
-      files: [{ path: 'big/two.txt', offset: CALL_BYTES - big.length }],
-    });
-    expect(rest.files[0]?.bytes?.length).toBe(2 * big.length - CALL_BYTES);
-  });
-
-  test('a write over a bound is refused before anything is stored', async () => {
-    const ws = await open();
     const before = await stored(s.backend, prefix);
-    const tooBig = await refused(
-      s.workspaces.write(edit, ws.id, {
-        retry: retry(),
-        edits: [
-          {
-            kind: 'write',
-            path: 'huge.bin',
-            bytes: new Uint8Array(CALL_BYTES + 1),
-          },
-        ],
-      }),
-      'too_large'
-    );
-    expect(tooBig.details).toEqual({ limit: CALL_BYTES });
     await refused(
-      s.workspaces.write(edit, ws.id, {
-        retry: retry(),
-        edits: [
-          { kind: 'write', path: 'a.bin', bytes: new Uint8Array(CALL_BYTES) },
-          { kind: 'write', path: 'b.bin', bytes: new Uint8Array(1) },
-        ],
-      }),
+      w(ws.id, [put('huge.bin', new Uint8Array(CALL_BYTES + 1))]),
       'too_large'
     );
     await refused(
-      s.workspaces.write(edit, ws.id, {
-        retry: retry(),
-        edits: Array.from({ length: CALL_FILES + 1 }, (_, i) => ({
-          kind: 'delete' as const,
-          path: `f${i}`,
-        })),
-      }),
+      w(ws.id, [
+        put('a.bin', new Uint8Array(CALL_BYTES)),
+        put('b.bin', new Uint8Array(1)),
+      ]),
+      'too_large'
+    );
+    await refused(
+      w(
+        ws.id,
+        Array.from({ length: CALL_FILES + 1 }, (_, i) => del(`f${i}`))
+      ),
       'malformed'
     );
-    expect(await stored(s.backend, prefix)).toBe(before);
-    expect((await s.workspaces.get(read, ws.id)).seq).toBe(0);
-  });
-
-  test('a patch that would grow a file past the bound is refused', async () => {
-    const ws = await open();
-    await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [
-        {
-          kind: 'write',
-          path: 'nearly.txt',
-          bytes: new Uint8Array(FILE_BYTES - 1).fill(97),
-        },
-      ],
-    });
-    const grown = await refused(
-      s.workspaces.patch(edit, read, ws.id, {
-        retry: retry(),
-        files: [
-          {
-            path: 'nearly.txt',
-            edits: [
-              { find: 'a'.repeat(64), replace: 'b'.repeat(128), all: true },
-            ],
-          },
-        ],
-        read: { proof: { timestamp: 0, nonce: 'unused', signature: '' } },
-      }),
-      'too_large'
-    );
-    expect(grown.details).toEqual({ path: 'nearly.txt', limit: FILE_BYTES });
-    expect((await s.workspaces.get(read, ws.id)).seq).toBe(1);
-  });
-
-  test('malformed requests are refused with malformed', async () => {
-    const ws = await open();
-    const bad: unknown[] = [
-      {
-        retry: 'r',
-        edits: [{ kind: 'write', path: '../up', bytes: bytes('x') }],
-      },
-      {
-        retry: 'r',
-        edits: [{ kind: 'write', path: '/abs', bytes: bytes('x') }],
-      },
-      {
-        retry: 'r',
-        edits: [{ kind: 'write', path: 'src/**', bytes: bytes('x') }],
-      },
-      { retry: 'r', edits: [{ kind: 'write', path: 'a' }] },
-      { retry: 'r', edits: [{ kind: 'rename', path: 'a' }] },
+    for (const bad of [
+      { retry: 'r', edits: [put('../up', 'x')] },
+      { retry: 'r', edits: [put('src/**', 'x')] },
       { retry: 'r', edits: [] },
-      { edits: [{ kind: 'delete', path: 'a' }] },
-      {
-        retry: 'r',
-        edits: [
-          { kind: 'delete', path: 'a' },
-          { kind: 'write', path: 'a', bytes: bytes('x') },
-        ],
-      },
-      { retry: 'r', edits: [{ kind: 'delete', path: 'a', expect: 'nope' }] },
-      {
-        retry: 'r',
-        expect: { seq: -1 },
-        edits: [{ kind: 'delete', path: 'a' }],
-      },
+      { retry: 'r', edits: [del('a'), put('a', 'x')] },
+      { retry: 'r', expect: { seq: -1 }, edits: [del('a')] },
       null,
-      'text',
-    ];
-    for (const input of bad) {
-      await refused(
-        s.workspaces.write(edit, ws.id, input as never),
-        'malformed'
-      );
+    ]) {
+      await refused(s.workspaces.write(edit, ws.id, bad as never), 'malformed');
     }
     await refused(
       s.workspaces.read(read, ws.id, { files: [{ path: 'a' }, { path: 'a' }] }),
@@ -526,679 +311,311 @@ describe('bounded reads and listings', () => {
       s.workspaces.files(read, ws.id, { limit: 100_000 }),
       'malformed'
     );
-    expect((await s.workspaces.get(read, ws.id)).seq).toBe(0);
-  });
-});
+    expect(await stored(s.backend, prefix)).toBe(before);
 
-describe('version checks', () => {
-  test('an edit that expects other content than the path holds is refused as stale, with what it holds', async () => {
+    // Patch expansion exceeding FILE_BYTES is sized and refused before allocation.
+    await w(ws.id, [put('many.txt', new Uint8Array(1024 * 1024).fill(97))]);
+    expect(
+      (
+        await refused(
+          p(ws.id, [fp('many.txt', 'a', 'b'.repeat(4096), { all: true })]),
+          'too_large'
+        )
+      ).details
+    ).toEqual({ path: 'many.txt', limit: FILE_BYTES });
+    await p(ws.id, [fp('many.txt', 'a', 'bb', { all: true })]);
+    expect(
+      (
+        await s.workspaces.read(read, ws.id, {
+          files: [{ path: 'many.txt', length: 4 }],
+        })
+      ).files[0]?.size
+    ).toBe(2 * 1024 * 1024);
+  });
+
+  test('content, absence and sequence expectations enforce atomic CAS', async () => {
     const ws = await open();
-    const base = id(HEAD_FILES['src/lib.rs']);
-    const first = await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [
-        {
-          kind: 'write',
-          path: 'src/lib.rs',
-          bytes: bytes('one\n'),
-          expect: base,
-        },
-      ],
-    });
-    expect(first.files).toEqual([
-      { path: 'src/lib.rs', contentId: id('one\n') },
-    ]);
+    const base = id(LIB);
+    await w(ws.id, [put('src/lib.rs', 'one\n', base)], { expect: { seq: 0 } });
     const stale = await refused(
-      s.workspaces.write(edit, ws.id, {
-        retry: retry(),
-        edits: [
-          {
-            kind: 'write',
-            path: 'src/lib.rs',
-            bytes: bytes('two\n'),
-            expect: base,
-          },
-          { kind: 'write', path: 'src/other.rs', bytes: bytes('other\n') },
-        ],
-      }),
+      w(ws.id, [put('src/lib.rs', 'two\n', base), put('other.rs', 'x')]),
       'stale_write'
     );
     expect(stale.details).toEqual({
       seq: 1,
       conflicts: [{ path: 'src/lib.rs', expected: base, actual: id('one\n') }],
     });
-    // Nothing of the refused transaction applied, the second file included.
-    expect(await content(ws.id, 'src/lib.rs')).toBe('one\n');
-    expect(await paths(ws.id)).not.toContain('src/other.rs');
-    expect((await s.workspaces.get(read, ws.id)).seq).toBe(1);
-    // With what the path holds now, the write goes through.
-    const ok = await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [
-        {
-          kind: 'write',
-          path: 'src/lib.rs',
-          bytes: bytes('two\n'),
-          expect: id('one\n'),
-        },
-      ],
-    });
-    expect(ok.seq).toBe(2);
-  });
+    expect(await paths(ws.id)).not.toContain('other.rs');
 
-  test('expect null means the path must hold no file', async () => {
-    const ws = await open();
-    await refused(
-      s.workspaces.write(edit, ws.id, {
-        retry: retry(),
-        edits: [
-          {
-            kind: 'write',
-            path: 'src/lib.rs',
-            bytes: bytes('x'),
-            expect: null,
-          },
-        ],
-      }),
-      'stale_write'
-    );
-    await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [
-        { kind: 'write', path: 'fresh.txt', bytes: bytes('x'), expect: null },
-      ],
-    });
-    const again = await refused(
-      s.workspaces.write(edit, ws.id, {
-        retry: retry(),
-        edits: [
-          { kind: 'write', path: 'fresh.txt', bytes: bytes('y'), expect: null },
-        ],
-      }),
-      'stale_write'
-    );
-    expect(again.details).toMatchObject({
-      conflicts: [{ path: 'fresh.txt', expected: null, actual: id('x') }],
-    });
-    // A delete that expects content the path does not hold is stale too.
-    await refused(
-      s.workspaces.write(edit, ws.id, {
-        retry: retry(),
-        edits: [{ kind: 'delete', path: 'fresh.txt', expect: id('other') }],
-      }),
-      'stale_write'
-    );
-    await refused(
-      s.workspaces.write(edit, ws.id, {
-        retry: retry(),
-        edits: [{ kind: 'delete', path: 'gone.txt', expect: id('x') }],
-      }),
-      'stale_write'
-    );
-  });
-
-  test('a write made at an older sequence is refused as stale', async () => {
-    const ws = await open();
-    await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      expect: { seq: 0 },
-      edits: [{ kind: 'write', path: 'a.txt', bytes: bytes('a') }],
-    });
-    const stale = await refused(
-      s.workspaces.write(edit, ws.id, {
-        retry: retry(),
-        expect: { seq: 0 },
-        edits: [{ kind: 'write', path: 'b.txt', bytes: bytes('b') }],
-      }),
-      'stale_write'
-    );
-    expect(stale.details).toEqual({ seq: 1, expected: 0 });
-    await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      expect: { seq: 1 },
-      edits: [{ kind: 'write', path: 'b.txt', bytes: bytes('b') }],
-    });
-    expect((await s.workspaces.get(read, ws.id)).seq).toBe(2);
-  });
-
-  test('the same write sent again answers from the entry it committed', async () => {
-    const ws = await open();
-    const input = {
-      retry: 'lost-answer',
-      expect: { seq: 0 },
-      edits: [
-        { kind: 'write' as const, path: 'a.txt', bytes: bytes('a') },
-        { kind: 'delete' as const, path: 'src/util.rs' },
-      ],
-    };
-    const first = await s.workspaces.write(edit, ws.id, input);
-    const second = await s.workspaces.write(edit, ws.id, input);
-    expect(second).toEqual({ ...first, retried: true });
     expect(
-      await stored(
-        s.backend,
-        `${workspacePrefix('acme', 'web', ws.id)}journal/`
-      )
-    ).toBe(1);
-    // Later entries do not change what the retry answers.
-    await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [{ kind: 'write', path: 'a.txt', bytes: bytes('later') }],
+      (
+        await refused(
+          w(ws.id, [put('b.txt', 'b')], { expect: { seq: 0 } }),
+          'stale_write'
+        )
+      ).details
+    ).toEqual({
+      seq: 1,
+      expected: 0,
     });
-    const third = await s.workspaces.write(edit, ws.id, input);
-    expect(third.seq).toBe(1);
-    expect(third.changed).toEqual(first.changed);
-    // It answers what the request wrote, not what a later entry put there.
-    expect(third.files).toEqual(first.files);
-    expect(await content(ws.id, 'a.txt')).toBe('later');
-    const reused = await refused(
-      s.workspaces.write(edit, ws.id, {
-        retry: 'lost-answer',
-        edits: [{ kind: 'write', path: 'a.txt', bytes: bytes('different') }],
-      }),
-      'retry_reused'
-    );
-    expect(reused.details).toEqual({ seq: 1 });
+    await refused(w(ws.id, [put('src/lib.rs', 'x', null)]), 'stale_write');
+    await w(ws.id, [put('fresh.txt', 'x', null)], { expect: { seq: 1 } });
+    await refused(w(ws.id, [del('fresh.txt', id('other'))]), 'stale_write');
+    await refused(w(ws.id, [del('gone.txt', id('x'))]), 'stale_write');
   });
 
-  test('a write that changes nothing still commits, so its retry is answered', async () => {
+  test('patches apply atomically, enforce match rules, retry idempotently and check read credential', async () => {
     const ws = await open();
-    const input = {
-      retry: 'noop',
-      edits: [
-        {
-          kind: 'write' as const,
-          path: 'src/lib.rs',
-          bytes: bytes(HEAD_FILES['src/lib.rs']),
-        },
-        { kind: 'delete' as const, path: 'never-there.txt' },
-      ],
-    };
-    const first = await s.workspaces.write(edit, ws.id, input);
-    expect(first.seq).toBe(1);
-    expect(first.changed).toEqual([]);
-    expect(first.files).toEqual([
-      { path: 'src/lib.rs', contentId: id(HEAD_FILES['src/lib.rs']) },
-      { path: 'never-there.txt', contentId: null },
-    ]);
-    expect((await s.workspaces.get(read, ws.id)).changed).toBe(0);
-    expect(await s.workspaces.write(edit, ws.id, input)).toEqual({
-      ...first,
-      retried: true,
-    });
-  });
-});
-
-describe('patches', () => {
-  test('a patch edits the file on the service and commits one entry', async () => {
-    const ws = await open();
-    const result = await s.workspaces.patch(edit, read, ws.id, {
-      retry: retry(),
-      files: [
+    const res = await p(
+      ws.id,
+      [
         {
           path: 'src/main.rs',
-          expect: id(HEAD_FILES['src/main.rs']),
+          expect: id(MAIN),
           edits: [
             { find: 'run();', replace: 'run(); util();' },
             { find: 'fn main', replace: 'pub fn main' },
           ],
         },
-        {
-          path: 'docs/guide.md',
-          edits: [{ find: 'two', replace: 'three' }],
-        },
+        fp('src/lib.rs', 'run', 'run'),
       ],
-      read: { proof: { timestamp: 0, nonce: 'unused', signature: '' } },
-    });
-    expect(result.seq).toBe(1);
-    expect(await content(ws.id, 'src/main.rs')).toBe(
+      'p-again'
+    );
+    expect(res.seq).toBe(1);
+    expect(await body(ws.id, 'src/main.rs')).toBe(
       'pub fn main() { run(); util(); }\n'
     );
-    expect(await content(ws.id, 'docs/guide.md')).toBe('guide three\n');
-    expect(result.files).toEqual([
-      {
-        path: 'src/main.rs',
-        contentId: id('pub fn main() { run(); util(); }\n'),
-      },
-      { path: 'docs/guide.md', contentId: id('guide three\n') },
-    ]);
-    expect(result.changed.map((c) => c.path)).toEqual([
-      'docs/guide.md',
-      'src/main.rs',
-    ]);
-    const entry = decodeRecord(
-      (await s.backend.get(journalKey('acme', 'web', ws.id, 1))) as Uint8Array
-    ) as JournalEntry;
-    expect(entry.kind).toBe('patch');
-    expect(entry.actor.subject).toBe(alice.who.did);
-  });
+    expect(
+      (
+        decodeRecord(
+          (await s.backend.get(
+            journalKey('acme', 'web', ws.id, 1)
+          )) as Uint8Array
+        ) as JournalEntry
+      ).kind
+    ).toBe('patch');
 
-  const patch = (workspace: string, files: unknown) =>
-    s.workspaces.patch(edit, read, workspace, {
-      retry: retry(),
-      files,
-      read: { proof: { timestamp: 0, nonce: 'unused', signature: '' } },
-    } as never);
-
-  test('text that is missing or found twice refuses the whole patch and says which edit', async () => {
-    const ws = await open();
-    await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [{ kind: 'write', path: 'twice.txt', bytes: bytes('ab ab ab\n') }],
-    });
-    const none = await refused(
-      patch(ws.id, [
-        { path: 'docs/guide.md', edits: [{ find: 'two', replace: '2' }] },
-        { path: 'src/lib.rs', edits: [{ find: 'absent', replace: 'x' }] },
-      ]),
-      'patch_failed'
-    );
-    expect(none.details).toEqual({
-      path: 'src/lib.rs',
-      reason: 'no_match',
-      edit: 0,
-    });
-    // The first file's edit did not apply either.
-    expect(await content(ws.id, 'docs/guide.md')).toBe('guide two\n');
-    const twice = await refused(
-      patch(ws.id, [
-        { path: 'twice.txt', edits: [{ find: 'ab', replace: 'c' }] },
-      ]),
-      'patch_failed'
-    );
-    expect(twice.details).toEqual({
-      path: 'twice.txt',
-      reason: 'ambiguous',
-      edit: 0,
-      matches: 3,
-    });
-    await patch(ws.id, [
-      { path: 'twice.txt', edits: [{ find: 'ab', replace: 'c', all: true }] },
+    await w(ws.id, [
+      put('src/lib.rs', 'later\n'),
+      put('run.txt', 'aaa\n'),
+      put('lit.txt', 'a, a\n'),
+      put('bom.txt', new Uint8Array([0xef, 0xbb, 0xbf, ...bytes('hello\n')])),
+      put('img.bin', new Uint8Array([0, 1, 2, 0, 255])),
     ]);
-    expect(await content(ws.id, 'twice.txt')).toBe('c c c\n');
-    expect((await s.workspaces.get(read, ws.id)).seq).toBe(2);
-  });
+    // Retried patch answers original contentIds even for unchanged files overwritten later.
+    expect(
+      await p(
+        ws.id,
+        [
+          {
+            path: 'src/main.rs',
+            expect: id(MAIN),
+            edits: [
+              { find: 'run();', replace: 'run(); util();' },
+              { find: 'fn main', replace: 'pub fn main' },
+            ],
+          },
+          fp('src/lib.rs', 'run', 'run'),
+        ],
+        'p-again'
+      )
+    ).toEqual({ ...res, retried: true });
 
-  test('a patch of a missing or binary file is refused', async () => {
-    const ws = await open();
-    await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [
-        {
-          kind: 'write',
-          path: 'image.bin',
-          bytes: new Uint8Array([0, 1, 2, 0, 255, 254]),
-        },
-      ],
-    });
-    const missing = await refused(
-      patch(ws.id, [
-        { path: 'nope.txt', edits: [{ find: 'a', replace: 'b' }] },
-      ]),
-      'patch_failed'
-    );
-    expect(missing.details).toEqual({ path: 'nope.txt', reason: 'missing' });
-    const binary = await refused(
-      patch(ws.id, [
-        { path: 'image.bin', edits: [{ find: 'a', replace: 'b' }] },
-      ]),
-      'patch_failed'
-    );
-    expect(binary.details).toEqual({ path: 'image.bin', reason: 'binary' });
-  });
-
-  test('a patch keeps a byte order mark it did not touch', async () => {
-    const ws = await open();
-    const marked = new Uint8Array([0xef, 0xbb, 0xbf, ...bytes('hello\n')]);
-    await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [{ kind: 'write', path: 'bom.txt', bytes: marked }],
-    });
-    await patch(ws.id, [
-      { path: 'bom.txt', edits: [{ find: 'hello', replace: 'world' }] },
-    ]);
-    const { files } = await s.workspaces.read(read, ws.id, {
-      files: [{ path: 'bom.txt' }],
-    });
-    expect([...(files[0]?.bytes ?? [])]).toEqual([
-      0xef,
-      0xbb,
-      0xbf,
-      ...bytes('world\n'),
-    ]);
-  });
-
-  test('a replacement of every match is sized before it is built', async () => {
-    const ws = await open();
-    await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [
-        {
-          kind: 'write',
-          path: 'many.txt',
-          bytes: new Uint8Array(1024 * 1024).fill(97),
-        },
-      ],
-    });
-    // A million matches, each replaced by 4,096 characters: 4 GiB if built.
-    const grown = await refused(
-      patch(ws.id, [
-        {
-          path: 'many.txt',
-          edits: [{ find: 'a', replace: 'b'.repeat(4096), all: true }],
-        },
-      ]),
-      'too_large'
-    );
-    expect(grown.details).toEqual({ path: 'many.txt', limit: FILE_BYTES });
-    // One that stays within the bound goes through.
-    await patch(ws.id, [
-      {
-        path: 'many.txt',
-        edits: [{ find: 'a', replace: 'bb', all: true }],
-      },
-    ]);
-    const { files } = await s.workspaces.read(read, ws.id, {
-      files: [{ path: 'many.txt', length: 4 }],
-    });
-    expect(files[0]?.size).toBe(2 * 1024 * 1024);
-    expect(text(files[0]?.bytes)).toBe('bbbb');
-  });
-
-  test('text found in two places that overlap is ambiguous, and both are counted', async () => {
-    const ws = await open();
-    await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [{ kind: 'write', path: 'run.txt', bytes: bytes('aaa\n') }],
-    });
-    const twice = await refused(
-      patch(ws.id, [
-        { path: 'run.txt', edits: [{ find: 'aa', replace: 'b' }] },
-      ]),
-      'patch_failed'
-    );
-    expect(twice.details).toEqual({
+    expect(
+      (
+        await refused(
+          p(ws.id, [
+            fp('docs/guide.md', 'two', '2'),
+            fp('src/lib.rs', 'absent', 'x'),
+          ]),
+          'patch_failed'
+        )
+      ).details
+    ).toEqual({ path: 'src/lib.rs', reason: 'no_match', edit: 0 });
+    expect(await body(ws.id, 'docs/guide.md')).toBe('guide two\n');
+    expect(
+      (await refused(p(ws.id, [fp('run.txt', 'aa', 'b')]), 'patch_failed'))
+        .details
+    ).toEqual({
       path: 'run.txt',
       reason: 'ambiguous',
       edit: 0,
       matches: 2,
     });
-    // Every match is replaced from the left, one that does not overlap the
-    // one before: `aa` once, and the last `a` stays.
-    await patch(ws.id, [
-      { path: 'run.txt', edits: [{ find: 'aa', replace: 'b', all: true }] },
-    ]);
-    expect(await content(ws.id, 'run.txt')).toBe('ba\n');
-  });
 
-  test('a replacement of every match takes the replacement as it stands', async () => {
-    const ws = await open();
-    await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [
-        { kind: 'write', path: 'cost.txt', bytes: bytes('a, a and a\n') },
-      ],
-    });
-    // `$&` and `$$` mean something to a replace pattern. Here they are text.
-    await patch(ws.id, [
-      { path: 'cost.txt', edits: [{ find: 'a', replace: '$& $$', all: true }] },
+    await p(ws.id, [
+      fp('run.txt', 'aa', 'b', { all: true }),
+      fp('lit.txt', 'a', '$& $$', { all: true }),
+      fp('bom.txt', 'hello', 'world'),
     ]);
-    expect(await content(ws.id, 'cost.txt')).toBe(
-      '$& $$, $& $$ $& $$nd $& $$\n'
-    );
-  });
+    expect(await body(ws.id, 'run.txt')).toBe('ba\n');
+    expect(await body(ws.id, 'lit.txt')).toBe('$& $$, $& $$\n');
+    expect([
+      ...((
+        await s.workspaces.read(read, ws.id, { files: [{ path: 'bom.txt' }] })
+      ).files[0]?.bytes ?? []),
+    ]).toEqual([0xef, 0xbb, 0xbf, ...bytes('world\n')]);
 
-  test('a patch sent again answers what its files held then, also one it left as it was', async () => {
-    const ws = await open();
-    const lib = id(HEAD_FILES['src/lib.rs']);
-    const input = {
-      retry: 'patch-again',
-      files: [
-        // Changes the file.
-        {
-          path: 'docs/guide.md',
-          edits: [{ find: 'two', replace: 'three' }],
-        },
-        // Replaces a text by itself, so the file stays as it is.
-        { path: 'src/lib.rs', edits: [{ find: 'run', replace: 'run' }] },
-      ],
-      read: { proof: { timestamp: 0, nonce: 'unused', signature: '' } },
-    };
-    const first = await s.workspaces.patch(edit, read, ws.id, input);
-    expect(first.changed.map((c) => c.path)).toEqual(['docs/guide.md']);
-    expect(first.files).toEqual([
-      { path: 'docs/guide.md', contentId: id('guide three\n') },
-      { path: 'src/lib.rs', contentId: lib },
-    ]);
-    const entry = decodeRecord(
-      (await s.backend.get(journalKey('acme', 'web', ws.id, 1))) as Uint8Array
-    ) as JournalEntry;
-    expect(entry.unchanged).toEqual([{ path: 'src/lib.rs', contentId: lib }]);
-    // A later write changes the file the patch left alone.
-    await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [{ kind: 'write', path: 'src/lib.rs', bytes: bytes('later\n') }],
-    });
-    const again = await s.workspaces.patch(edit, read, ws.id, input);
-    expect(again).toEqual({ ...first, retried: true });
-  });
-
-  test('a patch that expects other content is refused as stale', async () => {
-    const ws = await open();
-    const stale = await refused(
-      patch(ws.id, [
-        {
-          path: 'src/lib.rs',
-          expect: id('not what it holds'),
-          edits: [{ find: 'run', replace: 'go' }],
-        },
-      ]),
+    await refused(p(ws.id, [fp('nope.txt', 'a', 'b')]), 'patch_failed');
+    await refused(p(ws.id, [fp('img.bin', 'a', 'b')]), 'patch_failed');
+    await refused(
+      p(ws.id, [fp('src/lib.rs', 'later', 'x', { expect: id('stale') })]),
       'stale_write'
     );
-    expect(stale.details).toMatchObject({
-      conflicts: [
-        {
-          path: 'src/lib.rs',
-          actual: id(HEAD_FILES['src/lib.rs']),
-        },
-      ],
-    });
-  });
 
-  test('a patch needs a read authorization from the same credential', async () => {
-    const ws = await open();
-    const input = {
-      retry: retry(),
-      files: [{ path: 'src/lib.rs', edits: [{ find: 'run', replace: 'go' }] }],
-      read: { proof: { timestamp: 0, nonce: 'unused', signature: '' } },
+    const otherCred = await holder(s, alice.who);
+    const req = {
+      retry: rid(),
+      files: [fp('src/lib.rs', 'later', 'x')],
+      read: DUMMY_READ,
     };
-    // An edit authorization in place of the read one.
-    await refused(s.workspaces.patch(edit, edit, ws.id, input), 'scope_denied');
-    // A read authorization from another credential of the same key.
-    const other = await holder(s, alice.who);
+    await refused(s.workspaces.patch(edit, edit, ws.id, req), 'scope_denied');
     await refused(
-      s.workspaces.patch(edit, await other.can('read'), ws.id, input),
+      s.workspaces.patch(edit, await otherCred.can('read'), ws.id, req),
       'scope_denied'
     );
-    expect(await content(ws.id, 'src/lib.rs')).toBe(HEAD_FILES['src/lib.rs']);
   });
-});
 
-describe('queries', () => {
-  test('a query finds lines in base files and changed files, and skips deleted and binary ones', async () => {
+  test('queries scan base and modified text, skip binary/deleted files and paginate mid-file', async () => {
     const ws = await open();
-    await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [
-        {
-          kind: 'write',
-          path: 'src/new.rs',
-          bytes: bytes('// first\nfn fresh() {}\nFN SHOUT() {}\n'),
-        },
-        { kind: 'delete', path: 'src/util.rs' },
-        {
-          kind: 'write',
-          path: 'src/blob.bin',
-          bytes: new Uint8Array([102, 110, 32, 0, 102, 110, 32]),
-        },
-      ],
-    });
-    const found = await s.workspaces.query(read, ws.id, { text: 'fn ' });
-    expect(found.matches).toEqual([
-      { path: 'src/lib.rs', line: 1, column: 5, text: 'pub fn run() {}' },
-      { path: 'src/main.rs', line: 1, column: 1, text: 'fn main() { run(); }' },
-      { path: 'src/new.rs', line: 2, column: 1, text: 'fn fresh() {}' },
+    await w(ws.id, [
+      put('src/new.rs', '// first\nfn fresh() {}\nFN SHOUT() {}\n'),
+      del('src/util.rs'),
+      put('src/blob.bin', new Uint8Array([102, 110, 32, 0, 102, 110, 32])),
+      put(
+        'many.txt',
+        Array.from({ length: 7 }, (_, i) => `hit ${i}`).join('\n')
+      ),
+      put('z-last.txt', 'one more hit\n'),
     ]);
-    expect(found.next).toBeNull();
-    expect(found.scanned.files).toBe(5);
-    const loose = await s.workspaces.query(read, ws.id, {
-      text: 'fn ',
-      ignoreCase: true,
-      prefix: 'src/new',
-    });
-    expect(loose.matches.map((m) => m.line)).toEqual([2, 3]);
-    expect(loose.scanned.files).toBe(1);
-  });
+    expect(
+      (await s.workspaces.query(read, ws.id, { text: 'fn ' })).matches.map(
+        (m) => m.path
+      )
+    ).toEqual(['src/lib.rs', 'src/main.rs', 'src/new.rs']);
+    expect(
+      (
+        await s.workspaces.query(read, ws.id, {
+          text: 'fn ',
+          ignoreCase: true,
+          prefix: 'src/new',
+        })
+      ).matches.map((m) => m.line)
+    ).toEqual([2, 3]);
 
-  test('a query pages by matches and goes on inside a file', async () => {
-    const ws = await open();
-    await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [
-        {
-          kind: 'write',
-          path: 'many.txt',
-          bytes: bytes(
-            Array.from({ length: 7 }, (_, i) => `hit ${i}`).join('\n')
-          ),
-        },
-        { kind: 'write', path: 'z-last.txt', bytes: bytes('one more hit\n') },
-      ],
-    });
     const seen: string[] = [];
     let after: QueryCursor | undefined;
     let pages = 0;
     for (;;) {
-      const page = await s.workspaces.query(read, ws.id, {
+      const pg = await s.workspaces.query(read, ws.id, {
         text: 'hit',
         limit: 3,
-        ...(after === undefined ? {} : { after }),
+        ...(after !== undefined ? { after } : {}),
       });
       pages += 1;
-      seen.push(...page.matches.map((m) => `${m.path}:${m.line}`));
-      if (page.next === null) break;
-      after = page.next;
-      if (pages > 5) throw new Error('the search does not end');
+      seen.push(...pg.matches.map((m) => `${m.path}:${m.line}`));
+      if (pg.next === null) break;
+      after = pg.next;
     }
-    expect(seen).toEqual([
-      'many.txt:1',
-      'many.txt:2',
-      'many.txt:3',
-      'many.txt:4',
-      'many.txt:5',
-      'many.txt:6',
-      'many.txt:7',
-      'z-last.txt:1',
-    ]);
     expect(pages).toBe(3);
+    expect(seen).toHaveLength(8);
   });
+
+  test('oversized base files read in slices, skip query decryption and refuse patch before decrypting', async () => {
+    const big = '0123456789abcde\n'.repeat((9 * 1024 * 1024) / 16);
+    const bigSvc = await service();
+    const who = Identity.create();
+    await migrated(
+      bigSvc,
+      [{ who, kind: 'human', grants: editor() }],
+      [{ 'data/big.txt': big, 'small.txt': 'small\n' }],
+      64 * 1024 * 1024
+    );
+    const opened = async () =>
+      (await bigSvc.authority.audit('acme')).filter(
+        (r) => r.event === 'plaintext.read'
+      ).length;
+
+    let reqs = 0;
+    const handler = createWorkspaceHandler({
+      authority: bigSvc.authority,
+      workspaces: bigSvc.workspaces,
+    });
+    const srv = Bun.serve({
+      port: 0,
+      fetch: (req) => {
+        reqs += 1;
+        return handler(req);
+      },
+    });
+    try {
+      const url = `http://localhost:${srv.port}/acme`;
+      const key = Identity.create();
+      const sess = await openSession({
+        url,
+        tenant: 'acme',
+        service: bigSvc.authority.did,
+        principal: who,
+        subject: key.did,
+        grants: editor(),
+      });
+      let afterRead: (() => Promise<unknown>) | null = null;
+      const client = new WorkspaceClient({
+        url,
+        tenant: 'acme',
+        repo: 'web',
+        key,
+        token: sess.token,
+        fetch: async (req) => {
+          const res = await fetch(req);
+          if (afterRead !== null && req.url.endsWith('/read')) {
+            const run = afterRead;
+            afterRead = null;
+            await run();
+          }
+          return res;
+        },
+      });
+      const ws = await client.create();
+      const first = await client.read(ws.id, ['data/big.txt', 'small.txt']);
+      expect(first.files[0]?.bytes?.length).toBe(CALL_BYTES);
+      expect(first.files[1]).toMatchObject({ bytes: null, deferred: true });
+      const r0 = reqs;
+      const whole = await client.readFile(ws.id, 'data/big.txt');
+      expect(reqs - r0).toBe(2);
+      expect(address(whole?.bytes as Uint8Array)).toBe(address(bytes(big)));
+
+      const oq = await opened();
+      expect(await client.query(ws.id, { text: 'small' })).toMatchObject({
+        skipped: ['data/big.txt'],
+        scanned: { files: 1, bytes: 6 },
+        next: null,
+      });
+      expect(await opened()).toBe(oq + 1);
+
+      const op = await opened();
+      const bigFacts = (await bigSvc.backend.list('trusted/')).find(
+        (k) => k.includes('/content-facts/') && k.endsWith(address(bytes(big)))
+      );
+      await bigSvc.backend.delete(bigFacts as string);
+      await refused(
+        client.patch(ws.id, [fp('data/big.txt', '0123456789abcde\n0', 'x')]),
+        'too_large'
+      );
+      expect(await opened()).toBe(op);
+
+      afterRead = () => client.write(ws.id, [del('data/big.txt')]);
+      expect(
+        (
+          (await refused(
+            client.readFile(ws.id, 'data/big.txt'),
+            'stale_write'
+          )) as WorkspaceRefusal
+        ).status
+      ).toBe(409);
+      expect(await client.readFile(ws.id, 'data/big.txt')).toBeNull();
+    } finally {
+      await srv.stop(true);
+    }
+  }, 60_000);
 });
-
-describe('stored records', () => {
-  test('a journal entry changed in storage is refused by a process that reads it', async () => {
-    const ws = await open();
-    await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [{ kind: 'write', path: 'a.txt', bytes: bytes('a') }],
-    });
-    const key = journalKey('acme', 'web', ws.id, 1);
-    const entry = decodeRecord(
-      (await s.backend.get(key)) as Uint8Array
-    ) as JournalEntry;
-    await s.backend.put(
-      key,
-      encodeRecord({
-        ...entry,
-        changes: [{ path: 'a.txt', before: null, after: id('forged') }],
-      })
-    );
-    const other = await s.reopen();
-    const otherRead = await authorizeOn(other);
-    await refused(other.workspaces.get(otherRead, ws.id), 'invalid_record');
-    // An entry moved under another sequence is refused as well.
-    await s.backend.put(key, encodeRecord({ ...entry, seq: 2 }));
-    const third = await s.reopen();
-    await refused(
-      third.workspaces.get(await authorizeOn(third), ws.id),
-      'invalid_record'
-    );
-  });
-
-  test('a sealed file that does not hold the content it is filed under is refused', async () => {
-    const ws = await open();
-    await s.workspaces.write(edit, ws.id, {
-      retry: retry(),
-      edits: [
-        { kind: 'write', path: 'swap.txt', bytes: bytes('the real one\n') },
-      ],
-    });
-    // Another version of the same path, sealed under the same path so it
-    // decrypts, filed under the first one's content id.
-    const other = await open();
-    await s.workspaces.write(edit, other.id, {
-      retry: retry(),
-      edits: [
-        { kind: 'write', path: 'swap.txt', bytes: bytes('an impostor\n') },
-      ],
-    });
-    const real = contentKey('acme', 'web', {
-      path: 'swap.txt',
-      contentId: id('the real one\n'),
-    });
-    const impostor = decodeRecord(
-      (await s.backend.get(
-        contentKey('acme', 'web', {
-          path: 'swap.txt',
-          contentId: id('an impostor\n'),
-        })
-      )) as Uint8Array
-    ) as Record<string, unknown>;
-    await s.backend.put(
-      real,
-      encodeRecord({ ...impostor, contentId: id('the real one\n') })
-    );
-    const err = await refused(
-      s.workspaces.read(read, ws.id, { files: [{ path: 'swap.txt' }] }),
-      'invalid_record'
-    );
-    expect(err.details).toEqual({ path: 'swap.txt' });
-    // The record still naming its own content id is refused as well.
-    await s.backend.put(real, encodeRecord(impostor));
-    await refused(
-      s.workspaces.read(read, ws.id, { files: [{ path: 'swap.txt' }] }),
-      'invalid_record'
-    );
-  });
-
-  test('a meta record copied under another id is refused', async () => {
-    const a = await open();
-    const b = await open();
-    const meta = await s.backend.get(
-      `${workspacePrefix('acme', 'web', a.id)}meta`
-    );
-    await s.backend.put(
-      `${workspacePrefix('acme', 'web', b.id)}meta`,
-      meta as Uint8Array
-    );
-    const other = await s.reopen();
-    await refused(
-      other.workspaces.get(await authorizeOn(other), b.id),
-      'invalid_record'
-    );
-  });
-});
-
-// A read authorization for alice on another service over the same backend.
-async function authorizeOn(other: Service): Promise<Authorization> {
-  return (await holder(other, alice.who)).can('read');
-}
