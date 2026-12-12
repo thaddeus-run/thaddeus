@@ -131,18 +131,27 @@ export async function openAutosave(
   ]);
   const key = 'autosave/' + digest('thaddeus.workspace.autosave.v1', target);
   const record = await store.getVersioned(key);
-  let box: Outbox;
-  if (record === undefined) {
+  let box: Outbox =
+    record === undefined
+      ? {
+          key,
+          client: crypto.randomUUID(),
+          saved: { seq: 0, entry: null, clientSeq: 0, checkpoint: null },
+          queue: [],
+          draft: [],
+        }
+      : decodeOutbox(key, record.bytes);
+  const pending = () => box.queue.length > 0 || box.draft.length > 0;
+  // A clean reopen starts at the current workspace position. Pending work
+  // must still name its original position, even after another writer saved.
+  if (!pending()) {
     const { seq, head } = await client.get(workspace);
-    box = {
-      key,
-      client: crypto.randomUUID(),
-      saved: { seq, entry: head, clientSeq: 0, checkpoint: null },
-      queue: [],
-      draft: [],
-    };
-  } else {
-    box = decodeOutbox(key, record.bytes);
+    if (seq !== box.saved.seq || head !== box.saved.entry) {
+      box = {
+        ...box,
+        saved: { ...box.saved, seq, entry: head, checkpoint: null },
+      };
+    }
   }
   let expected: ExpectedValue =
     record === undefined ? { absent: true } : { version: record.version };
@@ -153,6 +162,8 @@ export async function openAutosave(
   let staging = 0;
   let local = Promise.resolve();
   let remote = Promise.resolve();
+  const taken = (failure: unknown) =>
+    failure instanceof WorkspaceRefusal && failure.code === 'name_taken';
 
   // Serialize local replacements separately from network calls. An edit
   // made while a response is outstanding can reach disk immediately. Stop
@@ -224,10 +235,7 @@ export async function openAutosave(
       } catch (failure) {
         // A taken name can never succeed. Retire only that marker, so the
         // caller can name the already saved content something else.
-        if (
-          failure instanceof WorkspaceRefusal &&
-          failure.code === 'name_taken'
-        ) {
+        if (taken(failure)) {
           await update((current) => ({
             ...current,
             queue: current.queue.slice(1),
@@ -285,11 +293,13 @@ export async function openAutosave(
     });
     remote = sending.then(
       () => {
-        error = undefined;
+        // An automatic save of later edits must not hide a refused name.
+        if (!automatic || !taken(error)) error = undefined;
         if (automatic && box.draft.length > 0) schedule();
       },
       (failure: unknown) => {
         error = failure;
+        if (taken(failure) && pending()) schedule();
       }
     );
     return sending;
@@ -302,7 +312,6 @@ export async function openAutosave(
     }, delayMs);
   }
 
-  const pending = () => box.queue.length > 0 || box.draft.length > 0;
   if (pending()) schedule();
   return {
     get state() {

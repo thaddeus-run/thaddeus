@@ -483,6 +483,53 @@ describe('durable autosave (THA-153)', () => {
       (await client.checkpoints(ws.id)).checkpoints.map((c) => c.name)
     ).toEqual(['a', 'c']);
     expect(text((await client.readFile(ws.id, 'file'))?.bytes)).toBe('c');
+
+    // With no pending work the first key can start again at the newer
+    // position, without losing its own batch count.
+    await peer.client.write(
+      ws.id,
+      [{ kind: 'write', path: 'file', bytes: bytes('peer') }],
+      { expect: { seq: 2 } }
+    );
+    const clean = await client.autosave(ws.id, options);
+    expect(clean.saved).toMatchObject({
+      seq: 3,
+      clientSeq: 2,
+      checkpoint: null,
+    });
+    await clean.edit('file', bytes('peer plus me'));
+    await clean.flush();
+    expect(clean.saved).toMatchObject({ seq: 4, clientSeq: 3 });
+  });
+
+  test('a recovered checkpoint refusal stays visible and the timer still saves later edits', async () => {
+    let drop = false;
+    const { client } = await agent({
+      fetch: async (request) => {
+        const response = await fetch(request);
+        if (drop && request.url.endsWith('/checkpoint'))
+          throw new Error('answer lost');
+        return response;
+      },
+    });
+    const ws = await client.create();
+    await client.checkpoint(ws.id, 'taken');
+    const store = new MemoryBackend();
+    const first = await client.autosave(ws.id, { store, delayMs: 60_000 });
+    drop = true;
+    await fails(first.checkpoint('taken'), 'answer lost');
+    await first.edit('later', bytes('still here'));
+    await fails(first.flush(), 'answer lost');
+    drop = false;
+
+    const reopened = await client.autosave(ws.id, { store, delayMs: 0 });
+    for (let i = 0; i < 100 && reopened.state !== 'saved'; i++)
+      await Bun.sleep(10);
+    expect(reopened.state).toBe('saved');
+    expect(reopened.error).toMatchObject({ code: 'name_taken' });
+    expect(text((await client.readFile(ws.id, 'later'))?.bytes)).toBe(
+      'still here'
+    );
   });
 
   test('a second local handle cannot overwrite a draft, a damaged draft cannot be sent, and a checkpoint drains more than one batch', async () => {
