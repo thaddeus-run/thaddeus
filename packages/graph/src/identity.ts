@@ -1,0 +1,354 @@
+import { blake3 } from '@noble/hashes/blake3';
+import { bytesToHex } from '@noble/hashes/utils';
+
+import { byLocator, type Locator, locatorKey } from './analysis';
+
+// Stable symbol identity, derived entry by entry from a workspace's journal
+// with the rules in section 6 of the semantic authority design
+// (docs/specs/2026-10-18-thaddeus-semantic-authority-design.md). Identity
+// belongs to a position in a journal, not to a revision: the same files can
+// carry other ids in another workspace, and an id that ended never comes
+// back to a different symbol.
+
+// Domain tag for minted ids, so a symbol id never collides with an entry id,
+// a content address or the spike's `blake3(path, name, kind)` ids.
+const SYMBOL_ID_DOMAIN = 'thaddeus.graph.symbol-id.v2';
+
+/** A point in a journal: the entry's sequence and id. The base is seq 0. */
+export interface IdentityPosition {
+  readonly seq: number;
+  readonly entry: string;
+}
+
+/**
+ * One merged symbol at a revision, as identity sees it: its locators,
+ * distinct and sorted. `ambiguous` when two declarations claim one locator
+ * without merging, which gets no id. `unverified` when it comes from a file
+ * that does not analyze at this revision and holds its last analyzed state.
+ */
+export interface SymbolShape {
+  readonly locators: readonly Locator[];
+  readonly ambiguous: boolean;
+  readonly unverified: boolean;
+}
+
+/** A symbol with its id and where it was born. */
+export interface IdentifiedSymbol {
+  readonly id: string;
+  readonly locators: readonly Locator[];
+  readonly born: {
+    readonly seq: number;
+    readonly entry: string;
+    readonly locator: Locator;
+  };
+  readonly unverified: boolean;
+}
+
+/**
+ * An identity change an entry declares. A `rename` names the symbol by id,
+ * or by the locator it was born at when an earlier step of the same entry
+ * created it; renaming a container carries its members. A `move` is a file
+ * move, which carries every symbol in the file.
+ */
+export type DeclaredChange =
+  | {
+      readonly kind: 'rename';
+      readonly symbol: string | { readonly born: Locator };
+      readonly from: Locator;
+      readonly to: Locator;
+    }
+  | { readonly kind: 'move'; readonly from: string; readonly to: string };
+
+/** The identity map after one journal entry. */
+export interface IdentityMap {
+  readonly at: IdentityPosition;
+  readonly symbols: ReadonlyMap<string, IdentifiedSymbol>;
+  readonly byLocator: ReadonlyMap<string, string>;
+}
+
+export type EndReason = 'removed' | 'split' | 'merged' | 'ambiguous';
+
+/** What one entry did to identity, so the journal can show it. */
+export interface IdentityChange {
+  readonly at: IdentityPosition;
+  readonly born: readonly { readonly id: string; readonly locator: Locator }[];
+  readonly ended: readonly {
+    readonly id: string;
+    readonly locators: readonly Locator[];
+    readonly reason: EndReason;
+  }[];
+  readonly declared: readonly {
+    readonly id: string;
+    readonly from: Locator;
+    readonly to: Locator;
+  }[];
+  // Declared changes that named no symbol the map holds. They change nothing.
+  readonly unresolved: readonly DeclaredChange[];
+  // Symbols that kept their id.
+  readonly kept: number;
+}
+
+/** `hash(domain tag, entry id, birth locator)`, rule 6. */
+export function symbolId(entry: string, birth: Locator): string {
+  return bytesToHex(
+    blake3(
+      new TextEncoder().encode(
+        `${SYMBOL_ID_DOMAIN}\0${entry}\0${locatorKey(birth)}`
+      )
+    )
+  );
+}
+
+/** An empty map before any position, for `nextIdentity` from nothing. */
+export const EMPTY_IDENTITY: IdentityMap = {
+  at: { seq: -1, entry: '' },
+  symbols: new Map(),
+  byLocator: new Map(),
+};
+
+// Container kinds whose rename carries the declarations inside them.
+const CONTAINERS: ReadonlySet<Locator['kind']> = new Set([
+  'class',
+  'interface',
+  'enum',
+  'namespace',
+  'module',
+]);
+
+function startsWith(
+  container: readonly string[],
+  prefix: readonly string[]
+): boolean {
+  return (
+    container.length >= prefix.length &&
+    prefix.every((part, i) => container[i] === part)
+  );
+}
+
+// A locator inside the container `from` names, carried to sit inside `to`;
+// null when it is not inside.
+function carried(l: Locator, from: Locator, to: Locator): Locator | null {
+  if (!CONTAINERS.has(from.kind) || l.path !== from.path) return null;
+  const prefix = [...from.container, from.name];
+  if (!startsWith(l.container, prefix)) return null;
+  return {
+    ...l,
+    path: to.path,
+    container: [...to.container, to.name, ...l.container.slice(prefix.length)],
+  };
+}
+
+/**
+ * The identity map after an entry, from the map before it, the symbols the
+ * entry's result holds and the identity changes it declares, in step order.
+ * Rules, in order:
+ *
+ * 1. Start from the map before the entry.
+ * 2. Apply declared changes. They decide which id a locator carries.
+ * 3. A locator held before and after keeps its id. A symbol whose locators
+ *    now fall in two symbols split: its id ends and each part is new. Two
+ *    symbols that merged both end, since nothing says which continues.
+ * 4. A symbol whose locators all disappeared ends.
+ * 5. An ended id never comes back to another symbol (minting hashes the
+ *    entry id).
+ * 6. Anything else is new: `symbolId(entry, birth locator)`, where a merged
+ *    new symbol takes the first of its birth locators in sorted order.
+ * 7. Shapes from files that do not analyze arrive `unverified` with their
+ *    last analyzed locators, so they keep their ids under rule 3.
+ *
+ * An ambiguous locator gets no id; a symbol that falls on one ends, because
+ * nothing says which of the two declarations continues it.
+ */
+export function nextIdentity(
+  previous: IdentityMap,
+  shapes: readonly SymbolShape[],
+  declared: readonly DeclaredChange[],
+  at: IdentityPosition
+): { readonly map: IdentityMap; readonly change: IdentityChange } {
+  // Rule 1, then rule 2: each id's locators with the declared changes applied.
+  const current = new Map<string, Locator[]>();
+  for (const [id, symbol] of previous.symbols) {
+    current.set(id, [...symbol.locators]);
+  }
+  const declaredTo = new Map<string, string>();
+  const declaredOut: { id: string; from: Locator; to: Locator }[] = [];
+  const unresolved: DeclaredChange[] = [];
+  // Renames of symbols born in this entry: final locator to birth locator.
+  const bornRenames: { from: Locator; to: Locator }[] = [];
+  const rewrite = (
+    id: string,
+    map: (l: Locator) => Locator | null
+  ): boolean => {
+    const locators = current.get(id) as Locator[];
+    let moved = false;
+    const next = locators.map((l) => {
+      const to = map(l);
+      if (to === null) return l;
+      moved = true;
+      declaredTo.set(locatorKey(to), id);
+      return to;
+    });
+    if (moved) current.set(id, next);
+    return moved;
+  };
+  for (const change of declared) {
+    if (change.kind === 'move') {
+      let any = false;
+      for (const id of current.keys()) {
+        if (
+          rewrite(id, (l) =>
+            l.path === change.from ? { ...l, path: change.to } : null
+          )
+        ) {
+          any = true;
+        }
+      }
+      if (!any) unresolved.push(change);
+      continue;
+    }
+    if (typeof change.symbol !== 'string') {
+      bornRenames.push({ from: change.from, to: change.to });
+      continue;
+    }
+    const target = change.symbol;
+    const fromKey = locatorKey(change.from);
+    if (!(current.get(target) ?? []).some((l) => locatorKey(l) === fromKey)) {
+      unresolved.push(change);
+      continue;
+    }
+    for (const id of current.keys()) {
+      rewrite(id, (l) =>
+        id === target && locatorKey(l) === fromKey
+          ? change.to
+          : carried(l, change.from, change.to)
+      );
+    }
+    declaredOut.push({ id: target, from: change.from, to: change.to });
+  }
+
+  // Which id each locator carries now. A declared change wins over an id
+  // that merely held the locator before.
+  const claims = new Map<string, string>();
+  for (const [id, locators] of current) {
+    for (const l of locators) claims.set(locatorKey(l), id);
+  }
+  for (const [key, id] of declaredTo) claims.set(key, id);
+
+  // Where each id's locators land among the shapes.
+  const landing = new Map<string, Set<number>>();
+  shapes.forEach((shape, index) => {
+    for (const l of shape.locators) {
+      const id = claims.get(locatorKey(l));
+      if (id === undefined) continue;
+      const set = landing.get(id) ?? new Set<number>();
+      set.add(index);
+      landing.set(id, set);
+    }
+  });
+
+  const chosen: (string | null)[] = shapes.map(() => null);
+  const assigned = new Map<string, number>();
+  const endReason = new Map<string, EndReason>();
+  // Declared changes first: the shape holding a declared target takes it.
+  shapes.forEach((shape, index) => {
+    if (shape.ambiguous) return;
+    for (const l of shape.locators) {
+      const key = locatorKey(l);
+      const id = declaredTo.get(key);
+      if (id !== undefined && claims.get(key) === id && !assigned.has(id)) {
+        chosen[index] = id;
+        assigned.set(id, index);
+        return;
+      }
+    }
+  });
+  // Rule 3 for everything else.
+  shapes.forEach((shape, index) => {
+    if (chosen[index] !== null) return;
+    const ids = new Set<string>();
+    for (const l of shape.locators) {
+      const id = claims.get(locatorKey(l));
+      if (id !== undefined && !assigned.has(id)) ids.add(id);
+    }
+    if (shape.ambiguous) {
+      for (const id of ids) endReason.set(id, 'ambiguous');
+      return;
+    }
+    if (ids.size === 1) {
+      const id = [...ids][0];
+      if ((landing.get(id)?.size ?? 0) === 1) {
+        chosen[index] = id;
+        assigned.set(id, index);
+      } else {
+        endReason.set(id, 'split');
+      }
+    } else if (ids.size > 1) {
+      for (const id of ids) endReason.set(id, 'merged');
+    }
+  });
+
+  // Rule 6: mint the rest from their birth locators.
+  const birthOf = (l: Locator): Locator => {
+    let at = l;
+    for (let i = bornRenames.length - 1; i >= 0; i -= 1) {
+      const { from, to } = bornRenames[i] as { from: Locator; to: Locator };
+      if (locatorKey(at) === locatorKey(to)) at = from;
+      else at = carried(at, to, from) ?? at;
+    }
+    return at;
+  };
+  const symbols = new Map<string, IdentifiedSymbol>();
+  const born: { id: string; locator: Locator }[] = [];
+  let kept = 0;
+  shapes.forEach((shape, index) => {
+    if (shape.ambiguous) return;
+    const id = chosen[index];
+    if (id !== null) {
+      const before = previous.symbols.get(id) as IdentifiedSymbol;
+      symbols.set(id, {
+        id,
+        locators: shape.locators,
+        born: before.born,
+        unverified: shape.unverified,
+      });
+      kept += 1;
+      return;
+    }
+    const birth = [...shape.locators].map(birthOf).sort(byLocator)[0];
+    if (birth === undefined) return;
+    const minted = symbolId(at.entry, birth);
+    if (symbols.has(minted)) return;
+    symbols.set(minted, {
+      id: minted,
+      locators: shape.locators,
+      born: { seq: at.seq, entry: at.entry, locator: birth },
+      unverified: shape.unverified,
+    });
+    born.push({ id: minted, locator: birth });
+  });
+
+  const ended: IdentityChange['ended'][number][] = [];
+  for (const [id, before] of previous.symbols) {
+    if (symbols.has(id)) continue;
+    ended.push({
+      id,
+      locators: before.locators,
+      reason: endReason.get(id) ?? 'removed',
+    });
+  }
+  const byLocatorMap = new Map<string, string>();
+  for (const symbol of symbols.values()) {
+    for (const l of symbol.locators) byLocatorMap.set(locatorKey(l), symbol.id);
+  }
+  return {
+    map: { at, symbols, byLocator: byLocatorMap },
+    change: {
+      at,
+      born,
+      ended,
+      declared: declaredOut,
+      unresolved,
+      kept,
+    },
+  };
+}

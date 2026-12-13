@@ -1,0 +1,356 @@
+// The shapes a language analyzer produces for one revision of a workspace,
+// and the repository rules that decide which files it reads. Nothing here
+// depends on a parser: an adapter (src/typescript.ts) fills these shapes, and
+// the semantic model (src/model.ts) and identity rules (src/identity.ts)
+// consume them. See docs/specs/2026-10-18-thaddeus-semantic-authority-design.md,
+// sections 5 to 7.
+
+/** The analyzer that produced a result: its language family and exact version. */
+export interface AnalyzerVersion {
+  readonly family: string;
+  readonly version: string;
+}
+
+/**
+ * What kind of declaration a locator names. Class members carry `static-`
+ * when they belong to the class itself, so `C.x` and a static `C.x` are two
+ * locators.
+ */
+export type SymbolKind =
+  | 'function'
+  | 'class'
+  | 'interface'
+  | 'type'
+  | 'enum'
+  | 'enum-member'
+  | 'variable'
+  | 'namespace'
+  | 'module'
+  | 'method'
+  | 'property'
+  | 'accessor'
+  | 'static-method'
+  | 'static-property'
+  | 'static-accessor';
+
+/**
+ * Where a declaration sits at one revision: the file, the declarations that
+ * enclose it, its name and its kind. `src/auth.ts#AuthService.refresh` with
+ * kind `method` is one. A rename or a move changes it; a symbol id does not.
+ */
+export interface Locator {
+  readonly path: string;
+  readonly container: readonly string[];
+  readonly name: string;
+  readonly kind: SymbolKind;
+}
+
+/** A locator as one string, the same on every machine, for maps and hashing. */
+export function locatorKey(locator: Locator): string {
+  return JSON.stringify([
+    locator.path,
+    locator.container,
+    locator.name,
+    locator.kind,
+  ]);
+}
+
+/** `src/auth.ts#AuthService.refresh`, for people. */
+export function formatLocator(locator: Locator): string {
+  return `${locator.path}#${[...locator.container, locator.name].join('.')}`;
+}
+
+/** Orders locators by their key, the order rule 6 of identity uses. */
+export function byLocator(a: Locator, b: Locator): number {
+  const x = locatorKey(a);
+  const y = locatorKey(b);
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/** A byte range in a stored file, with the 1-based line it starts on. */
+export interface Span {
+  readonly start: number;
+  readonly end: number;
+  readonly line: number;
+}
+
+/**
+ * One declaration. Declarations the analyzer merges into one symbol, such as
+ * overloads, an interface declared twice, or a const and a type sharing a
+ * name, share a `symbol` key: the key of the first of their locators in
+ * sorted order. A locator that two declarations claim without merging is
+ * `ambiguous` and gets no identity.
+ */
+export interface Declaration {
+  readonly locator: Locator;
+  readonly symbol: string;
+  // The declared name.
+  readonly name: Span;
+  // The whole declaration, body included.
+  readonly whole: Span;
+  readonly exported: boolean;
+  readonly ambiguous: boolean;
+}
+
+/** An identifier the analyzer resolved to a declared symbol. */
+export interface Reference extends Span {
+  readonly symbol: string;
+  // How the reference reaches the symbol.
+  readonly via: 'use' | 'import' | 'export' | 'shorthand';
+  // False when the text at the span is another name for the symbol, such as
+  // the local name of `import { a as b }`.
+  readonly named: boolean;
+}
+
+/** A call, `new`, tagged template, decorator or JSX element whose target resolved. */
+export interface Call extends Span {
+  // The declared symbol the call sits in, null at a file's top level.
+  readonly from: string | null;
+  readonly to: string;
+}
+
+/** One module a file depends on. */
+export interface Import extends Span {
+  readonly specifier: string;
+  readonly kind:
+    | 'import'
+    | 'export'
+    | 'require'
+    | 'dynamic'
+    | 'type'
+    | 'reference';
+  // The workspace path it resolves to, null when it resolves to none.
+  readonly resolved: string | null;
+  // True for a specifier that names a package rather than a path. Packages
+  // are not part of the revision, so the first release never reads them.
+  readonly external: boolean;
+  readonly typeOnly: boolean;
+}
+
+/**
+ * Code that parses but cannot be resolved statically. `candidates` are the
+ * symbols it may refer to; empty when the analyzer cannot narrow them down.
+ */
+export interface Ambiguity extends Span {
+  readonly reason:
+    | 'computed-access'
+    | 'unresolved-member'
+    | 'unresolved-import'
+    | 'unanalyzed-target'
+    | 'eval'
+    | 'with'
+    | 'computed-require'
+    | 'computed-import';
+  readonly name: string | null;
+  readonly candidates: readonly string[];
+}
+
+/** A syntax error that makes a file unanalyzed. */
+export interface Diagnostic extends Span {
+  readonly message: string;
+}
+
+/**
+ * A supported file is analyzed, unanalyzed or excluded. Unanalyzed means the
+ * analyzer reported a syntax error, the bytes are not UTF-8, or the file is
+ * over the size an analyzer reads. Excluded means a repository rule keeps it
+ * out of analysis. A generated file is analyzed, so references from it count,
+ * but no structured edit computes changes inside it.
+ */
+export type FileStatus = 'analyzed' | 'unanalyzed' | 'excluded';
+
+export type UnanalyzedReason = 'syntax' | 'encoding' | 'too-large';
+
+/** Everything one analyzer run knows about one supported file. */
+export interface FileAnalysis {
+  readonly path: string;
+  readonly contentId: string;
+  readonly status: FileStatus;
+  readonly reason: UnanalyzedReason | null;
+  readonly generated: boolean;
+  readonly diagnostics: readonly Diagnostic[];
+  readonly declarations: readonly Declaration[];
+  readonly references: readonly Reference[];
+  readonly calls: readonly Call[];
+  readonly imports: readonly Import[];
+  readonly ambiguities: readonly Ambiguity[];
+}
+
+/** One supported file as the model hands it to an analyzer. */
+export interface SourceInput {
+  readonly path: string;
+  readonly contentId: string;
+  // The decoded text, or why there is none.
+  readonly text: string | null;
+  readonly unreadable: 'encoding' | 'too-large' | null;
+  // Bytes in the stored file, so offsets can be given in bytes.
+  readonly bytes: number;
+}
+
+/** What an analyzer run did, so a caller can see the update was incremental. */
+export interface AnalysisWork {
+  // Files whose text was parsed in this run, not found parsed in a cache.
+  readonly parsed: readonly string[];
+  // Files whose references, calls and imports were worked out again.
+  readonly resolved: readonly string[];
+  // Analyzed files whose results were kept from the previous run.
+  readonly reused: number;
+}
+
+/** One revision's structure as an analyzer sees it. */
+export interface Structure {
+  readonly analyzer: AnalyzerVersion;
+  readonly files: ReadonlyMap<string, FileAnalysis>;
+  readonly work: AnalysisWork;
+}
+
+/**
+ * A language family's adapter. `analyze` is given every supported file of
+ * a revision and the structure it returned for the previous revision of the
+ * same workspace, so it can reuse what the changes did not affect. It must
+ * answer exactly what a run from nothing would answer.
+ */
+export interface Analyzer {
+  readonly version: AnalyzerVersion;
+  supports(path: string): boolean;
+  analyze(request: AnalysisRequest): Structure;
+}
+
+export interface AnalysisRequest {
+  // Whose data this is; results are only ever reused within one partition.
+  readonly partition: string;
+  readonly files: ReadonlyMap<string, SourceInput>;
+  readonly rules: RepositoryRules;
+  readonly previous: Structure | null;
+  // The paths whose content or rules changed since `previous`.
+  readonly changed: ReadonlySet<string>;
+}
+
+// --- Repository rules -------------------------------------------------------
+
+/**
+ * The checked-in rules that decide which files are generated or excluded:
+ * the repository's root `.gitattributes`. `linguist-generated` marks a path
+ * generated, as GitHub reads it, and `-thaddeus-analyze` (or
+ * `thaddeus-analyze=false`) keeps a path out of analysis, for fixtures that
+ * are invalid on purpose. A later line wins over an earlier one, as in Git.
+ */
+export interface RepositoryRules {
+  readonly source: string | null;
+  generated(path: string): boolean;
+  excluded(path: string): boolean;
+}
+
+export const RULES_PATH = '.gitattributes';
+
+// One attribute on one line: set (true), unset (false), reset to
+// unspecified (null), or not mentioned (undefined).
+type AttributeState = boolean | null | undefined;
+
+interface AttributeLine {
+  readonly match: (path: string) => boolean;
+  readonly generated: AttributeState;
+  readonly analyze: AttributeState;
+}
+
+/** Parses the root `.gitattributes`; null text means the file is absent. */
+export function repositoryRules(text: string | null): RepositoryRules {
+  const lines: AttributeLine[] = [];
+  for (const raw of (text ?? '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line === '' || line.startsWith('#')) continue;
+    const [pattern, ...attributes] = line.split(/\s+/);
+    if (pattern === undefined || pattern.startsWith('[')) continue;
+    let generated: AttributeState;
+    let analyze: AttributeState;
+    for (const attribute of attributes) {
+      const g = attributeValue(attribute, 'linguist-generated');
+      if (g !== undefined) generated = g;
+      const a = attributeValue(attribute, 'thaddeus-analyze');
+      if (a !== undefined) analyze = a;
+    }
+    if (generated === undefined && analyze === undefined) continue;
+    lines.push({ match: attributePattern(pattern), generated, analyze });
+  }
+  // The state the last matching line that mentions the attribute gives.
+  const last = (
+    path: string,
+    pick: (line: AttributeLine) => AttributeState
+  ): AttributeState => {
+    let found: AttributeState;
+    for (const line of lines) {
+      const value = pick(line);
+      if (value !== undefined && line.match(path)) found = value;
+    }
+    return found;
+  };
+  return {
+    source: text,
+    generated: (path) => last(path, (l) => l.generated) === true,
+    excluded: (path) => last(path, (l) => l.analyze) === false,
+  };
+}
+
+// `attr`, `-attr`, `!attr`, `attr=value`. A value other than `false` sets it.
+function attributeValue(attribute: string, name: string): AttributeState {
+  if (attribute === name) return true;
+  if (attribute === `-${name}`) return false;
+  if (attribute === `!${name}`) return null;
+  if (attribute.startsWith(`${name}=`)) {
+    return attribute.slice(name.length + 1) !== 'false';
+  }
+  return undefined;
+}
+
+// A gitattributes pattern: one without a slash matches a file name at any
+// depth; one with a slash is anchored at the root. `*` and `?` stay within a
+// segment, `**` crosses them, and `dir/` matches everything below `dir`.
+function attributePattern(pattern: string): (path: string) => boolean {
+  let body = pattern;
+  let below = false;
+  if (body.endsWith('/')) {
+    body = body.slice(0, -1);
+    below = true;
+  }
+  const anchored = body.includes('/');
+  if (body.startsWith('/')) body = body.slice(1);
+  let source = '';
+  for (let i = 0; i < body.length; i += 1) {
+    const c = body[i];
+    if (c === '*' && body[i + 1] === '*') {
+      i += 1;
+      if (body[i + 1] === '/') {
+        i += 1;
+        source += '(?:.*/)?';
+      } else {
+        source += '.*';
+      }
+    } else if (c === '*') {
+      source += '[^/]*';
+    } else if (c === '?') {
+      source += '[^/]';
+    } else {
+      source += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  const tail = below ? '/.*' : '(?:/.*)?';
+  const regex = new RegExp(
+    anchored ? `^${source}${tail}$` : `^(?:.*/)?${source}${tail}$`
+  );
+  return (path) => regex.test(path);
+}
+
+// A generated marker in the first lines of a file: `@generated`, as Meta's
+// tools and many generators write it, or Go's `Code generated … DO NOT EDIT.`
+const MARKER_BYTES = 2048;
+
+/** True when the start of a file carries a generated marker. */
+export function hasGeneratedMarker(text: string): boolean {
+  const head = text.slice(0, MARKER_BYTES);
+  return (
+    /@generated\b/.test(head) ||
+    /^\s*(?:\/\/|\/\*|\*|#)?\s*Code generated .* DO NOT EDIT\.\s*(?:\*\/)?\s*$/m.test(
+      head
+    )
+  );
+}

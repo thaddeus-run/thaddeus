@@ -10,6 +10,12 @@ import { defineConfig } from 'vite';
 // unlike the landing there is no Nitro plugin here.
 export default defineConfig({
   plugins: [tailwindcss(), tanstackStart(), react()],
+  // The workspace inspector's symbol graph (THA-36) is development surface:
+  // `moonx hub:deploy`, the only build with HUB_STATE=cloudflare, leaves the
+  // analyzer and the TypeScript compiler out of the Worker entirely.
+  define: {
+    __HUB_ANALYZER__: JSON.stringify(process.env.HUB_STATE !== 'cloudflare'),
+  },
   resolve: {
     alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) },
   },
@@ -30,6 +36,10 @@ export default defineConfig({
       build: {
         rolldownOptions: { output: { strictExecutionOrder: true } },
       },
+      // The symbol graph analyzer imports the TypeScript compiler only when
+      // the first graph is asked for. Bundled at start, so `alchemy dev`
+      // never finds it mid-run and reloads the Worker under a request.
+      optimizeDeps: { include: ['typescript'] },
     },
   },
 });

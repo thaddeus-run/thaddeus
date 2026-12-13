@@ -1,0 +1,1657 @@
+import { blake3 } from '@noble/hashes/blake3';
+import { bytesToHex } from '@noble/hashes/utils';
+import ts from 'typescript';
+
+import {
+  type Ambiguity,
+  type AnalysisRequest,
+  type AnalysisWork,
+  type Analyzer,
+  type AnalyzerVersion,
+  type Call,
+  type Declaration,
+  type Diagnostic,
+  type FileAnalysis,
+  hasGeneratedMarker,
+  type Import,
+  type Locator,
+  locatorKey,
+  type Reference,
+  type SourceInput,
+  type Span,
+  type Structure,
+  type SymbolKind,
+} from './analysis';
+
+// The TypeScript and JavaScript adapter (THA-36), the first language family
+// the semantic authority design proposes. It runs the TypeScript compiler's
+// parser, binder and checker over the files of one revision plus the
+// compiler's own standard library declarations, and nothing else: no
+// node_modules, no tsconfig. The library files are hashed into the analyzer
+// version, so a result is a function of the revision and that version
+// alone, which is what makes identity rebuildable after a restart.
+//
+// Work per revision is incremental. Parsed files are kept by path and
+// content id, so a file is parsed once. References, calls and imports are
+// worked out again only for files a change can affect: the changed files,
+// every file that imports one of them directly or through other imports,
+// and every file when a changed file declares into the global scope.
+// Everything else keeps its previous result.
+//
+// Imported via `@thaddeus.run/graph/typescript`, so code that only needs
+// the model's types never loads the compiler.
+
+// Raise when this adapter's output for the same files changes. It is part
+// of the analyzer version, which every graph answer carries.
+const ADAPTER = 1;
+
+const EXTENSIONS: readonly string[] = [
+  '.ts',
+  '.tsx',
+  '.mts',
+  '.cts',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+];
+
+// Analyzed files go through the compiler at most this large.
+export const MAX_ANALYZED_BYTES: number = 2 * 1024 * 1024;
+// At most this many diagnostics are kept per file.
+const MAX_DIAGNOSTICS = 20;
+
+// Repository files live under ROOT and library files under LIB, so no
+// repository path can stand in for a library file.
+const ROOT = '/r/';
+const LIB = '/lib/';
+// The library the analyzer checks against: ES next with the DOM, whose
+// declarations cover the globals most code touches (`console`, `fetch`).
+export const DEFAULT_LIB = 'lib.esnext.full.d.ts';
+
+const toName = (path: string): string => `${ROOT}${path}`;
+const fromName = (name: string): string | null =>
+  name.startsWith(ROOT) ? name.slice(ROOT.length) : null;
+
+// Options for parsing alone, which needs no library.
+const OPTIONS: ts.CompilerOptions = {
+  allowJs: true,
+  checkJs: false,
+  noLib: true,
+  noResolve: true,
+  types: [],
+  module: ts.ModuleKind.ESNext,
+  moduleResolution: ts.ModuleResolutionKind.Bundler,
+  target: ts.ScriptTarget.ESNext,
+  jsx: ts.JsxEmit.Preserve,
+  allowImportingTsExtensions: true,
+  allowArbitraryExtensions: false,
+  resolveJsonModule: false,
+  noEmit: true,
+  skipLibCheck: true,
+};
+
+// Options for the checked program: the same, with the library.
+const PROGRAM_OPTIONS: ts.CompilerOptions = { ...OPTIONS, noLib: false };
+
+/**
+ * The library files the default library needs, read from the installed
+ * compiler: a file name such as `lib.es5.d.ts` to its text. Only where the
+ * compiler can read files itself (Node, Bun); a host without a file system
+ * passes the texts to the analyzer instead.
+ */
+export function installedLib(root: string = DEFAULT_LIB): Map<string, string> {
+  const system = ts.sys as ts.System | undefined;
+  if (system === undefined) {
+    throw new Error('this runtime cannot read the TypeScript library files');
+  }
+  const file = ts.getDefaultLibFilePath({});
+  const directory = file.slice(0, file.lastIndexOf('/') + 1);
+  return libClosure(root, (name) => system.readFile(`${directory}${name}`));
+}
+
+/** The library files `root` references, transitively, read through `read`. */
+export function libClosure(
+  root: string,
+  read: (name: string) => string | undefined
+): Map<string, string> {
+  const out = new Map<string, string>();
+  const queue = [root];
+  while (queue.length > 0) {
+    const name = queue.pop() as string;
+    if (out.has(name)) continue;
+    const text = read(name);
+    if (text === undefined) throw new Error(`missing library file ${name}`);
+    out.set(name, text);
+    for (const ref of ts.preProcessFile(text, true, true)
+      .libReferenceDirectives) {
+      queue.push(`lib.${ref.fileName.toLowerCase()}.d.ts`);
+    }
+  }
+  return out;
+}
+
+function scriptKind(path: string): ts.ScriptKind {
+  if (path.endsWith('.tsx')) return ts.ScriptKind.TSX;
+  if (path.endsWith('.jsx')) return ts.ScriptKind.JSX;
+  if (/\.[mc]?js$/.test(path)) return ts.ScriptKind.JS;
+  return ts.ScriptKind.TS;
+}
+
+// UTF-16 offsets, as the compiler counts, to byte offsets in the stored
+// file. ASCII files need no table.
+class ByteOffsets {
+  readonly #table: Uint32Array | null;
+
+  constructor(text: string, bytes: number) {
+    if (bytes === text.length) {
+      this.#table = null;
+      return;
+    }
+    const table = new Uint32Array(text.length + 1);
+    let at = 0;
+    for (let i = 0; i < text.length; i += 1) {
+      table[i] = at;
+      const code = text.charCodeAt(i);
+      if (code < 0x80) at += 1;
+      else if (code < 0x800) at += 2;
+      else if (code >= 0xd800 && code <= 0xdbff) {
+        // A surrogate pair is four bytes; its second half maps past them.
+        at += 4;
+        i += 1;
+        if (i < text.length) table[i] = at;
+      } else at += 3;
+    }
+    table[text.length] = at;
+    this.#table = table;
+  }
+
+  at(offset: number): number {
+    return this.#table === null ? offset : (this.#table[offset] ?? offset);
+  }
+}
+
+// A declaration as parsing finds it, before the checker groups it.
+interface Draft {
+  readonly node: ts.Node;
+  readonly locator: Locator;
+  readonly name: Span;
+  readonly whole: Span;
+  readonly exported: boolean;
+  // Two declarations that both fill one slot at one locator do not merge:
+  // two function bodies, two classes, two `let`s. Null for declarations
+  // that merge, such as overload signatures, interfaces and `var`s.
+  readonly slot: 'impl' | 'get' | 'set' | null;
+  // The node the declared name's identifier is, when it has one.
+  readonly nameNode: ts.Node | null;
+}
+
+// An import as parsing finds it, before it is resolved.
+interface ImportDraft {
+  readonly specifier: string;
+  readonly kind: Import['kind'];
+  readonly span: Span;
+  readonly typeOnly: boolean;
+}
+
+// One parsed file. Shared by every revision and workspace of a partition
+// that holds the same path with the same content.
+interface Parsed {
+  readonly path: string;
+  readonly contentId: string;
+  readonly source: ts.SourceFile;
+  readonly offsets: ByteOffsets;
+  readonly diagnostics: readonly Diagnostic[];
+  readonly drafts: readonly Draft[];
+  readonly imports: readonly ImportDraft[];
+  // Declares into the global scope: a script with top-level declarations,
+  // `declare global`, an ambient module or a module augmentation.
+  readonly global: boolean;
+  readonly marker: boolean;
+}
+
+// What resolving one file found, kept between revisions while the file is
+// not affected. Member and import ambiguities keep only their names, since
+// their candidates depend on every file and are filled in each run.
+interface Resolved {
+  readonly references: readonly Reference[];
+  readonly calls: readonly Call[];
+  readonly imports: readonly Import[];
+  readonly ambiguities: readonly Ambiguity[];
+  readonly byName: readonly NamedSite[];
+  // Group keys of this file's declarations, by declaration index.
+  readonly groups: readonly string[];
+}
+
+interface NamedSite extends Span {
+  readonly reason: 'unresolved-member' | 'unresolved-import';
+  readonly name: string;
+}
+
+// What a structure needs from the run before it.
+interface Internal {
+  readonly partition: string;
+  // Every supported path, which module resolution sees.
+  readonly paths: ReadonlySet<string>;
+  readonly analyzable: ReadonlySet<string>;
+  readonly parsed: ReadonlyMap<string, Parsed>;
+  readonly resolved: ReadonlyMap<string, Resolved>;
+  // Each analyzed file's resolved import targets, for the reverse closure.
+  readonly targets: ReadonlyMap<string, readonly string[]>;
+}
+
+const MEMBER_KINDS: ReadonlySet<SymbolKind> = new Set([
+  'method',
+  'property',
+  'accessor',
+  'static-method',
+  'static-property',
+  'static-accessor',
+  'enum-member',
+]);
+
+/** A small least-recently-used map. */
+class Lru<V> {
+  readonly #max: number;
+  readonly #map = new Map<string, V>();
+
+  constructor(max: number) {
+    this.#max = max;
+  }
+
+  get(key: string): V | undefined {
+    const value = this.#map.get(key);
+    if (value !== undefined) {
+      this.#map.delete(key);
+      this.#map.set(key, value);
+    }
+    return value;
+  }
+
+  set(key: string, value: V): void {
+    this.#map.delete(key);
+    this.#map.set(key, value);
+    for (const oldest of this.#map.keys()) {
+      if (this.#map.size <= this.#max) break;
+      this.#map.delete(oldest);
+    }
+  }
+}
+
+export interface TypeScriptAnalyzerOptions {
+  // How many parsed files stay cached across revisions and workspaces.
+  readonly cachedFiles?: number;
+  // The library files by name, `DEFAULT_LIB` and everything it references.
+  // Read from the installed compiler when left out.
+  readonly lib?: ReadonlyMap<string, string>;
+  // The library file the others hang off.
+  readonly libRoot?: string;
+}
+
+/**
+ * The TypeScript and JavaScript analyzer: `.ts`, `.tsx`, `.mts`, `.cts`,
+ * `.js`, `.jsx`, `.mjs`, `.cjs` and hand-written `.d.ts` files.
+ */
+export class TypeScriptAnalyzer implements Analyzer {
+  readonly version: AnalyzerVersion;
+  readonly #parsed: Lru<Parsed>;
+  readonly #internal = new WeakMap<Structure, Internal>();
+  readonly #libRoot: string;
+  readonly #libText: ReadonlyMap<string, string>;
+  // Library files parse once per analyzer; they hold no repository data.
+  readonly #lib = new Map<string, ts.SourceFile>();
+
+  constructor(options: TypeScriptAnalyzerOptions = {}) {
+    this.#parsed = new Lru(Math.max(1, options.cachedFiles ?? 20_000));
+    this.#libRoot = options.libRoot ?? DEFAULT_LIB;
+    this.#libText = options.lib ?? installedLib(this.#libRoot);
+    if (!this.#libText.has(this.#libRoot)) {
+      throw new Error(`the library files leave out ${this.#libRoot}`);
+    }
+    // The library is part of what a result depends on, so its exact text
+    // is part of the version.
+    const digest = bytesToHex(
+      blake3(
+        new TextEncoder().encode(
+          JSON.stringify(
+            [...this.#libText].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          )
+        )
+      )
+    ).slice(0, 12);
+    this.version = {
+      family: 'typescript',
+      version: `typescript@${ts.version}+thaddeus.${ADAPTER}+lib.${digest}`,
+    };
+  }
+
+  #libFile(name: string): ts.SourceFile | undefined {
+    const file = name.startsWith(LIB) ? name.slice(LIB.length) : null;
+    if (file === null) return undefined;
+    let source = this.#lib.get(file);
+    if (source === undefined) {
+      const text = this.#libText.get(file);
+      if (text === undefined) return undefined;
+      source = ts.createSourceFile(name, text, {
+        languageVersion: ts.ScriptTarget.Latest,
+        jsDocParsingMode: ts.JSDocParsingMode.ParseNone,
+      });
+      this.#lib.set(file, source);
+    }
+    return source;
+  }
+
+  supports(path: string): boolean {
+    return EXTENSIONS.some((extension) => path.endsWith(extension));
+  }
+
+  analyze(request: AnalysisRequest): Structure {
+    const { partition, files, rules } = request;
+    const before =
+      request.previous === null
+        ? undefined
+        : this.#internal.get(request.previous);
+    // A previous structure from another partition or analyzer is no base.
+    const previous = before?.partition === partition ? before : undefined;
+    const parsedNow: string[] = [];
+    const parsed = new Map<string, Parsed>();
+    const analyzable = new Set<string>();
+    for (const input of files.values()) {
+      if (input.text === null || rules.excluded(input.path)) continue;
+      const file = this.#parse(partition, input, parsedNow);
+      parsed.set(input.path, file);
+      if (file.diagnostics.length === 0) analyzable.add(input.path);
+    }
+
+    // Every supported path exists for module resolution, so an import of an
+    // unanalyzed file resolves to it and can be reported as such.
+    const directories = new Set<string>(['/', ROOT.slice(0, -1)]);
+    for (const path of files.keys()) {
+      const parts = toName(path).split('/');
+      for (let i = 2; i < parts.length; i += 1) {
+        directories.add(parts.slice(0, i).join('/'));
+      }
+    }
+    const repoPath = (name: string): string | undefined =>
+      fromName(name) ?? undefined;
+    const host: ts.CompilerHost = {
+      getSourceFile: (name) => {
+        const path = repoPath(name);
+        if (path === undefined) return this.#libFile(name);
+        return analyzable.has(path) ? parsed.get(path)?.source : undefined;
+      },
+      getDefaultLibFileName: () => `${LIB}${this.#libRoot}`,
+      getDefaultLibLocation: () => LIB.slice(0, -1),
+      writeFile: () => undefined,
+      getCurrentDirectory: () => ROOT.slice(0, -1),
+      getCanonicalFileName: (name) => name,
+      useCaseSensitiveFileNames: () => true,
+      getNewLine: () => '\n',
+      fileExists: (name) => {
+        const path = repoPath(name);
+        return path === undefined ? false : files.has(path);
+      },
+      readFile: (name) => {
+        const path = repoPath(name);
+        return path === undefined
+          ? undefined
+          : (files.get(path)?.text ?? undefined);
+      },
+      directoryExists: (name) => directories.has(name.replace(/\/$/, '')),
+      realpath: (name) => name,
+    };
+    const resolution = ts.createModuleResolutionCache(
+      ROOT.slice(0, -1),
+      (n) => n,
+      OPTIONS
+    );
+    const targetsOf = (file: Parsed): string[] =>
+      file.imports.map(
+        (i) => resolveSpecifier(i, file.path, host, resolution) ?? ''
+      );
+
+    // Files a change can affect: changed paths, files that started or
+    // stopped analyzing, files whose imports now resolve elsewhere, and
+    // everything that imports any of them, transitively.
+    const changed = new Set<string>();
+    for (const path of request.changed) changed.add(path);
+    const paths = new Set(files.keys());
+    const pathSetChanged =
+      previous === undefined ||
+      previous.paths.size !== paths.size ||
+      [...paths].some((p) => !previous.paths.has(p));
+    for (const path of analyzable) {
+      if (
+        previous?.analyzable.has(path) !== true ||
+        previous.parsed.get(path) !== parsed.get(path)
+      ) {
+        changed.add(path);
+      }
+    }
+    for (const path of previous?.analyzable ?? []) {
+      if (!analyzable.has(path)) changed.add(path);
+    }
+    const targets = new Map<string, readonly string[]>();
+    for (const path of analyzable) {
+      const file = parsed.get(path) as Parsed;
+      const old = previous?.targets.get(path);
+      const now =
+        old !== undefined && !changed.has(path) && !pathSetChanged
+          ? old
+          : targetsOf(file);
+      targets.set(path, now);
+      if (old === undefined || old.join('\n') !== now.join('\n')) {
+        changed.add(path);
+      }
+    }
+    const globalChange = [...changed].some(
+      (path) =>
+        parsed.get(path)?.global === true ||
+        previous?.parsed.get(path)?.global === true
+    );
+    const affected = new Set<string>();
+    if (previous === undefined || globalChange) {
+      for (const path of analyzable) affected.add(path);
+    } else if (changed.size > 0) {
+      // A file that declares into the global scope or augments a module
+      // can merge with declarations anywhere, so it is resolved again
+      // whenever anything changed.
+      for (const path of analyzable) {
+        if (parsed.get(path)?.global === true) changed.add(path);
+      }
+      const importers = new Map<string, string[]>();
+      for (const [path, list] of targets) {
+        for (const target of list) {
+          if (target === '') continue;
+          const set = importers.get(target) ?? [];
+          set.push(path);
+          importers.set(target, set);
+        }
+      }
+      const queue = [...changed];
+      while (queue.length > 0) {
+        const path = queue.pop() as string;
+        if (affected.has(path)) continue;
+        if (analyzable.has(path)) affected.add(path);
+        for (const importer of importers.get(path) ?? []) queue.push(importer);
+      }
+    }
+
+    // One program over the analyzable files; only affected files are asked
+    // anything, and the checker resolves lazily.
+    const resolved = new Map<string, Resolved>();
+    const resolvedNow: string[] = [];
+    if (affected.size > 0) {
+      const program = ts.createProgram({
+        rootNames: [...analyzable].sort().map(toName),
+        options: PROGRAM_OPTIONS,
+        host,
+      });
+      const checker = program.getTypeChecker();
+      const index = new DeclarationIndex(parsed, analyzable);
+      for (const path of [...affected].sort()) {
+        const file = parsed.get(path) as Parsed;
+        resolved.set(
+          path,
+          resolveFile(file, {
+            checker,
+            index,
+            targets: targets.get(path) ?? [],
+            analyzable,
+            paths,
+          })
+        );
+        resolvedNow.push(path);
+      }
+    }
+    for (const path of analyzable) {
+      if (resolved.has(path)) continue;
+      const kept = previous?.resolved.get(path);
+      if (kept === undefined) {
+        throw new Error(`no previous resolution for ${path}`);
+      }
+      resolved.set(path, kept);
+    }
+
+    const out = assemble(files, parsed, analyzable, resolved, rules);
+    const work: AnalysisWork = {
+      parsed: parsedNow.sort(),
+      resolved: resolvedNow,
+      reused: analyzable.size - resolvedNow.length,
+    };
+    const structure: Structure = {
+      analyzer: this.version,
+      files: out,
+      work,
+    };
+    this.#internal.set(structure, {
+      partition,
+      paths,
+      analyzable,
+      parsed,
+      resolved,
+      targets,
+    });
+    return structure;
+  }
+
+  #parse(partition: string, input: SourceInput, parsedNow: string[]): Parsed {
+    const key = `${partition}\0${input.path}\0${input.contentId}`;
+    const cached = this.#parsed.get(key);
+    if (cached !== undefined) return cached;
+    const file = parse(input);
+    this.#parsed.set(key, file);
+    parsedNow.push(input.path);
+    return file;
+  }
+}
+
+function resolveSpecifier(
+  draft: ImportDraft,
+  from: string,
+  host: ts.ModuleResolutionHost,
+  cache: ts.ModuleResolutionCache
+): string | null {
+  if (draft.kind === 'reference') {
+    const base = from.split('/').slice(0, -1);
+    const parts = [...base];
+    for (const part of draft.specifier.split('/')) {
+      if (part === '..') parts.pop();
+      else if (part !== '.' && part !== '') parts.push(part);
+    }
+    const path = parts.join('/');
+    return host.fileExists(toName(path)) ? path : null;
+  }
+  const result = ts.resolveModuleName(
+    draft.specifier,
+    toName(from),
+    OPTIONS,
+    host,
+    cache
+  );
+  const name = result.resolvedModule?.resolvedFileName;
+  return name === undefined ? null : fromName(name);
+}
+
+function isExternal(specifier: string): boolean {
+  return !specifier.startsWith('.') && !specifier.startsWith('/');
+}
+
+// --- Parsing ------------------------------------------------------------------
+
+function parse(input: SourceInput): Parsed {
+  const text = input.text as string;
+  const source = ts.createSourceFile(
+    toName(input.path),
+    text,
+    {
+      languageVersion: ts.ScriptTarget.Latest,
+      jsDocParsingMode: ts.JSDocParsingMode.ParseForTypeInfo,
+    },
+    true,
+    scriptKind(input.path)
+  );
+  const offsets = new ByteOffsets(text, input.bytes);
+  const span = (start: number, end: number): Span => ({
+    start: offsets.at(start),
+    end: offsets.at(end),
+    line: source.getLineAndCharacterOfPosition(start).line + 1,
+  });
+  // The compiler's syntactic diagnostics, which for JavaScript include
+  // TypeScript-only syntax. A single-file program costs no checker.
+  const single = ts.createProgram({
+    rootNames: [source.fileName],
+    options: OPTIONS,
+    host: {
+      getSourceFile: (name) => (name === source.fileName ? source : undefined),
+      getDefaultLibFileName: () => `${LIB}${DEFAULT_LIB}`,
+      writeFile: () => undefined,
+      getCurrentDirectory: () => ROOT.slice(0, -1),
+      getCanonicalFileName: (name) => name,
+      useCaseSensitiveFileNames: () => true,
+      getNewLine: () => '\n',
+      fileExists: (name) => name === source.fileName,
+      readFile: () => undefined,
+    },
+  });
+  const diagnostics = single
+    .getSyntacticDiagnostics(source)
+    .slice(0, MAX_DIAGNOSTICS)
+    .map((d) => {
+      const start = d.start ?? 0;
+      return {
+        ...span(start, start + (d.length ?? 0)),
+        message: ts.flattenDiagnosticMessageText(d.messageText, ' '),
+      };
+    });
+  const { drafts, global } = declarationsOf(source, input.path, span);
+  return {
+    path: input.path,
+    contentId: input.contentId,
+    source,
+    offsets,
+    diagnostics,
+    drafts,
+    imports: importsOf(source, span),
+    global,
+    marker: hasGeneratedMarker(text),
+  };
+}
+
+function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
+  return (
+    ts.canHaveModifiers(node) &&
+    (ts.getModifiers(node) ?? []).some((m) => m.kind === kind)
+  );
+}
+
+// The text of a declared name, or null for a computed one.
+function nameText(name: ts.Node | undefined): string | null {
+  if (name === undefined) return null;
+  if (
+    ts.isIdentifier(name) ||
+    ts.isPrivateIdentifier(name) ||
+    ts.isStringLiteral(name) ||
+    ts.isNumericLiteral(name) ||
+    ts.isNoSubstitutionTemplateLiteral(name)
+  ) {
+    return name.text;
+  }
+  return null;
+}
+
+function bindingNames(name: ts.BindingName, out: ts.Identifier[]): void {
+  if (ts.isIdentifier(name)) {
+    out.push(name);
+    return;
+  }
+  for (const element of name.elements) {
+    if (ts.isBindingElement(element)) bindingNames(element.name, out);
+  }
+}
+
+// The declarations identity covers: top-level declarations, class and
+// interface members, enum members and namespace members (section 6).
+// Declarations inside function bodies are locals and have no locator.
+function declarationsOf(
+  source: ts.SourceFile,
+  path: string,
+  span: (start: number, end: number) => Span
+): { drafts: Draft[]; global: boolean } {
+  const drafts: Draft[] = [];
+  const isModule =
+    ts.isExternalModule(source) ||
+    (source as { commonJsModuleIndicator?: unknown })
+      .commonJsModuleIndicator !== undefined;
+  let global = false;
+  // Names exported by `export { a }` without a module specifier.
+  const exportedNames = new Set<string>();
+  for (const statement of source.statements) {
+    if (
+      ts.isExportDeclaration(statement) &&
+      statement.moduleSpecifier === undefined &&
+      statement.exportClause !== undefined &&
+      ts.isNamedExports(statement.exportClause)
+    ) {
+      for (const element of statement.exportClause.elements) {
+        exportedNames.add((element.propertyName ?? element.name).text);
+      }
+    }
+  }
+  const add = (
+    node: ts.Node,
+    nameNode: ts.Node | null,
+    name: string,
+    kind: SymbolKind,
+    container: readonly string[],
+    exported: boolean,
+    slot: Draft['slot']
+  ): void => {
+    const start = node.getStart(source);
+    const at = nameNode ?? node;
+    drafts.push({
+      node,
+      nameNode,
+      locator: { path, container, name, kind },
+      name: span(at.getStart(source), nameNode === null ? start : at.end),
+      whole: span(start, node.end),
+      exported,
+      slot,
+    });
+  };
+
+  const members = (
+    list: ts.NodeArray<ts.ClassElement | ts.TypeElement>,
+    container: readonly string[]
+  ): void => {
+    for (const member of list) {
+      const isStatic = hasModifier(member, ts.SyntaxKind.StaticKeyword);
+      const prefix = isStatic ? 'static-' : '';
+      if (ts.isConstructorDeclaration(member)) {
+        for (const parameter of member.parameters) {
+          if (
+            ts.isParameterPropertyDeclaration(parameter, member) &&
+            ts.isIdentifier(parameter.name)
+          ) {
+            add(
+              parameter,
+              parameter.name,
+              parameter.name.text,
+              'property',
+              container,
+              false,
+              'impl'
+            );
+          }
+        }
+        continue;
+      }
+      const name = nameText(member.name);
+      if (name === null || member.name === undefined) continue;
+      if (ts.isMethodDeclaration(member) || ts.isMethodSignature(member)) {
+        const body =
+          ts.isMethodDeclaration(member) && member.body !== undefined;
+        add(
+          member,
+          member.name,
+          name,
+          `${prefix}method` as SymbolKind,
+          container,
+          false,
+          body ? 'impl' : null
+        );
+      } else if (
+        ts.isPropertyDeclaration(member) ||
+        ts.isPropertySignature(member)
+      ) {
+        add(
+          member,
+          member.name,
+          name,
+          `${prefix}property` as SymbolKind,
+          container,
+          false,
+          ts.isPropertyDeclaration(member) ? 'impl' : null
+        );
+      } else if (
+        ts.isGetAccessorDeclaration(member) ||
+        ts.isSetAccessorDeclaration(member)
+      ) {
+        add(
+          member,
+          member.name,
+          name,
+          `${prefix}accessor` as SymbolKind,
+          container,
+          false,
+          member.body === undefined
+            ? null
+            : ts.isGetAccessorDeclaration(member)
+              ? 'get'
+              : 'set'
+        );
+      }
+    }
+  };
+
+  const statements = (
+    list: ts.NodeArray<ts.Statement>,
+    container: readonly string[],
+    top: boolean
+  ): void => {
+    for (const statement of list) {
+      const exported =
+        hasModifier(statement, ts.SyntaxKind.ExportKeyword) ||
+        (top && isModule && 'name' in statement
+          ? exportedNames.has(nameText(statement.name as ts.Node) ?? '')
+          : false);
+      const isDefault = hasModifier(statement, ts.SyntaxKind.DefaultKeyword);
+      if (ts.isFunctionDeclaration(statement)) {
+        const name = statement.name?.text ?? (isDefault ? 'default' : null);
+        if (name === null) continue;
+        add(
+          statement,
+          statement.name ?? null,
+          name,
+          'function',
+          container,
+          exported,
+          statement.body === undefined ? null : 'impl'
+        );
+        if (top && !isModule) global = true;
+      } else if (ts.isClassDeclaration(statement)) {
+        const name = statement.name?.text ?? (isDefault ? 'default' : null);
+        if (name === null) continue;
+        add(
+          statement,
+          statement.name ?? null,
+          name,
+          'class',
+          container,
+          exported,
+          'impl'
+        );
+        members(statement.members, [...container, name]);
+        if (top && !isModule) global = true;
+      } else if (ts.isInterfaceDeclaration(statement)) {
+        const name = statement.name.text;
+        add(
+          statement,
+          statement.name,
+          name,
+          'interface',
+          container,
+          exported,
+          null
+        );
+        members(statement.members, [...container, name]);
+        if (top && !isModule) global = true;
+      } else if (ts.isTypeAliasDeclaration(statement)) {
+        add(
+          statement,
+          statement.name,
+          statement.name.text,
+          'type',
+          container,
+          exported,
+          'impl'
+        );
+        if (top && !isModule) global = true;
+      } else if (ts.isEnumDeclaration(statement)) {
+        const name = statement.name.text;
+        add(statement, statement.name, name, 'enum', container, exported, null);
+        for (const member of statement.members) {
+          const text = nameText(member.name);
+          if (text === null) continue;
+          add(
+            member,
+            member.name,
+            text,
+            'enum-member',
+            [...container, name],
+            false,
+            'impl'
+          );
+        }
+        if (top && !isModule) global = true;
+      } else if (ts.isModuleDeclaration(statement)) {
+        if (
+          ts.isStringLiteral(statement.name) ||
+          (statement.flags & ts.NodeFlags.GlobalAugmentation) !== 0
+        ) {
+          // An ambient module, a module augmentation or `declare global`
+          // changes what other files resolve to.
+          global = true;
+        }
+        let node: ts.ModuleDeclaration = statement;
+        let inner: readonly string[] = container;
+        for (;;) {
+          const name = ts.isIdentifier(node.name)
+            ? node.name.text
+            : node.name.getText(source);
+          const kind: SymbolKind = ts.isIdentifier(node.name)
+            ? 'namespace'
+            : 'module';
+          add(node, node.name, name, kind, inner, exported, null);
+          inner = [...inner, name];
+          const body = node.body;
+          if (body !== undefined && ts.isModuleDeclaration(body)) {
+            node = body;
+            continue;
+          }
+          if (body !== undefined && ts.isModuleBlock(body)) {
+            statements(body.statements, inner, false);
+          }
+          break;
+        }
+        if (top && !isModule) global = true;
+      } else if (ts.isVariableStatement(statement)) {
+        const flags = statement.declarationList.flags;
+        const scoped =
+          (flags &
+            (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using)) !==
+          0;
+        for (const declaration of statement.declarationList.declarations) {
+          const names: ts.Identifier[] = [];
+          bindingNames(declaration.name, names);
+          for (const id of names) {
+            const node = ts.isIdentifier(declaration.name)
+              ? declaration
+              : id.parent;
+            add(
+              node,
+              id,
+              id.text,
+              'variable',
+              container,
+              hasModifier(statement, ts.SyntaxKind.ExportKeyword) ||
+                (top && exportedNames.has(id.text)),
+              scoped ? 'impl' : null
+            );
+            if (top && !isModule) global = true;
+          }
+        }
+      } else if (
+        top &&
+        ts.isExpressionStatement(statement) &&
+        ts.isBinaryExpression(statement.expression) &&
+        statement.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      ) {
+        // CommonJS: `exports.x = …` and `module.exports.x = …`.
+        const left = statement.expression.left;
+        if (
+          ts.isPropertyAccessExpression(left) &&
+          isExportsObject(left.expression)
+        ) {
+          const right = statement.expression.right;
+          const kind: SymbolKind =
+            ts.isFunctionExpression(right) || ts.isArrowFunction(right)
+              ? 'function'
+              : ts.isClassExpression(right)
+                ? 'class'
+                : 'variable';
+          add(left, left.name, left.name.text, kind, container, true, 'impl');
+        }
+      }
+    }
+  };
+  statements(source.statements, [], true);
+  return { drafts, global };
+}
+
+function isExportsObject(node: ts.Expression): boolean {
+  if (ts.isIdentifier(node)) return node.text === 'exports';
+  return (
+    ts.isPropertyAccessExpression(node) &&
+    ts.isIdentifier(node.expression) &&
+    node.expression.text === 'module' &&
+    node.name.text === 'exports'
+  );
+}
+
+function importsOf(
+  source: ts.SourceFile,
+  span: (start: number, end: number) => Span
+): ImportDraft[] {
+  const out: ImportDraft[] = [];
+  const at = (literal: ts.Node): Span =>
+    span(literal.getStart(source), literal.end);
+  for (const ref of source.referencedFiles) {
+    out.push({
+      specifier: ref.fileName,
+      kind: 'reference',
+      span: span(ref.pos, ref.end),
+      typeOnly: true,
+    });
+  }
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isImportDeclaration(node) &&
+      ts.isStringLiteral(node.moduleSpecifier)
+    ) {
+      out.push({
+        specifier: node.moduleSpecifier.text,
+        kind: 'import',
+        span: at(node.moduleSpecifier),
+        typeOnly: node.importClause?.isTypeOnly === true,
+      });
+    } else if (
+      ts.isExportDeclaration(node) &&
+      node.moduleSpecifier !== undefined &&
+      ts.isStringLiteral(node.moduleSpecifier)
+    ) {
+      out.push({
+        specifier: node.moduleSpecifier.text,
+        kind: 'export',
+        span: at(node.moduleSpecifier),
+        typeOnly: node.isTypeOnly,
+      });
+    } else if (
+      ts.isImportEqualsDeclaration(node) &&
+      ts.isExternalModuleReference(node.moduleReference) &&
+      ts.isStringLiteral(node.moduleReference.expression)
+    ) {
+      out.push({
+        specifier: node.moduleReference.expression.text,
+        kind: 'require',
+        span: at(node.moduleReference.expression),
+        typeOnly: node.isTypeOnly,
+      });
+    } else if (
+      ts.isImportTypeNode(node) &&
+      ts.isLiteralTypeNode(node.argument) &&
+      ts.isStringLiteral(node.argument.literal)
+    ) {
+      out.push({
+        specifier: node.argument.literal.text,
+        kind: 'type',
+        span: at(node.argument.literal),
+        typeOnly: true,
+      });
+    } else if (ts.isCallExpression(node)) {
+      const [argument] = node.arguments;
+      const literal =
+        argument !== undefined && ts.isStringLiteralLike(argument)
+          ? argument
+          : null;
+      if (literal !== null && node.arguments.length === 1) {
+        if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+          out.push({
+            specifier: literal.text,
+            kind: 'dynamic',
+            span: at(literal),
+            typeOnly: false,
+          });
+        } else if (
+          ts.isIdentifier(node.expression) &&
+          node.expression.text === 'require'
+        ) {
+          out.push({
+            specifier: literal.text,
+            kind: 'require',
+            span: at(literal),
+            typeOnly: false,
+          });
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return out;
+}
+
+// --- Resolution ---------------------------------------------------------------
+
+// Every tracked declaration of the analyzable files, by its node, so a
+// symbol the checker returns can be mapped back to locators.
+class DeclarationIndex {
+  readonly byNode = new Map<ts.Node, { file: Parsed; index: number }>();
+
+  constructor(
+    parsed: ReadonlyMap<string, Parsed>,
+    analyzable: ReadonlySet<string>
+  ) {
+    for (const path of analyzable) {
+      const file = parsed.get(path) as Parsed;
+      file.drafts.forEach((draft, index) => {
+        this.byNode.set(draft.node, { file, index });
+      });
+    }
+  }
+}
+
+// The group key of a declaration: the key of the first locator, in sorted
+// order, among the declarations the checker merged with it.
+function groupOf(
+  draft: Draft,
+  checker: ts.TypeChecker,
+  index: DeclarationIndex
+): string {
+  // A nameless default export has no name to ask about; the binder's own
+  // symbol for the node stands in.
+  const symbol =
+    (draft.nameNode === null
+      ? undefined
+      : checker.getSymbolAtLocation(draft.nameNode)) ??
+    (draft.node as { symbol?: ts.Symbol }).symbol;
+  const keys = [locatorKey(draft.locator)];
+  for (const node of symbol?.declarations ?? []) {
+    const found = index.byNode.get(node);
+    if (found !== undefined) {
+      keys.push(locatorKey(found.file.drafts[found.index].locator));
+    }
+  }
+  return keys.sort()[0];
+}
+
+// The groups a checker symbol resolves to, following aliases.
+function groupsOf(
+  symbol: ts.Symbol | undefined,
+  checker: ts.TypeChecker,
+  groupFor: (node: ts.Node) => string | null
+): string[] {
+  if (symbol === undefined) return [];
+  let target = symbol;
+  if ((target.flags & ts.SymbolFlags.Alias) !== 0) {
+    target = checker.getAliasedSymbol(target);
+  }
+  const out = new Set<string>();
+  for (const node of target.declarations ?? []) {
+    const group = groupFor(node);
+    if (group !== null) out.add(group);
+  }
+  return [...out].sort();
+}
+
+// True when an alias symbol resolves to nothing the program holds.
+function unresolvedAlias(
+  symbol: ts.Symbol | undefined,
+  checker: ts.TypeChecker
+): boolean {
+  if (symbol === undefined || (symbol.flags & ts.SymbolFlags.Alias) === 0) {
+    return false;
+  }
+  const target = checker.getAliasedSymbol(symbol);
+  return (target.declarations ?? []).length === 0;
+}
+
+// The import declaration an alias symbol comes from: its module specifier
+// and the name it imports.
+function importOfAlias(
+  symbol: ts.Symbol
+): { specifier: string; name: string } | null {
+  for (const node of symbol.declarations ?? []) {
+    let name: string | null = null;
+    let at: ts.Node = node;
+    if (ts.isImportSpecifier(node)) {
+      name = (node.propertyName ?? node.name).text;
+    } else if (ts.isImportClause(node)) {
+      name = 'default';
+    } else if (ts.isNamespaceImport(node)) {
+      name = null;
+    } else {
+      continue;
+    }
+    while (!ts.isImportDeclaration(at) && at.parent !== undefined)
+      at = at.parent;
+    if (ts.isImportDeclaration(at) && ts.isStringLiteral(at.moduleSpecifier)) {
+      return name === null
+        ? null
+        : { specifier: at.moduleSpecifier.text, name };
+    }
+  }
+  return null;
+}
+
+// The name node a call-like expression calls, or null.
+function calleeName(node: ts.Node): ts.Node | null {
+  let expression: ts.Node | undefined;
+  if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+    expression = node.expression;
+  } else if (ts.isTaggedTemplateExpression(node)) {
+    expression = node.tag;
+  } else if (ts.isDecorator(node)) {
+    expression = ts.isCallExpression(node.expression)
+      ? node.expression.expression
+      : node.expression;
+  } else if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+    expression = node.tagName;
+  }
+  if (expression === undefined) return null;
+  while (ts.isParenthesizedExpression(expression))
+    expression = expression.expression;
+  if (ts.isIdentifier(expression) || ts.isPrivateIdentifier(expression)) {
+    return expression;
+  }
+  if (ts.isPropertyAccessExpression(expression)) return expression.name;
+  if (
+    ts.isElementAccessExpression(expression) &&
+    ts.isStringLiteralLike(expression.argumentExpression)
+  ) {
+    return expression.argumentExpression;
+  }
+  return null;
+}
+
+interface ResolveContext {
+  readonly checker: ts.TypeChecker;
+  readonly index: DeclarationIndex;
+  // This file's import targets, in the order of its import drafts.
+  readonly targets: readonly string[];
+  readonly analyzable: ReadonlySet<string>;
+  readonly paths: ReadonlySet<string>;
+}
+
+// The name a group's symbol is declared under: the name in its key.
+function groupName(group: string): string {
+  return (JSON.parse(group) as [string, string[], string, string])[2];
+}
+
+// References, calls, imports and ambiguities of one analyzable file.
+function resolveFile(file: Parsed, context: ResolveContext): Resolved {
+  const { checker, index } = context;
+  const { source, offsets } = file;
+  const span = (start: number, end: number): Span => ({
+    start: offsets.at(start),
+    end: offsets.at(end),
+    line: source.getLineAndCharacterOfPosition(start).line + 1,
+  });
+  const nodeSpan = (node: ts.Node): Span =>
+    span(node.getStart(source), node.end);
+
+  // Group keys, computed once per declaration node in this run.
+  const groupCache = new Map<ts.Node, string>();
+  const groupFor = (node: ts.Node): string | null => {
+    const found = index.byNode.get(node);
+    if (found === undefined) return null;
+    let group = groupCache.get(node);
+    if (group === undefined) {
+      group = groupOf(found.file.drafts[found.index], checker, index);
+      groupCache.set(node, group);
+    }
+    return group;
+  };
+  const groups = file.drafts.map((draft) => groupFor(draft.node) as string);
+  const ownGroups = [...new Set(groups)].sort();
+
+  const imports: Import[] = file.imports.map((draft, i) => {
+    const resolved = context.targets[i] ?? '';
+    return {
+      ...draft.span,
+      specifier: draft.specifier,
+      kind: draft.kind,
+      resolved: resolved === '' ? null : resolved,
+      external: resolved === '' && isExternal(draft.specifier),
+      typeOnly: draft.typeOnly,
+    };
+  });
+  const resolvedBySpecifier = new Map<string, string | null>();
+  for (const i of imports) resolvedBySpecifier.set(i.specifier, i.resolved);
+
+  const references: Reference[] = [];
+  const calls: Call[] = [];
+  const ambiguities: Ambiguity[] = [];
+  const byName: NamedSite[] = [];
+  const definitionNames = new Set<ts.Node>();
+  const skip = new Set<ts.Node>();
+  for (const draft of file.drafts) {
+    if (draft.nameNode !== null) definitionNames.add(draft.nameNode);
+    // `exports.x = …` declares x; nothing in its left side is a reference.
+    if (ts.isPropertyAccessExpression(draft.node)) skip.add(draft.node);
+  }
+  const calleeNodes = new Set<ts.Node>();
+
+  // The declared symbol a node sits in, null at the top level.
+  const enclosing = (node: ts.Node): string | null => {
+    for (let at = node.parent; at !== undefined; at = at.parent) {
+      const found = index.byNode.get(at);
+      if (found !== undefined && found.file === file) return groupFor(at);
+    }
+    return null;
+  };
+  let insideWith = 0;
+
+  // An import whose module did not give the program the name: an unanalyzed
+  // file, or a module the revision does not hold, such as a package.
+  const unresolvedImport = (
+    node: ts.Node,
+    origin: { specifier: string; name: string } | null
+  ): void => {
+    if (origin === null || origin.specifier.startsWith('node:')) return;
+    const target = resolvedBySpecifier.get(origin.specifier) ?? null;
+    if (target === null) {
+      byName.push({
+        ...nodeSpan(node),
+        reason: 'unresolved-import',
+        name: origin.name,
+      });
+    } else if (!context.analyzable.has(target) && context.paths.has(target)) {
+      ambiguities.push({
+        ...nodeSpan(node),
+        reason: 'unanalyzed-target',
+        name: origin.name,
+        candidates: [],
+      });
+    }
+    // An analyzable target without that export is a type error, not an
+    // unknown: the import names nothing.
+  };
+
+  const reference = (
+    node: ts.Node,
+    symbol: ts.Symbol | undefined,
+    via: Reference['via']
+  ): void => {
+    if (unresolvedAlias(symbol, checker)) {
+      // Reported once, where the import binds the name. Every use of the
+      // binding is bound to that one unknown.
+      if (via === 'import') {
+        unresolvedImport(node, importOfAlias(symbol as ts.Symbol));
+      }
+      return;
+    }
+    const found = groupsOf(symbol, checker, groupFor);
+    if (found.length === 0) return;
+    const text = nameText(node);
+    if (insideWith > 0) {
+      ambiguities.push({
+        ...nodeSpan(node),
+        reason: 'with',
+        name: text,
+        candidates: found,
+      });
+      return;
+    }
+    for (const group of found) {
+      references.push({
+        ...nodeSpan(node),
+        symbol: group,
+        via,
+        named: text === groupName(group),
+      });
+    }
+    if (calleeNodes.has(node)) {
+      const from = enclosing(node);
+      for (const group of found) {
+        calls.push({ ...nodeSpan(node), from, to: group });
+      }
+    }
+  };
+
+  // `ns.name` where `ns` imports a module the program does not hold.
+  const namespaceOrigin = (
+    node: ts.Node
+  ): { specifier: string; name: string } | null => {
+    const parent = node.parent;
+    if (
+      !ts.isPropertyAccessExpression(parent) ||
+      parent.name !== node ||
+      !ts.isIdentifier(parent.expression)
+    ) {
+      return null;
+    }
+    const receiver = checker.getSymbolAtLocation(parent.expression);
+    if (!unresolvedAlias(receiver, checker)) return null;
+    for (const declaration of receiver?.declarations ?? []) {
+      if (
+        ts.isNamespaceImport(declaration) &&
+        ts.isStringLiteral(declaration.parent.parent.moduleSpecifier)
+      ) {
+        return {
+          specifier: declaration.parent.parent.moduleSpecifier.text,
+          name: (node as ts.Identifier).text,
+        };
+      }
+    }
+    return null;
+  };
+
+  // A global the revision does not declare, such as `eval` or `require`:
+  // declared nowhere or only in the compiler's library.
+  const builtin = (expression: ts.Expression): boolean =>
+    (checker.getSymbolAtLocation(expression)?.declarations ?? []).every((d) =>
+      d.getSourceFile().fileName.startsWith(LIB)
+    );
+
+  const visit = (node: ts.Node): void => {
+    if (skip.has(node)) return;
+    const callee = calleeName(node);
+    if (callee !== null) calleeNodes.add(callee);
+
+    if (ts.isWithStatement(node)) {
+      visit(node.expression);
+      insideWith += 1;
+      visit(node.statement);
+      insideWith -= 1;
+      return;
+    }
+    if (ts.isImportSpecifier(node)) {
+      // `import { a as b }`: `a` names the export; `b` is a local name.
+      const target = node.propertyName ?? node.name;
+      reference(target, checker.getSymbolAtLocation(node.name), 'import');
+      return;
+    }
+    if (ts.isImportClause(node)) {
+      if (node.name !== undefined) {
+        reference(node.name, checker.getSymbolAtLocation(node.name), 'import');
+      }
+      if (node.namedBindings !== undefined) visit(node.namedBindings);
+      return;
+    }
+    if (ts.isNamespaceImport(node) || ts.isImportEqualsDeclaration(node)) {
+      return;
+    }
+    if (ts.isExportSpecifier(node)) {
+      const target = node.propertyName ?? node.name;
+      if (ts.isIdentifier(target)) {
+        reference(
+          target,
+          node.parent.parent.moduleSpecifier === undefined
+            ? checker.getExportSpecifierLocalTargetSymbol(node)
+            : checker.getSymbolAtLocation(target),
+          'export'
+        );
+      }
+      return;
+    }
+    if (ts.isShorthandPropertyAssignment(node)) {
+      reference(
+        node.name,
+        checker.getShorthandAssignmentValueSymbol(node),
+        'shorthand'
+      );
+      if (node.objectAssignmentInitializer !== undefined) {
+        visit(node.objectAssignmentInitializer);
+      }
+      return;
+    }
+    if (ts.isCallExpression(node)) {
+      const [argument] = node.arguments;
+      const computed =
+        argument !== undefined && !ts.isStringLiteralLike(argument);
+      if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+        if (computed) {
+          ambiguities.push({
+            ...nodeSpan(node),
+            reason: 'computed-import',
+            name: null,
+            candidates: [],
+          });
+        }
+      } else if (ts.isIdentifier(node.expression) && builtin(node.expression)) {
+        if (node.expression.text === 'require' && computed) {
+          ambiguities.push({
+            ...nodeSpan(node),
+            reason: 'computed-require',
+            name: null,
+            candidates: [],
+          });
+        } else if (node.expression.text === 'eval') {
+          ambiguities.push({
+            ...nodeSpan(node),
+            reason: 'eval',
+            name: null,
+            candidates: ownGroups,
+          });
+        }
+      }
+    }
+    if (
+      ts.isElementAccessExpression(node) &&
+      !ts.isStringLiteralLike(node.argumentExpression) &&
+      !ts.isNumericLiteral(node.argumentExpression)
+    ) {
+      const type = checker.getTypeAtLocation(node.expression);
+      const candidates =
+        (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0
+          ? []
+          : [
+              ...new Set(
+                type
+                  .getProperties()
+                  .flatMap((p) => groupsOf(p, checker, groupFor))
+              ),
+            ].sort();
+      ambiguities.push({
+        ...nodeSpan(node),
+        reason: 'computed-access',
+        name: null,
+        candidates,
+      });
+    }
+    if (
+      ts.isStringLiteralLike(node) &&
+      ts.isElementAccessExpression(node.parent) &&
+      node.parent.argumentExpression === node
+    ) {
+      reference(node, checker.getSymbolAtLocation(node), 'use');
+    }
+    if (
+      (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) &&
+      !definitionNames.has(node)
+    ) {
+      const symbol = checker.getSymbolAtLocation(node);
+      const parent = node.parent;
+      const member =
+        (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
+        (ts.isQualifiedName(parent) && parent.right === node) ||
+        (ts.isJsxAttribute(parent) && parent.name === node);
+      if (symbol !== undefined) {
+        reference(node, symbol, 'use');
+      } else if (insideWith > 0 && !member) {
+        // The checker leaves names inside `with` unresolved on purpose: the
+        // object may hold any of them.
+        ambiguities.push({
+          ...nodeSpan(node),
+          reason: 'with',
+          name: node.text,
+          candidates: ownGroups.filter((g) => groupName(g) === node.text),
+        });
+      } else {
+        const origin = namespaceOrigin(node);
+        if (origin !== null) {
+          unresolvedImport(node, origin);
+        } else if (member) {
+          byName.push({
+            ...nodeSpan(node),
+            reason: 'unresolved-member',
+            name: node.text,
+          });
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return { references, calls, imports, ambiguities, byName, groups };
+}
+
+// --- Assembly -----------------------------------------------------------------
+
+// The structure's files: every supported path, with name-based candidates
+// filled in from the declarations of this revision.
+function assemble(
+  files: ReadonlyMap<string, SourceInput>,
+  parsed: ReadonlyMap<string, Parsed>,
+  analyzable: ReadonlySet<string>,
+  resolved: ReadonlyMap<string, Resolved>,
+  rules: AnalysisRequest['rules']
+): Map<string, FileAnalysis> {
+  const members = new Map<string, Set<string>>();
+  const exportsByName = new Map<string, Set<string>>();
+  const declarations = new Map<string, Declaration[]>();
+  for (const path of analyzable) {
+    const file = parsed.get(path) as Parsed;
+    const { groups } = resolved.get(path) as Resolved;
+    // Locators that two declarations claim without merging.
+    const slots = new Map<string, number>();
+    for (const draft of file.drafts) {
+      if (draft.slot === null) continue;
+      const key = `${locatorKey(draft.locator)}\0${draft.slot}`;
+      slots.set(key, (slots.get(key) ?? 0) + 1);
+    }
+    const ambiguous = new Set<string>();
+    for (const [key, count] of slots) {
+      if (count > 1) ambiguous.add(key.split('\0')[0]);
+    }
+    const list = file.drafts.map((draft, i) => {
+      const group = groups[i];
+      const { locator } = draft;
+      if (MEMBER_KINDS.has(locator.kind)) {
+        const set = members.get(locator.name) ?? new Set<string>();
+        set.add(group);
+        members.set(locator.name, set);
+      }
+      if (draft.exported && locator.container.length === 0) {
+        const set = exportsByName.get(locator.name) ?? new Set<string>();
+        set.add(group);
+        exportsByName.set(locator.name, set);
+      }
+      return {
+        locator,
+        symbol: group,
+        name: draft.name,
+        whole: draft.whole,
+        exported: draft.exported,
+        ambiguous: ambiguous.has(locatorKey(locator)),
+      } satisfies Declaration;
+    });
+    declarations.set(path, list);
+  }
+  const out = new Map<string, FileAnalysis>();
+  for (const input of [...files.values()].sort((a, b) =>
+    a.path < b.path ? -1 : a.path > b.path ? 1 : 0
+  )) {
+    const { path, contentId } = input;
+    const generated =
+      rules.generated(path) || parsed.get(path)?.marker === true;
+    const base = {
+      path,
+      contentId,
+      generated,
+      references: [],
+      calls: [],
+      imports: [],
+      ambiguities: [],
+      declarations: [],
+    };
+    if (rules.excluded(path)) {
+      out.set(path, {
+        ...base,
+        status: 'excluded',
+        reason: null,
+        diagnostics: [],
+      });
+      continue;
+    }
+    if (input.text === null) {
+      out.set(path, {
+        ...base,
+        status: 'unanalyzed',
+        reason: input.unreadable ?? 'encoding',
+        diagnostics: [],
+      });
+      continue;
+    }
+    const file = parsed.get(path) as Parsed;
+    if (!analyzable.has(path)) {
+      out.set(path, {
+        ...base,
+        status: 'unanalyzed',
+        reason: 'syntax',
+        diagnostics: file.diagnostics,
+      });
+      continue;
+    }
+    const result = resolved.get(path) as Resolved;
+    const named: Ambiguity[] = result.byName.map((site) => ({
+      start: site.start,
+      end: site.end,
+      line: site.line,
+      reason: site.reason,
+      name: site.name,
+      candidates: [
+        ...((site.reason === 'unresolved-member' ? members : exportsByName).get(
+          site.name
+        ) ?? []),
+      ].sort(),
+    }));
+    out.set(path, {
+      ...base,
+      status: 'analyzed',
+      reason: null,
+      diagnostics: [],
+      declarations: declarations.get(path) ?? [],
+      references: result.references,
+      calls: result.calls,
+      imports: result.imports,
+      ambiguities: [
+        ...result.ambiguities,
+        // A name that matches no declaration here is not ours to report.
+        ...named.filter((a) => a.candidates.length > 0),
+      ].sort((a, b) => a.start - b.start),
+    });
+  }
+  return out;
+}

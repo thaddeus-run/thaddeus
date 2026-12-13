@@ -1,0 +1,628 @@
+import { address } from '@thaddeus.run/store';
+import { describe, expect, test } from 'bun:test';
+
+import { formatLocator, type Locator } from '../src/analysis';
+import { nextIdentity, type SymbolShape } from '../src/identity';
+import { type ModelEntry, SemanticModel } from '../src/model';
+import { TypeScriptAnalyzer } from '../src/typescript';
+
+// THA-36: the TypeScript and JavaScript analyzer, the incremental model and
+// the identity rules of the semantic authority design, sections 5 to 7.
+
+const analyzer = new TypeScriptAnalyzer();
+const blobs = new Map<string, Uint8Array>();
+
+function put(content: string | Uint8Array): string {
+  const bytes =
+    typeof content === 'string' ? new TextEncoder().encode(content) : content;
+  const id = address(bytes);
+  blobs.set(id, bytes);
+  return id;
+}
+
+function open(
+  files: Record<string, string | Uint8Array>,
+  head = 'base-head',
+  partition = 'tenant'
+): Promise<SemanticModel> {
+  return SemanticModel.open(
+    {
+      analyzer,
+      partition,
+      load: (_path, id, max) => {
+        const bytes = blobs.get(id) ?? null;
+        return Promise.resolve(
+          bytes !== null && bytes.length > max ? null : bytes
+        );
+      },
+      limits: { fileBytes: 64 * 1024 },
+    },
+    {
+      head,
+      files: Object.entries(files).map(([path, c]) => [path, put(c)] as const),
+    }
+  );
+}
+
+let entries = 0;
+function entry(
+  model: SemanticModel,
+  changes: Record<string, string | null>,
+  declared: ModelEntry['declared'] = []
+): ModelEntry {
+  entries += 1;
+  return {
+    seq: model.at.seq + 1,
+    id: `entry-${entries}`,
+    changes: Object.entries(changes).map(([path, text]) => ({
+      path,
+      after: text === null ? null : put(text),
+    })),
+    declared,
+  };
+}
+
+// `path#name` for each id-carrying symbol of a file.
+function ids(model: SemanticModel, path: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const s of model.symbolsIn(path)) {
+    if (s.id !== null) out[s.display] = s.id;
+  }
+  return out;
+}
+
+// Where references to a display name are, as `path:line`.
+function referencesTo(model: SemanticModel, display: string): string[] {
+  const symbol = [...model.identity.symbols.values()].find((s) =>
+    s.locators.some((l) => formatLocator(l) === display)
+  );
+  if (symbol === undefined) return [];
+  return model
+    .references(symbol.id)
+    .map((r) => `${r.path}:${r.line}${r.named ? '' : ' (alias)'}`)
+    .sort();
+}
+
+const AUTH = `export class AuthService {
+  refresh(): void {}
+  static make(): AuthService { return new AuthService(); }
+}
+export function refresh(): number;
+export function refresh(n?: number): number { return n ?? 1; }
+export interface Session { token: string }
+export interface Session { expires: number }
+export enum Mode { Fast, Safe }
+export namespace Keys { export const size = 32; }
+export default function () { return refresh(); }
+`;
+
+const USE = `import fallback, { refresh as renew, AuthService, Mode, Keys, type Session } from './auth';
+import * as auth from './auth.js';
+export { refresh } from './auth';
+
+export function login(s: AuthService, session: Session): number {
+  renew();
+  auth.refresh();
+  s.refresh();
+  AuthService.make().refresh();
+  const options = { renew };
+  return Keys.size + Mode.Safe + session.expires + fallback() + options.renew();
+}
+`;
+
+const PLAIN = `exports.rotate = function () { return 1; };
+const auth = require('./legacy');
+auth.rotate();
+`;
+
+describe('THA-36 TypeScript and JavaScript analyzer', () => {
+  test('resolves definitions, references, calls and imports across files, bound to the analyzer version', async () => {
+    const model = await open({
+      'src/auth.ts': AUTH,
+      'src/use.ts': USE,
+      'src/legacy.js': PLAIN.replace(
+        "require('./legacy')",
+        "require('./legacy.js')"
+      ),
+      'README.md': '# not code\n',
+    });
+    expect(model.analyzer.family).toBe('typescript');
+    expect(model.analyzer.version).toMatch(
+      /^typescript@5\.\d+\.\d+\+thaddeus\.\d+\+lib\.[0-9a-f]{12}$/
+    );
+    expect(model.at).toEqual({ seq: 0, entry: 'base-head' });
+
+    // Overloads and the two interface declarations merge into one symbol
+    // each; members, enum members and namespace members have locators.
+    const auth = ids(model, 'src/auth.ts');
+    expect(Object.keys(auth).sort()).toEqual([
+      'src/auth.ts#AuthService',
+      'src/auth.ts#AuthService.make',
+      'src/auth.ts#AuthService.refresh',
+      'src/auth.ts#Keys',
+      'src/auth.ts#Keys.size',
+      'src/auth.ts#Mode',
+      'src/auth.ts#Mode.Fast',
+      'src/auth.ts#Mode.Safe',
+      'src/auth.ts#Session',
+      'src/auth.ts#Session.expires',
+      'src/auth.ts#Session.token',
+      'src/auth.ts#default',
+      'src/auth.ts#refresh',
+    ]);
+    const sessions = model
+      .symbolsIn('src/auth.ts')
+      .filter((s) => s.display === 'src/auth.ts#Session');
+    expect(sessions).toHaveLength(2);
+    expect(sessions[0]?.id).toBe(sessions[1]?.id as string);
+
+    // Aliased, namespace, re-exported and shorthand uses resolve to the
+    // function; typed receivers and a return type resolve to the method.
+    expect(referencesTo(model, 'src/auth.ts#refresh')).toEqual([
+      'src/auth.ts:11',
+      'src/use.ts:1',
+      'src/use.ts:10 (alias)',
+      'src/use.ts:3',
+      'src/use.ts:6 (alias)',
+      'src/use.ts:7',
+    ]);
+    expect(referencesTo(model, 'src/auth.ts#AuthService.refresh')).toEqual([
+      'src/use.ts:8',
+      'src/use.ts:9',
+    ]);
+    expect(referencesTo(model, 'src/auth.ts#Session')).toEqual([
+      'src/use.ts:1',
+      'src/use.ts:5',
+    ]);
+    expect(referencesTo(model, 'src/legacy.js#rotate')).toEqual([
+      'src/legacy.js:3',
+    ]);
+
+    const use = model.structure.files.get('src/use.ts');
+    const display = (group: string | null): string =>
+      group === null
+        ? '(top level)'
+        : formatLocator({
+            path: (JSON.parse(group) as string[])[0],
+            container: (JSON.parse(group) as string[][])[1],
+            name: (JSON.parse(group) as string[])[2],
+            kind: 'function',
+          });
+    expect(
+      [
+        ...new Set(
+          use?.calls.map((c) => `${display(c.from)} -> ${display(c.to)}`)
+        ),
+      ].sort()
+    ).toEqual([
+      'src/use.ts#login -> src/auth.ts#AuthService.make',
+      'src/use.ts#login -> src/auth.ts#AuthService.refresh',
+      'src/use.ts#login -> src/auth.ts#default',
+      'src/use.ts#login -> src/auth.ts#refresh',
+    ]);
+    expect(
+      use?.imports.map((i) => [i.specifier, i.kind, i.resolved, i.external])
+    ).toEqual([
+      ['./auth', 'import', 'src/auth.ts', false],
+      ['./auth.js', 'import', 'src/auth.ts', false],
+      ['./auth', 'export', 'src/auth.ts', false],
+    ]);
+    expect(
+      model.structure.files.get('src/legacy.js')?.imports.map((i) => i.kind)
+    ).toEqual(['require']);
+    expect(model.coverage()).toMatchObject({
+      supported: 3,
+      analyzed: 3,
+      unsupported: 1,
+      unanalyzed: [],
+    });
+  });
+
+  test('reports ambiguous, generated, excluded and unparseable files instead of guessing', async () => {
+    // Fixture text is parsed, never run: `eval` and `with` here are code
+    // the analyzer must report as unresolvable.
+    const model = await open({
+      '.gitattributes':
+        'gen/** linguist-generated\nfixtures/** -thaddeus-analyze\n',
+      'src/box.ts': `export class Box { open(): void {} close(): void {} }
+export function poke(box: Box, key: 'open' | 'close', loose: any) {
+  box[key]();
+  loose.open();
+}
+`,
+      'src/dynamic.js': `const name = 'x';
+const mod = require(name);
+eval('poke()');
+with (mod) { poke(); }
+function poke() {}
+function twice() {}
+function twice() {}
+`,
+      'src/pkg.ts': `import { Box } from '@acme/box';\nexport const made = new Box();\n`,
+      'src/half.ts': 'export function half( {\n',
+      'src/typed.js': 'let n: number = 1;\n',
+      'src/latin1.ts': new Uint8Array([0x63, 0x6f, 0x6e, 0x73, 0x74, 0xe9]),
+      'src/huge.ts': `export const big = '${'x'.repeat(70 * 1024)}';\n`,
+      'gen/api.ts': '// generated\nexport const api = 1;\n',
+      'src/marked.ts': '// @generated by protoc\nexport const marked = 1;\n',
+      'fixtures/broken.ts': 'this is not ( code\n',
+    });
+    const coverage = model.coverage();
+    expect(
+      coverage.unanalyzed.map((u) => [
+        u.path,
+        u.reason,
+        u.diagnostics.length > 0,
+      ])
+    ).toEqual([
+      ['src/half.ts', 'syntax', true],
+      ['src/huge.ts', 'too-large', false],
+      ['src/latin1.ts', 'encoding', false],
+      ['src/typed.js', 'syntax', true],
+    ]);
+    // A diagnostic is a byte range in the stored file.
+    expect(coverage.unanalyzed[0]?.diagnostics[0]).toEqual({
+      start: 24,
+      end: 24,
+      line: 2,
+      message: "'}' expected.",
+    });
+    expect(coverage.excluded).toEqual(['fixtures/broken.ts']);
+    expect(coverage.generated).toEqual(['gen/api.ts', 'src/marked.ts']);
+    expect(coverage.ambiguousLocators).toEqual(['src/dynamic.js#twice']);
+    expect(ids(model, 'src/dynamic.js')).not.toHaveProperty(
+      'src/dynamic.js#twice'
+    );
+
+    const box = ids(model, 'src/box.ts')['src/box.ts#Box.open'];
+    const reasons = (path: string) =>
+      model.structure.files
+        .get(path)
+        ?.ambiguities.map((a) => [
+          a.reason,
+          a.name,
+          a.candidates.map((c) => model.idOf(c)),
+        ]);
+    const close = ids(model, 'src/box.ts')['src/box.ts#Box.close'];
+    expect(reasons('src/box.ts')).toEqual([
+      ['computed-access', null, [close, box]],
+      ['unresolved-member', 'open', [box]],
+    ]);
+    expect(reasons('src/dynamic.js')?.map(([reason]) => reason)).toEqual([
+      'computed-require',
+      'eval',
+      'with',
+    ]);
+    // An import the revision cannot resolve is reported once, where it binds.
+    expect(reasons('src/pkg.ts')).toEqual([
+      [
+        'unresolved-import',
+        'Box',
+        [ids(model, 'src/box.ts')['src/box.ts#Box']],
+      ],
+    ]);
+    expect(
+      model
+        .symbolsIn('src/box.ts')
+        .find((s) => s.display === 'src/box.ts#Box.open')
+    ).toMatchObject({ ambiguities: 2, references: 0 });
+  });
+
+  test('updates incrementally across files and answers what a run from nothing answers', async () => {
+    const files: Record<string, string> = {
+      'src/a.ts':
+        'export function a() { return 1; }\nexport function keep() {}\n',
+      'src/b.ts':
+        "import { a } from './a';\nexport function b() { return a(); }\n",
+      'src/c.ts':
+        "import { b } from './b';\nexport function c() { return b(); }\n",
+      'src/lone.ts': 'export function lone() {}\n',
+    };
+    const model = await open(files);
+    const step = async (changes: Record<string, string | null>) => {
+      const update = await model.apply(entry(model, changes));
+      for (const [path, text] of Object.entries(changes)) {
+        if (text === null) delete files[path];
+        else files[path] = text;
+      }
+      return update.work;
+    };
+    // A body edit re-resolves the file and everything that imports it,
+    // directly or not, and nothing else.
+    expect(
+      await step({
+        'src/a.ts':
+          'export function a() { return 2; }\nexport function keep() {}\n',
+      })
+    ).toEqual({
+      parsed: ['src/a.ts'],
+      resolved: ['src/a.ts', 'src/b.ts', 'src/c.ts'],
+      reused: 1,
+    });
+    // A hand rename across files: b's reference follows the new export.
+    expect(
+      await step({
+        'src/a.ts':
+          'export function z() { return 2; }\nexport function keep() {}\n',
+        'src/b.ts':
+          "import { z } from './a';\nexport function b() { return z(); }\n",
+      })
+    ).toMatchObject({
+      resolved: ['src/a.ts', 'src/b.ts', 'src/c.ts'],
+      reused: 1,
+    });
+    expect(referencesTo(model, 'src/a.ts#z')).toEqual([
+      'src/b.ts:1',
+      'src/b.ts:2',
+    ]);
+    // A new file that an existing import starts to resolve to.
+    expect(
+      await step({
+        'src/lone.ts':
+          "import { b } from './b';\nexport function lone() { b(); }\n",
+      })
+    ).toMatchObject({ resolved: ['src/lone.ts'], reused: 3 });
+    expect(await step({ 'src/b.ts': null })).toMatchObject({
+      resolved: ['src/c.ts', 'src/lone.ts'],
+    });
+    expect(
+      await step({ 'src/b.ts': files['src/c.ts']?.replace(/c/g, 'b') ?? '' })
+    ).toMatchObject({ parsed: ['src/b.ts'] });
+
+    // The same files analyzed from nothing give the same structure.
+    const fresh = await open(files, 'other', 'other-partition');
+    const strip = (m: SemanticModel) =>
+      [...m.structure.files.values()].map(({ contentId: _c, ...rest }) => rest);
+    expect(strip(model)).toEqual(strip(fresh));
+  });
+});
+
+describe('THA-36 stable symbol identity', () => {
+  test('keeps ids across edits, ends and starts them on a hand rename, holds them through a half-typed save, and rebuilds the same', async () => {
+    const base = {
+      'src/auth.ts':
+        'export function refresh() {}\nexport function login() { refresh(); }\n',
+    };
+    const author = await open(base);
+    const born = ids(author, 'src/auth.ts');
+    const journal: ModelEntry[] = [];
+    const commit = async (
+      changes: Record<string, string | null>,
+      declared?: ModelEntry['declared']
+    ) => {
+      const next = entry(author, changes, declared);
+      journal.push(next);
+      return (await author.apply(next)).change;
+    };
+
+    await commit({
+      'src/auth.ts':
+        'export function refresh() { return 1; }\nexport function login() { refresh(); }\n',
+    });
+    expect(ids(author, 'src/auth.ts')).toEqual(born);
+
+    // A hand rename is no declared rename: one identity ends, one starts.
+    const renamed = await commit({
+      'src/auth.ts':
+        'export function rotate() { return 1; }\nexport function login() { rotate(); }\n',
+    });
+    expect(renamed.ended.map((e) => [e.id, e.reason])).toEqual([
+      [born['src/auth.ts#refresh'], 'removed'],
+    ]);
+    expect(renamed.born.map((b) => formatLocator(b.locator))).toEqual([
+      'src/auth.ts#rotate',
+    ]);
+    const rotate = ids(author, 'src/auth.ts')['src/auth.ts#rotate'];
+
+    // A half-typed autosave keeps every id, flagged unverified.
+    const half = await commit({
+      'src/auth.ts':
+        'export function rotate() { return 1; }\nexport function login() { rot\n',
+    });
+    expect(half).toMatchObject({ born: [], ended: [] });
+    expect(
+      author.symbolsIn('src/auth.ts').map((s) => [s.display, s.unverified])
+    ).toEqual([
+      ['src/auth.ts#rotate', true],
+      ['src/auth.ts#login', true],
+    ]);
+    await commit({
+      'src/auth.ts':
+        'export function rotate() { return 1; }\nexport function login() { rotate(); }\nexport function extra() {}\n',
+    });
+    expect(ids(author, 'src/auth.ts')).toMatchObject({
+      'src/auth.ts#rotate': rotate,
+      'src/auth.ts#login': born['src/auth.ts#login'],
+    });
+
+    // A rebuild from the same base and journal, as after a restart, and a
+    // second reader: the same ids at the same position.
+    const rebuilt = await open(base);
+    for (const next of journal) await rebuilt.apply(next);
+    expect(rebuilt.at).toEqual(author.at);
+    expect(ids(rebuilt, 'src/auth.ts')).toEqual(ids(author, 'src/auth.ts'));
+
+    // Another workspace on the same base shares the base's ids, but the same
+    // declaration written in its own journal is another symbol.
+    const other = await open(base);
+    expect(ids(other, 'src/auth.ts')).toEqual(born);
+    await other.apply({
+      ...journal[2],
+      id: 'another-workspace-entry',
+      seq: 1,
+    } as ModelEntry);
+    expect(ids(other, 'src/auth.ts')['src/auth.ts#rotate']).not.toBe(rotate);
+  });
+
+  test('mixed file and structured edits in one entry keep declared identity, including across files', async () => {
+    const model = await open({
+      'src/auth.ts': `export class Auth {\n  refresh(): void {}\n}\nexport function refresh() {}\n`,
+      'src/use.ts': "import { refresh } from './auth';\nrefresh();\n",
+    });
+    const before = {
+      ...ids(model, 'src/auth.ts'),
+      ...ids(model, 'src/use.ts'),
+    };
+    const at = (
+      path: string,
+      container: string[],
+      name: string,
+      kind: Locator['kind']
+    ): Locator => ({
+      path,
+      container,
+      name,
+      kind,
+    });
+
+    // One transaction: a file write that calls `refresh`, then a declared
+    // rename of `refresh` that also rewrote that new file, a rename of the
+    // class that carries its member, a file move, and a function born in the
+    // first step and renamed in a later one.
+    const change = (
+      await model.apply(
+        entry(
+          model,
+          {
+            'src/auth.ts': `export class Session {\n  refresh(): void {}\n}\nexport function refreshToken() {}\n`,
+            'src/use.ts': null,
+            'src/login.ts':
+              "import { refreshToken } from './auth';\nrefreshToken();\n",
+            'src/new.ts':
+              "import { refreshToken } from './auth';\nexport function signIn() { refreshToken(); }\n",
+          },
+          [
+            {
+              kind: 'rename',
+              symbol: before['src/auth.ts#refresh'],
+              from: at('src/auth.ts', [], 'refresh', 'function'),
+              to: at('src/auth.ts', [], 'refreshToken', 'function'),
+            },
+            {
+              kind: 'rename',
+              symbol: before['src/auth.ts#Auth'],
+              from: at('src/auth.ts', [], 'Auth', 'class'),
+              to: at('src/auth.ts', [], 'Session', 'class'),
+            },
+            { kind: 'move', from: 'src/use.ts', to: 'src/login.ts' },
+            {
+              kind: 'rename',
+              symbol: { born: at('src/new.ts', [], 'login', 'function') },
+              from: at('src/new.ts', [], 'login', 'function'),
+              to: at('src/new.ts', [], 'signIn', 'function'),
+            },
+          ]
+        )
+      )
+    ).change;
+    const after = { ...ids(model, 'src/auth.ts'), ...ids(model, 'src/new.ts') };
+    expect(after['src/auth.ts#refreshToken']).toBe(
+      before['src/auth.ts#refresh']
+    );
+    expect(after['src/auth.ts#Session']).toBe(before['src/auth.ts#Auth']);
+    expect(after['src/auth.ts#Session.refresh']).toBe(
+      before['src/auth.ts#Auth.refresh']
+    );
+    expect(change.ended).toEqual([]);
+    expect(change.born.map((b) => formatLocator(b.locator))).toEqual([
+      'src/new.ts#login',
+    ]);
+    // The new files' references resolve to the declared identity.
+    expect(referencesTo(model, 'src/auth.ts#refreshToken')).toEqual([
+      'src/login.ts:1',
+      'src/login.ts:2',
+      'src/new.ts:1',
+      'src/new.ts:2',
+    ]);
+  });
+
+  test('identity rules: declared swaps, splits, merges, ambiguous locators and file moves', () => {
+    const l = (name: string, path: string): Locator => ({
+      path,
+      container: [],
+      name,
+      kind: 'interface',
+    });
+    const key = (name: string, path: string) =>
+      JSON.stringify([path, [], name, 'interface']);
+    const shape = (...locators: Locator[]): SymbolShape => ({
+      locators,
+      ambiguous: false,
+      unverified: false,
+    });
+    const shapes = [
+      shape(l('A', 'a.ts')),
+      shape(l('B', 'a.ts')),
+      shape(l('M', 'm.ts'), l('M', 'n.ts')),
+      shape(l('X', 'x.ts')),
+      shape(l('Y', 'x.ts')),
+      shape(l('C', 'c.ts')),
+    ];
+    const start = nextIdentity(
+      { at: { seq: -1, entry: '' }, symbols: new Map(), byLocator: new Map() },
+      shapes,
+      [],
+      { seq: 0, entry: 'base' }
+    ).map;
+    const id = (name: string, path: string) =>
+      start.byLocator.get(key(name, path)) as string;
+
+    // Swapping two names is two declared renames and keeps both ids.
+    const swap = nextIdentity(
+      start,
+      shapes,
+      [
+        {
+          kind: 'rename',
+          symbol: id('A', 'a.ts'),
+          from: l('A', 'a.ts'),
+          to: l('B', 'a.ts'),
+        },
+        {
+          kind: 'rename',
+          symbol: id('B', 'a.ts'),
+          from: l('B', 'a.ts'),
+          to: l('A', 'a.ts'),
+        },
+      ],
+      { seq: 1, entry: 'swap' }
+    );
+    expect(swap.map.byLocator.get(key('B', 'a.ts'))).toBe(id('A', 'a.ts'));
+    expect(swap.map.byLocator.get(key('A', 'a.ts'))).toBe(id('B', 'a.ts'));
+    expect(swap.change.ended).toEqual([]);
+
+    // M splits, X and Y merge, C's locator turns ambiguous, and a move
+    // carries both of a.ts's symbols.
+    const rest = nextIdentity(
+      swap.map,
+      [
+        shape(l('M', 'm.ts')),
+        shape(l('M', 'n.ts')),
+        shape(l('X', 'x.ts'), l('Y', 'x.ts')),
+        { locators: [l('C', 'c.ts')], ambiguous: true, unverified: false },
+        shape(l('A', 'moved.ts')),
+        shape(l('B', 'moved.ts')),
+      ],
+      [{ kind: 'move', from: 'a.ts', to: 'moved.ts' }],
+      { seq: 2, entry: 'rest' }
+    );
+    expect(
+      Object.fromEntries(rest.change.ended.map((e) => [e.id, e.reason]))
+    ).toEqual({
+      [id('M', 'm.ts')]: 'split',
+      [id('X', 'x.ts')]: 'merged',
+      [id('Y', 'x.ts')]: 'merged',
+      [id('C', 'c.ts')]: 'ambiguous',
+    });
+    expect(rest.map.byLocator.get(key('B', 'moved.ts'))).toBe(id('A', 'a.ts'));
+    expect(rest.map.byLocator.get(key('A', 'moved.ts'))).toBe(id('B', 'a.ts'));
+    expect(rest.map.byLocator.has(key('C', 'c.ts'))).toBe(false);
+    // Each part of the split and the merged symbol are new, born at this
+    // entry, never under an id that ended.
+    expect(
+      rest.change.born.map((b) => formatLocator(b.locator)).sort()
+    ).toEqual(['m.ts#M', 'n.ts#M', 'x.ts#X']);
+    const before = new Set(start.symbols.keys());
+    expect(rest.change.born.every((b) => !before.has(b.id))).toBe(true);
+  });
+});

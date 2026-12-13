@@ -289,6 +289,16 @@ each reads a workspace's membership and journal forward before it decides.
 and no path or content. It is for a host that has itself decided the caller may
 see them all, and the HTTP handler never calls it.
 
+`Workspaces.graph` answers a workspace's symbol graph (THA-36): definitions,
+references, calls and imports with stable symbol ids, bound to the journal
+entry, content revision and analyzer version it describes, with its coverage and
+how far it is behind the head. Pass an `analyzer`, such as `TypeScriptAnalyzer`
+from `@thaddeus.run/graph/typescript`, or a function that loads one; without it
+`graph` answers `unavailable`. The service brings one model per workspace
+forward from the journal, at most `graphEntries` entries a call, and rebuilds it
+after a restart with the same ids. Only a caller who may read every file gets
+it. It is a host method like `overview`, not an HTTP or MCP call yet.
+
 A host with its own transport calls `callWorkspace`. Every call carries the
 `digest` its caller signed, which the transport works out again from what it
 received, as `requestDigest` does for an HTTP request. It must cover the call,

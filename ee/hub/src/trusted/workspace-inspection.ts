@@ -9,6 +9,7 @@ import {
   type ChangesResult,
   type CheckpointsResult,
   entryId,
+  type GraphResult,
   type JournalEntry,
   journalKey,
   type PageCursor,
@@ -50,6 +51,11 @@ export interface WorkspaceInspection {
   } | null;
   readonly baseMoved: boolean;
   readonly file: WorkspaceFile | null;
+  // The workspace's symbol graph and how fresh it is (THA-36), or how many
+  // files keep a reader whose share leaves some out from seeing it.
+  readonly graph:
+    | GraphResult
+    | { readonly state: 'partial'; readonly hidden: number };
 }
 
 // A workspace status pins the last durable transaction. Only return the
@@ -197,6 +203,22 @@ export async function inspectWorkspace(
       'Workspace changed during inspection.'
     );
   }
+  // The graph describes its own position, so it may trail the head read
+  // above; the inspector shows both.
+  const graph = await workspaces
+    .graph(auth, id, path === null ? {} : { path })
+    .catch((error: unknown) => {
+      const hidden = (error as { details?: { hidden?: unknown } }).details
+        ?.hidden;
+      if (
+        error instanceof WorkspaceError &&
+        error.code === 'scope_denied' &&
+        typeof hidden === 'number'
+      ) {
+        return { state: 'partial' as const, hidden };
+      }
+      throw error;
+    });
   return {
     workspace,
     pending: saving(),
@@ -204,6 +226,7 @@ export async function inspectWorkspace(
     changes,
     checkpoints,
     file,
+    graph,
     baseMoved: next !== null,
     landing: landed
       ? {

@@ -7,6 +7,12 @@ import {
   type ServiceHeadRecord,
 } from '@thaddeus.run/authority';
 import {
+  type Analyzer,
+  ModelLimitError,
+  type ModelLimits,
+  SemanticModel,
+} from '@thaddeus.run/graph';
+import {
   contentKey,
   factsKey,
   fileFacts,
@@ -26,6 +32,14 @@ import {
 } from '@thaddeus.run/store';
 
 import { WorkspaceError } from './errors';
+import {
+  type GraphInput,
+  graphOf,
+  type GraphPosition,
+  type GraphResult,
+  type GraphState,
+  type GraphUpdate,
+} from './graph';
 import {
   APPEND_TRIES,
   CALL_BYTES,
@@ -47,6 +61,7 @@ import {
   type CheckpointsInput,
   type CheckpointsResult,
   type CreateInput,
+  exactPath,
   type FileContent,
   type FileEntry,
   type FilesInput,
@@ -163,6 +178,33 @@ export interface WorkspacesOptions {
   // before it ends, PAGE_INSPECT when left out. A page for a caller who may
   // read few of the paths is short and names a next one.
   readonly pageInspect?: number;
+  /**
+   * The language analyzer `graph` builds symbol graphs with, such as
+   * `TypeScriptAnalyzer` from `@thaddeus.run/graph/typescript`, or a
+   * function that loads it on the first `graph` call, so a host that never
+   * asks for a graph never loads a compiler. Without one, `graph` answers
+   * `unavailable`.
+   */
+  readonly analyzer?: Analyzer | (() => Promise<Analyzer>);
+  // Bounds on what `graph` reads for one workspace (see ModelLimits).
+  readonly graphLimits?: Partial<ModelLimits>;
+  // How many workspaces keep a symbol graph in memory.
+  readonly cachedGraphs?: number;
+  // The most journal entries one `graph` call applies before it answers.
+  readonly graphEntries?: number;
+}
+
+// One workspace's symbol graph as a process holds it. `stopped` says why
+// the model could not go on past its position, and at which head that was
+// found, so a workspace over the analyzer's bounds is not read again until
+// it changes.
+interface GraphSlot {
+  model: SemanticModel | null;
+  stopped: {
+    readonly state: Extract<GraphState, 'unavailable' | 'failed'>;
+    readonly reason: string;
+    readonly head: number;
+  } | null;
 }
 
 /** What a call that stores something takes besides its input. */
@@ -412,6 +454,12 @@ export class Workspaces {
   readonly #states = new Map<string, State>();
   readonly #bases = new Map<string, Promise<BaseTree>>();
   readonly #locks = new Map<string, Promise<void>>();
+  readonly #analyzerSource: WorkspacesOptions['analyzer'];
+  #analyzer: Promise<Analyzer> | undefined;
+  readonly #graphLimits: Partial<ModelLimits>;
+  readonly #maxGraphs: number;
+  readonly #graphEntries: number;
+  readonly #graphs = new Map<string, GraphSlot>();
 
   constructor(options: WorkspacesOptions) {
     if (typeof options.backend.putIfAbsent !== 'function') {
@@ -427,6 +475,10 @@ export class Workspaces {
     this.#maxBases = Math.max(1, options.cachedBases ?? 4);
     this.#maxStates = Math.max(1, options.cachedWorkspaces ?? 1024);
     this.#inspect = Math.max(1, options.pageInspect ?? PAGE_INSPECT);
+    this.#analyzerSource = options.analyzer;
+    this.#graphLimits = options.graphLimits ?? {};
+    this.#maxGraphs = Math.max(1, options.cachedGraphs ?? 8);
+    this.#graphEntries = Math.max(1, options.graphEntries ?? 256);
   }
 
   /**
@@ -1041,6 +1093,271 @@ export class Workspaces {
    * next page starts. The text is matched as it stands; binary files are
    * skipped.
    */
+  /**
+   * The workspace's symbol graph (THA-36): definitions, references, calls
+   * and imports with stable symbol ids, bound to the journal entry, content
+   * revision and analyzer version it describes, and to its coverage.
+   *
+   * The service keeps one model per workspace and brings it forward from
+   * the journal, entry by entry, re-analyzing only what each entry can
+   * affect. One call applies at most `graphEntries` entries and answers
+   * `behind` when more remain. A process that starts cold rebuilds the
+   * model from the base and the journal and computes the same ids.
+   *
+   * The graph is built from every file, so it is answered only to a caller
+   * who may read every file the workspace holds; anyone else is refused
+   * with `scope_denied` and the number of files it cannot read.
+   */
+  async graph(
+    authorization: Authorization,
+    id: string,
+    input: GraphInput = {}
+  ): Promise<GraphResult> {
+    const path =
+      input.path === undefined ? null : exactPath('path', input.path);
+    const at = await this.#enter(authorization, 'read');
+    const state = await this.#open(at, id);
+    await this.#sync(state, true);
+    this.#access(authorization, state);
+    const none = (graphState: GraphState, reason: string): GraphResult => ({
+      workspace: id,
+      state: graphState,
+      reason,
+      head: { seq: state.seq, entry: state.head },
+      at: null,
+      analyzer: null,
+      coverage: null,
+      counts: null,
+      update: null,
+      identity: [],
+      file: null,
+    });
+    const source = this.#analyzerSource;
+    if (source === undefined) {
+      return none('unavailable', 'this service runs no analyzer');
+    }
+    const base = await this.#base(state.meta);
+    const access = this.#access(authorization, state);
+    let hidden = 0;
+    for (const file of this.#walk(state, base, {})) {
+      if (!access.allows(file.path)) hidden += 1;
+    }
+    if (hidden > 0) {
+      throw new WorkspaceError(
+        'scope_denied',
+        `the symbol graph is built from every file of the workspace, and ${hidden} ${hidden === 1 ? 'is' : 'are'} outside the paths you may read`,
+        { hidden }
+      );
+    }
+    if (this.#analyzer === undefined) {
+      const loading =
+        typeof source === 'function' ? source() : Promise.resolve(source);
+      this.#analyzer = loading;
+      // A loader that failed is tried again by the next call.
+      loading.catch(() => {
+        if (this.#analyzer === loading) this.#analyzer = undefined;
+      });
+    }
+    let analyzer: Analyzer;
+    try {
+      analyzer = await this.#analyzer;
+    } catch (error) {
+      return none(
+        'failed',
+        `the analyzer did not load: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+    const key = stateKey(at, id);
+    return this.#locked(`graph\n${key}`, () =>
+      this.#graphStep(authorization, at, state, base, analyzer, path, access)
+    );
+  }
+
+  // Brings one workspace's model forward, within the per-call bound, and
+  // answers from it.
+  async #graphStep(
+    authorization: Authorization,
+    at: Served,
+    state: State,
+    base: BaseTree,
+    analyzer: Analyzer,
+    path: string | null,
+    access: Access
+  ): Promise<GraphResult> {
+    const started = performance.now();
+    const key = stateKey(at, state.meta.id);
+    const slot = this.#graphs.get(key) ?? { model: null, stopped: null };
+    this.#graphs.delete(key);
+    this.#graphs.set(key, slot);
+    for (const oldest of this.#graphs.keys()) {
+      if (this.#graphs.size <= this.#maxGraphs) break;
+      if (oldest !== key) this.#graphs.delete(oldest);
+    }
+    const update = {
+      entries: 0,
+      rebuilt: false,
+      parsed: 0,
+      resolved: 0,
+      reused: 0,
+    };
+    const count = (work: {
+      parsed: readonly string[];
+      resolved: readonly string[];
+      reused: number;
+    }) => {
+      update.parsed += work.parsed.length;
+      update.resolved += work.resolved.length;
+      update.reused += work.reused;
+    };
+    // A file over the bound is refused by its stored size, before it is
+    // opened; the model reports it as too large.
+    const load = async (file: string, contentId: string, max: number) => {
+      try {
+        return await this.#openFile(
+          authorization,
+          at.tenant,
+          at.repo,
+          file,
+          contentId,
+          max
+        );
+      } catch (error) {
+        if (error instanceof WorkspaceError && error.code === 'too_large') {
+          return null;
+        }
+        throw error;
+      }
+    };
+    const target = state.seq;
+    const blocked =
+      slot.stopped !== null &&
+      slot.stopped.state === 'unavailable' &&
+      slot.stopped.head === target;
+    if (!blocked) {
+      slot.stopped = null;
+      try {
+        if (slot.model === null) {
+          slot.model = await SemanticModel.open(
+            {
+              analyzer,
+              partition: at.tenant,
+              load,
+              limits: this.#graphLimits,
+            },
+            { head: state.meta.base.head, files: base.ids }
+          );
+          update.rebuilt = true;
+          count(slot.model.work);
+        }
+        const model = slot.model;
+        while (model.at.seq < target && update.entries < this.#graphEntries) {
+          const seq = model.at.seq + 1;
+          const entry = await this.#graphEntry(
+            state,
+            seq,
+            seq === 1 ? null : model.at.entry,
+            model.files
+          );
+          const { work } = await model.apply({
+            seq,
+            id: entry.id,
+            changes: entry.changes,
+          });
+          update.entries += 1;
+          count(work);
+        }
+      } catch (error) {
+        if (error instanceof ModelLimitError) {
+          slot.stopped = {
+            state: 'unavailable',
+            reason: error.message,
+            head: target,
+          };
+        } else if (
+          error instanceof WorkspaceError ||
+          error instanceof AuthorityError
+        ) {
+          // Storage and authority faults are the caller's to see and retry.
+          throw error;
+        } else {
+          slot.stopped = {
+            state: 'failed',
+            reason: `the analyzer failed: ${error instanceof Error ? error.message : String(error)}`,
+            head: target,
+          };
+        }
+      }
+    }
+    const head: GraphPosition = { seq: state.seq, entry: state.head };
+    const done: GraphUpdate = {
+      ...update,
+      ms: Math.round(performance.now() - started),
+    };
+    const model = slot.model;
+    if (model === null) {
+      return {
+        workspace: state.meta.id,
+        state: slot.stopped?.state ?? 'unavailable',
+        reason: slot.stopped?.reason ?? null,
+        head,
+        at: null,
+        analyzer: analyzer.version,
+        coverage: null,
+        counts: null,
+        update: done,
+        identity: [],
+        file: null,
+      };
+    }
+    return graphOf(model, {
+      workspace: state.meta.id,
+      state:
+        slot.stopped?.state ??
+        (model.at.seq === state.seq ? 'ready' : 'behind'),
+      reason: slot.stopped?.reason ?? null,
+      head,
+      revision: revisionId(
+        [...model.files].map(([file, contentId]) => ({ path: file, contentId }))
+      ),
+      update: done,
+      path,
+      allows: (file) => access.allows(file),
+    });
+  }
+
+  // One journal entry, read for the graph, checked to be the entry its place
+  // calls for and to change files from what the graph holds before it.
+  async #graphEntry(
+    state: State,
+    seq: number,
+    previous: string | null,
+    files: ReadonlyMap<string, string>
+  ): Promise<JournalEntry> {
+    const { tenant, repo, id } = state.meta;
+    const entry = await this.#read<JournalEntry>(
+      journalKey(tenant, repo, id, seq)
+    );
+    const valid = (() => {
+      if (entry === undefined) return false;
+      const { v, id: entryHash, ...body } = entry;
+      return (
+        v === 1 &&
+        entry.workspace === id &&
+        entry.seq === seq &&
+        entry.previous === previous &&
+        entryId({ v, ...body }) === entryHash &&
+        entry.changes.every((c) => (files.get(c.path) ?? null) === c.before)
+      );
+    })();
+    if (!valid || entry === undefined) {
+      throw new WorkspaceError(
+        'invalid_record',
+        `the record stored as journal entry ${seq} is not that entry`
+      );
+    }
+    return entry;
+  }
+
   async query(
     authorization: Authorization,
     id: string,

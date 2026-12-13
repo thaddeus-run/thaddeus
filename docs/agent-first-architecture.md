@@ -219,7 +219,10 @@ on 2026-10-18 in
 [ADR 0005](adr/0005-content-journal-is-the-semantic-authority.md). The
 [semantic authority design](specs/2026-10-18-thaddeus-semantic-authority-design.md)
 holds the rules, the comparison with a graph-authoritative model and the
-observed baseline. None of it is implemented yet.
+observed baseline. THA-36 implements the TypeScript and JavaScript analyzer, the
+revision-bound graph and the identity rules
+([design note](superpowers/specs/2026-12-13-tha-36-incremental-semantic-model-design.md)).
+Transactions with structured edits are not implemented yet.
 
 - Immutable file content plus a change journal per workspace is the source of
   truth.
@@ -234,7 +237,8 @@ observed baseline. None of it is implemented yet.
 - A symbol keeps its identity only through renames and moves that an edit
   declares.
 - A stale or partial graph cannot authorize a structured edit.
-- TypeScript and JavaScript are the proposed first language family, pending
+- TypeScript and JavaScript are the first language family, analyzed by the
+  TypeScript compiler since
   [THA-36](https://linear.app/thaddeus-run/issue/THA-36).
 
 The

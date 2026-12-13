@@ -14,7 +14,8 @@ that intent produced and the resulting content. An interrupted rename can then
 no longer leave the text and the rename record in different places, which the
 shipped CLI does today. A symbol keeps its identity only through renames and
 moves that an edit declares, and a structured edit runs only against a graph
-built for the exact state it commits on. TypeScript and JavaScript are the
-proposed first language family, which nothing implements yet. The
+built for the exact state it commits on. TypeScript and JavaScript are the first
+language family; THA-36 implements the analyzer and the identity rules, and
+transactions with structured edits are not implemented yet. The
 [design](../specs/2026-10-18-thaddeus-semantic-authority-design.md) holds the
 rules, the comparison and the observed baseline.

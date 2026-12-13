@@ -344,8 +344,19 @@ Checkpoints show their save, proposal and landing.
 Choose **Since base** or **Last save**, then a file. The inspector shows the two
 content IDs and a patch for UTF-8 text up to 512 KiB combined. For Rust it
 computes a heuristic function outline from those same versions. Names can
-collide and renames change the projected ID. The trusted service has no indexed
-symbol graph or structured-edit intent to show yet.
+collide and renames change the projected ID.
+
+On local stages the inspector also shows the workspace's symbol graph for
+TypeScript and JavaScript (THA-36): which save it describes against the newest
+save, the analyzer version, which files did not analyze and why, generated and
+excluded files, ambiguous code, what the last refresh analyzed, recent identity
+changes, and the selected file's symbols with their stable ids. The tenant
+object builds it from the journal, so its ids survive a restart and are the same
+for every reader. Only a web key that may read every file of the workspace sees
+it; a narrower share sees how many files it leaves out. A graph reads at most
+300 supported files and 4 MiB. `moonx hub:deploy` builds without the analyzer
+(`__HUB_ANALYZER__` in `vite.config.ts`), so a deployed hub shows no graph. No
+structured-edit intent is recorded yet (THA-145).
 
 The original admin endpoint, `GET /api/workspaces/:org/:repo`, answers an
 organization's admins every workspace of a repository as JSON: its id and name,
