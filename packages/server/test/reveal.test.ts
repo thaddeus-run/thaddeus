@@ -2,6 +2,7 @@ import { Identity, ready } from '@thaddeus.run/identity';
 import { MemoryBackend } from '@thaddeus.run/persist';
 import {
   AccessDenied,
+  encodeRecord,
   encrypt,
   issueCapability,
   MemoryStore,
@@ -62,12 +63,13 @@ async function seedLanded(
 }
 
 describe('timed reveal', () => {
-  test('owner schedules reveal, hides it until due, and releases it durably across restart', async () => {
+  test('owner schedules reveal, hides it until due, and releases it durably across restart, opening only the repository that holds it', async () => {
     let clock = before;
     const owner = Identity.create();
     const backend = new MemoryBackend();
     const srv = createServer({ backend, now: () => clock });
     const local = await seedLanded(srv, 'r', owner, clock);
+    await seedLanded(srv, 'idle', Identity.create(), clock);
 
     await expectRejects(
       local.store.get(local.ref, Identity.create(), clock),
@@ -134,10 +136,22 @@ describe('timed reveal', () => {
     ).toBe(false);
     expect(await srv.revealDue()).toBe(0);
 
+    // A restarted server opens no repository until a reveal is due, and then
+    // only the repository that holds it: the scan never loads 'idle'.
+    const opened: string[] = [];
+    const restarted = createServer({
+      backend,
+      now: () => clock,
+      onRepoCache: (event) => {
+        if (event.action === 'open') opened.push(event.repo);
+      },
+    });
+    expect(await restarted.revealDue()).toBe(0);
+    expect(opened).toEqual([]);
     clock = at;
-    const restarted = createServer({ backend, now: () => clock });
     expect(await restarted.revealDue()).toBe(1);
     expect(await restarted.revealDue()).toBe(0);
+    expect(opened).toEqual(['r']);
 
     const afterPull = decodeBundle(
       (await (await get(restarted, '/repos/r/pull?view=main')).json()) as Bundle
@@ -439,6 +453,57 @@ describe('timed reveal', () => {
     expect(dec(await clone.get(local2.ref, owner))).toBe(
       'export const launch = true;'
     );
+  });
+
+  test('a reveal that was stored but never acknowledged still fires', async () => {
+    // An interrupted quota commit: the server stopped after writing its quota
+    // journal and before applying it, so the reveal exists only there.
+    let clock = before;
+    const owner = Identity.create();
+    const backend = new MemoryBackend();
+    const srv = createServer({ backend, now: () => clock });
+    const local = await seedLanded(srv, 'r', owner, clock);
+    const cap = await local.store.scheduleReveal(local.ref, at, owner);
+    await backend.put(
+      'quota/v1/journal',
+      encodeRecord({
+        changes: [
+          [`repo/r/pending/${local.ref.plaintext_id}`, encodeRecord([cap])],
+        ],
+      })
+    );
+    clock = at;
+    expect(await createServer({ backend, now: () => clock }).revealDue()).toBe(
+      1
+    );
+
+    // A write that stored the reveal and then reported a failure.
+    class StoredThenFailed extends MemoryBackend {
+      armed = false;
+      override async put(key: string, bytes: Uint8Array): Promise<void> {
+        await super.put(key, bytes);
+        if (this.armed && key.startsWith('repo/s/pending/')) {
+          this.armed = false;
+          throw new Error('injected ambiguous write');
+        }
+      }
+    }
+    clock = before;
+    const flaky = new StoredThenFailed();
+    const server = createServer({ backend: flaky, now: () => clock });
+    const second = await seedLanded(server, 's', owner, clock);
+    const secondCap = await second.store.scheduleReveal(second.ref, at, owner);
+    flaky.armed = true;
+    const failed = await post(
+      server,
+      '/repos/s/reveals',
+      { capability: encodeCapability(secondCap), object: second.objectId },
+      owner,
+      { now: clock }
+    );
+    expect(failed.status).toBe(400);
+    clock = at;
+    expect(await server.revealDue()).toBe(1);
   });
 
   test('one failing repo does not starve later scheduled reveals', async () => {

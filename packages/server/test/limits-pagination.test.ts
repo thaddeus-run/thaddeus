@@ -17,11 +17,20 @@ import {
   DEFAULT_PAGE_SIZE,
   DEFAULT_PAGINATION_CURSOR_CAPACITY,
   DEFAULT_PAGINATION_CURSOR_TTL_MS,
+  DEFAULT_REPO_CACHE_BYTES,
   resolveLimits,
 } from '../src/limits';
 import { CursorRegistry, type PageSource } from '../src/pagination';
 import { createServer, type Server } from '../src/server';
-import { createRepo, enc, expectRejects, get, post } from './helpers';
+import {
+  commitLocal,
+  createRepo,
+  enc,
+  expectRejects,
+  get,
+  landBody,
+  post,
+} from './helpers';
 
 beforeAll(ready);
 
@@ -37,6 +46,7 @@ describe('THA-9 limits and pagination', () => {
       maxPageResponseBytes: DEFAULT_MAX_PAGE_RESPONSE_BYTES,
       paginationCursorCapacity: DEFAULT_PAGINATION_CURSOR_CAPACITY,
       paginationCursorTtlMs: DEFAULT_PAGINATION_CURSOR_TTL_MS,
+      repoCacheBytes: DEFAULT_REPO_CACHE_BYTES,
     });
     for (const prop of Object.keys(resolveLimits({}))) {
       for (const bad of ['1', null]) {
@@ -119,7 +129,7 @@ describe('THA-9 limits and pagination', () => {
     await srv.close();
   });
 
-  test('enforces cursor capacity 429, concurrency single-winner, TTL cleanup, and shutdown race', async () => {
+  test('enforces cursor capacity 429, concurrency single-winner, TTL cleanup, shutdown race, and resource release', async () => {
     const owner = Identity.create();
     const srv = createServer({
       backend: new MemoryBackend(),
@@ -192,6 +202,129 @@ describe('THA-9 limits and pagination', () => {
     });
     expect(registry.activeCount).toBe(0);
     expect(closeCalls).toBe(1);
+
+    // Releasing a resource closes its cursors' sources at once, not at
+    // expiry, and their next page fails instead of reading a closed source.
+    const owned = new CursorRegistry({
+      defaultPageSize: 1,
+      maxPageSize: 1,
+      maxPageResponseBytes: 1_024,
+      cursorCapacity: 2,
+      cursorTtlMs: 60_000,
+    });
+    const closed: string[] = [];
+    const ownedPage = (resource: string, cursor?: string) =>
+      owned.page({
+        request: { limit: 1, ...(cursor === undefined ? {} : { cursor }) },
+        binding: resource,
+        resource,
+        revisionNow: () => 0,
+        createSource: () =>
+          Promise.resolve<PageSource<string>>({
+            read: () => Promise.resolve({ items: ['item'], done: false }),
+            close: () => {
+              closed.push(resource);
+              return Promise.resolve();
+            },
+          }),
+        render: (items, nextCursor) => ({ items, nextCursor }),
+      });
+    await ownedPage('kept');
+    const freed = await ownedPage('freed');
+    expect([...owned.heldResources()].sort()).toEqual(['freed', 'kept']);
+    await owned.release('freed');
+    expect(closed).toEqual(['freed']);
+    expect([...owned.heldResources()]).toEqual(['kept']);
+    expect(
+      await expectRejects(ownedPage('freed', freed.nextCursor!))
+    ).toMatchObject({ code: 'pagination_snapshot_changed' });
+
+    // A revision that changes while a cursor is being stored (here, while the
+    // registry closes another cursor that expired during the read) refuses
+    // the cursor, so a release in that gap cannot leave it alive.
+    let revision = 0;
+    let liveCloses = 0;
+    const until = Date.now() + 60;
+    const racing = new CursorRegistry({
+      defaultPageSize: 1,
+      maxPageSize: 1,
+      maxPageResponseBytes: 1_024,
+      cursorCapacity: 2,
+      cursorTtlMs: 50,
+    });
+    await racing.page({
+      request: { limit: 1 },
+      binding: 'expiring',
+      revisionNow: () => 0,
+      createSource: () =>
+        Promise.resolve<PageSource<string>>({
+          read: () => Promise.resolve({ items: ['item'], done: false }),
+          close: () => {
+            revision += 2;
+            return Promise.resolve();
+          },
+        }),
+      render: (items, nextCursor) => ({ items, nextCursor }),
+    });
+    expect(
+      await expectRejects(
+        racing.page({
+          request: { limit: 1 },
+          binding: 'live',
+          resource: 'live',
+          revisionNow: () => revision,
+          createSource: () =>
+            Promise.resolve<PageSource<string>>({
+              // Block the event loop past the other cursor's expiry, so the
+              // registry finds it expired only while storing this cursor.
+              read: () => {
+                while (Date.now() < until);
+                return Promise.resolve({ items: ['item'], done: false });
+              },
+              close: () => {
+                liveCloses += 1;
+                return Promise.resolve();
+              },
+            }),
+          render: (items, nextCursor) => ({ items, nextCursor }),
+        })
+      )
+    ).toMatchObject({ code: 'pagination_snapshot_changed' });
+    expect(liveCloses).toBe(1);
+    expect(racing.heldResources().size).toBe(0);
+
+    // A page being built counts as held: a first page before it has a
+    // cursor, and a continuation after its cursor was taken.
+    let finishRead: (() => void) | undefined;
+    const gatedPage = (cursor?: string) => {
+      finishRead = undefined;
+      return owned.page({
+        request: { limit: 1, ...(cursor === undefined ? {} : { cursor }) },
+        binding: 'gated',
+        resource: 'gated',
+        revisionNow: () => 0,
+        createSource: () =>
+          Promise.resolve<PageSource<string>>({
+            read: () =>
+              new Promise((resolve) => {
+                finishRead = () => resolve({ items: ['item'], done: false });
+              }),
+            close: () => Promise.resolve(),
+          }),
+        render: (items, nextCursor) => ({ items, nextCursor }),
+      });
+    };
+    const building = gatedPage();
+    while (finishRead === undefined) await Bun.sleep(1);
+    expect(owned.heldResources().has('gated')).toBe(true);
+    finishRead();
+    const gated = await building;
+    const continuing = gatedPage(gated.nextCursor!);
+    while (finishRead === undefined) await Bun.sleep(1);
+    expect(owned.heldResources().has('gated')).toBe(true);
+    finishRead();
+    await continuing;
+    await Promise.all([owned.close(), racing.close()]);
   });
 
   test('response byte cap is inclusive and an irreducible item returns 422', async () => {
@@ -321,6 +454,82 @@ describe('THA-9 limits and pagination', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  test('the repository cache evicts the least recently used repository past its byte budget, and an evicted repository reopens intact', async () => {
+    const backend = new MemoryBackend();
+    const owner = Identity.create();
+    const seed = createServer({ backend });
+    for (const name of ['a', 'b', 'c']) {
+      const local = await commitLocal(owner, 'f.txt', { content: name });
+      await createRepo(seed, name, owner);
+      await post(seed, `/repos/${name}/push`, local.bundle, owner);
+      await post(
+        seed,
+        `/repos/${name}/land`,
+        await landBody(seed.fetch, name, local.heads, owner),
+        owner
+      );
+    }
+    const pull = async (srv: Server, name: string): Promise<string> =>
+      (await get(srv, `/repos/${name}/pull?view=main`)).text();
+
+    // The three repositories are the same size; budget for two of them.
+    let oneRepo = 0;
+    const measure = createServer({
+      backend,
+      onRepoCache: (event) => (oneRepo = event.estimatedBytes),
+    });
+    const pulledB = await pull(measure, 'b');
+    expect(oneRepo).toBeGreaterThan(0);
+
+    const events: string[] = [];
+    const srv = createServer({
+      backend,
+      repoCacheBytes: 2 * oneRepo + Math.floor(oneRepo / 2),
+      onRepoCache: (event) => {
+        events.push(`${event.action} ${event.repo}`);
+        expect(event.cachedBytes).toBeLessThanOrEqual(3 * oneRepo);
+      },
+    });
+    for (const name of ['a', 'b', 'a', 'c']) await pull(srv, name);
+    // Reading 'a' again made 'b' the least recently used.
+    expect(events).toEqual(['open a', 'open b', 'open c', 'evict b']);
+    expect(await pull(srv, 'b')).toBe(pulledB);
+    expect(events.slice(4)).toEqual(['open b', 'evict a']);
+
+    // Repositories that live cursors read are evicted last.
+    const firstPage = async (server: Server, name: string): Promise<string> => {
+      const body = (await (
+        await get(server, `/repos/${name}/pull?view=main&limit=1`)
+      ).json()) as { nextCursor: string | null };
+      expect(body.nextCursor).not.toBeNull();
+      return body.nextCursor!;
+    };
+    const nextPage = (server: Server, name: string, cursor: string) =>
+      get(server, `/repos/${name}/pull?view=main&limit=1&cursor=${cursor}`);
+    const evicted: string[] = [];
+    const held = createServer({
+      backend,
+      repoCacheBytes: 2 * oneRepo + Math.floor(oneRepo / 2),
+      onRepoCache: (event) => {
+        if (event.action === 'evict') evicted.push(event.repo);
+      },
+    });
+    const cursorA = await firstPage(held, 'a');
+    await pull(held, 'b');
+    await pull(held, 'c');
+    // 'a' is the least recently used, but a live cursor reads it.
+    expect(evicted).toEqual(['b']);
+    expect((await nextPage(held, 'a', cursorA)).status).toBe(200);
+
+    // The byte budget never evicts a repository a live cursor reads, so a
+    // multi-page pull of a repository larger than the budget can finish. The
+    // count bound still evicts it (see the quotas test on bounded caches).
+    const strict = createServer({ backend, repoCacheBytes: 1 });
+    const cursor = await firstPage(strict, 'a');
+    await pull(strict, 'b');
+    expect((await nextPage(strict, 'a', cursor)).status).toBe(200);
   });
 
   test('reputation storage failures are not mislabeled as invalid DIDs', async () => {

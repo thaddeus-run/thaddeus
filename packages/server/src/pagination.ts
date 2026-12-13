@@ -52,16 +52,22 @@ export class PaginationError extends Error {
 
 interface CursorSession {
   readonly binding: string;
+  readonly resource?: string;
   readonly revision: number;
   readonly revisionNow: () => number;
   readonly source: BufferedPageSource<unknown>;
   expiresAt: number;
   timer?: ReturnType<typeof setTimeout>;
+  // Set by release(): the source is closed and the next page must fail.
+  released?: boolean;
 }
 
 interface PageInput<T> {
   readonly request: PageRequest;
   readonly binding: string;
+  // What the pages read, such as a repository name, so its owner can find and
+  // release the cursors that keep it in memory.
+  readonly resource?: string;
   readonly revisionNow: () => number;
   readonly createSource: () => Promise<PageSource<T>>;
   readonly render: (items: readonly T[], nextCursor: string | null) => unknown;
@@ -113,6 +119,10 @@ export function parsePagination(
 export class CursorRegistry {
   readonly #config: PaginationConfig;
   readonly #sessions = new Map<string, CursorSession>();
+  // Pages being built, per resource. A continuation's session leaves
+  // #sessions when its cursor is taken, and a first page has none yet, so
+  // these count as held until page() returns.
+  readonly #inFlight = new Map<string, number>();
   #closed = false;
 
   constructor(config: PaginationConfig) {
@@ -124,6 +134,19 @@ export class CursorRegistry {
   }
 
   async page<T>(input: PageInput<T>): Promise<PageResult> {
+    const { resource } = input;
+    if (resource === undefined) return this.#page(input);
+    this.#inFlight.set(resource, (this.#inFlight.get(resource) ?? 0) + 1);
+    try {
+      return await this.#page(input);
+    } finally {
+      const left = (this.#inFlight.get(resource) ?? 1) - 1;
+      if (left > 0) this.#inFlight.set(resource, left);
+      else this.#inFlight.delete(resource);
+    }
+  }
+
+  async #page<T>(input: PageInput<T>): Promise<PageResult> {
     if (this.#closed) {
       throw new PaginationError('pagination_cursor_invalid');
     }
@@ -139,6 +162,10 @@ export class CursorRegistry {
       if (session === undefined || session.binding !== input.binding) {
         if (session !== undefined) await session.source.close();
         throw new PaginationError('pagination_cursor_invalid');
+      }
+      // Its owner released what it read; release() already closed the source.
+      if (session.released === true) {
+        throw new PaginationError('pagination_snapshot_changed');
       }
       capturedRevision = session.revision;
       source = session.source as BufferedPageSource<T>;
@@ -191,6 +218,7 @@ export class CursorRegistry {
       }
       const nextCursor = await this.#store({
         binding: input.binding,
+        resource: input.resource,
         revision: capturedRevision,
         revisionNow: input.revisionNow,
         source: source as BufferedPageSource<unknown>,
@@ -204,6 +232,32 @@ export class CursorRegistry {
       await source.close();
       throw error;
     }
+  }
+
+  /** The resources that live, unreleased cursors or pages being built read. */
+  heldResources(): Set<string> {
+    const held = new Set<string>(this.#inFlight.keys());
+    for (const session of this.#sessions.values()) {
+      if (session.resource !== undefined && session.released !== true) {
+        held.add(session.resource);
+      }
+    }
+    return held;
+  }
+
+  /**
+   * Closes the source of every live cursor that reads this resource, so the
+   * memory it holds is freed now, and keeps each cursor so its next page fails
+   * with pagination_snapshot_changed rather than reading a closed source.
+   */
+  async release(resource: string): Promise<void> {
+    const closing: Promise<void>[] = [];
+    for (const session of this.#sessions.values()) {
+      if (session.resource !== resource || session.released === true) continue;
+      session.released = true;
+      closing.push(session.source.close());
+    }
+    await Promise.all(closing);
   }
 
   /** Idempotently invalidates every outstanding cursor and releases resources. */
@@ -235,6 +289,13 @@ export class CursorRegistry {
 
   async #store(session: CursorSession): Promise<string> {
     await this.#cleanupExpired();
+    // The snapshot may have changed while cleanup ran, and its owner may have
+    // released this resource before the cursor was registered for release()
+    // to find. Refuse the cursor rather than keep the old snapshot alive.
+    if (session.revisionNow() !== session.revision) {
+      await session.source.close();
+      throw new PaginationError('pagination_snapshot_changed');
+    }
     if (this.#closed) {
       await session.source.close();
       throw new PaginationError('pagination_cursor_invalid');

@@ -226,6 +226,7 @@ describe('startServer and CLI serve options', () => {
       ['--replay-nonce-capacity', String(MAX_REPLAY_NONCE_CAPACITY + 1)],
       ['--request-skew-ms', String(REQUEST_SKEW_MS + 1)],
       ['--attestation-rate-limit', String(MAX_ATTESTATION_RATE_LIMIT + 1)],
+      ['--repo-cache-bytes', '0'],
     ]) {
       const res = await cli([flag, bad]);
       expect(res.code).toBe(2);

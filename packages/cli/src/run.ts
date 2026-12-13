@@ -65,6 +65,7 @@ import {
   DEFAULT_PAGINATION_CURSOR_TTL_MS,
   DEFAULT_QUOTAS,
   DEFAULT_REPLAY_NONCE_CAPACITY,
+  DEFAULT_REPO_CACHE_BYTES,
   guardNode,
   MAX_ATTESTATION_RATE_LIMIT,
   MAX_PAGE_SIZE,
@@ -128,7 +129,7 @@ import {
   openStore,
   type S3Flags,
 } from './s3-store';
-import { type RunningServer, startServer } from './serve';
+import { formatRepoCacheEvent, type RunningServer, startServer } from './serve';
 import { runTriage, systemTriageDeps } from './triage';
 import { channelOf, runUpdate, type UpdateResult } from './update';
 import { VERSION } from './version';
@@ -4058,6 +4059,7 @@ async function dispatch(
             'max-page-response-bytes': { type: 'string' },
             'pagination-cursor-capacity': { type: 'string' },
             'pagination-cursor-ttl-ms': { type: 'string' },
+            'repo-cache-bytes': { type: 'string' },
             'max-repositories': { type: 'string' },
             'max-objects': { type: 'string' },
             'max-object-bytes': { type: 'string' },
@@ -4118,6 +4120,7 @@ async function dispatch(
           maxPageResponseBytes: DEFAULT_MAX_PAGE_RESPONSE_BYTES,
           paginationCursorCapacity: DEFAULT_PAGINATION_CURSOR_CAPACITY,
           paginationCursorTtlMs: DEFAULT_PAGINATION_CURSOR_TTL_MS,
+          repoCacheBytes: DEFAULT_REPO_CACHE_BYTES,
         };
         const limitFlags = [
           ['max-reputation-archive-bytes', 'maxReputationArchiveBytes'],
@@ -4128,6 +4131,7 @@ async function dispatch(
           ['max-page-response-bytes', 'maxPageResponseBytes'],
           ['pagination-cursor-capacity', 'paginationCursorCapacity'],
           ['pagination-cursor-ttl-ms', 'paginationCursorTtlMs'],
+          ['repo-cache-bytes', 'repoCacheBytes'],
         ] as const;
         for (const [flag, property] of limitFlags) {
           const raw = values[flag];
@@ -4352,6 +4356,8 @@ async function dispatch(
             replayNonceCapacity,
             requestSkewMs,
             trustedReputationHosts,
+            // With --json, out() is stderr, so stdout keeps its one line.
+            onRepoCache: (event) => out(formatRepoCacheEvent(event)),
           });
         } catch (error) {
           // A port in use, say: give the store back before reporting it.
@@ -4388,7 +4394,7 @@ async function dispatch(
             s3Backend === undefined
               ? `data: ${dataDir}`
               : `store: ${s3Backend.location}`
-          }, max body: ${maxRequestBodyBytes} bytes, archive: ${configuredLimits.maxReputationArchiveBytes} bytes/${configuredLimits.maxReputationContributions} contributions, field: ${configuredLimits.maxFieldBytes} bytes, pages: ${configuredLimits.defaultPageSize}/${configuredLimits.maxPageSize} items and ${configuredLimits.maxPageResponseBytes} bytes, cursors: ${configuredLimits.paginationCursorCapacity}/${configuredLimits.paginationCursorTtlMs} ms, replay nonces: ${replayNonceCapacity}, request skew: ${requestSkewMs} ms${
+          }, max body: ${maxRequestBodyBytes} bytes, archive: ${configuredLimits.maxReputationArchiveBytes} bytes/${configuredLimits.maxReputationContributions} contributions, field: ${configuredLimits.maxFieldBytes} bytes, pages: ${configuredLimits.defaultPageSize}/${configuredLimits.maxPageSize} items and ${configuredLimits.maxPageResponseBytes} bytes, cursors: ${configuredLimits.paginationCursorCapacity}/${configuredLimits.paginationCursorTtlMs} ms, replay nonces: ${replayNonceCapacity}, request skew: ${requestSkewMs} ms, repo cache: ${configuredLimits.repoCacheBytes} bytes${
             attester !== undefined
               ? `, attesting as ${attester.did} via AWS KMS`
               : host !== undefined

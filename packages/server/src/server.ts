@@ -284,6 +284,26 @@ export interface ServerConfig extends LimitConfig {
   replayCacheCapacity?: number;
   // Accepted signed timestamp skew. The protocol ceiling is five minutes.
   requestSkewMs?: number;
+  // Called when a repository is opened into memory or evicted from the
+  // repository cache, so an operator can see what the server holds.
+  onRepoCache?: (event: RepoCacheEvent) => void;
+}
+
+/**
+ * One repository entering or leaving the in-memory repository cache. Sizes are
+ * estimates: ciphertext bytes plus a fixed overhead per object.
+ */
+export interface RepoCacheEvent {
+  readonly action: 'open' | 'evict';
+  readonly repo: string;
+  readonly objects: number;
+  readonly estimatedBytes: number;
+  // How long opening took (open only).
+  readonly openMs?: number;
+  // The cache after this change.
+  readonly cachedRepos: number;
+  readonly cachedBytes: number;
+  readonly budgetBytes: number;
 }
 
 export interface Server {
@@ -460,6 +480,37 @@ function replacesPendingReveal(
   );
 }
 
+// Most repositories that may keep hot state (open store, registry, logs) at
+// once, whatever their size. The byte budget usually binds first.
+const MAX_CACHED_REPOS = 128;
+// Memory one open object costs beyond its ciphertext. See estimatedRepoBytes.
+const ESTIMATED_OBJECT_OVERHEAD_BYTES = 8 * 1024;
+
+/**
+ * Earliest not_before in one stored pending/ record, or undefined when the
+ * record holds none that can become due. A record that fails to decode is
+ * skipped, as MemoryStore.open skips it.
+ */
+function earliestPendingReveal(
+  bytes: Uint8Array | undefined
+): number | undefined {
+  if (bytes === undefined) return undefined;
+  let capabilities: unknown;
+  try {
+    capabilities = decodeRecord(bytes);
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(capabilities)) return undefined;
+  let next: number | undefined;
+  for (const capability of capabilities as Partial<Capability>[]) {
+    if (typeof capability?.not_before !== 'string') continue;
+    const at = Date.parse(capability.not_before);
+    if (!Number.isNaN(at) && (next === undefined || at < next)) next = at;
+  }
+  return next;
+}
+
 /**
  * Creates a Bun-compatible handler over a durable platform. It verifies and
  * serves ciphertext; timed reveals are the explicit store-honest exception to
@@ -618,7 +669,19 @@ export function createServer(config: ServerConfig): Server {
     config.backend,
     configuredAttestationRateLimit
   );
+  // Open repositories, least recently used first. An open repository holds
+  // every object's ciphertext in memory, so trimRepoCache bounds the cache by
+  // estimated bytes as well as by count.
   const repoCache = new Map<string, Repo>();
+  // Each repository's next pending reveal time (epoch ms). revealDue opens
+  // only repositories whose time has come, instead of loading every repository
+  // on every tick. One scan of the small pending/ records fills it the first
+  // time revealDue runs; after that it is refreshed from the open repository
+  // whenever that repository's lock is released or it is opened. Only this
+  // process writes pending reveals (one server per store), so no write is
+  // missed.
+  const revealSchedule = new Map<string, number>();
+  let revealScheduleLoad: Promise<void> | undefined;
   // Per-repo promise chain: each mutation awaits the previous, so a land's
   // read-heads -> re-point can't interleave with a concurrent push.
   const locks = new Map<string, Promise<unknown>>();
@@ -1002,6 +1065,9 @@ export function createServer(config: ServerConfig): Server {
   async function getRepo(name: string): Promise<Repo | undefined> {
     const cached = repoCache.get(name);
     if (cached !== undefined) {
+      // Move it to the most recently used end so trimRepoCache evicts it last.
+      repoCache.delete(name);
+      repoCache.set(name, cached);
       return cached;
     }
     const meta = await readMeta(name);
@@ -1013,6 +1079,7 @@ export function createServer(config: ServerConfig): Server {
     return quotaMutation(name, meta.owner, false, async () => {
       const loaded = repoCache.get(name);
       if (loaded !== undefined) return loaded;
+      const openStarted = performance.now();
       const repo = await platform.openDurable(name, config.backend);
       if (
         repo.headRecords.owner !== undefined &&
@@ -1032,13 +1099,108 @@ export function createServer(config: ServerConfig): Server {
       }
       await recoverLandEffects(name, repo, await registryFor(name));
       repoCache.set(name, repo);
+      // Opening may have finished a recall that carries pending reveals.
+      refreshRevealSchedule(name);
+      // Report the open before trimming, so each eviction it causes follows.
+      config.onRepoCache?.({
+        action: 'open',
+        repo: name,
+        objects: repo.store.footprint().objects,
+        estimatedBytes: estimatedRepoBytes(repo),
+        openMs: Math.round(performance.now() - openStarted),
+        cachedRepos: repoCache.size,
+        cachedBytes: cachedRepoBytes(),
+        budgetBytes: limits.repoCacheBytes,
+      });
       trimRepoCache(name);
       return repo;
     });
   }
 
+  // Estimated memory one open repository holds: its ciphertext plus a fixed
+  // cost per object for the object record, its map entries and the op that
+  // names it. Measured on 2026-12-13, a repository of 5,000 small files held
+  // about 54 MB of RSS for 10 MB of ciphertext, roughly 9 KB per object, so
+  // counting ciphertext alone would undercount small files several times.
+  function estimatedRepoBytes(repo: Repo): number {
+    const { objects, ciphertextBytes } = repo.store.footprint();
+    return ciphertextBytes + objects * ESTIMATED_OBJECT_OVERHEAD_BYTES;
+  }
+
+  function cachedRepoBytes(): number {
+    let total = 0;
+    for (const repo of repoCache.values()) total += estimatedRepoBytes(repo);
+    return total;
+  }
+
+  /** Re-reads one open repository's next reveal time into revealSchedule. */
+  function refreshRevealSchedule(name: string): void {
+    const repo = repoCache.get(name);
+    // A closed repository keeps the time recorded while it was open: only an
+    // open repository can change its pending reveals.
+    if (repo === undefined) return;
+    const next = repo.store.nextRevealAt();
+    if (next === undefined) revealSchedule.delete(name);
+    else revealSchedule.set(name, next);
+  }
+
+  /**
+   * Fills revealSchedule from the pending/ records of every repository,
+   * without opening any repository or reading any object. A repository with a
+   * recall journal is due at once, because opening it finishes the recall and
+   * may add pending reveals.
+   */
+  async function loadRevealSchedule(): Promise<void> {
+    const found = new Map<string, number>();
+    const repos = new Set<string>();
+    const earliest = (name: string, at: number): void => {
+      const known = found.get(name);
+      if (known === undefined || at < known) found.set(name, at);
+    };
+    const scan = await config.backend.openScan('repo/');
+    try {
+      while (true) {
+        const page = await scan.read(1_024);
+        for (const key of page.keys) {
+          if (key.endsWith('/meta/repo')) {
+            repos.add(key.slice('repo/'.length, -'/meta/repo'.length));
+            continue;
+          }
+          // Records are repo/<name>/<kind>/<id>, and a name may contain '/'.
+          const parent = key.slice('repo/'.length, key.lastIndexOf('/'));
+          if (parent.endsWith('/recall')) {
+            earliest(parent.slice(0, -'/recall'.length), 0);
+          } else if (parent.endsWith('/pending')) {
+            const at = earliestPendingReveal(await config.backend.get(key));
+            if (at !== undefined) {
+              earliest(parent.slice(0, -'/pending'.length), at);
+            }
+          }
+        }
+        if (page.done) break;
+      }
+    } finally {
+      await scan.close();
+    }
+    // A repository opened while the scan ran already recorded its own time.
+    // Taking the earlier time is safe: a stale early time only opens the
+    // repository once, and the refresh after that corrects it.
+    for (const [name, at] of found) {
+      if (!repos.has(name)) continue;
+      const known = revealSchedule.get(name);
+      if (known === undefined || at < known) revealSchedule.set(name, at);
+    }
+  }
+
   /** Drops all caches together so failed staged writes cannot remain visible. */
   function evictRepo(name: string): void {
+    // Live cursors over the repository would keep it in memory and read a
+    // snapshot that is no longer cached. Bump its revision, so a cursor being
+    // registered right now is refused too, and release the live ones; their
+    // next page fails with pagination_snapshot_changed.
+    const clock = repoRevisions.get(name);
+    if (clock !== undefined) bumpRevision(clock);
+    void cursorRegistry.release(name).catch(() => {});
     repoCache.delete(name);
     platform.forget(name);
     registries.delete(name);
@@ -1048,7 +1210,15 @@ export function createServer(config: ServerConfig): Server {
     symops.delete(name);
   }
 
-  /** Invalidates cursor revisions while retiring inactive hot repositories. */
+  /**
+   * Retires the least recently used inactive repositories until at most
+   * MAX_CACHED_REPOS have hot state and the open ones fit the byte budget.
+   * The byte budget never retires `keep`, a locked repository, or one a live
+   * cursor reads: a multi-page pull of a repository larger than the budget
+   * must be able to finish. The count bound retires cursor-read repositories
+   * last, so cursors cannot pin more than MAX_CACHED_REPOS repositories.
+   * evictRepo invalidates the retired repository's cursors.
+   */
   function trimRepoCache(keep?: string): void {
     const names = new Set([
       ...repoCache.keys(),
@@ -1059,14 +1229,35 @@ export function createServer(config: ServerConfig): Server {
       ...symops.keys(),
       ...repoRevisions.keys(),
     ]);
-    for (const cached of names) {
-      if (names.size <= 128) break;
+    // A stable sort keeps least recently used order within each group.
+    const held = cursorRegistry.heldResources();
+    const order = [...names].sort(
+      (a, b) => Number(held.has(a)) - Number(held.has(b))
+    );
+    let cachedBytes = cachedRepoBytes();
+    for (const cached of order) {
+      const overCount = names.size > MAX_CACHED_REPOS;
+      if (!overCount && cachedBytes <= limits.repoCacheBytes) break;
       if (cached === keep || locks.has(cached)) continue;
-      const clock = repoRevisions.get(cached);
-      if (clock !== undefined) bumpRevision(clock);
+      const repo = repoCache.get(cached);
+      // Within the count, only the byte budget binds: skip what holds no
+      // bytes and what a live cursor still reads.
+      if (!overCount && (repo === undefined || held.has(cached))) continue;
       evictRepo(cached);
       repoRevisions.delete(cached);
       names.delete(cached);
+      if (repo === undefined) continue;
+      const repoBytes = estimatedRepoBytes(repo);
+      cachedBytes -= repoBytes;
+      config.onRepoCache?.({
+        action: 'evict',
+        repo: cached,
+        objects: repo.store.footprint().objects,
+        estimatedBytes: repoBytes,
+        cachedRepos: repoCache.size,
+        cachedBytes,
+        budgetBytes: limits.repoCacheBytes,
+      });
     }
   }
 
@@ -1081,14 +1272,27 @@ export function createServer(config: ServerConfig): Server {
       return await quotas.run(name, owner, create, action);
     } catch (error) {
       evictRepo(name);
+      // A failed write may have stored pending reveals that never reached
+      // memory. Mark the repository due so the next scan reopens it from the
+      // store and records its real time.
+      revealSchedule.set(name, 0);
       throw error;
     }
   }
 
-  // Serialize mutations per repo and retire idle lock entries.
+  // Serialize mutations per repo and retire idle lock entries. Every write to
+  // a repository's pending reveals runs under this lock, so its reveal time
+  // is refreshed before the lock is released.
   function withRepoLock<T>(name: string, fn: () => Promise<T>): Promise<T> {
     const prev = locks.get(name) ?? Promise.resolve();
-    const next = prev.then(fn, fn);
+    const run = async (): Promise<T> => {
+      try {
+        return await fn();
+      } finally {
+        refreshRevealSchedule(name);
+      }
+    };
+    const next = prev.then(run, run);
     locks.set(name, next);
     void next
       .finally(() => {
@@ -1241,6 +1445,9 @@ export function createServer(config: ServerConfig): Server {
     readonly url?: URL;
     readonly request?: PageRequest;
     readonly binding: string;
+    // The repository the pages read. A live cursor keeps it in memory, so
+    // trimRepoCache evicts it last and evictRepo releases the cursor.
+    readonly repo?: string;
     readonly revisionNow: () => number;
     readonly createSource: () => Promise<import('./pagination').PageSource<T>>;
     readonly render: (
@@ -1260,6 +1467,7 @@ export function createServer(config: ServerConfig): Server {
       const result = await cursorRegistry.page({
         request,
         binding: input.binding,
+        resource: input.repo,
         revisionNow: input.revisionNow,
         createSource: input.createSource,
         render: input.render,
@@ -1643,15 +1851,6 @@ export function createServer(config: ServerConfig): Server {
     });
   }
 
-  async function repoNames(): Promise<string[]> {
-    // Repos are the `meta/repo` keys across the backend: list `repo/*/meta/repo`.
-    const keys = await config.backend.list('repo/');
-    return keys
-      .filter((k) => k.endsWith('/meta/repo'))
-      .map((k) => k.slice('repo/'.length, -'/meta/repo'.length))
-      .sort();
-  }
-
   /** Returns one bounded page of repositories and their public owners. */
   async function listRepos(url: URL): Promise<Response> {
     return paged({
@@ -1789,6 +1988,10 @@ export function createServer(config: ServerConfig): Server {
         try {
           scheduled = await repo.store.ingestReveal(capability);
         } catch (err) {
+          // A storage failure can leave the reveal stored but not in memory.
+          // Close the repository and mark it due so the next scan rereads it.
+          evictRepo(name);
+          revealSchedule.set(name, 0);
           const message = err instanceof Error ? err.message : String(err);
           return json(400, { error: message });
         }
@@ -1926,6 +2129,7 @@ export function createServer(config: ServerConfig): Server {
       return paged({
         request: { limit: pageLimit, cursor },
         binding: `pending-reveals:${name}\n${signer}`,
+        repo: name,
         revisionNow: repoRevisionNow(name),
         createSource: async () => arrayPageSource([]),
         render: (capabilities, nextCursor) => ({
@@ -1945,6 +2149,7 @@ export function createServer(config: ServerConfig): Server {
           ...(continuation ? { cursor } : {}),
         },
         binding: `pending-reveals:${name}\n${signer}`,
+        repo: name,
         revisionNow: repoRevisionNow(name),
         createSource: async () => {
           return asyncIteratorPageSource(
@@ -2056,6 +2261,7 @@ export function createServer(config: ServerConfig): Server {
             await scan.close();
           }
           evictRepo(name);
+          revealSchedule.delete(name);
           registries.delete(name);
           provenances.delete(name);
           vetoes.delete(name);
@@ -2097,6 +2303,7 @@ export function createServer(config: ServerConfig): Server {
     return paged({
       url,
       binding: `view:${name}\n${view}`,
+      repo: name,
       revisionNow: repoRevisionNow(name),
       createSource: async () =>
         asyncIteratorPageSource(
@@ -2124,6 +2331,7 @@ export function createServer(config: ServerConfig): Server {
     return paged({
       url,
       binding: `views:${name}`,
+      repo: name,
       revisionNow: repoRevisionNow(name),
       createSource: async () =>
         asyncIteratorPageSource(
@@ -2157,6 +2365,7 @@ export function createServer(config: ServerConfig): Server {
     return paged({
       url,
       binding: `releases:${name}`,
+      repo: name,
       revisionNow: repoRevisionNow(name),
       createSource: async () => {
         const scan = await backend.openScan('meta/releases/');
@@ -2692,6 +2901,7 @@ export function createServer(config: ServerConfig): Server {
       return await paged({
         url,
         binding: `pull:${name}\n${view}`,
+        repo: name,
         revisionNow,
         createSource: async () => asyncIteratorPageSource(records()),
         render: (items, nextCursor) => {
@@ -2937,6 +3147,7 @@ export function createServer(config: ServerConfig): Server {
     return paged({
       url,
       binding: `${action}:${name}`,
+      repo: name,
       revisionNow: repoRevisionNow(name),
       createSource: async () => {
         const log = await reviewFor(name, meta.owner);
@@ -3802,6 +4013,7 @@ export function createServer(config: ServerConfig): Server {
     return paged({
       url,
       binding: `grants:${name}`,
+      repo: name,
       revisionNow: repoRevisionNow(name),
       createSource: async () => {
         const scan = await b.openScan('grant/');
@@ -3952,18 +4164,28 @@ export function createServer(config: ServerConfig): Server {
     /** Promotes every scheduled public capability whose not-before time is due. */
     async revealDue(): Promise<number> {
       let released = 0;
-      let names: readonly string[];
       try {
-        names = await repoNames();
+        // Finish an interrupted quota commit first: its journal may hold
+        // pending reveals that are not in the store yet.
+        revealScheduleLoad ??= quotas.ready().then(loadRevealSchedule);
+        await revealScheduleLoad;
       } catch (error) {
+        // Try the scan again on the next tick.
+        revealScheduleLoad = undefined;
         config.onError?.(error, { operation: 'reveal' });
         return 0;
       }
-      for (const name of names) {
+      const nowMs = Date.parse(now());
+      for (const [name, at] of [...revealSchedule]) {
+        if (at > nowMs) continue;
         try {
           const promoted = await withRepoLock(name, async () => {
             const repo = await getRepo(name);
-            return repo === undefined ? 0 : repo.store.revealDue(now());
+            if (repo === undefined) {
+              revealSchedule.delete(name);
+              return 0;
+            }
+            return repo.store.revealDue(now());
           });
           released += promoted;
           if (promoted > 0) {
