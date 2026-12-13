@@ -52,7 +52,7 @@ function opInstant(at: string): number | null {
 // records; every method is a pure read. The graph half is decryption-bounded
 // (inherited from the Workspace the SymbolGraph was built over); op metadata
 // (path, author, `at`) is cleartext by P03 design. Spike — in-memory, single
-// process, full re-derive per query.
+// process, one graph snapshot per query.
 export class CodeDB {
   readonly #graph: SymbolGraph;
   readonly #log: OpLog;
@@ -82,7 +82,7 @@ export class CodeDB {
   // keep-and-label, per P04).
   why(opId: string): Why {
     const why = this.#provenance.forOp(opId);
-    const op = this.#log.ops().find((o) => o.id === opId) ?? null;
+    const op = this.#log.get(opId) ?? null;
     const verified = why.some((p) => this.#provenance.status(p) === 'verified');
     return { opId, op, why, verified };
   }
@@ -128,19 +128,19 @@ export class CodeDB {
 
   // Who currently calls a symbol, joined with where each caller is defined — the
   // present-state form of "every function that still calls this deprecated API".
+  // One graph snapshot answers the callers and every caller's definition.
   async callers(symbolId: string): Promise<readonly Caller[]> {
-    const callers = await this.#graph.callersOf(symbolId);
-    return Promise.all(
-      callers.map(async (symbol) => ({
-        symbol,
-        definition: await this.#graph.definitionOf(symbol.id),
-      }))
-    );
+    const graph = await this.#graph.snapshot();
+    return graph.callersOf(symbolId).map((symbol) => ({
+      symbol,
+      definition: graph.definitionOf(symbol.id),
+    }));
   }
 
   // Every use-site of a symbol, addressed by its current name.
   async references(name: string): Promise<readonly Reference[]> {
-    const id = await this.#graph.resolve(name);
-    return id === null ? [] : this.#graph.referencesTo(id);
+    const graph = await this.#graph.snapshot();
+    const id = graph.resolve(name);
+    return id === null ? [] : graph.referencesTo(id);
   }
 }

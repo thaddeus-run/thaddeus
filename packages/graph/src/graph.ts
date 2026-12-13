@@ -268,6 +268,66 @@ function birthNameAt(
   return null;
 }
 
+// The resolved model one extraction of the workspace produces.
+interface Model {
+  readonly defs: Definition[];
+  readonly kinds: Map<string, Symbol['kind']>;
+  readonly refs: Reference[];
+  readonly edges: Edge[];
+}
+
+/** The SymbolGraph reads, answered from one model of the workspace. */
+export interface GraphSnapshot {
+  symbols(): readonly Symbol[];
+  resolve(name: string): string | null;
+  resolveAt(path: string, name: string): string | null;
+  definitionOf(symbolId: string): Definition | null;
+  referencesTo(symbolId: string): readonly Reference[];
+  callersOf(symbolId: string): readonly Symbol[];
+  edges(): readonly Edge[];
+}
+
+// The read methods over one model. SymbolGraph's async reads each build a
+// model and call one of these, so they answer exactly as before.
+function snapshotOf({ defs, kinds, refs, edges }: Model): GraphSnapshot {
+  return {
+    symbols: () => {
+      const seen = new Set<string>();
+      const out: Symbol[] = [];
+      for (const d of [...defs].sort((a, b) =>
+        a.symbol < b.symbol ? -1 : 1
+      )) {
+        if (!seen.has(d.symbol)) {
+          seen.add(d.symbol);
+          out.push({ id: d.symbol, kind: kinds.get(d.symbol) ?? 'function' });
+        }
+      }
+      return out;
+    },
+    resolve: (name) => defs.find((d) => d.name === name)?.symbol ?? null,
+    resolveAt: (path, name) =>
+      defs.find((d) => d.name === name && d.path === path)?.symbol ?? null,
+    definitionOf: (symbolId) => defs.find((d) => d.symbol === symbolId) ?? null,
+    referencesTo: (symbolId) =>
+      refs
+        .filter((r) => r.symbol === symbolId)
+        .sort((a, b) =>
+          a.path !== b.path ? (a.path < b.path ? -1 : 1) : a.line - b.line
+        ),
+    callersOf: (symbolId) => {
+      const callerIds = new Set(
+        edges
+          .filter((e) => e.kind === 'calls' && e.to === symbolId)
+          .map((e) => e.from)
+      );
+      return [...callerIds]
+        .sort()
+        .map((id) => ({ id, kind: kinds.get(id) ?? 'function' }));
+    },
+    edges: () => [...edges],
+  };
+}
+
 // The read/rename surface over a Workspace. Reads re-extract from decryptable
 // Workspace text on each call — the capability boundary is inherited from
 // Workspace (a null read ⇒ the symbol is invisible). Spike — single process.
@@ -337,12 +397,7 @@ export class SymbolGraph {
   // all def ids first (so cross-file references resolve), then resolve refs and
   // build edges, attributing each ref to its enclosing definition (the nearest
   // preceding def in the same file) as the caller.
-  async #model(): Promise<{
-    defs: Definition[];
-    kinds: Map<string, Symbol['kind']>;
-    refs: Reference[];
-    edges: Edge[];
-  }> {
+  async #model(): Promise<Model> {
     const defs: Definition[] = [];
     const kinds = new Map<string, Symbol['kind']>();
     const refs: Reference[] = [];
@@ -395,58 +450,40 @@ export class SymbolGraph {
     return { defs, kinds, refs, edges };
   }
 
+  // One model of the decryptable workspace that answers many reads. A caller
+  // asking several questions about the same state (CodeDB.callers wants the
+  // callers, then each caller's definition) decrypts and parses once. The
+  // snapshot never updates; take a new one after the workspace changes.
+  async snapshot(): Promise<GraphSnapshot> {
+    return snapshotOf(await this.#model());
+  }
+
   async symbols(): Promise<readonly Symbol[]> {
-    const { defs, kinds } = await this.#model();
-    const seen = new Set<string>();
-    const out: Symbol[] = [];
-    for (const d of [...defs].sort((a, b) => (a.symbol < b.symbol ? -1 : 1))) {
-      if (!seen.has(d.symbol)) {
-        seen.add(d.symbol);
-        out.push({ id: d.symbol, kind: kinds.get(d.symbol) ?? 'function' });
-      }
-    }
-    return out;
+    return (await this.snapshot()).symbols();
   }
 
   async resolve(name: string): Promise<string | null> {
-    const { defs } = await this.#model();
-    return defs.find((d) => d.name === name)?.symbol ?? null;
+    return (await this.snapshot()).resolve(name);
   }
 
   async resolveAt(path: string, name: string): Promise<string | null> {
-    const { defs } = await this.#model();
-    return defs.find((d) => d.name === name && d.path === path)?.symbol ?? null;
+    return (await this.snapshot()).resolveAt(path, name);
   }
 
   async definitionOf(symbolId: string): Promise<Definition | null> {
-    const { defs } = await this.#model();
-    return defs.find((d) => d.symbol === symbolId) ?? null;
+    return (await this.snapshot()).definitionOf(symbolId);
   }
 
   async referencesTo(symbolId: string): Promise<readonly Reference[]> {
-    const { refs } = await this.#model();
-    return refs
-      .filter((r) => r.symbol === symbolId)
-      .sort((a, b) =>
-        a.path !== b.path ? (a.path < b.path ? -1 : 1) : a.line - b.line
-      );
+    return (await this.snapshot()).referencesTo(symbolId);
   }
 
   async callersOf(symbolId: string): Promise<readonly Symbol[]> {
-    const { edges, kinds } = await this.#model();
-    const callerIds = new Set(
-      edges
-        .filter((e) => e.kind === 'calls' && e.to === symbolId)
-        .map((e) => e.from)
-    );
-    return [...callerIds]
-      .sort()
-      .map((id) => ({ id, kind: kinds.get(id) ?? 'function' }));
+    return (await this.snapshot()).callersOf(symbolId);
   }
 
   async edges(): Promise<readonly Edge[]> {
-    const { edges } = await this.#model();
-    return edges;
+    return (await this.snapshot()).edges();
   }
 
   // Ingest verified rename records into the accumulated per-symbol history

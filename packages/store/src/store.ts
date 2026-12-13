@@ -84,6 +84,28 @@ export interface StoreFootprint {
   readonly ciphertextBytes: number;
 }
 
+// How many backend reads MemoryStore.open keeps in flight at once. Bounded so
+// a large repository cannot exhaust file descriptors or sockets.
+const LOAD_CONCURRENCY = 64;
+
+// Yields every key with its bytes, in key order, reading LOAD_CONCURRENCY keys
+// at a time: a cold load waits on one round of reads per batch instead of one
+// per key, and holds at most one batch of undecoded bytes.
+async function* readAll(
+  backend: Backend,
+  keys: readonly string[]
+): AsyncGenerator<[string, Uint8Array | undefined]> {
+  for (let i = 0; i < keys.length; i += LOAD_CONCURRENCY) {
+    const batch = keys.slice(i, i + LOAD_CONCURRENCY);
+    const values = await Promise.all(
+      batch.map(async (key) => backend.get(key))
+    );
+    for (const [j, key] of batch.entries()) {
+      yield [key, values[j]];
+    }
+  }
+}
+
 // In-memory hot cache; durable when constructed with a `Backend` (write-through
 // + `MemoryStore.open`). Spike — single process, not concurrency-safe.
 export class MemoryStore implements Store {
@@ -116,8 +138,10 @@ export class MemoryStore implements Store {
   // Frozen on load.
   static async open(backend: Backend): Promise<MemoryStore> {
     const store = new MemoryStore(backend);
-    for (const key of await backend.list('obj/')) {
-      const bytes = await backend.get(key);
+    for await (const [, bytes] of readAll(
+      backend,
+      await backend.list('obj/')
+    )) {
       if (bytes === undefined) {
         continue;
       }
@@ -132,8 +156,10 @@ export class MemoryStore implements Store {
       }
       store.#setObject(Object.freeze(o));
     }
-    for (const key of await backend.list('current/')) {
-      const bytes = await backend.get(key);
+    for await (const [key, bytes] of readAll(
+      backend,
+      await backend.list('current/')
+    )) {
       if (bytes === undefined) {
         continue;
       }
@@ -146,8 +172,10 @@ export class MemoryStore implements Store {
         continue; // torn/old-version/corrupt record — skip, never surface as truth
       }
     }
-    for (const key of await backend.list('cap/')) {
-      const bytes = await backend.get(key);
+    for await (const [key, bytes] of readAll(
+      backend,
+      await backend.list('cap/')
+    )) {
       if (bytes === undefined) {
         continue;
       }
@@ -160,8 +188,10 @@ export class MemoryStore implements Store {
         continue; // torn/old-version/corrupt record — skip, never surface as truth
       }
     }
-    for (const key of await backend.list('pending/')) {
-      const bytes = await backend.get(key);
+    for await (const [key, bytes] of readAll(
+      backend,
+      await backend.list('pending/')
+    )) {
       if (bytes === undefined) {
         continue;
       }

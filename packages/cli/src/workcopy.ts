@@ -107,7 +107,11 @@ export async function baseSnapshot(
   onDenied?: (path: string) => void
 ): Promise<Map<string, Uint8Array>> {
   const snap = new Map<string, Uint8Array>();
-  for (const [path, entry] of repo.log.materialize(view, reader)) {
+  // Path order, so status lists deleted and unreadable files sorted.
+  const tree = [...repo.log.materialize(view, reader)].sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0
+  );
+  for (const [path, entry] of tree) {
     if (entry.ref !== null) {
       try {
         snap.set(path, await repo.store.get(entry.ref, reader));

@@ -31,6 +31,160 @@ export type PublicOp =
       readonly sealed_meta: Ref;
     };
 
+// The log's deterministic total order: lamport, then id as a tiebreak.
+function compareOps(x: Op, y: Op): number {
+  const byLamport = x.lamport - y.lamport;
+  if (byLamport !== 0) {
+    return byLamport;
+  }
+  return x.id < y.id ? -1 : x.id > y.id ? 1 : 0;
+}
+
+// A topological position for every op in `ops` (an ancestor-closed set) and
+// each op's children within it. conflicts() builds it once per call.
+interface ReachableDag {
+  readonly position: Map<string, number>;
+  readonly children: Map<string, Op[]>;
+}
+
+// Kahn's algorithm over `ops`; parents outside the set are ignored.
+function reachableDag(ops: readonly Op[]): ReachableDag {
+  const inSet = new Set(ops.map((op) => op.id));
+  const children = new Map<string, Op[]>();
+  const waiting = new Map<string, number>();
+  for (const op of ops) {
+    const parents = new Set(op.parents.filter((id) => inSet.has(id)));
+    waiting.set(op.id, parents.size);
+    for (const parent of parents) {
+      const list = children.get(parent);
+      if (list === undefined) children.set(parent, [op]);
+      else list.push(op);
+    }
+  }
+  const order = ops.filter((op) => waiting.get(op.id) === 0);
+  for (let k = 0; k < order.length; k++) {
+    const op = order[k];
+    for (const child of (op === undefined ? undefined : children.get(op.id)) ??
+      []) {
+      const left = (waiting.get(child.id) ?? 0) - 1;
+      waiting.set(child.id, left);
+      if (left === 0) order.push(child);
+    }
+  }
+  return {
+    position: new Map(order.map((op, i) => [op.id, i] as const)),
+    children,
+  };
+}
+
+// The first ops on `path` reached from `from` along `next`, one per route.
+function nearestOnPath(
+  from: Op,
+  path: string,
+  next: (op: Op) => readonly Op[]
+): Op[] {
+  const found: Op[] = [];
+  const seen = new Set<string>();
+  // Neighbours are pushed one at a time: an op can have more children than
+  // a spread argument list allows.
+  const stack: Op[] = [];
+  for (const op of next(from)) stack.push(op);
+  while (stack.length > 0) {
+    const op = stack.pop();
+    if (op === undefined || seen.has(op.id)) {
+      continue;
+    }
+    seen.add(op.id);
+    if (op.path === path) {
+      found.push(op);
+    } else {
+      for (const n of next(op)) stack.push(n);
+    }
+  }
+  return found;
+}
+
+// `order` lists indexes so that every index comes after the ones `edges`
+// leads to from it. Walking it while keeping the maximal indexes seen so far,
+// result[i] is true when every earlier index is in i's `edges` closure:
+// exactly when every maximal one is among i's direct edges.
+function comparableSweep(
+  order: readonly number[],
+  edges: (i: number) => readonly number[]
+): boolean[] {
+  const result: boolean[] = [];
+  const maximal = new Set<number>();
+  for (const i of order) {
+    const before = maximal.size;
+    let covered = 0;
+    for (const e of edges(i)) {
+      if (maximal.delete(e)) covered++;
+    }
+    result[i] = covered === before;
+    maximal.add(i);
+  }
+  return result;
+}
+
+// How many nearest same-path neighbours per op conflicts() stores before it
+// switches to walking again on every lookup.
+const NEIGHBOUR_BUDGET = 32;
+
+// How many backend reads a cold load keeps in flight at once. Bounded so a
+// large repository cannot exhaust file descriptors or sockets.
+const LOAD_CONCURRENCY = 64;
+
+// Yields every key with its bytes, in key order, reading LOAD_CONCURRENCY keys
+// at a time: a cold load waits on one round of reads per batch instead of one
+// per key, and holds at most one batch of undecoded bytes.
+async function* readAll(
+  backend: Backend,
+  keys: readonly string[]
+): AsyncGenerator<[string, Uint8Array | undefined]> {
+  for (let i = 0; i < keys.length; i += LOAD_CONCURRENCY) {
+    const batch = keys.slice(i, i + LOAD_CONCURRENCY);
+    const values = await Promise.all(
+      batch.map(async (key) => backend.get(key))
+    );
+    for (const [j, key] of batch.entries()) {
+      yield [key, values[j]];
+    }
+  }
+}
+
+// How many head-set projections materialize() keeps. Two covers a workspace
+// view and the branch it forked from; each holds one id per reachable op.
+const MAX_PROJECTIONS = 2;
+
+// What materialize() derives from one head-set, kept so the next call with the
+// same heads, or with heads that descend from them, does not redo the walk.
+// `last` holds, per path, the latest op in (lamport, id) order among the
+// reachable ops with no embargo record; ops with one are kept in `embargoed`
+// and checked per call, because whether they place depends on the reader.
+interface Projection {
+  heads: readonly string[];
+  readonly reachable: Set<string>;
+  // Parents of reachable ops that the log lacks. Kept until they arrive.
+  readonly missingParents: Set<string>;
+  // Heads the log lacks. Replaced on each extension, since a head the view
+  // has moved off no longer bears on the closure.
+  absentHeads: Set<string>;
+  readonly last: Map<string, Op>;
+  readonly embargoed: Op[];
+}
+
+// The ops a projection lacks for a head-set, found without changing it.
+interface Walk {
+  readonly walked: readonly Op[];
+  readonly missingParents: readonly string[];
+  readonly absentHeads: readonly string[];
+}
+
+// A #walk advanced one op per step().
+interface Walker {
+  step(): Walk | 'more' | 'invalid';
+}
+
 /** Signals a broken stored frontier without exposing the missing identifier. */
 export class MissingReachableOperationError extends Error {
   constructor() {
@@ -52,6 +206,10 @@ export class OpLog {
     { metaRef: Ref; token: string; revealed: boolean }
   > = new Map();
   readonly #backend: Backend | undefined;
+  // ops() in (lamport, id) order, dropped whenever an op is added.
+  #sorted: readonly Op[] | undefined;
+  // materialize() projections by head-set key, least recently used first.
+  readonly #projections: Map<string, Projection> = new Map();
 
   constructor(store: Store, backend?: Backend) {
     this.#store = store;
@@ -64,8 +222,7 @@ export class OpLog {
   // surfaced as truth.
   static async load(store: Store, backend: Backend): Promise<OpLog> {
     const log = new OpLog(store, backend);
-    for (const key of await backend.list('op/')) {
-      const bytes = await backend.get(key);
+    for await (const [, bytes] of readAll(backend, await backend.list('op/'))) {
       if (bytes === undefined) {
         continue;
       }
@@ -78,10 +235,12 @@ export class OpLog {
       if (!verifyOp(op)) {
         continue; // torn or tampered — never surface as truth
       }
-      log.#ops.set(op.id, Object.freeze(op));
+      log.#addOp(Object.freeze(op));
     }
-    for (const key of await backend.list('view/')) {
-      const bytes = await backend.get(key);
+    for await (const [key, bytes] of readAll(
+      backend,
+      await backend.list('view/')
+    )) {
       if (bytes === undefined) {
         continue;
       }
@@ -94,8 +253,10 @@ export class OpLog {
         continue; // torn/old-version/corrupt record — skip, never surface as truth
       }
     }
-    for (const key of await backend.list('embargo/')) {
-      const bytes = await backend.get(key);
+    for await (const [key, bytes] of readAll(
+      backend,
+      await backend.list('embargo/')
+    )) {
       if (bytes === undefined) {
         continue;
       }
@@ -183,6 +344,8 @@ export class OpLog {
       blake3(new TextEncoder().encode(`token:${op.id}`))
     );
     this.#embargo.set(op.id, { metaRef, token, revealed: false });
+    // A projection classified its ops by embargo when it took them in.
+    this.#projections.clear();
     if (this.#backend !== undefined) {
       await this.#backend.put(
         `embargo/${op.id}`,
@@ -203,7 +366,7 @@ export class OpLog {
     if (this.#backend !== undefined) {
       await this.#backend.put(`op/${op.id}`, encodeRecord(op));
     }
-    this.#ops.set(op.id, Object.freeze(op));
+    this.#addOp(Object.freeze(op));
   }
 
   // Ingest a signed op from a peer — the convergence entry point. Verifies the
@@ -219,7 +382,7 @@ export class OpLog {
       throw new Error(`refusing unverifiable op ${op.id}`);
     }
     if (!this.#ops.has(op.id)) {
-      this.#ops.set(op.id, op);
+      this.#addOp(op);
     }
   }
 
@@ -244,8 +407,22 @@ export class OpLog {
   // Place a built op into the DAG and advance its view. The commit step that
   // write() defers until after a successful embargo registration.
   #commit(view: string, op: Op): void {
-    this.#ops.set(op.id, Object.freeze(op));
+    this.#addOp(Object.freeze(op));
     this.#views.set(view, [op.id]);
+  }
+
+  // Every op enters the log here, so the cached ops() order is dropped with it.
+  // Projections stay valid for a new id: an op's id fixes its parents, so it
+  // cannot change an existing head-set's closure, except by filling a missing
+  // parent, which #stale checks.
+  #addOp(op: Op): void {
+    const previous = this.#ops.get(op.id);
+    if (previous !== undefined && previous !== op) {
+      // A re-ingested op replaces the stored record; projections hold the old.
+      this.#projections.clear();
+    }
+    this.#ops.set(op.id, op);
+    this.#sorted = undefined;
   }
 
   // The shared builder for write/remove: build then immediately place.
@@ -313,14 +490,15 @@ export class OpLog {
   }
 
   // All ops in a deterministic total order: by lamport, then id as a tiebreak.
+  // The order is cached until the next op arrives; each call returns a copy.
   ops(): readonly Op[] {
-    return [...this.#ops.values()].sort((x, y) => {
-      const byLamport = x.lamport - y.lamport;
-      if (byLamport !== 0) {
-        return byLamport;
-      }
-      return x.id < y.id ? -1 : x.id > y.id ? 1 : 0;
-    });
+    this.#sorted ??= [...this.#ops.values()].sort(compareOps);
+    return [...this.#sorted];
+  }
+
+  // One op by id, or undefined when the log does not hold it.
+  get(id: string): Op | undefined {
+    return this.#ops.get(id);
   }
 
   /**
@@ -355,23 +533,195 @@ export class OpLog {
   // Project the log to a path → { ref, op } tree by LWW over the ancestor-
   // closure of the view's heads. Cleartext metadata only — the map holds Refs,
   // never plaintext, so it cannot leak a payload; read content via store.get.
+  // The winner per path is the placeable op that sorts last in (lamport, id)
+  // order; a tombstone winner leaves the path out. Iteration order of the
+  // returned map is not part of the contract.
   materialize(
     view?: string,
     as?: Identity
   ): Map<string, { ref: Ref | null; op: Op }> {
-    const reachable = this.#ancestorClosure(this.heads(view));
-    const ordered = this.ops().filter(
-      (o) => reachable.has(o.id) && this.#placeable(o, as)
-    );
+    const projection = this.#project(this.heads(view));
+    let winners: ReadonlyMap<string, Op> = projection.last;
+    if (projection.embargoed.length > 0) {
+      const placed = new Map(projection.last);
+      for (const op of projection.embargoed) {
+        if (!this.#placeable(op, as)) {
+          continue;
+        }
+        const current = placed.get(op.path);
+        if (current === undefined || compareOps(op, current) > 0) {
+          placed.set(op.path, op);
+        }
+      }
+      winners = placed;
+    }
     const tree = new Map<string, { ref: Ref | null; op: Op }>();
-    for (const op of ordered) {
-      if (op.payload === null) {
-        tree.delete(op.path); // tombstone
-      } else {
-        tree.set(op.path, { ref: op.payload, op });
+    for (const [path, op] of winners) {
+      if (op.payload !== null) {
+        tree.set(path, { ref: op.payload, op });
       }
     }
     return tree;
+  }
+
+  // The projection for a head-set: the cached one, else a cached projection
+  // extended by the ops it lacks, else a fresh walk. The cached projection
+  // needing the fewest new ops is extended in place, so a branch extends its
+  // own last projection and leaves the one it forked from cached. Extending is what makes a write followed by
+  // a read cost the new ops, not the history.
+  #project(heads: readonly string[]): Projection {
+    const key = JSON.stringify([...heads].sort());
+    const cached = this.#projections.get(key);
+    this.#projections.delete(key);
+    if (cached !== undefined && !this.#stale(cached)) {
+      this.#projections.set(key, cached);
+      return cached;
+    }
+    // Advance one walk per cached projection, one op at a time, and take the
+    // first that finishes: it needs the fewest new ops, and the others have
+    // walked no more than it has.
+    const walks: { key: string; base: Projection; walker: Walker }[] = [];
+    for (const [baseKey, base] of [...this.#projections]) {
+      if (this.#stale(base)) {
+        this.#projections.delete(baseKey);
+      } else {
+        walks.push({ key: baseKey, base, walker: this.#walker(base, heads) });
+      }
+    }
+    let best: { key: string; base: Projection; walk: Walk } | undefined;
+    while (best === undefined && walks.length > 0) {
+      for (const [k, candidate] of [...walks.entries()].reverse()) {
+        const step = candidate.walker.step();
+        if (step === 'invalid') {
+          walks.splice(k, 1);
+        } else if (step !== 'more') {
+          best = { key: candidate.key, base: candidate.base, walk: step };
+        }
+      }
+    }
+    let projection: Projection;
+    if (best !== undefined) {
+      this.#projections.delete(best.key);
+      projection = best.base;
+      this.#apply(projection, best.walk, heads);
+    } else {
+      projection = {
+        heads: [],
+        reachable: new Set(),
+        missingParents: new Set(),
+        absentHeads: new Set(),
+        last: new Map(),
+        embargoed: [],
+      };
+      const walk = this.#walk(projection, heads);
+      if (walk !== undefined) this.#apply(projection, walk, heads);
+    }
+    // An empty projection costs nothing to rebuild and would only take a
+    // slot from a live view, so it is never cached.
+    if (projection.reachable.size === 0) {
+      return projection;
+    }
+    this.#projections.set(key, projection);
+    for (const old of this.#projections.keys()) {
+      if (this.#projections.size <= MAX_PROJECTIONS) {
+        break;
+      }
+      this.#projections.delete(old);
+    }
+    return projection;
+  }
+
+  // A projection is stale once an op its walk could not find has arrived,
+  // because that op's ancestors were never walked.
+  #stale(projection: Projection): boolean {
+    for (const ids of [projection.missingParents, projection.absentHeads]) {
+      for (const id of ids) {
+        if (this.#ops.has(id)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // The ops outside `base`'s closure that `heads` reach. Undefined when some
+  // op-backed head of `base` is not reached from `heads`; otherwise
+  // closure(heads) is the walked ops plus base's closure.
+  #walk(base: Projection, heads: readonly string[]): Walk | undefined {
+    const walker = this.#walker(base, heads);
+    for (;;) {
+      const step = walker.step();
+      if (step === 'invalid') return undefined;
+      if (step !== 'more') return step;
+    }
+  }
+
+  // #walk one op at a time, so #project can advance several walks together.
+  // Each step() walks one op not in `base` and returns 'more', or finishes:
+  // the Walk, or 'invalid' when an op-backed head of `base` was not reached.
+  #walker(base: Projection, heads: readonly string[]): Walker {
+    const seen = new Set<string>();
+    const reachedBase = new Set<string>();
+    const parentRefs = new Set<string>();
+    const walked: Op[] = [];
+    const missing: string[] = [];
+    const stack = [...heads];
+    return {
+      step: () => {
+        while (stack.length > 0) {
+          const id = stack.pop();
+          if (id === undefined || seen.has(id)) {
+            continue;
+          }
+          seen.add(id);
+          if (base.reachable.has(id)) {
+            reachedBase.add(id);
+            continue;
+          }
+          const op = this.#ops.get(id);
+          if (op === undefined) {
+            missing.push(id);
+            continue;
+          }
+          walked.push(op);
+          for (const parent of op.parents) {
+            parentRefs.add(parent);
+            stack.push(parent);
+          }
+          return 'more';
+        }
+        for (const head of base.heads) {
+          if (base.reachable.has(head) && !reachedBase.has(head)) {
+            return 'invalid';
+          }
+        }
+        return {
+          walked,
+          missingParents: missing.filter((id) => parentRefs.has(id)),
+          absentHeads: missing.filter((id) => !parentRefs.has(id)),
+        };
+      },
+    };
+  }
+
+  // Extend `base` in place by a walk #walk accepted for `heads`.
+  #apply(base: Projection, walk: Walk, heads: readonly string[]): void {
+    for (const op of walk.walked) {
+      base.reachable.add(op.id);
+      if (this.#embargo.has(op.id)) {
+        base.embargoed.push(op);
+        continue;
+      }
+      const current = base.last.get(op.path);
+      if (current === undefined || compareOps(op, current) > 0) {
+        base.last.set(op.path, op);
+      }
+    }
+    for (const id of walk.missingParents) {
+      base.missingParents.add(id);
+    }
+    base.absentHeads = new Set(walk.absentHeads);
+    base.heads = [...heads];
   }
 
   // An op is placeable if it is not embargoed/unrevealed, or if `as` holds a
@@ -404,31 +754,57 @@ export class OpLog {
   // Surface same-path collisions among concurrent ops in a view's reachable set.
   // Two ops conflict when they share a path and neither is the other's ancestor.
   conflicts(view?: string): readonly Conflict[] {
-    const reachable = this.#ancestorClosure(this.heads(view));
-    const ordered = this.ops().filter((o) => reachable.has(o.id));
+    const reachable = this.#project(this.heads(view)).reachable;
+    this.#sorted ??= [...this.#ops.values()].sort(compareOps);
+    const ordered = this.#sorted.filter((o) => reachable.has(o.id));
     const byPath = new Map<string, Op[]>();
     for (const op of ordered) {
-      byPath.set(op.path, [...(byPath.get(op.path) ?? []), op]);
+      const ops = byPath.get(op.path);
+      if (ops === undefined) {
+        byPath.set(op.path, [op]);
+      } else {
+        ops.push(op);
+      }
     }
     const out: Conflict[] = [];
+    let dag: ReachableDag | undefined;
     for (const [path, ops] of byPath) {
-      const concurrent = ops
-        .filter((a) =>
-          ops.some(
-            (b) =>
-              a.id !== b.id &&
-              !this.#isAncestor(a.id, b.id) &&
-              !this.#isAncestor(b.id, a.id)
-          )
-        )
-        // Drop ops superseded by a concurrent descendant on the same path, so
-        // the reported set is the minimal concurrent frontier — not the
-        // ancestors a later op already won over. (A chain a1→a2 plus a
-        // concurrent d must report {a2, d}, never {a1, a2, d}.)
-        .filter(
-          (a, _i, kept) =>
-            !kept.some((b) => a.id !== b.id && this.#isAncestor(a.id, b.id))
+      if (ops.length < 2) {
+        continue; // one op cannot collide with itself
+      }
+      // An op is comparable to every other op on the path exactly when, in a
+      // topological order, all ops before it are its ancestors and all ops
+      // after it its descendants. Sweeping forward and keeping the maximal ops
+      // seen so far, the earlier ops are all ancestors exactly when every
+      // maximal one is among the op's nearest same-path ancestors; sweeping
+      // backward checks descendants the same way. Then drop concurrent ops that
+      // have a concurrent descendant, so the reported set is the minimal
+      // concurrent frontier — not the ancestors a later op already won over.
+      // (A chain a1→a2 plus a concurrent d must report {a2, d}, never
+      // {a1, a2, d}.)
+      dag ??= reachableDag(ordered);
+      const neighbours = this.#samePathNeighbours(path, ops, dag);
+      const { sorted, below, above } = neighbours;
+      const reversed = [...sorted.keys()].reverse();
+      const allBefore = comparableSweep([...sorted.keys()], below);
+      const allAfter = comparableSweep(reversed, above);
+      const isConcurrent = sorted.map(
+        (_op, i) => !(allBefore[i] === true && allAfter[i] === true)
+      );
+      const hasConcurrentDescendant = new Array<boolean>(sorted.length).fill(
+        false
+      );
+      for (const i of reversed) {
+        hasConcurrentDescendant[i] = above(i).some(
+          (c) => isConcurrent[c] === true || hasConcurrentDescendant[c] === true
         );
+      }
+      const keep = new Set(
+        sorted
+          .filter((_op, i) => isConcurrent[i] && !hasConcurrentDescendant[i])
+          .map((op) => op.id)
+      );
+      const concurrent = ops.filter((op) => keep.has(op.id));
       if (concurrent.length > 1) {
         // The LWW winner is the last in (lamport, id) order — `ordered` already
         // sorts that way, so the max-index concurrent op wins.
@@ -443,6 +819,74 @@ export class OpLog {
       }
     }
     return out;
+  }
+
+  // The path's ops in topological order, with each op's nearest same-path
+  // ancestors (`below`) and descendants (`above`) as indexes into that order.
+  // Normally one upward walk per op is stored and inverted. When those lists
+  // would hold more than NEIGHBOUR_BUDGET edges per op (a crafted DAG can make
+  // every op on a path a neighbour of every other), nothing is stored and each
+  // call walks again, so memory stays linear and only time grows. Walks skip
+  // ops placed outside the path's first and last op: no route through them
+  // can reach a path op.
+  #samePathNeighbours(
+    path: string,
+    ops: readonly Op[],
+    dag: ReachableDag
+  ): {
+    sorted: Op[];
+    below: (i: number) => readonly number[];
+    above: (i: number) => readonly number[];
+  } {
+    const { position, children } = dag;
+    const sorted = [...ops].sort(
+      (a, b) => (position.get(a.id) ?? 0) - (position.get(b.id) ?? 0)
+    );
+    const index = new Map(sorted.map((op, i) => [op.id, i] as const));
+    const lo = position.get(sorted[0]?.id ?? '') ?? 0;
+    const hi = position.get(sorted.at(-1)?.id ?? '') ?? 0;
+    const inWindow = (op: Op): boolean => {
+      const at = position.get(op.id);
+      return at !== undefined && at >= lo && at <= hi;
+    };
+    const up = (op: Op): Op[] =>
+      op.parents.flatMap((id) => {
+        const parent = this.#ops.get(id);
+        return parent !== undefined && inWindow(parent) ? [parent] : [];
+      });
+    const down = (op: Op): Op[] => (children.get(op.id) ?? []).filter(inWindow);
+    const walk = (i: number, next: (op: Op) => Op[]): number[] => {
+      const from = sorted[i];
+      return from === undefined
+        ? []
+        : nearestOnPath(from, path, next).flatMap((op) => {
+            const at = index.get(op.id);
+            return at === undefined ? [] : [at];
+          });
+    };
+    const stored: number[][] = [];
+    let edges = 0;
+    for (const i of sorted.keys()) {
+      const found = walk(i, up);
+      edges += found.length;
+      if (edges > NEIGHBOUR_BUDGET * sorted.length) {
+        return {
+          sorted,
+          below: (k) => walk(k, up),
+          above: (k) => walk(k, down),
+        };
+      }
+      stored.push(found);
+    }
+    const inverted: number[][] = sorted.map(() => []);
+    for (const [i, parents] of stored.entries()) {
+      for (const p of parents) inverted[p]?.push(i);
+    }
+    return {
+      sorted,
+      below: (k) => stored[k] ?? [],
+      above: (k) => inverted[k] ?? [],
+    };
   }
 
   // Verify a stored op's signature + id integrity. False if the id is unknown.
@@ -484,28 +928,5 @@ export class OpLog {
       }
     }
     return released;
-  }
-
-  // True if `ancestor` is in the ancestor-closure of `of` (or equal).
-  #isAncestor(ancestor: string, of: string): boolean {
-    return this.#ancestorClosure([of]).has(ancestor);
-  }
-
-  // Every op reachable from `heads` by walking parents (inclusive of heads).
-  #ancestorClosure(heads: readonly string[]): Set<string> {
-    const seen = new Set<string>();
-    const stack = [...heads];
-    while (stack.length > 0) {
-      const id = stack.pop();
-      if (id === undefined || seen.has(id)) {
-        continue;
-      }
-      seen.add(id);
-      const op = this.#ops.get(id);
-      if (op !== undefined) {
-        stack.push(...op.parents);
-      }
-    }
-    return seen;
   }
 }

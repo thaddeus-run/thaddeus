@@ -1,4 +1,5 @@
 export { StaleRename, SymbolGraph, SymbolLedger } from './graph';
+export type { GraphSnapshot } from './graph';
 export { HeuristicExtractor } from './symbol';
 export type {
   Definition,

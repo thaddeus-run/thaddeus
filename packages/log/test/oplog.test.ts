@@ -7,7 +7,7 @@ import {
 } from '@thaddeus.run/store';
 import { beforeAll, describe, expect, test } from 'bun:test';
 
-import { signOp, verifyOp } from '../src/op';
+import { type Op, signOp, verifyOp } from '../src/op';
 import { OpLog } from '../src/oplog';
 
 beforeAll(ready);
@@ -195,6 +195,266 @@ describe('Op signing and OpLog ordering', () => {
   });
 });
 
+// The pre-THA-21 algorithms, kept as the reference: full ancestor walks, a full
+// (lamport, id) sort, and an LWW fold for materialize; pairwise walks for
+// conflicts.
+function closureOf(byId: Map<string, Op>, heads: readonly string[]) {
+  const seen = new Set<string>();
+  const stack = [...heads];
+  while (stack.length > 0) {
+    const id = stack.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    stack.push(...(byId.get(id)?.parents ?? []));
+  }
+  return seen;
+}
+
+function referenceMaterialize(all: readonly Op[], heads: readonly string[]) {
+  const byId = new Map(all.map((o) => [o.id, o]));
+  const reachable = closureOf(byId, heads);
+  const tree = new Map<string, string>();
+  for (const op of all.filter((o) => reachable.has(o.id))) {
+    if (op.payload === null) tree.delete(op.path);
+    else tree.set(op.path, op.id);
+  }
+  return [...tree].map(([p, id]) => `${p}=${id}`).sort();
+}
+
+function referenceConflicts(all: readonly Op[], heads: readonly string[]) {
+  const byId = new Map(all.map((o) => [o.id, o]));
+  const reachable = closureOf(byId, heads);
+  const isAnc = (a: string, b: string) => closureOf(byId, [b]).has(a);
+  const byPath = new Map<string, Op[]>();
+  for (const op of all.filter((o) => reachable.has(o.id))) {
+    byPath.set(op.path, [...(byPath.get(op.path) ?? []), op]);
+  }
+  const out = [];
+  for (const [path, ops] of byPath) {
+    const concurrent = ops
+      .filter((a) =>
+        ops.some(
+          (b) => a.id !== b.id && !isAnc(a.id, b.id) && !isAnc(b.id, a.id)
+        )
+      )
+      .filter(
+        (a, _i, kept) => !kept.some((b) => a.id !== b.id && isAnc(a.id, b.id))
+      );
+    if (concurrent.length > 1) {
+      out.push({
+        path,
+        ops: concurrent.map((o) => o.id),
+        winner: concurrent.at(-1)!.id,
+      });
+    }
+  }
+  return out;
+}
+
+describe('THA-21 OpLog projections', () => {
+  test('incremental materialize and memoized conflicts equal a full re-sort across forks, merges, tombstones and late parents', async () => {
+    const author = Identity.create();
+    const log = new OpLog(new MemoryStore());
+    let seed = 21;
+    const rand = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2 ** 31;
+      return seed % n;
+    };
+    const ref = { id: 'obj', plaintext_id: 'pt' };
+    const views = new Map<string, string[]>([['main', []]]);
+    const sign = (
+      path: string,
+      parents: readonly string[],
+      tomb: boolean,
+      tag = '',
+      forcedLamport?: number
+    ) => {
+      const lamport =
+        forcedLamport ??
+        (parents.length === 0
+          ? 0
+          : 1 + Math.max(...parents.map((p) => log.get(p)?.lamport ?? 0)));
+      return signOp(
+        {
+          path,
+          parents,
+          lamport,
+          at: AT,
+          payload: tomb ? null : { ...ref, id: `obj${tag}` },
+        },
+        author
+      );
+    };
+    const mismatches: string[] = [];
+    let withConflicts = 0;
+    const check = (step: number) => {
+      // The oracle orders by (lamport, id) itself rather than trusting ops().
+      const sorted = [...log.ops()].sort((x, y) =>
+        x.lamport !== y.lamport ? x.lamport - y.lamport : x.id < y.id ? -1 : 1
+      );
+      for (const [name, heads] of [...views, ['(frontier)', log.heads()]] as [
+        string,
+        readonly string[],
+      ][]) {
+        const got = [
+          ...log.materialize(name === '(frontier)' ? undefined : name),
+        ]
+          .map(([p, e]) => `${p}=${e.op.id}`)
+          .sort();
+        if (
+          JSON.stringify(got) !==
+          JSON.stringify(referenceMaterialize(sorted, heads))
+        ) {
+          mismatches.push(`materialize ${name} at step ${step}`);
+        }
+        const conflicts = log.conflicts(
+          name === '(frontier)' ? undefined : name
+        );
+        const expected = referenceConflicts(sorted, heads);
+        if (expected.length > 0) withConflicts++;
+        if (JSON.stringify(conflicts) !== JSON.stringify(expected)) {
+          mismatches.push(`conflicts ${name} at step ${step}`);
+        }
+      }
+    };
+
+    for (let step = 0; step < 160; step++) {
+      const names = [...views.keys()];
+      const name = names[rand(names.length)];
+      const action = rand(10);
+      if (action < 6) {
+        // A write or tombstone on one of a few hot paths.
+        const op = sign(`f${rand(5)}.ts`, views.get(name)!, rand(5) === 0);
+        log.append(op);
+        views.set(name, [op.id]);
+      } else if (action < 8 && views.size < 4) {
+        views.set(`v${step}`, [...views.get(name)!]);
+      } else {
+        // Merge another view's heads into this one, unioned and sorted.
+        const other = names[rand(names.length)];
+        views.set(
+          name,
+          [...new Set([...views.get(name)!, ...views.get(other)!])].sort()
+        );
+      }
+      for (const [view, heads] of views) log.view(view, heads);
+      check(step);
+    }
+
+    // A child whose parent is missing, then the parent arrives late: the
+    // projection cached without the parent must not be reused.
+    const parent = sign('late.ts', views.get('main')!, false);
+    const child = sign('late.ts', [parent.id], true);
+    log.append(child);
+    log.view('main', [child.id]);
+    views.set('main', [child.id]);
+    check(1000);
+    // Extend the projection past the child while the parent is still missing.
+    log.materialize('main');
+    const grandchild = sign('late2.ts', [child.id], false, 'grandchild');
+    log.append(grandchild);
+    log.view('main', [grandchild.id]);
+    views.set('main', [grandchild.id]);
+    const before = log.materialize('main');
+    log.append(parent);
+    expect(log.materialize('main').size).toBeGreaterThan(before.size);
+    check(1001);
+
+    // A same-path op merging two concurrent ones is comparable to both, so the
+    // pair is still reported, as before THA-21.
+    const root = sign('m.ts', [], false);
+    const [x, y] = [
+      sign('m.ts', [root.id], false),
+      sign('m.ts', [root.id], true),
+    ];
+    for (const op of [root, x, y]) log.append(op);
+    const merge = sign('m.ts', [x.id, y.id].sort(), false);
+    log.append(merge);
+    log.view('merge', [merge.id]);
+    views.set('merge', [merge.id]);
+    check(2000);
+    expect(log.conflicts('merge').map((c) => [...c.ops].sort())).toEqual([
+      [x.id, y.id].sort(),
+    ]);
+    // Forking again after the merge: x and y now have concurrent descendants
+    // through the merge op, so only the new pair is reported.
+    const [v, w] = [
+      sign('m.ts', [merge.id], false),
+      sign('m.ts', [merge.id], true),
+    ];
+    for (const op of [v, w]) log.append(op);
+    log.view('merge', [v.id, w.id].sort());
+    views.set('merge', [v.id, w.id].sort());
+    check(2001);
+    expect(log.conflicts('merge').map((c) => [...c.ops].sort())).toEqual([
+      [v.id, w.id].sort(),
+    ]);
+
+    // Every tip neighbours every root through one merge on another path, so
+    // conflicts() stops storing neighbours and walks on every lookup. The
+    // tips stay reported after a same-path merge, as before THA-21.
+    const roots = Array.from({ length: 70 }, (_, k) =>
+      sign('w.ts', [], false, `root${k}`)
+    );
+    for (const op of roots) log.append(op);
+    const join = sign('j.ts', roots.map((r) => r.id).sort(), false);
+    log.append(join);
+    const tips = Array.from({ length: 70 }, (_, k) => {
+      const tip = sign('w.ts', [join.id], false, `tip${k}`);
+      log.append(tip);
+      return tip;
+    });
+    // A last op merging every tip is comparable to all of them.
+    const close = sign('w.ts', tips.map((t) => t.id).sort(), false, 'close');
+    log.append(close);
+    log.view('wide', [close.id]);
+    views.set('wide', [close.id]);
+    check(3000);
+    expect(
+      log.conflicts('wide').find((c) => c.path === 'w.ts')?.ops
+    ).toHaveLength(70);
+
+    // A head the log lacks, which arrives after its projection was cached.
+    const ghost = sign('ghost.ts', views.get('main')!, false, 'ghost');
+    log.view('main', [ghost.id]);
+    views.set('main', [ghost.id]);
+    expect(log.materialize('main').size).toBe(0);
+    log.append(ghost);
+    expect(log.materialize('main').has('ghost.ts')).toBe(true);
+    check(4000);
+
+    // A conflicting path whose lamports run backwards and whose newest op's
+    // parent is missing until later.
+    const nmA = sign('nm.ts', [], false, 'nmA', 5);
+    const nmB = sign('nm.ts', [nmA.id], false, 'nmB', 1);
+    const nmC = sign('nm.ts', [nmA.id], false, 'nmC', 2);
+    const hidden = sign('nm.ts', [nmA.id], false, 'hidden', 9);
+    const nmD = sign('nm.ts', [hidden.id], false, 'nmD', 0);
+    for (const op of [nmA, nmB, nmC, nmD]) log.append(op);
+    const nmHeads = [nmB.id, nmC.id, nmD.id].sort();
+    log.view('nm', nmHeads);
+    views.set('nm', nmHeads);
+    check(5000);
+    expect(log.conflicts('nm').length).toBe(1);
+    log.append(hidden);
+    check(5001);
+
+    // A re-ingested op with its parents reordered keeps its id and signature;
+    // materialize() then returns the stored replacement, as before.
+    log.view('re', [merge.id]);
+    expect(log.materialize('re').get('m.ts')?.op).toBe(merge);
+    const replacement = { ...merge, parents: [...merge.parents].reverse() };
+    await log.ingest(replacement);
+    expect(log.materialize('re').get('m.ts')?.op).toBe(log.get(merge.id));
+    expect(log.get(merge.id)).not.toBe(merge);
+
+    expect(mismatches).toEqual([]);
+    expect(withConflicts).toBeGreaterThan(50);
+    expect(log.get(parent.id)).toEqual(parent);
+    expect(log.get('not-an-op')).toBeUndefined();
+  });
+});
+
 describe('OpLog embargo and durability', () => {
   test('embargo hides metadata until T, rejects bad timestamps fail-closed, and survives reload', async () => {
     const author = Identity.create();
@@ -236,6 +496,30 @@ describe('OpLog embargo and durability', () => {
       const meta = await store2.get(pv.sealed_meta, publicIdentity(), T);
       expect(dec(meta).length).toBeGreaterThan(0);
     }
+  });
+
+  test('THA-21: materialize re-checks an embargoed winner per reader after grants and revokes', async () => {
+    const owner = Identity.create();
+    const reader = Identity.create();
+    const store = new MemoryStore();
+    const log = new OpLog(store);
+    const open = await log.write('main', 'a.ts', enc('open'), owner);
+    const sealed = await log.write('main', 'a.ts', enc('sealed'), owner, {
+      embargoUntil: T,
+    });
+    const winner = (as?: Identity) =>
+      log.materialize('main', as).get('a.ts')?.op.id;
+    expect([winner(), winner(owner), winner(reader)]).toEqual([
+      open.id,
+      sealed.id,
+      open.id,
+    ]);
+    const pv = log.publicView(sealed.id);
+    if (pv.kind !== 'embargoed') throw new Error('expected an embargoed op');
+    await store.grant(pv.sealed_meta, reader.toPublic(), owner);
+    expect([winner(), winner(reader)]).toEqual([open.id, sealed.id]);
+    await store.revoke(pv.sealed_meta, reader.toPublic(), owner);
+    expect([winner(), winner(reader)]).toEqual([open.id, open.id]);
   });
 
   test('write-through, repoint, dropView, and undecodable blob recovery survive reload', async () => {
