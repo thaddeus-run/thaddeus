@@ -475,7 +475,7 @@ thaddeus policy clear [--json]
   code. With --json it never asks which agent to use, sends the agent's own
   output to stderr, and prints the file paths and the agent's exit code.`,
 
-  serve: `thaddeus serve [--port N] [--data DIR | --s3 s3://<bucket>/<prefix> [--s3-endpoint URL] [--s3-region R] [--s3-path-style]] [--attestation-aws-kms-key-arn <exact-key-arn>] [--attestation-rate-limit <0..20>] [--host] [--min-merges N] [--trust-host <did> ...] [--max-request-body-bytes N] [--replay-nonce-capacity N] [--request-skew-ms N] [--json]
+  serve: `thaddeus serve [--port N] [--data DIR | --s3 s3://<bucket>/<prefix> [--s3-endpoint URL] [--s3-region R] [--s3-path-style]] [--attestation-aws-kms-key-arn <exact-key-arn>] [--attestation-rate-limit <0..20>] [--host] [--min-merges N] [--trust-host <did> ...] [--max-request-body-bytes N] [--replay-nonce-capacity N] [--request-skew-ms N] [--repo-cache-bytes N] [--json]
 
   Run a durable Thaddeus server over a FileBackend at --data (default
   ./thaddeus-data) on --port (default 4000). --s3 keeps the store in an
@@ -500,6 +500,11 @@ thaddeus policy clear [--json]
   --replay-nonce-capacity bounds live durable signed-request nonces (default
   100000, maximum 1000000). --request-skew-ms narrows accepted timestamp skew
   from the protocol maximum/default of 300000 ms.
+  An open repository holds all its encrypted objects in memory.
+  --repo-cache-bytes caps the estimated memory of repositories kept open
+  between requests (default 268435456, or 256 MiB); the least recently used
+  close first. serve logs a "repo cache:" line for each open and close, with
+  the repository's size and the process's resident memory.
   Per-owner storage quotas: --max-repositories (100), --max-objects (100000),
   --max-object-bytes (1073741824 encoded object bytes). Creation windows use
   --repository-creation-limit (20), --object-creation-limit (10000), and

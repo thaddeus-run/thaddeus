@@ -214,7 +214,7 @@ describe('membrane and scheduled reveals', () => {
     expect(await s2.reveal(r2, between)).toBe(false);
   });
 
-  test('mirror transport ingests reveals, rejects non-public caps, rotates stale keys, and checks timestamps', async () => {
+  test('mirror transport ingests reveals, rejects non-public caps, rotates stale keys, checks timestamps, and reports its next reveal and footprint', async () => {
     const author = Identity.create();
     const reader = Identity.create();
     const src = new MemoryStore();
@@ -230,25 +230,37 @@ describe('membrane and scheduled reveals', () => {
 
     const revCap = await src.scheduleReveal(ref, T, author);
     const mirror = new MemoryStore();
-    await mirror.ingest(
-      src.current(ref.plaintext_id)!,
-      src.caps(ref.plaintext_id)
-    );
+    const first = src.current(ref.plaintext_id)!;
+    await mirror.ingest(first, src.caps(ref.plaintext_id));
+    // Re-ingesting the same content-addressed object does not count it twice.
+    await mirror.ingest(first, src.caps(ref.plaintext_id));
+    expect(mirror.footprint()).toEqual({
+      objects: 1,
+      ciphertextBytes: first.ciphertext.byteLength,
+    });
+    expect(mirror.nextRevealAt()).toBeUndefined();
     expect(await mirror.ingestReveal(revCap)).toBe(true);
     expect(await mirror.ingestReveal(revCap)).toBe(false);
+    expect(mirror.nextRevealAt()).toBe(Date.parse(T));
     expect(await mirror.revealDue(BEFORE_T)).toBe(0);
 
     // Rotation replaces stale pending key on mirror and preserves reveal locally.
     await src.revoke(ref, reader.toPublic(), author);
-    await mirror.ingest(
-      src.current(ref.plaintext_id)!,
-      src.caps(ref.plaintext_id)
-    );
+    const rotated = src.current(ref.plaintext_id)!;
+    await mirror.ingest(rotated, src.caps(ref.plaintext_id));
     expect(mirror.pendingReveals(ref.plaintext_id)).toHaveLength(0);
+    expect(mirror.nextRevealAt()).toBeUndefined();
+    expect(mirror.footprint()).toEqual({
+      objects: 2,
+      ciphertextBytes:
+        first.ciphertext.byteLength + rotated.ciphertext.byteLength,
+    });
     expect(
       await mirror.ingestReveal(src.pendingReveals(ref.plaintext_id)[0])
     ).toBe(true);
+    expect(mirror.nextRevealAt()).toBe(Date.parse(T));
     expect(await mirror.revealDue(T)).toBe(1);
+    expect(mirror.nextRevealAt()).toBeUndefined();
     expect(dec(await mirror.get(ref, Identity.create(), T))).toBe(
       'rotated later'
     );

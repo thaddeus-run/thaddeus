@@ -459,6 +459,7 @@ describe('install.sh and docker-entrypoint.sh', () => {
           THADDEUS_S3_REGION: 'auto',
           THADDEUS_S3_PATH_STYLE: '1',
           THADDEUS_MIN_MERGES: '3',
+          THADDEUS_REPO_CACHE_BYTES: '1048576',
         },
       }
     );
@@ -466,6 +467,7 @@ describe('install.sh and docker-entrypoint.sh', () => {
     const s3Out = s3.stdout.toString();
     expect(s3Out).toContain('arg=<--s3>\narg=<s3://my-bucket/thaddeus/>');
     expect(s3Out).toContain('arg=<--s3-path-style>');
+    expect(s3Out).toContain('arg=<--repo-cache-bytes>\narg=<1048576>');
     expect(s3Out).not.toContain('--data');
   });
 });

@@ -6,6 +6,7 @@ import {
   createServer,
   DEFAULT_REPLAY_NONCE_CAPACITY,
   type QuotaConfig,
+  type RepoCacheEvent,
   REQUEST_SKEW_MS,
   resolveLimits,
 } from '@thaddeus.run/server';
@@ -47,9 +48,34 @@ export interface ServeOptions {
   replayNonceCapacity?: number;
   // Accepted request timestamp skew in milliseconds (default/max 300,000).
   requestSkewMs?: number;
+  // Estimated memory for repositories kept open between requests
+  // (default 256 MiB).
+  repoCacheBytes?: number;
+  // Each repository opened into or evicted from that cache.
+  onRepoCache?: (event: RepoCacheEvent) => void;
   // Scheduler cadence. Public for deterministic integration tests; normal CLI
   // servers use one second.
   revealIntervalMs?: number;
+}
+
+const MIB = 1024 * 1024;
+
+/**
+ * Formats one repository cache change as an operator log line, with this
+ * process's resident memory, so a server's logs show what it holds in memory
+ * and when a repository is opened or evicted.
+ */
+export function formatRepoCacheEvent(
+  event: RepoCacheEvent,
+  rssBytes: number = process.memoryUsage().rss
+): string {
+  const mib = (bytes: number): number => Math.round(bytes / MIB);
+  const repo = `${event.repo} (${event.objects} objects, ~${mib(event.estimatedBytes)} MiB)`;
+  const change =
+    event.action === 'open'
+      ? `opened ${repo} in ${event.openMs ?? 0} ms`
+      : `evicted ${repo}`;
+  return `repo cache: ${change}; holding ${event.cachedRepos} repos, ~${mib(event.cachedBytes)} of ${mib(event.budgetBytes)} MiB; rss ${mib(rssBytes)} MiB`;
 }
 
 // A running server handle.
@@ -83,6 +109,7 @@ export function startServer(opts: ServeOptions): RunningServer {
     replayNonceCapacity:
       opts.replayNonceCapacity ?? DEFAULT_REPLAY_NONCE_CAPACITY,
     requestSkewMs: opts.requestSkewMs ?? REQUEST_SKEW_MS,
+    onRepoCache: opts.onRepoCache,
     onError: (error, context) => {
       if (context.operation === 'nonce-consumption') {
         // Backend errors can carry opaque durable filenames. Keep operator

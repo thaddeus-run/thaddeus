@@ -98,6 +98,24 @@ The checked-in [`fly.toml`](../fly.toml) targets the existing Amsterdam `ams`
 deployment and `/data` volume. Its closest current AWS region is `eu-west-1`,
 which is the required KMS region for this deployment.
 
+### Memory and health checks
+
+ams1 runs on a 2 GB machine. A repository the server opens holds all its
+encrypted objects in memory. The server keeps opened repositories up to an
+estimated `THADDEUS_REPO_CACHE_BYTES` (default 256 MiB), closing the least
+recently used first, plus whichever repositories requests are using right now.
+Serving a pull costs much more than the repository itself while it runs.
+
+`fly logs -a thaddeus` shows a `repo cache:` line for each repository the server
+opens or closes, with its size, the cache total and the process's resident
+memory. Read those first when memory looks wrong.
+
+Fly's HTTP check on `/repos` only takes the machine out of routing while it
+fails. Fly never restarts a machine for a failing check, so a server that hangs
+without exiting stays unreachable until you run
+`fly machine restart -a thaddeus`. A process that exits, including one killed
+for running out of memory, is restarted by Fly.
+
 ### How ams1 deploys
 
 The hosted server, ams1 (Fly app `thaddeus`, <https://ams1.thaddeus.run>),

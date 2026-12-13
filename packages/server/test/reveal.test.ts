@@ -62,12 +62,13 @@ async function seedLanded(
 }
 
 describe('timed reveal', () => {
-  test('owner schedules reveal, hides it until due, and releases it durably across restart', async () => {
+  test('owner schedules reveal, hides it until due, and releases it durably across restart, opening only the repository that holds it', async () => {
     let clock = before;
     const owner = Identity.create();
     const backend = new MemoryBackend();
     const srv = createServer({ backend, now: () => clock });
     const local = await seedLanded(srv, 'r', owner, clock);
+    await seedLanded(srv, 'idle', Identity.create(), clock);
 
     await expectRejects(
       local.store.get(local.ref, Identity.create(), clock),
@@ -134,10 +135,22 @@ describe('timed reveal', () => {
     ).toBe(false);
     expect(await srv.revealDue()).toBe(0);
 
+    // A restarted server opens no repository until a reveal is due, and then
+    // only the repository that holds it: the scan never loads 'idle'.
+    const opened: string[] = [];
+    const restarted = createServer({
+      backend,
+      now: () => clock,
+      onRepoCache: (event) => {
+        if (event.action === 'open') opened.push(event.repo);
+      },
+    });
+    expect(await restarted.revealDue()).toBe(0);
+    expect(opened).toEqual([]);
     clock = at;
-    const restarted = createServer({ backend, now: () => clock });
     expect(await restarted.revealDue()).toBe(1);
     expect(await restarted.revealDue()).toBe(0);
+    expect(opened).toEqual(['r']);
 
     const afterPull = decodeBundle(
       (await (await get(restarted, '/repos/r/pull?view=main')).json()) as Bundle

@@ -208,6 +208,20 @@ All notable changes to Thaddeus. Format follows
 
 ### Fixed
 
+- A server's memory no longer grows with everything it stores. Before, the
+  timed-reveal scan opened every repository at startup and every second after,
+  and an open repository holds all its encrypted objects in memory, so a store
+  larger than the machine's memory ran the server out of memory at boot. On
+  2026-12-13 this took ams1 down: its 512 MB machine ran out of memory and then
+  stalled for over two hours, and Fly never restarted it because a failing
+  health check does not restart a machine. The scan now opens only repositories
+  with a reveal due, found from their small pending-reveal records, and open
+  repositories are kept within an estimated byte budget, least recently used
+  closed first. `thaddeus serve --repo-cache-bytes` (or
+  `THADDEUS_REPO_CACHE_BYTES` in the container) sets the budget, default 256
+  MiB, and `serve` logs a `repo cache:` line for each repository it opens or
+  closes, with its size and the process's resident memory. ams1's `fly.toml` now
+  asks for the 2 GB it was scaled to.
 - A revocation request that names nothing to revoke is refused as `malformed`.
   Before, the authority crashed on it before it checked the signature, so a host
   answered 500 to anyone who sent one.

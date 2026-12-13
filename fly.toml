@@ -38,8 +38,12 @@ auto_stop_machines = "off" # the server is stateful — keep it running
 auto_start_machines = true
 min_machines_running = 1
 
-# HTTP health check — restart the machine if the server stops answering
-# (a TCP-only check misses a crashed HTTP handler). /repos always returns 200.
+# HTTP health check. While it fails, Fly's proxy stops routing to the machine,
+# but Fly never restarts or stops a machine for a failing check
+# (https://docs.fly.io/reference/health-checks). A server that hangs without
+# exiting stays up and unreachable until someone restarts it: ams1 sat like
+# that from 07:48 to 10:10 UTC on 2026-12-13. Only a process exit triggers the
+# restart policy. /repos always returns 200 and opens no repository.
 # grace_period lets the server validate KMS and load durable state before checks.
 [[http_service.checks]]
 grace_period = "10s"
@@ -48,6 +52,10 @@ timeout = "2s"
 method = "GET"
 path = "/repos"
 
+# ams1 was scaled to 2 GB by hand on 2026-12-13 after it ran out of memory at
+# 512 MB. A deploy applies this value, so keep it in step with the machine.
+# The server keeps open repositories in memory up to THADDEUS_REPO_CACHE_BYTES
+# (default 256 MiB) plus whichever repositories requests are using.
 [[vm]]
 size = "shared-cpu-1x"
-memory = "512mb"
+memory = "2gb"

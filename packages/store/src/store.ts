@@ -71,6 +71,17 @@ export interface Store {
     caps: readonly Capability[],
     pending: readonly Capability[]
   ): Promise<void>;
+  // Earliest not_before (epoch ms) among pending reveals, or undefined when
+  // none can become due. A server schedules its next reveal scan from this.
+  nextRevealAt(): number | undefined;
+  // What this store holds in memory, for callers that bound a cache of stores.
+  footprint(): StoreFootprint;
+}
+
+/** The objects a store holds in memory and their ciphertext bytes. */
+export interface StoreFootprint {
+  readonly objects: number;
+  readonly ciphertextBytes: number;
 }
 
 // In-memory hot cache; durable when constructed with a `Backend` (write-through
@@ -82,9 +93,21 @@ export class MemoryStore implements Store {
   readonly #pending: Map<string, Capability[]> = new Map();
   readonly #preparedRecalls: Map<string, RecallRecord> = new Map();
   readonly #backend: Backend | undefined;
+  // Sum of ciphertext lengths in #objects, kept by #setObject.
+  #ciphertextBytes = 0;
 
   constructor(backend?: Backend) {
     this.#backend = backend;
+  }
+
+  // Every write to #objects goes through here so footprint() stays exact
+  // without walking the map. Objects are content-addressed, so a repeated id
+  // holds the same bytes and is counted once.
+  #setObject(object: EncryptedObject): void {
+    if (!this.#objects.has(object.id)) {
+      this.#ciphertextBytes += object.ciphertext.byteLength;
+    }
+    this.#objects.set(object.id, object);
   }
 
   // Rebuild a hot cache from a backend. A content-addressed object whose bytes
@@ -107,7 +130,7 @@ export class MemoryStore implements Store {
       if (address(o.ciphertext) !== o.id) {
         continue; // torn or tampered — never surface as truth
       }
-      store.#objects.set(o.id, Object.freeze(o));
+      store.#setObject(Object.freeze(o));
     }
     for (const key of await backend.list('current/')) {
       const bytes = await backend.get(key);
@@ -192,7 +215,7 @@ export class MemoryStore implements Store {
     const contentKey = newContentKey();
     const object = Object.freeze(encrypt(plaintext, contentKey));
     await this.#settleRecall(object.plaintext_id);
-    this.#objects.set(object.id, object);
+    this.#setObject(object);
     this.#current.set(object.plaintext_id, object.id);
     this.#caps.set(object.plaintext_id, [
       issueCapability({
@@ -243,7 +266,7 @@ export class MemoryStore implements Store {
       // ingest the matching re-wrapped pending capability after this object.
       await this.#persist(`pending/${frozen.plaintext_id}`, []);
     }
-    this.#objects.set(frozen.id, frozen);
+    this.#setObject(frozen);
     this.#current.set(frozen.plaintext_id, frozen.id);
     this.#caps.set(frozen.plaintext_id, valid);
     if (replacedKey) {
@@ -315,7 +338,7 @@ export class MemoryStore implements Store {
     // Rotate: new key, re-encrypt, supersede the current object.
     const newKey = newContentKey();
     const rotated = Object.freeze(encrypt(plaintext, newKey));
-    this.#objects.set(rotated.id, rotated);
+    this.#setObject(rotated);
     this.#current.set(ref.plaintext_id, rotated.id);
 
     // Re-wrap each remaining capability (served and pending) to the new key,
@@ -460,6 +483,25 @@ export class MemoryStore implements Store {
     return released;
   }
 
+  nextRevealAt(): number | undefined {
+    let next: number | undefined;
+    for (const capabilities of this.#pending.values()) {
+      for (const capability of capabilities) {
+        // An unparseable not_before can never become due (see #promoteDue).
+        const at = Date.parse(capability.not_before);
+        if (!Number.isNaN(at) && (next === undefined || at < next)) next = at;
+      }
+    }
+    return next;
+  }
+
+  footprint(): StoreFootprint {
+    return {
+      objects: this.#objects.size,
+      ciphertextBytes: this.#ciphertextBytes,
+    };
+  }
+
   // The served (mirror-visible) capabilities for an object. Pending reveals are
   // withheld and never appear here until released.
   caps(plaintextId: string): readonly Capability[] {
@@ -601,7 +643,7 @@ export class MemoryStore implements Store {
     await this.#persist(`recall/${plaintextId}`, {
       phase: 'applied',
     } satisfies RecallJournal);
-    this.#objects.set(object.id, object);
+    this.#setObject(object);
     this.#current.set(object.plaintext_id, object.id);
     this.#caps.set(object.plaintext_id, caps);
     this.#pending.set(object.plaintext_id, pending);

@@ -17,11 +17,20 @@ import {
   DEFAULT_PAGE_SIZE,
   DEFAULT_PAGINATION_CURSOR_CAPACITY,
   DEFAULT_PAGINATION_CURSOR_TTL_MS,
+  DEFAULT_REPO_CACHE_BYTES,
   resolveLimits,
 } from '../src/limits';
 import { CursorRegistry, type PageSource } from '../src/pagination';
 import { createServer, type Server } from '../src/server';
-import { createRepo, enc, expectRejects, get, post } from './helpers';
+import {
+  commitLocal,
+  createRepo,
+  enc,
+  expectRejects,
+  get,
+  landBody,
+  post,
+} from './helpers';
 
 beforeAll(ready);
 
@@ -37,6 +46,7 @@ describe('THA-9 limits and pagination', () => {
       maxPageResponseBytes: DEFAULT_MAX_PAGE_RESPONSE_BYTES,
       paginationCursorCapacity: DEFAULT_PAGINATION_CURSOR_CAPACITY,
       paginationCursorTtlMs: DEFAULT_PAGINATION_CURSOR_TTL_MS,
+      repoCacheBytes: DEFAULT_REPO_CACHE_BYTES,
     });
     for (const prop of Object.keys(resolveLimits({}))) {
       for (const bad of ['1', null]) {
@@ -321,6 +331,49 @@ describe('THA-9 limits and pagination', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  test('the repository cache evicts the least recently used repository past its byte budget, and an evicted repository reopens intact', async () => {
+    const backend = new MemoryBackend();
+    const owner = Identity.create();
+    const seed = createServer({ backend });
+    for (const name of ['a', 'b', 'c']) {
+      const local = await commitLocal(owner, 'f.txt', { content: name });
+      await createRepo(seed, name, owner);
+      await post(seed, `/repos/${name}/push`, local.bundle, owner);
+      await post(
+        seed,
+        `/repos/${name}/land`,
+        await landBody(seed.fetch, name, local.heads, owner),
+        owner
+      );
+    }
+    const pull = async (srv: Server, name: string): Promise<string> =>
+      (await get(srv, `/repos/${name}/pull?view=main`)).text();
+
+    // The three repositories are the same size; budget for two of them.
+    let oneRepo = 0;
+    const measure = createServer({
+      backend,
+      onRepoCache: (event) => (oneRepo = event.estimatedBytes),
+    });
+    const pulledB = await pull(measure, 'b');
+    expect(oneRepo).toBeGreaterThan(0);
+
+    const events: string[] = [];
+    const srv = createServer({
+      backend,
+      repoCacheBytes: 2 * oneRepo + Math.floor(oneRepo / 2),
+      onRepoCache: (event) => {
+        events.push(`${event.action} ${event.repo}`);
+        expect(event.cachedBytes).toBeLessThanOrEqual(3 * oneRepo);
+      },
+    });
+    for (const name of ['a', 'b', 'a', 'c']) await pull(srv, name);
+    // Reading 'a' again made 'b' the least recently used.
+    expect(events).toEqual(['open a', 'open b', 'open c', 'evict b']);
+    expect(await pull(srv, 'b')).toBe(pulledB);
+    expect(events.slice(4)).toEqual(['open b', 'evict a']);
   });
 
   test('reputation storage failures are not mislabeled as invalid DIDs', async () => {

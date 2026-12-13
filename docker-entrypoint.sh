@@ -22,6 +22,7 @@
 #   THADDEUS_PAGINATION_CURSOR_TTL_MS cursor idle expiry (default 300000)
 #   THADDEUS_REPLAY_NONCE_CAPACITY maximum live durable replay nonces (default 100000)
 #   THADDEUS_REQUEST_SKEW_MS accepted signed timestamp skew (default/max 300000)
+#   THADDEUS_REPO_CACHE_BYTES estimated memory for repositories kept open (default 268435456)
 #   THADDEUS_TRUST_HOSTS comma-separated foreign host DIDs whose proofs count
 set -eu
 
@@ -91,6 +92,9 @@ if [ -n "${THADDEUS_REPLAY_NONCE_CAPACITY:-}" ]; then
 fi
 if [ -n "${THADDEUS_REQUEST_SKEW_MS:-}" ]; then
   set -- "$@" --request-skew-ms "$THADDEUS_REQUEST_SKEW_MS"
+fi
+if [ -n "${THADDEUS_REPO_CACHE_BYTES:-}" ]; then
+  set -- "$@" --repo-cache-bytes "$THADDEUS_REPO_CACHE_BYTES"
 fi
 if [ -n "${THADDEUS_TRUST_HOSTS:-}" ]; then
   old_ifs="$IFS"

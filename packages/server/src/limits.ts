@@ -9,6 +9,9 @@ export const MAX_PAGE_SIZE: number = DEFAULT_MAX_PAGE_SIZE;
 export const DEFAULT_MAX_PAGE_RESPONSE_BYTES: number = 16 * 1024 * 1024;
 export const DEFAULT_PAGINATION_CURSOR_CAPACITY: number = 1_000;
 export const DEFAULT_PAGINATION_CURSOR_TTL_MS: number = 300_000;
+// Estimated memory the server may spend keeping repositories open between
+// requests. A repository in use stays open even when it alone is larger.
+export const DEFAULT_REPO_CACHE_BYTES: number = 256 * 1024 * 1024;
 
 export interface LimitConfig {
   readonly maxRequestBodyBytes?: number;
@@ -20,6 +23,7 @@ export interface LimitConfig {
   readonly maxPageResponseBytes?: number;
   readonly paginationCursorCapacity?: number;
   readonly paginationCursorTtlMs?: number;
+  readonly repoCacheBytes?: number;
 }
 
 export interface ResolvedLimits {
@@ -32,6 +36,7 @@ export interface ResolvedLimits {
   readonly maxPageResponseBytes: number;
   readonly paginationCursorCapacity: number;
   readonly paginationCursorTtlMs: number;
+  readonly repoCacheBytes: number;
 }
 
 export type InputLimitCode =
@@ -113,6 +118,10 @@ export function resolveLimits(config: LimitConfig): ResolvedLimits {
         config.paginationCursorTtlMs,
         DEFAULT_PAGINATION_CURSOR_TTL_MS
       )
+    ),
+    repoCacheBytes: positiveInteger(
+      'repoCacheBytes',
+      configuredOrDefault(config.repoCacheBytes, DEFAULT_REPO_CACHE_BYTES)
     ),
   };
   relationship(
