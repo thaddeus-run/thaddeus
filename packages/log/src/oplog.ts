@@ -579,13 +579,12 @@ export class OpLog {
     }
     // Advance one walk per cached projection, one op at a time, and take the
     // first that finishes: it needs the fewest new ops, and the others have
-    // walked no more than it has. An empty projection saves nothing over a
-    // fresh walk, so it is not a candidate.
+    // walked no more than it has.
     const walks: { key: string; base: Projection; walker: Walker }[] = [];
     for (const [baseKey, base] of [...this.#projections]) {
       if (this.#stale(base)) {
         this.#projections.delete(baseKey);
-      } else if (base.reachable.size > 0) {
+      } else {
         walks.push({ key: baseKey, base, walker: this.#walker(base, heads) });
       }
     }
@@ -616,6 +615,11 @@ export class OpLog {
       };
       const walk = this.#walk(projection, heads);
       if (walk !== undefined) this.#apply(projection, walk, heads);
+    }
+    // An empty projection costs nothing to rebuild and would only take a
+    // slot from a live view, so it is never cached.
+    if (projection.reachable.size === 0) {
+      return projection;
     }
     this.#projections.set(key, projection);
     for (const old of this.#projections.keys()) {
