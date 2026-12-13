@@ -71,10 +71,18 @@ function Live({ url }: { url: string }): ReactNode {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     let running = false;
+    let retryAt = 0;
+    let backoff = 5000;
     async function load(previous?: WorkspaceInspection): Promise<void> {
       if (running || document.hidden) return;
-      running = true;
       clearTimeout(timer);
+      // The transfer window can outlast the browser's maximum timer.
+      const remaining = retryAt - Date.now();
+      if (remaining > 0) {
+        timer = setTimeout(resume, Math.min(remaining, 2_147_483_647));
+        return;
+      }
+      running = true;
       let retry = true;
       let delay = 5000;
       let watch: WorkspaceInspection | undefined;
@@ -93,6 +101,7 @@ function Live({ url }: { url: string }): ReactNode {
           ]),
         });
         if (res.ok) {
+          backoff = 5000;
           let data = await res.json<WorkspaceDirectory | WorkspaceInspection>();
           if ('pending' in data) {
             if (
@@ -106,6 +115,18 @@ function Live({ url }: { url: string }): ReactNode {
             delay = 0;
           }
           if (!controller.signal.aborted) setRead({ state: 'ready', data });
+        } else if (res.status === 429) {
+          // Hub sends Retry-After in seconds. Proof capacity has no ETA.
+          const seconds = Number(res.headers.get('Retry-After'));
+          retryAt = Date.now() + (seconds > 0 ? seconds * 1000 : backoff);
+          backoff = Math.min(backoff * 2, 60_000);
+          delay = 0;
+          if (!controller.signal.aborted)
+            setRead({
+              state: 'error',
+              message:
+                'Workspace request limit reached. Retrying automatically.',
+            });
         } else if (res.status === 409) {
           // Keep the last complete view while a run of saves settles.
           delay = 250;
@@ -288,6 +309,7 @@ function Inspection({ data }: { data: WorkspaceInspection }): ReactNode {
   const { workspace: w, changes, lastSave, checkpoints, landing, file } = data;
   const search = Route.useSearch();
   const previous = search.from === 'previous';
+  const filePage = { workspace: w.id, checkpointAfter: search.checkpointAfter };
   const paths = previous ? (lastSave?.changes ?? []) : changes.changes;
   const next = changes.next;
   return (
@@ -427,7 +449,7 @@ function Inspection({ data }: { data: WorkspaceInspection }): ReactNode {
             to="."
             className="lnk"
             search={{
-              workspace: w.id,
+              ...filePage,
               ...(typeof next === 'string'
                 ? { after: next }
                 : { position: String(next.position) }),
@@ -437,7 +459,7 @@ function Inspection({ data }: { data: WorkspaceInspection }): ReactNode {
           </Link>
         )}
         {(search.after !== undefined || search.position !== undefined) && (
-          <Link to="." className="lnk" search={{ workspace: w.id }}>
+          <Link to="." className="lnk" search={filePage}>
             First files
           </Link>
         )}

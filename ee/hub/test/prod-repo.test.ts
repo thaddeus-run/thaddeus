@@ -805,6 +805,9 @@ describe('browser pages', () => {
       await page.getByRole('button', { name: 'Refresh' }).click();
       await page.getByRole('link', { name: 'src/other.ts' }).waitFor();
       expect(await page.locator('diffs-container').count()).toBe(0);
+      await page.getByRole('link', { name: 'src/other.ts' }).click();
+      await lineOnScreen(page, /export \{\}/, { timeout: 20000 });
+      await page.getByText('third', { exact: true }).waitFor();
       await client.share(id, [], 1);
       await page.getByRole('alert').waitFor();
       expect(await page.locator('diffs-container').count()).toBe(0);

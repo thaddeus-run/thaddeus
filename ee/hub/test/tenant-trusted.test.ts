@@ -1232,6 +1232,15 @@ describe('remote workspaces through signed hub routes', () => {
       encodeRecord({ ...entry, id: 'damaged' })
     ).toString('base64');
     try {
+      // The tenant has already folded this entry. Its reread for Last save
+      // must also treat undecodable bytes as a storage fault.
+      await probeIn(dev, orgId, {
+        op: 'put',
+        key,
+        value: Buffer.from('{').toString('base64'),
+      });
+      expect((await alice.fetch(file)).status).toBe(503);
+      expect(await (await bob.fetch(file)).text()).toBe(NOT_FOUND);
       await probeIn(dev, orgId, { op: 'put', key, value: broken });
       await evict(dev, orgId);
       expect(await (await alice.fetch(api)).text()).toBe(NOT_FOUND);

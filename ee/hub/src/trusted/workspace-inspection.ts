@@ -86,6 +86,27 @@ async function lastSave(
   };
 }
 
+// On a cold tenant get() decodes the journal as it folds it. On a warm
+// tenant only lastSave needs to decode the latest entry again.
+async function readJournal(
+  workspaces: Workspaces,
+  backend: Backend,
+  auth: Authorization,
+  id: string
+) {
+  try {
+    const status = await workspaces.get(auth, id);
+    return { status, save: await lastSave(backend, auth, status) };
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof TypeError)
+      throw new WorkspaceError(
+        'invalid_record',
+        'Unreadable workspace journal.'
+      );
+    throw error;
+  }
+}
+
 // Read the two sides from the authorized change, never from content IDs in
 // the URL. A concurrent save or share must not splice two snapshots together.
 export async function inspectWorkspace(
@@ -104,7 +125,12 @@ export async function inspectWorkspace(
   const { id, path, after, checkpointAfter } = request;
   // Check membership before loading even a damaged journal.
   await workspaces.members(auth, id);
-  const status = await workspaces.get(auth, id);
+  const { status, save } = await readJournal(
+    workspaces,
+    service.backend,
+    auth,
+    id
+  );
   const changes = await workspaces.changes(
     auth,
     id,
@@ -115,13 +141,26 @@ export async function inspectWorkspace(
     id,
     checkpointAfter === undefined ? {} : { after: checkpointAfter }
   );
-  const save = await lastSave(service.backend, auth, status);
   const paths = request.from === 'previous' ? save?.changes : changes.changes;
-  const selected = paths?.find((change) => change.path === path);
+  let selected = paths?.find((change) => change.path === path);
+  // A save can push the selection past the end of a full page. Check the
+  // adjacent page under the same grants without walking an unbounded diff.
+  if (
+    request.from === 'base' &&
+    path !== null &&
+    selected === undefined &&
+    changes.next !== null &&
+    (typeof changes.next !== 'string' || path > changes.next)
+  ) {
+    const adjacent = await workspaces.changes(auth, id, {
+      after: changes.next,
+    });
+    selected = adjacent.changes.find((change) => change.path === path);
+  }
   if (path !== null && selected === undefined)
     throw new WorkspaceError('not_found', 'No readable change.');
   // The reader can reuse this comparison only if the journal still has
-  // the same head and this path still appears on the authorized page.
+  // the same head and this path is still an authorized change.
   const file =
     selected === undefined || request.fileHead === status.head
       ? null

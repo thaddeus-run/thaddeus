@@ -16,7 +16,12 @@ import {
   type WorkspaceOverview,
 } from '@thaddeus.run/workspace';
 
-import { type Outcome, type Signed, tenantOf } from '../trusted/client';
+import {
+  type Outcome,
+  type Signed,
+  tenantOf,
+  TrustedError,
+} from '../trusted/client';
 import type { InspectionRequest } from '../trusted/workspace-inspection';
 import { hubEnv } from './context';
 import { errorResponse, HubError, notFound, signInFirst } from './errors';
@@ -306,7 +311,7 @@ export async function listWorkspaces(
   if (!open.member || !open.admin) throw notFound();
   if (after !== null && !WORKSPACE_ID.test(after)) throw notFound();
   const outcome = await tenantOf(hubEnv(), open.orgId).workspaceOverview(
-    await open.sign(open.paths, open.except),
+    await signWorkspaceRead(open),
     after
   );
   if (!directory && !outcome.ok) throw notFound();
@@ -330,6 +335,22 @@ export async function listWorkspaces(
     workspaces: value.workspaces.map(row),
     next: value.next,
   };
+}
+
+// The first read may need a new credential. Issuing it can hit the same
+// proof limit as the read itself.
+async function signWorkspaceRead(open: OpenRepo): Promise<Signed> {
+  try {
+    return await open.sign(open.paths, open.except);
+  } catch (error) {
+    if (error instanceof TrustedError)
+      return workspaceValue<never>({
+        ok: false,
+        code: error.code,
+        message: error.message,
+      });
+    throw error;
+  }
 }
 
 // A missing grant and a missing workspace look alike. A store fault must
@@ -390,7 +411,7 @@ export async function workspacePage(
   if (viewer === null) throw signInFirst();
   const open = await openRepo(viewer, org, repo, 'read', 'member');
   const tenant = tenantOf(hubEnv(), open.orgId);
-  const sign = () => open.sign(open.paths, open.except);
+  const sign = () => signWorkspaceRead(open);
   if (id === null) {
     if (after !== null && !WORKSPACE_ID.test(after)) throw notFound();
     const page = open.admin
