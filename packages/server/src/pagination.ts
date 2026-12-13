@@ -52,16 +52,22 @@ export class PaginationError extends Error {
 
 interface CursorSession {
   readonly binding: string;
+  readonly resource?: string;
   readonly revision: number;
   readonly revisionNow: () => number;
   readonly source: BufferedPageSource<unknown>;
   expiresAt: number;
   timer?: ReturnType<typeof setTimeout>;
+  // Set by release(): the source is closed and the next page must fail.
+  released?: boolean;
 }
 
 interface PageInput<T> {
   readonly request: PageRequest;
   readonly binding: string;
+  // What the pages read, such as a repository name, so its owner can find and
+  // release the cursors that keep it in memory.
+  readonly resource?: string;
   readonly revisionNow: () => number;
   readonly createSource: () => Promise<PageSource<T>>;
   readonly render: (items: readonly T[], nextCursor: string | null) => unknown;
@@ -140,6 +146,10 @@ export class CursorRegistry {
         if (session !== undefined) await session.source.close();
         throw new PaginationError('pagination_cursor_invalid');
       }
+      // Its owner released what it read; release() already closed the source.
+      if (session.released === true) {
+        throw new PaginationError('pagination_snapshot_changed');
+      }
       capturedRevision = session.revision;
       source = session.source as BufferedPageSource<T>;
       // A cache eviction can replace the route's clock with a fresh instance.
@@ -191,6 +201,7 @@ export class CursorRegistry {
       }
       const nextCursor = await this.#store({
         binding: input.binding,
+        resource: input.resource,
         revision: capturedRevision,
         revisionNow: input.revisionNow,
         source: source as BufferedPageSource<unknown>,
@@ -204,6 +215,32 @@ export class CursorRegistry {
       await source.close();
       throw error;
     }
+  }
+
+  /** The resources that live, unreleased cursors read. */
+  heldResources(): Set<string> {
+    const held = new Set<string>();
+    for (const session of this.#sessions.values()) {
+      if (session.resource !== undefined && session.released !== true) {
+        held.add(session.resource);
+      }
+    }
+    return held;
+  }
+
+  /**
+   * Closes the source of every live cursor that reads this resource, so the
+   * memory it holds is freed now, and keeps each cursor so its next page fails
+   * with pagination_snapshot_changed rather than reading a closed source.
+   */
+  async release(resource: string): Promise<void> {
+    const closing: Promise<void>[] = [];
+    for (const session of this.#sessions.values()) {
+      if (session.resource !== resource || session.released === true) continue;
+      session.released = true;
+      closing.push(session.source.close());
+    }
+    await Promise.all(closing);
   }
 
   /** Idempotently invalidates every outstanding cursor and releases resources. */

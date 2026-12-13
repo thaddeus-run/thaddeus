@@ -129,7 +129,7 @@ describe('THA-9 limits and pagination', () => {
     await srv.close();
   });
 
-  test('enforces cursor capacity 429, concurrency single-winner, TTL cleanup, and shutdown race', async () => {
+  test('enforces cursor capacity 429, concurrency single-winner, TTL cleanup, shutdown race, and resource release', async () => {
     const owner = Identity.create();
     const srv = createServer({
       backend: new MemoryBackend(),
@@ -202,6 +202,43 @@ describe('THA-9 limits and pagination', () => {
     });
     expect(registry.activeCount).toBe(0);
     expect(closeCalls).toBe(1);
+
+    // Releasing a resource closes its cursors' sources at once, not at
+    // expiry, and their next page fails instead of reading a closed source.
+    const owned = new CursorRegistry({
+      defaultPageSize: 1,
+      maxPageSize: 1,
+      maxPageResponseBytes: 1_024,
+      cursorCapacity: 2,
+      cursorTtlMs: 60_000,
+    });
+    const closed: string[] = [];
+    const ownedPage = (resource: string, cursor?: string) =>
+      owned.page({
+        request: { limit: 1, ...(cursor === undefined ? {} : { cursor }) },
+        binding: resource,
+        resource,
+        revisionNow: () => 0,
+        createSource: () =>
+          Promise.resolve<PageSource<string>>({
+            read: () => Promise.resolve({ items: ['item'], done: false }),
+            close: () => {
+              closed.push(resource);
+              return Promise.resolve();
+            },
+          }),
+        render: (items, nextCursor) => ({ items, nextCursor }),
+      });
+    await ownedPage('kept');
+    const freed = await ownedPage('freed');
+    expect([...owned.heldResources()].sort()).toEqual(['freed', 'kept']);
+    await owned.release('freed');
+    expect(closed).toEqual(['freed']);
+    expect([...owned.heldResources()]).toEqual(['kept']);
+    expect(
+      await expectRejects(ownedPage('freed', freed.nextCursor!))
+    ).toMatchObject({ code: 'pagination_snapshot_changed' });
+    await owned.close();
   });
 
   test('response byte cap is inclusive and an irreducible item returns 422', async () => {

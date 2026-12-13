@@ -682,12 +682,6 @@ export function createServer(config: ServerConfig): Server {
   // missed.
   const revealSchedule = new Map<string, number>();
   let revealScheduleLoad: Promise<void> | undefined;
-  // The page sources of live pagination cursors, per repository. Each source
-  // keeps its repository reachable, so trimRepoCache evicts these
-  // repositories last. When it must evict one, it closes the sources so the
-  // memory is released, and their next page fails with
-  // pagination_snapshot_changed as any eviction makes it.
-  const cursorSources = new Map<string, Set<{ close(): Promise<void> }>>();
   // Per-repo promise chain: each mutation awaits the previous, so a land's
   // read-heads -> re-point can't interleave with a concurrent push.
   const locks = new Map<string, Promise<unknown>>();
@@ -1200,6 +1194,10 @@ export function createServer(config: ServerConfig): Server {
 
   /** Drops all caches together so failed staged writes cannot remain visible. */
   function evictRepo(name: string): void {
+    // Live cursors over the repository would keep it in memory and read a
+    // snapshot that is no longer cached. Release them; their next page fails
+    // with pagination_snapshot_changed.
+    void cursorRegistry.release(name).catch(() => {});
     repoCache.delete(name);
     platform.forget(name);
     registries.delete(name);
@@ -1227,8 +1225,9 @@ export function createServer(config: ServerConfig): Server {
       ...repoRevisions.keys(),
     ]);
     // A stable sort keeps least recently used order within each group.
+    const held = cursorRegistry.heldResources();
     const order = [...names].sort(
-      (a, b) => Number(cursorSources.has(a)) - Number(cursorSources.has(b))
+      (a, b) => Number(held.has(a)) - Number(held.has(b))
     );
     let cachedBytes = cachedRepoBytes();
     for (const cached of order) {
@@ -1243,11 +1242,6 @@ export function createServer(config: ServerConfig): Server {
       evictRepo(cached);
       repoRevisions.delete(cached);
       names.delete(cached);
-      const sources = cursorSources.get(cached);
-      if (sources !== undefined) {
-        cursorSources.delete(cached);
-        for (const source of sources) void source.close().catch(() => {});
-      }
       if (repo === undefined) continue;
       const repoBytes = estimatedRepoBytes(repo);
       cachedBytes -= repoBytes;
@@ -1442,39 +1436,13 @@ export function createServer(config: ServerConfig): Server {
     return response;
   }
 
-  /**
-   * Records a cursor's page source against its repository until the source
-   * closes (last page, expiry, invalidation, or eviction of the repository),
-   * so trimRepoCache can evict that repository last and release the source.
-   */
-  function holdRepoForCursor<T>(
-    name: string,
-    source: import('./pagination').PageSource<T>
-  ): import('./pagination').PageSource<T> {
-    let live = cursorSources.get(name);
-    if (live === undefined) {
-      live = new Set();
-      cursorSources.set(name, live);
-    }
-    const held: import('./pagination').PageSource<T> = {
-      read: (maxEntries) => source.read(maxEntries),
-      close: async () => {
-        const sources = cursorSources.get(name);
-        sources?.delete(held);
-        if (sources?.size === 0) cursorSources.delete(name);
-        await source.close();
-      },
-    };
-    live.add(held);
-    return held;
-  }
-
   /** Builds one revision-bound page and maps stable pagination failures. */
   async function paged<T>(input: {
     readonly url?: URL;
     readonly request?: PageRequest;
     readonly binding: string;
-    // The repository the pages read, kept open while a cursor is live.
+    // The repository the pages read. A live cursor keeps it in memory, so
+    // trimRepoCache evicts it last and evictRepo releases the cursor.
     readonly repo?: string;
     readonly revisionNow: () => number;
     readonly createSource: () => Promise<import('./pagination').PageSource<T>>;
@@ -1492,15 +1460,12 @@ export function createServer(config: ServerConfig): Server {
           defaultPageSize: limits.defaultPageSize,
           maxPageSize: limits.maxPageSize,
         });
-      const { repo } = input;
       const result = await cursorRegistry.page({
         request,
         binding: input.binding,
+        resource: input.repo,
         revisionNow: input.revisionNow,
-        createSource:
-          repo === undefined
-            ? input.createSource
-            : async () => holdRepoForCursor(repo, await input.createSource()),
+        createSource: input.createSource,
         render: input.render,
         maxBytes: input.maxBytes,
         isWithinLimit: input.isWithinLimit,
