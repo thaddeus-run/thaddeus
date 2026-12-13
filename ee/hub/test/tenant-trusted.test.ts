@@ -15,6 +15,7 @@ import {
 import { address, decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import {
   closeSession,
+  journalKey,
   openSession,
   WorkspaceClient,
   WorkspaceRefusal,
@@ -1133,6 +1134,155 @@ describe('remote workspaces through signed hub routes', () => {
     );
   });
 
+  test('THA-154: a shared web key can inspect only its paths, and sees a storage failure recover', async () => {
+    const api = `/api/workspaces/${org}/app`;
+    const { client } = await agent(aliceKey);
+    const ws = await client.create({ name: 'inspection' });
+    const read = `${api}?workspace=${ws.id}`;
+    const file = `${read}&path=src/lib.rs`;
+    const first = await client.write(
+      ws.id,
+      [
+        {
+          kind: 'write',
+          path: 'src/lib.rs',
+          bytes: enc('pub fn ready() {}\n'),
+        },
+        { kind: 'write', path: 'private.txt', bytes: enc('hidden text') },
+      ],
+      { retry: 'save', batch: { client: 'editor', seq: 1 }, expect: { seq: 0 } }
+    );
+    const check = await client.checkpoint(ws.id, 'first');
+    const proposed = await client.propose(ws.id, check.seq);
+    expect(await (await alice.fetch(file)).text()).toBe(NOT_FOUND);
+    const shared = await alice.fetch(`${api}?directory=1`);
+    expect(await shared.json()).toMatchObject({ webKey: aliceWeb });
+    await client.share(
+      ws.id,
+      [{ did: aliceWeb, scopes: ['read'], paths: ['src/**'] }],
+      0
+    );
+    expect(
+      await (await alice.fetch(`${api}?directory=1`)).json()
+    ).toMatchObject({
+      workspaces: expect.arrayContaining([
+        expect.objectContaining({ id: ws.id }),
+      ]),
+    });
+    const result = await alice.fetch(file);
+    expect(result.status).toBe(200);
+    expect(result.headers.get('cache-control')).toContain('no-store');
+    const body = await result.text();
+    expect(body).not.toContain('private.txt');
+    expect(body).not.toContain('hidden text');
+    expect(body).not.toContain(orgId);
+    expect(JSON.parse(body)).toMatchObject({
+      workspace: { id: ws.id, head: first.entry, seq: 1, base: ws.base },
+      pending: false,
+      lastSave: { kind: 'write', batch: 1 },
+      changes: {
+        hidden: 1,
+        changes: [
+          {
+            path: 'src/lib.rs',
+            before: cid(WS_FILES['src/lib.rs']),
+            after: cid('pub fn ready() {}\n'),
+          },
+        ],
+      },
+      checkpoints: {
+        checkpoints: [
+          {
+            id: check.id,
+            journal: check.journal,
+            revision: check.revision,
+            proposal: { id: proposed.proposal.id },
+          },
+        ],
+      },
+      file: {
+        status: 'text',
+        patch: expect.stringContaining('-pub fn run() {}\n+pub fn ready() {}'),
+        symbols: {
+          after: [
+            { name: 'ready', id: expect.stringMatching(/^[0-9a-f]{64}$/) },
+          ],
+        },
+      },
+    });
+    expect(await (await alice.fetch(`${read}&path=private.txt`)).text()).toBe(
+      NOT_FOUND
+    );
+    const same = `${file}&fileHead=${first.entry}`;
+    expect(await (await alice.fetch(same)).json()).toMatchObject({
+      file: null,
+      workspace: { head: first.entry },
+    });
+    expect(await (await bob.fetch(file)).text()).toBe(NOT_FOUND);
+    expect((await fetch(dev.base + file)).status).toBe(401);
+
+    const key = journalKey(orgId, 'app', ws.id, 1);
+    const original = (await probeIn(dev, orgId, { op: 'get', key })) as {
+      value: string;
+    };
+    const entry = decodeRecord(Buffer.from(original.value, 'base64')) as {
+      id: string;
+    };
+    const broken = Buffer.from(
+      encodeRecord({ ...entry, id: 'damaged' })
+    ).toString('base64');
+    try {
+      await probeIn(dev, orgId, { op: 'put', key, value: broken });
+      await evict(dev, orgId);
+      expect(await (await alice.fetch(api)).text()).toBe(NOT_FOUND);
+      for (const url of [`${api}?directory=1`, file]) {
+        const failed = await alice.fetch(url);
+        expect(failed.status).toBe(503);
+        expect(await failed.text()).not.toContain(orgId);
+      }
+      expect(await (await bob.fetch(file)).text()).toBe(NOT_FOUND);
+    } finally {
+      await probeIn(dev, orgId, { op: 'put', key, value: original.value });
+      await evict(dev, orgId);
+    }
+    await client.patch(
+      ws.id,
+      [{ path: 'src/lib.rs', edits: [{ find: 'ready', replace: 'next' }] }],
+      { expect: { seq: 1 } }
+    );
+    expect(await (await alice.fetch(same)).json()).toMatchObject({
+      workspace: { seq: 2 },
+      lastSave: { kind: 'patch' },
+      file: { patch: expect.stringContaining('+pub fn next() {}') },
+      checkpoints: { checkpoints: [{ journal: { seq: 1 } }] },
+    });
+    const member = await (
+      await bob.fetch(`${api}?directory=1`)
+    ).json<{ webKey: string }>();
+    await client.share(
+      ws.id,
+      [
+        {
+          did: member.webKey,
+          scopes: ['read'],
+          paths: ['**'],
+          except: ['src/lib.rs'],
+        },
+      ],
+      1
+    );
+    expect(await (await alice.fetch(file)).text()).toBe(NOT_FOUND);
+    expect(await (await alice.fetch(same)).text()).toBe(NOT_FOUND);
+    expect(await (await bob.fetch(`${api}?directory=1`)).json()).toMatchObject({
+      admin: false,
+      workspaces: [{ id: ws.id }],
+    });
+    expect(await (await bob.fetch(`${file}&from=previous`)).text()).toBe(
+      NOT_FOUND
+    );
+    expect(await (await bob.fetch(read)).text()).not.toContain('src/lib.rs');
+  });
+
   test('enforces session close/renewal, member removal, machine usage metering, and storage limits', async () => {
     const aliceId = await userIdOf(dev, 'alice@hub.test');
     const report = () => meter(dev, `org|${orgId}`, 'report');
@@ -1266,7 +1416,12 @@ describe('remote workspaces through signed hub routes', () => {
       { kind: 'write', path: 'docs/landed.md', bytes: enc('landed\n') },
     ]);
     const checkpoint = await lander.client.checkpoint(ws.id, 'ready');
-    await lander.client.propose(ws.id, 'ready');
+    const { proposal } = await lander.client.propose(ws.id, 'ready');
+    await lander.client.share(
+      ws.id,
+      [{ did: aliceWeb, scopes: ['read'], paths: ['**'] }],
+      0
+    );
     const full = async <T>(work: () => Promise<T>): Promise<T> => {
       await setLimit(dev, org, { storage: (await usageOf(dev, org)).bytes });
       try {
@@ -1288,6 +1443,13 @@ describe('remote workspaces through signed hub routes', () => {
       landed
     );
 
+    const inspection = await alice.fetch(
+      `/api/workspaces/${org}/app?workspace=${ws.id}`
+    );
+    expect(await inspection.json()).toMatchObject({
+      baseMoved: true,
+      landing: { proposal: proposal.id, version: landed.version },
+    });
     const versions = await alice.fetch(`/api/versions/${org}/app`);
     const listed: { version: number }[] = await versions.json();
     expect(listed[0]?.version).toBe(landed.version);

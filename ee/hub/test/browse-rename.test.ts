@@ -509,6 +509,17 @@ describe('organization handle rename', () => {
       `/api/raw/${renSecond}/web/src/a.ts?at=1`,
     ]);
     expect(redir.headers.get('cache-control')).toBe('private, no-store');
+    // A saved inspector link must stay on the same file and comparison.
+    const selection = new URLSearchParams({
+      workspace: randomHex(16),
+      path: 'src/a.ts',
+      from: 'previous',
+    });
+    const moved = await alice.fetch(`/${renFirst}/web/workspaces?${selection}`);
+    expect([moved.status, moved.headers.get('location')]).toEqual([
+      308,
+      `/${renSecond}/web/workspaces?${selection}`,
+    ]);
     expect((await setMember(alice, renFirst, 'erin@hub.test', [])).status).toBe(
       404
     );

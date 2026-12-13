@@ -1,5 +1,6 @@
 import { Link, useRouter, useRouterState } from '@tanstack/react-router';
 import {
+  createContext,
   type ReactNode,
   useEffect,
   useLayoutEffect,
@@ -30,6 +31,9 @@ import { setTheme, useTheme } from '@/lib/theme';
 import type { getPlaces } from '@/server/fns';
 
 type Orgs = Awaited<ReturnType<typeof getPlaces>>;
+
+// Both the member and public layouts already load this list for the rail.
+export const Places = createContext<Orgs>([]);
 
 // What one place in the rail holds. The current one sits on a white panel,
 // and that panel is one element shared by every link (`layoutId`), so it
@@ -384,7 +388,7 @@ export function AppFrame(props: {
           </Link>
         </header>
         <main className="flex min-h-0 flex-1 flex-col gap-2">
-          {props.children}
+          <Places value={orgs}>{props.children}</Places>
         </main>
       </div>
     </div>

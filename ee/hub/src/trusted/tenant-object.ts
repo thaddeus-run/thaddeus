@@ -47,6 +47,7 @@ import {
   callWorkspace,
   decodeBody,
   isFault,
+  type ListResult,
   servedBy,
   whileServedBy,
   type WorkspaceOp,
@@ -82,6 +83,11 @@ import {
   withDatabase,
   writeStorageDay,
 } from './usage-days';
+import {
+  type InspectionRequest,
+  inspectWorkspace,
+  type WorkspaceInspection,
+} from './workspace-inspection';
 
 // One request to the backend, sent by the /__test/backend hook. Values travel
 // as base64, or as `fill` to have the object generate `size` bytes itself so
@@ -213,6 +219,10 @@ export const READ_AT_BUDGET = 8 * 1024 * 1024;
 export class TenantObject extends DurableObject<HubEnv> {
   readonly #tenant: string;
   #service: Service | undefined;
+  // Only requests the service has authorized and is storing. Unsent drafts
+  // stay on the agent's machine.
+  readonly #saving = new Set<WorkspaceRequest>();
+  readonly #saveEvents = new EventTarget();
   // Added to the clock by the /__test/ clock hook. Always 0 otherwise.
   #clockOffset = 0;
   // A method the /__test/ fail hook makes throw once, to test recovery,
@@ -828,6 +838,12 @@ export class TenantObject extends DurableObject<HubEnv> {
           now: () => Date.now() + this.#clockOffset,
           storing: async () => {
             if (storageLimit !== null) await this.#gate(storageLimit);
+            if (op === 'write' || op === 'patch') {
+              this.#saving.add(request);
+              this.#saveEvents.dispatchEvent(
+                new Event(`${request.repo}/${request.workspace}`)
+              );
+            }
           },
         },
         {
@@ -850,6 +866,12 @@ export class TenantObject extends DurableObject<HubEnv> {
         throw error;
       });
       return new Uint8Array(encodeRecord(result ?? null));
+    }).finally(() => {
+      if (this.#saving.delete(request)) {
+        this.#saveEvents.dispatchEvent(
+          new Event(`${request.repo}/${request.workspace}`)
+        );
+      }
     });
   }
 
@@ -873,6 +895,49 @@ export class TenantObject extends DurableObject<HubEnv> {
         await this.#authorize(signed),
         after === null ? {} : { after }
       );
+    });
+  }
+
+  async sharedWorkspaces(
+    signed: Signed,
+    after: string | null
+  ): Promise<Outcome<ListResult>> {
+    return this.#read(signed, async (_, auth) =>
+      this.#svc().workspaces.list(auth, after === null ? {} : { after })
+    );
+  }
+
+  async workspaceInspection(
+    signed: Signed,
+    request: InspectionRequest
+  ): Promise<Outcome<WorkspaceInspection>> {
+    return this.#read(signed, async (_, auth) => {
+      const saving = () =>
+        [...this.#saving].some(
+          (save) => save.repo === auth.repo && save.workspace === request.id
+        );
+      if (request.pending !== undefined) {
+        await this.#svc().workspaces.members(auth, request.id);
+        if (request.pending === saving()) {
+          await this.#waitForSave(`${auth.repo}/${request.id}`);
+        }
+      }
+      return inspectWorkspace(this.#svc(), auth, request, saving);
+    });
+  }
+
+  // A polling read would often arrive only after a short save finished.
+  // Wake an open reader as the write starts or ends. The notification
+  // carries no data and inspectWorkspace rechecks access after the wait.
+  #waitForSave(key: string): Promise<void> {
+    return new Promise((resolve) => {
+      const wake = () => {
+        clearTimeout(timeout);
+        this.#saveEvents.removeEventListener(key, wake);
+        resolve();
+      };
+      const timeout = setTimeout(wake, 5000);
+      this.#saveEvents.addEventListener(key, wake);
     });
   }
 

@@ -27,6 +27,7 @@ import { Route as ApiKeysIndexRouteImport } from './routes/api/keys/index'
 import { Route as ApiOrgsIndexRouteImport } from './routes/api/orgs/index'
 import { Route as ApiSessionsIndexRouteImport } from './routes/api/sessions/index'
 import { Route as AppOrgRepoSettingsRouteImport } from './routes/_app/$org/$repo/settings'
+import { Route as AppOrgRepoWorkspacesRouteImport } from './routes/_app/$org/$repo/workspaces'
 import { Route as AppOrgSettingsGeneralRouteImport } from './routes/_app/$org/settings/general'
 import { Route as AppOrgSettingsMembersRouteImport } from './routes/_app/$org/settings/members'
 import { Route as AppOrgSettingsUsageRouteImport } from './routes/_app/$org/settings/usage'
@@ -143,6 +144,11 @@ const ApiSessionsIndexRoute = ApiSessionsIndexRouteImport.update({
 const AppOrgRepoSettingsRoute = AppOrgRepoSettingsRouteImport.update({
   id: '/$org/$repo/settings',
   path: '/$org/$repo/settings',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppOrgRepoWorkspacesRoute = AppOrgRepoWorkspacesRouteImport.update({
+  id: '/$org/$repo/workspaces',
+  path: '/$org/$repo/workspaces',
   getParentRoute: () => AppRoute,
 } as any)
 const AppOrgSettingsGeneralRoute = AppOrgSettingsGeneralRouteImport.update({
@@ -314,6 +320,7 @@ export interface FileRoutesByFullPath {
   '/api/orgs/': typeof ApiOrgsIndexRoute
   '/api/sessions/': typeof ApiSessionsIndexRoute
   '/$org/$repo/settings': typeof AppOrgRepoSettingsRoute
+  '/$org/$repo/workspaces': typeof AppOrgRepoWorkspacesRoute
   '/$org/settings/general': typeof AppOrgSettingsGeneralRoute
   '/$org/settings/members': typeof AppOrgSettingsMembersRoute
   '/$org/settings/usage': typeof AppOrgSettingsUsageRoute
@@ -361,6 +368,7 @@ export interface FileRoutesByTo {
   '/api/orgs': typeof ApiOrgsIndexRoute
   '/api/sessions': typeof ApiSessionsIndexRoute
   '/$org/$repo/settings': typeof AppOrgRepoSettingsRoute
+  '/$org/$repo/workspaces': typeof AppOrgRepoWorkspacesRoute
   '/$org/settings/general': typeof AppOrgSettingsGeneralRoute
   '/$org/settings/members': typeof AppOrgSettingsMembersRoute
   '/$org/settings/usage': typeof AppOrgSettingsUsageRoute
@@ -411,6 +419,7 @@ export interface FileRoutesById {
   '/api/orgs/': typeof ApiOrgsIndexRoute
   '/api/sessions/': typeof ApiSessionsIndexRoute
   '/_app/$org/$repo/settings': typeof AppOrgRepoSettingsRoute
+  '/_app/$org/$repo/workspaces': typeof AppOrgRepoWorkspacesRoute
   '/_app/$org/settings/general': typeof AppOrgSettingsGeneralRoute
   '/_app/$org/settings/members': typeof AppOrgSettingsMembersRoute
   '/_app/$org/settings/usage': typeof AppOrgSettingsUsageRoute
@@ -460,6 +469,7 @@ export interface FileRouteTypes {
     | '/api/orgs/'
     | '/api/sessions/'
     | '/$org/$repo/settings'
+    | '/$org/$repo/workspaces'
     | '/$org/settings/general'
     | '/$org/settings/members'
     | '/$org/settings/usage'
@@ -507,6 +517,7 @@ export interface FileRouteTypes {
     | '/api/orgs'
     | '/api/sessions'
     | '/$org/$repo/settings'
+    | '/$org/$repo/workspaces'
     | '/$org/settings/general'
     | '/$org/settings/members'
     | '/$org/settings/usage'
@@ -556,6 +567,7 @@ export interface FileRouteTypes {
     | '/api/orgs/'
     | '/api/sessions/'
     | '/_app/$org/$repo/settings'
+    | '/_app/$org/$repo/workspaces'
     | '/_app/$org/settings/general'
     | '/_app/$org/settings/members'
     | '/_app/$org/settings/usage'
@@ -746,6 +758,13 @@ declare module '@tanstack/react-router' {
       path: '/$org/$repo/settings'
       fullPath: '/$org/$repo/settings'
       preLoaderRoute: typeof AppOrgRepoSettingsRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/$org/$repo/workspaces': {
+      id: '/_app/$org/$repo/workspaces'
+      path: '/$org/$repo/workspaces'
+      fullPath: '/$org/$repo/workspaces'
+      preLoaderRoute: typeof AppOrgRepoWorkspacesRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/$org/settings/general': {
@@ -963,6 +982,7 @@ interface AppRouteChildren {
   AppSettingsSessionsRoute: typeof AppSettingsSessionsRoute
   AppSettingsUsageRoute: typeof AppSettingsUsageRoute
   AppOrgRepoSettingsRoute: typeof AppOrgRepoSettingsRoute
+  AppOrgRepoWorkspacesRoute: typeof AppOrgRepoWorkspacesRoute
   AppOrgSettingsGeneralRoute: typeof AppOrgSettingsGeneralRoute
   AppOrgSettingsMembersRoute: typeof AppOrgSettingsMembersRoute
   AppOrgSettingsUsageRoute: typeof AppOrgSettingsUsageRoute
@@ -977,6 +997,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppSettingsSessionsRoute: AppSettingsSessionsRoute,
   AppSettingsUsageRoute: AppSettingsUsageRoute,
   AppOrgRepoSettingsRoute: AppOrgRepoSettingsRoute,
+  AppOrgRepoWorkspacesRoute: AppOrgRepoWorkspacesRoute,
   AppOrgSettingsGeneralRoute: AppOrgSettingsGeneralRoute,
   AppOrgSettingsMembersRoute: AppOrgSettingsMembersRoute,
   AppOrgSettingsUsageRoute: AppOrgSettingsUsageRoute,

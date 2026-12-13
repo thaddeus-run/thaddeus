@@ -1,0 +1,177 @@
+import {
+  type Authority,
+  type Authorization,
+  reaches,
+} from '@thaddeus.run/authority';
+import type { Migrator } from '@thaddeus.run/migrate';
+import { type Backend, decodeRecord } from '@thaddeus.run/store';
+import {
+  type ChangesResult,
+  type CheckpointsResult,
+  entryId,
+  type JournalEntry,
+  journalKey,
+  type PageCursor,
+  type PathChange,
+  WorkspaceError,
+  type Workspaces,
+  type WorkspaceStatus,
+} from '@thaddeus.run/workspace';
+
+import { inspectWorkspaceFile, type WorkspaceFile } from './workspace-file';
+
+export interface InspectionRequest {
+  readonly id: string;
+  readonly path: string | null;
+  readonly after?: PageCursor;
+  readonly checkpointAfter?: number;
+  readonly from: 'base' | 'previous';
+  readonly pending?: boolean;
+  readonly fileHead?: string;
+}
+
+interface Save {
+  readonly kind: JournalEntry['kind'];
+  readonly subject: string;
+  readonly batch: number | null;
+  readonly changes: readonly PathChange[];
+}
+
+export interface WorkspaceInspection {
+  readonly workspace: Omit<WorkspaceStatus, 'access'>;
+  readonly pending: boolean;
+  readonly lastSave: Save | null;
+  readonly changes: ChangesResult;
+  readonly checkpoints: CheckpointsResult;
+  readonly landing: {
+    readonly proposal: string;
+    readonly version: number;
+    readonly evidence: number;
+  } | null;
+  readonly baseMoved: boolean;
+  readonly file: WorkspaceFile | null;
+}
+
+// A workspace status pins the last durable transaction. Only return the
+// changes both grants cover, never the retry, credential or client label.
+async function lastSave(
+  backend: Backend,
+  auth: Authorization,
+  status: WorkspaceStatus
+): Promise<Save | null> {
+  if (status.head === null) return null;
+  const bytes = await backend.get(
+    journalKey(auth.tenant, auth.repo, status.id, status.seq)
+  );
+  const entry =
+    bytes === undefined ? null : (decodeRecord(bytes) as JournalEntry);
+  if (
+    entry === null ||
+    entry.id !== status.head ||
+    entryId(entry) !== status.head
+  ) {
+    throw new WorkspaceError(
+      'invalid_record',
+      'The saved transaction does not match the journal.'
+    );
+  }
+  const { paths, except } = status.access;
+  return {
+    kind: entry.kind,
+    subject: entry.actor.subject,
+    batch: entry.batch?.seq ?? null,
+    changes: entry.changes
+      .filter(({ path }) => auth.allows(path) && reaches(paths, except, path))
+      .map(({ path, before, after }) => ({ path, before, after })),
+  };
+}
+
+// Read the two sides from the authorized change, never from content IDs in
+// the URL. A concurrent save or share must not splice two snapshots together.
+export async function inspectWorkspace(
+  service: {
+    workspaces: Workspaces;
+    authority: Authority;
+    migrator: Migrator;
+    backend: Backend;
+  },
+  auth: Authorization,
+  request: InspectionRequest,
+  saving: () => boolean,
+  retries = 2
+): Promise<WorkspaceInspection> {
+  const { workspaces, authority } = service;
+  const { id, path, after, checkpointAfter } = request;
+  // Check membership before loading even a damaged journal.
+  await workspaces.members(auth, id);
+  const status = await workspaces.get(auth, id);
+  const changes = await workspaces.changes(
+    auth,
+    id,
+    after === undefined ? {} : { after }
+  );
+  const checkpoints = await workspaces.checkpoints(
+    auth,
+    id,
+    checkpointAfter === undefined ? {} : { after: checkpointAfter }
+  );
+  const save = await lastSave(service.backend, auth, status);
+  const paths = request.from === 'previous' ? save?.changes : changes.changes;
+  const selected = paths?.find((change) => change.path === path);
+  if (path !== null && selected === undefined)
+    throw new WorkspaceError('not_found', 'No readable change.');
+  // The reader can reuse this comparison only if the journal still has
+  // the same head and this path still appears on the authorized page.
+  const file =
+    selected === undefined || request.fileHead === status.head
+      ? null
+      : await inspectWorkspaceFile(service.migrator, auth, selected);
+
+  // Only the version immediately after this base can have landed a proposal.
+  const { base } = status;
+  const next = await authority.headAt(
+    auth.tenant,
+    auth.repo,
+    base.view,
+    base.version + 1
+  );
+  const landed =
+    next?.v === 2 &&
+    next.previous === base.head &&
+    checkpoints.checkpoints.some(
+      ({ proposal }) =>
+        proposal?.id === next.attempt && proposal.revision === next.revision
+    );
+  const { access: _access, ...workspace } = await workspaces.get(auth, id);
+  if (
+    status.head !== workspace.head ||
+    status.membersVersion !== workspace.membersVersion ||
+    status.base.head !== workspace.base.head ||
+    changes.seq !== workspace.seq
+  ) {
+    // A watch can wake just before the save commits. Start again with
+    // fresh access checks, but bound the work under continuous writes.
+    if (retries > 0)
+      return inspectWorkspace(service, auth, request, saving, retries - 1);
+    throw new WorkspaceError(
+      'conflict',
+      'Workspace changed during inspection.'
+    );
+  }
+  return {
+    workspace,
+    pending: saving(),
+    lastSave: save,
+    changes,
+    checkpoints,
+    file,
+    baseMoved: next !== null,
+    landing: landed
+      ? {
+          proposal: next.attempt,
+          version: next.version,
+          evidence: next.evidence.length,
+        }
+      : null,
+  };
+}

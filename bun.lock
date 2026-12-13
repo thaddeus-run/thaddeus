@@ -105,6 +105,7 @@
         "@tanstack/react-start": "catalog:",
         "@thaddeus.run/authority": "workspace:*",
         "@thaddeus.run/client": "workspace:*",
+        "@thaddeus.run/graph": "workspace:*",
         "@thaddeus.run/identity": "workspace:*",
         "@thaddeus.run/log": "workspace:*",
         "@thaddeus.run/migrate": "workspace:*",
