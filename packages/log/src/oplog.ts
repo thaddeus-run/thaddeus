@@ -40,6 +40,34 @@ function compareOps(x: Op, y: Op): number {
   return x.id < y.id ? -1 : x.id > y.id ? 1 : 0;
 }
 
+// Bitset helpers for conflicts(): bit i of a Uint32Array is word i >>> 5,
+// bit i & 31.
+function hasBit(bits: Uint32Array, i: number): boolean {
+  return ((bits[i >>> 5] ?? 0) & (1 << (i & 31))) !== 0;
+}
+
+function popcount(bits: Uint32Array): number {
+  let count = 0;
+  for (let word of bits) {
+    while (word !== 0) {
+      word &= word - 1;
+      count++;
+    }
+  }
+  return count;
+}
+
+function forEachBit(bits: Uint32Array, visit: (i: number) => void): void {
+  for (const [w, value] of bits.entries()) {
+    let word = value;
+    while (word !== 0) {
+      const low = word & -word;
+      visit(w * 32 + 31 - Math.clz32(low));
+      word ^= low;
+    }
+  }
+}
+
 // How many backend reads a cold load keeps in flight at once. Bounded so a
 // large repository cannot exhaust file descriptors or sockets.
 const LOAD_CONCURRENCY = 64;
@@ -53,7 +81,9 @@ async function* readAll(
 ): AsyncGenerator<[string, Uint8Array | undefined]> {
   for (let i = 0; i < keys.length; i += LOAD_CONCURRENCY) {
     const batch = keys.slice(i, i + LOAD_CONCURRENCY);
-    const values = await Promise.all(batch.map((key) => backend.get(key)));
+    const values = await Promise.all(
+      batch.map(async (key) => backend.get(key))
+    );
     for (const [j, key] of batch.entries()) {
       yield [key, values[j]];
     }
@@ -304,10 +334,15 @@ export class OpLog {
   }
 
   // Every op enters the log here, so the cached ops() order is dropped with it.
-  // Projections stay valid: an op's id fixes its parents, so a new op cannot
-  // change an existing head-set's closure, except by filling a missing parent,
-  // which #stale checks.
+  // Projections stay valid for a new id: an op's id fixes its parents, so it
+  // cannot change an existing head-set's closure, except by filling a missing
+  // parent, which #stale checks.
   #addOp(op: Op): void {
+    const previous = this.#ops.get(op.id);
+    if (previous !== undefined && previous !== op) {
+      // A re-ingested op replaces the stored record; projections hold the old.
+      this.#projections.clear();
+    }
     this.#ops.set(op.id, op);
     this.#sorted = undefined;
   }
@@ -455,7 +490,7 @@ export class OpLog {
   // projection extended by the ops it lacks, else a fresh walk. Extending is
   // what makes a write followed by a read cost the new ops, not the history.
   #project(heads: readonly string[]): Projection {
-    const key = [...heads].sort().join(' ');
+    const key = JSON.stringify([...heads].sort());
     const cached = this.#projections.get(key);
     this.#projections.delete(key);
     if (cached !== undefined && !this.#stale(cached)) {
@@ -598,22 +633,35 @@ export class OpLog {
       if (ops.length < 2) {
         continue; // one op cannot collide with itself
       }
-      // Ancestry is only ever asked between two ops on this path, so each op's
-      // same-path ancestors are computed once and dropped with the path.
-      const isAncestor = this.#samePathAncestry(path);
-      const concurrent = ops
-        .filter((a) =>
-          ops.some(
-            (b) => a.id !== b.id && !isAncestor(a, b) && !isAncestor(b, a)
-          )
-        )
-        // Drop ops superseded by a concurrent descendant on the same path, so
-        // the reported set is the minimal concurrent frontier — not the
-        // ancestors a later op already won over. (A chain a1→a2 plus a
-        // concurrent d must report {a2, d}, never {a1, a2, d}.)
-        .filter(
-          (a, _i, kept) => !kept.some((b) => a.id !== b.id && isAncestor(a, b))
-        );
+      // `ancestors[i]` is a bitset over `ops` of the ops in ops[i]'s strict
+      // ancestor closure. An op is concurrent with some other op exactly when
+      // its ancestors plus its descendants on this path number fewer than the
+      // P - 1 other ops. Then drop concurrent ops that are an ancestor of
+      // another concurrent op, so the reported set is the minimal concurrent
+      // frontier — not the ancestors a later op already won over. (A chain
+      // a1→a2 plus a concurrent d must report {a2, d}, never {a1, a2, d}.)
+      const ancestors = this.#samePathAncestors(path, ops);
+      const descendants = new Int32Array(ops.length);
+      for (const bits of ancestors) {
+        forEachBit(bits, (i) => descendants[i]++);
+      }
+      const words = Math.ceil(ops.length / 32);
+      const isConcurrent = new Uint32Array(words);
+      for (const [i, bits] of ancestors.entries()) {
+        if (popcount(bits) + (descendants[i] ?? 0) < ops.length - 1) {
+          isConcurrent[i >>> 5] |= 1 << (i & 31);
+        }
+      }
+      const superseded = new Uint32Array(words);
+      forEachBit(isConcurrent, (i) => {
+        const bits = ancestors[i];
+        for (let w = 0; bits !== undefined && w < words; w++) {
+          superseded[w] |= (bits[w] ?? 0) & (isConcurrent[w] ?? 0);
+        }
+      });
+      const concurrent = ops.filter(
+        (_op, i) => hasBit(isConcurrent, i) && !hasBit(superseded, i)
+      );
       if (concurrent.length > 1) {
         // The LWW winner is the last in (lamport, id) order — `ordered` already
         // sorts that way, so the max-index concurrent op wins.
@@ -630,12 +678,14 @@ export class OpLog {
     return out;
   }
 
-  // isAncestor(a, b) for two ops on `path`: true when a is b or is in b's
-  // ancestor closure. Memoizes, per op, the set of `path` ops in its closure.
-  // A walk from an op stops at the first `path` op on each route, because that
-  // op's own set already covers everything behind it.
-  #samePathAncestry(path: string): (a: Op, b: Op) => boolean {
-    const memo = new Map<string, Set<string>>();
+  // For each op in `ops` (every reachable op on `path`), a bitset over `ops`
+  // of the ones in its strict ancestor closure: P²/32 words for P ops. A walk
+  // from an op stops at the first `path` op on each route, because that op's
+  // own bitset already covers everything behind it.
+  #samePathAncestors(path: string, ops: readonly Op[]): Uint32Array[] {
+    const index = new Map(ops.map((op, i) => [op.id, i] as const));
+    const words = Math.ceil(ops.length / 32);
+    const memo = new Map<string, Uint32Array>();
     const nearestOf = new Map<string, Op[]>();
     const nearest = (op: Op): Op[] => {
       let found = nearestOf.get(op.id);
@@ -664,7 +714,7 @@ export class OpLog {
       nearestOf.set(op.id, found);
       return found;
     };
-    const ancestors = (root: Op): Set<string> => {
+    for (const root of ops) {
       const pending = [root];
       while (pending.length > 0) {
         const op = pending.at(-1);
@@ -681,19 +731,22 @@ export class OpLog {
           pending.push(...unresolved);
           continue;
         }
-        const set = new Set<string>();
+        const bits = new Uint32Array(words);
         for (const n of near) {
-          set.add(n.id);
-          for (const id of memo.get(n.id) ?? []) {
-            set.add(id);
+          const at = index.get(n.id);
+          if (at !== undefined) {
+            bits[at >>> 5] |= 1 << (at & 31);
+          }
+          const inherited = memo.get(n.id);
+          for (let w = 0; inherited !== undefined && w < words; w++) {
+            bits[w] |= inherited[w] ?? 0;
           }
         }
-        memo.set(op.id, set);
+        memo.set(op.id, bits);
         pending.pop();
       }
-      return memo.get(root.id) ?? new Set();
-    };
-    return (a, b) => a.id === b.id || ancestors(b).has(a.id);
+    }
+    return ops.map((op) => memo.get(op.id) ?? new Uint32Array(words));
   }
 
   // Verify a stored op's signature + id integrity. False if the id is unknown.

@@ -97,7 +97,9 @@ async function* readAll(
 ): AsyncGenerator<[string, Uint8Array | undefined]> {
   for (let i = 0; i < keys.length; i += LOAD_CONCURRENCY) {
     const batch = keys.slice(i, i + LOAD_CONCURRENCY);
-    const values = await Promise.all(batch.map((key) => backend.get(key)));
+    const values = await Promise.all(
+      batch.map(async (key) => backend.get(key))
+    );
     for (const [j, key] of batch.entries()) {
       yield [key, values[j]];
     }

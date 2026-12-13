@@ -338,6 +338,23 @@ describe('THA-21 OpLog projections', () => {
     expect(log.materialize('main').size).toBeGreaterThan(before.size);
     check(1001);
 
+    // A same-path op merging two concurrent ones is comparable to both, so the
+    // pair is still reported, as before THA-21.
+    const root = sign('m.ts', [], false);
+    const [x, y] = [
+      sign('m.ts', [root.id], false),
+      sign('m.ts', [root.id], true),
+    ];
+    for (const op of [root, x, y]) log.append(op);
+    const merge = sign('m.ts', [x.id, y.id].sort(), false);
+    log.append(merge);
+    log.view('merge', [merge.id]);
+    views.set('merge', [merge.id]);
+    check(2000);
+    expect(log.conflicts('merge').map((c) => [...c.ops].sort())).toEqual([
+      [x.id, y.id].sort(),
+    ]);
+
     expect(mismatches).toEqual([]);
     expect(withConflicts).toBeGreaterThan(50);
     expect(log.get(parent.id)).toEqual(parent);
