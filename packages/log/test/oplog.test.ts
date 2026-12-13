@@ -262,13 +262,24 @@ describe('THA-21 OpLog projections', () => {
     };
     const ref = { id: 'obj', plaintext_id: 'pt' };
     const views = new Map<string, string[]>([['main', []]]);
-    const sign = (path: string, parents: readonly string[], tomb: boolean) => {
+    const sign = (
+      path: string,
+      parents: readonly string[],
+      tomb: boolean,
+      tag = ''
+    ) => {
       const lamport =
         parents.length === 0
           ? 0
           : 1 + Math.max(...parents.map((p) => log.get(p)?.lamport ?? 0));
       return signOp(
-        { path, parents, lamport, at: AT, payload: tomb ? null : ref },
+        {
+          path,
+          parents,
+          lamport,
+          at: AT,
+          payload: tomb ? null : { ...ref, id: `obj${tag}` },
+        },
         author
       );
     };
@@ -367,6 +378,30 @@ describe('THA-21 OpLog projections', () => {
     expect(log.conflicts('merge').map((c) => [...c.ops].sort())).toEqual([
       [v.id, w.id].sort(),
     ]);
+
+    // Every tip neighbours every root through one merge on another path, so
+    // conflicts() stops storing neighbours and walks on every lookup. The
+    // tips stay reported after a same-path merge, as before THA-21.
+    const roots = Array.from({ length: 70 }, (_, k) =>
+      sign('w.ts', [], false, `root${k}`)
+    );
+    for (const op of roots) log.append(op);
+    const join = sign('j.ts', roots.map((r) => r.id).sort(), false);
+    log.append(join);
+    const tips = Array.from({ length: 70 }, (_, k) => {
+      const tip = sign('w.ts', [join.id], false, `tip${k}`);
+      log.append(tip);
+      return tip;
+    });
+    // A last op merging every tip is comparable to all of them.
+    const close = sign('w.ts', tips.map((t) => t.id).sort(), false, 'close');
+    log.append(close);
+    log.view('wide', [close.id]);
+    views.set('wide', [close.id]);
+    check(3000);
+    expect(
+      log.conflicts('wide').find((c) => c.path === 'w.ts')?.ops
+    ).toHaveLength(70);
 
     expect(mismatches).toEqual([]);
     expect(withConflicts).toBeGreaterThan(50);

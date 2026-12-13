@@ -40,44 +40,92 @@ function compareOps(x: Op, y: Op): number {
   return x.id < y.id ? -1 : x.id > y.id ? 1 : 0;
 }
 
-// Kahn's algorithm over a DAG given each node's parents and children.
-function topologicalOrder(
-  parents: readonly (readonly number[])[],
-  children: readonly (readonly number[])[]
-): number[] {
-  const waiting = parents.map((p) => p.length);
-  const order: number[] = [];
-  for (const [i, count] of waiting.entries()) {
-    if (count === 0) order.push(i);
-  }
-  for (let k = 0; k < order.length; k++) {
-    for (const c of children[order[k] ?? 0] ?? []) {
-      waiting[c] = (waiting[c] ?? 0) - 1;
-      if (waiting[c] === 0) order.push(c);
-    }
-  }
-  return order;
+// A topological position for every op in `ops` (an ancestor-closed set) and
+// each op's children within it. conflicts() builds it once per call.
+interface ReachableDag {
+  readonly position: Map<string, number>;
+  readonly children: Map<string, Op[]>;
 }
 
-// Walks `order` keeping the maximal nodes seen so far. result[i] is true when
-// every node before i in `order` is reachable from i through `edges`, which
-// holds exactly when those maximal nodes are all among i's direct edges.
+// Kahn's algorithm over `ops`; parents outside the set are ignored.
+function reachableDag(ops: readonly Op[]): ReachableDag {
+  const inSet = new Set(ops.map((op) => op.id));
+  const children = new Map<string, Op[]>();
+  const waiting = new Map<string, number>();
+  for (const op of ops) {
+    const parents = new Set(op.parents.filter((id) => inSet.has(id)));
+    waiting.set(op.id, parents.size);
+    for (const parent of parents) {
+      const list = children.get(parent);
+      if (list === undefined) children.set(parent, [op]);
+      else list.push(op);
+    }
+  }
+  const order = ops.filter((op) => waiting.get(op.id) === 0);
+  for (let k = 0; k < order.length; k++) {
+    const op = order[k];
+    for (const child of (op === undefined ? undefined : children.get(op.id)) ??
+      []) {
+      const left = (waiting.get(child.id) ?? 0) - 1;
+      waiting.set(child.id, left);
+      if (left === 0) order.push(child);
+    }
+  }
+  return {
+    position: new Map(order.map((op, i) => [op.id, i] as const)),
+    children,
+  };
+}
+
+// The first ops on `path` reached from `from` along `next`, one per route.
+function nearestOnPath(
+  from: Op,
+  path: string,
+  next: (op: Op) => readonly Op[]
+): Op[] {
+  const found: Op[] = [];
+  const seen = new Set<string>();
+  const stack = [...next(from)];
+  while (stack.length > 0) {
+    const op = stack.pop();
+    if (op === undefined || seen.has(op.id)) {
+      continue;
+    }
+    seen.add(op.id);
+    if (op.path === path) {
+      found.push(op);
+    } else {
+      stack.push(...next(op));
+    }
+  }
+  return found;
+}
+
+// `order` lists indexes so that every index comes after the ones `edges`
+// leads to from it. Walking it while keeping the maximal indexes seen so far,
+// result[i] is true when every earlier index is in i's `edges` closure:
+// exactly when every maximal one is among i's direct edges.
 function comparableSweep(
   order: readonly number[],
-  edges: readonly (readonly number[])[]
+  edges: (i: number) => readonly number[]
 ): boolean[] {
-  const result = new Array<boolean>(edges.length).fill(false);
+  const result: boolean[] = [];
   const maximal = new Set<number>();
   for (const i of order) {
-    const direct = edges[i] ?? [];
-    result[i] =
-      maximal.size <= direct.length &&
-      [...maximal].every((m) => direct.includes(m));
-    for (const d of direct) maximal.delete(d);
+    const before = maximal.size;
+    let covered = 0;
+    for (const e of edges(i)) {
+      if (maximal.delete(e)) covered++;
+    }
+    result[i] = covered === before;
     maximal.add(i);
   }
   return result;
 }
+
+// How many nearest same-path neighbours per op conflicts() stores before it
+// switches to walking again on every lookup.
+const NEIGHBOUR_BUDGET = 32;
 
 // How many backend reads a cold load keeps in flight at once. Bounded so a
 // large repository cannot exhaust file descriptors or sockets.
@@ -640,38 +688,42 @@ export class OpLog {
       }
     }
     const out: Conflict[] = [];
+    let dag: ReachableDag | undefined;
     for (const [path, ops] of byPath) {
       if (ops.length < 2) {
         continue; // one op cannot collide with itself
       }
-      // Order this path's ops topologically by their nearest same-path
-      // ancestors. An op is comparable to every other op exactly when all ops
-      // before it are its ancestors and all ops after it its descendants.
-      // Sweeping forward, the earlier ops are all ancestors exactly when the
-      // maximal earlier ops are all among the op's nearest same-path
-      // ancestors; sweeping backward checks descendants the same way. Then
-      // drop concurrent ops that have a concurrent descendant, so the reported
-      // set is the minimal concurrent frontier — not the ancestors a later op
-      // already won over. (A chain a1→a2 plus a concurrent d must report
-      // {a2, d}, never {a1, a2, d}.) Linear in the ops and edges on the path.
-      const below = this.#samePathParents(path, ops);
-      const above: number[][] = ops.map(() => []);
-      for (const [i, parents] of below.entries()) {
-        for (const p of parents) above[p]?.push(i);
-      }
-      const order = topologicalOrder(below, above);
-      const allBefore = comparableSweep(order, below);
-      const allAfter = comparableSweep([...order].reverse(), above);
-      const isConcurrent = ops.map((_op, i) => !(allBefore[i] && allAfter[i]));
-      const hasConcurrentBelow = new Array<boolean>(ops.length).fill(false);
-      for (const i of [...order].reverse()) {
-        hasConcurrentBelow[i] = (above[i] ?? []).some(
+      // An op is comparable to every other op on the path exactly when, in a
+      // topological order, all ops before it are its ancestors and all ops
+      // after it its descendants. Sweeping forward and keeping the maximal ops
+      // seen so far, the earlier ops are all ancestors exactly when every
+      // maximal one is among the op's nearest same-path ancestors; sweeping
+      // backward checks descendants the same way. Then drop concurrent ops that
+      // have a concurrent descendant, so the reported set is the minimal
+      // concurrent frontier — not the ancestors a later op already won over.
+      // (A chain a1→a2 plus a concurrent d must report {a2, d}, never
+      // {a1, a2, d}.)
+      dag ??= reachableDag(ordered);
+      const neighbours = this.#samePathNeighbours(path, ops, dag);
+      const { sorted, below, above } = neighbours;
+      const reversed = [...sorted.keys()].reverse();
+      const allBefore = comparableSweep([...sorted.keys()], below);
+      const allAfter = comparableSweep(reversed, above);
+      const isConcurrent = sorted.map(
+        (_op, i) => !(allBefore[i] === true && allAfter[i] === true)
+      );
+      const hasConcurrentBelow = new Array<boolean>(sorted.length).fill(false);
+      for (const i of reversed) {
+        hasConcurrentBelow[i] = above(i).some(
           (c) => isConcurrent[c] === true || hasConcurrentBelow[c] === true
         );
       }
-      const concurrent = ops.filter(
-        (_op, i) => isConcurrent[i] === true && hasConcurrentBelow[i] !== true
+      const keep = new Set(
+        sorted
+          .filter((_op, i) => isConcurrent[i] && !hasConcurrentBelow[i])
+          .map((op) => op.id)
       );
+      const concurrent = ops.filter((op) => keep.has(op.id));
       if (concurrent.length > 1) {
         // The LWW winner is the last in (lamport, id) order — `ordered` already
         // sorts that way, so the max-index concurrent op wins.
@@ -688,33 +740,72 @@ export class OpLog {
     return out;
   }
 
-  // For each op in `ops` (every reachable op on `path`), the indexes of its
-  // nearest same-path ancestors: the first `path` op on each parent route.
-  #samePathParents(path: string, ops: readonly Op[]): number[][] {
-    const index = new Map(ops.map((op, i) => [op.id, i] as const));
-    return ops.map((op) => {
-      const found: number[] = [];
-      const seen = new Set<string>();
-      const stack = [...op.parents];
-      while (stack.length > 0) {
-        const id = stack.pop();
-        if (id === undefined || seen.has(id)) {
-          continue;
-        }
-        seen.add(id);
+  // The path's ops in topological order, with each op's nearest same-path
+  // ancestors (`below`) and descendants (`above`) as indexes into that order.
+  // Normally one upward walk per op is stored and inverted. When those lists
+  // would hold more than NEIGHBOUR_BUDGET edges per op (a crafted DAG can make
+  // every op on a path a neighbour of every other), nothing is stored and each
+  // call walks again, so memory stays linear and only time grows. Walks skip
+  // ops placed outside the path's first and last op: no route through them
+  // can reach a path op.
+  #samePathNeighbours(
+    path: string,
+    ops: readonly Op[],
+    dag: ReachableDag
+  ): {
+    sorted: Op[];
+    below: (i: number) => readonly number[];
+    above: (i: number) => readonly number[];
+  } {
+    const { position, children } = dag;
+    const sorted = [...ops].sort(
+      (a, b) => (position.get(a.id) ?? 0) - (position.get(b.id) ?? 0)
+    );
+    const index = new Map(sorted.map((op, i) => [op.id, i] as const));
+    const lo = position.get(sorted[0]?.id ?? '') ?? 0;
+    const hi = position.get(sorted.at(-1)?.id ?? '') ?? 0;
+    const inWindow = (op: Op): boolean => {
+      const at = position.get(op.id);
+      return at !== undefined && at >= lo && at <= hi;
+    };
+    const up = (op: Op): Op[] =>
+      op.parents.flatMap((id) => {
         const parent = this.#ops.get(id);
-        if (parent === undefined) {
-          continue;
-        }
-        if (parent.path === path) {
-          const at = index.get(parent.id);
-          if (at !== undefined) found.push(at);
-        } else {
-          stack.push(...parent.parents);
-        }
+        return parent !== undefined && inWindow(parent) ? [parent] : [];
+      });
+    const down = (op: Op): Op[] => (children.get(op.id) ?? []).filter(inWindow);
+    const walk = (i: number, next: (op: Op) => Op[]): number[] => {
+      const from = sorted[i];
+      return from === undefined
+        ? []
+        : nearestOnPath(from, path, next).flatMap((op) => {
+            const at = index.get(op.id);
+            return at === undefined ? [] : [at];
+          });
+    };
+    const stored: number[][] = [];
+    let edges = 0;
+    for (const i of sorted.keys()) {
+      const found = walk(i, up);
+      edges += found.length;
+      if (edges > NEIGHBOUR_BUDGET * sorted.length) {
+        return {
+          sorted,
+          below: (k) => walk(k, up),
+          above: (k) => walk(k, down),
+        };
       }
-      return found;
-    });
+      stored.push(found);
+    }
+    const inverted: number[][] = sorted.map(() => []);
+    for (const [i, parents] of stored.entries()) {
+      for (const p of parents) inverted[p]?.push(i);
+    }
+    return {
+      sorted,
+      below: (k) => stored[k] ?? [],
+      above: (k) => inverted[k] ?? [],
+    };
   }
 
   // Verify a stored op's signature + id integrity. False if the id is unknown.
