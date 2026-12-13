@@ -102,7 +102,13 @@ export interface GraphIdentityChange {
     readonly to: string;
   }[];
   readonly kept: number;
+  // Births and ends left out of the lists above, which hold at most
+  // IDENTITY_LIST each.
+  readonly omitted: number;
 }
+
+// The most births and the most ends one entry's change lists.
+const IDENTITY_LIST = 20;
 
 export interface GraphResult {
   readonly workspace: string;
@@ -123,7 +129,8 @@ export interface GraphResult {
     readonly unresolvedImports: number;
   } | null;
   readonly update: GraphUpdate | null;
-  // The identity changes of the latest entries, oldest first.
+  // The identity changes of the latest journal entries, oldest first. The
+  // base, where every symbol is born, is not one of them.
   readonly identity: readonly GraphIdentityChange[];
   readonly file: GraphFile | null;
 }
@@ -190,23 +197,34 @@ export function graphOf(
       unresolvedImports,
     },
     update: options.update,
-    identity: model.history.map((change) => ({
-      at: position(change.at.seq, change.at.entry),
-      born: change.born
-        .filter((b) => readable([b.locator]))
-        .map((b) => ({ id: b.id, display: display(b.locator) })),
-      ended: change.ended
-        .filter((e) => readable(e.locators))
-        .map((e) => ({
-          id: e.id,
-          display: e.locators.map(display).join(', '),
-          reason: e.reason,
-        })),
-      declared: change.declared
-        .filter((d) => readable([d.from, d.to]))
-        .map((d) => ({ id: d.id, from: display(d.from), to: display(d.to) })),
-      kept: change.kept,
-    })),
+    identity: model.history
+      .filter((change) => change.at.seq > 0)
+      .map((change) => {
+        const born = change.born.filter((b) => readable([b.locator]));
+        const ended = change.ended.filter((e) => readable(e.locators));
+        return {
+          at: position(change.at.seq, change.at.entry),
+          born: born
+            .slice(0, IDENTITY_LIST)
+            .map((b) => ({ id: b.id, display: display(b.locator) })),
+          ended: ended.slice(0, IDENTITY_LIST).map((e) => ({
+            id: e.id,
+            display: e.locators.map(display).join(', '),
+            reason: e.reason,
+          })),
+          declared: change.declared
+            .filter((d) => readable([d.from, d.to]))
+            .map((d) => ({
+              id: d.id,
+              from: display(d.from),
+              to: display(d.to),
+            })),
+          kept: change.kept,
+          omitted:
+            Math.max(0, born.length - IDENTITY_LIST) +
+            Math.max(0, ended.length - IDENTITY_LIST),
+        };
+      }),
     file: options.path === null ? null : fileOf(model, options.path),
   };
 }

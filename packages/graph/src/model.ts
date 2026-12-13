@@ -66,17 +66,24 @@ export class ModelLimitError extends Error {
   }
 }
 
+/**
+ * Reads one file. Null when it holds more than `maxBytes`, which the model
+ * then reports as too large without reading it. A host passes the loader of
+ * the caller it reads for, so every read is that caller's.
+ */
+export type Loader = (
+  path: string,
+  contentId: string,
+  maxBytes: number
+) => Promise<Uint8Array | null>;
+
 export interface ModelOptions {
   readonly analyzer: Analyzer;
   // Whose data this is: parsed files are only shared within one partition.
   readonly partition: string;
-  // Reads one file. Null when it holds more than `maxBytes`, which the
-  // model then reports as too large without reading it.
-  readonly load: (
-    path: string,
-    contentId: string,
-    maxBytes: number
-  ) => Promise<Uint8Array | null>;
+  // Reads the base's files for `open`, and an entry's for an `apply` that
+  // is given no loader of its own.
+  readonly load: Loader;
   readonly limits?: Partial<ModelLimits>;
   // How many entries' identity changes `history` keeps.
   readonly history?: number;
@@ -229,7 +236,7 @@ export class SemanticModel {
     );
     checkCount(wanted.length, limits);
     const loaded = await pooled(wanted, ([path, contentId]) =>
-      loadSource(options, limits, path, contentId)
+      loadSource(options.load, limits, path, contentId)
     );
     const sources = new Map<string, SourceInput>();
     let rules = repositoryRules(null);
@@ -300,10 +307,14 @@ export class SemanticModel {
 
   /**
    * Moves the model forward by one journal entry. Only supported files the
-   * entry changed are read. Nothing changes when this throws, so the same
-   * entry can be applied again.
+   * entry changed are read, through `load`, the options' loader when left
+   * out. Nothing changes when this throws, so the same entry can be applied
+   * again.
    */
-  async apply(entry: ModelEntry): Promise<EntryUpdate> {
+  async apply(
+    entry: ModelEntry,
+    load: Loader = this.#options.load
+  ): Promise<EntryUpdate> {
     if (entry.seq !== this.at.seq + 1) {
       throw new RangeError(
         `entry ${entry.seq} does not follow position ${this.at.seq}`
@@ -333,7 +344,7 @@ export class SemanticModel {
       this.#limits
     );
     const loaded = await pooled(reads, ({ path, contentId }) =>
-      loadSource(this.#options, this.#limits, path, contentId)
+      loadSource(load, this.#limits, path, contentId)
     );
     for (const input of loaded) {
       if (input.path === RULES_PATH) {
@@ -529,12 +540,12 @@ function checkBytes(
 }
 
 async function loadSource(
-  options: ModelOptions,
+  load: Loader,
   limits: ModelLimits,
   path: string,
   contentId: string
 ): Promise<SourceInput> {
-  const bytes = await options.load(path, contentId, limits.fileBytes);
+  const bytes = await load(path, contentId, limits.fileBytes);
   if (bytes === null) {
     return { path, contentId, text: null, unreadable: 'too-large', bytes: 0 };
   }

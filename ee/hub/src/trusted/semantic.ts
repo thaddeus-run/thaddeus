@@ -7,8 +7,15 @@ import type { Analyzer } from '@thaddeus.run/graph';
 // tenant object builds. Only local stages build this module in: a deploy
 // leaves it out (see __HUB_ANALYZER__ in vite.config.ts).
 
+// The ES5 library and the files it references. The full ES-next and DOM
+// library the analyzer defaults to does not fit beside the hub in one
+// isolate's memory: for this repository's graph and workspace sources the
+// analyzer held 55 MB with it and 34 MB with ES5. Built-ins of later
+// editions resolve to nothing, so more member accesses are reported as
+// ambiguous than with the default library, never resolved wrongly.
+const HUB_LIB = 'lib.es5.d.ts';
 const LIB = import.meta.glob<string>(
-  '../../../../node_modules/typescript/lib/lib.*.d.ts',
+  '../../../../node_modules/typescript/lib/lib.{es5,decorators,decorators.legacy}.d.ts',
   { query: '?raw', import: 'default' }
 );
 
@@ -27,16 +34,17 @@ export async function loadAnalyzer(): Promise<Analyzer> {
   } finally {
     if (host !== undefined) host.browser = was;
   }
-  const { DEFAULT_LIB, libClosure, TypeScriptAnalyzer } = compiler;
-  const texts = new Map<string, string>();
-  await Promise.all(
-    Object.entries(LIB).map(async ([path, load]) => {
-      texts.set(path.slice(path.lastIndexOf('/') + 1), await load());
-    })
+  const { libClosureAsync, TypeScriptAnalyzer } = compiler;
+  const files = new Map(
+    Object.entries(LIB).map(([path, load]) => [
+      path.slice(path.lastIndexOf('/') + 1),
+      load,
+    ])
   );
   return new TypeScriptAnalyzer({
-    lib: libClosure(DEFAULT_LIB, (name) => texts.get(name)),
+    lib: await libClosureAsync(HUB_LIB, async (name) => files.get(name)?.()),
+    libRoot: HUB_LIB,
     // A tenant object holds few workspaces' files at once.
-    cachedFiles: 2_000,
+    cachedFiles: 1_000,
   });
 }

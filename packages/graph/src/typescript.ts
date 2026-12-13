@@ -123,12 +123,39 @@ export function libClosure(
     const text = read(name);
     if (text === undefined) throw new Error(`missing library file ${name}`);
     out.set(name, text);
-    for (const ref of ts.preProcessFile(text, true, true)
-      .libReferenceDirectives) {
-      queue.push(`lib.${ref.fileName.toLowerCase()}.d.ts`);
-    }
+    queue.push(...libReferences(text));
   }
   return out;
+}
+
+/**
+ * As `libClosure`, for a host that loads each file asynchronously, so it
+ * loads only the files `root` needs.
+ */
+export async function libClosureAsync(
+  root: string,
+  read: (name: string) => Promise<string | undefined>
+): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const queue = [root];
+  while (queue.length > 0) {
+    const name = queue.pop() as string;
+    if (out.has(name)) continue;
+    const text = await read(name);
+    if (text === undefined) throw new Error(`missing library file ${name}`);
+    out.set(name, text);
+    queue.push(...libReferences(text));
+  }
+  return out;
+}
+
+// The library files a library file names with `/// <reference lib>`.
+function libReferences(text: string): string[] {
+  return ts
+    .preProcessFile(text, true, true)
+    .libReferenceDirectives.map(
+      (ref) => `lib.${ref.fileName.toLowerCase()}.d.ts`
+    );
 }
 
 function scriptKind(path: string): ts.ScriptKind {

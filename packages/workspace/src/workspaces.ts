@@ -1149,6 +1149,7 @@ export class Workspaces {
         { hidden }
       );
     }
+    if (path !== null) this.#within(access, path, 'read');
     if (this.#analyzer === undefined) {
       const loading =
         typeof source === 'function' ? source() : Promise.resolve(source);
@@ -1212,6 +1213,15 @@ export class Workspaces {
     // A file over the bound is refused by its stored size, before it is
     // opened; the model reports it as too large.
     const load = async (file: string, contentId: string, max: number) => {
+      // A file the workspace held earlier may lie outside the caller's
+      // reach even when every file it holds now does not. The refusal
+      // names no path, since the caller may not know it.
+      if (!access.allows(file)) {
+        throw new WorkspaceError(
+          'scope_denied',
+          'the symbol graph is built through earlier files of this workspace that are outside the paths you may read'
+        );
+      }
       try {
         return await this.#openFile(
           authorization,
@@ -1258,11 +1268,12 @@ export class Workspaces {
             seq === 1 ? null : model.at.entry,
             model.files
           );
-          const { work } = await model.apply({
-            seq,
-            id: entry.id,
-            changes: entry.changes,
-          });
+          // Read with this caller's authorization, never the one the model
+          // was opened with.
+          const { work } = await model.apply(
+            { seq, id: entry.id, changes: entry.changes },
+            load
+          );
           update.entries += 1;
           count(work);
         }
@@ -1308,6 +1319,19 @@ export class Workspaces {
         identity: [],
         file: null,
       };
+    }
+    // A graph behind the head describes files the workspace held then, and
+    // may hold one the caller cannot read; it is answered only if not.
+    let unseen = 0;
+    for (const file of model.files.keys()) {
+      if (!access.allows(file)) unseen += 1;
+    }
+    if (unseen > 0) {
+      throw new WorkspaceError(
+        'scope_denied',
+        `the symbol graph describes ${model.at.seq === 0 ? 'the base' : `entry ${model.at.seq}`}, where ${unseen} ${unseen === 1 ? 'file is' : 'files are'} outside the paths you may read`,
+        { hidden: unseen }
+      );
     }
     return graphOf(model, {
       workspace: state.meta.id,

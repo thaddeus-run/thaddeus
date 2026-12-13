@@ -218,9 +218,9 @@ export const READ_AT_BUDGET = 8 * 1024 * 1024;
 
 // What one workspace's symbol graph may read in a tenant object.
 const GRAPH_LIMITS = {
-  files: 300,
-  bytes: 4 * 1024 * 1024,
-  fileBytes: 512 * 1024,
+  files: 200,
+  bytes: 1024 * 1024,
+  fileBytes: 256 * 1024,
 };
 
 export class TenantObject extends DurableObject<HubEnv> {

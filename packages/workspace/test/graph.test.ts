@@ -365,5 +365,58 @@ describe('THA-36 workspace symbol graph', () => {
     expect(await ids(cold, coldRead, workspace)).toEqual(
       await ids(s, read, workspace)
     );
+
+    // A file a reader may not read, written and deleted again: that reader's
+    // graph is never built through it, the refusal names no path, and it
+    // holds up nobody, the reader included, once the graph is past it.
+    const narrow = await reopen({ analyzer, graph: { graphEntries: 1 } });
+    const aliceNarrow = await reader(narrow, alice);
+    const catchUp = async (by: Authorization) => {
+      for (;;) {
+        const g = await narrow.workspaces.graph(by, workspace);
+        if (g.state === 'ready') return g;
+      }
+    };
+    await catchUp(aliceNarrow);
+    await narrow.workspaces.share(
+      await authorize(narrow, alice.who, 'edit', { token: alice.token }),
+      workspace,
+      {
+        expectedVersion: 2,
+        members: [
+          {
+            did: bob.who.did,
+            scopes: ['read'],
+            paths: ['**'],
+            except: ['src/secret.ts'],
+          },
+        ],
+      }
+    );
+    const aliceEdit = await authorize(narrow, alice.who, 'edit', {
+      token: alice.token,
+    });
+    await narrow.workspaces.write(aliceEdit, workspace, {
+      retry: retry(),
+      expect: { seq: 4 },
+      edits: [put('src/secret.ts', 'export const key = 1;\n')],
+    });
+    await narrow.workspaces.write(aliceEdit, workspace, {
+      retry: retry(),
+      expect: { seq: 5 },
+      edits: [{ kind: 'delete', path: 'src/secret.ts' }],
+    });
+    const bobNarrow = await reader(narrow, bob);
+    const denied = await refused(
+      narrow.workspaces.graph(bobNarrow, workspace),
+      'scope_denied'
+    );
+    expect(denied.message).not.toContain('secret');
+    expect(denied.details).toBeUndefined();
+    expect((await catchUp(aliceNarrow)).at?.seq).toBe(6);
+    expect(await narrow.workspaces.graph(bobNarrow, workspace)).toMatchObject({
+      state: 'ready',
+      at: { seq: 6 },
+    });
   });
 });

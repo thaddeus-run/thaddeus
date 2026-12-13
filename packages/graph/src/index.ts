@@ -56,6 +56,7 @@ export { DEFAULT_LIMITS, ModelLimitError, SemanticModel } from './model';
 export type {
   Coverage,
   EntryUpdate,
+  Loader,
   ModelEntry,
   ModelLimits,
   ModelOptions,
