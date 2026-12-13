@@ -82,7 +82,7 @@ export class CodeDB {
   // keep-and-label, per P04).
   why(opId: string): Why {
     const why = this.#provenance.forOp(opId);
-    const op = this.#log.ops().find((o) => o.id === opId) ?? null;
+    const op = this.#log.get(opId) ?? null;
     const verified = why.some((p) => this.#provenance.status(p) === 'verified');
     return { opId, op, why, verified };
   }

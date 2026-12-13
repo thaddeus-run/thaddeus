@@ -324,7 +324,7 @@ function snapshotOf({ defs, kinds, refs, edges }: Model): GraphSnapshot {
         .sort()
         .map((id) => ({ id, kind: kinds.get(id) ?? 'function' }));
     },
-    edges: () => edges,
+    edges: () => [...edges],
   };
 }
 

@@ -164,9 +164,20 @@ const MAX_PROJECTIONS = 2;
 interface Projection {
   heads: readonly string[];
   readonly reachable: Set<string>;
-  readonly missing: Set<string>;
+  // Parents of reachable ops that the log lacks. Kept until they arrive.
+  readonly missingParents: Set<string>;
+  // Heads the log lacks. Replaced on each extension, since a head the view
+  // has moved off no longer bears on the closure.
+  absentHeads: Set<string>;
   readonly last: Map<string, Op>;
   readonly embargoed: Op[];
+}
+
+// The ops a projection lacks for a head-set, found without changing it.
+interface Walk {
+  readonly walked: readonly Op[];
+  readonly missingParents: readonly string[];
+  readonly absentHeads: readonly string[];
 }
 
 /** Signals a broken stored frontier without exposing the missing identifier. */
@@ -548,9 +559,12 @@ export class OpLog {
     return tree;
   }
 
-  // The projection for a head-set: the cached one, else the most recently used
-  // projection extended by the ops it lacks, else a fresh walk. Extending is
-  // what makes a write followed by a read cost the new ops, not the history.
+  // The projection for a head-set: the cached one, else a cached projection
+  // extended by the ops it lacks, else a fresh walk. Every cached projection
+  // that can be extended is walked, and the one needing the fewest new ops is
+  // extended in place, so a branch extends its own last projection and leaves
+  // the one it forked from cached. Extending is what makes a write followed by
+  // a read cost the new ops, not the history.
   #project(heads: readonly string[]): Projection {
     const key = JSON.stringify([...heads].sort());
     const cached = this.#projections.get(key);
@@ -559,23 +573,36 @@ export class OpLog {
       this.#projections.set(key, cached);
       return cached;
     }
-    let projection: Projection | undefined;
-    const recent = [...this.#projections].at(-1);
-    if (recent !== undefined && !this.#stale(recent[1])) {
-      if (this.#extend(recent[1], heads)) {
-        this.#projections.delete(recent[0]);
-        projection = recent[1];
+    let best: { key: string; base: Projection; walk: Walk } | undefined;
+    for (const [baseKey, base] of [...this.#projections]) {
+      if (this.#stale(base)) {
+        this.#projections.delete(baseKey);
+        continue;
+      }
+      const walk = this.#walk(base, heads);
+      if (
+        walk !== undefined &&
+        (best === undefined || walk.walked.length < best.walk.walked.length)
+      ) {
+        best = { key: baseKey, base, walk };
       }
     }
-    if (projection === undefined) {
+    let projection: Projection;
+    if (best !== undefined) {
+      this.#projections.delete(best.key);
+      projection = best.base;
+      this.#apply(projection, best.walk, heads);
+    } else {
       projection = {
         heads: [],
         reachable: new Set(),
-        missing: new Set(),
+        missingParents: new Set(),
+        absentHeads: new Set(),
         last: new Map(),
         embargoed: [],
       };
-      this.#extend(projection, heads);
+      const walk = this.#walk(projection, heads);
+      if (walk !== undefined) this.#apply(projection, walk, heads);
     }
     this.#projections.set(key, projection);
     for (const old of this.#projections.keys()) {
@@ -587,24 +614,26 @@ export class OpLog {
     return projection;
   }
 
-  // A projection is stale once a parent its walk could not find has arrived,
-  // because that parent's ancestors were never walked.
+  // A projection is stale once an op its walk could not find has arrived,
+  // because that op's ancestors were never walked.
   #stale(projection: Projection): boolean {
-    for (const id of projection.missing) {
-      if (this.#ops.has(id)) {
-        return true;
+    for (const ids of [projection.missingParents, projection.absentHeads]) {
+      for (const id of ids) {
+        if (this.#ops.has(id)) {
+          return true;
+        }
       }
     }
     return false;
   }
 
-  // Extend `base` in place to cover `heads`, walking only ops outside its
-  // closure. Valid only when every op-backed head of `base` is reached from
-  // `heads`: then closure(heads) is the walked ops plus base's closure. When
-  // that fails, `base` is left untouched and the caller starts fresh.
-  #extend(base: Projection, heads: readonly string[]): boolean {
+  // The ops outside `base`'s closure that `heads` reach. Undefined when some
+  // op-backed head of `base` is not reached from `heads`; otherwise
+  // closure(heads) is the walked ops plus base's closure.
+  #walk(base: Projection, heads: readonly string[]): Walk | undefined {
     const seen = new Set<string>();
     const reachedBase = new Set<string>();
+    const parentRefs = new Set<string>();
     const walked: Op[] = [];
     const missing: string[] = [];
     const stack = [...heads];
@@ -624,14 +653,26 @@ export class OpLog {
         continue;
       }
       walked.push(op);
-      stack.push(...op.parents);
+      for (const parent of op.parents) {
+        parentRefs.add(parent);
+        stack.push(parent);
+      }
     }
     for (const head of base.heads) {
       if (base.reachable.has(head) && !reachedBase.has(head)) {
-        return false;
+        return undefined;
       }
     }
-    for (const op of walked) {
+    return {
+      walked,
+      missingParents: missing.filter((id) => parentRefs.has(id)),
+      absentHeads: missing.filter((id) => !parentRefs.has(id)),
+    };
+  }
+
+  // Extend `base` in place by a walk #walk accepted for `heads`.
+  #apply(base: Projection, walk: Walk, heads: readonly string[]): void {
+    for (const op of walk.walked) {
       base.reachable.add(op.id);
       if (this.#embargo.has(op.id)) {
         base.embargoed.push(op);
@@ -642,11 +683,11 @@ export class OpLog {
         base.last.set(op.path, op);
       }
     }
-    for (const id of missing) {
-      base.missing.add(id);
+    for (const id of walk.missingParents) {
+      base.missingParents.add(id);
     }
+    base.absentHeads = new Set(walk.absentHeads);
     base.heads = [...heads];
-    return true;
   }
 
   // An op is placeable if it is not embargoed/unrevealed, or if `as` holds a
@@ -680,7 +721,8 @@ export class OpLog {
   // Two ops conflict when they share a path and neither is the other's ancestor.
   conflicts(view?: string): readonly Conflict[] {
     const reachable = this.#project(this.heads(view)).reachable;
-    const ordered = this.ops().filter((o) => reachable.has(o.id));
+    this.#sorted ??= [...this.#ops.values()].sort(compareOps);
+    const ordered = this.#sorted.filter((o) => reachable.has(o.id));
     const byPath = new Map<string, Op[]>();
     for (const op of ordered) {
       const ops = byPath.get(op.path);
@@ -715,15 +757,17 @@ export class OpLog {
       const isConcurrent = sorted.map(
         (_op, i) => !(allBefore[i] === true && allAfter[i] === true)
       );
-      const hasConcurrentBelow = new Array<boolean>(sorted.length).fill(false);
+      const hasConcurrentDescendant = new Array<boolean>(sorted.length).fill(
+        false
+      );
       for (const i of reversed) {
-        hasConcurrentBelow[i] = above(i).some(
-          (c) => isConcurrent[c] === true || hasConcurrentBelow[c] === true
+        hasConcurrentDescendant[i] = above(i).some(
+          (c) => isConcurrent[c] === true || hasConcurrentDescendant[c] === true
         );
       }
       const keep = new Set(
         sorted
-          .filter((_op, i) => isConcurrent[i] && !hasConcurrentBelow[i])
+          .filter((_op, i) => isConcurrent[i] && !hasConcurrentDescendant[i])
           .map((op) => op.id)
       );
       const concurrent = ops.filter((op) => keep.has(op.id));
