@@ -501,10 +501,11 @@ thaddeus policy clear [--json]
   100000, maximum 1000000). --request-skew-ms narrows accepted timestamp skew
   from the protocol maximum/default of 300000 ms.
   An open repository holds all its encrypted objects in memory.
-  --repo-cache-bytes caps the estimated memory of repositories kept open
-  between requests (default 268435456, or 256 MiB); the least recently used
-  close first. serve logs a "repo cache:" line for each open and close, with
-  the repository's size and the process's resident memory.
+  --repo-cache-bytes caps the estimated memory of open repositories (default
+  268435456, or 256 MiB), closing the least recently used first. The
+  repository opened last, and repositories a request or a live pull cursor is
+  using, stay open beyond it. serve logs a "repo cache:" line for each open
+  and close, with the repository's size and the process's resident memory.
   Per-owner storage quotas: --max-repositories (100), --max-objects (100000),
   --max-object-bytes (1073741824 encoded object bytes). Creation windows use
   --repository-creation-limit (20), --object-creation-limit (10000), and

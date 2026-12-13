@@ -1195,8 +1195,11 @@ export function createServer(config: ServerConfig): Server {
   /** Drops all caches together so failed staged writes cannot remain visible. */
   function evictRepo(name: string): void {
     // Live cursors over the repository would keep it in memory and read a
-    // snapshot that is no longer cached. Release them; their next page fails
-    // with pagination_snapshot_changed.
+    // snapshot that is no longer cached. Bump its revision, so a cursor being
+    // registered right now is refused too, and release the live ones; their
+    // next page fails with pagination_snapshot_changed.
+    const clock = repoRevisions.get(name);
+    if (clock !== undefined) bumpRevision(clock);
     void cursorRegistry.release(name).catch(() => {});
     repoCache.delete(name);
     platform.forget(name);
@@ -1210,9 +1213,11 @@ export function createServer(config: ServerConfig): Server {
   /**
    * Retires the least recently used inactive repositories until at most
    * MAX_CACHED_REPOS have hot state and the open ones fit the byte budget.
-   * Repositories that live cursors read go last, and retiring one closes
-   * those cursors' sources. Invalidates cursor revisions for each retired
-   * repository.
+   * The byte budget never retires `keep`, a locked repository, or one a live
+   * cursor reads: a multi-page pull of a repository larger than the budget
+   * must be able to finish. The count bound retires cursor-read repositories
+   * last, so cursors cannot pin more than MAX_CACHED_REPOS repositories.
+   * evictRepo invalidates the retired repository's cursors.
    */
   function trimRepoCache(keep?: string): void {
     const names = new Set([
@@ -1235,10 +1240,9 @@ export function createServer(config: ServerConfig): Server {
       if (!overCount && cachedBytes <= limits.repoCacheBytes) break;
       if (cached === keep || locks.has(cached)) continue;
       const repo = repoCache.get(cached);
-      // Only open repositories hold bytes; within the count, skip the rest.
-      if (!overCount && repo === undefined) continue;
-      const clock = repoRevisions.get(cached);
-      if (clock !== undefined) bumpRevision(clock);
+      // Within the count, only the byte budget binds: skip what holds no
+      // bytes and what a live cursor still reads.
+      if (!overCount && (repo === undefined || held.has(cached))) continue;
       evictRepo(cached);
       repoRevisions.delete(cached);
       names.delete(cached);

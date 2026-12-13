@@ -48,8 +48,7 @@ export interface ServeOptions {
   replayNonceCapacity?: number;
   // Accepted request timestamp skew in milliseconds (default/max 300,000).
   requestSkewMs?: number;
-  // Estimated memory for repositories kept open between requests
-  // (default 256 MiB).
+  // Estimated memory for open repositories (default 256 MiB).
   repoCacheBytes?: number;
   // Each repository opened into or evicted from that cache.
   onRepoCache?: (event: RepoCacheEvent) => void;

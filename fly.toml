@@ -55,7 +55,8 @@ path = "/repos"
 # ams1 was scaled to 2 GB by hand on 2026-12-13 after it ran out of memory at
 # 512 MB. A deploy applies this value, so keep it in step with the machine.
 # The server keeps open repositories in memory up to THADDEUS_REPO_CACHE_BYTES
-# (default 256 MiB) plus whichever repositories requests are using.
+# (default 256 MiB), plus the one opened last and any a request or a live pull
+# cursor is using.
 [[vm]]
 size = "shared-cpu-1x"
 memory = "2gb"

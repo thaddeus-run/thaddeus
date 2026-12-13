@@ -103,8 +103,10 @@ which is the required KMS region for this deployment.
 ams1 runs on a 2 GB machine. A repository the server opens holds all its
 encrypted objects in memory. The server keeps opened repositories up to an
 estimated `THADDEUS_REPO_CACHE_BYTES` (default 256 MiB), closing the least
-recently used first, plus whichever repositories requests are using right now.
-Serving a pull costs much more than the repository itself while it runs.
+recently used first. The repository opened last, and any that a request or a
+live pull cursor is using, stay open beyond it. Serving a pull costs much more
+than the repository itself while it runs
+([#307](https://github.com/thaddeus-run/thaddeus/issues/307)).
 
 `fly logs -a thaddeus` shows a `repo cache:` line for each repository the server
 opens or closes, with its size, the cache total and the process's resident

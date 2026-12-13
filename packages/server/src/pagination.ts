@@ -272,6 +272,13 @@ export class CursorRegistry {
 
   async #store(session: CursorSession): Promise<string> {
     await this.#cleanupExpired();
+    // The snapshot may have changed while cleanup ran, and its owner may have
+    // released this resource before the cursor was registered for release()
+    // to find. Refuse the cursor rather than keep the old snapshot alive.
+    if (session.revisionNow() !== session.revision) {
+      await session.source.close();
+      throw new PaginationError('pagination_snapshot_changed');
+    }
     if (this.#closed) {
       await session.source.close();
       throw new PaginationError('pagination_cursor_invalid');

@@ -238,7 +238,61 @@ describe('THA-9 limits and pagination', () => {
     expect(
       await expectRejects(ownedPage('freed', freed.nextCursor!))
     ).toMatchObject({ code: 'pagination_snapshot_changed' });
-    await owned.close();
+
+    // A revision that changes while a cursor is being stored (here, while the
+    // registry closes another cursor that expired during the read) refuses
+    // the cursor, so a release in that gap cannot leave it alive.
+    let revision = 0;
+    let liveCloses = 0;
+    const until = Date.now() + 60;
+    const racing = new CursorRegistry({
+      defaultPageSize: 1,
+      maxPageSize: 1,
+      maxPageResponseBytes: 1_024,
+      cursorCapacity: 2,
+      cursorTtlMs: 50,
+    });
+    await racing.page({
+      request: { limit: 1 },
+      binding: 'expiring',
+      revisionNow: () => 0,
+      createSource: () =>
+        Promise.resolve<PageSource<string>>({
+          read: () => Promise.resolve({ items: ['item'], done: false }),
+          close: () => {
+            revision += 2;
+            return Promise.resolve();
+          },
+        }),
+      render: (items, nextCursor) => ({ items, nextCursor }),
+    });
+    expect(
+      await expectRejects(
+        racing.page({
+          request: { limit: 1 },
+          binding: 'live',
+          resource: 'live',
+          revisionNow: () => revision,
+          createSource: () =>
+            Promise.resolve<PageSource<string>>({
+              // Block the event loop past the other cursor's expiry, so the
+              // registry finds it expired only while storing this cursor.
+              read: () => {
+                while (Date.now() < until);
+                return Promise.resolve({ items: ['item'], done: false });
+              },
+              close: () => {
+                liveCloses += 1;
+                return Promise.resolve();
+              },
+            }),
+          render: (items, nextCursor) => ({ items, nextCursor }),
+        })
+      )
+    ).toMatchObject({ code: 'pagination_snapshot_changed' });
+    expect(liveCloses).toBe(1);
+    expect(racing.heldResources().size).toBe(0);
+    await Promise.all([owned.close(), racing.close()]);
   });
 
   test('response byte cap is inclusive and an irreducible item returns 422', async () => {
@@ -437,16 +491,13 @@ describe('THA-9 limits and pagination', () => {
     expect(evicted).toEqual(['b']);
     expect((await nextPage(held, 'a', cursorA)).status).toBe(200);
 
-    // The budget still binds a cursor's repository when nothing else is left
-    // to evict, and its cursor then fails instead of pinning the memory.
+    // The byte budget never evicts a repository a live cursor reads, so a
+    // multi-page pull of a repository larger than the budget can finish. The
+    // count bound still evicts it (see the quotas test on bounded caches).
     const strict = createServer({ backend, repoCacheBytes: 1 });
     const cursor = await firstPage(strict, 'a');
     await pull(strict, 'b');
-    const stale = await nextPage(strict, 'a', cursor);
-    expect(stale.status).toBe(409);
-    expect(await stale.json()).toMatchObject({
-      code: 'pagination_snapshot_changed',
-    });
+    expect((await nextPage(strict, 'a', cursor)).status).toBe(200);
   });
 
   test('reputation storage failures are not mislabeled as invalid DIDs', async () => {

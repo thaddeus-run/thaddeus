@@ -217,7 +217,8 @@ All notable changes to Thaddeus. Format follows
   health check does not restart a machine. The scan now opens only repositories
   with a reveal due, found from their small pending-reveal records, and open
   repositories are kept within an estimated byte budget, least recently used
-  closed first. `thaddeus serve --repo-cache-bytes` (or
+  closed first, except the repository opened last and any that a request or a
+  live pull cursor is using. `thaddeus serve --repo-cache-bytes` (or
   `THADDEUS_REPO_CACHE_BYTES` in the container) sets the budget, default 256
   MiB, and `serve` logs a `repo cache:` line for each repository it opens or
   closes, with its size and the process's resident memory. ams1's `fly.toml` now
