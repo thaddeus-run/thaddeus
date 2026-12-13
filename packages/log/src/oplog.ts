@@ -85,7 +85,10 @@ function nearestOnPath(
 ): Op[] {
   const found: Op[] = [];
   const seen = new Set<string>();
-  const stack = [...next(from)];
+  // Neighbours are pushed one at a time: an op can have more children than
+  // a spread argument list allows.
+  const stack: Op[] = [];
+  for (const op of next(from)) stack.push(op);
   while (stack.length > 0) {
     const op = stack.pop();
     if (op === undefined || seen.has(op.id)) {
@@ -95,7 +98,7 @@ function nearestOnPath(
     if (op.path === path) {
       found.push(op);
     } else {
-      stack.push(...next(op));
+      for (const n of next(op)) stack.push(n);
     }
   }
   return found;
