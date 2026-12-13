@@ -354,6 +354,19 @@ describe('THA-21 OpLog projections', () => {
     expect(log.conflicts('merge').map((c) => [...c.ops].sort())).toEqual([
       [x.id, y.id].sort(),
     ]);
+    // Forking again after the merge: x and y now have concurrent descendants
+    // through the merge op, so only the new pair is reported.
+    const [v, w] = [
+      sign('m.ts', [merge.id], false),
+      sign('m.ts', [merge.id], true),
+    ];
+    for (const op of [v, w]) log.append(op);
+    log.view('merge', [v.id, w.id].sort());
+    views.set('merge', [v.id, w.id].sort());
+    check(2001);
+    expect(log.conflicts('merge').map((c) => [...c.ops].sort())).toEqual([
+      [v.id, w.id].sort(),
+    ]);
 
     expect(mismatches).toEqual([]);
     expect(withConflicts).toBeGreaterThan(50);

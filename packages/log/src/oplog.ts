@@ -40,32 +40,43 @@ function compareOps(x: Op, y: Op): number {
   return x.id < y.id ? -1 : x.id > y.id ? 1 : 0;
 }
 
-// Bitset helpers for conflicts(): bit i of a Uint32Array is word i >>> 5,
-// bit i & 31.
-function hasBit(bits: Uint32Array, i: number): boolean {
-  return ((bits[i >>> 5] ?? 0) & (1 << (i & 31))) !== 0;
-}
-
-function popcount(bits: Uint32Array): number {
-  let count = 0;
-  for (let word of bits) {
-    while (word !== 0) {
-      word &= word - 1;
-      count++;
+// Kahn's algorithm over a DAG given each node's parents and children.
+function topologicalOrder(
+  parents: readonly (readonly number[])[],
+  children: readonly (readonly number[])[]
+): number[] {
+  const waiting = parents.map((p) => p.length);
+  const order: number[] = [];
+  for (const [i, count] of waiting.entries()) {
+    if (count === 0) order.push(i);
+  }
+  for (let k = 0; k < order.length; k++) {
+    for (const c of children[order[k] ?? 0] ?? []) {
+      waiting[c] = (waiting[c] ?? 0) - 1;
+      if (waiting[c] === 0) order.push(c);
     }
   }
-  return count;
+  return order;
 }
 
-function forEachBit(bits: Uint32Array, visit: (i: number) => void): void {
-  for (const [w, value] of bits.entries()) {
-    let word = value;
-    while (word !== 0) {
-      const low = word & -word;
-      visit(w * 32 + 31 - Math.clz32(low));
-      word ^= low;
-    }
+// Walks `order` keeping the maximal nodes seen so far. result[i] is true when
+// every node before i in `order` is reachable from i through `edges`, which
+// holds exactly when those maximal nodes are all among i's direct edges.
+function comparableSweep(
+  order: readonly number[],
+  edges: readonly (readonly number[])[]
+): boolean[] {
+  const result = new Array<boolean>(edges.length).fill(false);
+  const maximal = new Set<number>();
+  for (const i of order) {
+    const direct = edges[i] ?? [];
+    result[i] =
+      maximal.size <= direct.length &&
+      [...maximal].every((m) => direct.includes(m));
+    for (const d of direct) maximal.delete(d);
+    maximal.add(i);
   }
+  return result;
 }
 
 // How many backend reads a cold load keeps in flight at once. Bounded so a
@@ -633,34 +644,33 @@ export class OpLog {
       if (ops.length < 2) {
         continue; // one op cannot collide with itself
       }
-      // `ancestors[i]` is a bitset over `ops` of the ops in ops[i]'s strict
-      // ancestor closure. An op is concurrent with some other op exactly when
-      // its ancestors plus its descendants on this path number fewer than the
-      // P - 1 other ops. Then drop concurrent ops that are an ancestor of
-      // another concurrent op, so the reported set is the minimal concurrent
-      // frontier — not the ancestors a later op already won over. (A chain
-      // a1→a2 plus a concurrent d must report {a2, d}, never {a1, a2, d}.)
-      const ancestors = this.#samePathAncestors(path, ops);
-      const descendants = new Int32Array(ops.length);
-      for (const bits of ancestors) {
-        forEachBit(bits, (i) => descendants[i]++);
+      // Order this path's ops topologically by their nearest same-path
+      // ancestors. An op is comparable to every other op exactly when all ops
+      // before it are its ancestors and all ops after it its descendants.
+      // Sweeping forward, the earlier ops are all ancestors exactly when the
+      // maximal earlier ops are all among the op's nearest same-path
+      // ancestors; sweeping backward checks descendants the same way. Then
+      // drop concurrent ops that have a concurrent descendant, so the reported
+      // set is the minimal concurrent frontier — not the ancestors a later op
+      // already won over. (A chain a1→a2 plus a concurrent d must report
+      // {a2, d}, never {a1, a2, d}.) Linear in the ops and edges on the path.
+      const below = this.#samePathParents(path, ops);
+      const above: number[][] = ops.map(() => []);
+      for (const [i, parents] of below.entries()) {
+        for (const p of parents) above[p]?.push(i);
       }
-      const words = Math.ceil(ops.length / 32);
-      const isConcurrent = new Uint32Array(words);
-      for (const [i, bits] of ancestors.entries()) {
-        if (popcount(bits) + (descendants[i] ?? 0) < ops.length - 1) {
-          isConcurrent[i >>> 5] |= 1 << (i & 31);
-        }
+      const order = topologicalOrder(below, above);
+      const allBefore = comparableSweep(order, below);
+      const allAfter = comparableSweep([...order].reverse(), above);
+      const isConcurrent = ops.map((_op, i) => !(allBefore[i] && allAfter[i]));
+      const hasConcurrentBelow = new Array<boolean>(ops.length).fill(false);
+      for (const i of [...order].reverse()) {
+        hasConcurrentBelow[i] = (above[i] ?? []).some(
+          (c) => isConcurrent[c] === true || hasConcurrentBelow[c] === true
+        );
       }
-      const superseded = new Uint32Array(words);
-      forEachBit(isConcurrent, (i) => {
-        const bits = ancestors[i];
-        for (let w = 0; bits !== undefined && w < words; w++) {
-          superseded[w] |= (bits[w] ?? 0) & (isConcurrent[w] ?? 0);
-        }
-      });
       const concurrent = ops.filter(
-        (_op, i) => hasBit(isConcurrent, i) && !hasBit(superseded, i)
+        (_op, i) => isConcurrent[i] === true && hasConcurrentBelow[i] !== true
       );
       if (concurrent.length > 1) {
         // The LWW winner is the last in (lamport, id) order — `ordered` already
@@ -678,21 +688,12 @@ export class OpLog {
     return out;
   }
 
-  // For each op in `ops` (every reachable op on `path`), a bitset over `ops`
-  // of the ones in its strict ancestor closure: P²/32 words for P ops. A walk
-  // from an op stops at the first `path` op on each route, because that op's
-  // own bitset already covers everything behind it.
-  #samePathAncestors(path: string, ops: readonly Op[]): Uint32Array[] {
+  // For each op in `ops` (every reachable op on `path`), the indexes of its
+  // nearest same-path ancestors: the first `path` op on each parent route.
+  #samePathParents(path: string, ops: readonly Op[]): number[][] {
     const index = new Map(ops.map((op, i) => [op.id, i] as const));
-    const words = Math.ceil(ops.length / 32);
-    const memo = new Map<string, Uint32Array>();
-    const nearestOf = new Map<string, Op[]>();
-    const nearest = (op: Op): Op[] => {
-      let found = nearestOf.get(op.id);
-      if (found !== undefined) {
-        return found;
-      }
-      found = [];
+    return ops.map((op) => {
+      const found: number[] = [];
       const seen = new Set<string>();
       const stack = [...op.parents];
       while (stack.length > 0) {
@@ -706,47 +707,14 @@ export class OpLog {
           continue;
         }
         if (parent.path === path) {
-          found.push(parent);
+          const at = index.get(parent.id);
+          if (at !== undefined) found.push(at);
         } else {
           stack.push(...parent.parents);
         }
       }
-      nearestOf.set(op.id, found);
       return found;
-    };
-    for (const root of ops) {
-      const pending = [root];
-      while (pending.length > 0) {
-        const op = pending.at(-1);
-        if (op === undefined) {
-          break;
-        }
-        if (memo.has(op.id)) {
-          pending.pop();
-          continue;
-        }
-        const near = nearest(op);
-        const unresolved = near.filter((n) => !memo.has(n.id));
-        if (unresolved.length > 0) {
-          pending.push(...unresolved);
-          continue;
-        }
-        const bits = new Uint32Array(words);
-        for (const n of near) {
-          const at = index.get(n.id);
-          if (at !== undefined) {
-            bits[at >>> 5] |= 1 << (at & 31);
-          }
-          const inherited = memo.get(n.id);
-          for (let w = 0; inherited !== undefined && w < words; w++) {
-            bits[w] |= inherited[w] ?? 0;
-          }
-        }
-        memo.set(op.id, bits);
-        pending.pop();
-      }
-    }
-    return ops.map((op) => memo.get(op.id) ?? new Uint32Array(words));
+    });
   }
 
   // Verify a stored op's signature + id integrity. False if the id is unknown.
