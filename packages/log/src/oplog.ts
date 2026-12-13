@@ -180,6 +180,11 @@ interface Walk {
   readonly absentHeads: readonly string[];
 }
 
+// A #walk advanced one op per step().
+interface Walker {
+  step(): Walk | 'more' | 'invalid';
+}
+
 /** Signals a broken stored frontier without exposing the missing identifier. */
 export class MissingReachableOperationError extends Error {
   constructor() {
@@ -560,10 +565,9 @@ export class OpLog {
   }
 
   // The projection for a head-set: the cached one, else a cached projection
-  // extended by the ops it lacks, else a fresh walk. Every cached projection
-  // that can be extended is walked, and the one needing the fewest new ops is
-  // extended in place, so a branch extends its own last projection and leaves
-  // the one it forked from cached. Extending is what makes a write followed by
+  // extended by the ops it lacks, else a fresh walk. The cached projection
+  // needing the fewest new ops is extended in place, so a branch extends its
+  // own last projection and leaves the one it forked from cached. Extending is what makes a write followed by
   // a read cost the new ops, not the history.
   #project(heads: readonly string[]): Projection {
     const key = JSON.stringify([...heads].sort());
@@ -573,18 +577,27 @@ export class OpLog {
       this.#projections.set(key, cached);
       return cached;
     }
-    let best: { key: string; base: Projection; walk: Walk } | undefined;
+    // Advance one walk per cached projection, one op at a time, and take the
+    // first that finishes: it needs the fewest new ops, and the others have
+    // walked no more than it has. An empty projection saves nothing over a
+    // fresh walk, so it is not a candidate.
+    const walks: { key: string; base: Projection; walker: Walker }[] = [];
     for (const [baseKey, base] of [...this.#projections]) {
       if (this.#stale(base)) {
         this.#projections.delete(baseKey);
-        continue;
+      } else if (base.reachable.size > 0) {
+        walks.push({ key: baseKey, base, walker: this.#walker(base, heads) });
       }
-      const walk = this.#walk(base, heads);
-      if (
-        walk !== undefined &&
-        (best === undefined || walk.walked.length < best.walk.walked.length)
-      ) {
-        best = { key: baseKey, base, walk };
+    }
+    let best: { key: string; base: Projection; walk: Walk } | undefined;
+    while (best === undefined && walks.length > 0) {
+      for (const [k, candidate] of [...walks.entries()].reverse()) {
+        const step = candidate.walker.step();
+        if (step === 'invalid') {
+          walks.splice(k, 1);
+        } else if (step !== 'more') {
+          best = { key: candidate.key, base: candidate.base, walk: step };
+        }
       }
     }
     let projection: Projection;
@@ -631,42 +644,59 @@ export class OpLog {
   // op-backed head of `base` is not reached from `heads`; otherwise
   // closure(heads) is the walked ops plus base's closure.
   #walk(base: Projection, heads: readonly string[]): Walk | undefined {
+    const walker = this.#walker(base, heads);
+    for (;;) {
+      const step = walker.step();
+      if (step === 'invalid') return undefined;
+      if (step !== 'more') return step;
+    }
+  }
+
+  // #walk one op at a time, so #project can advance several walks together.
+  // Each step() walks one op not in `base` and returns 'more', or finishes:
+  // the Walk, or 'invalid' when an op-backed head of `base` was not reached.
+  #walker(base: Projection, heads: readonly string[]): Walker {
     const seen = new Set<string>();
     const reachedBase = new Set<string>();
     const parentRefs = new Set<string>();
     const walked: Op[] = [];
     const missing: string[] = [];
     const stack = [...heads];
-    while (stack.length > 0) {
-      const id = stack.pop();
-      if (id === undefined || seen.has(id)) {
-        continue;
-      }
-      seen.add(id);
-      if (base.reachable.has(id)) {
-        reachedBase.add(id);
-        continue;
-      }
-      const op = this.#ops.get(id);
-      if (op === undefined) {
-        missing.push(id);
-        continue;
-      }
-      walked.push(op);
-      for (const parent of op.parents) {
-        parentRefs.add(parent);
-        stack.push(parent);
-      }
-    }
-    for (const head of base.heads) {
-      if (base.reachable.has(head) && !reachedBase.has(head)) {
-        return undefined;
-      }
-    }
     return {
-      walked,
-      missingParents: missing.filter((id) => parentRefs.has(id)),
-      absentHeads: missing.filter((id) => !parentRefs.has(id)),
+      step: () => {
+        while (stack.length > 0) {
+          const id = stack.pop();
+          if (id === undefined || seen.has(id)) {
+            continue;
+          }
+          seen.add(id);
+          if (base.reachable.has(id)) {
+            reachedBase.add(id);
+            continue;
+          }
+          const op = this.#ops.get(id);
+          if (op === undefined) {
+            missing.push(id);
+            continue;
+          }
+          walked.push(op);
+          for (const parent of op.parents) {
+            parentRefs.add(parent);
+            stack.push(parent);
+          }
+          return 'more';
+        }
+        for (const head of base.heads) {
+          if (base.reachable.has(head) && !reachedBase.has(head)) {
+            return 'invalid';
+          }
+        }
+        return {
+          walked,
+          missingParents: missing.filter((id) => parentRefs.has(id)),
+          absentHeads: missing.filter((id) => !parentRefs.has(id)),
+        };
+      },
     };
   }
 
