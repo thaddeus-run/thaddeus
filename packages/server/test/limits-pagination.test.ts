@@ -292,6 +292,38 @@ describe('THA-9 limits and pagination', () => {
     ).toMatchObject({ code: 'pagination_snapshot_changed' });
     expect(liveCloses).toBe(1);
     expect(racing.heldResources().size).toBe(0);
+
+    // A page being built counts as held: a first page before it has a
+    // cursor, and a continuation after its cursor was taken.
+    let finishRead: (() => void) | undefined;
+    const gatedPage = (cursor?: string) => {
+      finishRead = undefined;
+      return owned.page({
+        request: { limit: 1, ...(cursor === undefined ? {} : { cursor }) },
+        binding: 'gated',
+        resource: 'gated',
+        revisionNow: () => 0,
+        createSource: () =>
+          Promise.resolve<PageSource<string>>({
+            read: () =>
+              new Promise((resolve) => {
+                finishRead = () => resolve({ items: ['item'], done: false });
+              }),
+            close: () => Promise.resolve(),
+          }),
+        render: (items, nextCursor) => ({ items, nextCursor }),
+      });
+    };
+    const building = gatedPage();
+    while (finishRead === undefined) await Promise.resolve();
+    expect(owned.heldResources().has('gated')).toBe(true);
+    finishRead();
+    const gated = await building;
+    const continuing = gatedPage(gated.nextCursor!);
+    while (finishRead === undefined) await Promise.resolve();
+    expect(owned.heldResources().has('gated')).toBe(true);
+    finishRead();
+    await continuing;
     await Promise.all([owned.close(), racing.close()]);
   });
 

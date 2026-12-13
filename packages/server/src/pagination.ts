@@ -119,6 +119,10 @@ export function parsePagination(
 export class CursorRegistry {
   readonly #config: PaginationConfig;
   readonly #sessions = new Map<string, CursorSession>();
+  // Pages being built, per resource. A continuation's session leaves
+  // #sessions when its cursor is taken, and a first page has none yet, so
+  // these count as held until page() returns.
+  readonly #inFlight = new Map<string, number>();
   #closed = false;
 
   constructor(config: PaginationConfig) {
@@ -130,6 +134,19 @@ export class CursorRegistry {
   }
 
   async page<T>(input: PageInput<T>): Promise<PageResult> {
+    const { resource } = input;
+    if (resource === undefined) return this.#page(input);
+    this.#inFlight.set(resource, (this.#inFlight.get(resource) ?? 0) + 1);
+    try {
+      return await this.#page(input);
+    } finally {
+      const left = (this.#inFlight.get(resource) ?? 1) - 1;
+      if (left > 0) this.#inFlight.set(resource, left);
+      else this.#inFlight.delete(resource);
+    }
+  }
+
+  async #page<T>(input: PageInput<T>): Promise<PageResult> {
     if (this.#closed) {
       throw new PaginationError('pagination_cursor_invalid');
     }
@@ -217,9 +234,9 @@ export class CursorRegistry {
     }
   }
 
-  /** The resources that live, unreleased cursors read. */
+  /** The resources that live, unreleased cursors or pages being built read. */
   heldResources(): Set<string> {
-    const held = new Set<string>();
+    const held = new Set<string>(this.#inFlight.keys());
     for (const session of this.#sessions.values()) {
       if (session.resource !== undefined && session.released !== true) {
         held.add(session.resource);
