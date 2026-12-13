@@ -315,12 +315,12 @@ describe('THA-9 limits and pagination', () => {
       });
     };
     const building = gatedPage();
-    while (finishRead === undefined) await Promise.resolve();
+    while (finishRead === undefined) await Bun.sleep(1);
     expect(owned.heldResources().has('gated')).toBe(true);
     finishRead();
     const gated = await building;
     const continuing = gatedPage(gated.nextCursor!);
-    while (finishRead === undefined) await Promise.resolve();
+    while (finishRead === undefined) await Bun.sleep(1);
     expect(owned.heldResources().has('gated')).toBe(true);
     finishRead();
     await continuing;
