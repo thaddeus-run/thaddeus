@@ -8,7 +8,14 @@ import {
 } from '@thaddeus.run/store';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -193,6 +200,39 @@ describe('scoped backends, FileBackend edge cases, and restart', () => {
     const ref = l2.materialize('main', dev).get('src/a.rs')?.ref;
     expect(ref).toBeTruthy();
     if (ref != null) expect(dec(await s2.get(ref, dev))).toBe('fn a() {}');
+
+    // THA-21: records written in the flat pre-shard layout still cold-load
+    // through the batched reads (more ops than one 64-key batch), and a write
+    // on top of them lands in the shards and survives the next load.
+    for (let i = 0; i < 70; i++) {
+      await l2.write('main', `src/f${i}.rs`, enc(`fn f${i}() {}`), dev);
+    }
+    const tree = (l: OpLog): string[] =>
+      [...l.materialize('main', dev)]
+        .map(([path, e]) => `${path}=${e.op.id}`)
+        .sort();
+    const written = tree(l2);
+    const shards = join(root, '.records-v1');
+    for (const shard of readdirSync(shards)) {
+      for (const name of readdirSync(join(shards, shard))) {
+        renameSync(join(shards, shard, name), join(root, name));
+      }
+    }
+    rmSync(shards, { recursive: true });
+    const reopen = async (): Promise<[MemoryStore, OpLog]> => {
+      const b = scoped(new FileBackend(root), 'repo/x/');
+      const store = await MemoryStore.open(b);
+      return [store, await OpLog.load(store, b)];
+    };
+    const [, flat] = await reopen();
+    expect(tree(flat)).toEqual(written);
+    const newer = await flat.write('main', 'src/new.rs', enc('fn n() {}'), dev);
+    expect(existsSync(shards)).toBe(true);
+    const [s4, l4] = await reopen();
+    expect(tree(l4)).toEqual([...written, `src/new.rs=${newer.id}`].sort());
+    const last = l4.materialize('main', dev).get('src/f69.rs')?.ref;
+    if (last == null) throw new Error('expected src/f69.rs after reload');
+    expect(dec(await s4.get(last, dev))).toBe('fn f69() {}');
   });
 
   test('FileBackend handles malformed filenames, legacy flat-to-shard migration, and invalid scan budgets', async () => {

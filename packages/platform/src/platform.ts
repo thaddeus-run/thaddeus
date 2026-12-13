@@ -1,5 +1,5 @@
 import type { Identity, PublicIdentity } from '@thaddeus.run/identity';
-import type { Conflict, HeadRecord, Op, OpLog } from '@thaddeus.run/log';
+import type { Conflict, HeadRecord, OpLog } from '@thaddeus.run/log';
 import { HeadStore, OpLog as OpLogClass, verifyHead } from '@thaddeus.run/log';
 import {
   type Backend,
@@ -33,10 +33,8 @@ function sameHeads(a: readonly string[], b: readonly string[]): boolean {
 }
 
 // Every op reachable from `heads` by walking parents, inclusive of the heads.
-// Deliberately re-implements an ancestor walk from the public log.ops()/Op.parents
-// surface — the log package's own #ancestorClosure is private; the spec forbids
-// changing the log package.
-function closure(byId: Map<string, Op>, heads: readonly string[]): Set<string> {
+// Walks through OpLog.get so a land does not copy and sort the whole log.
+function closure(log: OpLog, heads: readonly string[]): Set<string> {
   const seen = new Set<string>();
   const stack = [...heads];
   while (stack.length > 0) {
@@ -45,7 +43,7 @@ function closure(byId: Map<string, Op>, heads: readonly string[]): Set<string> {
       continue;
     }
     seen.add(id);
-    const op = byId.get(id);
+    const op = log.get(id);
     if (op !== undefined) {
       stack.push(...op.parents);
     }
@@ -137,9 +135,8 @@ export class Repo {
     const conflicts = this.log.conflicts(tmp);
 
     // incomingOps = from's closure minus into's closure, in (lamport, id) order.
-    const byId = new Map(this.log.ops().map((o) => [o.id, o]));
-    const intoClosure = closure(byId, intoHeads);
-    const fromClosure = closure(byId, incomingHeads);
+    const intoClosure = closure(this.log, intoHeads);
+    const fromClosure = closure(this.log, incomingHeads);
     const incomingOps = this.log
       .ops()
       .filter((o) => fromClosure.has(o.id) && !intoClosure.has(o.id));
@@ -259,10 +256,9 @@ export class Platform {
       const history = headRecords.history(view);
       const current = history.at(-1);
       const rawHeads = log.heads(view);
-      const knownOps = new Set(log.ops().map((op) => op.id));
       if (
         current !== undefined &&
-        current.heads.every((head) => knownOps.has(head)) &&
+        current.heads.every((head) => log.get(head) !== undefined) &&
         (!log.hasView(view) ||
           history.some((record) => sameHeads(record.heads, rawHeads)))
       ) {

@@ -102,4 +102,50 @@ describe('CodeDB', () => {
     expect((await db.references('refresh')).map((r) => r.line)).toContain(3);
     expect(await db.references('does-not-exist')).toEqual([]);
   });
+
+  test('THA-21: one CodeDB query parses the workspace once, and the next query sees a workspace write', async () => {
+    const store = new MemoryStore();
+    const log = new OpLog(store);
+    const author = Identity.create();
+    const ws = Workspace.open(log, store, { source: 'main', reader: author });
+    ws.write('src/a.rs', enc('fn refresh() {}\n'));
+    for (const name of ['b', 'c', 'd']) {
+      ws.write(`src/${name}.rs`, enc(`fn ${name}() {\n  refresh();\n}\n`));
+    }
+    await ws.commit(author);
+    const heuristic = new HeuristicExtractor();
+    let parses = 0;
+    const graph = SymbolGraph.over(ws, {
+      extractor: {
+        language: heuristic.language,
+        extract: (path, text) => {
+          parses++;
+          return heuristic.extract(path, text);
+        },
+      },
+    });
+    const db = CodeDB.over({
+      graph,
+      log,
+      provenance: new ProvenanceLog(store),
+    });
+    const refresh = (await graph.resolve('refresh'))!;
+
+    parses = 0;
+    const callers = await db.callers(refresh);
+    expect(new Set(callers.map((c) => c.definition?.name))).toEqual(
+      new Set(['b', 'c', 'd'])
+    );
+    expect(parses).toBe(4);
+    parses = 0;
+    expect(await db.references('refresh')).toHaveLength(3);
+    expect(parses).toBe(4);
+
+    // A snapshot keeps the state it was built from; a new query rebuilds.
+    const before = await graph.snapshot();
+    ws.write('src/e.rs', enc('fn e() {\n  refresh();\n}\n'));
+    expect(before.callersOf(refresh)).toHaveLength(3);
+    expect(await db.callers(refresh)).toHaveLength(4);
+    expect(await graph.callersOf(refresh)).toHaveLength(4);
+  });
 });

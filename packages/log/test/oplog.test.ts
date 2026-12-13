@@ -7,7 +7,7 @@ import {
 } from '@thaddeus.run/store';
 import { beforeAll, describe, expect, test } from 'bun:test';
 
-import { signOp, verifyOp } from '../src/op';
+import { type Op, signOp, verifyOp } from '../src/op';
 import { OpLog } from '../src/oplog';
 
 beforeAll(ready);
@@ -192,6 +192,156 @@ describe('Op signing and OpLog ordering', () => {
       'm.ts',
       'z.ts',
     ]);
+  });
+});
+
+// The pre-THA-21 algorithms, kept as the reference: full ancestor walks, a full
+// (lamport, id) sort, and an LWW fold for materialize; pairwise walks for
+// conflicts.
+function closureOf(byId: Map<string, Op>, heads: readonly string[]) {
+  const seen = new Set<string>();
+  const stack = [...heads];
+  while (stack.length > 0) {
+    const id = stack.pop()!;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    stack.push(...(byId.get(id)?.parents ?? []));
+  }
+  return seen;
+}
+
+function referenceMaterialize(all: readonly Op[], heads: readonly string[]) {
+  const byId = new Map(all.map((o) => [o.id, o]));
+  const reachable = closureOf(byId, heads);
+  const tree = new Map<string, string>();
+  for (const op of all.filter((o) => reachable.has(o.id))) {
+    if (op.payload === null) tree.delete(op.path);
+    else tree.set(op.path, op.id);
+  }
+  return [...tree].map(([p, id]) => `${p}=${id}`).sort();
+}
+
+function referenceConflicts(all: readonly Op[], heads: readonly string[]) {
+  const byId = new Map(all.map((o) => [o.id, o]));
+  const reachable = closureOf(byId, heads);
+  const isAnc = (a: string, b: string) => closureOf(byId, [b]).has(a);
+  const byPath = new Map<string, Op[]>();
+  for (const op of all.filter((o) => reachable.has(o.id))) {
+    byPath.set(op.path, [...(byPath.get(op.path) ?? []), op]);
+  }
+  const out = [];
+  for (const [path, ops] of byPath) {
+    const concurrent = ops
+      .filter((a) =>
+        ops.some(
+          (b) => a.id !== b.id && !isAnc(a.id, b.id) && !isAnc(b.id, a.id)
+        )
+      )
+      .filter(
+        (a, _i, kept) => !kept.some((b) => a.id !== b.id && isAnc(a.id, b.id))
+      );
+    if (concurrent.length > 1) {
+      out.push({
+        path,
+        ops: concurrent.map((o) => o.id),
+        winner: concurrent.at(-1)!.id,
+      });
+    }
+  }
+  return out;
+}
+
+describe('THA-21 OpLog projections', () => {
+  test('incremental materialize and memoized conflicts equal a full re-sort across forks, merges, tombstones and late parents', () => {
+    const author = Identity.create();
+    const log = new OpLog(new MemoryStore());
+    let seed = 21;
+    const rand = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2 ** 31;
+      return seed % n;
+    };
+    const ref = { id: 'obj', plaintext_id: 'pt' };
+    const views = new Map<string, string[]>([['main', []]]);
+    const sign = (path: string, parents: readonly string[], tomb: boolean) => {
+      const lamport =
+        parents.length === 0
+          ? 0
+          : 1 + Math.max(...parents.map((p) => log.get(p)?.lamport ?? 0));
+      return signOp(
+        { path, parents, lamport, at: AT, payload: tomb ? null : ref },
+        author
+      );
+    };
+    const mismatches: string[] = [];
+    let withConflicts = 0;
+    const check = (step: number) => {
+      const sorted = log.ops();
+      for (const [name, heads] of [...views, ['(frontier)', log.heads()]] as [
+        string,
+        readonly string[],
+      ][]) {
+        const got = [
+          ...log.materialize(name === '(frontier)' ? undefined : name),
+        ]
+          .map(([p, e]) => `${p}=${e.op.id}`)
+          .sort();
+        if (
+          JSON.stringify(got) !==
+          JSON.stringify(referenceMaterialize(sorted, heads))
+        ) {
+          mismatches.push(`materialize ${name} at step ${step}`);
+        }
+        const conflicts = log.conflicts(
+          name === '(frontier)' ? undefined : name
+        );
+        const expected = referenceConflicts(sorted, heads);
+        if (expected.length > 0) withConflicts++;
+        if (JSON.stringify(conflicts) !== JSON.stringify(expected)) {
+          mismatches.push(`conflicts ${name} at step ${step}`);
+        }
+      }
+    };
+
+    for (let step = 0; step < 160; step++) {
+      const names = [...views.keys()];
+      const name = names[rand(names.length)];
+      const action = rand(10);
+      if (action < 6) {
+        // A write or tombstone on one of a few hot paths.
+        const op = sign(`f${rand(5)}.ts`, views.get(name)!, rand(5) === 0);
+        log.append(op);
+        views.set(name, [op.id]);
+      } else if (action < 8 && views.size < 4) {
+        views.set(`v${step}`, [...views.get(name)!]);
+      } else {
+        // Merge another view's heads into this one, unioned and sorted.
+        const other = names[rand(names.length)];
+        views.set(
+          name,
+          [...new Set([...views.get(name)!, ...views.get(other)!])].sort()
+        );
+      }
+      for (const [view, heads] of views) log.view(view, heads);
+      check(step);
+    }
+
+    // A child whose parent is missing, then the parent arrives late: the
+    // projection cached without the parent must not be reused.
+    const parent = sign('late.ts', views.get('main')!, false);
+    const child = sign('late.ts', [parent.id], true);
+    log.append(child);
+    log.view('main', [child.id]);
+    views.set('main', [child.id]);
+    check(1000);
+    const before = log.materialize('main');
+    log.append(parent);
+    expect(log.materialize('main').size).toBeGreaterThan(before.size);
+    check(1001);
+
+    expect(mismatches).toEqual([]);
+    expect(withConflicts).toBeGreaterThan(50);
+    expect(log.get(parent.id)).toEqual(parent);
+    expect(log.get('not-an-op')).toBeUndefined();
   });
 });
 
