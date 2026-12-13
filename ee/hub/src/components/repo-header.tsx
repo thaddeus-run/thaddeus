@@ -1,6 +1,7 @@
 import { Link } from '@tanstack/react-router';
-import type { ReactNode } from 'react';
+import { type ReactNode, useContext } from 'react';
 
+import { Places } from './app-frame';
 import { IconPublic } from './icons';
 import { GLIDE, m } from './motion';
 
@@ -66,11 +67,14 @@ export function VersionViews(props: {
 export function RepoHeader(props: {
   readonly org: string;
   readonly repo: string;
-  readonly current: 'files' | 'changes' | 'settings';
+  readonly current: 'files' | 'changes' | 'workspaces' | 'settings';
   readonly public?: boolean;
   readonly visitor?: boolean;
 }): ReactNode {
   const { current } = props;
+  const canInspect = useContext(Places).some(
+    (o) => o.org === props.org && o.workspaceRepos.includes(props.repo)
+  );
   const track = `seg-repo:${props.org}/${props.repo}`;
   return (
     <div className="ctx">
@@ -95,7 +99,7 @@ export function RepoHeader(props: {
           public
         </span>
       )}
-      <nav className="seg" aria-label="Repository">
+      <nav className="seg flex-wrap" aria-label="Repository">
         <Link
           to="/$org/$repo/tree/$"
           params={{ org: props.org, repo: props.repo, _splat: '' }}
@@ -112,6 +116,16 @@ export function RepoHeader(props: {
           {current === 'changes' && <SegHere id={track} />}
           Changes
         </Link>
+        {canInspect && (
+          <Link
+            to="/$org/$repo/workspaces"
+            params={{ org: props.org, repo: props.repo }}
+            {...open(current === 'workspaces')}
+          >
+            {current === 'workspaces' && <SegHere id={track} />}
+            Workspaces
+          </Link>
+        )}
         {props.visitor !== true && (
           <Link
             to="/$org/$repo/settings"

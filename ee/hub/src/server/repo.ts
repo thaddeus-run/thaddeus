@@ -154,9 +154,11 @@ export async function openRepo(
   viewer: Viewer,
   handle: string,
   repo: string,
-  group: RouteGroup = 'read'
+  group: RouteGroup = 'read',
+  reader: 'default' | 'member' = 'default'
 ): Promise<OpenRepo> {
   if (viewer === null) {
+    if (reader === 'member') throw signInFirst();
     await countVisitor();
     const orgId = await publicRepo(handle, repo);
     if (orgId === null) throw signInFirst();
@@ -167,6 +169,7 @@ export async function openRepo(
   const userId = viewer.user.id;
   const mine = await membershipOrMoved(handle, userId);
   if (mine === null) {
+    if (reader === 'member') throw notFound();
     const orgId = await publicRepo(handle, repo);
     if (orgId === null) throw notFound();
     await charge({ orgId, who: 'public', userId, group, limited: true });
@@ -185,7 +188,9 @@ export async function openRepo(
     .where(and(eq(repositories.orgId, mine.id), eq(repositories.name, repo)));
   if (row === undefined || row.cutoverAt === null || row.withdrawnAt !== null)
     throw notFound();
-  if (row.publicAt !== null) {
+  // Unlanded workspace edits require the member's own key, even on a
+  // public repository. The public reader has no workspace membership.
+  if (row.publicAt !== null && reader === 'default') {
     return asPublic(mine.id, repo, { member: true, admin: mine.admin });
   }
   const grants = mine.grants.filter(
@@ -196,7 +201,7 @@ export async function openRepo(
   return {
     orgId: mine.id,
     repo,
-    public: false,
+    public: row.publicAt !== null,
     member: true,
     admin: mine.admin,
     paths: patterns.includes('**') ? ['**'] : [...new Set(patterns)].sort(),
@@ -208,6 +213,7 @@ export async function openRepo(
         paths,
         except,
       };
+      if (reader === 'member') return authorizeWeb(viewer, handle, action);
       return signing(() => authorizeWeb(viewer, handle, action));
     },
   };

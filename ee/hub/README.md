@@ -327,17 +327,38 @@ const client = new WorkspaceClient({
   read answers at most 8 MiB of file bytes, and a file over 8 MiB is read in
   slices and cannot be replaced.
 
-`GET /api/workspaces/:org/:repo` is how ThadHub shows workspace state today. It
-answers an organization's admins every workspace of a repository as JSON: its id
-and name, the version it was opened on, its owner key and the member key behind
-it, when it was made and last written, its sequence, how many paths it changed
-and how many keys it is shared with, 100 a page with `?after=<id>`. It names no
-path and holds no content. A member who is not an admin gets the shared 404. So
-does an admin with no read grant on a private repository, as on the repository's
-own pages: the tenant object answers nothing without an authorization from the
+### Inspect a workspace
+
+Open **Workspaces** in a repository. An admin can see the directory. Other
+members see workspaces shared with their web key. To inspect a workspace, copy
+**Your web key** and have its owner share read access with that key. This
+applies to admins and public repositories too. Only paths allowed by both the
+repository and workspace grants appear.
+
+The page refreshes every five seconds while visible. A write or patch entering
+or leaving storage wakes an open inspector sooner. A pending save is one the
+service is storing. A save can finish between refreshes. Unsent drafts stay on
+the agent's machine. The save number is the last durable journal sequence.
+Checkpoints show their save, proposal and landing.
+
+Choose **Since base** or **Last save**, then a file. The inspector shows the two
+content IDs and a patch for UTF-8 text up to 512 KiB combined. For Rust it
+computes a heuristic function outline from those same versions. Names can
+collide and renames change the projected ID. The trusted service has no indexed
+symbol graph or structured-edit intent to show yet.
+
+The original admin endpoint, `GET /api/workspaces/:org/:repo`, answers an
+organization's admins every workspace of a repository as JSON: its id and name,
+the version it was opened on, its owner key and the member key behind it, when
+it was made and last written, its sequence, how many paths it changed and how
+many keys it is shared with, 100 a page with `?after=<id>`. It names no path and
+holds no content. A member who is not an admin gets the shared 404. So does an
+admin with no read grant on a private repository, as on the repository's own
+pages: the tenant object answers nothing without an authorization from the
 authority, and grants are set on the members page. A public repository is read
-through its public reader, so any admin of the organization gets the list. There
-is no workspace page yet.
+through its public reader, so any admin of the organization gets the list. The
+page's `?directory=1` and `?workspace=<id>` requests always use the signed-in
+member's own read grant.
 
 ## Usage and limits
 

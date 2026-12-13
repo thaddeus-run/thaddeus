@@ -1,5 +1,6 @@
 import { Identity, ready } from '@thaddeus.run/identity';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
+import { openSession, WorkspaceClient } from '@thaddeus.run/workspace';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -723,6 +724,98 @@ describe('browser pages', () => {
     await page.getByRole('heading', { name: 'Repositories' }).waitFor();
     return page;
   }
+
+  test('THA-154: a public repository keeps workspace files private and refreshes the authorized diff until revoked', async () => {
+    const page = await signedIn();
+    const repo = 'open';
+    const key = Identity.create();
+    const url = `${dev.base}/api/trusted/${org}`;
+    const { token } = await openSession({
+      url,
+      tenant,
+      service,
+      principal: aliceKey,
+      subject: key.did,
+      grants: [{ repo, scopes: ['read', 'edit'], paths: ['**'] }],
+    });
+    const client = new WorkspaceClient({ url, tenant, repo, key, token });
+    const { id } = await client.create({ name: 'Change one' });
+    const path = 'src/one.ts';
+    const edit = (value: number, seq: number) =>
+      client.write(
+        id,
+        [
+          {
+            kind: 'write',
+            path,
+            bytes: new TextEncoder().encode(`export const one = ${value};\n`),
+          },
+        ],
+        { expect: { seq } }
+      );
+    try {
+      await page.goto(`${dev.base}/${org}/${repo}/tree/${path}`);
+      await page.getByRole('link', { name: 'Workspaces' }).click();
+      const did = await page.getByTestId('web-key').locator('code').innerText();
+      await client.share(id, [{ did, scopes: ['read'], paths: ['src/**'] }], 0);
+      await edit(3, 0);
+      await client.checkpoint(id, 'third');
+      const detail = `/api/workspaces/${org}/${repo}?workspace=${id}&path=${path}`;
+      expect((await fetch(dev.base + detail)).status).toBe(401);
+      expect(await (await bob.fetch(detail)).text()).toBe(NOT_FOUND);
+      const reader = await signedIn('bob@hub.test');
+      try {
+        await reader.goto(`${dev.base}/${org}/${repo}/tree/${path}`);
+        await reader
+          .getByRole('link', { name: 'Files', exact: true })
+          .waitFor();
+        expect(
+          await reader.getByRole('link', { name: 'Workspaces' }).count()
+        ).toBe(0);
+      } finally {
+        await reader.context().close();
+      }
+
+      await page.getByRole('link', { name: 'Change one' }).click();
+      await page.getByRole('link', { name: path }).click();
+      await lineOnScreen(page, /export const one = 3;/, { timeout: 20000 });
+      const updates: number[] = [];
+      page.on('response', (res) => {
+        if (res.url().includes('/api/workspaces/')) updates.push(res.status());
+      });
+      await edit(4, 1);
+      await lineOnScreen(page, /export const one = 4;/, { timeout: 20000 });
+      expect(updates).toContain(200);
+      expect(updates).not.toContain(409);
+      await page.getByRole('link', { name: 'Last save' }).click();
+      await page.getByRole('link', { name: path }).click();
+      await page.reload();
+      await lineOnScreen(page, /export const one = 3;/, { timeout: 20000 });
+      await client.write(
+        id,
+        [
+          {
+            kind: 'write',
+            path: 'src/other.ts',
+            bytes: new TextEncoder().encode('export {}'),
+          },
+        ],
+        { expect: { seq: 2 } }
+      );
+      await page.getByRole('button', { name: 'Refresh' }).click();
+      await page.getByRole('link', { name: 'src/other.ts' }).waitFor();
+      expect(await page.locator('diffs-container').count()).toBe(0);
+      await page.getByRole('link', { name: 'src/other.ts' }).click();
+      await lineOnScreen(page, /export \{\}/, { timeout: 20000 });
+      await page.getByText('third', { exact: true }).waitFor();
+      await client.share(id, [], 1);
+      await page.getByRole('alert').waitFor();
+      expect(await page.locator('diffs-container').count()).toBe(0);
+      expect(await page.getByText('third', { exact: true }).count()).toBe(0);
+    } finally {
+      await page.context().close();
+    }
+  }, 120_000);
 
   test('file page: worker highlight, pre-hydration raw fetch, progressive 100k-line scroll, and tree loading note', async () => {
     // 1. Small file highlights through the worker pool; escaped tree path shows loading note.

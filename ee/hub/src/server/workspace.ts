@@ -11,13 +11,20 @@ import {
   WORKSPACE_ID,
   WORKSPACE_OPS,
   WorkspaceError,
+  type WorkspaceInfo,
   type WorkspaceOp,
   type WorkspaceOverview,
 } from '@thaddeus.run/workspace';
 
-import { type Outcome, type Signed, tenantOf } from '../trusted/client';
+import {
+  type Outcome,
+  type Signed,
+  tenantOf,
+  TrustedError,
+} from '../trusted/client';
+import type { InspectionRequest } from '../trusted/workspace-inspection';
 import { hubEnv } from './context';
-import { errorResponse, HubError, notFound } from './errors';
+import { errorResponse, HubError, notFound, signInFirst } from './errors';
 import { orgLimits } from './limits';
 import {
   decodeBody as decodeRecordBody,
@@ -30,9 +37,10 @@ import {
   UNAUTHENTICATED,
 } from './machine';
 import { type Org, withHandles } from './orgs';
-import type { OpenRepo } from './repo';
+import { type OpenRepo, openRepo, type Viewer } from './repo';
 import { boundedBody, requestDigest, signedHeaders } from './signed-request';
 import { charge, unauthenticated } from './usage';
+import { webDidOf } from './web-key';
 
 // Remote workspaces for external agents (THA-152): the workspace API of
 // `@thaddeus.run/workspace`, served under an organization's trusted routes.
@@ -297,15 +305,17 @@ export interface WorkspaceRow {
  */
 export async function listWorkspaces(
   open: OpenRepo,
-  after: string | null
+  after: string | null,
+  directory = false
 ): Promise<{ workspaces: WorkspaceRow[]; next: string | null }> {
   if (!open.member || !open.admin) throw notFound();
   if (after !== null && !WORKSPACE_ID.test(after)) throw notFound();
   const outcome = await tenantOf(hubEnv(), open.orgId).workspaceOverview(
-    await open.sign(open.paths, open.except),
+    await signWorkspaceRead(open),
     after
   );
-  if (!outcome.ok) throw notFound();
+  if (!directory && !outcome.ok) throw notFound();
+  const value = workspaceValue(outcome);
   const row = (w: WorkspaceOverview): WorkspaceRow => ({
     id: w.id,
     name: w.name,
@@ -322,7 +332,117 @@ export async function listWorkspaces(
     members: w.members,
   });
   return {
-    workspaces: outcome.value.workspaces.map(row),
-    next: outcome.value.next,
+    workspaces: value.workspaces.map(row),
+    next: value.next,
   };
+}
+
+// The first read may need a new credential. Issuing it can hit the same
+// proof limit as the read itself.
+async function signWorkspaceRead(open: OpenRepo): Promise<Signed> {
+  try {
+    return await open.sign(open.paths, open.except);
+  } catch (error) {
+    if (error instanceof TrustedError)
+      return workspaceValue<never>({
+        ok: false,
+        code: error.code,
+        message: error.message,
+      });
+    throw error;
+  }
+}
+
+// A missing grant and a missing workspace look alike. A store fault must
+// let the reader retry without sending storage details to the browser.
+function workspaceValue<T>(outcome: Outcome<T>): T {
+  if (outcome.ok) return outcome.value;
+  switch (outcome.code) {
+    case 'conflict':
+      throw new HubError(
+        409,
+        'conflict',
+        'The workspace changed. Refresh to try again.'
+      );
+    case 'replay_capacity':
+      throw new HubError(429, 'busy', 'Too many requests. Try again later.');
+    case 'invalid_record':
+    case 'invalid_claim':
+    case 'unsupported_format':
+    case 'unavailable':
+    case 'invalid_evidence':
+    case 'incomplete':
+    case 'content_mismatch':
+    case 'decrypt_failed':
+    case 'not_in_evidence':
+      throw new HubError(503, 'unavailable', 'Workspace data is unavailable.');
+    default:
+      throw notFound();
+  }
+}
+
+export interface WorkspaceDirectory {
+  readonly webKey: string;
+  readonly admin: boolean;
+  readonly public: boolean;
+  readonly workspaces: readonly (WorkspaceRow | WorkspaceInfo)[];
+  readonly next: string | null;
+}
+
+function cursor(text: string): number {
+  const value = Number(text);
+  if (!/^\d+$/.test(text) || !Number.isSafeInteger(value)) throw notFound();
+  return value;
+}
+
+// An admin can list every workspace. Opening one always uses the same
+// member-scoped read as for anyone else, including on public repositories.
+export async function workspacePage(
+  viewer: Viewer,
+  org: string,
+  repo: string,
+  query: URLSearchParams
+) {
+  const id = query.get('workspace');
+  const after = query.get('after');
+  const directory = query.has('directory');
+  if (id === null && !directory)
+    return listWorkspaces(await openRepo(viewer, org, repo), after);
+  if (viewer === null) throw signInFirst();
+  const open = await openRepo(viewer, org, repo, 'read', 'member');
+  const tenant = tenantOf(hubEnv(), open.orgId);
+  const sign = () => signWorkspaceRead(open);
+  if (id === null) {
+    if (after !== null && !WORKSPACE_ID.test(after)) throw notFound();
+    const page = open.admin
+      ? await listWorkspaces(open, after, true)
+      : workspaceValue(await tenant.sharedWorkspaces(await sign(), after));
+    return {
+      ...page,
+      webKey: await webDidOf(viewer.user.id),
+      admin: open.admin,
+      public: open.public,
+    } satisfies WorkspaceDirectory;
+  }
+  if (!WORKSPACE_ID.test(id)) throw notFound();
+  const position = query.get('position');
+  const checkpoint = query.get('checkpointAfter');
+  const pending = query.get('pending');
+  const fileHead = query.get('fileHead');
+  const request: InspectionRequest = {
+    id,
+    path: query.get('path'),
+    from: query.get('from') === 'previous' ? 'previous' : 'base',
+    ...(pending === null ? {} : { pending: pending === '1' }),
+    ...(fileHead === null ? {} : { fileHead }),
+    ...(position !== null
+      ? { after: { position: cursor(position) } }
+      : after === null
+        ? {}
+        : { after }),
+    ...(checkpoint === null ? {} : { checkpointAfter: cursor(checkpoint) }),
+  };
+  return workspaceValue(
+    await tenant.workspaceInspection(await sign(), request)
+  );
 }

@@ -62,6 +62,11 @@ export const getPlaces = createServerFn({ method: 'GET' }).handler(async () => {
     name: o.name,
     admin: o.admin,
     repositories: o.repositories.map((r) => r.name),
+    workspaceRepos: o.repositories
+      .filter((r) =>
+        o.grants.some((g) => g.repo === r.name && g.scopes.includes('read'))
+      )
+      .map((r) => r.name),
   }));
 });
 
@@ -397,6 +402,33 @@ export const getRepoSettings = createServerFn({ method: 'GET' })
         redirect({
           to: '/$org/$repo/settings',
           params: { org: handle, repo: data.repo },
+          ...MOVED,
+        })
+    )
+  );
+
+// Resolve access and handle moves on entry. Live workspace data stays out
+// of the router cache and is authorized again on each refresh.
+export const getWorkspaceAccess = createServerFn({ method: 'GET' })
+  .validator((input: { org: string; repo: string }) => input)
+  .handler(async ({ data }) =>
+    asReader(
+      data.org,
+      async (viewer) => {
+        const open = await openRepo(
+          viewer,
+          data.org,
+          data.repo,
+          'read',
+          'member'
+        );
+        return { public: open.public };
+      },
+      (handle) =>
+        redirect({
+          to: '/$org/$repo/workspaces',
+          params: { org: handle, repo: data.repo },
+          search: true,
           ...MOVED,
         })
     )
