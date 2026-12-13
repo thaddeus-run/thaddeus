@@ -682,6 +682,12 @@ export function createServer(config: ServerConfig): Server {
   // missed.
   const revealSchedule = new Map<string, number>();
   let revealScheduleLoad: Promise<void> | undefined;
+  // The page sources of live pagination cursors, per repository. Each source
+  // keeps its repository reachable, so trimRepoCache evicts these
+  // repositories last. When it must evict one, it closes the sources so the
+  // memory is released, and their next page fails with
+  // pagination_snapshot_changed as any eviction makes it.
+  const cursorSources = new Map<string, Set<{ close(): Promise<void> }>>();
   // Per-repo promise chain: each mutation awaits the previous, so a land's
   // read-heads -> re-point can't interleave with a concurrent push.
   const locks = new Map<string, Promise<unknown>>();
@@ -1206,7 +1212,9 @@ export function createServer(config: ServerConfig): Server {
   /**
    * Retires the least recently used inactive repositories until at most
    * MAX_CACHED_REPOS have hot state and the open ones fit the byte budget.
-   * Invalidates cursor revisions for each retired repository.
+   * Repositories that live cursors read go last, and retiring one closes
+   * those cursors' sources. Invalidates cursor revisions for each retired
+   * repository.
    */
   function trimRepoCache(keep?: string): void {
     const names = new Set([
@@ -1218,8 +1226,12 @@ export function createServer(config: ServerConfig): Server {
       ...symops.keys(),
       ...repoRevisions.keys(),
     ]);
+    // A stable sort keeps least recently used order within each group.
+    const order = [...names].sort(
+      (a, b) => Number(cursorSources.has(a)) - Number(cursorSources.has(b))
+    );
     let cachedBytes = cachedRepoBytes();
-    for (const cached of names) {
+    for (const cached of order) {
       const overCount = names.size > MAX_CACHED_REPOS;
       if (!overCount && cachedBytes <= limits.repoCacheBytes) break;
       if (cached === keep || locks.has(cached)) continue;
@@ -1231,6 +1243,11 @@ export function createServer(config: ServerConfig): Server {
       evictRepo(cached);
       repoRevisions.delete(cached);
       names.delete(cached);
+      const sources = cursorSources.get(cached);
+      if (sources !== undefined) {
+        cursorSources.delete(cached);
+        for (const source of sources) void source.close().catch(() => {});
+      }
       if (repo === undefined) continue;
       const repoBytes = estimatedRepoBytes(repo);
       cachedBytes -= repoBytes;
@@ -1425,11 +1442,40 @@ export function createServer(config: ServerConfig): Server {
     return response;
   }
 
+  /**
+   * Records a cursor's page source against its repository until the source
+   * closes (last page, expiry, invalidation, or eviction of the repository),
+   * so trimRepoCache can evict that repository last and release the source.
+   */
+  function holdRepoForCursor<T>(
+    name: string,
+    source: import('./pagination').PageSource<T>
+  ): import('./pagination').PageSource<T> {
+    let live = cursorSources.get(name);
+    if (live === undefined) {
+      live = new Set();
+      cursorSources.set(name, live);
+    }
+    const held: import('./pagination').PageSource<T> = {
+      read: (maxEntries) => source.read(maxEntries),
+      close: async () => {
+        const sources = cursorSources.get(name);
+        sources?.delete(held);
+        if (sources?.size === 0) cursorSources.delete(name);
+        await source.close();
+      },
+    };
+    live.add(held);
+    return held;
+  }
+
   /** Builds one revision-bound page and maps stable pagination failures. */
   async function paged<T>(input: {
     readonly url?: URL;
     readonly request?: PageRequest;
     readonly binding: string;
+    // The repository the pages read, kept open while a cursor is live.
+    readonly repo?: string;
     readonly revisionNow: () => number;
     readonly createSource: () => Promise<import('./pagination').PageSource<T>>;
     readonly render: (
@@ -1446,11 +1492,15 @@ export function createServer(config: ServerConfig): Server {
           defaultPageSize: limits.defaultPageSize,
           maxPageSize: limits.maxPageSize,
         });
+      const { repo } = input;
       const result = await cursorRegistry.page({
         request,
         binding: input.binding,
         revisionNow: input.revisionNow,
-        createSource: input.createSource,
+        createSource:
+          repo === undefined
+            ? input.createSource
+            : async () => holdRepoForCursor(repo, await input.createSource()),
         render: input.render,
         maxBytes: input.maxBytes,
         isWithinLimit: input.isWithinLimit,
@@ -1969,6 +2019,10 @@ export function createServer(config: ServerConfig): Server {
         try {
           scheduled = await repo.store.ingestReveal(capability);
         } catch (err) {
+          // A storage failure can leave the reveal stored but not in memory.
+          // Close the repository and mark it due so the next scan rereads it.
+          evictRepo(name);
+          revealSchedule.set(name, 0);
           const message = err instanceof Error ? err.message : String(err);
           return json(400, { error: message });
         }
@@ -2106,6 +2160,7 @@ export function createServer(config: ServerConfig): Server {
       return paged({
         request: { limit: pageLimit, cursor },
         binding: `pending-reveals:${name}\n${signer}`,
+        repo: name,
         revisionNow: repoRevisionNow(name),
         createSource: async () => arrayPageSource([]),
         render: (capabilities, nextCursor) => ({
@@ -2125,6 +2180,7 @@ export function createServer(config: ServerConfig): Server {
           ...(continuation ? { cursor } : {}),
         },
         binding: `pending-reveals:${name}\n${signer}`,
+        repo: name,
         revisionNow: repoRevisionNow(name),
         createSource: async () => {
           return asyncIteratorPageSource(
@@ -2278,6 +2334,7 @@ export function createServer(config: ServerConfig): Server {
     return paged({
       url,
       binding: `view:${name}\n${view}`,
+      repo: name,
       revisionNow: repoRevisionNow(name),
       createSource: async () =>
         asyncIteratorPageSource(
@@ -2305,6 +2362,7 @@ export function createServer(config: ServerConfig): Server {
     return paged({
       url,
       binding: `views:${name}`,
+      repo: name,
       revisionNow: repoRevisionNow(name),
       createSource: async () =>
         asyncIteratorPageSource(
@@ -2338,6 +2396,7 @@ export function createServer(config: ServerConfig): Server {
     return paged({
       url,
       binding: `releases:${name}`,
+      repo: name,
       revisionNow: repoRevisionNow(name),
       createSource: async () => {
         const scan = await backend.openScan('meta/releases/');
@@ -2873,6 +2932,7 @@ export function createServer(config: ServerConfig): Server {
       return await paged({
         url,
         binding: `pull:${name}\n${view}`,
+        repo: name,
         revisionNow,
         createSource: async () => asyncIteratorPageSource(records()),
         render: (items, nextCursor) => {
@@ -3118,6 +3178,7 @@ export function createServer(config: ServerConfig): Server {
     return paged({
       url,
       binding: `${action}:${name}`,
+      repo: name,
       revisionNow: repoRevisionNow(name),
       createSource: async () => {
         const log = await reviewFor(name, meta.owner);
@@ -3983,6 +4044,7 @@ export function createServer(config: ServerConfig): Server {
     return paged({
       url,
       binding: `grants:${name}`,
+      repo: name,
       revisionNow: repoRevisionNow(name),
       createSource: async () => {
         const scan = await b.openScan('grant/');
@@ -4134,7 +4196,9 @@ export function createServer(config: ServerConfig): Server {
     async revealDue(): Promise<number> {
       let released = 0;
       try {
-        revealScheduleLoad ??= loadRevealSchedule();
+        // Finish an interrupted quota commit first: its journal may hold
+        // pending reveals that are not in the store yet.
+        revealScheduleLoad ??= quotas.ready().then(loadRevealSchedule);
         await revealScheduleLoad;
       } catch (error) {
         // Try the scan again on the next tick.

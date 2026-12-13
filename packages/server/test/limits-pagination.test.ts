@@ -374,6 +374,42 @@ describe('THA-9 limits and pagination', () => {
     expect(events).toEqual(['open a', 'open b', 'open c', 'evict b']);
     expect(await pull(srv, 'b')).toBe(pulledB);
     expect(events.slice(4)).toEqual(['open b', 'evict a']);
+
+    // Repositories that live cursors read are evicted last.
+    const firstPage = async (server: Server, name: string): Promise<string> => {
+      const body = (await (
+        await get(server, `/repos/${name}/pull?view=main&limit=1`)
+      ).json()) as { nextCursor: string | null };
+      expect(body.nextCursor).not.toBeNull();
+      return body.nextCursor!;
+    };
+    const nextPage = (server: Server, name: string, cursor: string) =>
+      get(server, `/repos/${name}/pull?view=main&limit=1&cursor=${cursor}`);
+    const evicted: string[] = [];
+    const held = createServer({
+      backend,
+      repoCacheBytes: 2 * oneRepo + Math.floor(oneRepo / 2),
+      onRepoCache: (event) => {
+        if (event.action === 'evict') evicted.push(event.repo);
+      },
+    });
+    const cursorA = await firstPage(held, 'a');
+    await pull(held, 'b');
+    await pull(held, 'c');
+    // 'a' is the least recently used, but a live cursor reads it.
+    expect(evicted).toEqual(['b']);
+    expect((await nextPage(held, 'a', cursorA)).status).toBe(200);
+
+    // The budget still binds a cursor's repository when nothing else is left
+    // to evict, and its cursor then fails instead of pinning the memory.
+    const strict = createServer({ backend, repoCacheBytes: 1 });
+    const cursor = await firstPage(strict, 'a');
+    await pull(strict, 'b');
+    const stale = await nextPage(strict, 'a', cursor);
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({
+      code: 'pagination_snapshot_changed',
+    });
   });
 
   test('reputation storage failures are not mislabeled as invalid DIDs', async () => {
