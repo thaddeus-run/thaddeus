@@ -186,9 +186,14 @@ recursively, unlike Git (checked against `git check-attr` for 17 paths), held
 declarations showed no uses, calls inside CommonJS export functions had no
 caller and a reassigned export lost its id, a file evicted from the shared parse
 cache counted as changed, and a member moved into another container did not
-follow a later rename of it. A loader that throws before returning a promise now
-answers `failed`, and the service checks a file's stored size before fetching
-it.
+follow a later rename of it. Later, two held files that once shared a group key
+merged again under it, a `.gitattributes` range such as `[z-a]` stopped the
+whole analysis, and a root-level reference path that climbs out of the
+repository resolved inside it. A graph call that waited while its workspace's
+state was evicted reported `invalid_record` and threw the graph away; it now
+folds the journal again first, which a service test checks with a call held
+mid-read. A loader that throws before returning a promise now answers `failed`,
+and the service checks a file's stored size before fetching it.
 
 ## Not verified
 

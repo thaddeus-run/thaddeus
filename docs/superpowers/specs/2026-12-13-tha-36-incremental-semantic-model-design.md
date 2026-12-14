@@ -201,9 +201,11 @@ stays one while any of its files does not analyze, however many entries that
 lasts and whether its files stop analyzing together or one after another: a held
 declaration joins the declarations, analyzed or held, that shared its id at the
 previous position and are still there after the entry's declared changes. A held
-declaration's group key is kept apart from the keys of the current analysis, so
-a new declaration that gets the same key, such as a module export written where
-a merged script interface was, is another symbol. A partner that is deleted,
+declaration is grouped by its own locator, not by the group key it had when its
+file last analyzed, since that key may since name another symbol: a module
+export written where a merged script interface was, or a file deleted and
+written again while its partner is held. Held declarations join others only by
+the ids they shared at the previous position. A partner that is deleted,
 replaced by an unrelated declaration or displaced by a newborn leaves the group.
 
 Symbols already in a workspace's base are born at the base's head record, so
