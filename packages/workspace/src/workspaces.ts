@@ -1279,6 +1279,10 @@ export class Workspaces {
         throw error;
       }
     };
+    // The state this call folded before it waited for the graph lock may
+    // be behind the model a call before it advanced, through another state
+    // object if this one was evicted meanwhile; fold it forward first.
+    await this.#sync(state, true);
     const target = state.seq;
     // The journal is append-only: the entry a model was built to must
     // still be there, unchanged. One that is not is a damaged record, never

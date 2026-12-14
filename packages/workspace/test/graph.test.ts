@@ -18,6 +18,7 @@ import {
   fp,
   type Holder,
   holder,
+  interceptBackend,
   migrated,
   put,
   refused,
@@ -514,5 +515,58 @@ describe('THA-36 workspace symbol graph', () => {
       'invalid_record'
     );
     await s.backend.put(key1, first);
+
+    // A call that folded the journal, then waited while its state was
+    // evicted and another state advanced the graph, folds again before it
+    // compares: no damage is reported and the graph is kept.
+    const hold = { key: '', release: () => {}, held: () => {} };
+    const queued = await reopen({
+      analyzer,
+      backend: interceptBackend(s.backend, {
+        get: async (key, next) => {
+          if (key !== hold.key) return next();
+          hold.key = '';
+          // What the store held when the call read it, returned later.
+          const value = await next();
+          await new Promise<void>((resolve) => {
+            hold.release = resolve;
+            hold.held();
+          });
+          return value;
+        },
+      }),
+      graph: { cachedWorkspaces: 1 },
+    });
+    const queuedRead = await reader(queued, alice);
+    const queuedEdit = await authorize(queued, alice.who, 'edit', {
+      token: alice.token,
+    });
+    const other = await queued.workspaces.create(queuedEdit, {
+      retry: retry(),
+    });
+    const head = (await queued.workspaces.graph(queuedRead, workspace)).head
+      .seq;
+    hold.key = journalKey('acme', 'web', workspace, head + 1);
+    const paused = new Promise<void>((resolve) => {
+      hold.held = resolve;
+    });
+    const late = queued.workspaces.graph(queuedRead, workspace);
+    await paused;
+    await queued.workspaces.get(queuedRead, other.id);
+    await queued.workspaces.write(queuedEdit, workspace, {
+      retry: retry(),
+      expect: { seq: head },
+      edits: [put('src/late.ts', 'export const late = 1;\n')],
+    });
+    expect(await queued.workspaces.graph(queuedRead, workspace)).toMatchObject({
+      state: 'ready',
+      at: { seq: head + 1 },
+    });
+    hold.release();
+    expect(await late).toMatchObject({
+      state: 'ready',
+      at: { seq: head + 1 },
+      update: { rebuilt: false },
+    });
   });
 });

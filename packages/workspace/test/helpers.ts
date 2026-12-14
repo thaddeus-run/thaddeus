@@ -168,7 +168,7 @@ export async function service(
     analyzer?: () => Analyzer;
     graph?: Pick<
       WorkspacesOptions,
-      'graphLimits' | 'graphEntries' | 'cachedGraphs'
+      'graphLimits' | 'graphEntries' | 'cachedGraphs' | 'cachedWorkspaces'
     >;
   } = {}
 ): Promise<Service> {
