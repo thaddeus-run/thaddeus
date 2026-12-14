@@ -44,7 +44,8 @@ export interface ModelLimits {
   // Bytes of the supported files the model reads, together. A file over
   // `fileBytes` is not read and counts nothing.
   readonly bytes: number;
-  // Bytes of one file; a larger file is unanalyzed, reason `too-large`.
+  // Bytes of one file; a larger file is unanalyzed, reason `too-large`, and
+  // a larger `.gitattributes` puts the model over its bounds.
   readonly fileBytes: number;
 }
 
@@ -70,7 +71,9 @@ export class ModelLimitError extends Error {
     super(
       limit === 'files'
         ? `the workspace holds ${value} supported files, over the analyzer's bound of ${max}`
-        : `the workspace's supported files hold ${atLeast ? 'at least ' : ''}${value} bytes, over the analyzer's bound of ${max}`
+        : limit === 'fileBytes'
+          ? `the repository's ${RULES_PATH} holds more than ${max} bytes, over the analyzer's bound for one file`
+          : `the workspace's supported files hold ${atLeast ? 'at least ' : ''}${value} bytes, over the analyzer's bound of ${max}`
     );
     this.name = 'ModelLimitError';
     this.limit = limit;
@@ -217,6 +220,9 @@ export class SemanticModel {
   // Why nothing is analyzed at this position, when the workspace is over the
   // model's bounds; null otherwise.
   #bounds: string | null = null;
+  // Why the repository's rules file could not be read, which keeps the
+  // model over its bounds until another entry changes it; null otherwise.
+  #rulesBound: string | null = null;
   #applying = false;
   // Paths whose text was dropped while the workspace was over the bounds,
   // read again once it is back within them.
@@ -264,19 +270,29 @@ export class SemanticModel {
   ): Promise<SemanticModel> {
     const limits = { ...DEFAULT_LIMITS, ...options.limits };
     const files = new Map(base.files);
-    const wanted = [...files].filter(
-      ([path]) => options.analyzer.supports(path) || path === RULES_PATH
+    const wanted = [...files].filter(([path]) =>
+      options.analyzer.supports(path)
     );
-    checkCount(
-      wanted.filter(([path]) => options.analyzer.supports(path)).length,
-      limits
-    );
+    checkCount(wanted.length, limits);
+    const rulesId = files.get(RULES_PATH);
+    const rules =
+      rulesId === undefined
+        ? repositoryRules(null)
+        : await loadRules(options.load, limits, rulesId);
+    if (rules === null) {
+      throw new ModelLimitError(
+        'fileBytes',
+        limits.fileBytes,
+        limits.fileBytes,
+        true
+      );
+    }
     // A base over the byte bound is final, so reading stops at the first
     // file that takes the running total past it.
     let total = 0;
     const loaded = await pooled(wanted, async ([path, contentId]) => {
       const input = await loadSource(options.load, limits, path, contentId);
-      if (options.analyzer.supports(path)) total += input.bytes;
+      total += input.bytes;
       if (total > limits.bytes) {
         throw new ModelLimitError('bytes', total, limits.bytes, true);
       }
@@ -284,14 +300,7 @@ export class SemanticModel {
     });
     const markers = markersOf(loaded);
     const sources = new Map<string, SourceInput>();
-    let rules = repositoryRules(null);
-    for (const input of loaded) {
-      if (input.path === RULES_PATH) {
-        rules = repositoryRules(input.text);
-        if (!options.analyzer.supports(input.path)) continue;
-      }
-      sources.set(input.path, input);
-    }
+    for (const input of loaded) sources.set(input.path, input);
     checkBytes(sources, limits);
     const structure = options.analyzer.analyze({
       partition: options.partition,
@@ -390,6 +399,10 @@ export class SemanticModel {
     const files = new Map(this.#files);
     const sources = new Map(this.#sources);
     let rules = this.#rules;
+    let rulesBound = this.#rulesBound;
+    // The rules file's content id after this entry, when the entry changes
+    // it: null when it removes the file.
+    let rulesAfter: string | null | undefined;
     const changed = new Set<string>();
     const reads: { path: string; contentId: string }[] = [];
     // A path an entry changes twice ends as its last change says; only that
@@ -402,11 +415,10 @@ export class SemanticModel {
     for (const [path, after] of finals) {
       if (after === null) files.delete(path);
       else files.set(path, after);
-      const rulesFile = path === RULES_PATH;
-      if (!analyzer.supports(path) && !rulesFile) continue;
+      if (path === RULES_PATH) rulesAfter = after;
+      if (!analyzer.supports(path)) continue;
       if (after === null) {
         sources.delete(path);
-        if (rulesFile) rules = repositoryRules(null);
         changed.add(path);
       } else {
         reads.push({ path, contentId: after });
@@ -437,17 +449,29 @@ export class SemanticModel {
       }
       if (analyzer.supports(path)) total += input.bytes;
       over ||= total > this.#limits.bytes;
-      if (!over || input.text === null || path === RULES_PATH) return input;
+      if (!over || input.text === null) return input;
       dropped.add(path);
       return { ...input, text: null };
     });
     for (const input of loaded) {
-      if (input.path === RULES_PATH) {
-        rules = repositoryRules(input.text);
-        if (!analyzer.supports(input.path)) continue;
-      }
       sources.set(input.path, input);
       changed.add(input.path);
+    }
+    if (rulesAfter !== undefined) {
+      const read =
+        rulesAfter === null
+          ? repositoryRules(null)
+          : await loadRules(load, this.#limits, rulesAfter);
+      rules = read ?? repositoryRules(null);
+      rulesBound =
+        read === null
+          ? new ModelLimitError(
+              'fileBytes',
+              this.#limits.fileBytes,
+              this.#limits.fileBytes,
+              true
+            ).message
+          : null;
     }
     // Over the bounds, the entry is applied with no file analyzed: rule 7
     // holds every symbol at its last analyzed state, so identity goes on
@@ -463,6 +487,7 @@ export class SemanticModel {
       if (!(error instanceof ModelLimitError)) throw error;
       bounds = error.message;
     }
+    bounds ??= rulesBound;
     const unloaded = new Set<string>();
     if (bounds === null) {
       // Back within the bounds: read again what was dropped meanwhile.
@@ -538,6 +563,7 @@ export class SemanticModel {
     this.#files = files;
     this.#sources = sources;
     this.#rules = rules;
+    this.#rulesBound = rulesBound;
     this.#structure = structure;
     this.#frozen = frozen;
     this.#identity = map;
@@ -711,6 +737,18 @@ function checkBytes(
   if (total > limits.bytes) {
     throw new ModelLimitError('bytes', total, limits.bytes);
   }
+}
+
+// The repository's rules, read as bytes, or null when the file is over the
+// bound for one file. Without them the model cannot tell which files are
+// generated or excluded, so a caller treats that as being over its bounds.
+async function loadRules(
+  load: Loader,
+  limits: ModelLimits,
+  contentId: string
+): Promise<RepositoryRules | null> {
+  const bytes = await load(RULES_PATH, contentId, limits.fileBytes);
+  return bytes === null ? null : repositoryRules(bytes);
 }
 
 async function loadSource(

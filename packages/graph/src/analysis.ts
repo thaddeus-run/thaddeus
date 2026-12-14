@@ -243,29 +243,38 @@ export interface AnalysisRequest {
  * are invalid on purpose. A later line wins over an earlier one, as in Git.
  */
 export interface RepositoryRules {
-  readonly source: string | null;
   generated(path: string): boolean;
   excluded(path: string): boolean;
 }
 
 export const RULES_PATH = '.gitattributes';
 
-/** Parses the root `.gitattributes`; null text means the file is absent. */
-export function repositoryRules(text: string | null): RepositoryRules {
-  // Lines as Git's attr.c parses them: a UTF-8 byte order mark is skipped;
-  // blanks are space, tab, CR and LF; a line of 2048 bytes or more, or with
-  // an attribute token Git does not accept, is ignored whole; `[attr]name …`
-  // defines a macro; a negative pattern is ignored.
+/**
+ * Parses the root `.gitattributes` from its bytes, which Git reads without
+ * decoding them; null means the file is absent.
+ */
+export function repositoryRules(bytes: Uint8Array | null): RepositoryRules {
+  // Lines as Git's attr.c reads a file: one CR before the LF is dropped and
+  // a UTF-8 byte order mark opening the file is skipped; blanks are space,
+  // tab, CR and LF; a line of 2048 bytes or more, or with an attribute token
+  // Git does not accept, is ignored whole; `[attr]name …` defines a macro,
+  // and Git defines `binary` itself; a negative pattern is ignored. The text
+  // is kept as one character per byte, so lengths and patterns are bytes.
   const lines: { match: (path: string) => boolean; tokens: string[] }[] = [];
-  const macros = new Map<string, string[]>();
-  const encoder = new TextEncoder();
-  const body = (text ?? '').replace(/^\uFEFF/, '');
+  const macros = new Map<string, string[]>([
+    ['binary', ['-diff', '-merge', '-text']],
+  ]);
+  const body = byteString(bytes ?? new Uint8Array()).replace(
+    /^\xEF\xBB\xBF/,
+    ''
+  );
   for (const whole of body.split('\n')) {
     // Git reads a line as a C string: it ends at a NUL byte, and its length
     // is measured to there.
-    const nul = whole.indexOf('\0');
-    const raw = nul === -1 ? whole : whole.slice(0, nul);
-    if (encoder.encode(raw).length >= 2048) continue;
+    const ended = whole.endsWith('\r') ? whole.slice(0, -1) : whole;
+    const nul = ended.indexOf('\0');
+    const raw = nul === -1 ? ended : ended.slice(0, nul);
+    if (raw.length >= 2048) continue;
     const line = raw.replace(BLANK_START, '');
     if (line === '' || line.startsWith('#')) continue;
     const split = splitPattern(line);
@@ -302,7 +311,6 @@ export function repositoryRules(text: string | null): RepositoryRules {
     return state;
   };
   return {
-    source: text,
     generated: (path) => {
       const value = evaluate(path).get('linguist-generated');
       return value === true || (typeof value === 'string' && value !== 'false');
@@ -371,8 +379,20 @@ function splitPattern(
   return pattern === undefined ? null : { pattern, attributes };
 }
 
-// Git's C-style unquoting of a string that opens with `"`: the text and
-// where the closing quote ends, or null when Git would not accept it.
+// Bytes as a string of one character per byte, which the rules are parsed
+// as: Git reads them as bytes, whatever their encoding.
+function byteString(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 8192) {
+    out += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return out;
+}
+
+// Git's C-style unquoting of a string that opens with `"`, over a byte
+// string: the bytes and where the closing quote ends, or null when Git
+// would not accept it. Git uses the pattern as a C string, so it ends at an
+// escaped NUL.
 function unquote(line: string): { text: string; end: number } | null {
   const escapes: Record<string, number> = {
     a: 7,
@@ -385,19 +405,20 @@ function unquote(line: string): { text: string; end: number } | null {
     '\\': 92,
     '"': 34,
   };
-  const encoder = new TextEncoder();
   const bytes: number[] = [];
   let i = 1;
   while (i < line.length) {
-    const point = line.codePointAt(i) as number;
-    const c = String.fromCodePoint(point);
+    const c = line[i];
     if (c === '"') {
-      const text = new TextDecoder().decode(new Uint8Array(bytes));
+      const nul = bytes.indexOf(0);
+      const text = String.fromCharCode(
+        ...(nul === -1 ? bytes : bytes.slice(0, nul))
+      );
       return { text, end: i + 1 };
     }
     if (c !== '\\') {
-      bytes.push(...encoder.encode(c));
-      i += c.length;
+      bytes.push(line.charCodeAt(i));
+      i += 1;
       continue;
     }
     const next = line[i + 1];
@@ -421,13 +442,13 @@ function unquote(line: string): { text: string; end: number } | null {
 // the root; one without matches the file name. One that ends with a slash
 // names directories only, and attributes never reach the files below a
 // directory, so it matches no file: `dir/**` covers a directory's files.
+// The pattern is a byte string; a path is matched as its UTF-8 bytes.
 function attributePattern(pattern: string): (path: string) => boolean {
   if (pattern.endsWith('/')) return () => false;
   const encoder = new TextEncoder();
   const whole = pattern.includes('/');
-  const glob = encoder.encode(
-    whole && pattern.startsWith('/') ? pattern.slice(1) : pattern
-  );
+  const rooted = whole && pattern.startsWith('/') ? pattern.slice(1) : pattern;
+  const glob = Uint8Array.from(rooted, (c) => c.charCodeAt(0));
   return (path) => {
     const text = whole ? path : path.slice(path.lastIndexOf('/') + 1);
     return wildmatch(glob, 0, encoder.encode(text), 0, whole) === MATCH;

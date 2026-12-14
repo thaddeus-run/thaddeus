@@ -1379,7 +1379,8 @@ export class Workspaces {
           state,
           seq,
           seq === 1 ? null : model.at.entry,
-          model.files
+          model.files,
+          base.ids
         );
         // Read with this caller's authorization, never the one the model
         // was opened with.
@@ -1469,8 +1470,6 @@ export class Workspaces {
     });
   }
 
-  // The journal entry at `seq`, checked to hash to its id and to sit where
-  // it is stored.
   // The journal entry at `seq`, which this process's fold has accepted
   // before: a record that is gone, does not decode or is no longer a sound
   // entry of that place shows the journal changed since.
@@ -1507,24 +1506,36 @@ export class Workspaces {
     state: State,
     seq: number,
     previous: string | null,
-    files: ReadonlyMap<string, string>
+    files: ReadonlyMap<string, string>,
+    base: ReadonlyMap<string, string>
   ): Promise<JournalEntry> {
     // Every entry replayed is one this process's fold accepted, so a
-    // record that no longer reads as a sound entry of this place, or no
-    // longer follows the one replayed before it, has changed since: that is
-    // checked first, whatever the replay width. Only then is the entry
-    // checked against the files the model holds, which the fold cannot see
-    // for the base.
+    // record that fails a check the fold made has changed since: one that
+    // no longer reads as a sound entry of this place, no longer follows the
+    // one replayed before it, names paths the fold would refuse, or starts
+    // a path an earlier entry changed from content the workspace did not
+    // hold there. Only a change that starts a path still as the base has it
+    // was never checked by the fold, which does not read the base: that
+    // record is damaged, with no sign it changed.
     const entry = await this.#journalRecord(state, seq);
     if (entry.previous !== previous) {
       throw journalChanged(
         `journal entry ${seq} does not follow the entry read before it`
       );
     }
-    if (
-      !changesFit(entry.changes) ||
-      !entry.changes.every((c) => (files.get(c.path) ?? null) === c.before)
-    ) {
+    if (!changesFit(entry.changes)) {
+      throw journalChanged(
+        `the record stored as journal entry ${seq} is not the entry this service read before`
+      );
+    }
+    for (const c of entry.changes) {
+      const now = files.get(c.path) ?? null;
+      if (now === c.before) continue;
+      if (now !== (base.get(c.path) ?? null)) {
+        throw journalChanged(
+          `journal entry ${seq} changes ${c.path} from content the workspace did not hold when this service read it`
+        );
+      }
       throw new WorkspaceError(
         'invalid_record',
         `the record stored as journal entry ${seq} is not that entry`

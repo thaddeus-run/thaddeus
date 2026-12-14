@@ -271,13 +271,33 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
       // attribute, such as a trailing comment, is ignored whole.
       // A byte order mark opens the file; a macro unset on a later line sets
       // nothing it stands for.
-      '.gitattributes':
-        '\ufeffgen/** linguist-generated\nfixtures/** -thaddeus-analyze\nsrc -thaddeus-analyze\n[z-a].ts -thaddeus-analyze\n[[:__proto__:]].ts -thaddeus-analyze\n[attr]made linguist-generated\nsrc/macro.ts made\nsrc/unmade.ts made\nsrc/unmade.ts -made\nsrc/late.ts linguist-generated # not an attribute\nsrc/nb\u00a0sp.ts -thaddeus-analyze\n',
+      // Git's own `binary` macro unsets `text` before a macro of that name
+      // can fill in; one CR before the LF is not part of a line's 2048
+      // bytes; an escaped byte order mark is part of a quoted pattern; and
+      // Git reads the file as bytes, so one that is not UTF-8 counts.
+      '.gitattributes': new Uint8Array([
+        ...new TextEncoder().encode(
+          `\ufeffgen/** linguist-generated\nfixtures/** -thaddeus-analyze\nsrc -thaddeus-analyze\n[z-a].ts -thaddeus-analyze\n[[:__proto__:]].ts -thaddeus-analyze\n[attr]made linguist-generated\nsrc/macro.ts made\nsrc/unmade.ts made\nsrc/unmade.ts -made\nsrc/late.ts linguist-generated # not an attribute\nsrc/nb\u00a0sp.ts -thaddeus-analyze\n[attr]text linguist-generated -thaddeus-analyze\nsrc/bin.ts text binary\n${'src/long.ts -thaddeus-analyze'.padEnd(2047, ' ')}\r\n"\\357\\273\\277bom.ts" -thaddeus-analyze\n`
+        ),
+        ...[0x23, 0xff, 0x0a],
+      ]),
+      'src/bin.ts': 'export const bin = 1;\n',
+      'src/long.ts': 'this is ( not code\n',
+      '\ufeffbom.ts': 'this is ( not code\n',
       'z.ts': 'export const z = 1;\n',
       'src/unmade.ts': 'export const unmade = 1;\n',
       // A declaration exported only by `export default` is a candidate for a
       // default import a package would answer.
       'src/dflt.ts': 'class Kept {}\nexport default Kept;\n',
+      // ... and so is one exported by `export default (A)`, and one a module
+      // re-exports under another name.
+      'src/paren.ts': 'class Wrapped {}\nexport default (Wrapped);\n',
+      'src/barrel.ts': "export { Box as Boxed } from './box';\n",
+      // The binder declares these CommonJS exports, `empty` excepted, and
+      // in a `.mjs` file without import or export too.
+      'src/forms.js':
+        "const ex = module.exports;\nex.viaAlias = function () {};\nexports['viaKey'] = function () {};\nexports.empty = void 0;\n",
+      'src/esm.mjs': 'exports.inMjs = function named() {};\n',
       // A local `exports` in a module is an ordinary binding, not CommonJS.
       'src/localexports.ts':
         'export class Holder { value = 0; }\nconst exports = new Holder();\nexports.value = 1;\n',
@@ -308,7 +328,7 @@ function poke() {}
 function twice() {}
 function twice() {}
 `,
-      'src/pkg.ts': `import { Box, Crate } from '@acme/box';\nimport Fallback from '@acme/fallback';\nexport const made = new Box();\nexport const other = new Crate();\nexport const third = new Fallback();\nimport * as api from '@acme/api';\nexport const fourth = [api.Box, api['Box']];\n`,
+      'src/pkg.ts': `import { Box, Crate, Boxed, Kept } from '@acme/box';\nimport Fallback from '@acme/fallback';\nexport const made = new Box();\nexport const other = new Crate();\nexport const third = new Fallback();\nimport * as api from '@acme/api';\nexport const fourth = [api.Box, api['Box']];\n`,
       'src/twice.ts':
         'let x = 1;\nvar x = 2;\nif (x) { var y = x; }\nfor (var i = 0; i < 1; i++) {}\n',
       'src/loose.ts': `import { Box } from './box';
@@ -353,8 +373,10 @@ export function use(any: any, box: Box) {
     });
     expect(coverage.excluded).toEqual([
       'fixtures/broken.ts',
+      'src/long.ts',
       'src/nb\u00a0sp.ts',
       'z.ts',
+      '\ufeffbom.ts',
     ]);
     expect(
       model.structure.files
@@ -401,21 +423,25 @@ export function use(any: any, box: Box) {
     ]);
     // An import the revision cannot resolve is reported once, where it binds.
     // ... also under a name it is exported as.
-    expect(reasons('src/pkg.ts')).toEqual([
-      [
-        'unresolved-import',
-        'Box',
-        [ids(model, 'src/box.ts')['src/box.ts#Box']],
-      ],
-      [
-        'unresolved-import',
-        'Crate',
-        [ids(model, 'src/box.ts')['src/box.ts#Box']],
-      ],
+    // `Kept` is exported only as a default, so `{ Kept }` names nothing.
+    const boxId = ids(model, 'src/box.ts')['src/box.ts#Box'];
+    expect(
+      reasons('src/pkg.ts')?.map(([reason, name, candidates]) => [
+        reason,
+        name,
+        [...(candidates as string[])].sort(),
+      ])
+    ).toEqual([
+      ['unresolved-import', 'Box', [boxId]],
+      ['unresolved-import', 'Crate', [boxId]],
+      ['unresolved-import', 'Boxed', [boxId]],
       [
         'unresolved-import',
         'default',
-        [ids(model, 'src/dflt.ts')['src/dflt.ts#Kept']],
+        [
+          ids(model, 'src/dflt.ts')['src/dflt.ts#Kept'],
+          ids(model, 'src/paren.ts')['src/paren.ts#Wrapped'],
+        ].sort(),
       ],
       // A namespace member names the export the same way with either syntax.
       [
@@ -428,6 +454,15 @@ export function use(any: any, box: Box) {
         'Box',
         [ids(model, 'src/box.ts')['src/box.ts#Box']],
       ],
+    ]);
+    expect([
+      ...Object.keys(ids(model, 'src/forms.js')),
+      ...Object.keys(ids(model, 'src/esm.mjs')),
+    ]).toEqual([
+      'src/forms.js#ex',
+      'src/forms.js#viaAlias',
+      'src/forms.js#viaKey',
+      'src/esm.mjs#inMjs',
     ]);
     expect(Object.keys(ids(model, 'src/localexports.ts')).sort()).toEqual([
       'src/localexports.ts#Holder',
@@ -455,7 +490,9 @@ export function use(any: any, box: Box) {
     expect(Object.keys(ids(model, 'src/twice.ts'))).toEqual(
       expect.arrayContaining(['src/twice.ts#y', 'src/twice.ts#i'])
     );
-    expect(coverage.unresolved).toBe(1);
+    // Besides `{ Kept }`, `module.exports` and `exports.empty = void 0` in
+    // src/forms.js name nothing the workspace declares.
+    expect(coverage.unresolved).toBe(4);
   });
 
   test('updates incrementally across files and answers what a run from nothing answers', async () => {
@@ -619,6 +656,19 @@ export function use(any: any, box: Box) {
           '/** @type {import("./a").A} */\nvar a;\nif (module.exports) {}',
         'c.js': 'export function call() { a.foo(); }',
       },
+      // A JavaScript file that assigns to a name it does not declare adds
+      // to that global, here the namespace a script declares.
+      'a module that adds a member to a global namespace': {
+        'env.js': 'var Site = {};',
+        'g.js': "import { A } from './a'; Site.a = new A();",
+        'c.js': 'export function call() { Site.a.foo(); }',
+      },
+      'a CommonJS file that adds a nested member to a global namespace': {
+        'env.js': 'var Site = {};',
+        'g.js':
+          'class B { foo() {} }\nexports.ok = 1;\nSite.x = {};\nSite.x.a = new B();',
+        'c.js': 'export function call() { Site.x.a.foo(); }',
+      },
     };
     // The change a case makes instead of the rename: a directive that drops
     // the default library for every file, and a JSX runtime the pragma
@@ -635,6 +685,10 @@ export function use(any: any, box: Box) {
       'a JSX import source beside another pragma on its line': {
         'x/jsx-runtime.ts':
           'export namespace JSX { export interface IntrinsicElements { d: {} } }',
+      },
+      'a CommonJS file that adds a nested member to a global namespace': {
+        'g.js':
+          'class B { bar() {} }\nexports.ok = 1;\nSite.x = {};\nSite.x.a = new B();',
       },
     };
     const failures: string[] = [];
@@ -938,6 +992,52 @@ describe('THA-36 stable symbol identity', () => {
       ],
     });
     expect([reads, twice.bounds]).toEqual([1, null]);
+
+    // A rules file over the bound for one file leaves the model over its
+    // bounds, not without rules, until a smaller one replaces it.
+    const capped = (base: [string, string][]) =>
+      SemanticModel.open(
+        {
+          analyzer,
+          partition: 'tenant',
+          load: (_p, id, max) => {
+            const bytes = blobs.get(id) ?? null;
+            return Promise.resolve(
+              bytes !== null && bytes.length > max ? null : bytes
+            );
+          },
+          limits: { fileBytes: 64 },
+        },
+        { head: 'capped', files: base }
+      );
+    const rulesA = put(`a.ts -thaddeus-analyze\n#${'#'.repeat(64)}\n`);
+    expect(
+      await capped([
+        ['a.ts', put('export const a = 1;\n')],
+        ['.gitattributes', rulesA],
+      ]).catch((error: unknown) => error)
+    ).toBeInstanceOf(ModelLimitError);
+    const ruled = await capped([['a.ts', put('export const a = 1;\n')]]);
+    await ruled.apply({
+      seq: 1,
+      id: 'rules-entry',
+      changes: [{ path: '.gitattributes', after: rulesA }],
+    });
+    expect(ruled.bounds).toContain('.gitattributes');
+    await ruled.apply({
+      seq: 2,
+      id: 'rules-entry-2',
+      changes: [{ path: 'b.ts', after: put('export const b = 1;\n') }],
+    });
+    expect(ruled.bounds).toContain('.gitattributes');
+    await ruled.apply({
+      seq: 3,
+      id: 'rules-entry-3',
+      changes: [
+        { path: '.gitattributes', after: put('a.ts -thaddeus-analyze\n') },
+      ],
+    });
+    expect([ruled.bounds, ruled.coverage().excluded]).toEqual([null, ['a.ts']]);
 
     // Another workspace on the same base shares the base's ids, but the same
     // declaration written in its own journal is another symbol.

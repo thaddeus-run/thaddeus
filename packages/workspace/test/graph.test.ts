@@ -556,6 +556,18 @@ describe('THA-36 workspace symbol graph', () => {
     expect(
       await pathless.workspaces.graph(pathlessRead, workspace)
     ).toMatchObject({ state: 'ready' });
+    // A process that folded the original first has seen the journal change
+    // when its graph replays that record: the workspace stays refused.
+    const seen = await reopen({ analyzer });
+    const seenRead = await reader(seen, alice);
+    await seen.workspaces.get(seenRead, workspace);
+    await s.backend.put(
+      key1,
+      encodeRecord({ ...climbing, id: entryId(climbing) })
+    );
+    await refused(seen.workspaces.graph(seenRead, workspace), 'invalid_record');
+    await s.backend.put(key1, first);
+    await refused(seen.workspaces.graph(seenRead, workspace), 'invalid_record');
 
     // Content the store cannot give is a damaged record, not a changed
     // journal: the same process answers once the content is back.
@@ -598,6 +610,18 @@ describe('THA-36 workspace symbol graph', () => {
     gone = '';
     await refused(
       shrunk.workspaces.graph(shrunkRead, workspace),
+      'invalid_record'
+    );
+    await refused(
+      shrunk.workspaces.write(
+        await authorize(shrunk, alice.who, 'edit', { token: alice.token }),
+        workspace,
+        {
+          retry: retry(),
+          expect: { seq: built.head.seq },
+          edits: [put('src/after.ts', 'export const after = 1;\n')],
+        }
+      ),
       'invalid_record'
     );
 

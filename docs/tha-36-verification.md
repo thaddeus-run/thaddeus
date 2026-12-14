@@ -20,6 +20,9 @@ with the default library and then applied one-file entries:
   ambiguous, because `xs.map` and `console.log` resolve to nothing; with them,
   6,708. Most of the rest come from `@thaddeus.run/*` packages, which an
   analyzer that reads only the revision cannot resolve.
+- After the eighth review round made the adapter bind each file as it parses it,
+  both versions gave the same declarations, references, calls and symbols on the
+  same tree (287 TypeScript files), and took 6.2 s from nothing either way.
 
 ## Service: a workspace's graph through `Workspaces.graph`
 
@@ -148,7 +151,7 @@ server bundle was 61 MB, against 82 MB for a local build.
 ## Review
 
 Codex `gpt-6.3-astra` at high reasoning effort reviewed the change. Two attempts
-stopped on its provider's cybersecurity filter before reviewing. Seven rounds
+stopped on its provider's cybersecurity filter before reviewing. Eight rounds
 completed. The first found a blocker (ids that depended on the parse cache) and
 ten other confirmed problems; the second found two blockers (a held merged id
 lost after another save, calls left stale through global declarations) and six
@@ -238,17 +241,49 @@ again), a macro cancelled on a later `.gitattributes` line still excluding
 files, `export default A` after the declaration missing from import candidates,
 and a named class expression in a CommonJS export recording a reference at its
 own name. The review bots added exponential macro expansion and CommonJS
-declarations made for a module's local `exports`. All are fixed with tests that
-failed before; `.gitattributes` now evaluates attributes in Git's order, and the
-reviewer's comparison probes, macros, cancellation, a byte order mark, overlong
-lines and a NUL byte included, agreed with `git check-attr`. For a store that
-rewrites history it found a missing entry not counted as a change, and the
-refusal depending on the replay width; the replay now treats any entry the fold
-accepted that no longer reads the same as a changed journal, checked before
-anything else, and probes with one and with 32 entries per call agree. Batch
-sequences are not checked again on replay, which the design note says. One more
-declared-change case, a file that does not analyze moved over another, joined
-the design note's list for THA-145.
+declarations made for a module's local `exports`. All are fixed. Tests that
+failed before cover the prototype, macro cancellation, default import, byte
+order mark, named class expression and local `exports` cases; exponential macro
+expansion, private names, a NUL byte and prefixed attributes with values were
+checked with the reviewer's probes only. `.gitattributes` now evaluates
+attributes in Git's order, and the reviewer's comparison probes agreed with
+`git check-attr`. For a store that rewrites history it found a missing entry not
+counted as a change, and the refusal depending on the replay width; the replay
+then treated an entry that no longer decodes, is no longer sound, or no longer
+follows the one before it as a changed journal, checked first, and probes with
+one and with 32 entries per call agreed. Batch sequences are not checked again
+on replay, which the design note says. One more declared-change case, a file
+that does not analyze moved over another, joined the design note's list for
+THA-145.
+
+The eighth round found one blocker: in a JavaScript file, `Site.a = new A()` at
+the top level, with `Site` declared only by a script, adds to the global `Site`,
+and an edit there left another file's call through `Site.a` stale; the
+incremental graph, a restarted service and a second workspace disagreed at one
+revision. It found import candidates that missed re-exports
+(`export { A as B } from './a'`) and `export default (A)` and listed a
+default-only declaration under its own name, CommonJS exports the binder
+declares but the adapter did not (`exports['x']`, `ex.x` after
+`const ex = module.exports`, a `.mjs` file) and one it declared that the binder
+does not (`exports.x = void 0`), a `.gitattributes` that is too large or not
+UTF-8 silently treated as absent, Git's built-in `binary` macro missing, and a
+2047-byte line ending in CRLF ignored. The adapter now runs the compiler's
+binder on each file when it parses it and reads from it which files are
+CommonJS, what they export and what they add to the globals, instead of working
+that out again; import candidates come from the checker's module exports;
+`.gitattributes` is read as bytes, with Git's `binary` macro and Git's handling
+of CR, escaped byte order marks and escaped NUL bytes, and one too large to read
+puts the model over its bounds. Tests that failed on the previous commit cover
+the global namespace (two cases in the incremental table), the import
+candidates, the CommonJS forms, the attribute lines and the oversized rules
+file; the reviewer's service probes now agree across the incremental graph, a
+restarted service and a second workspace, and its attribute probe agrees with
+`git check-attr` on every case. For a store that rewrites history it found the
+replay accepting a rehashed entry with a path or a `before` the fold would have
+refused, recovering once the record was restored; such an entry now counts as a
+changed journal, and a service test checks that the workspace stays refused
+after the repair. It also found a test that claimed a write refusal without
+making one, which now writes.
 
 While this round ran, the full `tenant-trusted.test.ts` twice lost its local
 Worker partway through (`write EPIPE`). A bisect of the commits found no commit

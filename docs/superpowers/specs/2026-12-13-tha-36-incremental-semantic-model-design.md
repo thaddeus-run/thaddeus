@@ -116,15 +116,14 @@ change can affect them. After an entry it works them out again for:
   `classic`;
 - every file, when that set reaches a file that can declare into the global
   scope or change what every file sees: any script (a file with no import or
-  export, whose `var` in a block, JSDoc typedef or function is global; a
-  JavaScript file is a CommonJS module, not a script, on the signs the
-  compiler's binder takes: a one-argument `require(…)` call, an assignment to
-  `module.exports` or to a property chain from `exports` or `module.exports`, or
-  `Object.defineProperty(exports, …)`; reading them is not one),
-  `declare global`, an ambient module, a module augmentation,
-  `export as namespace`, a write through `globalThis`, `window`, `self` or
-  `global` (an assignment to any property chain they start, or
-  `Object.defineProperty`, `defineProperties` or `assign` and
+  export, whose `var` in a block, JSDoc typedef or function is global; whether a
+  JavaScript file is a CommonJS module instead is the compiler's binder's
+  decision, which the adapter reads from the binder itself), a JavaScript file
+  whose assignments the binder adds to the globals (`Site.a = …` at the top of a
+  file that does not declare `Site`), `declare global`, an ambient module, a
+  module augmentation, `export as namespace`, a write through `globalThis`,
+  `window`, `self` or `global` (an assignment to any property chain they start,
+  or `Object.defineProperty`, `defineProperties` or `assign` and
   `Reflect.defineProperty` or `set` on them), and `no-default-lib`, `lib` and
   `types` reference directives. A local variable named `self` counts too, which
   costs a wider refresh and nothing else;
@@ -133,15 +132,28 @@ change can affect them. After an entry it works them out again for:
   declaration on every run, so a merge that changes anywhere, such as an
   augmentation that starts to target another file, is never left stale.
 
+The adapter runs the binder on each file as soon as it parses it; the program
+skips binding a file already bound, so the work is the same. Which assignments
+declare CommonJS exports (`exports.x`, `module.exports['x']`, `ex.x` after
+`const ex = module.exports`, not `exports.x = void 0`) and what a file adds to
+the globals are read from the binder's results, not worked out again. The binder
+is not in the compiler's public typings, so the analyzer refuses to start on a
+compiler that does not expose it, and the version in every answer names the
+compiler that ran.
+
 Name-matched candidates for unresolved members and imports are filled in again
 on every run, from the current declarations, because a new declaration anywhere
-can become a candidate. Tests check that a model brought forward through entries
-holds exactly the structure a model built from nothing holds, for plain imports,
-a global declared from an import, a module augmentation, a JSDoc import type, a
-JSDoc `@import`, a global JSDoc typedef, a UMD global, a script `var` in a
-block, a dynamic import with options, an assignment to `globalThis`, a
-`no-default-lib` directive and a JSX import source, and that a parse cache too
-small to keep anything gives the same ids as one that keeps everything.
+can become a candidate. An import's candidates are the declarations each module
+exports under that name, as the checker reads the module's exports: own exports,
+`export { a as b }`, `export default a`, re-exports and `export *`, and not a
+declaration exported only as `default` under its own name. Tests check that a
+model brought forward through entries holds exactly the structure a model built
+from nothing holds, for plain imports, a global declared from an import, a
+module augmentation, a JSDoc import type, a JSDoc `@import`, a global JSDoc
+typedef, a UMD global, a script `var` in a block, a dynamic import with options,
+an assignment to `globalThis`, a `no-default-lib` directive and a JSX import
+source, and that a parse cache too small to keep anything gives the same ids as
+one that keeps everything.
 
 ### Coverage
 
@@ -151,12 +163,16 @@ Every answer says how complete it is:
 - `unanalyzed`: a supported file with a syntax diagnostic, bytes that are not
   UTF-8, or more than the per-file bound, with its diagnostics as byte ranges;
 - `excluded`: paths the root `.gitattributes` marks `-thaddeus-analyze`. Its
-  patterns go through a port of Git's `wildmatch`, and its lines are read as
-  Git's `attr.c` reads them, macros evaluated in Git's order: `dir/**` covers a
-  directory's files, `dir` matches only a file of that name, `dir/` matches no
-  file, a pattern without a slash matches file names, and quoted patterns,
-  bracket ranges, classes such as `[[:digit:]]`, macros and their cancellation
-  work as in Git on every case compared with `git check-attr`;
+  bytes are read as Git reads them, whatever their encoding; its patterns go
+  through a port of Git's `wildmatch`, and its lines are read as Git's `attr.c`
+  reads a file, macros evaluated in Git's order with Git's own `binary` macro:
+  `dir/**` covers a directory's files, `dir` matches only a file of that name,
+  `dir/` matches no file, a pattern without a slash matches file names, and
+  quoted patterns, bracket ranges, classes such as `[[:digit:]]`, macros and
+  their cancellation work as in Git on every case compared with
+  `git check-attr`. A `.gitattributes` over the bound for one file cannot be
+  read, so the model is over its bounds (`unavailable`) until a smaller one
+  replaces it; it never goes on as if there were no rules;
 - `generated`: paths `.gitattributes` marks `linguist-generated`, and files
   whose first 2 KiB carry `@generated` or Go's `Code generated … DO NOT EDIT.`.
   They are analyzed, so references from them count;
@@ -272,13 +288,15 @@ HTTP or MCP yet; THA-42 and THA-148 own the query API.
   and the fold leaves its state as it was, so a process reads the journal on
   once the record is back. It checks a change's `before` against what earlier
   entries of the workspace changed.
-- The replay reads again entries the fold accepted. One that is gone, does not
-  decode, is no longer a sound entry of its place, or no longer follows the
-  entry replayed before it shows the journal changed, and the workspace is
-  refused as above; this is checked first, so the replay width never decides it.
-  A change that does not start from what the model holds, the base included,
-  which the fold cannot see, is `invalid_record` without the refusal. A backend
-  that fails, whatever it throws, is the caller's error.
+- The replay reads again entries the fold accepted. One that fails a check the
+  fold made shows the journal changed, and the workspace is refused as above: it
+  is gone, does not decode, is no longer a sound entry of its place, no longer
+  follows the entry replayed before it, names a path the fold would refuse, or
+  starts a path an earlier entry changed from other content. A change that
+  starts a path still as the base has it from other content is `invalid_record`
+  without the refusal, since the fold does not read the base. The replay width
+  decides none of this. A backend that fails, whatever it throws, is the
+  caller's error.
 - While the graph is `behind`, each replayed entry is checked against the one
   before it, and against the folded journal only once the graph reaches the
   head. A store that serves another consistent history between the fold and the
@@ -340,9 +358,9 @@ bundle was 61 MB against 82 MB for a local build.
   a deleted one whose nested containers have members of their own, two newborn
   members in two classes that are then swapped, a newborn member moved to
   another container that is then renamed, an existing declaration renamed onto a
-  locator a held, merged declaration shares, and a file that does not analyze
-  moved over another, which keeps the declarations held for the file it
-  replaced.
+  locator a held, merged declaration shares. A single declared move of a file
+  that does not analyze over another file goes wrong too: it keeps the
+  declarations and ids held for the file it replaced.
 - No query API or subscriptions (THA-42, THA-148), no semantic diff (THA-37), no
   symbol-scoped authority (THA-115).
 - No identity across landings (THA-12, THA-155), and no analyzer migration that

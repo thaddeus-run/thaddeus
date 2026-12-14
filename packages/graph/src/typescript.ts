@@ -94,6 +94,27 @@ const OPTIONS: ts.CompilerOptions = {
 // Options for the checked program: the same, with the library.
 const PROGRAM_OPTIONS: ts.CompilerOptions = { ...OPTIONS, noLib: false };
 
+// The compiler's binder, which a program runs on every file before checking
+// and skips for a file already bound. The adapter runs it as soon as a file
+// is parsed, so declarations follow the binder's own decisions: whether a
+// JavaScript file is CommonJS, what it exports, and what it adds to the
+// global scope. It is not in the compiler's public typings; the version in
+// every answer names the compiler that ran.
+const bindSourceFile = (
+  ts as unknown as {
+    bindSourceFile?: (file: ts.SourceFile, options: ts.CompilerOptions) => void;
+  }
+).bindSourceFile;
+
+// What the binder records on a file: its module symbol, the node that made
+// it CommonJS, and the globals its assignments add (`Site.a = …` in a
+// JavaScript file that does not declare `Site`).
+interface BoundFile {
+  readonly symbol?: ts.Symbol;
+  readonly commonJsModuleIndicator?: ts.Node;
+  readonly jsGlobalAugmentations?: ReadonlyMap<string, ts.Symbol>;
+}
+
 /**
  * The library files the default library needs, read from the installed
  * compiler: a file name such as `lib.es5.d.ts` to its text. Only where the
@@ -234,12 +255,10 @@ interface Parsed {
   readonly offsets: ByteOffsets;
   readonly diagnostics: readonly Diagnostic[];
   readonly drafts: readonly Draft[];
-  // The other names a local declaration is exported under (`export { a as
-  // b }`, `export default a`).
-  readonly aliases: ReadonlyMap<string, readonly string[]>;
   readonly imports: readonly ImportDraft[];
   // Declares into the global scope: a script with top-level declarations,
-  // `declare global`, an ambient module or a module augmentation.
+  // `declare global`, an ambient module, a module augmentation, or an
+  // assignment the binder adds to the globals.
   readonly global: boolean;
   readonly marker: boolean;
 }
@@ -255,6 +274,9 @@ interface Resolved {
   readonly byName: readonly NamedSite[];
   // Group keys of this file's declarations, by declaration index.
   readonly groups: readonly string[];
+  // The names another module can import from this file, with the groups
+  // each stands for, as the checker reads the module's exports.
+  readonly exports: ReadonlyMap<string, readonly string[]>;
 }
 
 interface NamedSite extends Span {
@@ -338,6 +360,11 @@ export class TypeScriptAnalyzer implements Analyzer {
   readonly #lib = new Map<string, ts.SourceFile>();
 
   constructor(options: TypeScriptAnalyzerOptions = {}) {
+    if (typeof bindSourceFile !== 'function') {
+      throw new Error(
+        `typescript ${ts.version} does not expose bindSourceFile, which the analyzer runs`
+      );
+    }
     this.#parsed = new Lru(Math.max(1, options.cachedFiles ?? 20_000));
     this.#libRoot = options.libRoot ?? DEFAULT_LIB;
     this.#libText = options.lib ?? installedLib(this.#libRoot);
@@ -720,6 +747,7 @@ function parse(input: SourceInput): Parsed {
     true,
     scriptKind(input.path)
   );
+  bindSourceFile?.(source, PROGRAM_OPTIONS);
   const offsets = new ByteOffsets(text, input.bytes);
   const span = (start: number, end: number): Span => ({
     start: offsets.at(start),
@@ -753,7 +781,7 @@ function parse(input: SourceInput): Parsed {
         message: ts.flattenDiagnosticMessageText(d.messageText, ' '),
       };
     });
-  const { drafts, global, aliases } = declarationsOf(source, input.path, span);
+  const { drafts, global } = declarationsOf(source, input.path, span);
   return {
     path: input.path,
     contentId: input.contentId,
@@ -761,7 +789,6 @@ function parse(input: SourceInput): Parsed {
     offsets,
     diagnostics,
     drafts,
-    aliases,
     imports: importsOf(source, span),
     global,
     marker: hasGeneratedMarker(text),
@@ -823,23 +850,14 @@ function declarationsOf(
 ): {
   drafts: Draft[];
   global: boolean;
-  aliases: ReadonlyMap<string, readonly string[]>;
 } {
   const drafts: Draft[] = [];
-  const commonJs = !ts.isExternalModule(source) && isCommonJs(source);
+  const bound = source as unknown as BoundFile;
+  const commonJs = bound.commonJsModuleIndicator !== undefined;
   const isModule = ts.isExternalModule(source) || commonJs;
   let global = false;
-  // Names exported by `export { a }` without a module specifier, and the
-  // other names a local declaration is exported under: `b` for
-  // `export { a as b }`, `default` for `export default a`.
+  // Local names a module exports by `export { a }` or `export default a`.
   const exportedNames = new Set<string>();
-  const aliases = new Map<string, string[]>();
-  const alias = (local: string, name: string): void => {
-    if (local === name) return;
-    const list = aliases.get(local) ?? [];
-    list.push(name);
-    aliases.set(local, list);
-  };
   for (const statement of source.statements) {
     if (
       ts.isExportDeclaration(statement) &&
@@ -848,18 +866,12 @@ function declarationsOf(
       ts.isNamedExports(statement.exportClause)
     ) {
       for (const element of statement.exportClause.elements) {
-        const local = (element.propertyName ?? element.name).text;
-        exportedNames.add(local);
-        alias(local, element.name.text);
+        exportedNames.add((element.propertyName ?? element.name).text);
       }
     }
-    if (
-      ts.isExportAssignment(statement) &&
-      statement.isExportEquals !== true &&
-      ts.isIdentifier(statement.expression)
-    ) {
-      exportedNames.add(statement.expression.text);
-      alias(statement.expression.text, 'default');
+    if (ts.isExportAssignment(statement) && statement.isExportEquals !== true) {
+      const expression = unwrap(statement.expression);
+      if (ts.isIdentifier(expression)) exportedNames.add(expression.text);
     }
   }
   const add = (
@@ -1141,14 +1153,29 @@ function declarationsOf(
         ts.isBinaryExpression(statement.expression) &&
         statement.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken
       ) {
-        // CommonJS: `exports.x = …` and `module.exports.x = …`, in a file
-        // the binder binds as CommonJS; anywhere else, such as a module with
-        // a local `exports`, it is an ordinary assignment.
+        // CommonJS: an assignment the binder declared as an export of the
+        // file, such as `exports.x = …`, `module.exports['x'] = …` or
+        // `ex.x = …` after `const ex = module.exports`. Anywhere else, such
+        // as a module with a local `exports`, or `exports.x = void 0`, it
+        // is an ordinary assignment.
         const left = statement.expression.left;
+        const declared = (
+          left as { symbol?: ts.Symbol & { parent?: ts.Symbol } }
+        ).symbol;
+        const key = ts.isPropertyAccessExpression(left)
+          ? ts.isIdentifier(left.name)
+            ? left.name
+            : null
+          : ts.isElementAccessExpression(left) &&
+              (ts.isStringLiteralLike(left.argumentExpression) ||
+                ts.isNumericLiteral(left.argumentExpression))
+            ? left.argumentExpression
+            : null;
         if (
           commonJs &&
-          ts.isPropertyAccessExpression(left) &&
-          isExportsObject(left.expression)
+          key !== null &&
+          declared?.parent !== undefined &&
+          declared.parent === bound.symbol
         ) {
           const right = statement.expression.right;
           const kind: SymbolKind =
@@ -1163,8 +1190,8 @@ function declarationsOf(
           // `exports.x`, which is what the binder declares.
           add(
             left,
-            left.name,
-            left.name.text,
+            key,
+            key.text,
             kind,
             container,
             true,
@@ -1174,7 +1201,7 @@ function declarationsOf(
           );
           // `exports.A = class { foo() {} }` declares A's members too.
           if (ts.isClassExpression(right)) {
-            members(right.members, [...container, left.name.text]);
+            members(right.members, [...container, key.text]);
           }
         }
       }
@@ -1192,11 +1219,12 @@ function declarationsOf(
     source.hasNoDefaultLib ||
     source.libReferenceDirectives.length > 0 ||
     source.typeReferenceDirectives.length > 0 ||
+    bound.jsGlobalAugmentations !== undefined ||
     writesGlobalObject(source)
   ) {
     global = true;
   }
-  return { drafts, global, aliases };
+  return { drafts, global };
 }
 
 // True for an object or array literal that is the target of a
@@ -1334,148 +1362,6 @@ function writesGlobalObject(source: ts.SourceFile): boolean {
   return found;
 }
 
-// True for a JavaScript file the compiler binds as a CommonJS module. Its
-// binder decides that when it meets a `require(…)` call with one argument,
-// an assignment to `module.exports` or to a property chain that starts at
-// `exports` or `module.exports`, or `Object.defineProperty(exports, 'x', …)`.
-// Declarations are read before any binding, so the same signs are looked
-// for here and no others: a file that only reads `module.exports` is a
-// script to the compiler, and so it is here.
-function isCommonJs(source: ts.SourceFile): boolean {
-  if (!/\.(?:c?js|jsx)$/.test(source.fileName)) return false;
-  // The name a static property access reads: `a.b` or `a['b']`.
-  const staticName = (node: ts.Expression): string | null => {
-    // The binder binds `a.b` with an identifier name only, never `a.#b`.
-    if (ts.isPropertyAccessExpression(node)) {
-      return ts.isIdentifier(node.name) ? node.name.text : null;
-    }
-    if (
-      ts.isElementAccessExpression(node) &&
-      (ts.isStringLiteralLike(node.argumentExpression) ||
-        ts.isNumericLiteral(node.argumentExpression))
-    ) {
-      return node.argumentExpression.text;
-    }
-    return null;
-  };
-  // The identifier a static chain such as `module.exports.x` starts from,
-  // with the name right after it.
-  const root = (
-    node: ts.Expression
-  ): { id: string; first: string | null } | null => {
-    let at = node;
-    let first: string | null = null;
-    while (
-      ts.isPropertyAccessExpression(at) ||
-      ts.isElementAccessExpression(at)
-    ) {
-      const name = staticName(at);
-      if (name === null) return null;
-      first = name;
-      at = at.expression;
-    }
-    return ts.isIdentifier(at) ? { id: at.text, first } : null;
-  };
-  const exportsChain = (node: ts.Expression): boolean => {
-    const r = root(node);
-    if (r === null || r.first === null) return false;
-    return r.id === 'exports' || (r.id === 'module' && r.first === 'exports');
-  };
-  let found = false;
-  const visit = (node: ts.Node): void => {
-    if (found) return;
-    if (ts.isCallExpression(node)) {
-      const callee = node.expression;
-      if (
-        ts.isIdentifier(callee) &&
-        callee.text === 'require' &&
-        node.arguments.length === 1
-      ) {
-        found = true;
-        return;
-      }
-      const [target, key] = node.arguments;
-      if (
-        ts.isPropertyAccessExpression(callee) &&
-        ts.isIdentifier(callee.expression) &&
-        callee.expression.text === 'Object' &&
-        callee.name.text === 'defineProperty' &&
-        node.arguments.length === 3 &&
-        target !== undefined &&
-        key !== undefined &&
-        (ts.isStringLiteralLike(key) || ts.isNumericLiteral(key)) &&
-        ((ts.isIdentifier(target) && target.text === 'exports') ||
-          (exportsChain(target) &&
-            (root(target) as { id: string }).id === 'module' &&
-            ts.isIdentifier(
-              (target as ts.PropertyAccessExpression).expression
-            )))
-      ) {
-        found = true;
-        return;
-      }
-    }
-    if (
-      ts.isBinaryExpression(node) &&
-      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-      exportsAssignment(node)
-    ) {
-      found = true;
-      return;
-    }
-    ts.forEachChild(node, visit);
-  };
-  // An assignment the binder declares as a CommonJS export, as its
-  // getAssignmentDeclarationKind decides: not one whose value is `void 0`,
-  // not `X.prototype = {…}`, not `X.prototype.y = …`; then
-  // `module.exports = …` or a static chain from `exports` or
-  // `module.exports`.
-  const exportsAssignment = (node: ts.BinaryExpression): boolean => {
-    const lhs = node.left;
-    if (
-      !ts.isPropertyAccessExpression(lhs) &&
-      !ts.isElementAccessExpression(lhs)
-    ) {
-      return false;
-    }
-    let value = node.right;
-    while (
-      ts.isBinaryExpression(value) &&
-      value.operatorToken.kind === ts.SyntaxKind.EqualsToken
-    ) {
-      value = value.right;
-    }
-    if (
-      ts.isVoidExpression(value) &&
-      ts.isNumericLiteral(value.expression) &&
-      value.expression.text === '0'
-    ) {
-      return false;
-    }
-    // getInitializerOfBinaryExpression follows the right side of any
-    // binary expression: `X.prototype = X.prototype || {}` is a prototype.
-    let initializer: ts.Expression = node.right;
-    while (ts.isBinaryExpression(initializer)) initializer = initializer.right;
-    if (
-      staticName(lhs) === 'prototype' &&
-      ts.isObjectLiteralExpression(initializer)
-    ) {
-      return false;
-    }
-    const target = lhs.expression;
-    if (
-      (ts.isPropertyAccessExpression(target) ||
-        ts.isElementAccessExpression(target)) &&
-      staticName(target) === 'prototype'
-    ) {
-      return false;
-    }
-    return exportsChain(lhs);
-  };
-  visit(source);
-  return found;
-}
-
 // The import source the compiler gives JSX in a file, read as its parser
 // reads pragmas: from the block comments that open the file, one pragma per
 // line (the first `@name` on it, in any case), its first word as the value.
@@ -1504,16 +1390,6 @@ function jsxImportSource(
     }
   }
   return runtime === 'classic' ? null : found;
-}
-
-function isExportsObject(node: ts.Expression): boolean {
-  if (ts.isIdentifier(node)) return node.text === 'exports';
-  return (
-    ts.isPropertyAccessExpression(node) &&
-    ts.isIdentifier(node.expression) &&
-    node.expression.text === 'module' &&
-    node.name.text === 'exports'
-  );
 }
 
 function importsOf(
@@ -1676,7 +1552,8 @@ function names(result: Resolved, groups: ReadonlySet<string>): boolean {
     result.calls.some(
       (c) => groups.has(c.to) || (c.from !== null && groups.has(c.from))
     ) ||
-    result.ambiguities.some((a) => a.candidates.some((c) => groups.has(c)))
+    result.ambiguities.some((a) => a.candidates.some((c) => groups.has(c))) ||
+    [...result.exports.values()].some((list) => list.some((g) => groups.has(g)))
   );
 }
 
@@ -1864,7 +1741,12 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     const named = draft.also as { name?: ts.Node } | undefined;
     if (named?.name !== undefined) definitionNames.add(named.name);
     // `exports.x = …` declares x; nothing in its left side is a reference.
-    if (ts.isPropertyAccessExpression(draft.node)) skip.add(draft.node);
+    if (
+      ts.isPropertyAccessExpression(draft.node) ||
+      ts.isElementAccessExpression(draft.node)
+    ) {
+      skip.add(draft.node);
+    }
   }
   const calleeNodes = new Set<ts.Node>();
 
@@ -2249,7 +2131,41 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     ts.forEachChild(node, visit);
   };
   visit(source);
-  return { references, calls, imports, ambiguities, byName, groups };
+  // What the module exports under each name, as an import of it resolves:
+  // its own exports, `export { a as b }`, `export default a`, re-exports,
+  // `export *` and the CommonJS exports the binder declared.
+  const exports = new Map<string, readonly string[]>();
+  const moduleSymbol =
+    checker.getSymbolAtLocation(source) ?? (source as BoundFile).symbol;
+  if (moduleSymbol !== undefined) {
+    for (const symbol of checker.getExportsOfModule(moduleSymbol)) {
+      let found = groupsOf(symbol, checker, groupFor);
+      // `export default (A)` exports A's value, though the binder makes it
+      // no alias of A.
+      const declaration = symbol.declarations?.[0];
+      if (
+        found.length === 0 &&
+        declaration !== undefined &&
+        ts.isExportAssignment(declaration)
+      ) {
+        found = groupsOf(
+          checker.getSymbolAtLocation(unwrap(declaration.expression)),
+          checker,
+          groupFor
+        );
+      }
+      if (found.length > 0) exports.set(symbol.getName(), found);
+    }
+  }
+  return {
+    references,
+    calls,
+    imports,
+    ambiguities,
+    byName,
+    groups,
+    exports,
+  };
 }
 
 // --- Assembly -----------------------------------------------------------------
@@ -2269,7 +2185,12 @@ function assemble(
   const declarations = new Map<string, Declaration[]>();
   for (const path of analyzable) {
     const file = parsed.get(path) as Parsed;
-    const { groups } = resolved.get(path) as Resolved;
+    const { groups, exports } = resolved.get(path) as Resolved;
+    for (const [name, list] of exports) {
+      const set = exportsByName.get(name) ?? new Set<string>();
+      for (const group of list) set.add(group);
+      exportsByName.set(name, set);
+    }
     // Locators that two declarations claim without merging.
     const slots = new Map<string, number>();
     for (const draft of file.drafts) {
@@ -2288,22 +2209,6 @@ function assemble(
         const set = members.get(locator.name) ?? new Set<string>();
         set.add(group);
         members.set(locator.name, set);
-      }
-      if (draft.exported && locator.container.length === 0) {
-        // Under every name an import can ask for it by: its own, its
-        // aliases, and `default` for a named default export.
-        const names = [
-          locator.name,
-          ...(file.aliases.get(locator.name) ?? []),
-          ...(hasModifier(draft.node, ts.SyntaxKind.DefaultKeyword)
-            ? ['default']
-            : []),
-        ];
-        for (const name of names) {
-          const set = exportsByName.get(name) ?? new Set<string>();
-          set.add(group);
-          exportsByName.set(name, set);
-        }
       }
       return {
         locator,
