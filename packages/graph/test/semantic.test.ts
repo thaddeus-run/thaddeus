@@ -324,7 +324,7 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
       // An imported type keeps its references beside a value of its name.
       'src/fnty.ts': 'export type Fn = () => void;\n',
       'src/fnuse.ts':
-        "import type { Fn } from './fnty';\nconst Fn: Fn = () => {};\nexport { Fn };\n",
+        "import type { Fn } from './fnty';\nconst Fn: Fn = () => {};\nexport { Fn };\nFn();\n",
       // A package that forwards a module the revision does not hold is no
       // missing package itself; a parameter named `require` is no import.
       'node_modules/fwdpkg/index.d.ts':
@@ -640,11 +640,15 @@ export function use(any: any, box: Box) {
       ['src/over2.js', 'first2'],
       ['src/over2.js', 'first2'],
     ]);
+    // ... and a call of the name is a call of the value.
     expect(referencesTo(model, 'src/fnty.ts#Fn')).toEqual([
       'src/fnuse.ts:1',
       'src/fnuse.ts:2',
       'src/fnuse.ts:3',
     ]);
+    expect(
+      model.structure.files.get('src/fnuse.ts')?.calls.map((c) => callee(c.to))
+    ).toEqual([['src/fnuse.ts', 'Fn']]);
     expect([reasons('src/fuse.ts'), reasons('src/loader.ts')]).toEqual([
       [],
       [['unresolved-member', 'close', [close]]],
@@ -745,6 +749,7 @@ export function use(any: any, box: Box) {
         'rq.ts': "export const v = require('@acme/box').Crate;\n",
         'mexp.js': 'module.exports = () => 1;\nmodule.exports = () => 2;\n',
         'app.js': 'exports = module.exports = function app() {};\n',
+        'named.js': 'exports.A = module.exports = class { foo() {} };\n',
         // The module's last value is what an import and a `require` call.
         'mx.js':
           'module.exports = () => 1;\nfunction final() { return 2; }\nmodule.exports = final;\n',
@@ -810,6 +815,11 @@ export function use(any: any, box: Box) {
     ]);
     expect(twiceExported[0]?.id).toBe(twiceExported[1]?.id as string);
     expect(Object.keys(ids(modules, 'app.js'))).toEqual(['app.js#export=']);
+    expect(Object.keys(ids(modules, 'named.js')).sort()).toEqual([
+      'named.js#A',
+      'named.js#export=',
+      'named.js#export=.foo',
+    ]);
     expect(
       modules.structure.files
         .get('rq.ts')

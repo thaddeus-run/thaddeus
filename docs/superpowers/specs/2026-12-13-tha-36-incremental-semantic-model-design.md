@@ -170,16 +170,22 @@ read it as one, as the compiler does), and so are members of a namespace of a
 missing package that reaches a file through `export * as ns` and an import of
 `ns`; a package that only forwards a missing module is not the missing one. A
 `require` of a module the revision analyzes leaves its names to the checker. A
-type imported under the name of a local value is resolved together with it, so
-the value's uses count as uses of the type. Two `export default` declarations in
-one file, named or not, are an ambiguous locator; `export { f as default }`
-beside one is not counted. Tests check that a model brought forward through
-entries holds exactly the structure a model built from nothing holds, for plain
-imports, a global declared from an import, a module augmentation, a JSDoc import
-type, a JSDoc `@import`, a global JSDoc typedef, a UMD global, a script `var` in
-a block, a dynamic import with options, an assignment to `globalThis`, a
-`no-default-lib` directive and a JSX import source, and that a parse cache too
-small to keep anything gives the same ids as one that keeps everything.
+type imported under the name of a local value (`import type { Fn }` beside
+`const Fn`) is one symbol to the compiler: its type positions and the import or
+export of the name are the type, and its uses as a value are the local value. A
+namespace re-exported from a relative module that does not analyze
+(`export * as api from './broken'`), used through an import of `api` in another
+file, counts as an unresolved member rather than an `unanalyzed-target`, since a
+file's resolution does not read another file's module resolution. Two
+`export default` declarations in one file, named or not, are an ambiguous
+locator; `export { f as default }` beside one is not counted. Tests check that a
+model brought forward through entries holds exactly the structure a model built
+from nothing holds, for plain imports, a global declared from an import, a
+module augmentation, a JSDoc import type, a JSDoc `@import`, a global JSDoc
+typedef, a UMD global, a script `var` in a block, a dynamic import with options,
+an assignment to `globalThis`, a `no-default-lib` directive and a JSX import
+source, and that a parse cache too small to keep anything gives the same ids as
+one that keeps everything.
 
 ### Coverage
 
@@ -210,11 +216,12 @@ Every answer says how complete it is:
   checker cannot resolve, with same-named members as candidates),
   `unresolved-import` (a name imported or re-exported from a module the revision
   does not hold), `unanalyzed-target` (a name imported or re-exported from a
-  file that does not analyze; side-effect imports, `export *` and `require` of
-  such a file are listed as imports only), `eval` (with the file's declarations
-  and the values it imports as candidates; not types it imports, and not another
-  script's globals, which a script with thousands of them would list at every
-  `eval`), `with`, `computed-require` and `computed-import`;
+  file that does not analyze, also through `require('./x').A`; side-effect
+  imports, `export *` and a bare `require` of such a file are listed as imports
+  only), `eval` (with the file's declarations and the values it imports as
+  candidates; not types it imports, and not another script's globals, which a
+  script with thousands of them would list at every `eval`), `with`,
+  `computed-require` and `computed-import`;
 - ambiguous locators: two declarations at one locator that do not merge, such as
   two function bodies, two classes, `let x` beside `var x`, or a non-exported
   interface in two blocks of one namespace. The checker's symbols decide. They

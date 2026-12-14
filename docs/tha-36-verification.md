@@ -403,7 +403,12 @@ both are local now. A `let` reassigned after `await import` kept its import
 origin; only a `const` counts. The Express chain's declaration shared the
 locator `default` with an `exports.default`, so both lost their ids; the
 module's own value is now the declaration `export=`. Assertions that failed on
-247abce cover each.
+247abce cover each. CodeRabbit's review of 247abce found three of the same, and
+added a named export chained with `module.exports`
+(`exports.A = module.exports = class { … }`) that declared only `A`, and a call
+of a local value that shares a name with an imported type going to the type;
+both are fixed with assertions that failed on 7f97f46. A namespace re-exported
+from a relative module that does not analyze is a documented limit.
 
 While this round ran, the full `tenant-trusted.test.ts` twice lost its local
 Worker partway through (`write EPIPE`). A bisect of the commits found no commit

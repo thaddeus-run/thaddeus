@@ -973,6 +973,51 @@ function declarationsOf(
     }
   };
 
+  // `module.exports = class { … }` or `= function () {}`, also in a chain
+  // such as `exports = module.exports = function app() {}`: the module's own
+  // value, declared at the assignment as the binder declares it, like
+  // `export =` of an expression. Assigned again, it is the same symbol, as
+  // `exports.x` is.
+  const moduleValue = (start: ts.Expression): void => {
+    if (!commonJs) return;
+    let at: ts.Expression = start;
+    while (
+      ts.isBinaryExpression(at) &&
+      at.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    ) {
+      const assignment = at as {
+        symbol?: ts.Symbol & { parent?: ts.Symbol };
+      };
+      if (
+        assignment.symbol?.parent !== undefined &&
+        assignment.symbol.parent === bound.symbol &&
+        isModuleExports(at.left)
+      ) {
+        let value: ts.Expression = bare(at.right);
+        while (
+          ts.isBinaryExpression(value) &&
+          value.operatorToken.kind === ts.SyntaxKind.EqualsToken
+        ) {
+          value = bare(value.right);
+        }
+        const kind: SymbolKind | null =
+          ts.isArrowFunction(value) || ts.isFunctionExpression(value)
+            ? 'function'
+            : ts.isClassExpression(value)
+              ? 'class'
+              : null;
+        if (kind !== null) {
+          add(at, null, 'export=', kind, [], true, null, at, value);
+          if (ts.isClassExpression(value)) {
+            members(value.members, ['export=']);
+          }
+        }
+        return;
+      }
+      at = bare(at.right);
+    }
+  };
+
   // The variables of a `var`, `let` or `const` list: a statement's, or a
   // `var` in a `for` head, which no export can carry.
   const variables = (
@@ -1236,60 +1281,11 @@ function declarationsOf(
           if (ts.isClassExpression(right)) {
             members(right.members, [...container, key.text]);
           }
+          // `exports.A = module.exports = class { … }` also sets the
+          // module's own value.
+          if (top) moduleValue(statement.expression.right);
         } else if (commonJs && top) {
-          // `module.exports = class { … }` or `= function () {}`, also in a
-          // chain such as `exports = module.exports = function app() {}`:
-          // the module's own value, declared at the assignment as the binder
-          // declares it, like `export default` of an expression. Assigned
-          // again, it is the same symbol, as `exports.x` is.
-          let at: ts.Expression = statement.expression;
-          while (
-            ts.isBinaryExpression(at) &&
-            at.operatorToken.kind === ts.SyntaxKind.EqualsToken
-          ) {
-            const assignment = at as {
-              symbol?: ts.Symbol & { parent?: ts.Symbol };
-            };
-            if (
-              assignment.symbol?.parent !== undefined &&
-              assignment.symbol.parent === bound.symbol
-            ) {
-              const value = bare(at.right);
-              const end = ts.isBinaryExpression(value) ? null : value;
-              let tail: ts.Expression = value;
-              while (
-                ts.isBinaryExpression(tail) &&
-                tail.operatorToken.kind === ts.SyntaxKind.EqualsToken
-              ) {
-                tail = bare(tail.right);
-              }
-              const shown = end ?? tail;
-              const kind: SymbolKind | null =
-                ts.isArrowFunction(shown) || ts.isFunctionExpression(shown)
-                  ? 'function'
-                  : ts.isClassExpression(shown)
-                    ? 'class'
-                    : null;
-              if (kind !== null) {
-                add(
-                  at,
-                  null,
-                  'export=',
-                  kind,
-                  container,
-                  true,
-                  null,
-                  at,
-                  shown
-                );
-                if (ts.isClassExpression(shown)) {
-                  members(shown.members, [...container, 'export=']);
-                }
-              }
-              break;
-            }
-            at = bare(at.right);
-          }
+          moduleValue(statement.expression);
         }
       }
     }
@@ -1413,6 +1409,17 @@ function namespaceModule(declaration: ts.Declaration): string | null {
     return requiredModule(declaration.initializer);
   }
   return null;
+}
+
+// `module.exports`, the left side of an assignment of the module's value.
+function isModuleExports(node: ts.Expression): boolean {
+  return (
+    ts.isPropertyAccessExpression(node) &&
+    ts.isIdentifier(node.expression) &&
+    node.expression.text === 'module' &&
+    ts.isIdentifier(node.name) &&
+    node.name.text === 'exports'
+  );
 }
 
 // The module `await import('m')` names, with a string literal.
@@ -2135,12 +2142,57 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     // unknown: the import names nothing.
   };
 
+  // `import type { Fn }` beside a local `const Fn` is one symbol: the type
+  // through the import, the value here. A use as a value is the local
+  // value; a type position, or an import or export of the name, follows
+  // the import.
+  const localValueUse = (
+    node: ts.Node,
+    symbol: ts.Symbol | undefined
+  ): string[] | null => {
+    if (symbol === undefined || (symbol.flags & ts.SymbolFlags.Alias) === 0) {
+      return null;
+    }
+    // Only a symbol that merges an import with another declaration: a
+    // JavaScript `const x = require('m')` is an alias declared by the
+    // variable itself.
+    let imported = false;
+    const values = new Set<string>();
+    for (const declaration of symbol.declarations ?? []) {
+      if (
+        ts.isImportSpecifier(declaration) ||
+        ts.isImportClause(declaration) ||
+        ts.isNamespaceImport(declaration) ||
+        ts.isImportEqualsDeclaration(declaration)
+      ) {
+        imported = true;
+        continue;
+      }
+      const group = groupFor(declaration);
+      if (group !== null) values.add(group);
+    }
+    if (!imported || values.size === 0) return null;
+    let at: ts.Node = node;
+    while (ts.isQualifiedName(at.parent)) at = at.parent;
+    const parent = at.parent;
+    const typeUse =
+      ts.isTypeReferenceNode(parent) ||
+      ts.isImportSpecifier(parent) ||
+      ts.isExportSpecifier(parent) ||
+      ts.isImportClause(parent) ||
+      (ts.isExpressionWithTypeArguments(parent) &&
+        ts.isHeritageClause(parent.parent) &&
+        parent.parent.token === ts.SyntaxKind.ImplementsKeyword);
+    return typeUse ? null : [...values].sort();
+  };
+
   const reference = (
     node: ts.Node,
     symbol: ts.Symbol | undefined,
     via: Reference['via']
   ): void => {
-    const found = groupsOf(symbol, checker, groupFor);
+    const found =
+      localValueUse(node, symbol) ?? groupsOf(symbol, checker, groupFor);
     if (found.length === 0) {
       // An alias that names nothing the revision declares is reported once,
       // where the import or re-export binds the name: every use of the
