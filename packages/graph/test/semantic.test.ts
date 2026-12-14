@@ -378,7 +378,10 @@ function poke() {}
 function twice() {}
 function twice() {}
 `,
-      'src/pkg.ts': `import { Box, Crate, Boxed, Kept, Wrapper, Shimmed, Reshimmed, X } from '@acme/box';\nimport Fallback from '@acme/fallback';\nexport const made = new Box();\nexport const other = new Crate();\nexport const third = new Fallback();\nimport * as api from '@acme/api';\nexport const fourth = [api.Box, api['Box']];\nconst { Crate: c1 } = api;\nlet c2;\n({ Crate: c2 } = api);\nexport const fifth = [c1, c2];\nexport const sixth = [(api).Box, api!.Box, (api)['Box'], api[1]];\nexport { Crate as Recrated } from '@acme/box';\nimport type * as types from '@acme/types';\nexport type T = types.Box;\nexport { 'public-refresh' as pr } from '@acme/box';\nexport type U = import('@acme/box').Box;\nexport { Crate as Again };\nexport type V = import('@acme/box').Box.Inner.Deep;\n`,
+      'src/pkg.ts': `import { Box, Crate, Boxed, Kept, Wrapper, Shimmed, Reshimmed, X } from '@acme/box';\nimport Fallback from '@acme/fallback';\nexport const made = new Box();\nexport const other = new Crate();\nexport const third = new Fallback();\nimport * as api from '@acme/api';\nexport const fourth = [api.Box, api['Box']];\nconst { Crate: c1 } = api;\nlet c2;\n({ Crate: c2 } = api);\nexport const fifth = [c1, c2];\nexport const sixth = [(api).Box, api!.Box, (api)['Box'], api[1]];\nexport { Crate as Recrated } from '@acme/box';\nimport type * as types from '@acme/types';\nexport type T = types.Box;\nexport { 'public-refresh' as pr } from '@acme/box';\nexport type U = import('@acme/box').Box;\nexport { Crate as Again };\nexport type V = import('@acme/box').Box.Inner.Deep;\nexport async function g() { const { Box: ab } = await import('@acme/box'); const am = await import('@acme/box'); return [ab, am.Crate]; }\n`,
+      // `eval` may use what is in scope where it runs, imports included.
+      'src/evaluser.ts':
+        "import { Box } from './box';\nexport function run(code: string) { return [Box, eval(code)]; }\n",
       // A string-named export, and a re-export of it by that name.
       'src/strexport.ts':
         "function refresh() {}\nexport { refresh as 'public-refresh' };\n",
@@ -557,10 +560,22 @@ export function use(any: any, box: Box) {
         [ids(model, 'src/strexport.ts')['src/strexport.ts#refresh']],
       ],
       // `import('@acme/box').Box` as a type, also with a longer qualifier;
-      // `export { Crate as Again }` of the import is not reported again.
+      // `export { Crate as Again }` of the import is not reported again;
+      // names taken from `await import('@acme/box')`.
       ['unresolved-import', 'Box', [boxId]],
       ['unresolved-import', 'Box', [boxId]],
+      ['unresolved-import', 'Box', [boxId]],
+      ['unresolved-import', 'Crate', [boxId]],
     ]);
+    expect(reasons('src/evaluser.ts')?.map(([reason]) => reason)).toEqual([
+      'eval',
+    ]);
+    expect(reasons('src/evaluser.ts')?.[0]?.[2]).toEqual(
+      expect.arrayContaining([
+        boxId,
+        ids(model, 'src/evaluser.ts')['src/evaluser.ts#run'],
+      ])
+    );
     expect(reasons('src/dynuse.ts')).toEqual([
       [
         'unresolved-member',

@@ -1412,6 +1412,19 @@ function namespaceModule(declaration: ts.Declaration): string | null {
   return null;
 }
 
+// The module `await import('m')` names, with a string literal.
+function awaitedImport(expression: ts.Expression): string | null {
+  const value = bare(expression);
+  if (!ts.isAwaitExpression(value)) return null;
+  const call = bare(value.expression);
+  return ts.isCallExpression(call) &&
+    call.expression.kind === ts.SyntaxKind.ImportKeyword &&
+    call.arguments.length >= 1 &&
+    ts.isStringLiteralLike(call.arguments[0])
+    ? call.arguments[0].text
+    : null;
+}
+
 // The module `require('m')` names: a call of `require` with one string.
 function requiredModule(expression: ts.Expression): string | null {
   const value = bare(expression);
@@ -2146,9 +2159,29 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
         ? { specifier: required, foreign: false }
         : null;
     }
+    // `await import('m')`, and a variable it initializes.
+    const imported = awaitedImport(expression);
+    if (imported !== null) {
+      return missingModule(imported)
+        ? { specifier: imported, foreign: false }
+        : null;
+    }
     const receiver = bare(expression);
     if (!ts.isIdentifier(receiver)) return null;
     const symbol = checker.getSymbolAtLocation(receiver);
+    const declaration = symbol?.valueDeclaration;
+    if (
+      declaration !== undefined &&
+      ts.isVariableDeclaration(declaration) &&
+      declaration.initializer !== undefined
+    ) {
+      const awaited = awaitedImport(declaration.initializer);
+      if (awaited !== null) {
+        return missingModule(awaited)
+          ? { specifier: awaited, foreign: false }
+          : null;
+      }
+    }
     if (!unresolvedAlias(symbol, checker)) return null;
     // The namespace may come through imports and re-exports of it
     // (`export * as ns from 'm'` in another file), and a package may itself
@@ -2334,11 +2367,22 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
             candidates: [],
           });
         } else if (node.expression.text === 'eval') {
+          // The evaluated code may use any of the file's declarations and
+          // any name in scope where it runs: imports and globals too.
+          const visible = new Set(ownGroups);
+          for (const symbol of checker.getSymbolsInScope(
+            node,
+            ts.SymbolFlags.Value | ts.SymbolFlags.Alias
+          )) {
+            for (const group of groupsOf(symbol, checker, groupFor)) {
+              visible.add(group);
+            }
+          }
           ambiguities.push({
             ...nodeSpan(node),
             reason: 'eval',
             name: null,
-            candidates: ownGroups,
+            candidates: [...visible].sort(),
           });
         }
       }

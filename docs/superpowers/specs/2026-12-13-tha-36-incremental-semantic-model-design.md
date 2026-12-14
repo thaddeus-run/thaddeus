@@ -161,7 +161,8 @@ name calls that export. A CommonJS export assigned more than once
 reached; one assigned once stands for what it is assigned, also when a property
 is added to it. Names taken from a missing module by the global `require`
 (destructured, `require('m').A`, or, in JavaScript, through
-`const m = require('m')`), a JSDoc `@import` or an `import('m').A.B` type (its
+`const m = require('m')`), by `await import('m')` (destructured, or through a
+variable it initializes), a JSDoc `@import` or an `import('m').A.B` type (its
 first name) are reported as `unresolved-import` like an import, once, where they
 are taken (a parameter or local named `require` is not the loader there, though
 the import list and JavaScript's `const m = require('m')` under that name still
@@ -210,8 +211,9 @@ Every answer says how complete it is:
   `unresolved-import` (a name imported or re-exported from a module the revision
   does not hold), `unanalyzed-target` (a name imported or re-exported from a
   file that does not analyze; side-effect imports, `export *` and `require` of
-  such a file are listed as imports only), `eval`, `with`, `computed-require`
-  and `computed-import`;
+  such a file are listed as imports only), `eval` (with the file's declarations
+  and every name in scope where it runs, imports and globals, as candidates),
+  `with`, `computed-require` and `computed-import`;
 - ambiguous locators: two declarations at one locator that do not merge, such as
   two function bodies, two classes, `let x` beside `var x`, or a non-exported
   interface in two blocks of one namespace. The checker's symbols decide. They

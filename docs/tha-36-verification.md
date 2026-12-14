@@ -385,7 +385,10 @@ both are fixed. Assertions that failed on 3a6f90d cover these. Two points are
 documented instead: a `require` of a module whose `module.exports` was first a
 name and then another value reaches the name, as the checker resolves it, and a
 parameter named `require` still counts in the import list and for JavaScript's
-`const m = require(…)`, as the compiler reads it.
+`const m = require(…)`, as the compiler reads it. Review bots added names taken
+from `await import('m')` of a missing module, and `eval` candidates that left
+out imports and globals in scope; both are fixed with assertions that failed on
+b770d70.
 
 While this round ran, the full `tenant-trusted.test.ts` twice lost its local
 Worker partway through (`write EPIPE`). A bisect of the commits found no commit
