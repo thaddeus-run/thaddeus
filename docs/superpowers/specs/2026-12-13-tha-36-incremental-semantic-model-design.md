@@ -402,9 +402,10 @@ bundle was 61 MB against 82 MB for a local build.
 - Locals and parameters have no id. Object literal properties and CommonJS-style
   `module.exports = {…}` objects are not declarations; top-level `exports.x = …`
   assignments are, and two assignments to one export are one symbol. An arrow
-  function, function expression or class expression exported by `export default`
-  is the declaration `default`, as `export default function` is; another
-  expression exported that way is not.
+  function, function expression or class expression exported by
+  `export default`, or assigned to `module.exports`, is the declaration
+  `default`, as `export default function` is; another expression exported that
+  way is not.
 - The journal fold does not check fields the graph does not read, such as an
   entry's actor. A process that never read the original of a replaced record,
   one started after the replacement, takes the store's history as it finds it,

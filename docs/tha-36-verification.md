@@ -354,7 +354,9 @@ re-exported from another directory was checked against the importing file's own
 resolution, and `require('pkg').A` and `import('pkg').A.B.C` missed their
 candidates. Assertions that failed on 476a3f1 cover each except the
 nested-package case, which a probe checked. A review bot's class expression in
-parentheses declaring no members was fixed before this round with an assertion.
+parentheses declaring no members was fixed before this round with an assertion,
+and another's `module.exports = class { … }` declaring nothing after it, also
+with an assertion that failed before.
 
 While this round ran, the full `tenant-trusted.test.ts` twice lost its local
 Worker partway through (`write EPIPE`). A bisect of the commits found no commit
