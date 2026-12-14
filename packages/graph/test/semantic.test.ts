@@ -1621,9 +1621,13 @@ describe('THA-36 stable symbol identity', () => {
       ]
     );
     await twice.apply(twiceEntry);
-    expect(ids(twice, 'a.ts')['a.ts#Z.x']).toBe(
-      symbolId(twiceEntry.id, member('X', 'x'), 0)
-    );
+    expect([
+      ids(twice, 'a.ts')['a.ts#Z.x'],
+      ids(twice, 'a.ts')['a.ts#B.x'],
+    ]).toEqual([
+      symbolId(twiceEntry.id, member('X', 'x'), 0),
+      symbolId(twiceEntry.id, member('X', 'x'), 1),
+    ]);
 
     // A class renamed onto one the entry deletes keeps its members' ids,
     // whichever class the file declared first.

@@ -2356,6 +2356,9 @@ export class Workspaces {
       ...(entry.unchanged ?? []).map((u) => [u.path, u.contentId] as const),
       ...entry.changes.map((c) => [c.path, c.after] as const),
     ]);
+    // A graph call may have seen the journal change while this one read
+    // the entry: then the entry is no answer to give.
+    this.#refuseDamaged(tenant, repo, state.meta.id);
     return {
       seq: entry.seq,
       entry: entry.id,
