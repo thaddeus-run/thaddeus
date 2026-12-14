@@ -163,20 +163,22 @@ is added to it. Names taken from a missing module by the global `require`
 (destructured, `require('m').A`, or, in JavaScript, through
 `const m = require('m')`), a JSDoc `@import` or an `import('m').A.B` type (its
 first name) are reported as `unresolved-import` like an import, once, where they
-are taken, and so are members of a namespace of a missing package that reaches a
-file through `export * as ns` and an import of `ns`; a package that only
-forwards a missing module is not the missing one. A `require` of a module the
-revision analyzes leaves its names to the checker. A type imported under the
-name of a local value is resolved together with it, so the value's uses count as
-uses of the type. Two `export default` declarations in one file, named or not,
-are an ambiguous locator; `export { f as default }` beside one is not counted.
-Tests check that a model brought forward through entries holds exactly the
-structure a model built from nothing holds, for plain imports, a global declared
-from an import, a module augmentation, a JSDoc import type, a JSDoc `@import`, a
-global JSDoc typedef, a UMD global, a script `var` in a block, a dynamic import
-with options, an assignment to `globalThis`, a `no-default-lib` directive and a
-JSX import source, and that a parse cache too small to keep anything gives the
-same ids as one that keeps everything.
+are taken (a parameter or local named `require` is not the loader there, though
+the import list and JavaScript's `const m = require('m')` under that name still
+read it as one, as the compiler does), and so are members of a namespace of a
+missing package that reaches a file through `export * as ns` and an import of
+`ns`; a package that only forwards a missing module is not the missing one. A
+`require` of a module the revision analyzes leaves its names to the checker. A
+type imported under the name of a local value is resolved together with it, so
+the value's uses count as uses of the type. Two `export default` declarations in
+one file, named or not, are an ambiguous locator; `export { f as default }`
+beside one is not counted. Tests check that a model brought forward through
+entries holds exactly the structure a model built from nothing holds, for plain
+imports, a global declared from an import, a module augmentation, a JSDoc import
+type, a JSDoc `@import`, a global JSDoc typedef, a UMD global, a script `var` in
+a block, a dynamic import with options, an assignment to `globalThis`, a
+`no-default-lib` directive and a JSX import source, and that a parse cache too
+small to keep anything gives the same ids as one that keeps everything.
 
 ### Coverage
 
@@ -407,8 +409,14 @@ bundle was 61 MB against 82 MB for a local build.
   `module.exports = {…}` objects are not declarations; top-level `exports.x = …`
   assignments are, and two assignments to one export are one symbol. An arrow
   function, function expression or class expression exported by `export default`
-  or `export =`, or assigned to `module.exports`, is the declaration `default`,
-  as `export default function` is; another expression exported that way is not.
+  or `export =`, or assigned to `module.exports` at the top of a JavaScript file
+  the compiler reads as CommonJS (also in a chain such as
+  `exports = module.exports = function app() {}`), is the declaration `default`,
+  as `export default function` is; another expression exported that way is not,
+  and neither is `module.exports = …` in a `.cts` file, where the compiler reads
+  `export =` instead. `module.exports` assigned twice is one symbol; when the
+  first value is a name, a `require` of the module still reaches that name, as
+  the checker resolves it.
 - The journal fold does not check fields the graph does not read, such as an
   entry's actor. A process that never read the original of a replaced record,
   one started after the replacement, takes the store's history as it finds it,

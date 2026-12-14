@@ -1234,38 +1234,58 @@ function declarationsOf(
             members(right.members, [...container, key.text]);
           }
         } else if (commonJs && top) {
-          // `module.exports = class { … }` or `= function () {}`: the
-          // module's own value, declared at the assignment as the binder
-          // declares it, like `export default` of an expression.
-          const value = bare(statement.expression.right);
-          const kind: SymbolKind | null =
-            ts.isArrowFunction(value) || ts.isFunctionExpression(value)
-              ? 'function'
-              : ts.isClassExpression(value)
-                ? 'class'
-                : null;
-          const assignment = statement.expression as {
-            symbol?: ts.Symbol & { parent?: ts.Symbol };
-          };
-          if (
-            kind !== null &&
-            assignment.symbol?.parent !== undefined &&
-            assignment.symbol.parent === bound.symbol
+          // `module.exports = class { … }` or `= function () {}`, also in a
+          // chain such as `exports = module.exports = function app() {}`:
+          // the module's own value, declared at the assignment as the binder
+          // declares it, like `export default` of an expression. Assigned
+          // again, it is the same symbol, as `exports.x` is.
+          let at: ts.Expression = statement.expression;
+          while (
+            ts.isBinaryExpression(at) &&
+            at.operatorToken.kind === ts.SyntaxKind.EqualsToken
           ) {
-            add(
-              statement.expression,
-              null,
-              'default',
-              kind,
-              container,
-              true,
-              'impl',
-              statement.expression,
-              value
-            );
-            if (ts.isClassExpression(value)) {
-              members(value.members, [...container, 'default']);
+            const assignment = at as {
+              symbol?: ts.Symbol & { parent?: ts.Symbol };
+            };
+            if (
+              assignment.symbol?.parent !== undefined &&
+              assignment.symbol.parent === bound.symbol
+            ) {
+              const value = bare(at.right);
+              const end = ts.isBinaryExpression(value) ? null : value;
+              let tail: ts.Expression = value;
+              while (
+                ts.isBinaryExpression(tail) &&
+                tail.operatorToken.kind === ts.SyntaxKind.EqualsToken
+              ) {
+                tail = bare(tail.right);
+              }
+              const shown = end ?? tail;
+              const kind: SymbolKind | null =
+                ts.isArrowFunction(shown) || ts.isFunctionExpression(shown)
+                  ? 'function'
+                  : ts.isClassExpression(shown)
+                    ? 'class'
+                    : null;
+              if (kind !== null) {
+                add(
+                  at,
+                  null,
+                  'default',
+                  kind,
+                  container,
+                  true,
+                  null,
+                  at,
+                  shown
+                );
+                if (ts.isClassExpression(shown)) {
+                  members(shown.members, [...container, 'default']);
+                }
+              }
+              break;
             }
+            at = bare(at.right);
           }
         }
       }
@@ -1786,17 +1806,44 @@ function groupsOf(
   return [];
 }
 
+// True for a declaration in the global scope: at the top of a script, or in
+// `declare global { … }`.
+function inGlobalScope(node: ts.Node): boolean {
+  for (let at = node.parent; at !== undefined; at = at.parent) {
+    if (ts.isSourceFile(at)) return !ts.isExternalModule(at);
+    if (ts.isModuleBlock(at)) {
+      const declaration = at.parent;
+      return (
+        (declaration.flags & ts.NodeFlags.GlobalAugmentation) !== 0 ||
+        declaration.name.text === 'global'
+      );
+    }
+    if (
+      ts.isFunctionLike(at) ||
+      ts.isClassLike(at) ||
+      ts.isBlock(at) ||
+      ts.isCatchClause(at)
+    ) {
+      return false;
+    }
+  }
+  return false;
+}
+
 // True for a CommonJS export the file assigns more than once, such as
-// `exports.X = first; exports.X = () => 2`.
+// `exports.X = first; exports.X = () => 2`, or `module.exports` twice.
 function reassignedExport(symbol: ts.Symbol): boolean {
   let assignments = 0;
-  for (const node of symbol.declarations ?? []) {
+  for (const declaration of symbol.declarations ?? []) {
+    const node: ts.Node = declaration;
+    const assignment = ts.isBinaryExpression(node)
+      ? node
+      : (node.parent as ts.Node | undefined);
     if (
-      (ts.isPropertyAccessExpression(node) ||
-        ts.isElementAccessExpression(node)) &&
-      ts.isBinaryExpression(node.parent) &&
-      node.parent.left === node &&
-      node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      assignment !== undefined &&
+      ts.isBinaryExpression(assignment) &&
+      assignment.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      (assignment === node || assignment.left === node)
     ) {
       assignments += 1;
     }
@@ -1969,12 +2016,15 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     // `exports.A = class Inner {}`: `Inner` names the declaration too.
     const named = draft.also as { name?: ts.Node } | undefined;
     if (named?.name !== undefined) definitionNames.add(named.name);
-    // `exports.x = …` declares x; nothing in its left side is a reference.
+    // `exports.x = …` declares x, and `module.exports = …` the module's
+    // value; nothing in their left side is a reference.
     if (
       ts.isPropertyAccessExpression(draft.node) ||
       ts.isElementAccessExpression(draft.node)
     ) {
       skip.add(draft.node);
+    } else if (ts.isBinaryExpression(draft.node)) {
+      skip.add(draft.node.left);
     }
   }
   const calleeNodes = new Set<ts.Node>();
@@ -2092,7 +2142,7 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     const required = requiredModule(expression);
     const call = bare(expression);
     if (required !== null && ts.isCallExpression(call)) {
-      return builtin(call.expression) && missingModule(required)
+      return globalName(call.expression) && missingModule(required)
         ? { specifier: required, foreign: false }
         : null;
     }
@@ -2173,6 +2223,16 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     return source === null ? null : { ...source, name: node.text };
   };
 
+  // A name that means the global of that name, not a parameter or a local:
+  // declared nowhere, in the compiler's library, or in the global scope, as
+  // a checked-in `declare var require` is.
+  const globalName = (expression: ts.Expression): boolean =>
+    (checker.getSymbolAtLocation(expression)?.declarations ?? []).every(
+      (d) =>
+        d.getSourceFile().fileName.startsWith(LIB) ||
+        (!ts.isParameter(d) && inGlobalScope(d))
+    );
+
   // A global the revision does not declare, such as `eval` or `require`:
   // declared nowhere or only in the compiler's library.
   const builtin = (expression: ts.Expression): boolean =>
@@ -2184,7 +2244,11 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     if (skip.has(node)) {
       // `ex.x = …` after `const ex = module.exports` still uses `ex`.
       const receiver = (node as ts.AccessExpression).expression;
-      if (ts.isIdentifier(receiver) && receiver.text !== 'exports') {
+      if (
+        ts.isIdentifier(receiver) &&
+        receiver.text !== 'exports' &&
+        receiver.text !== 'module'
+      ) {
         visit(receiver);
       }
       return;

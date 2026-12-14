@@ -719,6 +719,35 @@ export function use(any: any, box: Box) {
         ?.calls.map((c) => JSON.parse(c.to) as [string, string[], string])
         .map(([path, container, name]) => [path, ...container, name].join('#'))
     ).toEqual(['asserted.ts#default', 'asfn.ts#f', 'staticrun.ts#X#run']);
+    // `module.exports` assigned twice is one symbol, its own left side
+    // referencing nothing, and so is the Express pattern
+    // `exports = module.exports = …`. A checked-in global `require` is the
+    // loader.
+    const modules = await open(
+      {
+        'box.ts': 'export class Crate {}\n',
+        'reqdecl.d.ts': 'declare var require: (name: string) => any;\n',
+        'rq.ts': "export const v = require('@acme/box').Crate;\n",
+        'mexp.js': 'module.exports = () => 1;\nmodule.exports = () => 2;\n',
+        'app.js': 'exports = module.exports = function app() {};\n',
+      },
+      'modules-head'
+    );
+    const twiceExported = modules.symbolsIn('mexp.js');
+    expect(
+      twiceExported.map((s) => [s.display, s.id !== null, s.references])
+    ).toEqual([
+      ['mexp.js#default', true, 0],
+      ['mexp.js#default', true, 0],
+    ]);
+    expect(twiceExported[0]?.id).toBe(twiceExported[1]?.id as string);
+    expect(Object.keys(ids(modules, 'app.js'))).toEqual(['app.js#default']);
+    expect(
+      modules.structure.files
+        .get('rq.ts')
+        ?.ambiguities.map((a) => [a.reason, a.name, a.candidates.length])
+    ).toEqual([['unresolved-import', 'Crate', 1]]);
+
     expect(defaults.coverage().ambiguousLocators).toEqual([
       'clash.ts#default',
       'clash2.ts#C',

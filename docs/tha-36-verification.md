@@ -151,7 +151,7 @@ server bundle was 61 MB, against 82 MB for a local build.
 ## Review
 
 Codex `gpt-6.3-astra` at high reasoning effort reviewed the change. Two attempts
-stopped on its provider's cybersecurity filter before reviewing. Thirteen rounds
+stopped on its provider's cybersecurity filter before reviewing. Fourteen rounds
 completed. The first found a blocker (ids that depended on the parse cache) and
 ten other confirmed problems; the second found two blockers (a held merged id
 lost after another save, calls left stale through global declarations) and six
@@ -372,6 +372,20 @@ Assertions that failed on 9ecf48b cover each. The design note now says that
 imported under a local value's name is resolved together with it. A review bot
 then found `export = class { … }` in a `.cts` file declaring nothing; it is the
 declaration `default` now, with an assertion that failed before.
+
+The fourteenth round found no blocker. `module.exports` assigned two functions
+gave both declarations an implementation slot, so neither had an id; such
+assignments are now one symbol, as `exports.x` assignments are. A checked-in
+`declare var require` stopped the thirteenth round's global-`require` check from
+treating it as the loader (a regression); global and ambient declarations count
+now, and only parameters and locals shadow it. The new `module.exports`
+declaration counted its own `module` and `exports` as references, and the
+Express pattern `exports = module.exports = function app() {}` declared nothing;
+both are fixed. Assertions that failed on 3a6f90d cover these. Two points are
+documented instead: a `require` of a module whose `module.exports` was first a
+name and then another value reaches the name, as the checker resolves it, and a
+parameter named `require` still counts in the import list and for JavaScript's
+`const m = require(…)`, as the compiler reads it.
 
 While this round ran, the full `tenant-trusted.test.ts` twice lost its local
 Worker partway through (`write EPIPE`). A bisect of the commits found no commit
