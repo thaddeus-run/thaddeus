@@ -308,7 +308,7 @@ function poke() {}
 function twice() {}
 function twice() {}
 `,
-      'src/pkg.ts': `import { Box, Crate } from '@acme/box';\nimport Fallback from '@acme/fallback';\nexport const made = new Box();\nexport const other = new Crate();\nexport const third = new Fallback();\n`,
+      'src/pkg.ts': `import { Box, Crate } from '@acme/box';\nimport Fallback from '@acme/fallback';\nexport const made = new Box();\nexport const other = new Crate();\nexport const third = new Fallback();\nimport * as api from '@acme/api';\nexport const fourth = [api.Box, api['Box']];\n`,
       'src/twice.ts':
         'let x = 1;\nvar x = 2;\nif (x) { var y = x; }\nfor (var i = 0; i < 1; i++) {}\n',
       'src/loose.ts': `import { Box } from './box';
@@ -416,6 +416,17 @@ export function use(any: any, box: Box) {
         'unresolved-import',
         'default',
         [ids(model, 'src/dflt.ts')['src/dflt.ts#Kept']],
+      ],
+      // A namespace member names the export the same way with either syntax.
+      [
+        'unresolved-import',
+        'Box',
+        [ids(model, 'src/box.ts')['src/box.ts#Box']],
+      ],
+      [
+        'unresolved-import',
+        'Box',
+        [ids(model, 'src/box.ts')['src/box.ts#Box']],
       ],
     ]);
     expect(Object.keys(ids(model, 'src/localexports.ts')).sort()).toEqual([

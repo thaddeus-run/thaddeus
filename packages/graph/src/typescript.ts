@@ -1952,19 +1952,21 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     }
   };
 
-  // `ns.name` where `ns` imports a module the program does not hold.
+  // `ns.name` or `ns['name']` where `ns` imports a module the program does
+  // not hold.
   const namespaceOrigin = (
-    node: ts.Node
+    node: ts.Identifier | ts.PrivateIdentifier | ts.StringLiteralLike
   ): { specifier: string; name: string } | null => {
     const parent = node.parent;
-    if (
-      !ts.isPropertyAccessExpression(parent) ||
-      parent.name !== node ||
-      !ts.isIdentifier(parent.expression)
-    ) {
-      return null;
-    }
-    const receiver = checker.getSymbolAtLocation(parent.expression);
+    const receiverNode =
+      ts.isPropertyAccessExpression(parent) && parent.name === node
+        ? parent.expression
+        : ts.isElementAccessExpression(parent) &&
+            parent.argumentExpression === node
+          ? parent.expression
+          : null;
+    if (receiverNode === null || !ts.isIdentifier(receiverNode)) return null;
+    const receiver = checker.getSymbolAtLocation(receiverNode);
     if (!unresolvedAlias(receiver, checker)) return null;
     for (const declaration of receiver?.declarations ?? []) {
       if (
@@ -1973,7 +1975,7 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
       ) {
         return {
           specifier: declaration.parent.parent.moduleSpecifier.text,
-          name: (node as ts.Identifier).text,
+          name: node.text,
         };
       }
     }
@@ -2106,7 +2108,12 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
         (checker.getTypeAtLocation(node.parent.expression).flags &
           (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !==
           0;
-      if (symbol === undefined) {
+      const origin = ts.isStringLiteralLike(node)
+        ? namespaceOrigin(node)
+        : null;
+      if (symbol === undefined && origin !== null) {
+        unresolvedImport(node, origin);
+      } else if (symbol === undefined) {
         if (untyped) {
           byName.push({
             ...nodeSpan(node),
