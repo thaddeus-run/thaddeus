@@ -1291,6 +1291,24 @@ function declarationsOf(
     }
   };
   statements(source.statements, [], true);
+  // `/** @typedef {…} Name */` and `@callback` in JavaScript declare a type
+  // at the top of the file, as a type alias does: exported from a module,
+  // global in a script.
+  if (/\.[cm]?jsx?$/.test(path)) {
+    for (const node of [...source.statements, source.endOfFileToken]) {
+      for (const doc of jsDocOf(node)) {
+        for (const tag of (doc as ts.JSDoc).tags ?? []) {
+          if (
+            (ts.isJSDocTypedefTag(tag) || ts.isJSDocCallbackTag(tag)) &&
+            tag.name !== undefined &&
+            ts.isIdentifier(tag.name)
+          ) {
+            add(tag, tag.name, tag.name.text, 'type', [], isModule, 'impl');
+          }
+        }
+      }
+    }
+  }
   // A script shares the global scope with every other script, through
   // whatever it declares: a `var` in a block, a JSDoc typedef, a function
   // declared in a statement. `export as namespace` makes a module a global.
@@ -2144,8 +2162,8 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
 
   // `import type { Fn }` beside a local `const Fn` is one symbol: the type
   // through the import, the value here. A use as a value is the local
-  // value; a type position, or an import or export of the name, follows
-  // the import.
+  // value; a type position (an interface's `extends` included, not a
+  // class's), or an import or export of the name, follows the import.
   const localValueUse = (
     node: ts.Node,
     symbol: ts.Symbol | undefined
@@ -2182,7 +2200,8 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
       ts.isImportClause(parent) ||
       (ts.isExpressionWithTypeArguments(parent) &&
         ts.isHeritageClause(parent.parent) &&
-        parent.parent.token === ts.SyntaxKind.ImplementsKeyword);
+        (parent.parent.token === ts.SyntaxKind.ImplementsKeyword ||
+          ts.isInterfaceDeclaration(parent.parent.parent)));
     return typeUse ? null : [...values].sort();
   };
 

@@ -322,9 +322,14 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
       'src/over2.js':
         'function first2() { return 1; }\nexports.Y = first2;\nexports.Y.extra = 1;\n',
       // An imported type keeps its references beside a value of its name.
-      'src/fnty.ts': 'export type Fn = () => void;\n',
+      'src/fnty.ts': 'export type Fn = () => void;\nexport interface Base {}\n',
       'src/fnuse.ts':
-        "import type { Fn } from './fnty';\nconst Fn: Fn = () => {};\nexport { Fn };\nFn();\n",
+        "import type { Fn, Base } from './fnty';\nconst Fn: Fn = () => {};\nexport { Fn };\nFn();\nconst Base = 0;\nexport interface Derived extends Base {}\nexport const b = Base;\n",
+      // A JSDoc typedef is a type of its JavaScript module.
+      'src/jsdoctype.js':
+        '/** @typedef {string} Name */\nexport const n = 1;\n',
+      'src/jsdocuse.ts':
+        "import type { Name } from './jsdoctype';\nexport function use(value: Name) { return value; }\n",
       // A package that forwards a module the revision does not hold is no
       // missing package itself; a parameter named `require` is no import.
       'node_modules/fwdpkg/index.d.ts':
@@ -649,6 +654,16 @@ export function use(any: any, box: Box) {
     expect(
       model.structure.files.get('src/fnuse.ts')?.calls.map((c) => callee(c.to))
     ).toEqual([['src/fnuse.ts', 'Fn']]);
+    // An interface's `extends` names the type; `Base` as a value is the
+    // local value.
+    expect([
+      referencesTo(model, 'src/fnty.ts#Base'),
+      referencesTo(model, 'src/fnuse.ts#Base'),
+    ]).toEqual([['src/fnuse.ts:1', 'src/fnuse.ts:6'], ['src/fnuse.ts:7']]);
+    expect(referencesTo(model, 'src/jsdoctype.js#Name')).toEqual([
+      'src/jsdocuse.ts:1',
+      'src/jsdocuse.ts:2',
+    ]);
     expect([reasons('src/fuse.ts'), reasons('src/loader.ts')]).toEqual([
       [],
       [['unresolved-member', 'close', [close]]],

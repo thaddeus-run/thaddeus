@@ -414,7 +414,11 @@ declarations and thousands of `eval`s still answered with every candidate id at
 every site; the file answer now lists the first 500 ambiguities with 20 ids each
 and counts the rest, and the model counts a shared candidate list once per site
 instead of walking it again. A service test with 600 `eval`s and 30 declarations
-checks the bounds and the full per-symbol count, and failed on ce52b80.
+checks the bounds and the full per-symbol count, and failed on ce52b80. The
+Codex reviewer then found an interface's `extends` of a name shared by an
+imported type and a local value going to the value, and a JSDoc `@typedef` in
+JavaScript declaring nothing, so references to it from other files were lost;
+both are fixed with assertions that failed on 47cbbd2.
 
 While this round ran, the full `tenant-trusted.test.ts` twice lost its local
 Worker partway through (`write EPIPE`). A bisect of the commits found no commit

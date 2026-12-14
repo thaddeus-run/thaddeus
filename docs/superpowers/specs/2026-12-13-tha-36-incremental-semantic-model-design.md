@@ -171,9 +171,10 @@ missing package that reaches a file through `export * as ns` and an import of
 `ns`; a package that only forwards a missing module is not the missing one. A
 `require` of a module the revision analyzes leaves its names to the checker. A
 type imported under the name of a local value (`import type { Fn }` beside
-`const Fn`) is one symbol to the compiler: its type positions and the import or
-export of the name are the type, and its uses as a value are the local value. A
-namespace re-exported from a relative module that does not analyze
+`const Fn`) is one symbol to the compiler: its type positions (an interface's
+`extends` included) and the import or export of the name are the type, and its
+uses as a value (a class's `extends` included) are the local value. A namespace
+re-exported from a relative module that does not analyze
 (`export * as api from './broken'`), used through an import of `api` in another
 file, counts as an unresolved member rather than an `unanalyzed-target`, since a
 file's resolution does not read another file's module resolution. Two
@@ -421,11 +422,13 @@ bundle was 61 MB against 82 MB for a local build.
   maps old ids to new ones when the analyzer version changes.
 - Locals and parameters have no id. Object literal properties and CommonJS-style
   `module.exports = {…}` objects are not declarations; top-level `exports.x = …`
-  assignments are, and two assignments to one export are one symbol. An arrow
-  function, function expression or class expression exported by `export default`
-  is the declaration `default`, as `export default function` is; one exported by
-  `export =`, or assigned to `module.exports` at the top of a JavaScript file
-  the compiler reads as CommonJS (also in a chain such as
+  assignments are, and two assignments to one export are one symbol. A JSDoc
+  `@typedef` or `@callback` in a JavaScript file is a type at the top of the
+  file, as a type alias is. An arrow function, function expression or class
+  expression exported by `export default` is the declaration `default`, as
+  `export default function` is; one exported by `export =`, or assigned to
+  `module.exports` at the top of a JavaScript file the compiler reads as
+  CommonJS (also in a chain such as
   `exports = module.exports = function app() {}`), is the declaration `export=`,
   the compiler's name for the module's own value, so it never meets an
   `exports.default`. Another expression exported that way is not a declaration,
