@@ -561,7 +561,10 @@ function wildmatch(
             if (tc === pc) matched = true;
           } else {
             const name = new TextDecoder().decode(p.subarray(start, end - 1));
-            const test = CLASSES[name];
+            // Only the classes Git knows: `[[:constructor:]]` is no class.
+            const test = Object.hasOwn(CLASSES, name)
+              ? CLASSES[name]
+              : undefined;
             if (test === undefined) return ABORT_ALL;
             if (tc !== -1 && test(tc)) matched = true;
             pi = end;

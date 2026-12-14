@@ -466,6 +466,45 @@ function applyDeclared(
     }
   });
 
+  // Two symbols carried onto one locator that no step named, such as A.x
+  // and the old B.x after A is renamed onto a deleted B: the member of the
+  // container that holds the enclosing locator now keeps it.
+  const holding = new Map<string, string[]>();
+  for (const [id, locators] of current) {
+    for (const l of locators) {
+      const key = locatorKey(l);
+      const list = holding.get(key) ?? [];
+      list.push(id);
+      holding.set(key, list);
+    }
+  }
+  for (const [key, ids] of holding) {
+    if (ids.length < 2 || declaredTo.has(key)) continue;
+    const l = parseLocator(key);
+    if (l.container.length === 0) continue;
+    const outer = l.container.slice(0, -1);
+    const name = l.container[l.container.length - 1];
+    let owner: string | null = null;
+    for (const [claimed, id] of declaredTo) {
+      const c = parseLocator(claimed);
+      if (
+        CONTAINERS.has(c.kind) &&
+        c.path === l.path &&
+        c.name === name &&
+        c.container.length === outer.length &&
+        c.container.every((part, i) => part === outer[i])
+      ) {
+        owner = id;
+        break;
+      }
+    }
+    if (owner === null) continue;
+    const member = ids.find(
+      (id) => id === owner || parentOf.get(id) === owner || within(id, owner)
+    );
+    if (member !== undefined) declaredTo.set(key, member);
+  }
+
   // Where a declaration no step named was born, and when it left there:
   // under the birth locator of the innermost container born in this entry,
   // wherever renames and moves took that container since, with its step, or

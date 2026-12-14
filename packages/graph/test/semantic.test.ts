@@ -260,10 +260,10 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
     // Fixture text is parsed, never run: `eval` and `with` here are code
     // the analyzer must report as unresolvable.
     const model = await open({
-      // As in Git, `src` names a file called src, not the directory's files,
-      // and a range no pattern can hold matches nothing.
+      // As in Git, `src` names a file called src, not the directory's files;
+      // `[z-a]` matches `z`, and a class Git does not know matches nothing.
       '.gitattributes':
-        'gen/** linguist-generated\nfixtures/** -thaddeus-analyze\nsrc -thaddeus-analyze\n[z-a].ts -thaddeus-analyze\n',
+        'gen/** linguist-generated\nfixtures/** -thaddeus-analyze\nsrc -thaddeus-analyze\n[z-a].ts -thaddeus-analyze\n[[:__proto__:]].ts -thaddeus-analyze\n',
       // A reference path that climbs out of the repository names nothing.
       'top.ts': '/// <reference path="../types.d.ts" />\nexport {};\n',
       'types.d.ts': 'declare const typed: number;\n',
@@ -1361,6 +1361,30 @@ describe('THA-36 stable symbol identity', () => {
     expect(ids(twice, 'a.ts')['a.ts#Z.x']).toBe(
       symbolId(twiceEntry.id, member('X', 'x'), 0)
     );
+
+    // A class renamed onto one the entry deletes keeps its members' ids,
+    // whichever class the file declared first.
+    for (const text of [
+      'class A { x() {} } class B { x() {} }',
+      'class B { x() {} } class A { x() {} }',
+    ]) {
+      const onto = await open({ 'a.ts': text });
+      const ontoIds = ids(onto, 'a.ts');
+      await onto.apply(
+        entry(onto, { 'a.ts': 'class B { x() {} }' }, [
+          {
+            kind: 'rename',
+            symbol: ontoIds['a.ts#A'],
+            from: loc('A'),
+            to: loc('B'),
+          },
+        ])
+      );
+      expect(ids(onto, 'a.ts')).toEqual({
+        'a.ts#B': ontoIds['a.ts#A'],
+        'a.ts#B.x': ontoIds['a.ts#A.x'],
+      });
+    }
 
     // A member's birth comes from a container born in the entry, never from
     // a newborn variable that shares the container's name.
