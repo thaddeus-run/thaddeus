@@ -195,8 +195,12 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
       'src/legacy.js:3',
       'src/legacy.js:4',
     ]);
-    // A class assigned to an export declares its members.
+    // A class assigned to an export declares its members, and `new` of it
+    // is a reference and a call to the export.
     expect(referencesTo(model, 'src/legacy.js#Box.open')).toEqual([
+      'src/legacy.js:6',
+    ]);
+    expect(referencesTo(model, 'src/legacy.js#Box')).toEqual([
       'src/legacy.js:6',
     ]);
 
@@ -246,6 +250,7 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
     ).toEqual([
       '(top level) -> src/legacy.js#rotate',
       'src/legacy.js#rotate -> src/legacy.js#rotate',
+      '(top level) -> src/legacy.js#Box',
       '(top level) -> src/legacy.js#Box.open',
     ]);
     expect(model.coverage()).toMatchObject({
@@ -260,10 +265,21 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
     // Fixture text is parsed, never run: `eval` and `with` here are code
     // the analyzer must report as unresolvable.
     const model = await open({
-      // As in Git, `src` names a file called src, not the directory's files;
-      // `[z-a]` matches `z`, and a class Git does not know matches nothing.
+      // As in Git: `src` names a file called src, not the directory's files;
+      // `[z-a]` matches `z`; a class Git does not know matches nothing; a
+      // macro sets what it stands for; a line with a token that is no
+      // attribute, such as a trailing comment, is ignored whole.
       '.gitattributes':
-        'gen/** linguist-generated\nfixtures/** -thaddeus-analyze\nsrc -thaddeus-analyze\n[z-a].ts -thaddeus-analyze\n[[:__proto__:]].ts -thaddeus-analyze\n',
+        'gen/** linguist-generated\nfixtures/** -thaddeus-analyze\nsrc -thaddeus-analyze\n[z-a].ts -thaddeus-analyze\n[[:__proto__:]].ts -thaddeus-analyze\n[attr]made linguist-generated\nsrc/macro.ts made\nsrc/late.ts linguist-generated # not an attribute\nsrc/nb\u00a0sp.ts -thaddeus-analyze\n',
+      // Git splits a line on spaces and tabs only, not a no-break space.
+      'src/nb\u00a0sp.ts': 'this is ( not code\n',
+      // The compiler takes `./x*/` as the import source, `*/` included.
+      'src/pragma.tsx': '/** @jsxImportSource ./x*/\nexport const c = <b />;\n',
+      'src/x/jsx-runtime.ts':
+        'export namespace JSX { export interface IntrinsicElements { b: {} } }\n',
+      'src/macro.ts': 'export const macro = 1;\n',
+      // A marker past the first 2 KiB of bytes does not count.
+      'src/late.ts': `// ${'é'.repeat(1050)}\n// @generated\nexport const late = 1;\n`,
       // A reference path that climbs out of the repository names nothing.
       'top.ts': '/// <reference path="../types.d.ts" />\nexport {};\n',
       'types.d.ts': 'declare const typed: number;\n',
@@ -324,11 +340,26 @@ export function use(any: any, box: Box) {
       line: 2,
       message: "'}' expected.",
     });
-    expect(coverage.excluded).toEqual(['fixtures/broken.ts']);
+    expect(coverage.excluded).toEqual([
+      'fixtures/broken.ts',
+      'src/nb\u00a0sp.ts',
+    ]);
+    expect(
+      model.structure.files
+        .get('src/pragma.tsx')
+        ?.imports.map((i) => [i.specifier, i.resolved])
+    ).toEqual([
+      ['./x*//jsx-runtime', null],
+      ['./x*//jsx-dev-runtime', null],
+    ]);
     expect(
       model.structure.files.get('top.ts')?.imports.map((i) => i.resolved)
     ).toEqual([null]);
-    expect(coverage.generated).toEqual(['gen/api.ts', 'src/marked.ts']);
+    expect(coverage.generated).toEqual([
+      'gen/api.ts',
+      'src/macro.ts',
+      'src/marked.ts',
+    ]);
     expect(coverage.ambiguousLocators).toEqual([
       'src/dynamic.js#twice',
       'src/twice.ts#x',
@@ -529,6 +560,15 @@ export function use(any: any, box: Box) {
       'a nested write through globalThis': {
         'g.js': "import { A } from './a'; globalThis.a.b = new A();",
         'c.js': 'export function call() { globalThis.a.b.foo(); }',
+      },
+      'a script whose only export is void 0': {
+        'g.js': '/** @type {import("./a").A} */\nvar a;\nexports.x = void 0;',
+        'c.js': 'export function call() { a.foo(); }',
+      },
+      'a script that assigns to an exported prototype': {
+        'g.js':
+          '/** @type {import("./a").A} */\nvar a;\nexports.B.prototype.m = function () {};',
+        'c.js': 'export function call() { a.foo(); }',
       },
       'a script that only reads module.exports': {
         'g.js':

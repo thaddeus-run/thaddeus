@@ -211,6 +211,10 @@ interface Draft {
   readonly slot: 'impl' | 'get' | 'set' | null;
   // The node the declared name's identifier is, when it has one.
   readonly nameNode: ts.Node | null;
+  // Another node the checker declares the same symbol at: the class or
+  // function expression a CommonJS export assigns, which `new A()` and
+  // `A()` resolve to.
+  readonly also?: ts.Node;
 }
 
 // An import as parsing finds it, before it is resolved.
@@ -838,11 +842,13 @@ function declarationsOf(
     container: readonly string[],
     exported: boolean,
     slot: Draft['slot'],
-    extent: ts.Node = node
+    extent: ts.Node = node,
+    also?: ts.Node
   ): void => {
     const start = node.getStart(source);
     const at = nameNode ?? node;
     drafts.push({
+      ...(also === undefined ? {} : { also }),
       node,
       nameNode,
       locator: { path, container, name, kind },
@@ -1132,7 +1138,8 @@ function declarationsOf(
             container,
             true,
             null,
-            statement.expression
+            statement.expression,
+            kind === 'variable' ? undefined : right
           );
           // `exports.A = class { foo() {} }` declares A's members too.
           if (ts.isClassExpression(right)) {
@@ -1377,12 +1384,55 @@ function isCommonJs(source: ts.SourceFile): boolean {
     if (
       ts.isBinaryExpression(node) &&
       node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-      exportsChain(node.left)
+      exportsAssignment(node)
     ) {
       found = true;
       return;
     }
     ts.forEachChild(node, visit);
+  };
+  // An assignment the binder declares as a CommonJS export, as its
+  // getAssignmentDeclarationKind decides: not one whose value is `void 0`,
+  // not `X.prototype = {…}`, not `X.prototype.y = …`; then
+  // `module.exports = …` or a static chain from `exports` or
+  // `module.exports`.
+  const exportsAssignment = (node: ts.BinaryExpression): boolean => {
+    const lhs = node.left;
+    if (
+      !ts.isPropertyAccessExpression(lhs) &&
+      !ts.isElementAccessExpression(lhs)
+    ) {
+      return false;
+    }
+    let value = node.right;
+    while (
+      ts.isBinaryExpression(value) &&
+      value.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    ) {
+      value = value.right;
+    }
+    if (
+      ts.isVoidExpression(value) &&
+      ts.isNumericLiteral(value.expression) &&
+      value.expression.text === '0'
+    ) {
+      return false;
+    }
+    if (
+      staticName(lhs) === 'prototype' &&
+      ts.isObjectLiteralExpression(value)
+    ) {
+      return false;
+    }
+    const target = lhs.expression;
+    if (
+      (ts.isPropertyAccessExpression(target) ||
+        ts.isElementAccessExpression(target)) &&
+      staticName(target) === 'prototype'
+    ) {
+      return false;
+    }
+    return exportsChain(lhs);
   };
   visit(source);
   return found;
@@ -1411,11 +1461,8 @@ function jsxImportSource(
         continue;
       }
       const start = range.pos + (match.index ?? 0);
-      found = {
-        value: value.replace(/\*\/$/, ''),
-        start,
-        end: start + match[0].length,
-      };
+      // The compiler takes the word as it is, a closing `*/` included.
+      found = { value, start, end: start + match[0].length };
     }
   }
   return runtime === 'classic' ? null : found;
@@ -1576,6 +1623,9 @@ class DeclarationIndex {
       const file = parsed.get(path) as Parsed;
       file.drafts.forEach((draft, index) => {
         this.byNode.set(draft.node, { file, index });
+        if (draft.also !== undefined) {
+          this.byNode.set(draft.also, { file, index });
+        }
       });
     }
   }

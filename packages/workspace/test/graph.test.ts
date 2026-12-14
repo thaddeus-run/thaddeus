@@ -358,9 +358,10 @@ describe('THA-36 workspace symbol graph', () => {
     // damaged record, never a graph built on it. Entry 2 rewritten with an
     // id that matches its new body folds, and the damage shows at entry 3.
     // The process that folded it cannot tell which history is genuine, so
-    // it keeps refusing after the store is repaired; a restarted process
-    // reads the repaired journal and answers.
-    const cold = await reopen({ analyzer });
+    // it keeps refusing after the store is repaired, also once the
+    // workspace has left its cache; a restarted process reads the repaired
+    // journal and answers.
+    const cold = await reopen({ analyzer, graph: { cachedWorkspaces: 1 } });
     const coldRead = await reader(cold, alice);
     const key = journalKey('acme', 'web', workspace, 2);
     const original = (await s.backend.get(key)) as Uint8Array;
@@ -372,6 +373,11 @@ describe('THA-36 workspace symbol graph', () => {
     );
     await refused(cold.workspaces.graph(coldRead, workspace), 'invalid_record');
     await s.backend.put(key, original);
+    await refused(cold.workspaces.graph(coldRead, workspace), 'invalid_record');
+    await cold.workspaces.create(
+      await authorize(cold, alice.who, 'edit', { token: alice.token }),
+      { retry: retry() }
+    );
     await refused(cold.workspaces.graph(coldRead, workspace), 'invalid_record');
     const restarted = await reopen({ analyzer });
     const restartedRead = await reader(restarted, alice);
@@ -549,6 +555,26 @@ describe('THA-36 workspace symbol graph', () => {
     await s.backend.put(key1, first);
     expect(
       await pathless.workspaces.graph(pathlessRead, workspace)
+    ).toMatchObject({ state: 'ready' });
+
+    // Content the store cannot give is a damaged record, not a changed
+    // journal: the same process answers once the content is back.
+    let hidden = true;
+    const contentless = await reopen({
+      analyzer,
+      backend: interceptBackend(s.backend, {
+        get: async (k, next) =>
+          hidden && k.includes('/content/') ? undefined : next(),
+      }),
+    });
+    const contentlessRead = await reader(contentless, alice);
+    await refused(
+      contentless.workspaces.graph(contentlessRead, workspace),
+      'invalid_record'
+    );
+    hidden = false;
+    expect(
+      await contentless.workspaces.graph(contentlessRead, workspace)
     ).toMatchObject({ state: 'ready' });
 
     // A call that folded the journal, then waited while its state was

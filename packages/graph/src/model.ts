@@ -41,7 +41,8 @@ import {
 export interface ModelLimits {
   // Supported files in the workspace.
   readonly files: number;
-  // Bytes of all supported files together.
+  // Bytes of the supported files the model reads, together. A file over
+  // `fileBytes` is not read and counts nothing.
   readonly bytes: number;
   // Bytes of one file; a larger file is unanalyzed, reason `too-large`.
   readonly fileBytes: number;

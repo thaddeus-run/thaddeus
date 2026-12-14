@@ -1202,10 +1202,13 @@ export class Workspaces {
         this.#graphStep(authorization, at, state, base, analyzer, path, access)
       );
     } catch (error) {
-      // A damaged or changed journal record: the graph is dropped, and the
-      // workspace is refused in this process until it restarts.
+      // A damaged record drops the graph, to be built again by a later
+      // call. A journal that changed after this process read it also has
+      // the workspace refused here until the process restarts.
       if (error instanceof WorkspaceError && error.code === 'invalid_record') {
         this.#graphs.delete(key);
+      }
+      if (changedJournal(error)) {
         this.#states.delete(key);
         this.#damaged.add(damagedKey(at.tenant, at.repo, id));
       }
@@ -1287,6 +1290,9 @@ export class Workspaces {
         throw error;
       }
     };
+    // A call that waited for the lock while another found the journal
+    // changed is refused too.
+    this.#refuseDamaged(at.tenant, at.repo, state.meta.id);
     // The state this call folded before it waited for the graph lock may
     // be behind the model a call before it advanced, through another state
     // object if this one was evicted meanwhile; fold it forward first.
@@ -1299,16 +1305,14 @@ export class Workspaces {
       const built = slot.model.at;
       if (built.seq > target) {
         slot.model = null;
-        throw new WorkspaceError(
-          'invalid_record',
+        throw journalChanged(
           `the journal holds ${target} entries, fewer than the symbol graph was built to`
         );
       }
       const held = await this.#journalRecord(state, built.seq);
       if (held.id !== built.entry) {
         slot.model = null;
-        throw new WorkspaceError(
-          'invalid_record',
+        throw journalChanged(
           `the record stored as journal entry ${built.seq} is not the entry the symbol graph was built to`
         );
       }
@@ -1391,8 +1395,7 @@ export class Workspaces {
       if (model !== null && model.at.seq < target) {
         const next = await this.#journalRecord(state, model.at.seq + 1);
         if (next.previous !== (model.at.seq === 0 ? null : model.at.entry)) {
-          throw new WorkspaceError(
-            'invalid_record',
+          throw journalChanged(
             `journal entry ${model.at.seq + 1} does not follow the entry the symbol graph was built to`
           );
         }
@@ -1445,8 +1448,7 @@ export class Workspaces {
       model.at.entry !== state.head
     ) {
       slot.model = null;
-      throw new WorkspaceError(
-        'invalid_record',
+      throw journalChanged(
         `journal entry ${state.seq} is not the entry this service read before`
       );
     }
@@ -1513,16 +1515,8 @@ export class Workspaces {
         v === 1 &&
         entry.workspace === id &&
         entry.seq === seq &&
-        entry.previous === previous &&
-        Array.isArray(entry.changes) &&
-        entry.changes.every(
-          (c) =>
-            c !== null &&
-            typeof c === 'object' &&
-            typeof c.path === 'string' &&
-            (c.after === null || typeof c.after === 'string') &&
-            (files.get(c.path) ?? null) === c.before
-        ) &&
+        changesFit(entry.changes) &&
+        entry.changes.every((c) => (files.get(c.path) ?? null) === c.before) &&
         hashes(() => entryId({ v, ...body }) === entryHash)
       );
     })();
@@ -1530,6 +1524,13 @@ export class Workspaces {
       throw new WorkspaceError(
         'invalid_record',
         `the record stored as journal entry ${seq} is not that entry`
+      );
+    }
+    // A sound record that does not follow the one read before it: the
+    // journal changed while this process read it.
+    if (entry.previous !== previous) {
+      throw journalChanged(
+        `journal entry ${seq} does not follow the entry read before it`
       );
     }
     return entry;
@@ -2894,6 +2895,9 @@ export class Workspaces {
         try {
           this.#apply(state, entry);
         } catch (error) {
+          if (changedJournal(error)) {
+            this.#damaged.add(damagedKey(tenant, repo, id));
+          }
           // A field of the wrong shape fails while the entry is checked.
           if (error instanceof TypeError) {
             throw new WorkspaceError(
@@ -2922,7 +2926,7 @@ export class Workspaces {
       v !== 1 ||
       entry.workspace !== state.meta.id ||
       entry.seq !== state.seq + 1 ||
-      entry.previous !== state.head ||
+      (entry.previous !== state.head && state.seq === 0) ||
       (batch !== undefined &&
         (entry.kind !== 'write' ||
           !isBatchSequence(batch) ||
@@ -2937,37 +2941,24 @@ export class Workspaces {
         `the record stored as journal entry ${state.seq + 1} is not that entry`
       );
     }
+    // A sound entry that does not follow the entry this process folded
+    // before it: the journal changed after this process read it.
+    if (entry.previous !== state.head) {
+      throw journalChanged(
+        `journal entry ${entry.seq} does not follow the entry this service read before`
+      );
+    }
     // Every change is checked before any is applied, so an entry that does
     // not fit leaves the state as it was: each names a valid workspace path
     // once, with content ids or null, and starts from what the workspace
     // holds there.
-    const content = (value: unknown): boolean =>
-      value === null || typeof value === 'string';
-    const valid = (path: unknown): path is string => {
-      try {
-        exactPath('path', path);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-    const paths = new Set<string>();
-    for (const change of entry.changes as unknown[]) {
-      const c = change as Partial<PathChange> | null;
-      if (
-        c === null ||
-        typeof c !== 'object' ||
-        !valid(c.path) ||
-        !content(c.before) ||
-        !content(c.after) ||
-        paths.has(c.path)
-      ) {
-        throw new WorkspaceError(
-          'invalid_record',
-          `the record stored as journal entry ${entry.seq} is not that entry`
-        );
-      }
-      paths.add(c.path);
+    if (!changesFit(entry.changes)) {
+      throw new WorkspaceError(
+        'invalid_record',
+        `the record stored as journal entry ${entry.seq} is not that entry`
+      );
+    }
+    for (const c of entry.changes) {
       const tracked = state.overlay.get(c.path);
       if (tracked !== undefined && tracked.now !== c.before) {
         throw new WorkspaceError(
@@ -3458,6 +3449,46 @@ function contentOf(
 
 // A journal record whose bytes do not decode.
 const DAMAGED = Symbol('damaged record');
+
+// Errors that show the journal changed after this process read it, as
+// opposed to a record that is damaged: only these have the workspace
+// refused for the rest of the process.
+const CHANGED = new WeakSet<WorkspaceError>();
+function journalChanged(message: string): WorkspaceError {
+  const error = new WorkspaceError('invalid_record', message);
+  CHANGED.add(error);
+  return error;
+}
+function changedJournal(error: unknown): boolean {
+  return error instanceof WorkspaceError && CHANGED.has(error);
+}
+
+// A journal entry's changes as the fold and replay accept them: each names
+// a valid workspace path, once, with content ids or null.
+function changesFit(changes: unknown): changes is PathChange[] {
+  if (!Array.isArray(changes)) return false;
+  const paths = new Set<string>();
+  for (const change of changes as unknown[]) {
+    const c = change as Partial<PathChange> | null;
+    if (
+      c === null ||
+      typeof c !== 'object' ||
+      typeof c.path !== 'string' ||
+      paths.has(c.path) ||
+      !(c.before === null || typeof c.before === 'string') ||
+      !(c.after === null || typeof c.after === 'string')
+    ) {
+      return false;
+    }
+    try {
+      exactPath('path', c.path);
+    } catch {
+      return false;
+    }
+    paths.add(c.path);
+  }
+  return true;
+}
 
 // Whether `check` holds, false when a record field of the wrong shape makes
 // it throw while an id is worked out.

@@ -262,19 +262,42 @@ interface AttributeLine {
 
 /** Parses the root `.gitattributes`; null text means the file is absent. */
 export function repositoryRules(text: string | null): RepositoryRules {
-  const lines: AttributeLine[] = [];
-  for (const raw of (text ?? '').split(/\r?\n/)) {
-    const line = raw.trim();
+  // Lines as Git's attr.c parses them: blanks are space, tab, CR and LF; a
+  // line of 2048 bytes or more, or with an attribute token Git does not
+  // accept, is ignored whole; `[attr]name …` defines a macro; a negative
+  // pattern is ignored.
+  const parsed: { pattern: string; attributes: string[] }[] = [];
+  const macros = new Map<string, string[]>();
+  const encoder = new TextEncoder();
+  for (const raw of (text ?? '').split('\n')) {
+    if (encoder.encode(raw).length >= 2048) continue;
+    const line = raw.replace(BLANK_START, '');
     if (line === '' || line.startsWith('#')) continue;
-    const parsed = splitPattern(line);
-    if (parsed === null) continue;
-    const { pattern, attributes } = parsed;
-    // `[attr]name …` defines a macro, not a pattern, and Git ignores
-    // negative patterns in attributes files.
-    if (pattern.startsWith('[attr]') || pattern.startsWith('!')) continue;
+    const split = splitPattern(line);
+    if (split === null) continue;
+    const { pattern, attributes } = split;
+    if (!attributes.every(validAttribute)) continue;
+    if (pattern.length > MACRO.length && pattern.startsWith(MACRO)) {
+      const name = pattern.slice(MACRO.length);
+      if (validName(name)) macros.set(name, attributes);
+      continue;
+    }
+    if (pattern.startsWith('!')) continue;
+    parsed.push({ pattern, attributes });
+  }
+  // A macro set on a line stands for its attributes in its place, so the
+  // tokens after it still win over what it sets, as in Git.
+  const expand = (tokens: string[], seen: Set<string>): string[] =>
+    tokens.flatMap((token) => {
+      const macro = macros.get(token);
+      if (macro === undefined || seen.has(token)) return [token];
+      return [token, ...expand(macro, new Set([...seen, token]))];
+    });
+  const lines: AttributeLine[] = [];
+  for (const { pattern, attributes } of parsed) {
     let generated: AttributeState;
     let analyze: AttributeState;
-    for (const attribute of attributes) {
+    for (const attribute of expand(attributes, new Set())) {
       const g = attributeValue(attribute, 'linguist-generated');
       if (g !== undefined) generated = g;
       const a = attributeValue(attribute, 'thaddeus-analyze');
@@ -302,6 +325,27 @@ export function repositoryRules(text: string | null): RepositoryRules {
   };
 }
 
+const MACRO = '[attr]';
+const BLANK = /[ \t\r\n]+/;
+const BLANK_START = /^[ \t\r\n]+/;
+const BLANK_EDGES = /^[ \t\r\n]+|[ \t\r\n]+$/g;
+
+// An attribute name as Git's attr_name_valid accepts it, without the
+// reserved `builtin_` prefix.
+function validName(name: string): boolean {
+  return (
+    /^[A-Za-z0-9_.][A-Za-z0-9_.-]*$/.test(name) && !name.startsWith('builtin_')
+  );
+}
+
+// `attr`, `-attr`, `!attr` or `attr=value`, with a valid name.
+function validAttribute(token: string): boolean {
+  const body =
+    token.startsWith('-') || token.startsWith('!') ? token.slice(1) : token;
+  const equals = body.indexOf('=');
+  return validName(equals === -1 ? body : body.slice(0, equals));
+}
+
 // `attr`, `-attr`, `!attr`, `attr=value`. A value other than `false` sets it.
 function attributeValue(attribute: string, name: string): AttributeState {
   if (attribute === name) return true;
@@ -322,14 +366,14 @@ function splitPattern(
   if (line.startsWith('"')) {
     const quoted = unquote(line);
     if (quoted !== null) {
-      const rest = line.slice(quoted.end).trim();
+      const rest = line.slice(quoted.end).replace(BLANK_EDGES, '');
       return {
         pattern: quoted.text,
-        attributes: rest === '' ? [] : rest.split(/\s+/),
+        attributes: rest === '' ? [] : rest.split(BLANK),
       };
     }
   }
-  const [pattern, ...attributes] = line.split(/\s+/);
+  const [pattern, ...attributes] = line.replace(BLANK_EDGES, '').split(BLANK);
   return pattern === undefined ? null : { pattern, attributes };
 }
 
@@ -591,7 +635,12 @@ const MARKER_BYTES = 2048;
 
 /** True when the start of a file carries a generated marker. */
 export function hasGeneratedMarker(text: string): boolean {
-  const head = text.slice(0, MARKER_BYTES);
+  // The first 2 KiB of the file's bytes, not of its UTF-16 code units.
+  const start = new TextEncoder().encode(text.slice(0, MARKER_BYTES));
+  const head =
+    start.length <= MARKER_BYTES
+      ? text.slice(0, MARKER_BYTES)
+      : new TextDecoder().decode(start.subarray(0, MARKER_BYTES));
   return (
     /@generated\b/.test(head) ||
     /^\s*(?:\/\/|\/\*|\*|#)?\s*Code generated .* DO NOT EDIT\.\s*(?:\*\/)?\s*$/m.test(

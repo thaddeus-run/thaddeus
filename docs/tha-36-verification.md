@@ -75,7 +75,10 @@ service reads it.
   head): `invalid_record`, then every call refused in that process, after an
   eviction of its state and once the original was back too.
 - With a write paused after it folded a swapped entry 2 and the graph then
-  seeing the change, the write was refused when it resumed.
+  seeing the change, the write was refused when it resumed. A write paused
+  inside the store's append completed when it resumed, as the design note says.
+- Content the store could not give was `invalid_record` once; the same process
+  answered `ready`, wrote, and listed workspaces once the content was back.
 - A rewritten actor in the only entry was not detectable: the graph answered
   `ready` on it until the original came back, as the design note says.
 - With five entries swapped for another consistent history and one entry per
@@ -145,7 +148,7 @@ server bundle was 61 MB, against 82 MB for a local build.
 ## Review
 
 Codex `gpt-6.3-astra` at high reasoning effort reviewed the change. Two attempts
-stopped on its provider's cybersecurity filter before reviewing. Five rounds
+stopped on its provider's cybersecurity filter before reviewing. Six rounds
 completed. The first found a blocker (ids that depended on the parse cache) and
 ten other confirmed problems; the second found two blockers (a held merged id
 lost after another save, calls left stale through global declarations) and six
@@ -189,21 +192,43 @@ follows, and the design note says so.
 The fifth round found that failing closed relied on the folded state staying
 cached: an eviction let the replacement history through, and a write after the
 refusal appended to it. The process now refuses the workspace for its lifetime
-once the graph sees its journal change, writes in flight included. The round
-also found a regression of the fourth round's CommonJS fix (a script that only
-reads `module.exports` counted as a module, leaving its callers stale), JSX
-pragmas on one line read differently from the compiler, ids handed back by a
-later move or a container rename, a held partner taking an export moved onto its
-old file, births that lost their place in swaps, replaced containers and
-repeated names, a numeric path that reached the file walker, and members of a
-CommonJS class export left undeclared. Each is fixed, with a test that failed on
-the previous commit or a reviewer probe that now passes. Its minor points
+once it sees the journal change, writes that have not yet asked the store to
+append included. The round also found a regression of the fourth round's
+CommonJS fix (a script that only reads `module.exports` counted as a module,
+leaving its callers stale), JSX pragmas on one line read differently from the
+compiler, ids handed back by a later move or a container rename, a held partner
+taking an export moved onto its old file, births that lost their place in swaps,
+replaced containers and repeated names, a numeric path that reached the file
+walker, and members of a CommonJS class export left undeclared. Each reported
+case is fixed, with a test that failed on the previous commit or a reviewer
+probe that now passes; the sixth round found related cases. Its minor points
 (`.gitattributes` patterns that still differed from Git, now a port of Git's
 `wildmatch` that agreed with `git check-attr` on 31 paths; generated flags of
 excluded files over the bounds; the import-ambiguity wording) are fixed too. Two
 points are documented instead of changed: answers while `behind` can come from
 another consistent history until the graph reaches the head, and the byte bound
 counts only files the model reads.
+
+The sixth round sorted its findings by where they bite: ordinary use, declared
+changes that no producer records yet (THA-145), and a store that rewrites
+history. In ordinary use it found CommonJS detection still differing from the
+compiler (an export of `void 0` and prototype assignments are no CommonJS signs
+to the binder, and calls into such scripts went stale), `new A()` of a class
+assigned to an export recording no reference, a JSX pragma argument ending in
+`*/` read differently, the generated marker window counted in UTF-16 units, and
+`.gitattributes` lines Git parses differently (a no-break space in a name,
+macros, a line with an invalid token). All are fixed with tests that failed
+before; 416 patterns against 1,317 paths in its Git comparison, and macros and
+invalid tokens in mine, agreed with `git check-attr`. For a store that rewrites
+history, it found the lifetime refusal missing a chain conflict found during the
+fold, set off by content the store could not give, and skipped by a graph call
+already waiting for the lock; replay also accepted records the fold rejects. The
+refusal now follows only evidence that the journal changed, during the fold or
+the replay, a waiting call checks it, and replay and fold share their checks. An
+append already with the store when the change is seen still completes, which the
+design note now says. For declared changes it found more combinations of several
+steps in one entry that hand ids to the wrong symbols; the design note lists
+them for THA-145 instead of claiming them.
 
 Review bots on the pull request found more in the same code, which this change
 also fixes with tests: `.gitattributes` patterns matched directories

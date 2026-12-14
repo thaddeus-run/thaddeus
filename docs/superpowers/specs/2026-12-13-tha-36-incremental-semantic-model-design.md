@@ -43,16 +43,16 @@ references (ES next and the DOM); a host may pass another set. They ship inside
 the pinned `typescript` package, and the adapter hashes their text into its
 version string, together with the file the program starts from:
 `typescript@5.9.2+thaddeus.1+lib.9dd8fde84498` for the default set,
-`…+lib.42711ebc99c8` for ThadHub's ES5 set. Nothing is installed:
-`node_modules`, `@types/*`, `tsconfig.json` and `package.json` are not read. An
-import of a package therefore does not resolve. When the imported name matches
-an exported declaration in the workspace, the graph reports an
-`unresolved-import` ambiguity at the import, with those declarations as
-candidates. That is the honest answer in a monorepo whose packages import each
-other by name: the analyzer cannot tell `@acme/store`'s `Box` from the
-workspace's `Box`. Reading a revision's own `tsconfig.json` paths and workspace
-`package.json` files would resolve most of them. It is the next step, and it
-stays a function of the revision.
+`…+lib.42711ebc99c8` for ThadHub's ES5 set. Nothing is installed, and
+`tsconfig.json` and `package.json` are not read. An import of a package resolves
+only to files the revision itself holds, such as a checked-in `node_modules`;
+otherwise it does not resolve. When the imported name matches an exported
+declaration in the workspace, the graph reports an `unresolved-import` ambiguity
+at the import, with those declarations as candidates. That is the honest answer
+in a monorepo whose packages import each other by name: the analyzer cannot tell
+`@acme/store`'s `Box` from the workspace's `Box`. Reading a revision's own
+`tsconfig.json` paths and workspace `package.json` files would resolve most of
+them. It is the next step, and it stays a function of the revision.
 
 **Sharing between workspaces.** Parsed files are cached by tenant, path and
 content id, so workspaces on one base parse each base file once per process.
@@ -241,9 +241,10 @@ HTTP or MCP yet; THA-42 and THA-148 own the query API.
   graph is built from every file, so a partial reader would see references from
   files it cannot read. Anyone else gets `scope_denied` with the count of files
   it cannot read.
-- Each call applies at most `graphEntries` journal entries (256 by default) and
-  answers `behind` when more remain, so a long journal never makes one call
-  unbounded.
+- Each call applies at most `graphEntries` journal entries to the model (256 by
+  default) and answers `behind` when more remain, so a long journal never makes
+  one call's analysis unbounded. The workspace's journal fold, which every call
+  of the service shares, still reads to the head.
 - Each entry is read from the backend and checked: it decodes, its id hashes its
   fields, it follows the entry before it, and every change starts from what the
   model holds. A damaged entry is `invalid_record`, never a graph. A backend or
@@ -253,19 +254,25 @@ HTTP or MCP yet; THA-42 and THA-148 own the query API.
   one the model was opened with, and a file outside the caller's reach is
   refused without naming it. A graph that describes an earlier entry is answered
   only if the caller can read every file of that entry.
-- The journal is append-only. If the entry a model was built to has changed in
-  the store, an entry does not follow the one the model was built to, or the
-  store holds another entry at a sequence this process read before, the answer
-  is `invalid_record`, and this process refuses every call to the workspace,
-  writes included and a write already under way, until it restarts and reads the
-  store afresh. It cannot tell which of two histories is genuine, and what it
-  folded may already have left its cache.
-- The journal fold checks each entry before applying any of it: records that do
-  not decode, decode to no record, name a path that is not a valid workspace
-  path or name one twice, or hold content ids of the wrong type are
-  `invalid_record` wherever the journal is read, and leave the folded state as
-  it was, so a process reads the journal on once the record is back. A backend
-  that fails, whatever it throws, is the caller's error.
+- The journal is append-only. When this process sees it change after reading it
+  (the entry a model was built to changed in the store, the journal got shorter,
+  or an entry does not follow the one this process read or replayed before it,
+  during the fold or the replay), the answer is `invalid_record`, and the
+  process refuses every call to the workspace, graph reads and writes alike,
+  until it restarts and reads the store afresh. It cannot tell which of two
+  histories is genuine, and what it folded may already have left its cache. A
+  write that has not yet asked the store to append is refused too; one whose
+  append is already with the store completes, since nothing can recall it. A
+  damaged record, or content the store cannot give, is `invalid_record` without
+  that refusal: the graph is dropped and a later call reads again.
+- The journal fold and the graph's replay check each entry the same way before
+  using any of it: records that do not decode, decode to no record, name a path
+  that is not a valid workspace path or name one twice, or hold content ids of
+  the wrong type are `invalid_record`, and the fold leaves its state as it was,
+  so a process reads the journal on once the record is back. The fold checks a
+  change's `before` against what earlier entries of the workspace changed; the
+  replay also against the base. A backend that fails, whatever it throws, is the
+  caller's error.
 - While the graph is `behind`, each replayed entry is checked against the one
   before it, and against the folded journal only once the graph reaches the
   head. A store that serves another consistent history between the fold and the
@@ -318,7 +325,14 @@ bundle was 61 MB against 82 MB for a local build.
   or `move` yet, so on the real path a symbol keeps its id only while its
   locator survives, and a rename by hand ends one identity and starts another.
   The model already takes declared changes, and its tests apply them, mixed with
-  file edits, in one entry. THA-145 records them in the journal.
+  file edits, in one entry. THA-145 records them in the journal and decides
+  which combinations it produces. Combinations the model is known to get wrong
+  today, all of several declared steps in one entry: a container renamed over a
+  deleted one whose nested containers have members of their own; a class
+  expression held in a variable that is renamed (its members end); two newborn
+  members in two classes that are then swapped; a newborn member moved to
+  another container that is then renamed; and an existing declaration renamed
+  onto a locator a held, merged declaration shares.
 - No query API or subscriptions (THA-42, THA-148), no semantic diff (THA-37), no
   symbol-scoped authority (THA-115).
 - No identity across landings (THA-12, THA-155), and no analyzer migration that
