@@ -288,6 +288,7 @@ export function poke(box: Box, key: 'open' | 'close', loose: any) {
   box[key]();
   loose.open();
 }
+export { Box as Crate };
 `,
       'src/dynamic.js': `const name = 'x';
 const mod = require(name);
@@ -297,7 +298,7 @@ function poke() {}
 function twice() {}
 function twice() {}
 `,
-      'src/pkg.ts': `import { Box } from '@acme/box';\nexport const made = new Box();\n`,
+      'src/pkg.ts': `import { Box, Crate } from '@acme/box';\nexport const made = new Box();\nexport const other = new Crate();\n`,
       'src/twice.ts':
         'let x = 1;\nvar x = 2;\nif (x) { var y = x; }\nfor (var i = 0; i < 1; i++) {}\n',
       'src/loose.ts': `import { Box } from './box';
@@ -388,10 +389,16 @@ export function use(any: any, box: Box) {
       'with',
     ]);
     // An import the revision cannot resolve is reported once, where it binds.
+    // ... also under a name it is exported as.
     expect(reasons('src/pkg.ts')).toEqual([
       [
         'unresolved-import',
         'Box',
+        [ids(model, 'src/box.ts')['src/box.ts#Box']],
+      ],
+      [
+        'unresolved-import',
+        'Crate',
         [ids(model, 'src/box.ts')['src/box.ts#Box']],
       ],
     ]);

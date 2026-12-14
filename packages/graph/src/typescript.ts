@@ -234,6 +234,9 @@ interface Parsed {
   readonly offsets: ByteOffsets;
   readonly diagnostics: readonly Diagnostic[];
   readonly drafts: readonly Draft[];
+  // The other names a local declaration is exported under (`export { a as
+  // b }`, `export default a`).
+  readonly aliases: ReadonlyMap<string, readonly string[]>;
   readonly imports: readonly ImportDraft[];
   // Declares into the global scope: a script with top-level declarations,
   // `declare global`, an ambient module or a module augmentation.
@@ -750,7 +753,7 @@ function parse(input: SourceInput): Parsed {
         message: ts.flattenDiagnosticMessageText(d.messageText, ' '),
       };
     });
-  const { drafts, global } = declarationsOf(source, input.path, span);
+  const { drafts, global, aliases } = declarationsOf(source, input.path, span);
   return {
     path: input.path,
     contentId: input.contentId,
@@ -758,6 +761,7 @@ function parse(input: SourceInput): Parsed {
     offsets,
     diagnostics,
     drafts,
+    aliases,
     imports: importsOf(source, span),
     global,
     marker: hasGeneratedMarker(text),
@@ -816,12 +820,25 @@ function declarationsOf(
   source: ts.SourceFile,
   path: string,
   span: (start: number, end: number) => Span
-): { drafts: Draft[]; global: boolean } {
+): {
+  drafts: Draft[];
+  global: boolean;
+  aliases: ReadonlyMap<string, readonly string[]>;
+} {
   const drafts: Draft[] = [];
   const isModule = ts.isExternalModule(source) || isCommonJs(source);
   let global = false;
-  // Names exported by `export { a }` without a module specifier.
+  // Names exported by `export { a }` without a module specifier, and the
+  // other names a local declaration is exported under: `b` for
+  // `export { a as b }`, `default` for `export default a`.
   const exportedNames = new Set<string>();
+  const aliases = new Map<string, string[]>();
+  const alias = (local: string, name: string): void => {
+    if (local === name) return;
+    const list = aliases.get(local) ?? [];
+    list.push(name);
+    aliases.set(local, list);
+  };
   for (const statement of source.statements) {
     if (
       ts.isExportDeclaration(statement) &&
@@ -830,8 +847,17 @@ function declarationsOf(
       ts.isNamedExports(statement.exportClause)
     ) {
       for (const element of statement.exportClause.elements) {
-        exportedNames.add((element.propertyName ?? element.name).text);
+        const local = (element.propertyName ?? element.name).text;
+        exportedNames.add(local);
+        alias(local, element.name.text);
       }
+    }
+    if (
+      ts.isExportAssignment(statement) &&
+      statement.isExportEquals !== true &&
+      ts.isIdentifier(statement.expression)
+    ) {
+      alias(statement.expression.text, 'default');
     }
   }
   const add = (
@@ -1165,7 +1191,7 @@ function declarationsOf(
   ) {
     global = true;
   }
-  return { drafts, global };
+  return { drafts, global, aliases };
 }
 
 // True for an object or array literal that is the target of a
@@ -2242,9 +2268,20 @@ function assemble(
         members.set(locator.name, set);
       }
       if (draft.exported && locator.container.length === 0) {
-        const set = exportsByName.get(locator.name) ?? new Set<string>();
-        set.add(group);
-        exportsByName.set(locator.name, set);
+        // Under every name an import can ask for it by: its own, its
+        // aliases, and `default` for a named default export.
+        const names = [
+          locator.name,
+          ...(file.aliases.get(locator.name) ?? []),
+          ...(hasModifier(draft.node, ts.SyntaxKind.DefaultKeyword)
+            ? ['default']
+            : []),
+        ];
+        for (const name of names) {
+          const set = exportsByName.get(name) ?? new Set<string>();
+          set.add(group);
+          exportsByName.set(name, set);
+        }
       }
       return {
         locator,
