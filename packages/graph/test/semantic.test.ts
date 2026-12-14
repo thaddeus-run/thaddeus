@@ -118,7 +118,7 @@ const PLAIN = `exports.rotate = function () { return 1; };
 const auth = require('./legacy');
 auth.rotate();
 exports.rotate = () => auth.rotate();
-exports.Box = class { open() {} };
+exports.Box = class Inner { open() {} };
 new auth.Box().open();
 `;
 
@@ -269,8 +269,18 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
       // `[z-a]` matches `z`; a class Git does not know matches nothing; a
       // macro sets what it stands for; a line with a token that is no
       // attribute, such as a trailing comment, is ignored whole.
+      // A byte order mark opens the file; a macro unset on a later line sets
+      // nothing it stands for.
       '.gitattributes':
-        'gen/** linguist-generated\nfixtures/** -thaddeus-analyze\nsrc -thaddeus-analyze\n[z-a].ts -thaddeus-analyze\n[[:__proto__:]].ts -thaddeus-analyze\n[attr]made linguist-generated\nsrc/macro.ts made\nsrc/late.ts linguist-generated # not an attribute\nsrc/nb\u00a0sp.ts -thaddeus-analyze\n',
+        '\ufeffgen/** linguist-generated\nfixtures/** -thaddeus-analyze\nsrc -thaddeus-analyze\n[z-a].ts -thaddeus-analyze\n[[:__proto__:]].ts -thaddeus-analyze\n[attr]made linguist-generated\nsrc/macro.ts made\nsrc/unmade.ts made\nsrc/unmade.ts -made\nsrc/late.ts linguist-generated # not an attribute\nsrc/nb\u00a0sp.ts -thaddeus-analyze\n',
+      'z.ts': 'export const z = 1;\n',
+      'src/unmade.ts': 'export const unmade = 1;\n',
+      // A declaration exported only by `export default` is a candidate for a
+      // default import a package would answer.
+      'src/dflt.ts': 'class Kept {}\nexport default Kept;\n',
+      // A local `exports` in a module is an ordinary binding, not CommonJS.
+      'src/localexports.ts':
+        'export class Holder { value = 0; }\nconst exports = new Holder();\nexports.value = 1;\n',
       // Git splits a line on spaces and tabs only, not a no-break space.
       'src/nb\u00a0sp.ts': 'this is ( not code\n',
       // The compiler takes `./x*/` as the import source, `*/` included.
@@ -298,7 +308,7 @@ function poke() {}
 function twice() {}
 function twice() {}
 `,
-      'src/pkg.ts': `import { Box, Crate } from '@acme/box';\nexport const made = new Box();\nexport const other = new Crate();\n`,
+      'src/pkg.ts': `import { Box, Crate } from '@acme/box';\nimport Fallback from '@acme/fallback';\nexport const made = new Box();\nexport const other = new Crate();\nexport const third = new Fallback();\n`,
       'src/twice.ts':
         'let x = 1;\nvar x = 2;\nif (x) { var y = x; }\nfor (var i = 0; i < 1; i++) {}\n',
       'src/loose.ts': `import { Box } from './box';
@@ -344,6 +354,7 @@ export function use(any: any, box: Box) {
     expect(coverage.excluded).toEqual([
       'fixtures/broken.ts',
       'src/nb\u00a0sp.ts',
+      'z.ts',
     ]);
     expect(
       model.structure.files
@@ -401,6 +412,16 @@ export function use(any: any, box: Box) {
         'Crate',
         [ids(model, 'src/box.ts')['src/box.ts#Box']],
       ],
+      [
+        'unresolved-import',
+        'default',
+        [ids(model, 'src/dflt.ts')['src/dflt.ts#Kept']],
+      ],
+    ]);
+    expect(Object.keys(ids(model, 'src/localexports.ts')).sort()).toEqual([
+      'src/localexports.ts#Holder',
+      'src/localexports.ts#Holder.value',
+      'src/localexports.ts#exports',
     ]);
     // `any['open']` may be Box.open; `const { close } = box` and
     // `({ close: shut } = box)` and `const { ['close']: also } = box` name
@@ -570,6 +591,11 @@ export function use(any: any, box: Box) {
       },
       'a script whose only export is void 0': {
         'g.js': '/** @type {import("./a").A} */\nvar a;\nexports.x = void 0;',
+        'c.js': 'export function call() { a.foo(); }',
+      },
+      'a script that assigns an exported prototype from an or-expression': {
+        'g.js':
+          '/** @type {import("./a").A} */\nvar a;\nexports.B.prototype = exports.B.prototype || {};',
         'c.js': 'export function call() { a.foo(); }',
       },
       'a script that assigns to an exported prototype': {

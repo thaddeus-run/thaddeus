@@ -148,7 +148,7 @@ server bundle was 61 MB, against 82 MB for a local build.
 ## Review
 
 Codex `gpt-6.3-astra` at high reasoning effort reviewed the change. Two attempts
-stopped on its provider's cybersecurity filter before reviewing. Six rounds
+stopped on its provider's cybersecurity filter before reviewing. Seven rounds
 completed. The first found a blocker (ids that depended on the parse cache) and
 ten other confirmed problems; the second found two blockers (a held merged id
 lost after another save, calls left stale through global declarations) and six
@@ -229,6 +229,32 @@ append already with the store when the change is seen still completes, which the
 design note now says. For declared changes it found more combinations of several
 steps in one entry that hand ids to the wrong symbols; the design note lists
 them for THA-145 instead of claiming them.
+
+The seventh round found no false refusal on healthy storage: two services over
+one backend, two identities, concurrent writes and graph calls, retries, batches
+and a restart all reached `ready`. In ordinary use it found a prototype assigned
+from `X.prototype || {}` still read differently from the binder (stale callers
+again), a macro cancelled on a later `.gitattributes` line still excluding
+files, `export default A` after the declaration missing from import candidates,
+and a named class expression in a CommonJS export recording a reference at its
+own name. The review bots added exponential macro expansion and CommonJS
+declarations made for a module's local `exports`. All are fixed with tests that
+failed before; `.gitattributes` now evaluates attributes in Git's order, and the
+reviewer's comparison probes, macros, cancellation, a byte order mark, overlong
+lines and a NUL byte included, agreed with `git check-attr`. For a store that
+rewrites history it found a missing entry not counted as a change, and the
+refusal depending on the replay width; the replay now treats any entry the fold
+accepted that no longer reads the same as a changed journal, checked before
+anything else, and probes with one and with 32 entries per call agree. Batch
+sequences are not checked again on replay, which the design note says. One more
+declared-change case, a file that does not analyze moved over another, joined
+the design note's list for THA-145.
+
+While this round ran, the full `tenant-trusted.test.ts` twice lost its local
+Worker partway through (`write EPIPE`). A bisect of the commits found no commit
+that failed on its own, and the same head passed 11 of 11 once nothing else ran
+on the host: both failures ran beside the reviewer's probes, which load the
+compiler many times over on a 4-vCPU, 7.6 GiB machine.
 
 Review bots on the pull request found more in the same code, which this change
 also fixes with tests: `.gitattributes` patterns matched directories

@@ -151,11 +151,12 @@ Every answer says how complete it is:
 - `unanalyzed`: a supported file with a syntax diagnostic, bytes that are not
   UTF-8, or more than the per-file bound, with its diagnostics as byte ranges;
 - `excluded`: paths the root `.gitattributes` marks `-thaddeus-analyze`. Its
-  patterns match as Git matches them, through a port of Git's `wildmatch`:
-  `dir/**` covers a directory's files, `dir` matches only a file of that name,
-  `dir/` matches no file, a pattern without a slash matches file names, and
-  quoted patterns, bracket ranges and classes such as `[[:digit:]]` work as in
-  Git;
+  patterns go through a port of Git's `wildmatch`, and its lines are read as
+  Git's `attr.c` reads them, macros evaluated in Git's order: `dir/**` covers a
+  directory's files, `dir` matches only a file of that name, `dir/` matches no
+  file, a pattern without a slash matches file names, and quoted patterns,
+  bracket ranges, classes such as `[[:digit:]]`, macros and their cancellation
+  work as in Git on every case compared with `git check-attr`;
 - `generated`: paths `.gitattributes` marks `linguist-generated`, and files
   whose first 2 KiB carry `@generated` or Go's `Code generated … DO NOT EDIT.`.
   They are analyzed, so references from them count;
@@ -265,19 +266,26 @@ HTTP or MCP yet; THA-42 and THA-148 own the query API.
   append is already with the store completes, since nothing can recall it. A
   damaged record, or content the store cannot give, is `invalid_record` without
   that refusal: the graph is dropped and a later call reads again.
-- The journal fold and the graph's replay check each entry the same way before
-  using any of it: records that do not decode, decode to no record, name a path
-  that is not a valid workspace path or name one twice, or hold content ids of
-  the wrong type are `invalid_record`, and the fold leaves its state as it was,
-  so a process reads the journal on once the record is back. The fold checks a
-  change's `before` against what earlier entries of the workspace changed; the
-  replay also against the base. A backend that fails, whatever it throws, is the
-  caller's error.
+- The fold checks each entry before applying any of it: records that do not
+  decode, decode to no record, name a path that is not a valid workspace path or
+  name one twice, or hold content ids of the wrong type are `invalid_record`,
+  and the fold leaves its state as it was, so a process reads the journal on
+  once the record is back. It checks a change's `before` against what earlier
+  entries of the workspace changed.
+- The replay reads again entries the fold accepted. One that is gone, does not
+  decode, is no longer a sound entry of its place, or no longer follows the
+  entry replayed before it shows the journal changed, and the workspace is
+  refused as above; this is checked first, so the replay width never decides it.
+  A change that does not start from what the model holds, the base included,
+  which the fold cannot see, is `invalid_record` without the refusal. A backend
+  that fails, whatever it throws, is the caller's error.
 - While the graph is `behind`, each replayed entry is checked against the one
   before it, and against the folded journal only once the graph reaches the
   head. A store that serves another consistent history between the fold and the
   replay can therefore show in `behind` answers, one per call, until the graph
-  reaches the head; there it is refused as above, before it is `ready`.
+  reaches the head; there it is refused as above, before it is `ready`. The
+  replay does not check batch sequences again, so such a history passes that
+  check while `behind` too.
 - A base over the model's bounds answers `unavailable` with the bound. A
   workspace that goes over them later answers `unavailable` at the head, with
   every file unanalyzed and every id held. An analyzer that throws leaves the
@@ -326,13 +334,15 @@ bundle was 61 MB against 82 MB for a local build.
   locator survives, and a rename by hand ends one identity and starts another.
   The model already takes declared changes, and its tests apply them, mixed with
   file edits, in one entry. THA-145 records them in the journal and decides
-  which combinations it produces. Combinations the model is known to get wrong
-  today, all of several declared steps in one entry: a container renamed over a
-  deleted one whose nested containers have members of their own; a class
-  expression held in a variable that is renamed (its members end); two newborn
-  members in two classes that are then swapped; a newborn member moved to
-  another container that is then renamed; and an existing declaration renamed
-  onto a locator a held, merged declaration shares.
+  which combinations it produces. Declared changes the model is known to get
+  wrong today: renaming a variable that holds a class expression (its members
+  end); and, among several declared steps in one entry, a container renamed over
+  a deleted one whose nested containers have members of their own, two newborn
+  members in two classes that are then swapped, a newborn member moved to
+  another container that is then renamed, an existing declaration renamed onto a
+  locator a held, merged declaration shares, and a file that does not analyze
+  moved over another, which keeps the declarations held for the file it
+  replaced.
 - No query API or subscriptions (THA-42, THA-148), no semantic diff (THA-37), no
   symbol-scoped authority (THA-115).
 - No identity across landings (THA-12, THA-155), and no analyzer migration that

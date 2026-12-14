@@ -577,6 +577,30 @@ describe('THA-36 workspace symbol graph', () => {
       await contentless.workspaces.graph(contentlessRead, workspace)
     ).toMatchObject({ state: 'ready' });
 
+    // A journal entry this process read that the store no longer holds is a
+    // changed journal: the workspace is refused, a write included, also once
+    // the store holds it again.
+    let gone = '';
+    const shrunk = await reopen({
+      analyzer,
+      backend: interceptBackend(s.backend, {
+        get: async (k, next) => (k === gone ? undefined : next()),
+      }),
+    });
+    const shrunkRead = await reader(shrunk, alice);
+    const built = await shrunk.workspaces.graph(shrunkRead, workspace);
+    expect(built).toMatchObject({ state: 'ready' });
+    gone = journalKey('acme', 'web', workspace, built.head.seq);
+    await refused(
+      shrunk.workspaces.graph(shrunkRead, workspace, { path: 'src/auth.ts' }),
+      'invalid_record'
+    );
+    gone = '';
+    await refused(
+      shrunk.workspaces.graph(shrunkRead, workspace),
+      'invalid_record'
+    );
+
     // A call that folded the journal, then waited while its state was
     // evicted and another state advanced the graph, folds again before it
     // compares: no damage is reported and the graph is kept.

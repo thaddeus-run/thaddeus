@@ -250,26 +250,21 @@ export interface RepositoryRules {
 
 export const RULES_PATH = '.gitattributes';
 
-// One attribute on one line: set (true), unset (false), reset to
-// unspecified (null), or not mentioned (undefined).
-type AttributeState = boolean | null | undefined;
-
-interface AttributeLine {
-  readonly match: (path: string) => boolean;
-  readonly generated: AttributeState;
-  readonly analyze: AttributeState;
-}
-
 /** Parses the root `.gitattributes`; null text means the file is absent. */
 export function repositoryRules(text: string | null): RepositoryRules {
-  // Lines as Git's attr.c parses them: blanks are space, tab, CR and LF; a
-  // line of 2048 bytes or more, or with an attribute token Git does not
-  // accept, is ignored whole; `[attr]name …` defines a macro; a negative
-  // pattern is ignored.
-  const parsed: { pattern: string; attributes: string[] }[] = [];
+  // Lines as Git's attr.c parses them: a UTF-8 byte order mark is skipped;
+  // blanks are space, tab, CR and LF; a line of 2048 bytes or more, or with
+  // an attribute token Git does not accept, is ignored whole; `[attr]name …`
+  // defines a macro; a negative pattern is ignored.
+  const lines: { match: (path: string) => boolean; tokens: string[] }[] = [];
   const macros = new Map<string, string[]>();
   const encoder = new TextEncoder();
-  for (const raw of (text ?? '').split('\n')) {
+  const body = (text ?? '').replace(/^\uFEFF/, '');
+  for (const whole of body.split('\n')) {
+    // Git reads a line as a C string: it ends at a NUL byte, and its length
+    // is measured to there.
+    const nul = whole.indexOf('\0');
+    const raw = nul === -1 ? whole : whole.slice(0, nul);
     if (encoder.encode(raw).length >= 2048) continue;
     const line = raw.replace(BLANK_START, '');
     if (line === '' || line.startsWith('#')) continue;
@@ -283,46 +278,56 @@ export function repositoryRules(text: string | null): RepositoryRules {
       continue;
     }
     if (pattern.startsWith('!')) continue;
-    parsed.push({ pattern, attributes });
+    lines.push({ match: attributePattern(pattern), tokens: attributes });
   }
-  // A macro set on a line stands for its attributes in its place, so the
-  // tokens after it still win over what it sets, as in Git.
-  const expand = (tokens: string[], seen: Set<string>): string[] =>
-    tokens.flatMap((token) => {
-      const macro = macros.get(token);
-      if (macro === undefined || seen.has(token)) return [token];
-      return [token, ...expand(macro, new Set([...seen, token]))];
-    });
-  const lines: AttributeLine[] = [];
-  for (const { pattern, attributes } of parsed) {
-    let generated: AttributeState;
-    let analyze: AttributeState;
-    for (const attribute of expand(attributes, new Set())) {
-      const g = attributeValue(attribute, 'linguist-generated');
-      if (g !== undefined) generated = g;
-      const a = attributeValue(attribute, 'thaddeus-analyze');
-      if (a !== undefined) analyze = a;
+  // A path's attributes as Git's fill works them out: the matching lines,
+  // last first; on each line its tokens, last first; an attribute keeps the
+  // first value it is given, and a macro given `set` fills in what it stands
+  // for the same way. Each attribute is set once, so expansion is bounded.
+  const evaluate = (path: string): Map<string, AttributeValue> => {
+    const state = new Map<string, AttributeValue>();
+    const fill = (tokens: readonly string[]): void => {
+      for (let i = tokens.length - 1; i >= 0; i -= 1) {
+        const { name, value } = parseToken(tokens[i]);
+        if (state.has(name)) continue;
+        state.set(name, value);
+        const macro = macros.get(name);
+        if (value === true && macro !== undefined) fill(macro);
+      }
+    };
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i];
+      if (line.match(path)) fill(line.tokens);
     }
-    if (generated === undefined && analyze === undefined) continue;
-    lines.push({ match: attributePattern(pattern), generated, analyze });
-  }
-  // The state the last matching line that mentions the attribute gives.
-  const last = (
-    path: string,
-    pick: (line: AttributeLine) => AttributeState
-  ): AttributeState => {
-    let found: AttributeState;
-    for (const line of lines) {
-      const value = pick(line);
-      if (value !== undefined && line.match(path)) found = value;
-    }
-    return found;
+    return state;
   };
   return {
     source: text,
-    generated: (path) => last(path, (l) => l.generated) === true,
-    excluded: (path) => last(path, (l) => l.analyze) === false,
+    generated: (path) => {
+      const value = evaluate(path).get('linguist-generated');
+      return value === true || (typeof value === 'string' && value !== 'false');
+    },
+    excluded: (path) => {
+      const value = evaluate(path).get('thaddeus-analyze');
+      return value === false || value === 'false';
+    },
   };
+}
+
+// An attribute's state on a path: set, unset, a value, or unspecified
+// (null, as `!attr` leaves it).
+type AttributeValue = boolean | string | null;
+
+// `attr` sets, `-attr` unsets and `!attr` unspecifies (any `=value` after
+// either is ignored, as in Git), `attr=value` gives a value.
+function parseToken(token: string): { name: string; value: AttributeValue } {
+  const prefix = token[0];
+  const rest = prefix === '-' || prefix === '!' ? token.slice(1) : token;
+  const equals = rest.indexOf('=');
+  const name = equals === -1 ? rest : rest.slice(0, equals);
+  if (prefix === '-') return { name, value: false };
+  if (prefix === '!') return { name, value: null };
+  return { name, value: equals === -1 ? true : rest.slice(equals + 1) };
 }
 
 const MACRO = '[attr]';
@@ -344,17 +349,6 @@ function validAttribute(token: string): boolean {
     token.startsWith('-') || token.startsWith('!') ? token.slice(1) : token;
   const equals = body.indexOf('=');
   return validName(equals === -1 ? body : body.slice(0, equals));
-}
-
-// `attr`, `-attr`, `!attr`, `attr=value`. A value other than `false` sets it.
-function attributeValue(attribute: string, name: string): AttributeState {
-  if (attribute === name) return true;
-  if (attribute === `-${name}`) return false;
-  if (attribute === `!${name}`) return null;
-  if (attribute.startsWith(`${name}=`)) {
-    return attribute.slice(name.length + 1) !== 'false';
-  }
-  return undefined;
 }
 
 // A line's pattern and its attributes. A pattern may be quoted C-style, as

@@ -826,7 +826,8 @@ function declarationsOf(
   aliases: ReadonlyMap<string, readonly string[]>;
 } {
   const drafts: Draft[] = [];
-  const isModule = ts.isExternalModule(source) || isCommonJs(source);
+  const commonJs = !ts.isExternalModule(source) && isCommonJs(source);
+  const isModule = ts.isExternalModule(source) || commonJs;
   let global = false;
   // Names exported by `export { a }` without a module specifier, and the
   // other names a local declaration is exported under: `b` for
@@ -857,6 +858,7 @@ function declarationsOf(
       statement.isExportEquals !== true &&
       ts.isIdentifier(statement.expression)
     ) {
+      exportedNames.add(statement.expression.text);
       alias(statement.expression.text, 'default');
     }
   }
@@ -1139,9 +1141,12 @@ function declarationsOf(
         ts.isBinaryExpression(statement.expression) &&
         statement.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken
       ) {
-        // CommonJS: `exports.x = …` and `module.exports.x = …`.
+        // CommonJS: `exports.x = …` and `module.exports.x = …`, in a file
+        // the binder binds as CommonJS; anywhere else, such as a module with
+        // a local `exports`, it is an ordinary assignment.
         const left = statement.expression.left;
         if (
+          commonJs &&
           ts.isPropertyAccessExpression(left) &&
           isExportsObject(left.expression)
         ) {
@@ -1340,7 +1345,10 @@ function isCommonJs(source: ts.SourceFile): boolean {
   if (!/\.(?:c?js|jsx)$/.test(source.fileName)) return false;
   // The name a static property access reads: `a.b` or `a['b']`.
   const staticName = (node: ts.Expression): string | null => {
-    if (ts.isPropertyAccessExpression(node)) return node.name.text;
+    // The binder binds `a.b` with an identifier name only, never `a.#b`.
+    if (ts.isPropertyAccessExpression(node)) {
+      return ts.isIdentifier(node.name) ? node.name.text : null;
+    }
     if (
       ts.isElementAccessExpression(node) &&
       (ts.isStringLiteralLike(node.argumentExpression) ||
@@ -1444,9 +1452,13 @@ function isCommonJs(source: ts.SourceFile): boolean {
     ) {
       return false;
     }
+    // getInitializerOfBinaryExpression follows the right side of any
+    // binary expression: `X.prototype = X.prototype || {}` is a prototype.
+    let initializer: ts.Expression = node.right;
+    while (ts.isBinaryExpression(initializer)) initializer = initializer.right;
     if (
       staticName(lhs) === 'prototype' &&
-      ts.isObjectLiteralExpression(value)
+      ts.isObjectLiteralExpression(initializer)
     ) {
       return false;
     }
@@ -1848,6 +1860,9 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
   const skip = new Set<ts.Node>();
   for (const draft of file.drafts) {
     if (draft.nameNode !== null) definitionNames.add(draft.nameNode);
+    // `exports.A = class Inner {}`: `Inner` names the declaration too.
+    const named = draft.also as { name?: ts.Node } | undefined;
+    if (named?.name !== undefined) definitionNames.add(named.name);
     // `exports.x = …` declares x; nothing in its left side is a reference.
     if (ts.isPropertyAccessExpression(draft.node)) skip.add(draft.node);
   }

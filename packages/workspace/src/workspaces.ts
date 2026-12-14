@@ -1471,6 +1471,9 @@ export class Workspaces {
 
   // The journal entry at `seq`, checked to hash to its id and to sit where
   // it is stored.
+  // The journal entry at `seq`, which this process's fold has accepted
+  // before: a record that is gone, does not decode or is no longer a sound
+  // entry of that place shows the journal changed since.
   async #journalRecord(state: State, seq: number): Promise<JournalEntry> {
     const { tenant, repo, id } = state.meta;
     const read = await this.#journalRead(journalKey(tenant, repo, id, seq));
@@ -1480,7 +1483,9 @@ export class Workspaces {
         entry !== undefined &&
         entry !== null &&
         typeof entry === 'object' &&
-        entry.seq === seq
+        entry.v === 1 &&
+        entry.seq === seq &&
+        (entry.previous === null || typeof entry.previous === 'string')
       ) {
         const { id: entryHash, ...body } = entry;
         if (entry.workspace === id && entryId(body) === entryHash) return entry;
@@ -1489,9 +1494,10 @@ export class Workspaces {
       // A field of the wrong shape fails while the id is worked out.
       if (!(error instanceof TypeError)) throw error;
     }
-    throw new WorkspaceError(
-      'invalid_record',
-      `the record stored as journal entry ${seq} is not that entry`
+    throw journalChanged(
+      read === undefined
+        ? `the journal no longer holds entry ${seq}, which this service read before`
+        : `the record stored as journal entry ${seq} is not the entry this service read before`
     );
   }
 
@@ -1503,34 +1509,25 @@ export class Workspaces {
     previous: string | null,
     files: ReadonlyMap<string, string>
   ): Promise<JournalEntry> {
-    const { tenant, repo, id } = state.meta;
-    const read = await this.#journalRead(journalKey(tenant, repo, id, seq));
-    const entry = read === DAMAGED ? undefined : (read as JournalEntry);
-    const valid = (() => {
-      if (entry === undefined || entry === null || typeof entry !== 'object') {
-        return false;
-      }
-      const { v, id: entryHash, ...body } = entry;
-      return (
-        v === 1 &&
-        entry.workspace === id &&
-        entry.seq === seq &&
-        changesFit(entry.changes) &&
-        entry.changes.every((c) => (files.get(c.path) ?? null) === c.before) &&
-        hashes(() => entryId({ v, ...body }) === entryHash)
-      );
-    })();
-    if (!valid || entry === undefined) {
-      throw new WorkspaceError(
-        'invalid_record',
-        `the record stored as journal entry ${seq} is not that entry`
-      );
-    }
-    // A sound record that does not follow the one read before it: the
-    // journal changed while this process read it.
+    // Every entry replayed is one this process's fold accepted, so a
+    // record that no longer reads as a sound entry of this place, or no
+    // longer follows the one replayed before it, has changed since: that is
+    // checked first, whatever the replay width. Only then is the entry
+    // checked against the files the model holds, which the fold cannot see
+    // for the base.
+    const entry = await this.#journalRecord(state, seq);
     if (entry.previous !== previous) {
       throw journalChanged(
         `journal entry ${seq} does not follow the entry read before it`
+      );
+    }
+    if (
+      !changesFit(entry.changes) ||
+      !entry.changes.every((c) => (files.get(c.path) ?? null) === c.before)
+    ) {
+      throw new WorkspaceError(
+        'invalid_record',
+        `the record stored as journal entry ${seq} is not that entry`
       );
     }
     return entry;
@@ -2926,6 +2923,7 @@ export class Workspaces {
       v !== 1 ||
       entry.workspace !== state.meta.id ||
       entry.seq !== state.seq + 1 ||
+      !(entry.previous === null || typeof entry.previous === 'string') ||
       (entry.previous !== state.head && state.seq === 0) ||
       (batch !== undefined &&
         (entry.kind !== 'write' ||
@@ -3488,17 +3486,6 @@ function changesFit(changes: unknown): changes is PathChange[] {
     paths.add(c.path);
   }
   return true;
-}
-
-// Whether `check` holds, false when a record field of the wrong shape makes
-// it throw while an id is worked out.
-function hashes(check: () => boolean): boolean {
-  try {
-    return check();
-  } catch (error) {
-    if (error instanceof TypeError) return false;
-    throw error;
-  }
 }
 
 // The refusal for a checkpoint whose view moved past its base: what it was
