@@ -2006,6 +2006,15 @@ function importedModuleValue(
       specifier = declaration.moduleReference.expression;
     } else if (ts.isImportClause(declaration)) {
       specifier = declaration.parent.moduleSpecifier;
+    } else if (
+      // `import { default as d }` and `export { default as d } from` too.
+      (ts.isImportSpecifier(declaration) ||
+        ts.isExportSpecifier(declaration)) &&
+      (declaration.propertyName ?? declaration.name).text === 'default'
+    ) {
+      specifier = ts.isImportSpecifier(declaration)
+        ? declaration.parent.parent.parent.moduleSpecifier
+        : declaration.parent.parent.moduleSpecifier;
     }
     if (specifier === undefined) continue;
     const target = checker.getSymbolAtLocation(specifier);

@@ -454,11 +454,14 @@ reassignment now, and a destructuring assignment counts only when the variable
 is one of its targets (Macroscope's finding on the same code). `eval`
 candidates, worked out per function, missed a local in a block hiding an import;
 they are worked out per block now. Assertions that failed on e51a1d2 cover each,
-and the reviewer's own probes give the expected answer. Two cases stay as
-limits: a module that requires itself between two assignments, and an `eval`
-outside a block that holds a JavaScript `const { x } = require(…)`, which lists
-`x` because the compiler binds it to the whole function (its checker resolves
-`x` there too).
+and the reviewer's own probes give the expected answer. Those probes also showed
+`import { default as d }` and `export { default as f } from` of a module with
+two `module.exports` values reaching the first while `import d` reached the
+last; all three reach the last now, with an assertion that failed on 447e69c.
+Two cases stay as limits: a module that requires itself between two assignments,
+and an `eval` outside a block that holds a JavaScript
+`const { x } = require(…)`, which lists `x` because the compiler binds it to the
+whole function (its checker resolves `x` there too).
 
 While this round ran, the full `tenant-trusted.test.ts` twice lost its local
 Worker partway through (`write EPIPE`). A bisect of the commits found no commit

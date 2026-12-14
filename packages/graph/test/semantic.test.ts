@@ -814,6 +814,9 @@ export function use(any: any, box: Box) {
           'function first() { return 1; }\nmodule.exports = first;\nmodule.exports = () => 2;\n',
         'mx2use.ts': "import d from './mx2';\nd();\n",
         'mx2req.js': "const r = require('./mx2');\nr();\n",
+        'mx2named.ts': "import { default as n } from './mx2';\nn();\n",
+        'mx2bar.ts': "export { default as again } from './mx2';\n",
+        'mx2baruse.ts': "import { again } from './mx2bar';\nagain();\n",
         // A `let` nothing assigns again keeps its import origin.
         'letimp.ts':
           "export async function k() { let mod = await import('@acme/box'); return mod.Crate; }\nexport async function k2() { let ns = await import('@acme/box'); let a, b; [a, b] = [1, 2]; return [a, b, ns.Crate]; }\n",
@@ -861,8 +864,16 @@ export function use(any: any, box: Box) {
     expect([
       called('mx2use.ts'),
       called('mx2req.js')?.slice(-1),
+      called('mx2named.ts'),
+      called('mx2baruse.ts'),
       called('vuse.ts'),
-    ]).toEqual([['mx2.js#export='], ['mx2.js#export='], ['vimp.ts#Fn']]);
+    ]).toEqual([
+      ['mx2.js#export='],
+      ['mx2.js#export='],
+      ['mx2.js#export='],
+      ['mx2.js#export='],
+      ['vimp.ts#Fn'],
+    ]);
     expect([
       called('mxsome.ts'),
       called('tval.ts'),
