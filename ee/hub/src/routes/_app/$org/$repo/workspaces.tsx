@@ -478,24 +478,25 @@ function Inspection({ data }: { data: WorkspaceInspection }): ReactNode {
           </Link>
         )}
       </section>
-      {data.graph === null ? (
-        <section className="panel flex flex-wrap items-center gap-3 p-4">
-          <h2 className="font-semibold">Symbol graph</h2>
-          <Link
-            to="."
-            className="lnk"
-            search={{ ...search, graph: '1' }}
-            data-testid="show-graph"
-          >
-            Show symbol graph
-          </Link>
-          <span className="text-muted text-[13px]">
-            The first one loads the analyzer, which takes a few seconds.
-          </span>
-        </section>
-      ) : (
-        !noAnalyzer(data.graph) && <GraphPanel graph={data.graph} />
-      )}
+      {data.graph === null
+        ? // A deploy builds without the analyzer: nothing to offer there.
+          __HUB_ANALYZER__ && (
+            <section className="panel flex flex-wrap items-center gap-3 p-4">
+              <h2 className="font-semibold">Symbol graph</h2>
+              <Link
+                to="."
+                className="lnk"
+                search={{ ...search, graph: '1' }}
+                data-testid="show-graph"
+              >
+                Show symbol graph
+              </Link>
+              <span className="text-muted text-[13px]">
+                The first one loads the analyzer, which takes a few seconds.
+              </span>
+            </section>
+          )
+        : !noAnalyzer(data.graph) && <GraphPanel graph={data.graph} />}
       {file !== null && (
         <FileChange
           file={file}
