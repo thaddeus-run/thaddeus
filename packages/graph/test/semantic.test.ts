@@ -830,6 +830,31 @@ describe('THA-36 stable symbol identity', () => {
     expect((refused as Error).message).toContain('at least');
     expect(reads).toBeLessThan(many.length);
 
+    // A path an entry writes twice is read and counted once, as it ends.
+    reads = 0;
+    const twice = await SemanticModel.open(
+      {
+        analyzer,
+        partition: 'tenant',
+        load: (_p, id) => {
+          reads += 1;
+          return Promise.resolve(blobs.get(id) ?? null);
+        },
+        limits: { bytes: 40 },
+      },
+      { head: 'twice', files: [['a.ts', put('export const a = 1;\n')]] }
+    );
+    reads = 0;
+    await twice.apply({
+      seq: 1,
+      id: 'twice-entry',
+      changes: [
+        { path: 'b.ts', after: put('x'.repeat(30)) },
+        { path: 'b.ts', after: put('export const b = 2;\n') },
+      ],
+    });
+    expect([reads, twice.bounds]).toEqual([1, null]);
+
     // Another workspace on the same base shares the base's ids, but the same
     // declaration written in its own journal is another symbol.
     const other = await open(base);
@@ -1336,6 +1361,54 @@ describe('THA-36 stable symbol identity', () => {
     expect(ids(twice, 'a.ts')['a.ts#Z.x']).toBe(
       symbolId(twiceEntry.id, member('X', 'x'), 0)
     );
+
+    // A member's birth comes from a container born in the entry, never from
+    // a newborn variable that shares the container's name.
+    const named = await open({ 'a.ts': 'export const x = 1;' });
+    await named.apply(
+      entry(
+        named,
+        {
+          'a.ts':
+            'export const x = 1; export const v = 2; export interface v { p: string }',
+        },
+        [
+          {
+            kind: 'rename',
+            symbol: { born: loc('u', 'variable') },
+            from: loc('u', 'variable'),
+            to: loc('v', 'variable'),
+          },
+        ]
+      )
+    );
+    expect(
+      named.history.at(-1)?.born.map((b) => formatLocator(b.locator))
+    ).toContain('a.ts#v.p');
+
+    // A held file loses a declaration a newborn replaced: it no longer
+    // stands for anything.
+    const heldOver = await open({ 'a.ts': 'class A { x() {} }' });
+    const heldOverIds = ids(heldOver, 'a.ts');
+    await heldOver.apply(
+      entry(heldOver, { 'a.ts': 'class A {' }, [
+        {
+          kind: 'rename',
+          symbol: { born: member('A', 'y') },
+          from: member('A', 'y'),
+          to: member('A', 'x'),
+        },
+        {
+          kind: 'rename',
+          symbol: heldOverIds['a.ts#A'],
+          from: loc('A'),
+          to: loc('B'),
+        },
+      ])
+    );
+    expect(heldOver.symbolsIn('a.ts').map((x) => [x.display, x.id])).toEqual([
+      ['a.ts#B', heldOverIds['a.ts#A']],
+    ]);
 
     // A newborn class takes an existing class's name and a newborn member
     // its member's locator, and the file moves: both replaced ids end.

@@ -476,6 +476,7 @@ function applyDeclared(
       for (const [key, born] of births) {
         const at = parseLocator(key);
         if (
+          CONTAINERS.has(at.kind) &&
           at.path === l.path &&
           at.name === l.container[depth] &&
           at.container.length === outer.length &&
@@ -524,26 +525,33 @@ export function declaredLocators(
 /**
  * Where an entry's declared changes put each locator of the symbols the map
  * holds, by the locator's key before the entry: only locators that moved.
- * A model applies them to the declarations it holds for files that do not
- * analyze, so those follow a declared rename or move too.
+ * `displaced` holds the keys, before the entry, of locators a newborn or a
+ * moved file took. A model applies both to the declarations it holds for
+ * files that do not analyze, so those follow a declared rename or move too,
+ * and one that was replaced is dropped.
  */
 export function relocations(
   previous: IdentityMap,
   declared: readonly DeclaredChange[]
-): Map<string, Locator> {
+): { moved: Map<string, Locator>; displaced: Set<string> } {
   const { current, origins } = applyDeclared(previous, declared);
-  const out = new Map<string, Locator>();
+  const moved = new Map<string, Locator>();
+  const displaced = new Set<string>();
   for (const [id, symbol] of previous.symbols) {
     const now = current.get(id) ?? [];
     const from = origins.get(id) ?? [];
     now.forEach((to, i) => {
       const l = symbol.locators[from[i]];
       if (l !== undefined && locatorKey(to) !== locatorKey(l)) {
-        out.set(locatorKey(l), to);
+        moved.set(locatorKey(l), to);
       }
     });
+    const kept = new Set(from);
+    symbol.locators.forEach((l, i) => {
+      if (!kept.has(i)) displaced.add(locatorKey(l));
+    });
   }
-  return out;
+  return { moved, displaced };
 }
 
 /**

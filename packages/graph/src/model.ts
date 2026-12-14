@@ -391,7 +391,14 @@ export class SemanticModel {
     let rules = this.#rules;
     const changed = new Set<string>();
     const reads: { path: string; contentId: string }[] = [];
+    // A path an entry changes twice ends as its last change says; only that
+    // one is read and counted.
+    const finals = new Map<string, string | null>();
     for (const { path, after } of entry.changes) {
+      finals.delete(path);
+      finals.set(path, after);
+    }
+    for (const [path, after] of finals) {
       if (after === null) files.delete(path);
       else files.set(path, after);
       const rulesFile = path === RULES_PATH;
@@ -408,7 +415,7 @@ export class SemanticModel {
     // each file is still read for its size and generated marker, so the
     // entry can be applied and the bound reported, but its text is dropped.
     const markers = new Map(this.#markers);
-    for (const { path, after } of entry.changes) {
+    for (const [path, after] of finals) {
       if (after === null) markers.delete(path);
     }
     const rereading = new Set(reads.map((r) => r.path));
@@ -485,8 +492,8 @@ export class SemanticModel {
     // Declared renames and moves apply to the declarations held for files
     // that do not analyze too, group keys included.
     const declared = entry.declared ?? [];
-    const moved = relocations(this.#identity, declared);
-    const frozenBefore = relocate(this.#frozen, moved, declared);
+    const { moved, displaced } = relocations(this.#identity, declared);
+    const frozenBefore = relocate(this.#frozen, moved, declared, displaced);
     const structure =
       bounds === null
         ? analyzer.analyze({
@@ -855,12 +862,16 @@ function keyMover(
 function relocate(
   frozen: ReadonlyMap<string, readonly Declaration[]>,
   moved: ReadonlyMap<string, Locator>,
-  declared: readonly DeclaredChange[]
+  declared: readonly DeclaredChange[],
+  displaced: ReadonlySet<string>
 ): Map<string, readonly Declaration[]> {
   const moveKey = keyMover(moved, declared);
   const out = new Map<string, Declaration[]>();
   for (const declarations of frozen.values()) {
     for (const d of declarations) {
+      // A declaration a newborn or a moved file replaced is gone; the held
+      // file no longer has it to stand for anything.
+      if (displaced.has(locatorKey(d.locator))) continue;
       const key = moveKey(locatorKey(d.locator));
       const locator =
         key === locatorKey(d.locator) ? d.locator : parseKey(key, d.locator);
