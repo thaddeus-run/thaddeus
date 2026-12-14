@@ -151,7 +151,7 @@ server bundle was 61 MB, against 82 MB for a local build.
 ## Review
 
 Codex `gpt-6.3-astra` at high reasoning effort reviewed the change. Two attempts
-stopped on its provider's cybersecurity filter before reviewing. Twelve rounds
+stopped on its provider's cybersecurity filter before reviewing. Thirteen rounds
 completed. The first found a blocker (ids that depended on the parse cache) and
 ten other confirmed problems; the second found two blockers (a held merged id
 lost after another save, calls left stale through global declarations) and six
@@ -357,6 +357,19 @@ nested-package case, which a probe checked. A review bot's class expression in
 parentheses declaring no members was fixed before this round with an assertion,
 and another's `module.exports = class { … }` declaring nothing after it, also
 with an assertion that failed before.
+
+The thirteenth round found no blocker and two regressions of the twelfth round's
+rule that an alias with a value of its own stands for itself: an
+`import type { Fn }` beside a local `const Fn` gave the type's references to the
+value, and `exports.X = first; exports.X.extra = 1` split callers between `X`
+and `first`. The rule now holds only for a CommonJS export assigned more than
+once, checked on every step of the alias chain, which is what the twelfth round
+needed. It also found a package that forwards `node:fs` reported as a missing
+package through a re-exported namespace (the last module taken as a namespace on
+the way now counts), and a parameter named `require` read as the global one.
+Assertions that failed on 9ecf48b cover each. The design note now says that
+`const m = require('m')` is an import only in JavaScript, and that a type
+imported under a local value's name is resolved together with it.
 
 While this round ran, the full `tenant-trusted.test.ts` twice lost its local
 Worker partway through (`write EPIPE`). A bisect of the commits found no commit

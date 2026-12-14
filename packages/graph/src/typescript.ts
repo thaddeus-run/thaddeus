@@ -1747,12 +1747,24 @@ function groupsOf(
     return [...out].sort();
   };
   if ((symbol.flags & ts.SymbolFlags.Alias) === 0) return own(symbol);
-  // A CommonJS export assigned a name and then a value
-  // (`exports.X = first; exports.X = () => 2`) is an alias and a property at
-  // once: it stands for itself, as an import of it does.
-  if ((symbol.flags & ts.SymbolFlags.Value) !== 0) {
-    const mine = own(symbol);
-    if (mine.length > 0) return mine;
+  // A CommonJS export assigned more than once
+  // (`exports.X = first; exports.X = () => 2`) stands for itself, however
+  // the name reaches it: the checker resolves it to its first value from
+  // some places and to itself from others.
+  const steps = new Set<ts.Symbol>();
+  for (
+    let at: ts.Symbol | undefined = symbol;
+    at !== undefined && !steps.has(at);
+    at =
+      (at.flags & ts.SymbolFlags.Alias) === 0
+        ? undefined
+        : checker.getImmediateAliasedSymbol(at)
+  ) {
+    steps.add(at);
+    if (reassignedExport(at)) {
+      const mine = own(at);
+      if (mine.length > 0) return mine;
+    }
   }
   // What the checker resolves the name to, when the revision declares it.
   const target = checker.getAliasedSymbol(symbol);
@@ -1776,6 +1788,24 @@ function groupsOf(
     if (step.length > 0) return step;
   }
   return [];
+}
+
+// True for a CommonJS export the file assigns more than once, such as
+// `exports.X = first; exports.X = () => 2`.
+function reassignedExport(symbol: ts.Symbol): boolean {
+  let assignments = 0;
+  for (const node of symbol.declarations ?? []) {
+    if (
+      (ts.isPropertyAccessExpression(node) ||
+        ts.isElementAccessExpression(node)) &&
+      ts.isBinaryExpression(node.parent) &&
+      node.parent.left === node &&
+      node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    ) {
+      assignments += 1;
+    }
+  }
+  return assignments > 1;
 }
 
 // The symbol an expression names, through what leaves its value as it is:
@@ -2061,9 +2091,12 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
   const unresolvedNamespace = (
     expression: ts.Expression
   ): { specifier: string; foreign: boolean } | null => {
+    // `require('m')` with the global `require`, not a parameter or local
+    // of that name.
     const required = requiredModule(expression);
-    if (required !== null) {
-      return missingModule(required)
+    const call = bare(expression);
+    if (required !== null && ts.isCallExpression(call)) {
+      return builtin(call.expression) && missingModule(required)
         ? { specifier: required, foreign: false }
         : null;
     }
@@ -2072,9 +2105,11 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     const symbol = checker.getSymbolAtLocation(receiver);
     if (!unresolvedAlias(symbol, checker)) return null;
     // The namespace may come through imports and re-exports of it
-    // (`export * as ns from 'm'` in another file): the module is named where
-    // it was taken as a namespace. A relative module named in another file
-    // means another path here, so only a package name counts from there.
+    // (`export * as ns from 'm'` in another file), and a package may itself
+    // forward another module: the missing module is the last one taken as
+    // a namespace on the way. A relative module named in another file means
+    // another path here, so only a package name counts from there.
+    let found: { specifier: string; foreign: boolean } | null = null;
     const walked = new Set<ts.Symbol>();
     for (
       let at: ts.Symbol | undefined = symbol;
@@ -2088,11 +2123,12 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
       for (const declaration of at.declarations ?? []) {
         const specifier = namespaceModule(declaration);
         if (specifier === null) continue;
-        if (at === symbol) return { specifier, foreign: false };
-        if (isExternal(specifier)) return { specifier, foreign: true };
+        if (at === symbol) found = { specifier, foreign: false };
+        else if (isExternal(specifier)) found = { specifier, foreign: true };
+        else found = null;
       }
     }
-    return null;
+    return found;
   };
 
   // The name an `import('m').A.B` type takes from its module: its first.

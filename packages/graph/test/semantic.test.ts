@@ -316,7 +316,25 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
       'src/fwd.js':
         "const B = require('./shim').Shimmed;\nexports.Alias = B;\nexports.Buf = Buffer;\n",
       'src/calls.ts':
-        "import { X } from './over';\nimport { Alias, Buf } from './fwd';\nimport * as overNs from './over';\nX(); Alias(); Buf(); overNs.X();\n",
+        "import { X } from './over';\nimport { Alias, Buf } from './fwd';\nimport * as overNs from './over';\nimport { Y } from './over2';\nimport * as o2 from './over2';\nX(); Alias(); Buf(); overNs.X(); Y(); o2.Y();\n",
+      // An export assigned once, with a property added to it, stays an
+      // alias of its value however it is reached.
+      'src/over2.js':
+        'function first2() { return 1; }\nexports.Y = first2;\nexports.Y.extra = 1;\n',
+      // An imported type keeps its references beside a value of its name.
+      'src/fnty.ts': 'export type Fn = () => void;\n',
+      'src/fnuse.ts':
+        "import type { Fn } from './fnty';\nconst Fn: Fn = () => {};\nexport { Fn };\n",
+      // A package that forwards a module the revision does not hold is no
+      // missing package itself; a parameter named `require` is no import.
+      'node_modules/fwdpkg/index.d.ts':
+        "import fs = require('node:fs');\nexport = fs;\n",
+      'src/fbarrel.ts': "export * as fp from 'fwdpkg';\n",
+      'src/fuse.ts':
+        "import { fp } from './fbarrel';\nexport const r = fp.readFile;\n",
+      'src/rf.ts': 'export function readFile() {}\n',
+      'src/loader.ts':
+        "export function execute(require: (name: string) => any) { return require('@acme/box').close; }\n",
       // A require of a module the revision analyzes leaves its names to the
       // checker; one the compiler types as `any` is a member it cannot find.
       'src/dynuse.ts':
@@ -591,6 +609,17 @@ export function use(any: any, box: Box) {
       ['src/fwd.js', 'Alias'],
       ['src/fwd.js', 'Buf'],
       ['src/over.js', 'X'],
+      ['src/over2.js', 'first2'],
+      ['src/over2.js', 'first2'],
+    ]);
+    expect(referencesTo(model, 'src/fnty.ts#Fn')).toEqual([
+      'src/fnuse.ts:1',
+      'src/fnuse.ts:2',
+      'src/fnuse.ts:3',
+    ]);
+    expect([reasons('src/fuse.ts'), reasons('src/loader.ts')]).toEqual([
+      [],
+      [['unresolved-member', 'close', [close]]],
     ]);
     expect(referencesTo(model, 'src/strexport.ts#refresh')).toEqual([
       'src/strexport.ts:2',
