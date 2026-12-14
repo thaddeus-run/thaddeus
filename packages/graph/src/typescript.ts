@@ -1327,6 +1327,18 @@ function unwrap(node: ts.Expression): ts.Expression {
   return at;
 }
 
+// The module `require('m')` names: a call of `require` with one string.
+function requiredModule(expression: ts.Expression): string | null {
+  const value = bare(expression);
+  return ts.isCallExpression(value) &&
+    ts.isIdentifier(value.expression) &&
+    value.expression.text === 'require' &&
+    value.arguments.length === 1 &&
+    ts.isStringLiteralLike(value.arguments[0])
+    ? value.arguments[0].text
+    : null;
+}
+
 // An expression without what leaves its value as it is: parentheses, `!`,
 // `as`, `satisfies` and `<T>` assertions.
 function bare(node: ts.Expression): ts.Expression {
@@ -1643,30 +1655,16 @@ function groupsOf(
 ): string[] {
   if (symbol === undefined || seen.has(symbol)) return [];
   seen.add(symbol);
-  // The aliases from the name to what it finally stands for, one step at a
-  // time: an import of `exports.B = Array` passes through B on its way to
-  // Array. The last step the revision declares is what the name stands
-  // for, so a target only the library declares leaves B.
-  const chain: ts.Symbol[] = [symbol];
-  for (let at = symbol; (at.flags & ts.SymbolFlags.Alias) !== 0; ) {
-    const next = checker.getImmediateAliasedSymbol(at);
-    if (next === undefined || chain.includes(next)) break;
-    chain.push(next);
-    at = next;
-  }
-  if ((symbol.flags & ts.SymbolFlags.Alias) !== 0) {
-    const target = checker.getAliasedSymbol(symbol);
-    if (!chain.includes(target)) chain.push(target);
-  }
-  for (let i = chain.length - 1; i >= 0; i -= 1) {
+  // The groups of one symbol's own declarations. `export default (A)`: the
+  // binder makes the default export no alias of A, yet it stands for A,
+  // through re-exports too.
+  const own = (of: ts.Symbol): string[] => {
     const out = new Set<string>();
-    for (const node of chain[i].declarations ?? []) {
+    for (const node of of.declarations ?? []) {
       const group = groupFor(node);
       if (group !== null) {
         out.add(group);
       } else if (ts.isExportAssignment(node)) {
-        // `export default (A)`: the binder makes the default export no
-        // alias of A, yet it stands for A, through re-exports too.
         for (const found of groupsOf(
           symbolOfValue(node.expression, checker),
           checker,
@@ -1677,7 +1675,29 @@ function groupsOf(
         }
       }
     }
-    if (out.size > 0) return [...out].sort();
+    return [...out].sort();
+  };
+  if ((symbol.flags & ts.SymbolFlags.Alias) === 0) return own(symbol);
+  // What the checker resolves the name to, when the revision declares it.
+  const target = checker.getAliasedSymbol(symbol);
+  const found = own(target);
+  if (found.length > 0) return found;
+  // A target only the library declares, or nothing does, such as
+  // `exports.B = Array` or an export of a missing module: the name stands
+  // for the first step on its way there that the revision declares, the
+  // one closest to the name the code used.
+  const walked = new Set<ts.Symbol>();
+  for (
+    let at: ts.Symbol | undefined = symbol;
+    at !== undefined && at !== target && !walked.has(at);
+    at =
+      (at.flags & ts.SymbolFlags.Alias) === 0
+        ? undefined
+        : checker.getImmediateAliasedSymbol(at)
+  ) {
+    walked.add(at);
+    const step = own(at);
+    if (step.length > 0) return step;
   }
   return [];
 }
@@ -1711,8 +1731,8 @@ function unresolvedAlias(
   return (target.declarations ?? []).length === 0;
 }
 
-// The import or re-export an alias symbol comes from: its module specifier
-// and the name it takes from that module. Null for a namespace, and for
+// The import, re-export or JSDoc `@import` an alias symbol comes from: its
+// module specifier and the name it takes from that module. Null for a namespace, and for
 // `export { a }` without a module, which names a local binding.
 function importOfAlias(
   symbol: ts.Symbol
@@ -1732,12 +1752,15 @@ function importOfAlias(
     while (
       !ts.isImportDeclaration(at) &&
       !ts.isExportDeclaration(at) &&
+      !ts.isJSDocImportTag(at) &&
       at.parent !== undefined
     ) {
       at = at.parent;
     }
     if (
-      (ts.isImportDeclaration(at) || ts.isExportDeclaration(at)) &&
+      (ts.isImportDeclaration(at) ||
+        ts.isExportDeclaration(at) ||
+        ts.isJSDocImportTag(at)) &&
       at.moduleSpecifier !== undefined &&
       ts.isStringLiteral(at.moduleSpecifier)
     ) {
@@ -1902,16 +1925,21 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     symbol: ts.Symbol | undefined,
     via: Reference['via']
   ): void => {
-    if (unresolvedAlias(symbol, checker)) {
-      // Reported once, where the import or re-export binds the name. Every
-      // use of the binding is bound to that one unknown.
-      if (via === 'import' || via === 'export') {
+    const found = groupsOf(symbol, checker, groupFor);
+    if (found.length === 0) {
+      // An alias that names nothing the revision declares is reported once,
+      // where the import or re-export binds the name: every use of the
+      // binding, and `export { b }` of it, is bound to that one unknown.
+      if (
+        unresolvedAlias(symbol, checker) &&
+        (via === 'import' ||
+          (via === 'export' &&
+            (symbol?.declarations ?? []).some(ts.isExportSpecifier)))
+      ) {
         unresolvedImport(node, importOfAlias(symbol as ts.Symbol));
       }
       return;
     }
-    const found = groupsOf(symbol, checker, groupFor);
-    if (found.length === 0) return;
     const text = nameText(node);
     if (insideWith > 0) {
       ambiguities.push({
@@ -1953,8 +1981,57 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
       ) {
         return declaration.parent.parent.moduleSpecifier.text;
       }
+      // `import ns = require('m')` and, in JavaScript, `const ns =
+      // require('m')`.
+      if (
+        ts.isImportEqualsDeclaration(declaration) &&
+        ts.isExternalModuleReference(declaration.moduleReference) &&
+        ts.isStringLiteral(declaration.moduleReference.expression)
+      ) {
+        return declaration.moduleReference.expression.text;
+      }
+      if (
+        ts.isVariableDeclaration(declaration) &&
+        declaration.initializer !== undefined
+      ) {
+        const required = requiredModule(declaration.initializer);
+        if (required !== null) return required;
+      }
     }
     return null;
+  };
+
+  // The module a destructuring takes its names from: a namespace import of
+  // a missing module, or `require('m')` itself.
+  const patternModule = (initializer: ts.Expression): string | null => {
+    const required = requiredModule(initializer);
+    return required !== null && resolvedBySpecifier.has(required)
+      ? required
+      : unresolvedNamespace(initializer);
+  };
+
+  // The name an `import('m').Name` type takes from its module.
+  const importTypeOrigin = (
+    node: ts.Identifier
+  ): { specifier: string; name: string } | null => {
+    const parent = node.parent;
+    const typeNode =
+      ts.isImportTypeNode(parent) && parent.qualifier === node
+        ? parent
+        : ts.isQualifiedName(parent) &&
+            parent.left === node &&
+            ts.isImportTypeNode(parent.parent) &&
+            parent.parent.qualifier === parent
+          ? parent.parent
+          : null;
+    if (
+      typeNode === null ||
+      !ts.isLiteralTypeNode(typeNode.argument) ||
+      !ts.isStringLiteral(typeNode.argument.literal)
+    ) {
+      return null;
+    }
+    return { specifier: typeNode.argument.literal.text, name: node.text };
   };
 
   // `ns.name`, `ns['name']`, `ns[1]` or the type `ns.Name` where `ns`
@@ -2179,7 +2256,7 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
           target === undefined &&
           ts.isBinaryExpression(node.parent) &&
           node.parent.left === node
-            ? unresolvedNamespace(node.parent.right)
+            ? patternModule(node.parent.right)
             : null;
         if (specifier !== null) {
           unresolvedImport(key, { specifier, name });
@@ -2227,7 +2304,7 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
           property === undefined &&
           ts.isVariableDeclaration(holder) &&
           holder.initializer !== undefined
-            ? unresolvedNamespace(holder.initializer)
+            ? patternModule(holder.initializer)
             : null;
         if (specifier !== null) {
           unresolvedImport(key, { specifier, name });
@@ -2259,7 +2336,8 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
       // as a value, and the checker's unknown symbol as a type.
       const origin =
         symbol === undefined || (symbol.declarations ?? []).length === 0
-          ? namespaceOrigin(node)
+          ? (namespaceOrigin(node) ??
+            (ts.isIdentifier(node) ? importTypeOrigin(node) : null))
           : null;
       if (origin !== null) {
         unresolvedImport(node, origin);
@@ -2343,15 +2421,16 @@ function assemble(
     for (const [key, count] of slots) {
       if (count > 1) ambiguous.add(key.split('\0')[0]);
     }
-    // Two default exports of different kinds, such as an arrow function and
-    // a class, claim one export: neither is the default an import gets.
+    // Two default exports, such as an arrow function and a class, named or
+    // not, claim one export: neither is the default an import gets.
     const defaults = new Set(
       file.drafts
         .filter(
           (d) =>
             d.slot !== null &&
-            d.locator.name === 'default' &&
-            d.locator.container.length === 0
+            d.locator.container.length === 0 &&
+            (ts.isExportAssignment(d.node) ||
+              hasModifier(d.node, ts.SyntaxKind.DefaultKeyword))
         )
         .map((d) => locatorKey(d.locator))
     );

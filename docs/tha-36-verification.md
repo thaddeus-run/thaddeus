@@ -151,7 +151,7 @@ server bundle was 61 MB, against 82 MB for a local build.
 ## Review
 
 Codex `gpt-6.3-astra` at high reasoning effort reviewed the change. Two attempts
-stopped on its provider's cybersecurity filter before reviewing. Ten rounds
+stopped on its provider's cybersecurity filter before reviewing. Eleven rounds
 completed. The first found a blocker (ids that depended on the parse cache) and
 ten other confirmed problems; the second found two blockers (a held merged id
 lost after another save, calls left stale through global declarations) and six
@@ -316,11 +316,29 @@ limit, reads `as`, `satisfies` and `!` around a default export, asks the checker
 about a literal key, looks up qualified type names through the namespace, and
 marks two default implementations of different kinds ambiguous. Assertions that
 failed on the commit before cover each, except the nine-module chain, which the
-reviewer's probe checked (nine callers and the ninth candidate). For a store
-that rewrites history it found the call that discovers a changed journal
-answering a removed member with `invalid_record` and failing a whole overview
-page; a list now leaves that row out on that call too, and the design note says
-the discovering call answers whoever made it.
+reviewer's probe checked (nine callers and the ninth candidate), and `!` and
+`<T>` around a default export, which only its probes checked (`as` and
+`satisfies` have assertions). For a store that rewrites history it found the
+call that discovers a changed journal answering a removed member with
+`invalid_record` and failing a whole overview page; a list now leaves that row
+out on that call too, and the design note says the discovering call answers
+whoever made it.
+
+The eleventh round found no blocker, but two regressions of the tenth round's
+alias walk that put calls on the wrong declaration: through
+`exports.X = first; exports.X = () => 2` the call went to `first`, and through a
+module forwarding `require('./b').B` under another name it went to the
+intermediate local. The walk now takes what the checker resolves a name to
+whenever the revision declares it, and only otherwise the declared step closest
+to the name the code used. It also found calls through `exports.B = Buffer` and
+`exports.Array = Array` dropped (an early return for unresolved aliases ran
+before the walk), `import('m').A` types and JSDoc `@import` from a missing
+module reporting nothing, `export { C as D }` of an unresolved import reported
+twice, and `export default class C {}` beside a default arrow escaping the
+ambiguity check. A review bot added `const { refresh } = require('@acme/api')`
+counted as naming nothing. All are fixed with assertions that failed on a7d5cf3.
+The service retry and overview changes of the previous commits are checked by
+the reviewer's probes, not by committed tests.
 
 While this round ran, the full `tenant-trusted.test.ts` twice lost its local
 Worker partway through (`write EPIPE`). A bisect of the commits found no commit

@@ -149,17 +149,23 @@ can become a candidate. An import's candidates are the declarations each module
 exports under that name, as the checker reads the module's exports: own exports,
 `export { a as b }`, `export default a` (in parentheses, or with `as` or
 `satisfies`, too), re-exports and `export *`, and not a declaration exported
-only as `default` under its own name. A CommonJS export whose value the revision
-does not declare, such as `exports.B = Array`, stands for its own declaration.
-Resolved uses follow the same rules, so a call through a re-export of
-`export default (A)` is a call of A. Tests check that a model brought forward
-through entries holds exactly the structure a model built from nothing holds,
-for plain imports, a global declared from an import, a module augmentation, a
-JSDoc import type, a JSDoc `@import`, a global JSDoc typedef, a UMD global, a
-script `var` in a block, a dynamic import with options, an assignment to
-`globalThis`, a `no-default-lib` directive and a JSX import source, and that a
-parse cache too small to keep anything gives the same ids as one that keeps
-everything.
+only as `default` under its own name. Resolved uses and candidates both take
+what the checker resolves a name to when the revision declares it, so a call
+through a re-export of `export default (A)` is a call of A. When only the
+library declares it, or nothing does, such as `exports.B = Array` or an export
+of a module the revision does not hold, a name stands for the first step on its
+way there that the revision declares, the one closest to the name the code used:
+an import of `B` calls `B`, and one of a module that forwards it under another
+name calls that export. Names taken from a missing module by `require`, a JSDoc
+`@import` or an `import('m').Name` type are reported as `unresolved-import` like
+an import, once, where they are taken. Two default exports in one file, named or
+not, are an ambiguous locator. Tests check that a model brought forward through
+entries holds exactly the structure a model built from nothing holds, for plain
+imports, a global declared from an import, a module augmentation, a JSDoc import
+type, a JSDoc `@import`, a global JSDoc typedef, a UMD global, a script `var` in
+a block, a dynamic import with options, an assignment to `globalThis`, a
+`no-default-lib` directive and a JSX import source, and that a parse cache too
+small to keep anything gives the same ids as one that keeps everything.
 
 ### Coverage
 

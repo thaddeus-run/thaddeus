@@ -308,6 +308,19 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
       'src/shim.js': 'exports.Shimmed = Array;\n',
       'src/shimuse.ts':
         "import { Shimmed } from './shim';\nShimmed();\nexport { Shimmed as Reshimmed } from './shim';\n",
+      // A call through an export assigned again goes to the export; one
+      // through a module that forwards an export of a library value goes to
+      // the export the caller named; one of a value nothing declares, too.
+      'src/over.js':
+        'function first() { return 1; }\nexports.X = first;\nexports.X = () => 2;\n',
+      'src/fwd.js':
+        "const B = require('./shim').Shimmed;\nexports.Alias = B;\nexports.Buf = Buffer;\n",
+      'src/calls.ts':
+        "import { X } from './over';\nimport { Alias, Buf } from './fwd';\nX(); Alias(); Buf();\n",
+      // Names a JavaScript file takes from a missing module by `require`,
+      // JSDoc `@import` and an `import()` type.
+      'src/req.js':
+        "const { Box: reqBox } = require('@acme/box');\nconst req = require('@acme/box');\n/** @import { Crate } from '@acme/box' */\n/** @type {import('@acme/box').Box} */\nlet typed;\nmodule.exports = [reqBox, req.Crate, typed];\n",
       // The binder declares these CommonJS exports, `empty` excepted, and
       // in a `.mjs` file without import or export too.
       'src/forms.js':
@@ -343,7 +356,7 @@ function poke() {}
 function twice() {}
 function twice() {}
 `,
-      'src/pkg.ts': `import { Box, Crate, Boxed, Kept, Wrapper, Shimmed, Reshimmed } from '@acme/box';\nimport Fallback from '@acme/fallback';\nexport const made = new Box();\nexport const other = new Crate();\nexport const third = new Fallback();\nimport * as api from '@acme/api';\nexport const fourth = [api.Box, api['Box']];\nconst { Crate: c1 } = api;\nlet c2;\n({ Crate: c2 } = api);\nexport const fifth = [c1, c2];\nexport const sixth = [(api).Box, api!.Box, (api)['Box'], api[1]];\nexport { Crate as Recrated } from '@acme/box';\nimport type * as types from '@acme/types';\nexport type T = types.Box;\nexport { 'public-refresh' as pr } from '@acme/box';\n`,
+      'src/pkg.ts': `import { Box, Crate, Boxed, Kept, Wrapper, Shimmed, Reshimmed } from '@acme/box';\nimport Fallback from '@acme/fallback';\nexport const made = new Box();\nexport const other = new Crate();\nexport const third = new Fallback();\nimport * as api from '@acme/api';\nexport const fourth = [api.Box, api['Box']];\nconst { Crate: c1 } = api;\nlet c2;\n({ Crate: c2 } = api);\nexport const fifth = [c1, c2];\nexport const sixth = [(api).Box, api!.Box, (api)['Box'], api[1]];\nexport { Crate as Recrated } from '@acme/box';\nimport type * as types from '@acme/types';\nexport type T = types.Box;\nexport { 'public-refresh' as pr } from '@acme/box';\nexport type U = import('@acme/box').Box;\nexport { Crate as Again };\n`,
       // A string-named export, and a re-export of it by that name.
       'src/strexport.ts':
         "function refresh() {}\nexport { refresh as 'public-refresh' };\n",
@@ -504,6 +517,32 @@ export function use(any: any, box: Box) {
         'public-refresh',
         [ids(model, 'src/strexport.ts')['src/strexport.ts#refresh']],
       ],
+      // `import('@acme/box').Box` as a type; `export { Crate as Again }` of
+      // the import is not reported again.
+      ['unresolved-import', 'Box', [boxId]],
+    ]);
+    expect(
+      reasons('src/req.js')?.map(([reason, name, candidates]) => [
+        reason,
+        name,
+        [...(candidates as string[])].sort(),
+      ])
+    ).toEqual([
+      ['unresolved-import', 'Box', [boxId]],
+      ['unresolved-import', 'Crate', [boxId]],
+      ['unresolved-import', 'Box', [boxId]],
+      ['unresolved-import', 'Crate', [boxId]],
+    ]);
+    const callee = (to: string) => {
+      const [path, , name] = JSON.parse(to) as [string, string[], string];
+      return [path, name];
+    };
+    expect(
+      model.structure.files.get('src/calls.ts')?.calls.map((c) => callee(c.to))
+    ).toEqual([
+      ['src/over.js', 'X'],
+      ['src/fwd.js', 'Alias'],
+      ['src/fwd.js', 'Buf'],
     ]);
     expect(referencesTo(model, 'src/strexport.ts#refresh')).toEqual([
       'src/strexport.ts:2',
@@ -570,6 +609,7 @@ export function use(any: any, box: Box) {
         'staticrun.ts':
           "class X { static run() {} }\nexport default (X['run']);\n",
         'clash.ts': 'export default () => 1;\nexport default class {}\n',
+        'clash2.ts': 'export default () => 1;\nexport default class C {}\n',
         'use.ts':
           "import a from './asserted';\nimport b from './asfn';\nimport c from './staticrun';\na(); b(); c();\n",
       },
@@ -589,7 +629,11 @@ export function use(any: any, box: Box) {
         ?.calls.map((c) => JSON.parse(c.to) as [string, string[], string])
         .map(([path, container, name]) => [path, ...container, name].join('#'))
     ).toEqual(['asserted.ts#default', 'asfn.ts#f', 'staticrun.ts#X#run']);
-    expect(defaults.coverage().ambiguousLocators).toEqual(['clash.ts#default']);
+    expect(defaults.coverage().ambiguousLocators).toEqual([
+      'clash.ts#default',
+      'clash2.ts#C',
+      'clash2.ts#default',
+    ]);
     expect(Object.keys(ids(model, 'src/localexports.ts')).sort()).toEqual([
       'src/localexports.ts#Holder',
       'src/localexports.ts#Holder.value',
