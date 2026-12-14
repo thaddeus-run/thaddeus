@@ -1237,6 +1237,40 @@ function declarationsOf(
           if (ts.isClassExpression(right)) {
             members(right.members, [...container, key.text]);
           }
+        } else if (commonJs && top) {
+          // `module.exports = class { … }` or `= function () {}`: the
+          // module's own value, declared at the assignment as the binder
+          // declares it, like `export default` of an expression.
+          const value = bare(statement.expression.right);
+          const kind: SymbolKind | null =
+            ts.isArrowFunction(value) || ts.isFunctionExpression(value)
+              ? 'function'
+              : ts.isClassExpression(value)
+                ? 'class'
+                : null;
+          const assignment = statement.expression as {
+            symbol?: ts.Symbol & { parent?: ts.Symbol };
+          };
+          if (
+            kind !== null &&
+            assignment.symbol?.parent !== undefined &&
+            assignment.symbol.parent === bound.symbol
+          ) {
+            add(
+              statement.expression,
+              null,
+              'default',
+              kind,
+              container,
+              true,
+              'impl',
+              statement.expression,
+              value
+            );
+            if (ts.isClassExpression(value)) {
+              members(value.members, [...container, 'default']);
+            }
+          }
         }
       }
     }

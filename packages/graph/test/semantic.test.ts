@@ -369,6 +369,10 @@ function twice() {}
       // A class expression in parentheses declares its members too.
       'src/parenclass.ts': 'export const Boxy = (class { lid() {} });\n',
       'src/parenclass.js': 'exports.Klass = (class { lid() {} });\n',
+      // A class the module itself is, through `module.exports`.
+      'src/cjsclass.js': 'module.exports = class { latch() {} };\n',
+      'src/cjsuse.js':
+        "const Latch = require('./cjsclass');\nnew Latch().latch();\n",
       // A namespace of a missing module, re-exported and imported by name.
       'src/nsre.ts': "export * as remote from '@acme/box';\n",
       'src/nsuse.ts':
@@ -564,6 +568,15 @@ export function use(any: any, box: Box) {
       'src/parenclass.js#Klass',
       'src/parenclass.js#Klass.lid',
     ]);
+    expect(Object.keys(ids(model, 'src/cjsclass.js'))).toEqual([
+      'src/cjsclass.js#default',
+      'src/cjsclass.js#default.latch',
+    ]);
+    expect(
+      model.structure.files
+        .get('src/cjsuse.js')
+        ?.calls.map((c) => (JSON.parse(c.to) as string[])[2])
+    ).toEqual(['default', 'latch']);
     expect(reasons('src/nsuse.ts')).toEqual([
       ['unresolved-import', 'Box', [boxId]],
     ]);
