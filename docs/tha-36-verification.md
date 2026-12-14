@@ -336,9 +336,11 @@ before the walk), `import('m').A` types and JSDoc `@import` from a missing
 module reporting nothing, `export { C as D }` of an unresolved import reported
 twice, and `export default class C {}` beside a default arrow escaping the
 ambiguity check. A review bot added `const { refresh } = require('@acme/api')`
-counted as naming nothing. All are fixed with assertions that failed on a7d5cf3.
-The service retry and overview changes of the previous commits are checked by
-the reviewer's probes, not by committed tests.
+counted as naming nothing, and another the members of a namespace that reaches a
+file through `export * as ns from 'pkg'` counted the same way. All are fixed
+with assertions that failed on the commit before. The service retry and overview
+changes of the previous commits are checked by the reviewer's probes, not by
+committed tests.
 
 While this round ran, the full `tenant-trusted.test.ts` twice lost its local
 Worker partway through (`write EPIPE`). A bisect of the commits found no commit

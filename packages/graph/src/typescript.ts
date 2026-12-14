@@ -1327,6 +1327,39 @@ function unwrap(node: ts.Expression): ts.Expression {
   return at;
 }
 
+// The module a declaration takes as a namespace: `import * as ns from 'm'`,
+// `export * as ns from 'm'`, `import ns = require('m')` and, in JavaScript,
+// `const ns = require('m')`.
+function namespaceModule(declaration: ts.Declaration): string | null {
+  if (
+    ts.isNamespaceImport(declaration) &&
+    ts.isStringLiteral(declaration.parent.parent.moduleSpecifier)
+  ) {
+    return declaration.parent.parent.moduleSpecifier.text;
+  }
+  if (
+    ts.isNamespaceExport(declaration) &&
+    declaration.parent.moduleSpecifier !== undefined &&
+    ts.isStringLiteral(declaration.parent.moduleSpecifier)
+  ) {
+    return declaration.parent.moduleSpecifier.text;
+  }
+  if (
+    ts.isImportEqualsDeclaration(declaration) &&
+    ts.isExternalModuleReference(declaration.moduleReference) &&
+    ts.isStringLiteral(declaration.moduleReference.expression)
+  ) {
+    return declaration.moduleReference.expression.text;
+  }
+  if (
+    ts.isVariableDeclaration(declaration) &&
+    declaration.initializer !== undefined
+  ) {
+    return requiredModule(declaration.initializer);
+  }
+  return null;
+}
+
 // The module `require('m')` names: a call of `require` with one string.
 function requiredModule(expression: ts.Expression): string | null {
   const value = bare(expression);
@@ -1974,28 +2007,25 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     if (!ts.isIdentifier(receiver)) return null;
     const symbol = checker.getSymbolAtLocation(receiver);
     if (!unresolvedAlias(symbol, checker)) return null;
-    for (const declaration of symbol?.declarations ?? []) {
-      if (
-        ts.isNamespaceImport(declaration) &&
-        ts.isStringLiteral(declaration.parent.parent.moduleSpecifier)
-      ) {
-        return declaration.parent.parent.moduleSpecifier.text;
-      }
-      // `import ns = require('m')` and, in JavaScript, `const ns =
-      // require('m')`.
-      if (
-        ts.isImportEqualsDeclaration(declaration) &&
-        ts.isExternalModuleReference(declaration.moduleReference) &&
-        ts.isStringLiteral(declaration.moduleReference.expression)
-      ) {
-        return declaration.moduleReference.expression.text;
-      }
-      if (
-        ts.isVariableDeclaration(declaration) &&
-        declaration.initializer !== undefined
-      ) {
-        const required = requiredModule(declaration.initializer);
-        if (required !== null) return required;
+    // The namespace may come through imports and re-exports of it
+    // (`export * as ns from 'm'` in another file): the module is named where
+    // it was taken as a namespace. A relative module named in another file
+    // means another path here, so only a package name counts from there.
+    const walked = new Set<ts.Symbol>();
+    for (
+      let at: ts.Symbol | undefined = symbol;
+      at !== undefined && !walked.has(at);
+      at =
+        (at.flags & ts.SymbolFlags.Alias) === 0
+          ? undefined
+          : checker.getImmediateAliasedSymbol(at)
+    ) {
+      walked.add(at);
+      for (const declaration of at.declarations ?? []) {
+        const specifier = namespaceModule(declaration);
+        if (specifier !== null && (at === symbol || isExternal(specifier))) {
+          return specifier;
+        }
       }
     }
     return null;

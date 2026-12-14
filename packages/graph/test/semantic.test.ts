@@ -362,6 +362,10 @@ function twice() {}
         "function refresh() {}\nexport { refresh as 'public-refresh' };\n",
       'src/strre.ts':
         "export { 'public-refresh' as refreshed } from './strexport';\n",
+      // A namespace of a missing module, re-exported and imported by name.
+      'src/nsre.ts': "export * as remote from '@acme/box';\n",
+      'src/nsuse.ts':
+        "import { remote } from './nsre';\nexport const nb = remote.Box;\n",
       // An internal import-equals alias names its target.
       'src/space.ts':
         'export namespace API { export class Box {} }\nimport LocalBox = API.Box;\nexport const lb = new LocalBox();\n',
@@ -532,6 +536,9 @@ export function use(any: any, box: Box) {
       ['unresolved-import', 'Crate', [boxId]],
       ['unresolved-import', 'Box', [boxId]],
       ['unresolved-import', 'Crate', [boxId]],
+    ]);
+    expect(reasons('src/nsuse.ts')).toEqual([
+      ['unresolved-import', 'Box', [boxId]],
     ]);
     const callee = (to: string) => {
       const [path, , name] = JSON.parse(to) as [string, string[], string];
