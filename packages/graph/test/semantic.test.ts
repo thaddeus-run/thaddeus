@@ -387,6 +387,10 @@ function twice() {}
       // A class expression in parentheses declares its members too.
       'src/parenclass.ts': 'export const Boxy = (class { lid() {} });\n',
       'src/parenclass.js': 'exports.Klass = (class { lid() {} });\n',
+      // A class the module itself is, through `export =`.
+      'src/eqcls.cts': 'export = class { pin() {} };\n',
+      'src/equse.cts':
+        "import Pin = require('./eqcls.cts');\nnew Pin().pin();\n",
       // A class the module itself is, through `module.exports`.
       'src/cjsclass.js': 'module.exports = class { latch() {} };\n',
       'src/cjsuse.js':
@@ -586,6 +590,15 @@ export function use(any: any, box: Box) {
       'src/parenclass.js#Klass',
       'src/parenclass.js#Klass.lid',
     ]);
+    expect(Object.keys(ids(model, 'src/eqcls.cts'))).toEqual([
+      'src/eqcls.cts#default',
+      'src/eqcls.cts#default.pin',
+    ]);
+    expect(
+      model.structure.files
+        .get('src/equse.cts')
+        ?.calls.map((c) => (JSON.parse(c.to) as string[])[2])
+    ).toEqual(['default', 'pin']);
     expect(Object.keys(ids(model, 'src/cjsclass.js'))).toEqual([
       'src/cjsclass.js#default',
       'src/cjsclass.js#default.latch',

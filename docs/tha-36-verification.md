@@ -369,7 +369,9 @@ package through a re-exported namespace (the last module taken as a namespace on
 the way now counts), and a parameter named `require` read as the global one.
 Assertions that failed on 9ecf48b cover each. The design note now says that
 `const m = require('m')` is an import only in JavaScript, and that a type
-imported under a local value's name is resolved together with it.
+imported under a local value's name is resolved together with it. A review bot
+then found `export = class { … }` in a `.cts` file declaring nothing; it is the
+declaration `default` now, with an assertion that failed before.
 
 While this round ran, the full `tenant-trusted.test.ts` twice lost its local
 Worker partway through (`write EPIPE`). A bisect of the commits found no commit

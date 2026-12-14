@@ -1149,15 +1149,11 @@ function declarationsOf(
         for (const nested of blockVars(statement)) {
           variables(nested, container, top);
         }
-      } else if (
-        top &&
-        ts.isExportAssignment(statement) &&
-        statement.isExportEquals !== true
-      ) {
+      } else if (top && ts.isExportAssignment(statement)) {
         // `export default () => …`, and a function or class expression
-        // exported the same way: the binder declares the default export at
-        // the statement, as it declares `export default function () {}` at
-        // the function.
+        // exported the same way or by `export =`: the binder declares the
+        // export at the statement, as it declares `export default function
+        // () {}` at the function.
         const value = bare(statement.expression);
         const kind: SymbolKind | null =
           ts.isArrowFunction(value) || ts.isFunctionExpression(value)
