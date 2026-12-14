@@ -341,7 +341,10 @@ function poke() {}
 function twice() {}
 function twice() {}
 `,
-      'src/pkg.ts': `import { Box, Crate, Boxed, Kept, Wrapper, Shimmed } from '@acme/box';\nimport Fallback from '@acme/fallback';\nexport const made = new Box();\nexport const other = new Crate();\nexport const third = new Fallback();\nimport * as api from '@acme/api';\nexport const fourth = [api.Box, api['Box']];\nconst { Crate: c1 } = api;\nlet c2;\n({ Crate: c2 } = api);\nexport const fifth = [c1, c2];\nexport const sixth = [(api).Box, api!.Box, (api)['Box'], api[1]];\n`,
+      'src/pkg.ts': `import { Box, Crate, Boxed, Kept, Wrapper, Shimmed } from '@acme/box';\nimport Fallback from '@acme/fallback';\nexport const made = new Box();\nexport const other = new Crate();\nexport const third = new Fallback();\nimport * as api from '@acme/api';\nexport const fourth = [api.Box, api['Box']];\nconst { Crate: c1 } = api;\nlet c2;\n({ Crate: c2 } = api);\nexport const fifth = [c1, c2];\nexport const sixth = [(api).Box, api!.Box, (api)['Box'], api[1]];\nexport { Crate as Recrated } from '@acme/box';\n`,
+      // An internal import-equals alias names its target.
+      'src/space.ts':
+        'export namespace API { export class Box {} }\nimport LocalBox = API.Box;\nexport const lb = new LocalBox();\n',
       'src/twice.ts':
         'let x = 1;\nvar x = 2;\nif (x) { var y = x; }\nfor (var i = 0; i < 1; i++) {}\n',
       'src/loose.ts': `import { Box } from './box';
@@ -480,6 +483,12 @@ export function use(any: any, box: Box) {
         '1',
         [ids(model, 'src/forms.js')['src/forms.js#1']],
       ],
+      // A re-export from a module the revision does not hold, too.
+      ['unresolved-import', 'Crate', [boxId]],
+    ]);
+    expect(referencesTo(model, 'src/space.ts#API.Box')).toEqual([
+      'src/space.ts:2',
+      'src/space.ts:3 (alias)',
     ]);
     expect(referencesTo(model, 'src/paren.ts#Wrapped')).toEqual([
       'src/paren.ts:2',

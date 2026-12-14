@@ -1687,15 +1687,16 @@ function unresolvedAlias(
   return (target.declarations ?? []).length === 0;
 }
 
-// The import declaration an alias symbol comes from: its module specifier
-// and the name it imports.
+// The import or re-export an alias symbol comes from: its module specifier
+// and the name it takes from that module. Null for a namespace, and for
+// `export { a }` without a module, which names a local binding.
 function importOfAlias(
   symbol: ts.Symbol
 ): { specifier: string; name: string } | null {
   for (const node of symbol.declarations ?? []) {
     let name: string | null = null;
     let at: ts.Node = node;
-    if (ts.isImportSpecifier(node)) {
+    if (ts.isImportSpecifier(node) || ts.isExportSpecifier(node)) {
       name = (node.propertyName ?? node.name).text;
     } else if (ts.isImportClause(node)) {
       name = 'default';
@@ -1704,9 +1705,18 @@ function importOfAlias(
     } else {
       continue;
     }
-    while (!ts.isImportDeclaration(at) && at.parent !== undefined)
+    while (
+      !ts.isImportDeclaration(at) &&
+      !ts.isExportDeclaration(at) &&
+      at.parent !== undefined
+    ) {
       at = at.parent;
-    if (ts.isImportDeclaration(at) && ts.isStringLiteral(at.moduleSpecifier)) {
+    }
+    if (
+      (ts.isImportDeclaration(at) || ts.isExportDeclaration(at)) &&
+      at.moduleSpecifier !== undefined &&
+      ts.isStringLiteral(at.moduleSpecifier)
+    ) {
       return name === null
         ? null
         : { specifier: at.moduleSpecifier.text, name };
@@ -1869,9 +1879,9 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     via: Reference['via']
   ): void => {
     if (unresolvedAlias(symbol, checker)) {
-      // Reported once, where the import binds the name. Every use of the
-      // binding is bound to that one unknown.
-      if (via === 'import') {
+      // Reported once, where the import or re-export binds the name. Every
+      // use of the binding is bound to that one unknown.
+      if (via === 'import' || via === 'export') {
         unresolvedImport(node, importOfAlias(symbol as ts.Symbol));
       }
       return;
@@ -1984,17 +1994,25 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
       if (node.namedBindings !== undefined) visit(node.namedBindings);
       return;
     }
-    if (ts.isNamespaceImport(node) || ts.isImportEqualsDeclaration(node)) {
+    if (ts.isNamespaceImport(node)) return;
+    if (ts.isImportEqualsDeclaration(node)) {
+      // `import B = A.B` names its target; `import a = require('./a')` is
+      // an import, listed with the others.
+      if (!ts.isExternalModuleReference(node.moduleReference)) {
+        visit(node.moduleReference);
+      }
       return;
     }
     if (ts.isExportSpecifier(node)) {
       const target = node.propertyName ?? node.name;
       if (ts.isIdentifier(target)) {
+        // A re-export's own name is the alias; the name it takes from the
+        // module has no symbol when that module is not in the program.
         reference(
           target,
           node.parent.parent.moduleSpecifier === undefined
             ? checker.getExportSpecifierLocalTargetSymbol(node)
-            : checker.getSymbolAtLocation(target),
+            : checker.getSymbolAtLocation(node.name),
           'export'
         );
       }

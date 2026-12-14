@@ -186,10 +186,11 @@ Every answer says how complete it is:
   destructuring declaration or assignment, with the receiver type's members as
   candidates when the type is known), `unresolved-member` (a property the
   checker cannot resolve, with same-named members as candidates),
-  `unresolved-import`, `unanalyzed-target` (a name imported from a file that
-  does not analyze; side-effect imports, re-exports and `require` of such a file
-  are listed as imports only), `eval`, `with`, `computed-require` and
-  `computed-import`;
+  `unresolved-import` (a name imported or re-exported from a module the revision
+  does not hold), `unanalyzed-target` (a name imported or re-exported from a
+  file that does not analyze; side-effect imports, `export *` and `require` of
+  such a file are listed as imports only), `eval`, `with`, `computed-require`
+  and `computed-import`;
 - ambiguous locators: two declarations at one locator that do not merge, such as
   two function bodies, two classes, `let x` beside `var x`, or a non-exported
   interface in two blocks of one namespace. The checker's symbols decide. They
