@@ -1068,12 +1068,32 @@ function declarationsOf(
     }
   };
 
+  // `/** @typedef {…} Name */` and `@callback` in JavaScript declare a type
+  // at the top of the file, as a type alias does: exported from a module,
+  // global in a script. A qualified name such as `A.Item` is left out.
+  const javaScript = /\.[cm]?jsx?$/.test(path);
+  const jsDocTypes = (node: ts.Node): void => {
+    if (!javaScript) return;
+    for (const doc of jsDocOf(node)) {
+      for (const tag of (doc as ts.JSDoc).tags ?? []) {
+        if (
+          (ts.isJSDocTypedefTag(tag) || ts.isJSDocCallbackTag(tag)) &&
+          tag.name !== undefined &&
+          (tag.fullName === undefined || ts.isIdentifier(tag.fullName))
+        ) {
+          add(tag, tag.name, tag.name.text, 'type', [], isModule, 'impl');
+        }
+      }
+    }
+  };
+
   const statements = (
     list: ts.NodeArray<ts.Statement>,
     container: readonly string[],
     top: boolean
   ): void => {
     for (const statement of list) {
+      if (top) jsDocTypes(statement);
       const exported =
         hasModifier(statement, ts.SyntaxKind.ExportKeyword) ||
         (top && isModule && 'name' in statement
@@ -1291,24 +1311,7 @@ function declarationsOf(
     }
   };
   statements(source.statements, [], true);
-  // `/** @typedef {…} Name */` and `@callback` in JavaScript declare a type
-  // at the top of the file, as a type alias does: exported from a module,
-  // global in a script.
-  if (/\.[cm]?jsx?$/.test(path)) {
-    for (const node of [...source.statements, source.endOfFileToken]) {
-      for (const doc of jsDocOf(node)) {
-        for (const tag of (doc as ts.JSDoc).tags ?? []) {
-          if (
-            (ts.isJSDocTypedefTag(tag) || ts.isJSDocCallbackTag(tag)) &&
-            tag.name !== undefined &&
-            ts.isIdentifier(tag.name)
-          ) {
-            add(tag, tag.name, tag.name.text, 'type', [], isModule, 'impl');
-          }
-        }
-      }
-    }
-  }
+  jsDocTypes(source.endOfFileToken);
   // A script shares the global scope with every other script, through
   // whatever it declares: a `var` in a block, a JSDoc typedef, a function
   // declared in a statement. `export as namespace` makes a module a global.
@@ -1429,14 +1432,26 @@ function namespaceModule(declaration: ts.Declaration): string | null {
   return null;
 }
 
-// `module.exports`, the left side of an assignment of the module's value.
+// `module.exports` or `module['exports']`, the left side of an assignment
+// of the module's value.
 function isModuleExports(node: ts.Expression): boolean {
+  const receiver =
+    ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)
+      ? node.expression
+      : null;
+  const name = ts.isPropertyAccessExpression(node)
+    ? ts.isIdentifier(node.name)
+      ? node.name.text
+      : null
+    : ts.isElementAccessExpression(node) &&
+        ts.isStringLiteralLike(node.argumentExpression)
+      ? node.argumentExpression.text
+      : null;
   return (
-    ts.isPropertyAccessExpression(node) &&
-    ts.isIdentifier(node.expression) &&
-    node.expression.text === 'module' &&
-    ts.isIdentifier(node.name) &&
-    node.name.text === 'exports'
+    receiver !== null &&
+    ts.isIdentifier(receiver) &&
+    receiver.text === 'module' &&
+    name === 'exports'
   );
 }
 
@@ -1803,6 +1818,10 @@ function groupsOf(
     }
     return [...out].sort();
   };
+  // A module that assigns `module.exports` more than once exports its last
+  // value; the checker may follow an earlier name instead.
+  const last = lastModuleValue(symbol, checker, groupFor, seen);
+  if (last !== null) return last;
   if ((symbol.flags & ts.SymbolFlags.Alias) === 0) return own(symbol);
   // A CommonJS export assigned more than once
   // (`exports.X = first; exports.X = () => 2`) stands for itself, however
@@ -1821,6 +1840,13 @@ function groupsOf(
     if (reassignedExport(at)) {
       const mine = own(at);
       if (mine.length > 0) return mine;
+    }
+    // An import of such a module: the checker goes straight past its
+    // `module.exports` to the value it follows.
+    const imported = importedModuleValue(at, checker);
+    if (imported !== undefined) {
+      const value = lastModuleValue(imported, checker, groupFor, seen);
+      if (value !== null) return value;
     }
   }
   // What the checker resolves the name to, when the revision declares it.
@@ -1876,6 +1902,70 @@ function inGlobalScope(node: ts.Node): boolean {
     }
   }
   return false;
+}
+
+// The groups of the value a module assigns to `module.exports` last, when
+// it assigns it more than once; null otherwise. A name assigned last stands
+// for what it names, a class or function the declaration `export=`.
+function lastModuleValue(
+  symbol: ts.Symbol,
+  checker: ts.TypeChecker,
+  groupFor: (node: ts.Node) => string | null,
+  seen: Set<ts.Symbol>
+): string[] | null {
+  const assignments = (symbol.declarations ?? []).filter(
+    (d): d is ts.BinaryExpression =>
+      ts.isBinaryExpression(d) && isModuleExports(d.left)
+  );
+  if (assignments.length < 2) return null;
+  const last = assignments.reduce((a, b) => (b.pos > a.pos ? b : a));
+  let value = bare(last.right);
+  while (
+    ts.isBinaryExpression(value) &&
+    value.operatorToken.kind === ts.SyntaxKind.EqualsToken
+  ) {
+    value = bare(value.right);
+  }
+  if (
+    ts.isIdentifier(value) ||
+    ts.isPropertyAccessExpression(value) ||
+    ts.isElementAccessExpression(value)
+  ) {
+    return groupsOf(symbolOfValue(value, checker), checker, groupFor, seen);
+  }
+  const group = groupFor(last);
+  return group === null ? [] : [group];
+}
+
+// The `export=` symbol of the module an import or `require` names.
+function importedModuleValue(
+  symbol: ts.Symbol,
+  checker: ts.TypeChecker
+): ts.Symbol | undefined {
+  for (const declaration of symbol.declarations ?? []) {
+    let specifier: ts.Expression | undefined;
+    if (
+      ts.isVariableDeclaration(declaration) &&
+      declaration.initializer !== undefined
+    ) {
+      const call = bare(declaration.initializer);
+      if (ts.isCallExpression(call) && requiredModule(call) !== null) {
+        specifier = call.arguments[0];
+      }
+    } else if (
+      ts.isImportEqualsDeclaration(declaration) &&
+      ts.isExternalModuleReference(declaration.moduleReference)
+    ) {
+      specifier = declaration.moduleReference.expression;
+    } else if (ts.isImportClause(declaration)) {
+      specifier = declaration.parent.moduleSpecifier;
+    }
+    if (specifier === undefined) continue;
+    const target = checker.getSymbolAtLocation(specifier);
+    const value = target?.exports?.get('export=' as ts.__String);
+    if (value !== undefined) return value;
+  }
+  return undefined;
 }
 
 // True for a CommonJS export the file assigns more than once, such as
@@ -2037,18 +2127,26 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
 
   const ownGroups = [...new Set(groups)].sort();
 
-  // What evaluated code may use: the file's declarations and the values it
-  // imports. Globals from other files are left out, since a script with
-  // thousands of them would list them at every `eval`; so are imports of
-  // types only. Worked out once per file.
-  let evaluated: string[] | null = null;
-  const evalCandidates = (): string[] => {
-    if (evaluated !== null) return evaluated;
+  // What evaluated code may use: the file's declarations and the values
+  // imported where it runs, in scope there. Globals from other files are
+  // left out, since a script with thousands of them would list them at
+  // every `eval`; so are imports of types only. Worked out once per
+  // enclosing function.
+  const evaluated = new Map<ts.Node, string[]>();
+  const evalCandidates = (site: ts.Node): string[] => {
+    let scope: ts.Node = site;
+    while (!ts.isFunctionLike(scope) && !ts.isSourceFile(scope)) {
+      scope = scope.parent;
+    }
+    const known = evaluated.get(scope);
+    if (known !== undefined) return known;
     const visible = new Set(ownGroups);
+    // Values too, so a parameter or local hides an import of its name.
     for (const symbol of checker.getSymbolsInScope(
-      source,
-      ts.SymbolFlags.Alias
+      site,
+      ts.SymbolFlags.Value | ts.SymbolFlags.Alias
     )) {
+      if ((symbol.flags & ts.SymbolFlags.Alias) === 0) continue;
       if (
         !(symbol.declarations ?? []).some(
           (d) =>
@@ -2070,8 +2168,9 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
         visible.add(group);
       }
     }
-    evaluated = [...visible].sort();
-    return evaluated;
+    const candidates = [...visible].sort();
+    evaluated.set(scope, candidates);
+    return candidates;
   };
 
   const imports: Import[] = file.imports.map((draft, i) => {
@@ -2186,6 +2285,19 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
         imported = true;
         continue;
       }
+      // Only a declaration with a value at run time: an interface or a type
+      // alias beside a value import leaves the value to the import.
+      if (
+        !ts.isVariableDeclaration(declaration) &&
+        !ts.isFunctionDeclaration(declaration) &&
+        !ts.isClassDeclaration(declaration) &&
+        !(
+          ts.isEnumDeclaration(declaration) &&
+          !hasModifier(declaration, ts.SyntaxKind.ConstKeyword)
+        )
+      ) {
+        continue;
+      }
       const group = groupFor(declaration);
       if (group !== null) values.add(group);
     }
@@ -2275,7 +2387,8 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
         ? { specifier: required, foreign: false }
         : null;
     }
-    // `await import('m')`, and a `const` it initializes.
+    // `await import('m')`, and a variable it initializes that nothing
+    // assigns again.
     const imported = awaitedImport(expression);
     if (imported !== null) {
       return missingModule(imported)
@@ -2290,7 +2403,8 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
       declaration !== undefined &&
       ts.isVariableDeclaration(declaration) &&
       ts.isVariableDeclarationList(declaration.parent) &&
-      (declaration.parent.flags & ts.NodeFlags.Const) !== 0 &&
+      ((declaration.parent.flags & ts.NodeFlags.Const) !== 0 ||
+        neverReassigned(declaration)) &&
       declaration.initializer !== undefined
     ) {
       const awaited = awaitedImport(declaration.initializer);
@@ -2326,6 +2440,52 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
       }
     }
     return found;
+  };
+
+  // True when nothing assigns the variable again after its declaration,
+  // looked for where it is in scope.
+  const reassigned = new Map<ts.Node, boolean>();
+  const neverReassigned = (declaration: ts.VariableDeclaration): boolean => {
+    if (!ts.isIdentifier(declaration.name)) return false;
+    const known = reassigned.get(declaration);
+    if (known !== undefined) return !known;
+    const symbol = checker.getSymbolAtLocation(declaration.name);
+    let scope: ts.Node = declaration;
+    while (!ts.isFunctionLike(scope) && !ts.isSourceFile(scope)) {
+      scope = scope.parent;
+    }
+    const same = (node: ts.Expression): boolean => {
+      const target = bare(node);
+      return (
+        ts.isIdentifier(target) &&
+        target.text === (declaration.name as ts.Identifier).text &&
+        checker.getSymbolAtLocation(target) === symbol
+      );
+    };
+    let found = false;
+    const look = (node: ts.Node): void => {
+      if (found) return;
+      if (
+        (ts.isBinaryExpression(node) &&
+          node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+          node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+          (same(node.left) ||
+            ts.isObjectLiteralExpression(node.left) ||
+            ts.isArrayLiteralExpression(node.left))) ||
+        ((ts.isPrefixUnaryExpression(node) ||
+          ts.isPostfixUnaryExpression(node)) &&
+          (node.operator === ts.SyntaxKind.PlusPlusToken ||
+            node.operator === ts.SyntaxKind.MinusMinusToken) &&
+          same(node.operand))
+      ) {
+        found = true;
+        return;
+      }
+      ts.forEachChild(node, look);
+    };
+    look(scope);
+    reassigned.set(declaration, found);
+    return !found;
   };
 
   // The name an `import('m').A.B` type takes from its module: its first.
@@ -2492,7 +2652,7 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
             ...nodeSpan(node),
             reason: 'eval',
             name: null,
-            candidates: evalCandidates(),
+            candidates: evalCandidates(node),
           });
         }
       }

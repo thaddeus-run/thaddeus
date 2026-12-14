@@ -797,6 +797,31 @@ export function use(any: any, box: Box) {
         'globals.js': 'var shared = 1;\n',
         'evt.ts':
           "import type { Opt } from './types';\nimport { Val } from './types';\nexport function run(s: string) { return [Val, eval(s)]; }\n",
+        // ... and what a function requires, not an import it shadows.
+        'evr.js':
+          "exports.f = function () { const { Crate } = require('./box'); return eval('Crate'); };\n",
+        'evs.ts':
+          "import { Val } from './types';\nexport function run(Val: number) { return eval('Val'); }\n",
+        // A call of an imported function beside a local interface of its
+        // name calls the function.
+        'vimp.ts': 'export function Fn() { return 1; }\n',
+        'vuse.ts':
+          "import { Fn } from './vimp';\ninterface Fn { a: string }\nexport function use() { return Fn(); }\n",
+        // `module['exports'] = …` is the module's own value too.
+        'bracket.js': 'module["exports"] = class Lib { run() {} };\n',
+        // A name then a function: the function is what the module exports.
+        'mx2.js':
+          'function first() { return 1; }\nmodule.exports = first;\nmodule.exports = () => 2;\n',
+        'mx2use.ts': "import d from './mx2';\nd();\n",
+        'mx2req.js': "const r = require('./mx2');\nr();\n",
+        // A `let` nothing assigns again keeps its import origin.
+        'letimp.ts':
+          "export async function k() { let mod = await import('@acme/box'); return mod.Crate; }\n",
+        // A qualified JSDoc typedef is left out; others keep source order.
+        'qtd.js':
+          '/** @typedef {string} A.Item */\n/** @typedef {number} B.Item */\nexport const u = 1;\n',
+        'order.js':
+          'export const one = 1;\n/** @typedef {string} Two */\nexport const three = 3;\n',
       },
       'modules-head'
     );
@@ -809,6 +834,34 @@ export function use(any: any, box: Box) {
       ['mx.js#final'],
       ['mx.js#final'],
     ]);
+    expect([
+      called('mx2use.ts'),
+      called('mx2req.js')?.slice(-1),
+      called('vuse.ts'),
+    ]).toEqual([['mx2.js#export='], ['mx2.js#export='], ['vimp.ts#Fn']]);
+    expect([
+      Object.keys(ids(modules, 'bracket.js')),
+      modules.symbolsIn('qtd.js').map((s) => s.display),
+      modules.symbolsIn('order.js').map((s) => s.display),
+    ]).toEqual([
+      ['bracket.js#export=', 'bracket.js#export=.run'],
+      ['qtd.js#u'],
+      ['order.js#one', 'order.js#Two', 'order.js#three'],
+    ]);
+    expect(
+      modules.structure.files
+        .get('letimp.ts')
+        ?.ambiguities.map((a) => [a.reason, a.name, a.candidates.length])
+    ).toEqual([['unresolved-import', 'Crate', 1]]);
+    const evalOf = (path: string) =>
+      modules.structure.files
+        .get(path)
+        ?.ambiguities.find((a) => a.reason === 'eval')
+        ?.candidates.map((c) => modules.idOf(c));
+    expect(evalOf('evr.js')).toContain(ids(modules, 'box.ts')['box.ts#Crate']);
+    expect(evalOf('evs.ts')).not.toContain(
+      ids(modules, 'types.ts')['types.ts#Val']
+    );
     expect(
       modules.symbolsIn('exd.js').map((s) => [s.display, s.id !== null])
     ).toEqual([

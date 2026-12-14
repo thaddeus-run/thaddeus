@@ -151,7 +151,7 @@ server bundle was 61 MB, against 82 MB for a local build.
 ## Review
 
 Codex `gpt-6.3-astra` at high reasoning effort reviewed the change. Two attempts
-stopped on its provider's cybersecurity filter before reviewing. Fifteen rounds
+stopped on its provider's cybersecurity filter before reviewing. Sixteen rounds
 completed. The first found a blocker (ids that depended on the parse cache) and
 ten other confirmed problems; the second found two blockers (a held merged id
 lost after another save, calls left stale through global declarations) and six
@@ -418,7 +418,27 @@ checks the bounds and the full per-symbol count, and failed on ce52b80. The
 Codex reviewer then found an interface's `extends` of a name shared by an
 imported type and a local value going to the value, and a JSDoc `@typedef` in
 JavaScript declaring nothing, so references to it from other files were lost;
-both are fixed with assertions that failed on 47cbbd2.
+both are fixed with assertions that failed on 47cbbd2. A last bot finding, an
+import-equals of a module that exports a class with `export =` recording no
+reference to the class, is fixed with an assertion that failed on 574afd3.
+
+The sixteenth round, limited to regressions since 247abce, found three in
+ordinary code and four smaller ones. The local-value rule for a name shared by
+an import and a local declaration took an interface or type alias as the value
+(`import { Fn }` beside `interface Fn` gave `Fn()` to the interface); only a
+variable, function, class or enum counts now. The bracketed
+`module['exports'] = class { … }` declared nothing; it is the module's own value
+too. A module assigning a name and then a function to `module.exports` sent its
+importers to the name; a module's `module.exports` assigned more than once now
+stands for its last value, from an import or a `require` alike. An unmodified
+`let` from `await import` had lost its import origin; a variable nothing assigns
+again counts. `eval` candidates, worked out per file, missed a `require` inside
+the function and kept an import a parameter hides; they are worked out once per
+enclosing function now, and the reviewer's 500-`eval` probe still answers in
+47,940 bytes and 271 ms. A qualified JSDoc typedef (`A.Item`) became two
+ambiguous `Item` declarations and is left out again, and typedefs are declared
+in source order. Assertions that failed on f8328e4 cover each; this repository's
+own code gives the same declarations, references and calls as before.
 
 While this round ran, the full `tenant-trusted.test.ts` twice lost its local
 Worker partway through (`write EPIPE`). A bisect of the commits found no commit

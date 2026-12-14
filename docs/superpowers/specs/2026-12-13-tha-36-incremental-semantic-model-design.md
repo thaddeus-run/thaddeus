@@ -162,31 +162,33 @@ reached; one assigned once stands for what it is assigned, also when a property
 is added to it. Names taken from a missing module by the global `require`
 (destructured, `require('m').A`, or, in JavaScript, through
 `const m = require('m')`), by `await import('m')` (destructured, or through a
-variable it initializes), a JSDoc `@import` or an `import('m').A.B` type (its
-first name) are reported as `unresolved-import` like an import, once, where they
-are taken (a parameter or local named `require` is not the loader there, though
-the import list and JavaScript's `const m = require('m')` under that name still
-read it as one, as the compiler does), and so are members of a namespace of a
-missing package that reaches a file through `export * as ns` and an import of
-`ns`; a package that only forwards a missing module is not the missing one. A
-`require` of a module the revision analyzes leaves its names to the checker. A
-type imported under the name of a local value (`import type { Fn }` beside
-`const Fn`) is one symbol to the compiler: its type positions (an interface's
-`extends` included) and the import or export of the name are the type, and its
-uses as a value (a class's `extends` included) are the local value. A namespace
-re-exported from a relative module that does not analyze
-(`export * as api from './broken'`), used through an import of `api` in another
-file, counts as an unresolved member rather than an `unanalyzed-target`, since a
-file's resolution does not read another file's module resolution. Two
-`export default` declarations in one file, named or not, are an ambiguous
-locator; `export { f as default }` beside one is not counted. Tests check that a
-model brought forward through entries holds exactly the structure a model built
-from nothing holds, for plain imports, a global declared from an import, a
-module augmentation, a JSDoc import type, a JSDoc `@import`, a global JSDoc
-typedef, a UMD global, a script `var` in a block, a dynamic import with options,
-an assignment to `globalThis`, a `no-default-lib` directive and a JSX import
-source, and that a parse cache too small to keep anything gives the same ids as
-one that keeps everything.
+variable it initializes that nothing assigns again), a JSDoc `@import` or an
+`import('m').A.B` type (its first name) are reported as `unresolved-import` like
+an import, once, where they are taken (a parameter or local named `require` is
+not the loader there, though the import list and JavaScript's
+`const m = require('m')` under that name still read it as one, as the compiler
+does), and so are members of a namespace of a missing package that reaches a
+file through `export * as ns` and an import of `ns`; a package that only
+forwards a missing module is not the missing one. A `require` of a module the
+revision analyzes leaves its names to the checker. A type imported under the
+name of a local value (`import type { Fn }` beside `const Fn`) is one symbol to
+the compiler: its type positions (an interface's `extends` included) and the
+import or export of the name are the type, and its uses as a value (a class's
+`extends` included) are the local value when that declaration has a value (a
+variable, function, class or enum; an interface or type alias beside a value
+import leaves the value to the import). A namespace re-exported from a relative
+module that does not analyze (`export * as api from './broken'`), used through
+an import of `api` in another file, counts as an unresolved member rather than
+an `unanalyzed-target`, since a file's resolution does not read another file's
+module resolution. Two `export default` declarations in one file, named or not,
+are an ambiguous locator; `export { f as default }` beside one is not counted.
+Tests check that a model brought forward through entries holds exactly the
+structure a model built from nothing holds, for plain imports, a global declared
+from an import, a module augmentation, a JSDoc import type, a JSDoc `@import`, a
+global JSDoc typedef, a UMD global, a script `var` in a block, a dynamic import
+with options, an assignment to `globalThis`, a `no-default-lib` directive and a
+JSX import source, and that a parse cache too small to keep anything gives the
+same ids as one that keeps everything.
 
 ### Coverage
 
@@ -219,10 +221,11 @@ Every answer says how complete it is:
   does not hold), `unanalyzed-target` (a name imported or re-exported from a
   file that does not analyze, also through `require('./x').A`; side-effect
   imports, `export *` and a bare `require` of such a file are listed as imports
-  only), `eval` (with the file's declarations and the values it imports as
-  candidates; not types it imports, and not another script's globals, which a
-  script with thousands of them would list at every `eval`), `with`,
-  `computed-require` and `computed-import`;
+  only), `eval` (with the file's declarations and the values imported where it
+  runs, worked out once per enclosing function, as candidates; not types it
+  imports, and not another script's globals, which a script with thousands of
+  them would list at every `eval`), `with`, `computed-require` and
+  `computed-import`;
 - ambiguous locators: two declarations at one locator that do not merge, such as
   two function bodies, two classes, `let x` beside `var x`, or a non-exported
   interface in two blocks of one namespace. The checker's symbols decide. They
@@ -424,18 +427,19 @@ bundle was 61 MB against 82 MB for a local build.
   `module.exports = {…}` objects are not declarations; top-level `exports.x = …`
   assignments are, and two assignments to one export are one symbol. A JSDoc
   `@typedef` or `@callback` in a JavaScript file is a type at the top of the
-  file, as a type alias is. An arrow function, function expression or class
-  expression exported by `export default` is the declaration `default`, as
-  `export default function` is; one exported by `export =`, or assigned to
-  `module.exports` at the top of a JavaScript file the compiler reads as
+  file, as a type alias is, in source order; a qualified one such as `A.Item` is
+  not. An arrow function, function expression or class expression exported by
+  `export default` is the declaration `default`, as `export default function`
+  is; one exported by `export =`, or assigned to `module.exports` (or
+  `module['exports']`) at the top of a JavaScript file the compiler reads as
   CommonJS (also in a chain such as
   `exports = module.exports = function app() {}`), is the declaration `export=`,
   the compiler's name for the module's own value, so it never meets an
   `exports.default`. Another expression exported that way is not a declaration,
   and neither is `module.exports = …` in a `.cts` file, where the compiler reads
-  `export =` instead. `module.exports` assigned twice is one symbol; when one of
-  its values is a name, an import or `require` of the module reaches that name,
-  as the checker resolves it.
+  `export =` instead. `module.exports` assigned twice is one symbol, which an
+  import or `require` of the module reaches as its last value: a name assigned
+  last stands for what it names, a class or function the declaration `export=`.
 - The journal fold does not check fields the graph does not read, such as an
   entry's actor. A process that never read the original of a replaced record,
   one started after the replacement, takes the store's history as it finds it,
