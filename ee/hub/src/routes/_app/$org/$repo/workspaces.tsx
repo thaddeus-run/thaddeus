@@ -776,10 +776,16 @@ function FileGraph({ file }: { file: GraphFile }): ReactNode {
               <code>{a.name}</code>
             </>
           )}
-          {a.candidates.length > 0 &&
-            ` · may refer to ${a.candidates.length} ${a.candidates.length === 1 ? 'symbol' : 'symbols'}`}
+          {a.candidates.length + a.more > 0 &&
+            ` · may refer to ${a.candidates.length + a.more} ${a.candidates.length + a.more === 1 ? 'symbol' : 'symbols'}`}
         </p>
       ))}
+      {file.omitted > 0 && (
+        <p className="text-[13px]">
+          and {file.omitted} more {file.omitted === 1 ? 'place' : 'places'} that
+          cannot be resolved statically
+        </p>
+      )}
     </>
   );
 }

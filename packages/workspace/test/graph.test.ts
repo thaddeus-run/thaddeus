@@ -244,6 +244,44 @@ describe('THA-36 workspace symbol graph', () => {
       summary(await s.workspaces.graph(read, ws.id))
     );
     expect(await ids(restarted, readAfter, ws.id)).toEqual(before);
+
+    // A file of many `eval`s answers with a bounded list: each `eval` may use
+    // every declaration of the file, so the answer lists the first
+    // GRAPH_AMBIGUITIES sites with GRAPH_CANDIDATES ids each, and counts the
+    // rest.
+    const evals = await s.workspaces.create(await alice.can('edit'), {
+      retry: retry(),
+    });
+    const declared = Array.from(
+      { length: 30 },
+      (_, i) => `export function f${i}() {}`
+    );
+    await s.workspaces.write(await alice.can('edit'), evals.id, {
+      retry: retry(),
+      expect: { seq: 0 },
+      edits: [
+        put(
+          'src/evals.ts',
+          [
+            ...declared,
+            ...Array.from({ length: 600 }, () => "eval('x');"),
+          ].join('\n')
+        ),
+      ],
+    });
+    const many = await s.workspaces.graph(read, evals.id, {
+      path: 'src/evals.ts',
+    });
+    expect([
+      many.file?.ambiguities.length,
+      many.file?.omitted,
+      many.file?.ambiguities[0]?.candidates.length,
+      many.file?.ambiguities[0]?.more,
+    ]).toEqual([500, 100, 20, 10]);
+    expect(
+      many.file?.symbols.find((sym) => sym.display === 'src/evals.ts#f0')
+        ?.ambiguities
+    ).toBe(600);
   }, 30_000);
 
   test('refuses partial readers and reports bounds, analyzer failure and damaged entries without guessing, then recovers', async () => {

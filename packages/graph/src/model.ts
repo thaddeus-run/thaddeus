@@ -704,9 +704,15 @@ export class SemanticModel {
         set.add(c.from === null ? null : key(c.from));
         usage.callers.set(k, set);
       }
+      // Sites that share one candidate list, such as every `eval` of a
+      // file, are counted once per list, times the sites.
+      const sites = new Map<readonly string[], number>();
       for (const a of file.ambiguities) {
-        for (const k of new Set(a.candidates.map(key))) {
-          usage.ambiguities.set(k, (usage.ambiguities.get(k) ?? 0) + 1);
+        sites.set(a.candidates, (sites.get(a.candidates) ?? 0) + 1);
+      }
+      for (const [candidates, count] of sites) {
+        for (const k of new Set(candidates.map(key))) {
+          usage.ambiguities.set(k, (usage.ambiguities.get(k) ?? 0) + count);
         }
       }
     }

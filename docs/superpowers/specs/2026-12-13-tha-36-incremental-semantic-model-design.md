@@ -364,7 +364,11 @@ HTTP or MCP yet; THA-42 and THA-148 own the query API.
   the last refresh did (`rebuilt`, entries applied, files parsed, resolved and
   reused, milliseconds), the identity changes of the latest entries (the base
   left out, at most 20 births and 20 ends each), and, for `path`, that file's
-  symbols, imports and ambiguities with candidate ids.
+  symbols, imports and ambiguities with candidate ids: the first 500
+  ambiguities, each with its first 20 ids and a count of the rest, and a count
+  of the ambiguities left out. Every `eval` of a file may use every declaration
+  in it, so a file of thousands of each would otherwise answer with millions of
+  ids. A symbol's own count of ambiguities is not cut.
 
 Nothing is persisted. A restarted process rebuilds the model from the base and
 the journal and computes the same ids, which the tests check.

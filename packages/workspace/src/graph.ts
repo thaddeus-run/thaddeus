@@ -58,7 +58,9 @@ export interface GraphAmbiguity {
   readonly line: number;
   readonly start: number;
   readonly end: number;
+  // The first GRAPH_CANDIDATES ids it may refer to, and how many more.
   readonly candidates: readonly string[];
+  readonly more: number;
 }
 
 /** The graph of one file. */
@@ -71,8 +73,17 @@ export interface GraphFile {
   readonly diagnostics: readonly Diagnostic[];
   readonly symbols: readonly GraphSymbol[];
   readonly imports: readonly Import[];
+  // The first GRAPH_AMBIGUITIES ambiguities, in the order they occur, and how
+  // many more the file has.
   readonly ambiguities: readonly GraphAmbiguity[];
+  readonly omitted: number;
 }
+
+// How much of a file's ambiguities one answer lists. Every `eval` of a file
+// may use every declaration in it, so a file of thousands of each would
+// otherwise answer with millions of ids.
+export const GRAPH_AMBIGUITIES = 500;
+export const GRAPH_CANDIDATES = 20;
 
 /** What one `graph` call did to bring the graph forward. */
 export interface GraphUpdate {
@@ -244,6 +255,7 @@ function fileOf(model: SemanticModel, path: string): GraphFile | null {
           symbols: [],
           imports: [],
           ambiguities: [],
+          omitted: 0,
         }
       : null;
   }
@@ -272,15 +284,20 @@ function fileOf(model: SemanticModel, path: string): GraphFile | null {
     diagnostics: file.diagnostics,
     symbols,
     imports: file.imports,
-    ambiguities: file.ambiguities.map((a) => ({
-      reason: a.reason,
-      name: a.name,
-      line: a.line,
-      start: a.start,
-      end: a.end,
-      candidates: a.candidates
+    ambiguities: file.ambiguities.slice(0, GRAPH_AMBIGUITIES).map((a) => {
+      const ids = a.candidates
         .map((group) => model.idOf(group))
-        .filter((id): id is string => id !== null),
-    })),
+        .filter((id): id is string => id !== null);
+      return {
+        reason: a.reason,
+        name: a.name,
+        line: a.line,
+        start: a.start,
+        end: a.end,
+        candidates: ids.slice(0, GRAPH_CANDIDATES),
+        more: Math.max(0, ids.length - GRAPH_CANDIDATES),
+      };
+    }),
+    omitted: Math.max(0, file.ambiguities.length - GRAPH_AMBIGUITIES),
   };
 }

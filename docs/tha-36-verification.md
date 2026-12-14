@@ -408,7 +408,13 @@ added a named export chained with `module.exports`
 (`exports.A = module.exports = class { … }`) that declared only `A`, and a call
 of a local value that shares a name with an imported type going to the type;
 both are fixed with assertions that failed on 7f97f46. A namespace re-exported
-from a relative module that does not analyze is a documented limit.
+from a relative module that does not analyze is a documented limit. Its
+follow-up on the `eval` thread pointed out that a file with thousands of
+declarations and thousands of `eval`s still answered with every candidate id at
+every site; the file answer now lists the first 500 ambiguities with 20 ids each
+and counts the rest, and the model counts a shared candidate list once per site
+instead of walking it again. A service test with 600 `eval`s and 30 declarations
+checks the bounds and the full per-symbol count, and failed on ce52b80.
 
 While this round ran, the full `tenant-trusted.test.ts` twice lost its local
 Worker partway through (`write EPIPE`). A bisect of the commits found no commit
