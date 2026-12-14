@@ -1007,16 +1007,18 @@ function declarationsOf(
           scoped ? 'impl' : null
         );
       }
-      // `const A = class { foo() {} }` declares A's members too.
+      // `const A = class { foo() {} }` declares A's members too, also in
+      // parentheses or under `as`.
+      const initializer =
+        declaration.initializer === undefined
+          ? undefined
+          : bare(declaration.initializer);
       if (
         ts.isIdentifier(declaration.name) &&
-        declaration.initializer !== undefined &&
-        ts.isClassExpression(declaration.initializer)
+        initializer !== undefined &&
+        ts.isClassExpression(initializer)
       ) {
-        members(declaration.initializer.members, [
-          ...container,
-          declaration.name.text,
-        ]);
+        members(initializer.members, [...container, declaration.name.text]);
       }
     }
   };
@@ -1209,7 +1211,7 @@ function declarationsOf(
           declared?.parent !== undefined &&
           declared.parent === bound.symbol
         ) {
-          const right = statement.expression.right;
+          const right = bare(statement.expression.right);
           const kind: SymbolKind =
             ts.isFunctionExpression(right) || ts.isArrowFunction(right)
               ? 'function'

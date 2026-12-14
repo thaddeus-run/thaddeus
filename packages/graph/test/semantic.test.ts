@@ -362,6 +362,9 @@ function twice() {}
         "function refresh() {}\nexport { refresh as 'public-refresh' };\n",
       'src/strre.ts':
         "export { 'public-refresh' as refreshed } from './strexport';\n",
+      // A class expression in parentheses declares its members too.
+      'src/parenclass.ts': 'export const Boxy = (class { lid() {} });\n',
+      'src/parenclass.js': 'exports.Klass = (class { lid() {} });\n',
       // A namespace of a missing module, re-exported and imported by name.
       'src/nsre.ts': "export * as remote from '@acme/box';\n",
       'src/nsuse.ts':
@@ -536,6 +539,15 @@ export function use(any: any, box: Box) {
       ['unresolved-import', 'Crate', [boxId]],
       ['unresolved-import', 'Box', [boxId]],
       ['unresolved-import', 'Crate', [boxId]],
+    ]);
+    expect([
+      ...Object.keys(ids(model, 'src/parenclass.ts')),
+      ...Object.keys(ids(model, 'src/parenclass.js')),
+    ]).toEqual([
+      'src/parenclass.ts#Boxy',
+      'src/parenclass.ts#Boxy.lid',
+      'src/parenclass.js#Klass',
+      'src/parenclass.js#Klass.lid',
     ]);
     expect(reasons('src/nsuse.ts')).toEqual([
       ['unresolved-import', 'Box', [boxId]],
