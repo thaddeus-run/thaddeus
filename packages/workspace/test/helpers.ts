@@ -10,6 +10,7 @@ import {
   type Scope,
 } from '@thaddeus.run/authority';
 import { Client } from '@thaddeus.run/client';
+import type { Analyzer } from '@thaddeus.run/graph';
 import { Identity, ready } from '@thaddeus.run/identity';
 import {
   MigrationError,
@@ -34,6 +35,7 @@ import {
   WorkspaceError,
   WorkspaceRefusal,
   Workspaces,
+  type WorkspacesOptions,
 } from '../src';
 
 await ready();
@@ -161,6 +163,13 @@ export async function service(
     identity?: Identity;
     rootBytes?: Uint8Array;
     pageInspect?: number;
+    // Builds the analyzer `graph` uses, once per service, so a reopened
+    // service starts with nothing parsed, as a restarted process does.
+    analyzer?: () => Analyzer;
+    graph?: Pick<
+      WorkspacesOptions,
+      'graphLimits' | 'graphEntries' | 'cachedGraphs' | 'cachedWorkspaces'
+    >;
   } = {}
 ): Promise<Service> {
   const clock = opts.clock ?? new Clock();
@@ -194,6 +203,8 @@ export async function service(
     ...(opts.pageInspect === undefined
       ? {}
       : { pageInspect: opts.pageInspect }),
+    ...(opts.analyzer === undefined ? {} : { analyzer: opts.analyzer() }),
+    ...opts.graph,
   });
   return {
     clock,

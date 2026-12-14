@@ -1,5 +1,6 @@
 import { PatchDiff } from '@pierre/diffs/react';
 import { createFileRoute, Link } from '@tanstack/react-router';
+import type { GraphFile, GraphResult } from '@thaddeus.run/workspace';
 import { type ReactNode, useEffect, useState } from 'react';
 
 import { Loading, PENDING } from '@/components/loading';
@@ -20,6 +21,7 @@ const fields = [
   'after',
   'position',
   'checkpointAfter',
+  'graph',
 ] as const;
 type Search = Partial<Record<(typeof fields)[number], string>>;
 
@@ -309,7 +311,11 @@ function Inspection({ data }: { data: WorkspaceInspection }): ReactNode {
   const { workspace: w, changes, lastSave, checkpoints, landing, file } = data;
   const search = Route.useSearch();
   const previous = search.from === 'previous';
-  const filePage = { workspace: w.id, checkpointAfter: search.checkpointAfter };
+  const filePage = {
+    workspace: w.id,
+    checkpointAfter: search.checkpointAfter,
+    graph: search.graph,
+  };
   const paths = previous ? (lastSave?.changes ?? []) : changes.changes;
   const next = changes.next;
   return (
@@ -405,12 +411,20 @@ function Inspection({ data }: { data: WorkspaceInspection }): ReactNode {
         <div className="flex flex-wrap items-center gap-3">
           <h2 className="font-semibold">File changes</h2>
           <nav className="seg" aria-label="Compare changes">
-            <Link to="." search={{ workspace: w.id }} {...open(!previous)}>
+            <Link
+              to="."
+              search={{ workspace: w.id, graph: search.graph }}
+              {...open(!previous)}
+            >
               {!previous && <SegHere id="compare" />}Since base
             </Link>
             <Link
               to="."
-              search={{ workspace: w.id, from: 'previous' }}
+              search={{
+                workspace: w.id,
+                from: 'previous',
+                graph: search.graph,
+              }}
               {...open(previous)}
             >
               {previous && <SegHere id="compare" />}Last save
@@ -464,7 +478,314 @@ function Inspection({ data }: { data: WorkspaceInspection }): ReactNode {
           </Link>
         )}
       </section>
-      {file !== null && <FileChange file={file} seq={w.seq} />}
+      {data.graph === null
+        ? // A deploy builds without the analyzer: nothing to offer there.
+          __HUB_ANALYZER__ && (
+            <section className="panel flex flex-wrap items-center gap-3 p-4">
+              <h2 className="font-semibold">Symbol graph</h2>
+              <Link
+                to="."
+                className="lnk"
+                search={{ ...search, graph: '1' }}
+                data-testid="show-graph"
+              >
+                Show symbol graph
+              </Link>
+              <span className="text-muted text-[13px]">
+                The first one loads the analyzer, which takes a few seconds.
+              </span>
+            </section>
+          )
+        : !noAnalyzer(data.graph) && <GraphPanel graph={data.graph} />}
+      {file !== null && (
+        <FileChange
+          file={file}
+          seq={w.seq}
+          graph={
+            data.graph !== null && 'at' in data.graph && !noAnalyzer(data.graph)
+              ? data.graph
+              : null
+          }
+        />
+      )}
+    </>
+  );
+}
+
+// A hub built without the analyzer, as a deploy is: the page shows what it
+// showed before graphs existed.
+function noAnalyzer(graph: NonNullable<WorkspaceInspection['graph']>): boolean {
+  return (
+    'at' in graph && graph.state === 'unavailable' && graph.analyzer === null
+  );
+}
+
+const STATE: Record<GraphResult['state'], string> = {
+  ready: 'Current',
+  behind: 'Catching up',
+  unavailable: 'Unavailable',
+  failed: 'Analyzer failed',
+};
+
+const UNANALYZED: Record<string, string> = {
+  syntax: 'syntax error',
+  encoding: 'not UTF-8',
+  'too-large': 'over the size bound',
+  bounds: 'the workspace is over the analyzer bounds',
+};
+
+// Ends `text` with a full stop unless the compiler's message already does.
+function sentence(text: string): string {
+  return text.endsWith('.') ? text : `${text}.`;
+}
+
+// "the base" or "save #n": the journal position a graph describes.
+function saveName(seq: number): string {
+  return seq === 0 ? 'the base' : `save #${seq}`;
+}
+
+// The workspace's symbol graph (THA-36): which save it describes against the
+// newest one, how complete it is, and what the last refresh analyzed.
+function GraphPanel({
+  graph,
+}: {
+  graph: NonNullable<WorkspaceInspection['graph']>;
+}): ReactNode {
+  if (graph.state === 'building') {
+    return (
+      <section className="panel space-y-2 p-4" data-testid="graph">
+        <div className="flex flex-wrap items-center gap-3">
+          <h2 className="font-semibold">Symbol graph</h2>
+          <span className="tag">Building</span>
+        </div>
+        <p className="text-muted">
+          The service is analyzing this workspace. A later refresh shows the
+          graph.
+        </p>
+      </section>
+    );
+  }
+  if (!('at' in graph)) {
+    return (
+      <section className="panel space-y-2 p-4" data-testid="graph">
+        <h2 className="font-semibold">Symbol graph</h2>
+        <p className="text-muted">
+          The graph is built from every file, and your share leaves out{' '}
+          {graph.hidden} {graph.hidden === 1 ? 'file' : 'files'}. Ask the owner
+          to share read access to every path.
+        </p>
+      </section>
+    );
+  }
+  const { at, coverage, update } = graph;
+  const changes = [...graph.identity]
+    .reverse()
+    .filter((c) => c.born.length + c.ended.length + c.declared.length > 0)
+    .slice(0, 5);
+  return (
+    <section className="panel space-y-2 p-4 wrap-anywhere" data-testid="graph">
+      <div className="flex flex-wrap items-center gap-3">
+        <h2 className="font-semibold">Symbol graph</h2>
+        <span className={graph.state === 'ready' ? 'tag tag-accent' : 'tag'}>
+          {STATE[graph.state]}
+        </span>
+        {at !== null && (
+          <span>
+            Describes {saveName(at.seq)}
+            {at.seq !== graph.head.seq &&
+              `, ${graph.head.seq - at.seq} behind save #${graph.head.seq}`}
+          </span>
+        )}
+      </div>
+      {graph.reason !== null && (
+        <p className={graph.state === 'failed' ? 'text-refuse' : 'text-muted'}>
+          {graph.reason}
+        </p>
+      )}
+      {graph.analyzer !== null && (
+        <p className="text-muted">
+          Analyzer <code>{graph.analyzer.version}</code>
+          {at !== null && (
+            <>
+              {' '}
+              · revision{' '}
+              <code title={at.revision}>{at.revision.slice(0, 12)}</code>
+            </>
+          )}
+        </p>
+      )}
+      {coverage !== null && graph.counts !== null && (
+        <>
+          <p>
+            {coverage.analyzed} of {coverage.supported} TypeScript and
+            JavaScript files analyzed · {graph.counts.symbols} symbols ·{' '}
+            {graph.counts.references} references · {graph.counts.calls} calls ·{' '}
+            {coverage.unsupported} other files not analyzed
+          </p>
+          {coverage.unanalyzed.map((u) => (
+            <p key={u.path}>
+              Not analyzed · <code>{u.path}</code> · {UNANALYZED[u.reason]}
+              {u.diagnostics[0] !== undefined &&
+                ` at line ${u.diagnostics[0].line}: ${u.diagnostics[0].message}`}
+            </p>
+          ))}
+          {coverage.generated.length > 0 && (
+            <p className="text-muted">
+              Generated, analyzed but never edited by the service:{' '}
+              {coverage.generated.map((path, i) => (
+                <span key={path}>
+                  {i > 0 && ', '}
+                  <code>{path}</code>
+                </span>
+              ))}
+            </p>
+          )}
+          {coverage.excluded.length > 0 && (
+            <p className="text-muted">
+              Excluded by <code>.gitattributes</code>:{' '}
+              {coverage.excluded.map((path, i) => (
+                <span key={path}>
+                  {i > 0 && ', '}
+                  <code>{path}</code>
+                </span>
+              ))}
+            </p>
+          )}
+          <p className="text-muted">
+            {coverage.ambiguities} places that may refer to a symbol but cannot
+            be resolved statically · {coverage.unresolved} that resolve to
+            nothing and name no symbol here
+            {coverage.ambiguousLocators.length > 0 &&
+              ` · ${coverage.ambiguousLocators.length} ${coverage.ambiguousLocators.length === 1 ? 'name' : 'names'} declared twice, with no id`}
+            {coverage.unverified > 0 &&
+              ` · ${coverage.unverified} ${coverage.unverified === 1 ? 'symbol' : 'symbols'} held from ${coverage.unverified === 1 ? "its file's" : "their files'"} last analyzed save`}
+          </p>
+        </>
+      )}
+      {update !== null && (
+        <p className="text-muted text-[13px]">
+          Last refresh ·{' '}
+          {update.rebuilt
+            ? `rebuilt from the base and ${update.entries} ${update.entries === 1 ? 'save' : 'saves'}`
+            : update.entries === 0
+              ? 'nothing new'
+              : `applied ${update.entries} ${update.entries === 1 ? 'save' : 'saves'}`}
+          {(update.rebuilt || update.entries > 0) &&
+            ` · parsed ${update.parsed}, re-resolved ${update.resolved}, kept ${update.reused} files`}{' '}
+          · {update.ms} ms
+        </p>
+      )}
+      {changes.length > 0 && (
+        <div>
+          <h3 className="font-semibold">Identity changes</h3>
+          {changes.map((c) => (
+            <p key={c.at.seq} className="text-[13px]">
+              {saveName(c.at.seq)}
+              {c.born.map((b) => (
+                <span key={`b${b.id}`}>
+                  {' '}
+                  · new <code>{b.display}</code>
+                </span>
+              ))}
+              {c.ended.map((e) => (
+                <span key={`e${e.id}`}>
+                  {' '}
+                  · ended <code>{e.display}</code> ({e.reason})
+                </span>
+              ))}
+              {c.declared.map((d) => (
+                <span key={`d${d.id}${d.to}`}>
+                  {' '}
+                  · <code>{d.from}</code> renamed to <code>{d.to}</code>
+                </span>
+              ))}
+            </p>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+// The selected file's symbols with their stable ids, its imports and the
+// code in it the analyzer cannot resolve.
+function FileGraph({ file }: { file: GraphFile }): ReactNode {
+  return (
+    <>
+      <h3 className="mt-3 font-semibold">Symbols · graph</h3>
+      {file.status === 'unsupported' && (
+        <p className="text-muted">Not a TypeScript or JavaScript file.</p>
+      )}
+      {file.status === 'excluded' && (
+        <p className="text-muted">
+          Excluded from analysis by <code>.gitattributes</code>.
+        </p>
+      )}
+      {file.status === 'unanalyzed' && (
+        <p>
+          {sentence(
+            `Not analyzed: ${UNANALYZED[file.reason ?? 'syntax']}${
+              file.diagnostics[0] === undefined
+                ? ''
+                : ` at line ${file.diagnostics[0].line}: ${file.diagnostics[0].message}`
+            }`
+          )}{' '}
+          Its symbols keep the ids from its last analyzed save.
+        </p>
+      )}
+      {file.generated && <p className="text-muted">Generated file.</p>}
+      {file.symbols.map((s, i) => (
+        <p
+          key={`${s.display}:${s.locator.kind}:${i}`}
+          className="font-mono text-[13px]"
+        >
+          L{s.line} · <strong>{s.display}</strong> · {s.locator.kind} ·{' '}
+          {s.id === null ? (
+            'no id, declared twice'
+          ) : (
+            <span title={s.id}>{s.id.slice(0, 12)}</span>
+          )}{' '}
+          · {s.references} refs · {s.callers} callers
+          {s.ambiguities > 0 && ` · ${s.ambiguities} unresolved uses`}
+          {s.unverified && ' · unverified'}
+          {s.born !== null && ` · since ${saveName(s.born.seq)}`}
+        </p>
+      ))}
+      {file.imports.length > 0 && (
+        <p className="text-muted text-[13px]">
+          Imports:{' '}
+          {file.imports.map((i, n) => (
+            <span key={`${i.specifier}:${i.start}`}>
+              {n > 0 && ', '}
+              <code>{i.specifier}</code>{' '}
+              {i.resolved !== null
+                ? `→ ${i.resolved}`
+                : i.external
+                  ? '(package, not read)'
+                  : '(not found)'}
+            </span>
+          ))}
+        </p>
+      )}
+      {file.ambiguities.map((a) => (
+        <p key={`${a.start}:${a.reason}`} className="text-[13px]">
+          L{a.line} · cannot resolve statically: {a.reason}
+          {a.name !== null && (
+            <>
+              {' '}
+              <code>{a.name}</code>
+            </>
+          )}
+          {a.candidates.length + a.more > 0 &&
+            ` · may refer to ${a.candidates.length + a.more} ${a.candidates.length + a.more === 1 ? 'symbol' : 'symbols'}`}
+        </p>
+      ))}
+      {file.omitted > 0 && (
+        <p className="text-[13px]">
+          and {file.omitted} more {file.omitted === 1 ? 'place' : 'places'} that
+          cannot be resolved statically
+        </p>
+      )}
     </>
   );
 }
@@ -472,9 +793,11 @@ function Inspection({ data }: { data: WorkspaceInspection }): ReactNode {
 function FileChange({
   file,
   seq,
+  graph,
 }: {
   file: WorkspaceFile;
   seq: number;
+  graph: GraphResult | null;
 }): ReactNode {
   const theme = useTheme();
   return (
@@ -516,9 +839,12 @@ function FileChange({
           file.symbols === null && (
             <p>Outline unavailable because a line exceeds 1,000 characters.</p>
           )}
+        {graph?.file?.path === file.path && <FileGraph file={graph.file} />}
         <p className="text-muted text-[13px]">
-          This workspace has no indexed symbol graph or recorded structured-edit
-          intent.
+          {/* A deploy has no analyzer and says what it said before graphs. */}
+          {__HUB_ANALYZER__
+            ? 'No structured-edit intent is recorded yet.'
+            : 'This workspace has no indexed symbol graph or recorded structured-edit intent.'}
         </p>
       </section>
       {file.status === 'text' ? (

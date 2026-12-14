@@ -216,6 +216,13 @@ export interface MissingPage {
  */
 export const READ_AT_BUDGET = 8 * 1024 * 1024;
 
+// What one workspace's symbol graph may read in a tenant object.
+const GRAPH_LIMITS = {
+  files: 200,
+  bytes: 1024 * 1024,
+  fileBytes: 256 * 1024,
+};
+
 export class TenantObject extends DurableObject<HubEnv> {
   readonly #tenant: string;
   #service: Service | undefined;
@@ -272,6 +279,18 @@ export class TenantObject extends DurableObject<HubEnv> {
         served: servedBy(migrator),
         whileServed: whileServedBy(migrator),
         now: () => Date.now() + this.#clockOffset,
+        // Symbol graphs for the workspace inspector (THA-36), on local
+        // stages only: a deploy builds without the analyzer. The bounds keep
+        // one graph within what one tenant object can hold.
+        ...(__HUB_ANALYZER__
+          ? {
+              analyzer: () =>
+                import('./semantic').then((m) => m.loadAnalyzer()),
+              graphLimits: GRAPH_LIMITS,
+              cachedGraphs: 2,
+              graphEntries: 64,
+            }
+          : {}),
       });
       this.#service = { backend, authority, custody, migrator, workspaces };
       // An organization from before the storage count sizes its rows in the

@@ -24,6 +24,17 @@ export {
 } from './dispatch';
 export type { SessionToken, WorkspaceCall, WorkspaceService } from './dispatch';
 export { isFault, statusOf, WorkspaceError } from './errors';
+export type {
+  GraphAmbiguity,
+  GraphFile,
+  GraphIdentityChange,
+  GraphInput,
+  GraphPosition,
+  GraphResult,
+  GraphState,
+  GraphSymbol,
+  GraphUpdate,
+} from './graph';
 export type { WorkspaceErrorCode, WorkspaceErrorDetails } from './errors';
 export {
   BODY_LIMIT,

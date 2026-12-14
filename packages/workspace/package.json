@@ -44,6 +44,7 @@
   "dependencies": {
     "@noble/hashes": "catalog:",
     "@thaddeus.run/authority": "workspace:*",
+    "@thaddeus.run/graph": "workspace:*",
     "@thaddeus.run/identity": "workspace:*",
     "@thaddeus.run/migrate": "workspace:*",
     "@thaddeus.run/store": "workspace:*"

@@ -510,6 +510,12 @@
         "tsdown": "catalog:",
         "typescript": "catalog:",
       },
+      "peerDependencies": {
+        "typescript": "^5.9.2",
+      },
+      "optionalPeers": [
+        "typescript",
+      ],
     },
     "packages/identity": {
       "name": "@thaddeus.run/identity",
@@ -775,6 +781,7 @@
       "dependencies": {
         "@noble/hashes": "catalog:",
         "@thaddeus.run/authority": "workspace:*",
+        "@thaddeus.run/graph": "workspace:*",
         "@thaddeus.run/identity": "workspace:*",
         "@thaddeus.run/migrate": "workspace:*",
         "@thaddeus.run/store": "workspace:*",

@@ -7,6 +7,23 @@ All notable changes to Thaddeus. Format follows
 
 ### Added
 
+- The trusted service builds a symbol graph for each remote workspace from its
+  journal (build order 029, THA-36). `@thaddeus.run/graph/typescript` analyzes
+  TypeScript and JavaScript with the TypeScript compiler: definitions,
+  references, calls and imports across files, with each answer bound to the
+  journal entry, content revision and analyzer version it describes. After a
+  save the service works out references again only for the changed files and the
+  files that import them. Every symbol gets a stable id that survives edits and
+  restarts and is the same for every reader; a rename by hand ends one id and
+  starts another, and a half-typed save keeps its file's ids, marked unverified.
+  Files that do not parse, generated and excluded files, and code that cannot be
+  resolved statically are reported, never guessed. ThadHub's workspace inspector
+  shows the graph and how fresh it is on local stages; a deploy leaves the
+  analyzer out. The
+  [design note](docs/superpowers/specs/2026-12-13-tha-36-incremental-semantic-model-design.md)
+  has the decisions, and
+  [docs/tha-36-verification.md](docs/tha-36-verification.md) what was observed.
+
 - An external agent can make a whole change through structured calls, with no
   checkout and nothing to push: open a workspace, read, edit, checkpoint,
   propose and land (build order 025a, THA-169). The workspace API gains

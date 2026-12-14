@@ -1,7 +1,7 @@
 {
   "name": "@thaddeus.run/graph",
   "version": "0.1.14-alpha",
-  "description": "The semantic graph — code as a queryable graph of symbols, definitions, references, and call edges over a Workspace, with rename as a first-class signed SymbolOp. Pillar 08.",
+  "description": "The semantic graph: a TypeScript and JavaScript analyzer, a revision-bound incremental model of definitions, references, calls and imports, and stable symbol identity derived from a workspace's journal. Also the pillar 08 spike: SymbolGraph with rename as a signed SymbolOp.",
   "keywords": [
     "rename",
     "semantic-graph",
@@ -32,6 +32,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./typescript": {
+      "types": "./dist/typescript.d.ts",
+      "import": "./dist/typescript.js"
     }
   },
   "publishConfig": {
@@ -53,5 +57,13 @@
     "@typescript/native-preview": "catalog:",
     "tsdown": "catalog:",
     "typescript": "catalog:"
+  },
+  "peerDependencies": {
+    "typescript": "^5.9.2"
+  },
+  "peerDependenciesMeta": {
+    "typescript": {
+      "optional": true
+    }
   }
 }

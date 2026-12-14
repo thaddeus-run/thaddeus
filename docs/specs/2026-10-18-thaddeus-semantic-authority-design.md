@@ -5,7 +5,11 @@ mirrored on GitHub as
 [#169](https://github.com/thaddeus-run/thaddeus/issues/169), on 2026-10-18.
 [ADR 0005](../adr/0005-content-journal-is-the-semantic-authority.md) is the
 short form. Shipped behaviour is described in the present tense. Everything else
-is direction, and none of it is implemented.
+is direction. Since 2026-12-13,
+[THA-36](../superpowers/specs/2026-12-13-tha-36-incremental-semantic-model-design.md)
+implements the TypeScript and JavaScript analyzer, the derived graph with its
+coverage (sections 5 and 7) and the identity rules (section 6). Transactions
+with structured edits (section 4) are not implemented.
 
 Section 4 of the
 [architecture contract](../agent-first-architecture.md#4-semantic-editing-is-an-early-delivery-requirement)
@@ -575,18 +579,21 @@ and comparing the revision hash.
 This decision recommends TypeScript and JavaScript as the first language family.
 That covers `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs` and
 hand-written `.d.ts` files, with projects found through `tsconfig.json` and
-`jsconfig.json`. Nothing implements it. The shipped extractor is the
-regular-expression spike for Rust-like `fn` fixtures. The recommendation is
-approved only as part of this decision, and
-[THA-36](https://linear.app/thaddeus-run/issue/THA-36) may overturn it with
-measurements.
+`jsconfig.json`. THA-36 implements it as an analyzer over each revision's own
+files; it does not read `tsconfig.json` or `jsconfig.json` yet, so every
+supported file is one project. The CLI still uses the regular-expression spike
+for Rust-like `fn` fixtures. The recommendation is approved only as part of this
+decision, and [THA-36](https://linear.app/thaddeus-run/issue/THA-36) may
+overturn it with measurements.
 
 Two reasons support it. Thaddeus is itself a TypeScript monorepo, so the first
 adapter is tested on code the team reads every day. And the TypeScript language
 service already computes cross-file, type-aware rename locations, the same ones
 editors use, which gives the adapter a reference to test against.
 
-THA-36 decides what this leaves open:
+THA-36 decides what this leaves open. Its
+[design note](../superpowers/specs/2026-12-13-tha-36-incremental-semantic-model-design.md)
+records the answers:
 
 - Which analyzer runs in production. The TypeScript language service resolves
   names through types but holds a whole program in memory. Parsers that resolve
@@ -671,5 +678,7 @@ decision:
 - Integrating a class rename with a concurrent member addition keeps the
   member's id. THA-155.
 
-The new model is not implemented, so nothing in sections 4 to 9 has been
-observed running.
+Transactions and structured edits (section 4) are not implemented. The analyzer,
+the graph and the identity rules are, and
+[THA-36's verification](../tha-36-verification.md) records what was observed
+running.

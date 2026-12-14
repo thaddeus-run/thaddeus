@@ -7,6 +7,12 @@ import {
   type ServiceHeadRecord,
 } from '@thaddeus.run/authority';
 import {
+  type Analyzer,
+  ModelLimitError,
+  type ModelLimits,
+  SemanticModel,
+} from '@thaddeus.run/graph';
+import {
   contentKey,
   factsKey,
   fileFacts,
@@ -26,6 +32,14 @@ import {
 } from '@thaddeus.run/store';
 
 import { WorkspaceError } from './errors';
+import {
+  type GraphInput,
+  graphOf,
+  type GraphPosition,
+  type GraphResult,
+  type GraphState,
+  type GraphUpdate,
+} from './graph';
 import {
   APPEND_TRIES,
   CALL_BYTES,
@@ -47,6 +61,7 @@ import {
   type CheckpointsInput,
   type CheckpointsResult,
   type CreateInput,
+  exactPath,
   type FileContent,
   type FileEntry,
   type FilesInput,
@@ -163,6 +178,49 @@ export interface WorkspacesOptions {
   // before it ends, PAGE_INSPECT when left out. A page for a caller who may
   // read few of the paths is short and names a next one.
   readonly pageInspect?: number;
+  /**
+   * The language analyzer `graph` builds symbol graphs with, such as
+   * `TypeScriptAnalyzer` from `@thaddeus.run/graph/typescript`, or a
+   * function that loads it on the first `graph` call, so a host that never
+   * asks for a graph never loads a compiler. Without one, `graph` answers
+   * `unavailable`.
+   */
+  readonly analyzer?: Analyzer | (() => Promise<Analyzer>);
+  // Bounds on what `graph` reads for one workspace (see ModelLimits).
+  readonly graphLimits?: Partial<ModelLimits>;
+  // How many workspaces keep a symbol graph in memory.
+  readonly cachedGraphs?: number;
+  // The most journal entries one `graph` call applies before it answers.
+  readonly graphEntries?: number;
+}
+
+// One workspace's symbol graph as a process holds it. `stopped` says why
+// the model could not go on past its position, and at which head that was
+// found, so a workspace over the analyzer's bounds is not read again until
+// it changes.
+interface GraphSlot {
+  model: SemanticModel | null;
+  // What the last call that did any work did, so a call that finds the
+  // graph current still says how it got there.
+  last: GraphUpdate | null;
+  // Why the model is not built or could not go on. A base over the bounds
+  // stays so: the base of a workspace never changes. An analyzer failure is
+  // tried again by the next call.
+  stopped: {
+    readonly state: Extract<GraphState, 'unavailable' | 'failed'>;
+    readonly reason: string;
+  } | null;
+}
+
+// A failure to read a file for the graph: storage or custody, never the
+// analyzer. Carries the error the read threw.
+class ReadFailure extends Error {
+  readonly error: unknown;
+
+  constructor(error: unknown) {
+    super('a read for the symbol graph failed');
+    this.error = error;
+  }
 }
 
 /** What a call that stores something takes besides its input. */
@@ -196,12 +254,19 @@ interface Served {
   readonly tenant: string;
   readonly repo: string;
   readonly generation: number;
+  // Who the call is for, which decides whether a refused workspace is
+  // shown to exist (see #open).
+  readonly subject: string;
 }
 
 // The name a workspace's state and lock are kept under in one process. It
 // holds the cutover, so nothing cached for a repository outlives a rollback.
 const stateKey = (at: Served, id: string): string =>
   `${at.tenant}\n${at.repo}\n${at.generation}\n${id}`;
+
+// A workspace across cutovers, for the set of damaged ones.
+const damagedKey = (tenant: string, repo: string, id: string): string =>
+  `${tenant}\n${repo}\n${id}`;
 
 // One changed path as a workspace holds it in memory: what the base holds
 // there and what the workspace holds now. A path whose two sides are equal
@@ -412,6 +477,18 @@ export class Workspaces {
   readonly #states = new Map<string, State>();
   readonly #bases = new Map<string, Promise<BaseTree>>();
   readonly #locks = new Map<string, Promise<void>>();
+  readonly #analyzerSource: WorkspacesOptions['analyzer'];
+  #analyzer: Promise<Analyzer> | undefined;
+  readonly #graphLimits: Partial<ModelLimits>;
+  readonly #maxGraphs: number;
+  readonly #graphEntries: number;
+  readonly #graphs = new Map<string, GraphSlot>();
+  // Workspaces whose journal the symbol graph saw change after this process
+  // read it, by tenant, repository and id. This process refuses every call
+  // to one, writes included, until it restarts and reads the store afresh:
+  // it cannot tell which history is genuine, and what it folded may already
+  // be gone from its cache.
+  readonly #damaged = new Set<string>();
 
   constructor(options: WorkspacesOptions) {
     if (typeof options.backend.putIfAbsent !== 'function') {
@@ -427,6 +504,10 @@ export class Workspaces {
     this.#maxBases = Math.max(1, options.cachedBases ?? 4);
     this.#maxStates = Math.max(1, options.cachedWorkspaces ?? 1024);
     this.#inspect = Math.max(1, options.pageInspect ?? PAGE_INSPECT);
+    this.#analyzerSource = options.analyzer;
+    this.#graphLimits = options.graphLimits ?? {};
+    this.#maxGraphs = Math.max(1, options.cachedGraphs ?? 8);
+    this.#graphEntries = Math.max(1, options.graphEntries ?? 256);
   }
 
   /**
@@ -1041,6 +1122,437 @@ export class Workspaces {
    * next page starts. The text is matched as it stands; binary files are
    * skipped.
    */
+  /**
+   * The workspace's symbol graph (THA-36): definitions, references, calls
+   * and imports with stable symbol ids, bound to the journal entry, content
+   * revision and analyzer version it describes, and to its coverage.
+   *
+   * The service keeps one model per workspace and brings it forward from
+   * the journal, entry by entry, re-analyzing only what each entry can
+   * affect. One call applies at most `graphEntries` entries and answers
+   * `behind` when more remain. A process that starts cold rebuilds the
+   * model from the base and the journal and computes the same ids.
+   *
+   * The graph is built from every file, so it is answered only to a caller
+   * who may read every file the workspace holds; anyone else is refused
+   * with `scope_denied` and the number of files it cannot read.
+   */
+  async graph(
+    authorization: Authorization,
+    id: string,
+    input: GraphInput = {}
+  ): Promise<GraphResult> {
+    const path =
+      input.path === undefined ? null : exactPath('path', input.path);
+    const at = await this.#enter(authorization, 'read');
+    const key = stateKey(at, id);
+    const state = await this.#open(at, id);
+    await this.#sync(state, true);
+    this.#access(authorization, state);
+    const none = (graphState: GraphState, reason: string): GraphResult => ({
+      workspace: id,
+      state: graphState,
+      reason,
+      head: { seq: state.seq, entry: state.head },
+      at: null,
+      analyzer: null,
+      coverage: null,
+      counts: null,
+      update: null,
+      identity: [],
+      file: null,
+    });
+    const source = this.#analyzerSource;
+    if (source === undefined) {
+      return none('unavailable', 'this service runs no analyzer');
+    }
+    const base = await this.#base(state.meta);
+    const access = this.#access(authorization, state);
+    let hidden = 0;
+    for (const file of this.#walk(state, base, {})) {
+      if (!access.allows(file.path)) hidden += 1;
+    }
+    if (hidden > 0) {
+      throw new WorkspaceError(
+        'scope_denied',
+        `the symbol graph is built from every file of the workspace, and ${hidden} ${hidden === 1 ? 'is' : 'are'} outside the paths you may read`,
+        { hidden }
+      );
+    }
+    if (path !== null) this.#within(access, path, 'read');
+    if (this.#analyzer === undefined) {
+      // A loader that throws before it returns a promise fails the same way.
+      const loading = Promise.resolve().then(() =>
+        typeof source === 'function' ? source() : source
+      );
+      this.#analyzer = loading;
+      // A loader that failed is tried again by the next call.
+      loading.catch(() => {
+        if (this.#analyzer === loading) this.#analyzer = undefined;
+      });
+    }
+    let analyzer: Analyzer;
+    try {
+      analyzer = await this.#analyzer;
+    } catch (error) {
+      return none(
+        'failed',
+        `the analyzer did not load: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+    try {
+      return await this.#locked(`graph\n${key}`, () =>
+        this.#graphStep(authorization, at, state, base, analyzer, path, access)
+      );
+    } catch (error) {
+      // A damaged record drops the graph, to be built again by a later
+      // call. A journal that changed after this process read it also has
+      // the workspace refused here until the process restarts.
+      if (error instanceof WorkspaceError && error.code === 'invalid_record') {
+        this.#graphs.delete(key);
+      }
+      if (changedJournal(error)) {
+        this.#states.delete(key);
+        this.#damaged.add(damagedKey(at.tenant, at.repo, id));
+      }
+      throw error;
+    }
+  }
+
+  // Brings one workspace's model forward, within the per-call bound, and
+  // answers from it.
+  async #graphStep(
+    authorization: Authorization,
+    at: Served,
+    state: State,
+    base: BaseTree,
+    analyzer: Analyzer,
+    path: string | null,
+    access: Access
+  ): Promise<GraphResult> {
+    const started = performance.now();
+    const key = stateKey(at, state.meta.id);
+    const slot: GraphSlot = this.#graphs.get(key) ?? {
+      model: null,
+      last: null,
+      stopped: null,
+    };
+    this.#graphs.delete(key);
+    this.#graphs.set(key, slot);
+    for (const oldest of this.#graphs.keys()) {
+      if (this.#graphs.size <= this.#maxGraphs) break;
+      if (oldest !== key) this.#graphs.delete(oldest);
+    }
+    const update = {
+      entries: 0,
+      rebuilt: false,
+      parsed: 0,
+      resolved: 0,
+      reused: 0,
+    };
+    const count = (work: {
+      parsed: readonly string[];
+      resolved: readonly string[];
+      reused: number;
+    }) => {
+      update.parsed += work.parsed.length;
+      update.resolved += work.resolved.length;
+      update.reused += work.reused;
+    };
+    // A file over the bound is refused by the size its facts record, before
+    // its content record is fetched, as patch does; one sealed before facts
+    // were recorded is refused by the size its content record states,
+    // before it is decrypted. The model reports either as too large.
+    const load = async (file: string, contentId: string, max: number) => {
+      // A file the workspace held earlier may lie outside the caller's
+      // reach even when every file it holds now does not. The refusal
+      // names no path, since the caller may not know it.
+      if (!access.allows(file)) {
+        throw new WorkspaceError(
+          'scope_denied',
+          'the symbol graph is built through earlier files of this workspace that are outside the paths you may read'
+        );
+      }
+      const facts = await this.#read<StoredFacts>(
+        factsKey(at.tenant, at.repo, { path: file, contentId })
+      );
+      if (facts !== undefined && facts.size > max) return null;
+      try {
+        return await this.#openFile(
+          authorization,
+          at.tenant,
+          at.repo,
+          file,
+          contentId,
+          max
+        );
+      } catch (error) {
+        if (error instanceof WorkspaceError && error.code === 'too_large') {
+          return null;
+        }
+        throw error;
+      }
+    };
+    // A call that waited for the lock while another found the journal
+    // changed is refused too.
+    this.#refuseDamaged(at.tenant, at.repo, state.meta.id);
+    // The state this call folded before it waited for the graph lock may
+    // be behind the model a call before it advanced, through another state
+    // object if this one was evicted meanwhile; fold it forward first.
+    await this.#sync(state, true);
+    const target = state.seq;
+    // The journal is append-only: the entry a model was built to must
+    // still be there, unchanged. One that is not is a damaged record, never
+    // a graph built again on whatever the store holds now.
+    if (slot.model !== null && slot.model.at.seq > 0) {
+      const built = slot.model.at;
+      if (built.seq > target) {
+        slot.model = null;
+        throw journalChanged(
+          `the journal holds ${target} entries, fewer than the symbol graph was built to`
+        );
+      }
+      const held = await this.#journalRecord(state, built.seq);
+      if (held.id !== built.entry) {
+        slot.model = null;
+        throw journalChanged(
+          `the record stored as journal entry ${built.seq} is not the entry the symbol graph was built to`
+        );
+      }
+    }
+    const permanent =
+      slot.stopped !== null &&
+      slot.stopped.state === 'unavailable' &&
+      slot.model === null;
+    if (!permanent) {
+      slot.stopped = null;
+      // Errors from a read the model asked for reach here wrapped, so a
+      // storage or custody fault is told apart from an analyzer that threw.
+      const read = async (file: string, contentId: string, max: number) => {
+        try {
+          return await load(file, contentId, max);
+        } catch (error) {
+          throw new ReadFailure(error);
+        }
+      };
+      const analyzing = async <T>(
+        work: () => Promise<T>
+      ): Promise<T | null> => {
+        try {
+          return await work();
+        } catch (error) {
+          if (error instanceof ReadFailure) throw error.error;
+          if (error instanceof ModelLimitError) {
+            slot.stopped = { state: 'unavailable', reason: error.message };
+          } else {
+            slot.stopped = {
+              state: 'failed',
+              reason: `the analyzer failed: ${error instanceof Error ? error.message : String(error)}`,
+            };
+          }
+          return null;
+        }
+      };
+      if (slot.model === null) {
+        slot.model = await analyzing(() =>
+          SemanticModel.open(
+            {
+              analyzer,
+              partition: at.tenant,
+              load: read,
+              limits: this.#graphLimits,
+            },
+            { head: state.meta.base.head, files: base.ids }
+          )
+        );
+        if (slot.model !== null) {
+          update.rebuilt = true;
+          count(slot.model.work);
+        }
+      }
+      const model = slot.model;
+      while (
+        model !== null &&
+        slot.stopped === null &&
+        model.at.seq < target &&
+        update.entries < this.#graphEntries
+      ) {
+        const seq = model.at.seq + 1;
+        const entry = await this.#graphEntry(
+          state,
+          seq,
+          seq === 1 ? null : model.at.entry,
+          model.files,
+          base.ids
+        );
+        // Read with this caller's authorization, never the one the model
+        // was opened with.
+        const applied = await analyzing(() =>
+          model.apply({ seq, id: entry.id, changes: entry.changes }, read)
+        );
+        if (applied === null) break;
+        update.entries += 1;
+        count(applied.work);
+      }
+      // Stopped short of the head: the next entry must follow this one, or
+      // the graph was built on entries the journal no longer holds.
+      if (model !== null && model.at.seq < target) {
+        const next = await this.#journalRecord(state, model.at.seq + 1);
+        if (next.previous !== (model.at.seq === 0 ? null : model.at.entry)) {
+          throw journalChanged(
+            `journal entry ${model.at.seq + 1} does not follow the entry the symbol graph was built to`
+          );
+        }
+      }
+    }
+    // What the journal holds now, so `ready` means the head, also when
+    // another process committed while this one worked.
+    await this.#sync(state, true);
+    const head: GraphPosition = { seq: state.seq, entry: state.head };
+    const now: GraphUpdate = {
+      ...update,
+      ms: Math.round(performance.now() - started),
+    };
+    if (update.rebuilt || update.entries > 0) slot.last = now;
+    const done = slot.last ?? now;
+    const model = slot.model;
+    if (model === null) {
+      return {
+        workspace: state.meta.id,
+        state: slot.stopped?.state ?? 'unavailable',
+        reason: slot.stopped?.reason ?? null,
+        head,
+        at: null,
+        analyzer: analyzer.version,
+        coverage: null,
+        counts: null,
+        update: done,
+        identity: [],
+        file: null,
+      };
+    }
+    // A graph behind the head describes files the workspace held then, and
+    // may hold one the caller cannot read; it is answered only if not.
+    let unseen = 0;
+    for (const file of model.files.keys()) {
+      if (!access.allows(file)) unseen += 1;
+    }
+    if (unseen > 0) {
+      throw new WorkspaceError(
+        'scope_denied',
+        `the symbol graph describes ${model.at.seq === 0 ? 'the base' : `entry ${model.at.seq}`}, where ${unseen} ${unseen === 1 ? 'file is' : 'files are'} outside the paths you may read`,
+        { hidden: unseen }
+      );
+    }
+    // The graph read the journal from the store; this process folded it
+    // earlier. Two entries at one sequence mean the store changed under it.
+    if (
+      model.at.seq === state.seq &&
+      state.seq > 0 &&
+      model.at.entry !== state.head
+    ) {
+      slot.model = null;
+      throw journalChanged(
+        `journal entry ${state.seq} is not the entry this service read before`
+      );
+    }
+    const current = model.at.seq === state.seq;
+    return graphOf(model, {
+      workspace: state.meta.id,
+      state:
+        slot.stopped?.state ??
+        (model.bounds !== null ? 'unavailable' : current ? 'ready' : 'behind'),
+      reason: slot.stopped?.reason ?? model.bounds,
+      head,
+      revision: revisionId(
+        [...model.files].map(([file, contentId]) => ({ path: file, contentId }))
+      ),
+      update: done,
+      path,
+      allows: (file) => access.allows(file),
+    });
+  }
+
+  // The journal entry at `seq`, which this process's fold has accepted
+  // before: a record that is gone, does not decode or is no longer a sound
+  // entry of that place shows the journal changed since.
+  async #journalRecord(state: State, seq: number): Promise<JournalEntry> {
+    const { tenant, repo, id } = state.meta;
+    const read = await this.#journalRead(journalKey(tenant, repo, id, seq));
+    const entry = read === DAMAGED ? undefined : (read as JournalEntry);
+    try {
+      if (
+        entry !== undefined &&
+        entry !== null &&
+        typeof entry === 'object' &&
+        entry.v === 1 &&
+        entry.seq === seq &&
+        (entry.previous === null || typeof entry.previous === 'string')
+      ) {
+        const { id: entryHash, ...body } = entry;
+        if (entry.workspace === id && entryId(body) === entryHash) return entry;
+      }
+    } catch (error) {
+      // A field of the wrong shape fails while the id is worked out.
+      if (!(error instanceof TypeError)) throw error;
+    }
+    throw journalChanged(
+      read === undefined
+        ? `the journal no longer holds entry ${seq}, which this service read before`
+        : `the record stored as journal entry ${seq} is not the entry this service read before`
+    );
+  }
+
+  // One journal entry, read for the graph, checked to be the entry its place
+  // calls for and to change files from what the graph holds before it.
+  async #graphEntry(
+    state: State,
+    seq: number,
+    previous: string | null,
+    files: ReadonlyMap<string, string>,
+    base: ReadonlyMap<string, string>
+  ): Promise<JournalEntry> {
+    // Every entry replayed is one this process's fold accepted, so a
+    // record that fails a check the fold made has changed since: one that
+    // no longer reads as a sound entry of this place, no longer follows the
+    // one replayed before it, names paths the fold would refuse, or starts
+    // a path an earlier entry changed from content the workspace did not
+    // hold there. Only a change that starts a path still as the base has it
+    // was never checked by the fold, which does not read the base: that
+    // record is damaged, with no sign it changed.
+    const entry = await this.#journalRecord(state, seq);
+    if (entry.previous !== previous) {
+      throw journalChanged(
+        `journal entry ${seq} does not follow the entry read before it`
+      );
+    }
+    if (!changesFit(entry.changes)) {
+      throw journalChanged(
+        `the record stored as journal entry ${seq} is not the entry this service read before`
+      );
+    }
+    // Every change is looked at before answering, so which of them comes
+    // first never decides between the two.
+    const misfits = entry.changes.filter(
+      (c) => (files.get(c.path) ?? null) !== c.before
+    );
+    const changed = misfits.find(
+      (c) => (files.get(c.path) ?? null) !== (base.get(c.path) ?? null)
+    );
+    if (changed !== undefined) {
+      throw journalChanged(
+        `journal entry ${seq} changes ${changed.path} from content the workspace did not hold when this service read it`
+      );
+    }
+    if (misfits.length > 0) {
+      throw new WorkspaceError(
+        'invalid_record',
+        `the record stored as journal entry ${seq} is not that entry`
+      );
+    }
+    return entry;
+  }
+
   async query(
     authorization: Authorization,
     id: string,
@@ -1782,6 +2294,9 @@ export class Workspaces {
           ...(batch === undefined ? {} : { batch }),
         };
         const entry: JournalEntry = { ...body, id: entryId(body) };
+        // A write that began before the graph saw the journal change does
+        // not append to it either.
+        this.#refuseDamaged(tenant, repo, id);
         if (
           !(await this.#create(journalKey(tenant, repo, id, entry.seq), entry))
         ) {
@@ -1841,6 +2356,9 @@ export class Workspaces {
       ...(entry.unchanged ?? []).map((u) => [u.path, u.contentId] as const),
       ...entry.changes.map((c) => [c.path, c.after] as const),
     ]);
+    // A graph call may have seen the journal change while this one read
+    // the entry: then the entry is no answer to give.
+    this.#refuseDamaged(tenant, repo, state.meta.id);
     return {
       seq: entry.seq,
       entry: entry.id,
@@ -1944,7 +2462,7 @@ export class Workspaces {
         `${repo} is not a repository this service serves`
       );
     }
-    return { tenant, repo, generation };
+    return { tenant, repo, generation, subject: authorization.subject };
   }
 
   // True when the caller's key owns the workspace or is one of its members.
@@ -2056,8 +2574,16 @@ export class Workspaces {
         await this.#sync(state, journal);
         return state;
       } catch (error) {
-        // An index entry whose workspace was never written, or is gone.
-        if (error instanceof WorkspaceError && error.code === 'not_found') {
+        // An index entry whose workspace was never written, or is gone, or
+        // one this process refuses (see #damaged), found so on this read or
+        // before, which is left out of the page rather than costing the
+        // caller every other row.
+        if (
+          error instanceof WorkspaceError &&
+          (error.code === 'not_found' ||
+            REFUSED.has(error) ||
+            changedJournal(error))
+        ) {
           return null;
         }
         throw error;
@@ -2069,11 +2595,40 @@ export class Workspaces {
     };
   }
 
+  // Refuses a workspace whose journal the graph saw change (see #damaged).
+  #refuseDamaged(tenant: string, repo: string, id: string): void {
+    if (this.#damaged.has(damagedKey(tenant, repo, id))) {
+      const error = new WorkspaceError(
+        'invalid_record',
+        "this workspace's journal changed after this service read it, and the workspace is refused until the service restarts"
+      );
+      REFUSED.add(error);
+      throw error;
+    }
+  }
+
   // A workspace's state in this process, read from its meta record when the
   // process has not seen it. Its membership and journal are read by #sync.
+  // A refused workspace is refused only to its owner and members; anyone
+  // else is told it does not exist, as for any workspace they cannot reach,
+  // from its meta and membership records and never its journal.
   async #open(at: Served, id: string): Promise<State> {
     if (typeof id !== 'string' || !WORKSPACE_ID.test(id)) throw unknown(id);
     const { tenant, repo } = at;
+    if (this.#damaged.has(damagedKey(tenant, repo, id))) {
+      const meta = await this.#read<WorkspaceMeta>(metaKey(tenant, repo, id));
+      if (meta === undefined) throw unknown(id);
+      this.#checkMeta(meta, at, id);
+      const seen = newState(meta);
+      await this.#syncMembers(seen);
+      if (
+        meta.owner.subject !== at.subject &&
+        !seen.members.some((m) => m.did === at.subject)
+      ) {
+        throw unknown(id);
+      }
+      this.#refuseDamaged(tenant, repo, id);
+    }
     const key = stateKey(at, id);
     const cached = this.#states.get(key);
     if (cached !== undefined) {
@@ -2087,22 +2642,7 @@ export class Workspaces {
     this.#checkMeta(meta, at, id);
     const again = this.#states.get(key);
     if (again !== undefined) return again;
-    const state: State = {
-      meta,
-      membersVersion: 0,
-      members: [],
-      membersBy: null,
-      folded: false,
-      seq: 0,
-      head: null,
-      updatedAt: meta.createdAt,
-      overlay: new Map(),
-      sorted: null,
-      retries: new Map(),
-      batches: new Map(),
-      checkpoints: [],
-      proposals: [],
-    };
+    const state = newState(meta);
     this.#states.set(key, state);
     for (const oldest of this.#states.keys()) {
       if (this.#states.size <= this.#maxStates) break;
@@ -2352,20 +2892,52 @@ export class Workspaces {
         ? 1
         : Math.min(FOLD_WINDOW, Math.max(1, state.seq));
       const from = state.seq + 1;
-      const entries = await Promise.all(
+      const entries = (await Promise.all(
         Array.from({ length: width }, (_, i) =>
-          this.#read<JournalEntry>(journalKey(tenant, repo, id, from + i))
+          this.#journalRead(journalKey(tenant, repo, id, from + i))
         )
-      );
+      )) as (JournalEntry | typeof DAMAGED | undefined)[];
       let ended = false;
-      for (const entry of entries) {
+      for (const [i, entry] of entries.entries()) {
         if (entry === undefined) {
           ended = true;
           break;
         }
+        if (entry === DAMAGED) {
+          throw new WorkspaceError(
+            'invalid_record',
+            `the record stored as journal entry ${from + i} does not decode`
+          );
+        }
+        // A record stored under another sequence than its own would be
+        // skipped below and read again forever.
+        if (
+          entry === null ||
+          typeof entry !== 'object' ||
+          entry.seq !== from + i
+        ) {
+          throw new WorkspaceError(
+            'invalid_record',
+            `the record stored as journal entry ${from + i} is not that entry`
+          );
+        }
         // Another call in this process may have applied it meanwhile.
         if (entry.seq <= state.seq) continue;
-        this.#apply(state, entry);
+        try {
+          this.#apply(state, entry);
+        } catch (error) {
+          if (changedJournal(error)) {
+            this.#damaged.add(damagedKey(tenant, repo, id));
+          }
+          // A field of the wrong shape fails while the entry is checked.
+          if (error instanceof TypeError) {
+            throw new WorkspaceError(
+              'invalid_record',
+              `the record stored as journal entry ${entry.seq} is not that entry`
+            );
+          }
+          throw error;
+        }
       }
       if (ended) {
         state.folded = true;
@@ -2385,7 +2957,8 @@ export class Workspaces {
       v !== 1 ||
       entry.workspace !== state.meta.id ||
       entry.seq !== state.seq + 1 ||
-      entry.previous !== state.head ||
+      !(entry.previous === null || typeof entry.previous === 'string') ||
+      (entry.previous !== state.head && state.seq === 0) ||
       (batch !== undefined &&
         (entry.kind !== 'write' ||
           !isBatchSequence(batch) ||
@@ -2400,6 +2973,33 @@ export class Workspaces {
         `the record stored as journal entry ${state.seq + 1} is not that entry`
       );
     }
+    // Every change is checked before any is applied, so an entry that does
+    // not fit leaves the state as it was: each names a valid workspace path
+    // once, with content ids or null, and starts from what the workspace
+    // holds there. A record that names no valid change is damaged, whatever
+    // it links to, so it is checked first.
+    if (!changesFit(entry.changes)) {
+      throw new WorkspaceError(
+        'invalid_record',
+        `the record stored as journal entry ${entry.seq} is not that entry`
+      );
+    }
+    // A sound entry that does not follow the entry this process folded
+    // before it: the journal changed after this process read it.
+    if (entry.previous !== state.head) {
+      throw journalChanged(
+        `journal entry ${entry.seq} does not follow the entry this service read before`
+      );
+    }
+    for (const c of entry.changes) {
+      const tracked = state.overlay.get(c.path);
+      if (tracked !== undefined && tracked.now !== c.before) {
+        throw new WorkspaceError(
+          'invalid_record',
+          `journal entry ${entry.seq} changes ${c.path} from content the workspace does not hold`
+        );
+      }
+    }
     for (const change of entry.changes) {
       const tracked = state.overlay.get(change.path);
       if (tracked === undefined) {
@@ -2411,12 +3011,6 @@ export class Workspaces {
           state.sorted = null;
         }
         continue;
-      }
-      if (tracked.now !== change.before) {
-        throw new WorkspaceError(
-          'invalid_record',
-          `journal entry ${entry.seq} changes ${change.path} from content the workspace does not hold`
-        );
       }
       tracked.now = change.after;
       if (tracked.now === tracked.base) {
@@ -2707,6 +3301,21 @@ export class Workspaces {
     return bytes === undefined ? undefined : (decodeRecord(bytes) as T);
   }
 
+  // A journal record as stored: undefined when the key holds nothing, and
+  // DAMAGED when its bytes do not decode to a record. Only the decoding is
+  // judged here: a backend that fails, whatever it throws, is the caller's
+  // to see and retry.
+  async #journalRead(key: string): Promise<unknown> {
+    const bytes = await this.#backend.get(key);
+    if (bytes === undefined) return undefined;
+    try {
+      const record = decodeRecord(bytes);
+      return record === undefined ? DAMAGED : record;
+    } catch {
+      return DAMAGED;
+    }
+  }
+
   // Creates a record once. True when this call wrote it.
   async #create(key: string, record: unknown): Promise<boolean> {
     return (
@@ -2869,6 +3478,71 @@ function contentOf(
     if (contentId !== null) entries.push({ path, contentId });
   }
   return entries.sort((a, b) => byCodeUnit(a.path, b.path));
+}
+
+// A workspace's state before any of its membership or journal is read.
+function newState(meta: WorkspaceMeta): State {
+  return {
+    meta,
+    membersVersion: 0,
+    members: [],
+    membersBy: null,
+    folded: false,
+    seq: 0,
+    head: null,
+    updatedAt: meta.createdAt,
+    overlay: new Map(),
+    sorted: null,
+    retries: new Map(),
+    batches: new Map(),
+    checkpoints: [],
+    proposals: [],
+  };
+}
+
+// A journal record whose bytes do not decode.
+const DAMAGED = Symbol('damaged record');
+
+// Errors that show the journal changed after this process read it, as
+// opposed to a record that is damaged: only these have the workspace
+// refused for the rest of the process.
+const CHANGED = new WeakSet<WorkspaceError>();
+// The refusals of a workspace this process refuses for its lifetime.
+const REFUSED = new WeakSet<WorkspaceError>();
+function journalChanged(message: string): WorkspaceError {
+  const error = new WorkspaceError('invalid_record', message);
+  CHANGED.add(error);
+  return error;
+}
+function changedJournal(error: unknown): boolean {
+  return error instanceof WorkspaceError && CHANGED.has(error);
+}
+
+// A journal entry's changes as the fold and replay accept them: each names
+// a valid workspace path, once, with content ids or null.
+function changesFit(changes: unknown): changes is PathChange[] {
+  if (!Array.isArray(changes)) return false;
+  const paths = new Set<string>();
+  for (const change of changes as unknown[]) {
+    const c = change as Partial<PathChange> | null;
+    if (
+      c === null ||
+      typeof c !== 'object' ||
+      typeof c.path !== 'string' ||
+      paths.has(c.path) ||
+      !(c.before === null || typeof c.before === 'string') ||
+      !(c.after === null || typeof c.after === 'string')
+    ) {
+      return false;
+    }
+    try {
+      exactPath('path', c.path);
+    } catch {
+      return false;
+    }
+    paths.add(c.path);
+  }
+  return true;
 }
 
 // The refusal for a checkpoint whose view moved past its base: what it was

@@ -435,6 +435,7 @@ export async function workspacePage(
     from: query.get('from') === 'previous' ? 'previous' : 'base',
     ...(pending === null ? {} : { pending: pending === '1' }),
     ...(fileHead === null ? {} : { fileHead }),
+    ...(query.get('graph') === '1' ? { graph: true } : {}),
     ...(position !== null
       ? { after: { position: cursor(position) } }
       : after === null

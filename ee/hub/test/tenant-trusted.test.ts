@@ -15,6 +15,7 @@ import {
 import { address, decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import {
   closeSession,
+  type GraphResult,
   journalKey,
   openSession,
   WorkspaceClient,
@@ -182,6 +183,27 @@ async function withSql<T>(fn: (db: postgres.Sql) => Promise<T>): Promise<T> {
   }
 }
 
+// The inspection at `url` once its symbol graph is built: the inspector
+// answers `building` while a tenant object builds it, and a reader
+// refreshes, as the page does.
+async function graphOf(
+  jar: CookieJar,
+  url: string
+): Promise<{ graph: GraphResult }> {
+  for (let i = 0; i < 120; i += 1) {
+    const body = await (
+      await jar.fetch(url)
+    ).json<{
+      graph: GraphResult | { state: 'building' };
+    }>();
+    if (body.graph.state !== 'building') {
+      return body as { graph: GraphResult };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  throw new Error('the symbol graph was still building after a minute');
+}
+
 async function agent(
   machine: Identity,
   scopes: ('read' | 'edit' | 'integrate')[] = ['read', 'edit']
@@ -250,6 +272,10 @@ let doRevokedToken = '';
 let durableWsAgent: Awaited<ReturnType<typeof agent>>;
 let durableWsId = '';
 let durableWsEntry = '';
+// THA-36: a workspace's symbol graph as the inspector served it before the
+// restart, by symbol display name.
+let graphUrl = '';
+let graphIds: Record<string, string | null> = {};
 
 describe('tenant object, tenant ID secrecy, and legacy handle orgs', () => {
   test('TenantObject isolates tenants and enforces create, issue, admin policy change, and revocation', async () => {
@@ -1292,6 +1318,97 @@ describe('remote workspaces through signed hub routes', () => {
     expect(await (await bob.fetch(read)).text()).not.toContain('src/lib.rs');
   });
 
+  test('THA-36: the inspector shows the symbol graph bound to the save it describes, holds ids through a half-typed save, and refuses a partial share', async () => {
+    const api = `/api/workspaces/${org}/app`;
+    const { client } = await agent(aliceKey);
+    const ws = await client.create({ name: 'graph' });
+    const auth = 'export function refresh() { return 1; }\n';
+    const use =
+      "import { refresh } from './auth';\nexport function login() { refresh(); }\n";
+    const saved = await client.write(ws.id, [
+      { kind: 'write', path: 'src/auth.ts', bytes: enc(auth) },
+      { kind: 'write', path: 'src/use.ts', bytes: enc(use) },
+    ]);
+    await client.share(
+      ws.id,
+      [{ did: aliceWeb, scopes: ['read'], paths: ['**'] }],
+      0
+    );
+    graphUrl = `${api}?workspace=${ws.id}&path=src/use.ts&graph=1`;
+    const ready = await graphOf(alice, graphUrl);
+    expect(ready.graph).toMatchObject({
+      state: 'ready',
+      head: { seq: 1, entry: saved.entry },
+      at: { seq: 1, entry: saved.entry },
+      analyzer: { family: 'typescript' },
+      coverage: { supported: 2, analyzed: 2, unsupported: 3 },
+      update: { rebuilt: true, entries: 1 },
+      file: {
+        path: 'src/use.ts',
+        status: 'analyzed',
+        imports: [{ specifier: './auth', resolved: 'src/auth.ts' }],
+      },
+    });
+    const login = ready.graph.file?.symbols[0];
+    expect(login).toMatchObject({
+      display: 'src/use.ts#login',
+      id: expect.stringMatching(/^[0-9a-f]{64}$/),
+      born: { seq: 1, entry: saved.entry },
+    });
+
+    // A half-typed save: the file is unanalyzed, its symbol keeps its id.
+    await client.write(
+      ws.id,
+      [
+        {
+          kind: 'write',
+          path: 'src/use.ts',
+          bytes: enc(
+            "import { refresh } from './auth';\nexport function login() { ref\n"
+          ),
+        },
+      ],
+      { expect: { seq: 1 } }
+    );
+    const half = await graphOf(alice, graphUrl);
+    expect(half.graph).toMatchObject({
+      state: 'ready',
+      at: { seq: 2 },
+      update: { rebuilt: false, entries: 1, parsed: 1 },
+      coverage: { unanalyzed: [{ path: 'src/use.ts', reason: 'syntax' }] },
+      file: {
+        status: 'unanalyzed',
+        symbols: [{ id: login?.id, unverified: true }],
+      },
+    });
+    graphIds = Object.fromEntries(
+      (half.graph.file?.symbols ?? []).map((x) => [x.display, x.id])
+    );
+
+    // A web key shared everything but one file sees no graph, only the
+    // count of files its share leaves out.
+    const member = await (
+      await bob.fetch(`${api}?directory=1`)
+    ).json<{ webKey: string }>();
+    await client.share(
+      ws.id,
+      [
+        { did: aliceWeb, scopes: ['read'], paths: ['**'] },
+        {
+          did: member.webKey,
+          scopes: ['read'],
+          paths: ['**'],
+          except: ['README.md'],
+        },
+      ],
+      1
+    );
+    const narrow = await (
+      await bob.fetch(`${api}?workspace=${ws.id}&graph=1`)
+    ).json<{ graph: unknown }>();
+    expect(narrow.graph).toEqual({ state: 'partial', hidden: 1 });
+  });
+
   test('enforces session close/renewal, member removal, machine usage metering, and storage limits', async () => {
     const aliceId = await userIdOf(dev, 'alice@hub.test');
     const report = () => meter(dev, `org|${orgId}`, 'report');
@@ -1562,5 +1679,19 @@ describe('durability across eviction and dev restart', () => {
         (await durableWsAgent.client.readFile(durableWsId, 'notes/a.md'))?.bytes
       )
     ).toBe('after\n');
+
+    // THA-36: the restarted tenant object rebuilds the graph from the
+    // journal and gives every symbol of the selected file the id it had.
+    const rebuilt = await graphOf(alice, graphUrl);
+    expect(rebuilt.graph).toMatchObject({
+      state: 'ready',
+      at: { seq: 2 },
+      update: { rebuilt: true, entries: 2 },
+    });
+    expect(
+      Object.fromEntries(
+        (rebuilt.graph.file?.symbols ?? []).map((x) => [x.display, x.id])
+      )
+    ).toEqual(graphIds);
   }, 300_000);
 });
