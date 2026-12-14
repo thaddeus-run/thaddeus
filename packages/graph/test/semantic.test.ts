@@ -343,7 +343,12 @@ function poke() {}
 function twice() {}
 function twice() {}
 `,
-      'src/pkg.ts': `import { Box, Crate, Boxed, Kept, Wrapper, Shimmed, Reshimmed } from '@acme/box';\nimport Fallback from '@acme/fallback';\nexport const made = new Box();\nexport const other = new Crate();\nexport const third = new Fallback();\nimport * as api from '@acme/api';\nexport const fourth = [api.Box, api['Box']];\nconst { Crate: c1 } = api;\nlet c2;\n({ Crate: c2 } = api);\nexport const fifth = [c1, c2];\nexport const sixth = [(api).Box, api!.Box, (api)['Box'], api[1]];\nexport { Crate as Recrated } from '@acme/box';\nimport type * as types from '@acme/types';\nexport type T = types.Box;\n`,
+      'src/pkg.ts': `import { Box, Crate, Boxed, Kept, Wrapper, Shimmed, Reshimmed } from '@acme/box';\nimport Fallback from '@acme/fallback';\nexport const made = new Box();\nexport const other = new Crate();\nexport const third = new Fallback();\nimport * as api from '@acme/api';\nexport const fourth = [api.Box, api['Box']];\nconst { Crate: c1 } = api;\nlet c2;\n({ Crate: c2 } = api);\nexport const fifth = [c1, c2];\nexport const sixth = [(api).Box, api!.Box, (api)['Box'], api[1]];\nexport { Crate as Recrated } from '@acme/box';\nimport type * as types from '@acme/types';\nexport type T = types.Box;\nexport { 'public-refresh' as pr } from '@acme/box';\n`,
+      // A string-named export, and a re-export of it by that name.
+      'src/strexport.ts':
+        "function refresh() {}\nexport { refresh as 'public-refresh' };\n",
+      'src/strre.ts':
+        "export { 'public-refresh' as refreshed } from './strexport';\n",
       // An internal import-equals alias names its target.
       'src/space.ts':
         'export namespace API { export class Box {} }\nimport LocalBox = API.Box;\nexport const lb = new LocalBox();\n',
@@ -494,6 +499,15 @@ export function use(any: any, box: Box) {
       // type named through a namespace import of one.
       ['unresolved-import', 'Crate', [boxId]],
       ['unresolved-import', 'Box', [boxId]],
+      [
+        'unresolved-import',
+        'public-refresh',
+        [ids(model, 'src/strexport.ts')['src/strexport.ts#refresh']],
+      ],
+    ]);
+    expect(referencesTo(model, 'src/strexport.ts#refresh')).toEqual([
+      'src/strexport.ts:2',
+      'src/strre.ts:1 (alias)',
     ]);
     // A call through an import of `exports.Shimmed = Array` calls Shimmed.
     const group = (path: string, name: string): string =>

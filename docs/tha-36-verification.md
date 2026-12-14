@@ -352,7 +352,8 @@ record with an invalid path and a broken link locking the workspace instead of
 counting as damaged. Each is fixed with a test that failed on the commit before
 it; the list test shows the other workspace kept on the page. On da3e444 they
 added a named re-export from a module the revision does not hold reporting
-nothing, and `import B = A.B` recording no reference to `A.B`; both are fixed
+nothing, `import B = A.B` recording no reference to `A.B`, and a re-export of a
+string-named export (`export { 'a-b' as c } from './a'`) skipped; all are fixed
 with assertions that failed before.
 
 ## Not verified

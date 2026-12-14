@@ -2032,8 +2032,9 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
       return;
     }
     if (ts.isExportSpecifier(node)) {
+      // `export { a as b }`, and a string name: `export { 'a-b' as c }`.
       const target = node.propertyName ?? node.name;
-      if (ts.isIdentifier(target)) {
+      if (ts.isIdentifier(target) || ts.isStringLiteral(target)) {
         // A re-export's own name is the alias; the name it takes from the
         // module has no symbol when that module is not in the program.
         reference(
