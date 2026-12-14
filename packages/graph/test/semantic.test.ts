@@ -306,6 +306,8 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
       // A CommonJS export of a value the revision does not declare is still
       // a candidate under its name.
       'src/shim.js': 'exports.Shimmed = Array;\n',
+      'src/shimuse.ts':
+        "import { Shimmed } from './shim';\nShimmed();\nexport { Shimmed as Reshimmed } from './shim';\n",
       // The binder declares these CommonJS exports, `empty` excepted, and
       // in a `.mjs` file without import or export too.
       'src/forms.js':
@@ -341,7 +343,7 @@ function poke() {}
 function twice() {}
 function twice() {}
 `,
-      'src/pkg.ts': `import { Box, Crate, Boxed, Kept, Wrapper, Shimmed } from '@acme/box';\nimport Fallback from '@acme/fallback';\nexport const made = new Box();\nexport const other = new Crate();\nexport const third = new Fallback();\nimport * as api from '@acme/api';\nexport const fourth = [api.Box, api['Box']];\nconst { Crate: c1 } = api;\nlet c2;\n({ Crate: c2 } = api);\nexport const fifth = [c1, c2];\nexport const sixth = [(api).Box, api!.Box, (api)['Box'], api[1]];\nexport { Crate as Recrated } from '@acme/box';\n`,
+      'src/pkg.ts': `import { Box, Crate, Boxed, Kept, Wrapper, Shimmed, Reshimmed } from '@acme/box';\nimport Fallback from '@acme/fallback';\nexport const made = new Box();\nexport const other = new Crate();\nexport const third = new Fallback();\nimport * as api from '@acme/api';\nexport const fourth = [api.Box, api['Box']];\nconst { Crate: c1 } = api;\nlet c2;\n({ Crate: c2 } = api);\nexport const fifth = [c1, c2];\nexport const sixth = [(api).Box, api!.Box, (api)['Box'], api[1]];\nexport { Crate as Recrated } from '@acme/box';\nimport type * as types from '@acme/types';\nexport type T = types.Box;\n`,
       // An internal import-equals alias names its target.
       'src/space.ts':
         'export namespace API { export class Box {} }\nimport LocalBox = API.Box;\nexport const lb = new LocalBox();\n',
@@ -460,6 +462,11 @@ export function use(any: any, box: Box) {
       ],
       [
         'unresolved-import',
+        'Reshimmed',
+        [ids(model, 'src/shim.js')['src/shim.js#Shimmed']],
+      ],
+      [
+        'unresolved-import',
         'default',
         [
           ids(model, 'src/arrow.ts')['src/arrow.ts#default'],
@@ -483,9 +490,22 @@ export function use(any: any, box: Box) {
         '1',
         [ids(model, 'src/forms.js')['src/forms.js#1']],
       ],
-      // A re-export from a module the revision does not hold, too.
+      // A re-export from a module the revision does not hold, too, and a
+      // type named through a namespace import of one.
       ['unresolved-import', 'Crate', [boxId]],
+      ['unresolved-import', 'Box', [boxId]],
     ]);
+    // A call through an import of `exports.Shimmed = Array` calls Shimmed.
+    const group = (path: string, name: string): string =>
+      model.structure.files
+        .get(path)
+        ?.declarations.find((d) => d.locator.name === name)?.symbol ?? '';
+    expect(
+      model.structure.files.get('src/shimuse.ts')?.calls.map((c) => c.to)
+    ).toEqual([group('src/shim.js', 'Shimmed')]);
+    expect(
+      model.structure.files.get('src/puse.ts')?.calls.map((c) => c.to)
+    ).toEqual([group('src/paren.ts', 'Wrapped')]);
     expect(referencesTo(model, 'src/space.ts#API.Box')).toEqual([
       'src/space.ts:2',
       'src/space.ts:3 (alias)',
@@ -525,6 +545,37 @@ export function use(any: any, box: Box) {
       rules(`${'a.ts -thaddeus-analyze'.padEnd(2047, ' ')}\r`),
       rules('"[[:\\357\\273\\277alpha:]].ts" -thaddeus-analyze\n'),
     ]).toEqual([false, false]);
+
+    // A default export keeps its declaration through `as` and `satisfies`,
+    // and stands for what `X['run']` names; two defaults of different
+    // kinds claim one export, so neither has an id.
+    const defaults = await open(
+      {
+        'asserted.ts': 'export default (() => 1) satisfies () => number;\n',
+        'asfn.ts': 'function f() {}\nexport default f as Function;\n',
+        'staticrun.ts':
+          "class X { static run() {} }\nexport default (X['run']);\n",
+        'clash.ts': 'export default () => 1;\nexport default class {}\n',
+        'use.ts':
+          "import a from './asserted';\nimport b from './asfn';\nimport c from './staticrun';\na(); b(); c();\n",
+      },
+      'defaults-head'
+    );
+    const declared = (path: string) =>
+      defaults.structure.files
+        .get(path)
+        ?.declarations.map((d) => [d.locator.name, d.exported]);
+    expect([declared('asserted.ts'), declared('asfn.ts')]).toEqual([
+      [['default', true]],
+      [['f', true]],
+    ]);
+    expect(
+      defaults.structure.files
+        .get('use.ts')
+        ?.calls.map((c) => JSON.parse(c.to) as [string, string[], string])
+        .map(([path, container, name]) => [path, ...container, name].join('#'))
+    ).toEqual(['asserted.ts#default', 'asfn.ts#f', 'staticrun.ts#X#run']);
+    expect(defaults.coverage().ambiguousLocators).toEqual(['clash.ts#default']);
     expect(Object.keys(ids(model, 'src/localexports.ts')).sort()).toEqual([
       'src/localexports.ts#Holder',
       'src/localexports.ts#Holder.value',

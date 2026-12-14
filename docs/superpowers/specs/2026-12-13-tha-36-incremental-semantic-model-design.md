@@ -77,10 +77,12 @@ wrongly. It bounds a graph at 200 supported files and 1 MiB, and each file at
 ## The model
 
 A model starts at a workspace's base and applies journal entries in order.
-`apply` reads only the supported files an entry changed, through the loader the
-caller passes, asks the analyzer for the new structure and derives the identity
-map. It changes nothing when it throws, so the same entry can be applied again,
-and it refuses a second `apply` while one runs.
+`apply` reads the supported files an entry changed, through the loader the
+caller passes, and two more: a `.gitattributes` the entry changes, and, when the
+entry brings the workspace back within the bounds, the files whose text was
+dropped while it was over them. It asks the analyzer for the new structure and
+derives the identity map. It changes nothing when it throws, so the same entry
+can be applied again, and it refuses a second `apply` while one runs.
 
 A workspace whose base is over the model's bounds gets no model. One that goes
 over them later has its entries applied with no file analyzed: every supported
@@ -286,13 +288,16 @@ HTTP or MCP yet; THA-42 and THA-148 own the query API.
   until it restarts and reads the store afresh. It cannot tell which of two
   histories is genuine, and what it folded may already have left its cache. A
   write that has not yet asked the store to append is refused too; one whose
-  append is already with the store completes, since nothing can recall it. Only
-  the workspace's owner and members are told it is refused; anyone else gets
-  `not_found`, as for any workspace they cannot reach, decided from its meta and
-  membership records and never its journal. A list leaves it out and keeps the
-  rest of the page. A damaged record, or content the store cannot give, is
-  `invalid_record` without that refusal: the graph is dropped and a later call
-  reads again.
+  append is already with the store completes, since nothing can recall it. After
+  the call that found the change, only the workspace's owner and members are
+  told it is refused; anyone else gets `not_found`, as for any workspace they
+  cannot reach, decided from its meta and membership records and never its
+  journal. The call that found it answers `invalid_record` to whoever made it,
+  as a damaged journal does, since the fold reads the journal before the access
+  check. A list leaves the workspace out and keeps the rest of the page, the
+  call that found the change included. A damaged record, or content the store
+  cannot give, is `invalid_record` without that refusal: the graph is dropped
+  and a later call reads again.
 - The fold checks each entry before applying any of it, its changes before its
   link to the entry before it, so a record that names no valid change is damaged
   whatever it links to: records that do not decode, decode to no record, name a

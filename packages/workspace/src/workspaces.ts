@@ -2575,11 +2575,14 @@ export class Workspaces {
         return state;
       } catch (error) {
         // An index entry whose workspace was never written, or is gone, or
-        // one this process refuses (see #damaged), which is left out of the
-        // page rather than costing the caller every other row.
+        // one this process refuses (see #damaged), found so on this read or
+        // before, which is left out of the page rather than costing the
+        // caller every other row.
         if (
           error instanceof WorkspaceError &&
-          (error.code === 'not_found' || REFUSED.has(error))
+          (error.code === 'not_found' ||
+            REFUSED.has(error) ||
+            changedJournal(error))
         ) {
           return null;
         }

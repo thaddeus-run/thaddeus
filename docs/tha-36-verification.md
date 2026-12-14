@@ -151,7 +151,7 @@ server bundle was 61 MB, against 82 MB for a local build.
 ## Review
 
 Codex `gpt-6.3-astra` at high reasoning effort reviewed the change. Two attempts
-stopped on its provider's cybersecurity filter before reviewing. Nine rounds
+stopped on its provider's cybersecurity filter before reviewing. Ten rounds
 completed. The first found a blocker (ids that depended on the parse cache) and
 ten other confirmed problems; the second found two blockers (a held merged id
 lost after another save, calls left stale through global declarations) and six
@@ -299,8 +299,28 @@ reviewer's candidate, export and attribute probes agree at the new head. For a
 store that rewrites history it found the replay's answer depending on the order
 of changes within one entry; every change is now looked at first, and its probes
 with one and with 32 entries per call stay refused after the repair in either
-order. It also saw the long service test pass its 5-second default timeout once
-under load; both service tests now allow 30 seconds.
+order (probes only; no committed test covers the order). It also saw the long
+service test pass its 5-second default timeout once under load; both service
+tests now allow 30 seconds.
+
+The tenth round found no blocker. In ordinary use it found a call through an
+import of `exports.B = Array` still recording no caller (the alias was followed
+past the declaration), `as` and `satisfies` around a default export dropping its
+declaration and with it its id, a type named through a namespace import of a
+missing module (`ns.X`) reporting nothing, `export default (X['run'])` standing
+for nothing, a chain of nine `export default (D)` modules cut at a depth limit,
+and an arrow and a class both exported as the default each taking an id. The
+adapter now walks an alias chain one step at a time and takes the last step the
+revision declares, follows default exports with a visited set instead of a
+limit, reads `as`, `satisfies` and `!` around a default export, asks the checker
+about a literal key, looks up qualified type names through the namespace, and
+marks two default implementations of different kinds ambiguous. Assertions that
+failed on the commit before cover each, except the nine-module chain, which the
+reviewer's probe checked (nine callers and the ninth candidate). For a store
+that rewrites history it found the call that discovers a changed journal
+answering a removed member with `invalid_record` and failing a whole overview
+page; a list now leaves that row out on that call too, and the design note says
+the discovering call answers whoever made it.
 
 While this round ran, the full `tenant-trusted.test.ts` twice lost its local
 Worker partway through (`write EPIPE`). A bisect of the commits found no commit

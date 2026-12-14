@@ -870,7 +870,7 @@ function declarationsOf(
       }
     }
     if (ts.isExportAssignment(statement) && statement.isExportEquals !== true) {
-      const expression = unwrap(statement.expression);
+      const expression = bare(statement.expression);
       if (ts.isIdentifier(expression)) exportedNames.add(expression.text);
     }
   }
@@ -1156,7 +1156,7 @@ function declarationsOf(
         // exported the same way: the binder declares the default export at
         // the statement, as it declares `export default function () {}` at
         // the function.
-        const value = unwrap(statement.expression);
+        const value = bare(statement.expression);
         const kind: SymbolKind | null =
           ts.isArrowFunction(value) || ts.isFunctionExpression(value)
             ? 'function'
@@ -1639,40 +1639,64 @@ function groupsOf(
   symbol: ts.Symbol | undefined,
   checker: ts.TypeChecker,
   groupFor: (node: ts.Node) => string | null,
-  depth = 0
+  seen: Set<ts.Symbol> = new Set()
 ): string[] {
-  if (symbol === undefined) return [];
-  let target = symbol;
-  if ((target.flags & ts.SymbolFlags.Alias) !== 0) {
-    target = checker.getAliasedSymbol(target);
+  if (symbol === undefined || seen.has(symbol)) return [];
+  seen.add(symbol);
+  // The aliases from the name to what it finally stands for, one step at a
+  // time: an import of `exports.B = Array` passes through B on its way to
+  // Array. The last step the revision declares is what the name stands
+  // for, so a target only the library declares leaves B.
+  const chain: ts.Symbol[] = [symbol];
+  for (let at = symbol; (at.flags & ts.SymbolFlags.Alias) !== 0; ) {
+    const next = checker.getImmediateAliasedSymbol(at);
+    if (next === undefined || chain.includes(next)) break;
+    chain.push(next);
+    at = next;
   }
-  const out = new Set<string>();
-  for (const node of target.declarations ?? []) {
-    const group = groupFor(node);
-    if (group !== null) {
-      out.add(group);
-    } else if (ts.isExportAssignment(node) && depth < 8) {
-      // `export default (A)`: the binder makes the default export no alias
-      // of A, yet it stands for A, through re-exports too.
-      for (const found of groupsOf(
-        checker.getSymbolAtLocation(bare(node.expression)),
-        checker,
-        groupFor,
-        depth + 1
-      )) {
-        out.add(found);
+  if ((symbol.flags & ts.SymbolFlags.Alias) !== 0) {
+    const target = checker.getAliasedSymbol(symbol);
+    if (!chain.includes(target)) chain.push(target);
+  }
+  for (let i = chain.length - 1; i >= 0; i -= 1) {
+    const out = new Set<string>();
+    for (const node of chain[i].declarations ?? []) {
+      const group = groupFor(node);
+      if (group !== null) {
+        out.add(group);
+      } else if (ts.isExportAssignment(node)) {
+        // `export default (A)`: the binder makes the default export no
+        // alias of A, yet it stands for A, through re-exports too.
+        for (const found of groupsOf(
+          symbolOfValue(node.expression, checker),
+          checker,
+          groupFor,
+          seen
+        )) {
+          out.add(found);
+        }
       }
     }
+    if (out.size > 0) return [...out].sort();
   }
-  // An alias whose target the revision does not declare, such as
-  // `exports.B = Array`, stands for its own declaration.
-  if (out.size === 0 && target !== symbol) {
-    for (const node of symbol.declarations ?? []) {
-      const group = groupFor(node);
-      if (group !== null) out.add(group);
-    }
+  return [];
+}
+
+// The symbol an expression names, through what leaves its value as it is:
+// `A`, `(A as T)`, `X.run` and `X['run']`.
+function symbolOfValue(
+  expression: ts.Expression,
+  checker: ts.TypeChecker
+): ts.Symbol | undefined {
+  const value = bare(expression);
+  if (
+    ts.isElementAccessExpression(value) &&
+    (ts.isStringLiteralLike(value.argumentExpression) ||
+      ts.isNumericLiteral(value.argumentExpression))
+  ) {
+    return checker.getSymbolAtLocation(value.argumentExpression);
   }
-  return [...out].sort();
+  return checker.getSymbolAtLocation(value);
 }
 
 // True when an alias symbol resolves to nothing the program holds.
@@ -1933,8 +1957,8 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     return null;
   };
 
-  // `ns.name`, `ns['name']` or `ns[1]` where `ns` imports a module the
-  // program does not hold.
+  // `ns.name`, `ns['name']`, `ns[1]` or the type `ns.Name` where `ns`
+  // imports a module the program does not hold.
   const namespaceOrigin = (
     node:
       | ts.Identifier
@@ -1949,7 +1973,11 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
         : ts.isElementAccessExpression(parent) &&
             parent.argumentExpression === node
           ? parent.expression
-          : null;
+          : ts.isQualifiedName(parent) &&
+              parent.right === node &&
+              ts.isIdentifier(parent.left)
+            ? parent.left
+            : null;
     if (receiverNode === null) return null;
     const specifier = unresolvedNamespace(receiverNode);
     return specifier === null ? null : { specifier, name: node.text };
@@ -2226,7 +2254,15 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
         (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
         (ts.isQualifiedName(parent) && parent.right === node) ||
         (ts.isJsxAttribute(parent) && parent.name === node);
-      if (symbol !== undefined) {
+      // A name through a namespace import of a missing module has no symbol
+      // as a value, and the checker's unknown symbol as a type.
+      const origin =
+        symbol === undefined || (symbol.declarations ?? []).length === 0
+          ? namespaceOrigin(node)
+          : null;
+      if (origin !== null) {
+        unresolvedImport(node, origin);
+      } else if (symbol !== undefined) {
         reference(node, symbol, 'use');
       } else if (insideWith > 0 && !member) {
         // The checker leaves names inside `with` unresolved on purpose: the
@@ -2237,17 +2273,12 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
           name: node.text,
           candidates: ownGroups.filter((g) => groupName(g) === node.text),
         });
-      } else {
-        const origin = namespaceOrigin(node);
-        if (origin !== null) {
-          unresolvedImport(node, origin);
-        } else if (member) {
-          byName.push({
-            ...nodeSpan(node),
-            reason: 'unresolved-member',
-            name: node.text,
-          });
-        }
+      } else if (member) {
+        byName.push({
+          ...nodeSpan(node),
+          reason: 'unresolved-member',
+          name: node.text,
+        });
       }
     }
     for (const doc of jsDocOf(node)) visit(doc);
@@ -2311,6 +2342,19 @@ function assemble(
     for (const [key, count] of slots) {
       if (count > 1) ambiguous.add(key.split('\0')[0]);
     }
+    // Two default exports of different kinds, such as an arrow function and
+    // a class, claim one export: neither is the default an import gets.
+    const defaults = new Set(
+      file.drafts
+        .filter(
+          (d) =>
+            d.slot !== null &&
+            d.locator.name === 'default' &&
+            d.locator.container.length === 0
+        )
+        .map((d) => locatorKey(d.locator))
+    );
+    if (defaults.size > 1) for (const key of defaults) ambiguous.add(key);
     const list = file.drafts.map((draft, i) => {
       const group = groups[i];
       const { locator } = draft;
