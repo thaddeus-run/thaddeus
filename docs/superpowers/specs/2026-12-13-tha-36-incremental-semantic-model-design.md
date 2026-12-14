@@ -86,11 +86,14 @@ over them later has its entries applied with no file analyzed: every supported
 file counts as unanalyzed with reason `bounds`, so its symbols keep their ids,
 unverified, until the workspace is back within the bounds. Declared renames and
 moves still apply to the symbols it holds. The model keeps no file text while
-over the bounds: it reads each entry's changed files to count them, drops the
-text, and reads the files again when the workspace is back within them. The
-bounds are therefore part of what identity depends on: two services with
-different bounds can disagree about a symbol renamed by hand while a workspace
-was over one of them.
+over the bounds: it reads each entry's changed files for their size and
+generated marker, drops the text, and reads the files again when the workspace
+is back within them. Text stops being kept at the first file that takes the
+total past the bound, and reading a base stops there, since a base over the
+bounds is final. The service checks a file's stored size before it fetches the
+file's content. The bounds are therefore part of what identity depends on: two
+services with different bounds can disagree about a symbol renamed by hand while
+a workspace was over one of them.
 
 ### Incremental analysis
 
@@ -104,14 +107,19 @@ change can affect them. After an entry it works them out again for:
   an import includes `import type`, `import("…")` with or without options, JSDoc
   `import("…")` types and `@import` tags, `/// <reference path>`, the module a
   `declare module './a'` augments, and the `jsx-runtime` and `jsx-dev-runtime`
-  of a `@jsxImportSource` pragma;
+  of a `@jsxImportSource` pragma, read as the compiler reads it: from the
+  comments that open the file, in any case, the last one winning;
 - every file, when that set reaches a file that can declare into the global
   scope or change what every file sees: any script (a file with no import or
-  export, whose `var` in a block, JSDoc typedef or function is global),
-  `declare global`, an ambient module, a module augmentation,
-  `export as namespace`, an assignment to a property of `globalThis`, `window`,
-  `self` or `global`, and `no-default-lib`, `lib` and `types` reference
-  directives;
+  export, whose `var` in a block, JSDoc typedef or function is global; a
+  JavaScript file that calls `require` or writes `exports` or `module.exports`
+  is a CommonJS module, not a script), `declare global`, an ambient module, a
+  module augmentation, `export as namespace`, a write through `globalThis`,
+  `window`, `self` or `global` (an assignment to any property chain they start,
+  or `Object.defineProperty`, `defineProperties` or `assign` and
+  `Reflect.defineProperty` or `set` on them), and `no-default-lib`, `lib` and
+  `types` reference directives. A local variable named `self` counts too, which
+  costs a wider refresh and nothing else;
 - every file with a declaration whose group key moved, and every file whose kept
   results name a group key that moved. Group keys are worked out for every
   declaration on every run, so a merge that changes anywhere, such as an
@@ -134,7 +142,9 @@ Every answer says how complete it is:
 - `unsupported`: files outside the family, counted and not named;
 - `unanalyzed`: a supported file with a syntax diagnostic, bytes that are not
   UTF-8, or more than the per-file bound, with its diagnostics as byte ranges;
-- `excluded`: paths the root `.gitattributes` marks `-thaddeus-analyze`;
+- `excluded`: paths the root `.gitattributes` marks `-thaddeus-analyze`. Its
+  patterns match as Git matches them: `dir/**` covers a directory's files, `dir`
+  matches only a file of that name, and `dir/` matches no file;
 - `generated`: paths `.gitattributes` marks `linguist-generated`, and files
   whose first 2 KiB carry `@generated` or Go's `Code generated … DO NOT EDIT.`.
   They are analyzed, so references from them count;
@@ -190,9 +200,11 @@ declarations and their group keys, in every file. A symbol merged across files
 stays one while any of its files does not analyze, however many entries that
 lasts and whether its files stop analyzing together or one after another: a held
 declaration joins the declarations, analyzed or held, that shared its id at the
-previous position and are still there after the entry's declared changes. A
-partner that is deleted or replaced by an unrelated declaration leaves the
-group.
+previous position and are still there after the entry's declared changes. A held
+declaration's group key is kept apart from the keys of the current analysis, so
+a new declaration that gets the same key, such as a module export written where
+a merged script interface was, is another symbol. A partner that is deleted,
+replaced by an unrelated declaration or displaced by a newborn leaves the group.
 
 Symbols already in a workspace's base are born at the base's head record, so
 every workspace on one base gives them the same ids. Carrying identity across
@@ -224,12 +236,19 @@ HTTP or MCP yet; THA-42 and THA-148 own the query API.
 - The journal is append-only. If the entry a model was built to has changed in
   the store, an entry does not follow the one the model was built to, or the
   store holds another entry at a sequence this process read before, the answer
-  is `invalid_record`. The process then forgets the model and the workspace's
-  folded journal, since a damaged record can fold before the damage shows at the
-  next entry; a call after the store is repaired reads the journal again and
-  builds the model from the base. Records that do not decode or hold the wrong
-  shapes are `invalid_record` too, wherever they are read. A backend that fails,
-  whatever it throws, is the caller's error.
+  is `invalid_record` and the model is dropped. The journal this process folded
+  stays: it is the record of what the process read, and the process cannot tell
+  which of two histories is genuine. A call after the store holds that journal
+  again builds the model from the base; a store repaired to another history
+  keeps failing in this process until it restarts and reads the store afresh.
+  Records that do not decode, or decode to no record, are `invalid_record`
+  wherever the journal is read, and so are records of the wrong shapes the graph
+  reads. A backend that fails, whatever it throws, is the caller's error.
+- While the graph is `behind`, each replayed entry is checked against the one
+  before it, and against the folded journal only once the graph reaches the
+  head. A store that serves another history between the fold and the replay can
+  therefore show in a `behind` answer for one call, and is `invalid_record`
+  before the graph is `ready`.
 - A base over the model's bounds answers `unavailable` with the bound. A
   workspace that goes over them later answers `unavailable` at the head, with
   every file unanalyzed and every id held. An analyzer that throws leaves the
@@ -257,11 +276,11 @@ ids. The graph is off until a reader asks for it with **Show symbol graph**
 (`graph=1`). Evaluating the 8 MB compiler module holds a tenant object for
 seconds, and with the graph built on every inspection the existing inspector's
 browser test timed out waiting for a diff behind it; with the graph off by
-default it passes again. An inspection with the graph waits at most 2 seconds
-for it and otherwise answers `Building`. The wait cannot cut short what the
-compiler does synchronously: loading the module and each analysis run to
-completion, bounded by 200 files and 1 MiB. Without the graph, a selected file
-says that no structured-edit intent is recorded yet.
+default it passes again. An inspection with the graph waits for it on a 2-second
+timer and otherwise answers `Building`. The timer is best effort: it cannot fire
+while the compiler works synchronously, so loading the module and each analysis
+run to completion first, bounded by 200 files and 1 MiB. Without the graph, a
+selected file says that no structured-edit intent is recorded yet.
 
 ThadHub is development surface for this: the Vite build defines
 `__HUB_ANALYZER__` false when `HUB_STATE=cloudflare`, which only
@@ -284,4 +303,9 @@ bundle was 61 MB against 82 MB for a local build.
   maps old ids to new ones when the analyzer version changes.
 - Locals and parameters have no id. Object literal properties and CommonJS-style
   `module.exports = {…}` objects are not declarations; top-level `exports.x = …`
-  assignments are.
+  assignments are, and two assignments to one export are one symbol.
+- The journal fold is not changed beyond what the graph needs. A write that
+  folded a record the store later replaces chains to the record it folded, and
+  the fold does not check fields the graph does not read, such as an entry's
+  actor. A rewritten head entry whose id matches its new body cannot be told
+  from the original until another entry follows it.

@@ -266,8 +266,11 @@ export function repositoryRules(text: string | null): RepositoryRules {
   for (const raw of (text ?? '').split(/\r?\n/)) {
     const line = raw.trim();
     if (line === '' || line.startsWith('#')) continue;
-    const [pattern, ...attributes] = line.split(/\s+/);
-    if (pattern === undefined || pattern.startsWith('[')) continue;
+    const parsed = splitPattern(line);
+    if (parsed === null) continue;
+    const { pattern, attributes } = parsed;
+    // `[attr]name …` defines a macro, not a pattern.
+    if (pattern.startsWith('[attr]')) continue;
     let generated: AttributeState;
     let analyze: AttributeState;
     for (const attribute of attributes) {
@@ -309,22 +312,72 @@ function attributeValue(attribute: string, name: string): AttributeState {
   return undefined;
 }
 
-// A gitattributes pattern: one without a slash matches a file name at any
-// depth; one with a slash is anchored at the root. `*` and `?` stay within a
-// segment, `**` crosses them, and `dir/` matches everything below `dir`.
-function attributePattern(pattern: string): (path: string) => boolean {
-  let body = pattern;
-  let below = false;
-  if (body.endsWith('/')) {
-    body = body.slice(0, -1);
-    below = true;
+// A line's pattern and its attributes. A pattern may be quoted C-style, as
+// Git writes paths with spaces or bytes outside ASCII: `"my file.ts" attr`.
+function splitPattern(
+  line: string
+): { pattern: string; attributes: string[] } | null {
+  if (!line.startsWith('"')) {
+    const [pattern, ...attributes] = line.split(/\s+/);
+    return pattern === undefined ? null : { pattern, attributes };
   }
+  const bytes: number[] = [];
+  const encoder = new TextEncoder();
+  const escapes: Record<string, number> = {
+    a: 7,
+    b: 8,
+    f: 12,
+    n: 10,
+    r: 13,
+    t: 9,
+    v: 11,
+  };
+  let i = 1;
+  for (; i < line.length; i += 1) {
+    const c = line[i];
+    if (c === '"') break;
+    if (c !== '\\') {
+      bytes.push(...encoder.encode(c));
+      continue;
+    }
+    i += 1;
+    const next = line[i];
+    if (next === undefined) return null;
+    const octal = /^[0-7]{3}/.exec(line.slice(i));
+    if (octal !== null) {
+      bytes.push(Number.parseInt(octal[0], 8) & 0xff);
+      i += 2;
+    } else {
+      bytes.push(escapes[next] ?? next.charCodeAt(0));
+    }
+  }
+  // An unterminated quote is no pattern, as in Git.
+  if (line[i] !== '"') return null;
+  const pattern = new TextDecoder().decode(new Uint8Array(bytes));
+  const rest = line.slice(i + 1).trim();
+  return { pattern, attributes: rest === '' ? [] : rest.split(/\s+/) };
+}
+
+// A gitattributes pattern, matched as Git matches it against a file path:
+// one without a slash matches a file name at any depth, one with a slash is
+// anchored at the root. `*`, `?` and `[a-z]` stay within a segment, `**`
+// crosses them, and `\` escapes the next character. A pattern names paths,
+// not what is below them: `dir/**` covers a directory's files, while `dir`
+// matches only a file named `dir`, and `dir/` matches no file at all.
+function attributePattern(pattern: string): (path: string) => boolean {
+  if (pattern.endsWith('/')) return () => false;
+  let body = pattern;
   const anchored = body.includes('/');
   if (body.startsWith('/')) body = body.slice(1);
+  const literal = (c: string): string =>
+    c.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&');
   let source = '';
   for (let i = 0; i < body.length; i += 1) {
     const c = body[i];
-    if (c === '*' && body[i + 1] === '*') {
+    if (c === '\\' && i + 1 < body.length) {
+      i += 1;
+      source += literal(body[i]);
+    } else if (c === '*' && body[i + 1] === '*') {
       i += 1;
       if (body[i + 1] === '/') {
         i += 1;
@@ -336,15 +389,34 @@ function attributePattern(pattern: string): (path: string) => boolean {
       source += '[^/]*';
     } else if (c === '?') {
       source += '[^/]';
+    } else if (c === '[') {
+      const end = classEnd(body, i);
+      if (end === -1) {
+        source += literal(c);
+        continue;
+      }
+      let inner = body.slice(i + 1, end);
+      const negated = inner.startsWith('!') || inner.startsWith('^');
+      if (negated) inner = inner.slice(1);
+      const members = inner.replace(/[\\\]^]/g, '\\$&');
+      source += negated ? `[^/${members}]` : `[${members}]`;
+      i = end;
     } else {
-      source += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+      source += literal(c);
     }
   }
-  const tail = below ? '/.*' : '(?:/.*)?';
-  const regex = new RegExp(
-    anchored ? `^${source}${tail}$` : `^(?:.*/)?${source}${tail}$`
-  );
+  const regex = new RegExp(anchored ? `^${source}$` : `^(?:.*/)?${source}$`);
   return (path) => regex.test(path);
+}
+
+// Where the bracket expression opened at `start` closes, or -1. A `]` right
+// after `[`, `[!` or `[^` is a member, not the end.
+function classEnd(body: string, start: number): number {
+  let i = start + 1;
+  if (body[i] === '!' || body[i] === '^') i += 1;
+  if (body[i] === ']') i += 1;
+  const end = body.indexOf(']', i);
+  return end;
 }
 
 // A generated marker in the first lines of a file: `@generated`, as Meta's

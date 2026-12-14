@@ -337,14 +337,16 @@ export class TypeScriptAnalyzer implements Analyzer {
     if (!this.#libText.has(this.#libRoot)) {
       throw new Error(`the library files leave out ${this.#libRoot}`);
     }
-    // The library is part of what a result depends on, so its exact text
-    // is part of the version.
+    // The library is part of what a result depends on, so its exact text,
+    // and which of its files the program starts from, are part of the
+    // version.
     const digest = bytesToHex(
       blake3(
         new TextEncoder().encode(
-          JSON.stringify(
-            [...this.#libText].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-          )
+          JSON.stringify([
+            this.#libRoot,
+            [...this.#libText].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+          ])
         )
       )
     ).slice(0, 12);
@@ -387,7 +389,14 @@ export class TypeScriptAnalyzer implements Analyzer {
     const analyzable = new Set<string>();
     for (const input of files.values()) {
       if (input.text === null || rules.excluded(input.path)) continue;
-      const file = this.#parse(partition, input, parsedNow);
+      // The previous structure's parse of unchanged content first: the
+      // shared cache may have dropped it for another workspace's files, and
+      // a new parse would count as a change to every file importing it.
+      const prior = previous?.parsed.get(input.path);
+      const file =
+        prior !== undefined && prior.contentId === input.contentId
+          ? prior
+          : this.#parse(partition, input, parsedNow);
       parsed.set(input.path, file);
       if (file.diagnostics.length === 0) analyzable.add(input.path);
     }
@@ -800,10 +809,7 @@ function declarationsOf(
   span: (start: number, end: number) => Span
 ): { drafts: Draft[]; global: boolean } {
   const drafts: Draft[] = [];
-  const isModule =
-    ts.isExternalModule(source) ||
-    (source as { commonJsModuleIndicator?: unknown })
-      .commonJsModuleIndicator !== undefined;
+  const isModule = ts.isExternalModule(source) || isCommonJs(source);
   let global = false;
   // Names exported by `export { a }` without a module specifier.
   const exportedNames = new Set<string>();
@@ -826,7 +832,8 @@ function declarationsOf(
     kind: SymbolKind,
     container: readonly string[],
     exported: boolean,
-    slot: Draft['slot']
+    slot: Draft['slot'],
+    extent: ts.Node = node
   ): void => {
     const start = node.getStart(source);
     const at = nameNode ?? node;
@@ -835,7 +842,7 @@ function declarationsOf(
       nameNode,
       locator: { path, container, name, kind },
       name: span(at.getStart(source), nameNode === null ? start : at.end),
-      whole: span(start, node.end),
+      whole: span(extent.getStart(source), extent.end),
       exported,
       slot,
     });
@@ -915,16 +922,24 @@ function declarationsOf(
     }
   };
 
+  // The variables of a `var`, `let` or `const` list: a statement's, or a
+  // `var` in a `for` head, which no export can carry.
   const variables = (
-    statement: ts.VariableStatement,
+    statement: ts.VariableStatement | ts.VariableDeclarationList,
     container: readonly string[],
     top: boolean
   ): void => {
-    const flags = statement.declarationList.flags;
+    const list = ts.isVariableStatement(statement)
+      ? statement.declarationList
+      : statement;
+    const flags = list.flags;
     const scoped =
       (flags & (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using)) !==
       0;
-    for (const declaration of statement.declarationList.declarations) {
+    const exported =
+      ts.isVariableStatement(statement) &&
+      hasModifier(statement, ts.SyntaxKind.ExportKeyword);
+    for (const declaration of list.declarations) {
       const names: ts.Identifier[] = [];
       bindingNames(declaration.name, names);
       for (const id of names) {
@@ -937,8 +952,7 @@ function declarationsOf(
           id.text,
           'variable',
           container,
-          hasModifier(statement, ts.SyntaxKind.ExportKeyword) ||
-            (top && exportedNames.has(id.text)),
+          exported || (top && exportedNames.has(id.text)),
           scoped ? 'impl' : null
         );
       }
@@ -1090,7 +1104,20 @@ function declarationsOf(
               : ts.isClassExpression(right)
                 ? 'class'
                 : 'variable';
-          add(left, left.name, left.name.text, kind, container, true, 'impl');
+          // Another assignment to the same export writes the same
+          // property: one symbol, not two bodies at one locator. The
+          // declaration spans the whole assignment, and its node stays
+          // `exports.x`, which is what the binder declares.
+          add(
+            left,
+            left.name,
+            left.name.text,
+            kind,
+            container,
+            true,
+            null,
+            statement.expression
+          );
         }
       }
     }
@@ -1107,20 +1134,52 @@ function declarationsOf(
     source.hasNoDefaultLib ||
     source.libReferenceDirectives.length > 0 ||
     source.typeReferenceDirectives.length > 0 ||
-    assignsGlobalObject(source)
+    writesGlobalObject(source)
   ) {
     global = true;
   }
   return { drafts, global };
 }
 
-// The `var` statements nested in a block statement, outside any function
-// or class, which hoist to the scope around the block.
-function blockVars(statement: ts.Statement): ts.VariableStatement[] {
-  const out: ts.VariableStatement[] = [];
+// True for an object or array literal that is the target of a
+// destructuring assignment, directly or nested in one.
+function isAssignmentPattern(node: ts.Expression): boolean {
+  const parent = node.parent;
+  if (
+    ts.isBinaryExpression(parent) &&
+    parent.left === node &&
+    parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+  ) {
+    return true;
+  }
+  if (
+    (ts.isForOfStatement(parent) || ts.isForInStatement(parent)) &&
+    parent.initializer === node
+  ) {
+    return true;
+  }
+  if (ts.isPropertyAssignment(parent) && parent.initializer === node) {
+    return (
+      ts.isObjectLiteralExpression(parent.parent) &&
+      isAssignmentPattern(parent.parent)
+    );
+  }
+  if (ts.isArrayLiteralExpression(parent)) return isAssignmentPattern(parent);
+  return false;
+}
+
+// The `var` statements nested in a block statement, and `var` lists in
+// `for` heads, outside any function or class, which hoist to the scope
+// around the block.
+function blockVars(
+  statement: ts.Statement
+): (ts.VariableStatement | ts.VariableDeclarationList)[] {
+  const out: (ts.VariableStatement | ts.VariableDeclarationList)[] = [];
   const visit = (node: ts.Node): void => {
-    if (ts.isVariableStatement(node)) {
-      const flags = node.declarationList.flags;
+    if (ts.isVariableStatement(node) || ts.isVariableDeclarationList(node)) {
+      const flags = ts.isVariableStatement(node)
+        ? node.declarationList.flags
+        : node.flags;
       if (
         (flags &
           (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using)) ===
@@ -1143,21 +1202,108 @@ function blockVars(statement: ts.Statement): ts.VariableStatement[] {
   return out;
 }
 
-// True when the file assigns to a property of the global object, such as
-// `globalThis.a = …`, which declares a global other files may use.
-function assignsGlobalObject(source: ts.SourceFile): boolean {
+// An expression without the parentheses around it.
+function unwrap(node: ts.Expression): ts.Expression {
+  let at = node;
+  while (ts.isParenthesizedExpression(at)) at = at.expression;
+  return at;
+}
+
+// The names of the global object a file can write through.
+const GLOBAL_OBJECTS = new Set(['globalThis', 'window', 'self', 'global']);
+
+// The identifier a property chain such as `globalThis.a.b` starts from.
+function chainRoot(node: ts.Expression): ts.Identifier | null {
+  let at: ts.Expression = node;
+  for (;;) {
+    if (ts.isIdentifier(at)) return at;
+    if (
+      ts.isPropertyAccessExpression(at) ||
+      ts.isElementAccessExpression(at) ||
+      ts.isParenthesizedExpression(at) ||
+      ts.isNonNullExpression(at)
+    ) {
+      at = at.expression;
+    } else {
+      return null;
+    }
+  }
+}
+
+// True when the file writes a property of the global object, which declares
+// a global other files may use: `globalThis.a = …`, `window.a.b = …`, or
+// `Object.defineProperty(globalThis, 'a', …)` and its relatives. A local
+// variable named `self` counts too; that only costs a wider refresh.
+function writesGlobalObject(source: ts.SourceFile): boolean {
+  const global = (node: ts.Expression | undefined): boolean => {
+    if (node === undefined) return false;
+    const root = chainRoot(node);
+    return root !== null && GLOBAL_OBJECTS.has(root.text);
+  };
   let found = false;
   const visit = (node: ts.Node): void => {
     if (found) return;
     if (
       ts.isBinaryExpression(node) &&
-      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-      (ts.isPropertyAccessExpression(node.left) ||
-        ts.isElementAccessExpression(node.left)) &&
-      ts.isIdentifier(node.left.expression) &&
-      ['globalThis', 'window', 'self', 'global'].includes(
-        node.left.expression.text
-      )
+      node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+      !ts.isIdentifier(unwrap(node.left)) &&
+      global(node.left)
+    ) {
+      found = true;
+      return;
+    }
+    if (ts.isCallExpression(node)) {
+      const callee = unwrap(node.expression);
+      if (
+        ts.isPropertyAccessExpression(callee) &&
+        ts.isIdentifier(callee.expression) &&
+        ((callee.expression.text === 'Object' &&
+          ['defineProperty', 'defineProperties', 'assign'].includes(
+            callee.name.text
+          )) ||
+          (callee.expression.text === 'Reflect' &&
+            ['defineProperty', 'set'].includes(callee.name.text))) &&
+        global(node.arguments[0])
+      ) {
+        found = true;
+        return;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
+// True for a JavaScript file the compiler binds as a CommonJS module: one
+// that calls `require('…')` or writes `exports` or `module.exports`. The
+// binder records that, but declarations are read before any binding, so the
+// same signs are looked for here.
+function isCommonJs(source: ts.SourceFile): boolean {
+  if (!/\.(?:c?js|jsx)$/.test(source.fileName)) return false;
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (found) return;
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === 'require' &&
+      node.arguments.length === 1 &&
+      ts.isStringLiteralLike(node.arguments[0])
+    ) {
+      found = true;
+      return;
+    }
+    if (
+      ts.isPropertyAccessExpression(node) &&
+      ((ts.isIdentifier(node.expression) &&
+        node.expression.text === 'module' &&
+        node.name.text === 'exports') ||
+        (ts.isIdentifier(node.expression) &&
+          node.expression.text === 'exports' &&
+          ts.isBinaryExpression(node.parent) &&
+          node.parent.left === node))
     ) {
       found = true;
       return;
@@ -1166,6 +1312,32 @@ function assignsGlobalObject(source: ts.SourceFile): boolean {
   };
   visit(source);
   return found;
+}
+
+// The import source the compiler gives JSX in a file: the last
+// `@jsxImportSource` pragma in the comments that open the file, matched in
+// any case, unless a later `@jsxRuntime classic` turns it off.
+function jsxImportSource(
+  source: ts.SourceFile
+): { value: string; start: number; end: number } | null {
+  let found: { value: string; start: number; end: number } | null = null;
+  let classic = false;
+  for (const range of ts.getLeadingCommentRanges(source.text, 0) ?? []) {
+    if (range.kind !== ts.SyntaxKind.MultiLineCommentTrivia) continue;
+    const comment = source.text.slice(range.pos, range.end);
+    for (const match of comment.matchAll(
+      /@(jsximportsource|jsxruntime)\s+(\S+)/gi
+    )) {
+      const value = match[2].replace(/\*\/$/, '');
+      if (match[1].toLowerCase() === 'jsxruntime') {
+        classic = value === 'classic';
+        continue;
+      }
+      const start = range.pos + (match.index ?? 0);
+      found = { value, start, end: start + match[0].length };
+    }
+  }
+  return classic ? null : found;
 }
 
 function isExportsObject(node: ts.Expression): boolean {
@@ -1195,14 +1367,13 @@ function importsOf(
   }
   // `/** @jsxImportSource ./a */` makes JSX in the file resolve through
   // `./a/jsx-runtime`, an import no statement names.
-  const pragma = /@jsxImportSource\s+(\S+)/.exec(source.text);
+  const pragma = jsxImportSource(source);
   if (pragma !== null) {
-    const base = pragma[1].replace(/\*\/$/, '');
     for (const runtime of ['jsx-runtime', 'jsx-dev-runtime']) {
       out.push({
-        specifier: `${base}/${runtime}`,
+        specifier: `${pragma.value}/${runtime}`,
         kind: 'type',
-        span: span(pragma.index, pragma.index + pragma[0].length),
+        span: span(pragma.start, pragma.end),
         typeOnly: true,
       });
     }
@@ -1530,6 +1701,10 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
   const enclosing = (node: ts.Node): string | null => {
     for (let at = node.parent; at !== undefined; at = at.parent) {
       if (own.has(at)) return groupFor(at);
+      // `exports.f = () => g()`: the right side belongs to `exports.f`.
+      if (ts.isBinaryExpression(at) && own.has(at.left)) {
+        return groupFor(at.left);
+      }
     }
     return null;
   };
@@ -1772,13 +1947,9 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
       }
     }
     // `({ open: o } = box)` names the property `open` of the box's type,
-    // as a binding pattern does below.
-    if (
-      ts.isObjectLiteralExpression(node) &&
-      ts.isBinaryExpression(node.parent) &&
-      node.parent.left === node &&
-      node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
-    ) {
+    // as a binding pattern does below, and so does a nested pattern such as
+    // `({ lid: { open: o } } = box)`.
+    if (ts.isObjectLiteralExpression(node) && isAssignmentPattern(node)) {
       const type = checker.getTypeOfAssignmentPattern(node);
       for (const property of node.properties) {
         if (

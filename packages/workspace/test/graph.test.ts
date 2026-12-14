@@ -70,7 +70,12 @@ async function ids(
   on: Service,
   auth: Authorization,
   id: string,
-  paths: readonly string[] = ['src/auth.ts', 'src/use.ts', 'src/new.ts']
+  paths: readonly string[] = [
+    'src/auth.ts',
+    'src/use.ts',
+    'src/other.ts',
+    'src/new.ts',
+  ]
 ): Promise<Record<string, string | null>> {
   const out: Record<string, string | null> = {};
   for (const path of paths) {
@@ -115,6 +120,7 @@ describe('THA-36 workspace symbol graph', () => {
       'src/auth.ts#Session',
       'src/auth.ts#Session.renew',
       'src/auth.ts#refresh',
+      'src/other.ts#other',
       'src/use.ts#login',
     ]);
 
@@ -348,9 +354,10 @@ describe('THA-36 workspace symbol graph', () => {
 
     // A journal entry that is not the entry its place calls for is a
     // damaged record, never a graph built on it. Entry 2 rewritten with an
-    // id that matches its new body folds, and the damage shows at entry 3;
-    // once the record is repaired, the same process reads the journal
-    // afresh instead of keeping what it folded.
+    // id that matches its new body folds, and the damage shows at entry 3.
+    // The process that folded it cannot tell which history is genuine, so
+    // it keeps refusing after the store is repaired; a restarted process
+    // reads the repaired journal and answers.
     const cold = await reopen({ analyzer });
     const coldRead = await reader(cold, alice);
     const key = journalKey('acme', 'web', workspace, 2);
@@ -363,11 +370,13 @@ describe('THA-36 workspace symbol graph', () => {
     );
     await refused(cold.workspaces.graph(coldRead, workspace), 'invalid_record');
     await s.backend.put(key, original);
-    expect(await cold.workspaces.graph(coldRead, workspace)).toMatchObject({
-      state: 'ready',
-      at: { seq: 4 },
-    });
-    expect(await ids(cold, coldRead, workspace)).toEqual(
+    await refused(cold.workspaces.graph(coldRead, workspace), 'invalid_record');
+    const restarted = await reopen({ analyzer });
+    const restartedRead = await reader(restarted, alice);
+    expect(
+      await restarted.workspaces.graph(restartedRead, workspace)
+    ).toMatchObject({ state: 'ready', at: { seq: 4 } });
+    expect(await ids(restarted, restartedRead, workspace)).toEqual(
       await ids(s, read, workspace)
     );
 
@@ -494,6 +503,14 @@ describe('THA-36 workspace symbol graph', () => {
     const damaged = await reopen({ analyzer });
     await refused(
       damaged.workspaces.graph(await reader(damaged, alice), workspace),
+      'invalid_record'
+    );
+    // Bytes that hold no record are a damaged record too, never the end of
+    // the journal.
+    await s.backend.put(key1, new TextEncoder().encode('{"v":"tplv1"}'));
+    const empty = await reopen({ analyzer });
+    await refused(
+      empty.workspaces.graph(await reader(empty, alice), workspace),
       'invalid_record'
     );
     await s.backend.put(key1, first);

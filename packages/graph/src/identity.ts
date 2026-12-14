@@ -171,6 +171,9 @@ function carried(l: Locator, from: Locator, to: Locator): Locator | null {
 // step order, and what the changes said about symbols born in the entry.
 interface Declared {
   readonly current: Map<string, Locator[]>;
+  // For each id, the index in the map before the entry of each of its
+  // current locators, so a displaced locator does not shift the others.
+  readonly origins: Map<string, number[]>;
   readonly declaredTo: Map<string, string>;
   readonly births: Map<string, { birth: Locator; left: number }>;
   readonly declaredOut: { id: string; from: Locator; to: Locator }[];
@@ -183,8 +186,13 @@ function applyDeclared(
   declared: readonly DeclaredChange[]
 ): Declared {
   const current = new Map<string, Locator[]>();
+  const origins = new Map<string, number[]>();
   for (const [id, symbol] of previous.symbols) {
     current.set(id, [...symbol.locators]);
+    origins.set(
+      id,
+      symbol.locators.map((_, i) => i)
+    );
   }
   // The container each symbol sat in when the entry began, by id. A
   // container rename carries the members it had then, not whatever an
@@ -215,6 +223,27 @@ function applyDeclared(
     }
     return false;
   };
+  // The id that holds the container a locator sits in, as the entry's steps
+  // so far have left it.
+  const ownerOf = (l: Locator): string | null => {
+    if (l.container.length === 0) return null;
+    const outer = l.container.slice(0, -1);
+    const name = l.container[l.container.length - 1];
+    for (const [id, locators] of current) {
+      for (const c of locators) {
+        if (
+          CONTAINERS.has(c.kind) &&
+          c.path === l.path &&
+          c.name === name &&
+          c.container.length === outer.length &&
+          c.container.every((part, i) => part === outer[i])
+        ) {
+          return id;
+        }
+      }
+    }
+    return null;
+  };
   const declaredTo = new Map<string, string>();
   const declaredOut: { id: string; from: Locator; to: Locator }[] = [];
   const unresolved: DeclaredChange[] = [];
@@ -222,9 +251,6 @@ function applyDeclared(
   // locator each holds now, to the locator it was born at and the step
   // that first took it away from there.
   const births = new Map<string, { birth: Locator; left: number }>();
-  // Containers born in this entry and renamed, in step order, so a member
-  // never renamed itself is still born under the container's first name.
-  const bornContainers: { from: Locator; to: Locator }[] = [];
   const rewrite = (
     id: string,
     map: (l: Locator) => Locator | null
@@ -247,6 +273,22 @@ function applyDeclared(
     });
     if (moved) current.set(id, next);
     return moved;
+  };
+  // A locator a newborn takes from whichever symbol held it.
+  const displace = (key: string): void => {
+    declaredTo.delete(key);
+    for (const [id, locators] of current) {
+      if (!locators.some((l) => locatorKey(l) === key)) continue;
+      const keep = locators.map((l) => locatorKey(l) !== key);
+      current.set(
+        id,
+        locators.filter((_, i) => keep[i])
+      );
+      origins.set(
+        id,
+        (origins.get(id) ?? []).filter((_, i) => keep[i])
+      );
+    }
   };
   declared.forEach((change, step) => {
     if (change.kind === 'move') {
@@ -274,25 +316,18 @@ function applyDeclared(
       births.set(to, entry);
       // The newborn takes the locator: whatever symbol held it there was
       // replaced, and its id does not follow later steps from here.
-      declaredTo.delete(to);
-      for (const [id, locators] of current) {
-        if (locators.some((l) => locatorKey(l) === to)) {
-          current.set(
-            id,
-            locators.filter((l) => locatorKey(l) !== to)
-          );
-        }
-      }
+      displace(to);
       // Members born with a container renamed in the same entry move with
-      // it, and keep the locators they were born at.
+      // it, keep the locators they were born at, and take their new
+      // locators the same way.
       for (const [key, born] of [...births]) {
         if (key === to) continue;
         const inside = carried(parseLocator(key), change.from, change.to);
         if (inside === null) continue;
         births.delete(key);
         births.set(locatorKey(inside), born);
+        displace(locatorKey(inside));
       }
-      bornContainers.push({ from: change.from, to: change.to });
       return;
     }
     const target = change.symbol;
@@ -345,18 +380,68 @@ function applyDeclared(
       }
     }
     declaredOut.push({ id: target, from: change.from, to: change.to });
+    // A declaration moved into another container belongs to it from here,
+    // so a later rename of that container in the entry carries it along.
+    if (
+      change.from.path !== change.to.path ||
+      change.from.container.join('\0') !== change.to.container.join('\0')
+    ) {
+      const owner = ownerOf(change.to);
+      if (owner === null) parentOf.delete(target);
+      else parentOf.set(target, owner);
+    }
   });
 
-  // Where a member of a renamed newborn container was born.
+  // Where a declaration no step named was born: under the birth locator of
+  // the innermost container born in this entry, wherever renames and moves
+  // took that container since, or where it is when no such container holds
+  // it.
   const bornAt = (l: Locator): Locator => {
-    let at = l;
-    for (let i = bornContainers.length - 1; i >= 0; i -= 1) {
-      const { from, to } = bornContainers[i] as { from: Locator; to: Locator };
-      at = carried(at, to, from) ?? at;
+    for (let depth = l.container.length - 1; depth >= 0; depth -= 1) {
+      const outer = l.container.slice(0, depth);
+      for (const [key, born] of births) {
+        const at = parseLocator(key);
+        if (
+          at.path === l.path &&
+          at.name === l.container[depth] &&
+          at.container.length === outer.length &&
+          at.container.every((c, i) => c === outer[i])
+        ) {
+          return {
+            path: born.birth.path,
+            container: [
+              ...born.birth.container,
+              born.birth.name,
+              ...l.container.slice(depth + 1),
+            ],
+            name: l.name,
+            kind: l.kind,
+          };
+        }
+      }
     }
-    return at;
+    return l;
   };
-  return { current, declaredTo, births, declaredOut, unresolved, bornAt };
+  return {
+    current,
+    origins,
+    declaredTo,
+    births,
+    declaredOut,
+    unresolved,
+    bornAt,
+  };
+}
+
+/**
+ * Each id's locators after an entry's declared changes, before analysis:
+ * where renames and moves put them, without the locators newborns took.
+ */
+export function declaredLocators(
+  previous: IdentityMap,
+  declared: readonly DeclaredChange[]
+): ReadonlyMap<string, readonly Locator[]> {
+  return applyDeclared(previous, declared).current;
 }
 
 /**
@@ -369,13 +454,14 @@ export function relocations(
   previous: IdentityMap,
   declared: readonly DeclaredChange[]
 ): Map<string, Locator> {
-  const { current } = applyDeclared(previous, declared);
+  const { current, origins } = applyDeclared(previous, declared);
   const out = new Map<string, Locator>();
   for (const [id, symbol] of previous.symbols) {
     const now = current.get(id) ?? [];
-    symbol.locators.forEach((l, i) => {
-      const to = now[i];
-      if (to !== undefined && locatorKey(to) !== locatorKey(l)) {
+    const from = origins.get(id) ?? [];
+    now.forEach((to, i) => {
+      const l = symbol.locators[from[i]];
+      if (l !== undefined && locatorKey(to) !== locatorKey(l)) {
         out.set(locatorKey(l), to);
       }
     });

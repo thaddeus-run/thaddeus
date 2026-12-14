@@ -1134,12 +1134,7 @@ export class Workspaces {
     const at = await this.#enter(authorization, 'read');
     const key = stateKey(at, id);
     const state = await this.#open(at, id);
-    try {
-      await this.#sync(state, true);
-    } catch (error) {
-      this.#forgetDamaged(key, error);
-      throw error;
-    }
+    await this.#sync(state, true);
     this.#access(authorization, state);
     const none = (graphState: GraphState, reason: string): GraphResult => ({
       workspace: id,
@@ -1173,8 +1168,10 @@ export class Workspaces {
     }
     if (path !== null) this.#within(access, path, 'read');
     if (this.#analyzer === undefined) {
-      const loading =
-        typeof source === 'function' ? source() : Promise.resolve(source);
+      // A loader that throws before it returns a promise fails the same way.
+      const loading = Promise.resolve().then(() =>
+        typeof source === 'function' ? source() : source
+      );
       this.#analyzer = loading;
       // A loader that failed is tried again by the next call.
       loading.catch(() => {
@@ -1195,20 +1192,16 @@ export class Workspaces {
         this.#graphStep(authorization, at, state, base, analyzer, path, access)
       );
     } catch (error) {
-      this.#forgetDamaged(key, error);
+      // A damaged or changed journal record: the graph is dropped and built
+      // again from the base by a later call. What this process folded stays.
+      // It is the record of the journal as this process read it, so a store
+      // that now holds another history keeps failing here, and so do writes
+      // to it, until the store holds that journal again or a restarted
+      // process reads the store afresh.
+      if (error instanceof WorkspaceError && error.code === 'invalid_record') {
+        this.#graphs.delete(key);
+      }
       throw error;
-    }
-  }
-
-  // After a damaged or changed journal record, this process forgets the
-  // workspace's folded state and symbol graph. A record that folded before
-  // the damage showed, or a fold that stopped halfway, would otherwise hold
-  // every later call to it, and a call after the store is repaired reads
-  // the journal afresh.
-  #forgetDamaged(key: string, error: unknown): void {
-    if (error instanceof WorkspaceError && error.code === 'invalid_record') {
-      this.#states.delete(key);
-      this.#graphs.delete(key);
     }
   }
 
@@ -1252,8 +1245,10 @@ export class Workspaces {
       update.resolved += work.resolved.length;
       update.reused += work.reused;
     };
-    // A file over the bound is refused by its stored size, before it is
-    // opened; the model reports it as too large.
+    // A file over the bound is refused by the size its facts record, before
+    // its content record is fetched, as patch does; one sealed before facts
+    // were recorded is refused by the size its content record states,
+    // before it is decrypted. The model reports either as too large.
     const load = async (file: string, contentId: string, max: number) => {
       // A file the workspace held earlier may lie outside the caller's
       // reach even when every file it holds now does not. The refusal
@@ -1264,6 +1259,10 @@ export class Workspaces {
           'the symbol graph is built through earlier files of this workspace that are outside the paths you may read'
         );
       }
+      const facts = await this.#read<StoredFacts>(
+        factsKey(at.tenant, at.repo, { path: file, contentId })
+      );
+      if (facts !== undefined && facts.size > max) return null;
       try {
         return await this.#openFile(
           authorization,
@@ -1460,12 +1459,8 @@ export class Workspaces {
   // it is stored.
   async #journalRecord(state: State, seq: number): Promise<JournalEntry> {
     const { tenant, repo, id } = state.meta;
-    let entry: JournalEntry | undefined;
-    try {
-      entry = await this.#read<JournalEntry>(journalKey(tenant, repo, id, seq));
-    } catch (error) {
-      if (!(error instanceof SyntaxError)) throw error;
-    }
+    const read = await this.#journalRead(journalKey(tenant, repo, id, seq));
+    const entry = read === DAMAGED ? undefined : (read as JournalEntry);
     try {
       if (
         entry !== undefined &&
@@ -1495,15 +1490,8 @@ export class Workspaces {
     files: ReadonlyMap<string, string>
   ): Promise<JournalEntry> {
     const { tenant, repo, id } = state.meta;
-    let entry: JournalEntry | undefined;
-    try {
-      entry = await this.#read<JournalEntry>(journalKey(tenant, repo, id, seq));
-    } catch (error) {
-      // Bytes that do not decode are a damaged record; a backend that
-      // fails is the caller's to see and retry.
-      if (error instanceof SyntaxError) entry = undefined;
-      else throw error;
-    }
+    const read = await this.#journalRead(journalKey(tenant, repo, id, seq));
+    const entry = read === DAMAGED ? undefined : (read as JournalEntry);
     const valid = (() => {
       if (entry === undefined || entry === null || typeof entry !== 'object') {
         return false;
@@ -2846,29 +2834,22 @@ export class Workspaces {
         ? 1
         : Math.min(FOLD_WINDOW, Math.max(1, state.seq));
       const from = state.seq + 1;
-      let entries: (JournalEntry | undefined)[];
-      try {
-        entries = await Promise.all(
-          Array.from({ length: width }, (_, i) =>
-            this.#read<JournalEntry>(journalKey(tenant, repo, id, from + i))
-          )
-        );
-      } catch (error) {
-        // Bytes that do not decode are a damaged record. A backend that
-        // fails, whatever it throws, is the caller's to see and retry.
-        if (error instanceof SyntaxError) {
-          throw new WorkspaceError(
-            'invalid_record',
-            `a record stored in the journal from entry ${from} does not decode`
-          );
-        }
-        throw error;
-      }
+      const entries = (await Promise.all(
+        Array.from({ length: width }, (_, i) =>
+          this.#journalRead(journalKey(tenant, repo, id, from + i))
+        )
+      )) as (JournalEntry | typeof DAMAGED | undefined)[];
       let ended = false;
       for (const [i, entry] of entries.entries()) {
         if (entry === undefined) {
           ended = true;
           break;
+        }
+        if (entry === DAMAGED) {
+          throw new WorkspaceError(
+            'invalid_record',
+            `the record stored as journal entry ${from + i} does not decode`
+          );
         }
         // A record stored under another sequence than its own would be
         // skipped below and read again forever.
@@ -3237,6 +3218,21 @@ export class Workspaces {
     return bytes === undefined ? undefined : (decodeRecord(bytes) as T);
   }
 
+  // A journal record as stored: undefined when the key holds nothing, and
+  // DAMAGED when its bytes do not decode to a record. Only the decoding is
+  // judged here: a backend that fails, whatever it throws, is the caller's
+  // to see and retry.
+  async #journalRead(key: string): Promise<unknown> {
+    const bytes = await this.#backend.get(key);
+    if (bytes === undefined) return undefined;
+    try {
+      const record = decodeRecord(bytes);
+      return record === undefined ? DAMAGED : record;
+    } catch {
+      return DAMAGED;
+    }
+  }
+
   // Creates a record once. True when this call wrote it.
   async #create(key: string, record: unknown): Promise<boolean> {
     return (
@@ -3400,6 +3396,9 @@ function contentOf(
   }
   return entries.sort((a, b) => byCodeUnit(a.path, b.path));
 }
+
+// A journal record whose bytes do not decode.
+const DAMAGED = Symbol('damaged record');
 
 // Whether `check` holds, false when a record field of the wrong shape makes
 // it throw while an id is worked out.

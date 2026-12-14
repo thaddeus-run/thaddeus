@@ -20,6 +20,7 @@ import {
 } from './analysis';
 import {
   type DeclaredChange,
+  declaredLocators,
   EMPTY_IDENTITY,
   type IdentityChange,
   type IdentityMap,
@@ -57,11 +58,18 @@ export class ModelLimitError extends Error {
   readonly limit: keyof ModelLimits;
   readonly value: number;
 
-  constructor(limit: keyof ModelLimits, value: number, max: number) {
+  // `atLeast`: reading stopped once the total passed the bound, so `value`
+  // counts only the files read so far.
+  constructor(
+    limit: keyof ModelLimits,
+    value: number,
+    max: number,
+    atLeast = false
+  ) {
     super(
       limit === 'files'
         ? `the workspace holds ${value} supported files, over the analyzer's bound of ${max}`
-        : `the workspace's supported files hold ${value} bytes, over the analyzer's bound of ${max}`
+        : `the workspace's supported files hold ${atLeast ? 'at least ' : ''}${value} bytes, over the analyzer's bound of ${max}`
     );
     this.name = 'ModelLimitError';
     this.limit = limit;
@@ -164,11 +172,18 @@ async function pooled<T, R>(
 ): Promise<R[]> {
   const out: R[] = [];
   let next = 0;
+  let failed = false;
   const run = async (): Promise<void> => {
     for (;;) {
       const index = next++;
-      if (index >= items.length) return;
-      out[index] = await work(items[index]);
+      if (failed || index >= items.length) return;
+      try {
+        out[index] = await work(items[index]);
+      } catch (error) {
+        // The other workers take no new items once one has failed.
+        failed = true;
+        throw error;
+      }
     }
   };
   await Promise.all(
@@ -205,6 +220,8 @@ export class SemanticModel {
   // Paths whose text was dropped while the workspace was over the bounds,
   // read again once it is back within them.
   #unloaded = new Set<string>();
+  // Each loaded file's generated marker, kept while its text is dropped.
+  #markers = new Map<string, boolean>();
 
   private constructor(
     options: ModelOptions,
@@ -216,6 +233,7 @@ export class SemanticModel {
       frozen: Map<string, readonly Declaration[]>;
       identity: IdentityMap;
       change: IdentityChange;
+      markers: Map<string, boolean>;
     }
   ) {
     this.#options = options;
@@ -228,6 +246,7 @@ export class SemanticModel {
     this.#identity = state.identity;
     this.#history = [state.change];
     this.#work = state.structure.work;
+    this.#markers = state.markers;
   }
 
   /**
@@ -251,9 +270,18 @@ export class SemanticModel {
       wanted.filter(([path]) => options.analyzer.supports(path)).length,
       limits
     );
-    const loaded = await pooled(wanted, ([path, contentId]) =>
-      loadSource(options.load, limits, path, contentId)
-    );
+    // A base over the byte bound is final, so reading stops at the first
+    // file that takes the running total past it.
+    let total = 0;
+    const loaded = await pooled(wanted, async ([path, contentId]) => {
+      const input = await loadSource(options.load, limits, path, contentId);
+      if (options.analyzer.supports(path)) total += input.bytes;
+      if (total > limits.bytes) {
+        throw new ModelLimitError('bytes', total, limits.bytes, true);
+      }
+      return input;
+    });
+    const markers = markersOf(loaded);
     const sources = new Map<string, SourceInput>();
     let rules = repositoryRules(null);
     for (const input of loaded) {
@@ -286,6 +314,7 @@ export class SemanticModel {
       frozen,
       identity: map,
       change,
+      markers,
     });
   }
 
@@ -375,9 +404,35 @@ export class SemanticModel {
         reads.push({ path, contentId: after });
       }
     }
-    const loaded = await pooled(reads, ({ path, contentId }) =>
-      loadSource(load, this.#limits, path, contentId)
-    );
+    // Text is kept only while the files stay within the bounds; past them,
+    // each file is still read for its size and generated marker, so the
+    // entry can be applied and the bound reported, but its text is dropped.
+    const markers = new Map(this.#markers);
+    for (const { path, after } of entry.changes) {
+      if (after === null) markers.delete(path);
+    }
+    const rereading = new Set(reads.map((r) => r.path));
+    let total = 0;
+    for (const [path, input] of sources) {
+      if (!rereading.has(path) && analyzer.supports(path)) total += input.bytes;
+    }
+    let over =
+      [...files.keys()].filter((p) => analyzer.supports(p)).length >
+      this.#limits.files;
+    const dropped = new Set<string>();
+    const loaded = await pooled(reads, async ({ path, contentId }) => {
+      const input = await loadSource(load, this.#limits, path, contentId);
+      if (input.text !== null) {
+        markers.set(path, hasGeneratedMarker(input.text));
+      } else {
+        markers.delete(path);
+      }
+      if (analyzer.supports(path)) total += input.bytes;
+      over ||= total > this.#limits.bytes;
+      if (!over || input.text === null || path === RULES_PATH) return input;
+      dropped.add(path);
+      return { ...input, text: null };
+    });
     for (const input of loaded) {
       if (input.path === RULES_PATH) {
         rules = repositoryRules(input.text);
@@ -418,6 +473,9 @@ export class SemanticModel {
       for (const input of reread) {
         sources.set(input.path, input);
         changed.add(input.path);
+        if (input.text !== null) {
+          markers.set(input.path, hasGeneratedMarker(input.text));
+        }
       }
     }
     if (rules !== this.#rules) {
@@ -439,9 +497,10 @@ export class SemanticModel {
             previous: this.#bounds === null ? this.#structure : null,
             changed,
           })
-        : unanalyzed(analyzer.version, sources, rules, this.#structure);
+        : unanalyzed(analyzer.version, sources, rules, markers);
     if (bounds !== null) {
       // Nothing is analyzed while over the bounds, so no text is kept.
+      for (const path of dropped) unloaded.add(path);
       for (const [path, input] of sources) {
         if (input.text === null) continue;
         sources.set(path, { ...input, text: null });
@@ -454,10 +513,12 @@ export class SemanticModel {
     const frozen = freeze(frozenBefore, structure);
     // Which locators shared an id before this entry, where its declared
     // changes put them: a held declaration stays with them (rule 7).
-    const moveKey = keyMover(moved, declared);
     const sharedBefore = new Map<string, readonly string[]>();
-    for (const symbol of this.#identity.symbols.values()) {
-      const keys = symbol.locators.map((l) => moveKey(locatorKey(l)));
+    for (const locators of declaredLocators(
+      this.#identity,
+      declared
+    ).values()) {
+      const keys = locators.map(locatorKey);
       for (const key of keys) sharedBefore.set(key, keys);
     }
     const { map, change } = nextIdentity(
@@ -475,6 +536,7 @@ export class SemanticModel {
     this.#work = structure.work;
     this.#bounds = bounds;
     this.#unloaded = unloaded;
+    this.#markers = markers;
     this.#usage = null;
     this.#history.push(change);
     const keep = Math.max(1, this.#options.history ?? 32);
@@ -501,21 +563,27 @@ export class SemanticModel {
           ? (this.#frozen.get(path) ?? [])
           : [];
     const usage = this.#usageIndex();
-    return declarations.map((d) => ({
-      id: d.ambiguous
+    return declarations.map((d) => {
+      const id = d.ambiguous
         ? null
-        : (this.#identity.byLocator.get(locatorKey(d.locator)) ?? null),
-      locator: d.locator,
-      display: formatLocator(d.locator),
-      line: d.name.line,
-      exported: d.exported,
-      generated: file.generated,
-      unverified,
-      ambiguous: d.ambiguous,
-      references: usage.references.get(d.symbol) ?? 0,
-      callers: usage.callers.get(d.symbol)?.size ?? 0,
-      ambiguities: usage.ambiguities.get(d.symbol) ?? 0,
-    }));
+        : (this.#identity.byLocator.get(locatorKey(d.locator)) ?? null);
+      // Uses are counted per id, so a held declaration shows the uses its
+      // symbol has under the group key of a file that still analyzes.
+      const key = id ?? d.symbol;
+      return {
+        id,
+        locator: d.locator,
+        display: formatLocator(d.locator),
+        line: d.name.line,
+        exported: d.exported,
+        generated: file.generated,
+        unverified,
+        ambiguous: d.ambiguous,
+        references: usage.references.get(key) ?? 0,
+        callers: usage.callers.get(key)?.size ?? 0,
+        ambiguities: usage.ambiguities.get(key) ?? 0,
+      };
+    });
   }
 
   /** Every reference to a symbol id, with the file it is in. */
@@ -586,27 +654,38 @@ export class SemanticModel {
       callers: new Map(),
       ambiguities: new Map(),
     };
+    // The id a group key carries, or the key itself when it carries none.
+    const key = (group: string): string => this.idOf(group) ?? group;
     for (const file of this.#structure.files.values()) {
       for (const r of file.references) {
-        usage.references.set(
-          r.symbol,
-          (usage.references.get(r.symbol) ?? 0) + 1
-        );
+        const k = key(r.symbol);
+        usage.references.set(k, (usage.references.get(k) ?? 0) + 1);
       }
       for (const c of file.calls) {
-        const set = usage.callers.get(c.to) ?? new Set();
-        set.add(c.from);
-        usage.callers.set(c.to, set);
+        const k = key(c.to);
+        const set = usage.callers.get(k) ?? new Set();
+        set.add(c.from === null ? null : key(c.from));
+        usage.callers.set(k, set);
       }
       for (const a of file.ambiguities) {
-        for (const group of a.candidates) {
-          usage.ambiguities.set(group, (usage.ambiguities.get(group) ?? 0) + 1);
+        for (const k of new Set(a.candidates.map(key))) {
+          usage.ambiguities.set(k, (usage.ambiguities.get(k) ?? 0) + 1);
         }
       }
     }
     this.#usage = usage;
     return usage;
   }
+}
+
+// The generated marker of each file read with its text.
+function markersOf(inputs: readonly SourceInput[]): Map<string, boolean> {
+  const out = new Map<string, boolean>();
+  for (const input of inputs) {
+    if (input.text !== null)
+      out.set(input.path, hasGeneratedMarker(input.text));
+  }
+  return out;
 }
 
 function checkCount(count: number, limits: ModelLimits): void {
@@ -696,6 +775,12 @@ function shapesOf(
     const y = find(b);
     if (x !== y) parent.set(x < y ? y : x, x < y ? x : y);
   };
+  // A held declaration's group key is the one it had when its file last
+  // analyzed. It lives apart from the keys of this analysis, so a new
+  // declaration that happens to get the same key is never joined to it;
+  // held declarations join others only through `sharedBefore`.
+  const groupOf = (d: Declaration, unverified: boolean): string =>
+    unverified ? `\0held\0${d.symbol}` : d.symbol;
   const members: { d: Declaration; unverified: boolean }[] = [];
   const groupsAt = new Map<string, string[]>();
   for (const file of structure.files.values()) {
@@ -706,17 +791,20 @@ function shapesOf(
           ? (frozen.get(file.path) ?? [])
           : [];
     for (const d of declarations) {
-      members.push({ d, unverified: file.status !== 'analyzed' });
+      const unverified = file.status !== 'analyzed';
+      members.push({ d, unverified });
       const key = locatorKey(d.locator);
       const list = groupsAt.get(key) ?? [];
-      list.push(d.symbol);
+      list.push(groupOf(d, unverified));
       groupsAt.set(key, list);
     }
   }
   for (const { d, unverified } of members) {
     if (!unverified) continue;
     for (const key of sharedBefore.get(locatorKey(d.locator)) ?? []) {
-      for (const group of groupsAt.get(key) ?? []) union(d.symbol, group);
+      for (const group of groupsAt.get(key) ?? []) {
+        union(groupOf(d, true), group);
+      }
     }
   }
   const groups = new Map<
@@ -724,7 +812,7 @@ function shapesOf(
     { locators: Map<string, Locator>; ambiguous: boolean; unverified: boolean }
   >();
   for (const { d, unverified } of members) {
-    const root = find(d.symbol);
+    const root = find(groupOf(d, unverified));
     const group = groups.get(root) ?? {
       locators: new Map<string, Locator>(),
       ambiguous: false,
@@ -796,7 +884,7 @@ function unanalyzed(
   version: AnalyzerVersion,
   sources: ReadonlyMap<string, SourceInput>,
   rules: RepositoryRules,
-  previous: Structure
+  markers: ReadonlyMap<string, boolean>
 ): Structure {
   const files = new Map<string, FileAnalysis>();
   for (const path of [...sources.keys()].sort()) {
@@ -806,14 +894,9 @@ function unanalyzed(
       contentId: input.contentId,
       status: rules.excluded(path) ? 'excluded' : 'unanalyzed',
       reason: rules.excluded(path) ? null : 'bounds',
-      // A generated marker is in the text when the entry changed the file,
-      // and in the last structure when it did not.
-      generated:
-        rules.generated(path) ||
-        (input.text === null
-          ? previous.files.get(path)?.contentId === input.contentId &&
-            previous.files.get(path)?.generated === true
-          : hasGeneratedMarker(input.text)),
+      // The rules as they are now, and the marker the file's text carried
+      // when it was last read.
+      generated: rules.generated(path) || markers.get(path) === true,
       diagnostics: [],
       declarations: [],
       references: [],

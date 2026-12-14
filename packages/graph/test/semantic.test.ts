@@ -3,8 +3,8 @@ import { describe, expect, test } from 'bun:test';
 
 import { formatLocator, type Locator } from '../src/analysis';
 import { nextIdentity, type SymbolShape } from '../src/identity';
-import { type ModelEntry, SemanticModel } from '../src/model';
-import { TypeScriptAnalyzer } from '../src/typescript';
+import { type ModelEntry, ModelLimitError, SemanticModel } from '../src/model';
+import { installedLib, TypeScriptAnalyzer } from '../src/typescript';
 
 // THA-36: the TypeScript and JavaScript analyzer, the incremental model and
 // the identity rules of the semantic authority design, sections 5 to 7.
@@ -117,6 +117,7 @@ export function login(s: AuthService, session: Session): number {
 const PLAIN = `exports.rotate = function () { return 1; };
 const auth = require('./legacy');
 auth.rotate();
+exports.rotate = () => auth.rotate();
 `;
 
 describe('THA-36 TypeScript and JavaScript analyzer', () => {
@@ -133,6 +134,16 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
     expect(model.analyzer.family).toBe('typescript');
     expect(model.analyzer.version).toMatch(
       /^typescript@5\.\d+\.\d+\+thaddeus\.\d+\+lib\.[0-9a-f]{12}$/
+    );
+    // The library file a program starts from is part of the version, not
+    // only the library files it is given.
+    const full = installedLib('lib.esnext.full.d.ts');
+    expect(
+      new TypeScriptAnalyzer({ lib: full, libRoot: 'lib.es5.d.ts' }).version
+        .version
+    ).not.toBe(
+      new TypeScriptAnalyzer({ lib: full, libRoot: 'lib.esnext.full.d.ts' })
+        .version.version
     );
     expect(model.at).toEqual({ seq: 0, entry: 'base-head' });
 
@@ -180,6 +191,7 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
     ]);
     expect(referencesTo(model, 'src/legacy.js#rotate')).toEqual([
       'src/legacy.js:3',
+      'src/legacy.js:4',
     ]);
 
     const use = model.structure.files.get('src/use.ts');
@@ -214,6 +226,21 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
     expect(
       model.structure.files.get('src/legacy.js')?.imports.map((i) => i.kind)
     ).toEqual(['require']);
+    // Assigning a CommonJS export again writes the same symbol, and a call
+    // in the assigned function comes from it.
+    const rotates = model
+      .symbolsIn('src/legacy.js')
+      .filter((s) => s.display === 'src/legacy.js#rotate');
+    expect(rotates.map((s) => s.ambiguous)).toEqual([false, false]);
+    expect(rotates[0]?.id).toBe(rotates[1]?.id as string);
+    expect(
+      model.structure.files
+        .get('src/legacy.js')
+        ?.calls.map((c) => `${display(c.from)} -> ${display(c.to)}`)
+    ).toEqual([
+      '(top level) -> src/legacy.js#rotate',
+      'src/legacy.js#rotate -> src/legacy.js#rotate',
+    ]);
     expect(model.coverage()).toMatchObject({
       supported: 3,
       analyzed: 3,
@@ -226,8 +253,9 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
     // Fixture text is parsed, never run: `eval` and `with` here are code
     // the analyzer must report as unresolvable.
     const model = await open({
+      // As in Git, `src` names a file called src, not the directory's files.
       '.gitattributes':
-        'gen/** linguist-generated\nfixtures/** -thaddeus-analyze\n',
+        'gen/** linguist-generated\nfixtures/** -thaddeus-analyze\nsrc -thaddeus-analyze\n',
       'src/box.ts': `export class Box { open(): void {} ['close'](): void {} }
 export function poke(box: Box, key: 'open' | 'close', loose: any) {
   box[key]();
@@ -400,6 +428,14 @@ export function use(any: any, box: Box) {
     expect(
       await step({ 'src/b.ts': files['src/c.ts']?.replace(/c/g, 'b') ?? '' })
     ).toMatchObject({ parsed: ['src/b.ts'] });
+    // A CommonJS file is a module, not a script: adding or editing it
+    // re-resolves it alone.
+    expect(await step({ 'src/cjs.js': 'exports.x = 1;\n' })).toMatchObject({
+      resolved: ['src/cjs.js'],
+    });
+    expect(await step({ 'src/cjs.js': 'exports.y = 2;\n' })).toMatchObject({
+      resolved: ['src/cjs.js'],
+    });
 
     // The same files analyzed from nothing give the same structure.
     const fresh = await open(files, 'other', 'other-partition');
@@ -495,7 +531,7 @@ export function use(any: any, box: Box) {
     expect(failures).toEqual([]);
 
     // A parse cache too small to keep anything gives the same ids for the
-    // same journal as one that keeps everything.
+    // same journal as one that keeps everything...
     const journal = {
       base: {
         '0.ts': "export {}; declare module './a' { interface A { x: number } }",
@@ -534,14 +570,19 @@ export function use(any: any, box: Box) {
           ),
         }
       );
-      await model.apply({
+      const update = await model.apply({
         seq: 1,
         id: 'evict-entry',
         changes: [{ path: 'a.ts', after: put(journal.next['a.ts']) }],
       });
-      return [...model.identity.symbols.keys()].sort();
+      return {
+        ids: [...model.identity.symbols.keys()].sort(),
+        parsed: update.work.parsed,
+      };
     };
+    // ... and parses only what the entry changed, not what the cache lost.
     expect(await replay(1)).toEqual(await replay(10_000));
+    expect((await replay(1)).parsed).toEqual(['a.ts']);
   });
 });
 
@@ -615,11 +656,18 @@ describe('THA-36 stable symbol identity', () => {
     const scripts = await open({
       'a.ts': 'interface X { a: string }',
       'b.ts': 'interface X { b: string }',
+      'c.ts': "const x: X = { a: '', b: '' };",
     });
     const merged = ids(scripts, 'b.ts')['b.ts#X'];
     const whole = { ...ids(scripts, 'a.ts'), ...ids(scripts, 'b.ts') };
     await scripts.apply(entry(scripts, { 'a.ts': 'interface X {' }));
     expect(ids(scripts, 'b.ts')['b.ts#X']).toBe(merged);
+    // The held declaration shows the uses its symbol has elsewhere.
+    expect(
+      [...scripts.symbolsIn('a.ts'), ...scripts.symbolsIn('b.ts')]
+        .filter((s) => s.id === merged)
+        .map((s) => s.references)
+    ).toEqual([1, 1]);
     await scripts.apply(entry(scripts, { 'notes.md': 'an unrelated save' }));
     expect(ids(scripts, 'b.ts')['b.ts#X']).toBe(merged);
     await scripts.apply(entry(scripts, { 'b.ts': 'interface X {' }));
@@ -649,6 +697,20 @@ describe('THA-36 stable symbol identity', () => {
     );
     expect(ids(scripts, 'a.ts')['a.ts#X']).toBe(merged);
     expect(ids(scripts, 'b.ts')['b.ts#X']).not.toBe(merged);
+    // The roles reversed: while b.ts is held, a.ts, whose locator named the
+    // group, is deleted and written again as a module export. That is
+    // another symbol, and b.ts keeps the id through its repair.
+    const pair = await open({
+      'a.ts': 'interface X { a: string }',
+      'b.ts': 'interface X { b: string }',
+    });
+    const paired = ids(pair, 'b.ts')['b.ts#X'];
+    await pair.apply(entry(pair, { 'b.ts': 'interface X {' }));
+    await pair.apply(entry(pair, { 'a.ts': null }));
+    await pair.apply(entry(pair, { 'a.ts': 'export interface X {}' }));
+    expect(ids(pair, 'a.ts')['a.ts#X']).not.toBe(paired);
+    await pair.apply(entry(pair, { 'b.ts': 'interface X { b: string }' }));
+    expect(ids(pair, 'b.ts')['b.ts#X']).toBe(paired);
 
     // Over the bounds nothing is analyzed, yet a declared rename still moves
     // the id it names, which the next analysis finds there, and a generated
@@ -675,15 +737,41 @@ describe('THA-36 stable symbol identity', () => {
         {
           'a.ts': 'export function g() {}\n',
           'b.ts': '// @generated\nexport const b = 1;\n',
+          '.gitattributes': 'a.ts linguist-generated\n',
         },
         [{ kind: 'rename', symbol: f, from: fn('f'), to: fn('g') }]
       )
     );
     expect(small.bounds).toContain('bound of 1');
+    expect(small.coverage().generated).toEqual(['a.ts', 'b.ts']);
+    await small.apply(entry(small, { '.gitattributes': null }));
     expect(small.coverage().generated).toEqual(['b.ts']);
     await small.apply(entry(small, { 'b.ts': null }));
     expect(small.bounds).toBeNull();
     expect(ids(small, 'a.ts')).toEqual({ 'a.ts#g': f });
+
+    // A base over the byte bound is not read to the end: reading stops at
+    // the first files that take the total past the bound.
+    let reads = 0;
+    const many = Array.from(
+      { length: 40 },
+      (_, i) => [`f${i}.ts`, put(`export const v${i} = ${i};\n`)] as const
+    );
+    const refused = await SemanticModel.open(
+      {
+        analyzer,
+        partition: 'tenant',
+        load: (_p, id) => {
+          reads += 1;
+          return Promise.resolve(blobs.get(id) ?? null);
+        },
+        limits: { bytes: 64 },
+      },
+      { head: 'many', files: many }
+    ).catch((error: unknown) => error);
+    expect(refused).toBeInstanceOf(ModelLimitError);
+    expect((refused as Error).message).toContain('at least');
+    expect(reads).toBeLessThan(many.length);
 
     // Another workspace on the same base shares the base's ids, but the same
     // declaration written in its own journal is another symbol.
@@ -963,8 +1051,8 @@ describe('THA-36 stable symbol identity', () => {
     expect(new Set(last?.born.map((b) => b.id)).size).toBe(3);
     expect(last?.unresolved).toEqual([]);
 
-    // A container born and renamed in the entry: its members were born
-    // under its first name, renamed or not.
+    // A container born and renamed in the entry, and its file moved: its
+    // members were born under its first name and path, renamed or not.
     const member = (container: string, name: string): Locator => ({
       path: 'a.ts',
       container: [container],
@@ -973,7 +1061,7 @@ describe('THA-36 stable symbol identity', () => {
     });
     const nested = await open({});
     await nested.apply(
-      entry(nested, { 'a.ts': 'class B { y() {} z() {} }' }, [
+      entry(nested, { 'z.ts': 'class B { y() {} z() {} }' }, [
         {
           kind: 'rename',
           symbol: { born: member('A', 'x') },
@@ -986,6 +1074,7 @@ describe('THA-36 stable symbol identity', () => {
           from: loc('A'),
           to: loc('B'),
         },
+        { kind: 'move', from: 'a.ts', to: 'z.ts' },
       ])
     );
     expect(
@@ -1040,6 +1129,80 @@ describe('THA-36 stable symbol identity', () => {
         [had['a.ts#A.x'], 'removed'],
       ]);
     }
+
+    // A member moved from A into B, and B then renamed to D: the member
+    // follows the container it was moved into.
+    const regroup = await open({
+      'a.ts': 'class A { c() {} } class B {}',
+    });
+    const grouped = ids(regroup, 'a.ts');
+    await regroup.apply(
+      entry(regroup, { 'a.ts': 'class A {} class D { c() {} }' }, [
+        {
+          kind: 'rename',
+          symbol: grouped['a.ts#A.c'],
+          from: member('A', 'c'),
+          to: member('B', 'c'),
+        },
+        {
+          kind: 'rename',
+          symbol: grouped['a.ts#B'],
+          from: loc('B'),
+          to: loc('D'),
+        },
+      ])
+    );
+    expect(ids(regroup, 'a.ts')['a.ts#D.c']).toBe(grouped['a.ts#A.c']);
+    expect(regroup.history.at(-1)?.ended).toEqual([]);
+
+    // A newborn class takes an existing class's name and a newborn member
+    // its member's locator, and the file moves: both replaced ids end.
+    const replacedBy = await open({ 'a.ts': 'class B { x() {} }' });
+    const replaced = ids(replacedBy, 'a.ts');
+    await replacedBy.apply(
+      entry(replacedBy, { 'a.ts': null, 'z.ts': 'class B { x() {} }' }, [
+        {
+          kind: 'rename',
+          symbol: { born: member('A', 'y') },
+          from: member('A', 'y'),
+          to: member('A', 'x'),
+        },
+        {
+          kind: 'rename',
+          symbol: { born: loc('A') },
+          from: loc('A'),
+          to: loc('B'),
+        },
+        { kind: 'move', from: 'a.ts', to: 'z.ts' },
+      ])
+    );
+    expect(
+      replacedBy.history
+        .at(-1)
+        ?.ended.map((e) => e.id)
+        .sort()
+    ).toEqual([replaced['a.ts#B'], replaced['a.ts#B.x']].sort());
+
+    // While b.ts is held, a newborn takes a.ts#X from the merged interface:
+    // it is another symbol, and the held declaration keeps the id.
+    const heldPair = await open({
+      'a.ts': 'interface X {}',
+      'b.ts': 'interface X {}',
+    });
+    const heldId = ids(heldPair, 'b.ts')['b.ts#X'];
+    await heldPair.apply(entry(heldPair, { 'b.ts': 'interface X {' }));
+    await heldPair.apply(
+      entry(heldPair, { 'a.ts': 'export interface X {}' }, [
+        {
+          kind: 'rename',
+          symbol: { born: loc('Y', 'interface') },
+          from: loc('Y', 'interface'),
+          to: loc('X', 'interface'),
+        },
+      ])
+    );
+    expect(ids(heldPair, 'a.ts')['a.ts#X']).not.toBe(heldId);
+    expect(ids(heldPair, 'b.ts')['b.ts#X']).toBe(heldId);
 
     // Renaming an interface declared in two files keeps every member.
     const merged = await open({

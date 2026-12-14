@@ -34,8 +34,8 @@ backend. It checks:
   A half-typed save keeps `login`'s id, marked unverified.
 - A second identity with read over every file gets the same answer. A second
   workspace on the same base gets the base's ids. A new process over the same
-  backend rebuilds from the base and three entries and gives every symbol the id
-  it had.
+  backend rebuilds from the base and three entries and gives every symbol of the
+  workspace's four TypeScript files the id it had.
 - A reader whose share leaves out one file gets `scope_denied` with `hidden: 1`.
   A file the reader may not read, written and deleted again, is refused without
   its path being named, and holds up nobody once the graph is past it.
@@ -47,19 +47,35 @@ backend. It checks:
 - A journal record changed in the store after a graph was built to it, or after
   the process folded the journal, is `invalid_record`, and the graph builds
   again from the base once the record is repaired. A record stored under another
-  sequence is `invalid_record` instead of an endless read.
+  sequence, and bytes that decode to no record, are `invalid_record` instead of
+  an endless read or the end of the journal.
 - Entry 2 rewritten with an id that matches its new body folds in a new process,
-  and the damage shows at entry 3 as `invalid_record`. Once the store holds the
-  original again, the same process answers `ready` at entry 4.
+  and the damage shows at entry 3 as `invalid_record`. That process keeps
+  answering `invalid_record` after the original is back, since it cannot tell
+  which history is genuine; a restarted process answers `ready` at entry 4 with
+  every id the same.
 
-I also ran the reviewer's third-round service probes, which swap one record
-while the service reads it: `actor: null` or `unchanged: {}` during replay, a
-different correctly hashed entry between fold and replay, bytes that stop
-decoding, a wrong `before`, a rewritten actor, and a record that changes one
-file twice. Each answered `invalid_record` while the store held the damaged
-record, never a graph built on it, and `behind` or `ready` once it held the
-original again. A backend that threw `TypeError('fetch failed')` reached the
-caller as that error.
+I also ran the reviewers' service probes, which swap one record while the
+service reads it.
+
+- Swapped only while the graph replays (`actor: null` or `unchanged: {}`, a
+  different correctly hashed entry between fold and replay, bytes that stop
+  decoding): `invalid_record` while the store held the swapped record, then
+  `behind` and `ready` on the original once it was back.
+- Swapped before a new process folded it (a wrong `before`, a rewritten actor, a
+  record that changes one file twice): with a later entry after it,
+  `invalid_record` throughout, also after the original was back, in that
+  process. As the only entry, the rewritten actor was not detectable: the graph
+  answered `ready` on it, and `invalid_record` once the original was back.
+- Two adjacent entries swapped for another consistent history after the fold:
+  one `behind` answer on the other history, then `invalid_record`, as the design
+  note says.
+- A backend that threw `TypeError` or `SyntaxError` reached the caller as that
+  error; bytes of `{}` or an envelope with no record were `invalid_record`.
+- With a write paused after it folded a swapped entry 2, graph reads answered
+  `invalid_record` while the original was back, and the write then committed
+  entry 3 after the swapped record. That write path is the journal fold on
+  `main`; the design note lists it.
 
 The full workspace suite passed 63 tests and the graph suite 14. The `mcp` (20),
 `migrate` (35), `query` (4) and `watch` (6) suites passed.
@@ -73,7 +89,8 @@ save 1 with the analyzer version, coverage and `src/use.ts#login`'s id. After a
 half-typed save it answered `ready` at save 2 with the file unanalyzed and the
 same id, unverified. A web key shared everything but `README.md` got
 `{ state: 'partial', hidden: 1 }`. After the file's `dev.restart()` the tenant
-object rebuilt the graph from the base and 2 entries and every id was the same.
+object rebuilt the graph from the base and 2 entries, and every symbol of the
+selected file, `src/use.ts`, had the id it had before.
 
 `ee/hub/test/prod-repo.test.ts` (11 of 11 passed) runs a production build. Its
 THA-154 browser test timed out waiting for a diff while the inspection built the
@@ -120,7 +137,7 @@ server bundle was 61 MB, against 82 MB for a local build.
 ## Review
 
 Codex `gpt-6.3-astra` at high reasoning effort reviewed the change. Two attempts
-stopped on its provider's cybersecurity filter before reviewing. Three rounds
+stopped on its provider's cybersecurity filter before reviewing. Four rounds
 completed. The first found a blocker (ids that depended on the parse cache) and
 ten other confirmed problems; the second found two blockers (a held merged id
 lost after another save, calls left stale through global declarations) and six
@@ -129,21 +146,49 @@ more. Each fix has a test that failed before it.
 The third round found two blockers: a merged id split when its files stopped
 analyzing on successive saves, and calls left stale through an assignment to
 `globalThis`, a JSX import source and a `no-default-lib` directive. It also
-found five major problems. A bounded replay could answer from another history. A
-process could not read a repaired journal again. Record errors and backend
-errors were classified the wrong way round. Held partners did not follow moves
-and deletions. Declared births lost their origin or their claim. Three minor
-ones were missed assignment destructuring, computed literal member names with
-block `var`s, and generated files dropped while over the bounds. There was one
-suspected problem and one nit (the inspector said there was no graph before one
-was asked for).
+found five major problems: a bounded replay could answer from another history, a
+process could not read a repaired journal again, record and backend errors were
+classified the wrong way round, held partners did not follow moves and
+deletions, and declared births lost their origin or their claim. Three minor
+ones, one suspected (the 2-second wait cannot interrupt the compiler's
+synchronous work) and a nit (the inspector said there was no graph before one
+was asked for) completed it.
 
-All but the suspected one are fixed. The tests that cover them failed on the
-previous commit, except the bounded-replay check and the error classification,
-which only the reviewer's probes exercise. The suspected one is that the
-2-second wait cannot interrupt the compiler's synchronous work. That is true and
-not changed; the design note now says the wait does not bound it, and the graph
-stays opt-in for that reason.
+The fourth round found that one of those fixes went too far. Forgetting a
+workspace's folded journal after damage let a later read accept another history,
+and graph reads said `ready` while a paused write held the forgotten state. The
+service now fails closed: it drops only the graph and keeps what it folded until
+it restarts. The round's other two blockers were a held declaration's old group
+key handing a new, unrelated declaration the merged id, and stale calls through
+`Object.defineProperty(globalThis, …)`, nested writes such as
+`globalThis.a.b = …`, and JSX pragmas in another case or repeated. The major
+ones were the bounded replay again, records that decode to nothing, births that
+lost their origin through a file move or their claim through a container rename,
+the library root missing from the analyzer version, and CommonJS files counted
+as scripts, so that every save of one re-resolved everything. The minor ones
+were displaced locators paired by index, nested destructuring, `var` in `for`
+heads, a generated flag kept after a rules change over the bounds, and the
+design note promising a 2-second bound.
+
+The fourth round's held key, stale calls, births, library root and CommonJS
+fixes, and its minor ones, have tests that failed on the previous commit. The
+fail-closed service is checked by the service test as a restart, and the
+decoding by the reviewer's probes and one service test line. Three things are
+not changed, and the design note says so: a `behind` answer can show another
+history for one call before the graph refuses it; a write that folded a record
+the store later replaces chains to it, which is the journal fold on `main`; and
+a rewritten head entry whose id matches its body cannot be told from the
+original until another entry follows.
+
+Review bots on the pull request found more in the same code, which this change
+also fixes with tests: `.gitattributes` patterns matched directories
+recursively, unlike Git (checked against `git check-attr` for 17 paths), held
+declarations showed no uses, calls inside CommonJS export functions had no
+caller and a reassigned export lost its id, a file evicted from the shared parse
+cache counted as changed, and a member moved into another container did not
+follow a later rename of it. A loader that throws before returning a promise now
+answers `failed`, and the service checks a file's stored size before fetching
+it.
 
 ## Not verified
 

@@ -1681,7 +1681,7 @@ describe('durability across eviction and dev restart', () => {
     ).toBe('after\n');
 
     // THA-36: the restarted tenant object rebuilds the graph from the
-    // journal and gives every symbol the id it had.
+    // journal and gives every symbol of the selected file the id it had.
     const rebuilt = await graphOf(alice, graphUrl);
     expect(rebuilt.graph).toMatchObject({
       state: 'ready',
