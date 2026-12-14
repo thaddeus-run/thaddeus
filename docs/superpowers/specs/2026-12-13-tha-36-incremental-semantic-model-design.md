@@ -156,18 +156,23 @@ library declares it, or nothing does, such as `exports.B = Array` or an export
 of a module the revision does not hold, a name stands for the first step on its
 way there that the revision declares, the one closest to the name the code used:
 an import of `B` calls `B`, and one of a module that forwards it under another
-name calls that export. Names taken from a missing module by `require`, a JSDoc
-`@import` or an `import('m').Name` type are reported as `unresolved-import` like
+name calls that export. A CommonJS export assigned a name and then a value
+(`exports.X = first; exports.X = () => 2`) is that export, however it is
+reached. Names taken from a missing module by `require` (destructured,
+`require('m').A`, or through `const m = require('m')`), a JSDoc `@import` or an
+`import('m').A.B` type (its first name) are reported as `unresolved-import` like
 an import, once, where they are taken, and so are members of a namespace of a
 missing package that reaches a file through `export * as ns` and an import of
-`ns`. Two default exports in one file, named or not, are an ambiguous locator.
-Tests check that a model brought forward through entries holds exactly the
-structure a model built from nothing holds, for plain imports, a global declared
-from an import, a module augmentation, a JSDoc import type, a JSDoc `@import`, a
-global JSDoc typedef, a UMD global, a script `var` in a block, a dynamic import
-with options, an assignment to `globalThis`, a `no-default-lib` directive and a
-JSX import source, and that a parse cache too small to keep anything gives the
-same ids as one that keeps everything.
+`ns`. A `require` of a module the revision analyzes leaves its names to the
+checker. Two `export default` declarations in one file, named or not, are an
+ambiguous locator; `export { f as default }` beside one is not counted. Tests
+check that a model brought forward through entries holds exactly the structure a
+model built from nothing holds, for plain imports, a global declared from an
+import, a module augmentation, a JSDoc import type, a JSDoc `@import`, a global
+JSDoc typedef, a UMD global, a script `var` in a block, a dynamic import with
+options, an assignment to `globalThis`, a `no-default-lib` directive and a JSX
+import source, and that a parse cache too small to keep anything gives the same
+ids as one that keeps everything.
 
 ### Coverage
 

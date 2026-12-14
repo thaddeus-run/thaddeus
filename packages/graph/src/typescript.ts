@@ -1713,6 +1713,13 @@ function groupsOf(
     return [...out].sort();
   };
   if ((symbol.flags & ts.SymbolFlags.Alias) === 0) return own(symbol);
+  // A CommonJS export assigned a name and then a value
+  // (`exports.X = first; exports.X = () => 2`) is an alias and a property at
+  // once: it stands for itself, as an import of it does.
+  if ((symbol.flags & ts.SymbolFlags.Value) !== 0) {
+    const mine = own(symbol);
+    if (mine.length > 0) return mine;
+  }
   // What the checker resolves the name to, when the revision declares it.
   const target = checker.getAliasedSymbol(symbol);
   const found = own(target);
@@ -1931,12 +1938,17 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
 
   // An import whose module did not give the program the name: an unanalyzed
   // file, or a module the revision does not hold, such as a package.
+  // `foreign`: the module is named in another file, so this file's imports
+  // say nothing of where it resolves; the alias already showed it missing.
   const unresolvedImport = (
     node: ts.Node,
-    origin: { specifier: string; name: string } | null
+    origin: { specifier: string; name: string; foreign?: boolean } | null
   ): void => {
     if (origin === null || origin.specifier.startsWith('node:')) return;
-    const target = resolvedBySpecifier.get(origin.specifier) ?? null;
+    const target =
+      origin.foreign === true
+        ? null
+        : (resolvedBySpecifier.get(origin.specifier) ?? null);
     if (target === null) {
       byName.push({
         ...nodeSpan(node),
@@ -2001,10 +2013,26 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     }
   };
 
-  // The module specifier of `receiver` when it is a namespace import of a
-  // module the program does not hold: `ns` in `ns.name`, `ns['name']` or
-  // `const { name } = ns`.
-  const unresolvedNamespace = (expression: ts.Expression): string | null => {
+  // A module this file imports that the program does not hold, or holds
+  // without analyzing it.
+  const missingModule = (specifier: string): boolean => {
+    if (!resolvedBySpecifier.has(specifier)) return false;
+    const target = resolvedBySpecifier.get(specifier) ?? null;
+    return target === null || !context.analyzable.has(target);
+  };
+
+  // The module `receiver` stands for when it is a namespace of a module the
+  // program does not hold: `ns` in `ns.name`, `ns['name']` or
+  // `const { name } = ns`, and `require('m')` itself.
+  const unresolvedNamespace = (
+    expression: ts.Expression
+  ): { specifier: string; foreign: boolean } | null => {
+    const required = requiredModule(expression);
+    if (required !== null) {
+      return missingModule(required)
+        ? { specifier: required, foreign: false }
+        : null;
+    }
     const receiver = bare(expression);
     if (!ts.isIdentifier(receiver)) return null;
     const symbol = checker.getSymbolAtLocation(receiver);
@@ -2025,39 +2053,26 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
       walked.add(at);
       for (const declaration of at.declarations ?? []) {
         const specifier = namespaceModule(declaration);
-        if (specifier !== null && (at === symbol || isExternal(specifier))) {
-          return specifier;
-        }
+        if (specifier === null) continue;
+        if (at === symbol) return { specifier, foreign: false };
+        if (isExternal(specifier)) return { specifier, foreign: true };
       }
     }
     return null;
   };
 
-  // The module a destructuring takes its names from: a namespace import of
-  // a missing module, or `require('m')` itself.
-  const patternModule = (initializer: ts.Expression): string | null => {
-    const required = requiredModule(initializer);
-    return required !== null && resolvedBySpecifier.has(required)
-      ? required
-      : unresolvedNamespace(initializer);
-  };
-
-  // The name an `import('m').Name` type takes from its module.
+  // The name an `import('m').A.B` type takes from its module: its first.
   const importTypeOrigin = (
     node: ts.Identifier
   ): { specifier: string; name: string } | null => {
-    const parent = node.parent;
-    const typeNode =
-      ts.isImportTypeNode(parent) && parent.qualifier === node
-        ? parent
-        : ts.isQualifiedName(parent) &&
-            parent.left === node &&
-            ts.isImportTypeNode(parent.parent) &&
-            parent.parent.qualifier === parent
-          ? parent.parent
-          : null;
+    let at: ts.Node = node;
+    while (ts.isQualifiedName(at.parent) && at.parent.left === at) {
+      at = at.parent;
+    }
+    const typeNode = at.parent;
     if (
-      typeNode === null ||
+      !ts.isImportTypeNode(typeNode) ||
+      typeNode.qualifier !== at ||
       !ts.isLiteralTypeNode(typeNode.argument) ||
       !ts.isStringLiteral(typeNode.argument.literal)
     ) {
@@ -2066,15 +2081,15 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     return { specifier: typeNode.argument.literal.text, name: node.text };
   };
 
-  // `ns.name`, `ns['name']`, `ns[1]` or the type `ns.Name` where `ns`
-  // imports a module the program does not hold.
+  // `ns.name`, `ns['name']`, `ns[1]`, `require('m').name` or the type
+  // `ns.Name` where `ns` stands for a module the program does not hold.
   const namespaceOrigin = (
     node:
       | ts.Identifier
       | ts.PrivateIdentifier
       | ts.StringLiteralLike
       | ts.NumericLiteral
-  ): { specifier: string; name: string } | null => {
+  ): { specifier: string; name: string; foreign: boolean } | null => {
     const parent = node.parent;
     const receiverNode =
       ts.isPropertyAccessExpression(parent) && parent.name === node
@@ -2088,8 +2103,8 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
             ? parent.left
             : null;
     if (receiverNode === null) return null;
-    const specifier = unresolvedNamespace(receiverNode);
-    return specifier === null ? null : { specifier, name: node.text };
+    const source = unresolvedNamespace(receiverNode);
+    return source === null ? null : { ...source, name: node.text };
   };
 
   // A global the revision does not declare, such as `eval` or `require`:
@@ -2284,14 +2299,14 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
         if (ts.isPropertyAssignment(property)) patternKeys.add(key);
         const target = type.getProperty(name);
         // `({ name } = ns)` names what `ns.name` names.
-        const specifier =
+        const source =
           target === undefined &&
           ts.isBinaryExpression(node.parent) &&
           node.parent.left === node
-            ? patternModule(node.parent.right)
+            ? unresolvedNamespace(node.parent.right)
             : null;
-        if (specifier !== null) {
-          unresolvedImport(key, { specifier, name });
+        if (source !== null) {
+          unresolvedImport(key, { ...source, name });
         } else if (target === undefined) {
           byName.push({ ...nodeSpan(key), reason: 'unresolved-member', name });
         } else {
@@ -2332,14 +2347,14 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
           .getProperty(name);
         // `const { name } = ns` names what `ns.name` names.
         const holder = node.parent.parent;
-        const specifier =
+        const source =
           property === undefined &&
           ts.isVariableDeclaration(holder) &&
           holder.initializer !== undefined
-            ? patternModule(holder.initializer)
+            ? unresolvedNamespace(holder.initializer)
             : null;
-        if (specifier !== null) {
-          unresolvedImport(key, { specifier, name });
+        if (source !== null) {
+          unresolvedImport(key, { ...source, name });
         } else if (property === undefined) {
           byName.push({ ...nodeSpan(key), reason: 'unresolved-member', name });
         } else {

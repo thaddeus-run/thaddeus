@@ -151,7 +151,7 @@ server bundle was 61 MB, against 82 MB for a local build.
 ## Review
 
 Codex `gpt-6.3-astra` at high reasoning effort reviewed the change. Two attempts
-stopped on its provider's cybersecurity filter before reviewing. Eleven rounds
+stopped on its provider's cybersecurity filter before reviewing. Twelve rounds
 completed. The first found a blocker (ids that depended on the parse cache) and
 ten other confirmed problems; the second found two blockers (a held merged id
 lost after another save, calls left stale through global declarations) and six
@@ -341,6 +341,20 @@ file through `export * as ns from 'pkg'` counted the same way. All are fixed
 with assertions that failed on the commit before. The service retry and overview
 changes of the previous commits are checked by the reviewer's probes, not by
 committed tests.
+
+The twelfth round, limited to the eleventh's findings and the commits since,
+found no blocker. Calls through a namespace import of an export assigned a name
+and then a value still went to the first value, and so did its import candidate:
+that export is an alias and a property at once, and it now stands for itself
+however it is reached. Destructuring a `require` of a module the revision
+analyzes had stopped listing the member candidates the compiler leaves
+unresolved (a regression of the eleventh round's fix); only a missing or
+unanalyzed module takes the import path now. A namespace of a package
+re-exported from another directory was checked against the importing file's own
+resolution, and `require('pkg').A` and `import('pkg').A.B.C` missed their
+candidates. Assertions that failed on 476a3f1 cover each except the
+nested-package case, which a probe checked. A review bot's class expression in
+parentheses declaring no members was fixed before this round with an assertion.
 
 While this round ran, the full `tenant-trusted.test.ts` twice lost its local
 Worker partway through (`write EPIPE`). A bisect of the commits found no commit

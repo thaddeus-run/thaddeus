@@ -316,11 +316,15 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
       'src/fwd.js':
         "const B = require('./shim').Shimmed;\nexports.Alias = B;\nexports.Buf = Buffer;\n",
       'src/calls.ts':
-        "import { X } from './over';\nimport { Alias, Buf } from './fwd';\nX(); Alias(); Buf();\n",
+        "import { X } from './over';\nimport { Alias, Buf } from './fwd';\nimport * as overNs from './over';\nX(); Alias(); Buf(); overNs.X();\n",
+      // A require of a module the revision analyzes leaves its names to the
+      // checker; one the compiler types as `any` is a member it cannot find.
+      'src/dynuse.ts':
+        "export function f() { const { close } = require('./box'); return close; }\n",
       // Names a JavaScript file takes from a missing module by `require`,
       // JSDoc `@import` and an `import()` type.
       'src/req.js':
-        "const { Box: reqBox } = require('@acme/box');\nconst req = require('@acme/box');\n/** @import { Crate } from '@acme/box' */\n/** @type {import('@acme/box').Box} */\nlet typed;\nmodule.exports = [reqBox, req.Crate, typed];\n",
+        "const { Box: reqBox } = require('@acme/box');\nconst req = require('@acme/box');\n/** @import { Crate } from '@acme/box' */\n/** @type {import('@acme/box').Box} */\nlet typed;\nconst direct = require('@acme/box').Box;\nmodule.exports = [reqBox, req.Crate, typed, direct];\n",
       // The binder declares these CommonJS exports, `empty` excepted, and
       // in a `.mjs` file without import or export too.
       'src/forms.js':
@@ -356,7 +360,7 @@ function poke() {}
 function twice() {}
 function twice() {}
 `,
-      'src/pkg.ts': `import { Box, Crate, Boxed, Kept, Wrapper, Shimmed, Reshimmed } from '@acme/box';\nimport Fallback from '@acme/fallback';\nexport const made = new Box();\nexport const other = new Crate();\nexport const third = new Fallback();\nimport * as api from '@acme/api';\nexport const fourth = [api.Box, api['Box']];\nconst { Crate: c1 } = api;\nlet c2;\n({ Crate: c2 } = api);\nexport const fifth = [c1, c2];\nexport const sixth = [(api).Box, api!.Box, (api)['Box'], api[1]];\nexport { Crate as Recrated } from '@acme/box';\nimport type * as types from '@acme/types';\nexport type T = types.Box;\nexport { 'public-refresh' as pr } from '@acme/box';\nexport type U = import('@acme/box').Box;\nexport { Crate as Again };\n`,
+      'src/pkg.ts': `import { Box, Crate, Boxed, Kept, Wrapper, Shimmed, Reshimmed, X } from '@acme/box';\nimport Fallback from '@acme/fallback';\nexport const made = new Box();\nexport const other = new Crate();\nexport const third = new Fallback();\nimport * as api from '@acme/api';\nexport const fourth = [api.Box, api['Box']];\nconst { Crate: c1 } = api;\nlet c2;\n({ Crate: c2 } = api);\nexport const fifth = [c1, c2];\nexport const sixth = [(api).Box, api!.Box, (api)['Box'], api[1]];\nexport { Crate as Recrated } from '@acme/box';\nimport type * as types from '@acme/types';\nexport type T = types.Box;\nexport { 'public-refresh' as pr } from '@acme/box';\nexport type U = import('@acme/box').Box;\nexport { Crate as Again };\nexport type V = import('@acme/box').Box.Inner.Deep;\n`,
       // A string-named export, and a re-export of it by that name.
       'src/strexport.ts':
         "function refresh() {}\nexport { refresh as 'public-refresh' };\n",
@@ -490,6 +494,8 @@ export function use(any: any, box: Box) {
         'Reshimmed',
         [ids(model, 'src/shim.js')['src/shim.js#Shimmed']],
       ],
+      // An export assigned a name and then a value is that export.
+      ['unresolved-import', 'X', [ids(model, 'src/over.js')['src/over.js#X']]],
       [
         'unresolved-import',
         'default',
@@ -524,9 +530,17 @@ export function use(any: any, box: Box) {
         'public-refresh',
         [ids(model, 'src/strexport.ts')['src/strexport.ts#refresh']],
       ],
-      // `import('@acme/box').Box` as a type; `export { Crate as Again }` of
-      // the import is not reported again.
+      // `import('@acme/box').Box` as a type, also with a longer qualifier;
+      // `export { Crate as Again }` of the import is not reported again.
       ['unresolved-import', 'Box', [boxId]],
+      ['unresolved-import', 'Box', [boxId]],
+    ]);
+    expect(reasons('src/dynuse.ts')).toEqual([
+      [
+        'unresolved-member',
+        'close',
+        [ids(model, 'src/box.ts')['src/box.ts#Box.close']],
+      ],
     ]);
     expect(
       reasons('src/req.js')?.map(([reason, name, candidates]) => [
@@ -537,6 +551,7 @@ export function use(any: any, box: Box) {
     ).toEqual([
       ['unresolved-import', 'Box', [boxId]],
       ['unresolved-import', 'Crate', [boxId]],
+      ['unresolved-import', 'Box', [boxId]],
       ['unresolved-import', 'Box', [boxId]],
       ['unresolved-import', 'Crate', [boxId]],
     ]);
@@ -562,6 +577,7 @@ export function use(any: any, box: Box) {
       ['src/over.js', 'X'],
       ['src/fwd.js', 'Alias'],
       ['src/fwd.js', 'Buf'],
+      ['src/over.js', 'X'],
     ]);
     expect(referencesTo(model, 'src/strexport.ts#refresh')).toEqual([
       'src/strexport.ts:2',
@@ -680,8 +696,9 @@ export function use(any: any, box: Box) {
       expect.arrayContaining(['src/twice.ts#y', 'src/twice.ts#i'])
     );
     // Besides `{ Kept }`, `module.exports` and `exports.empty = void 0` in
-    // src/forms.js name nothing the workspace declares.
-    expect(coverage.unresolved).toBe(4);
+    // src/forms.js name nothing the workspace declares, and neither do
+    // `Inner` and `Deep` under the missing `Box` in src/pkg.ts.
+    expect(coverage.unresolved).toBe(6);
   });
 
   test('updates incrementally across files and answers what a run from nothing answers', async () => {
