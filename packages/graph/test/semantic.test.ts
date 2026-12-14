@@ -399,6 +399,11 @@ function twice() {}
       'src/eqcls.cts': 'export = class { pin() {} };\n',
       'src/equse.cts':
         "import Pin = require('./eqcls.cts');\nnew Pin().pin();\n",
+      // An import-equals of a module that exports a class with `export =`
+      // references the class.
+      'src/eqnamed.cts': 'class Gate {}\nexport = Gate;\n',
+      'src/eqnameduse.cts':
+        "import Gate = require('./eqnamed.cts');\nexport const g = new Gate();\n",
       // A class the module itself is, through `module.exports`.
       'src/cjsclass.js': 'module.exports = class { latch() {} };\n',
       'src/cjsuse.js':
@@ -619,6 +624,11 @@ export function use(any: any, box: Box) {
         .get('src/equse.cts')
         ?.calls.map((c) => (JSON.parse(c.to) as string[])[2])
     ).toEqual(['export=', 'pin']);
+    expect(referencesTo(model, 'src/eqnamed.cts#Gate')).toEqual([
+      'src/eqnamed.cts:2',
+      'src/eqnameduse.cts:1',
+      'src/eqnameduse.cts:2',
+    ]);
     expect(Object.keys(ids(model, 'src/cjsclass.js'))).toEqual([
       'src/cjsclass.js#export=',
       'src/cjsclass.js#export=.latch',

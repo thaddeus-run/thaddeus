@@ -2429,9 +2429,12 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     }
     if (ts.isNamespaceImport(node)) return;
     if (ts.isImportEqualsDeclaration(node)) {
-      // `import B = A.B` names its target; `import a = require('./a')` is
-      // an import, listed with the others.
-      if (!ts.isExternalModuleReference(node.moduleReference)) {
+      // `import B = A.B` names its target. `import a = require('./a')` is
+      // an import, listed with the others, and of what the module exports
+      // with `export =` when that is a declaration of the revision.
+      if (ts.isExternalModuleReference(node.moduleReference)) {
+        reference(node.name, checker.getSymbolAtLocation(node.name), 'import');
+      } else {
         visit(node.moduleReference);
       }
       return;
