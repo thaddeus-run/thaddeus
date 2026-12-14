@@ -200,6 +200,9 @@ export interface WorkspacesOptions {
 // it changes.
 interface GraphSlot {
   model: SemanticModel | null;
+  // What the last call that did any work did, so a call that finds the
+  // graph current still says how it got there.
+  last: GraphUpdate | null;
   // Why the model is not built or could not go on. A base over the bounds
   // stays so: the base of a workspace never changes. An analyzer failure is
   // tried again by the next call.
@@ -1130,7 +1133,7 @@ export class Workspaces {
       input.path === undefined ? null : exactPath('path', input.path);
     const at = await this.#enter(authorization, 'read');
     const state = await this.#open(at, id);
-    await this.#sync(state, true);
+    await this.#syncRecords(state);
     this.#access(authorization, state);
     const none = (graphState: GraphState, reason: string): GraphResult => ({
       workspace: id,
@@ -1200,7 +1203,11 @@ export class Workspaces {
   ): Promise<GraphResult> {
     const started = performance.now();
     const key = stateKey(at, state.meta.id);
-    const slot = this.#graphs.get(key) ?? { model: null, stopped: null };
+    const slot: GraphSlot = this.#graphs.get(key) ?? {
+      model: null,
+      last: null,
+      stopped: null,
+    };
     this.#graphs.delete(key);
     this.#graphs.set(key, slot);
     for (const oldest of this.#graphs.keys()) {
@@ -1252,18 +1259,26 @@ export class Workspaces {
       }
     };
     const target = state.seq;
-    // A model built from a journal that no longer holds its entry, after a
-    // rollback or a damaged store was repaired, describes another history.
-    // It is dropped and built again from the base.
+    // The journal is append-only: the entry a model was built to must
+    // still be there, unchanged. One that is not is a damaged record, never
+    // a graph built again on whatever the store holds now.
     if (slot.model !== null && slot.model.at.seq > 0) {
       const built = slot.model.at;
-      const held =
-        built.seq <= target
-          ? await this.#read<JournalEntry>(
-              journalKey(at.tenant, at.repo, state.meta.id, built.seq)
-            ).catch(() => undefined)
-          : undefined;
-      if (held?.id !== built.entry) slot.model = null;
+      if (built.seq > target) {
+        slot.model = null;
+        throw new WorkspaceError(
+          'invalid_record',
+          `the journal holds ${target} entries, fewer than the symbol graph was built to`
+        );
+      }
+      const held = await this.#journalRecord(state, built.seq);
+      if (held.id !== built.entry) {
+        slot.model = null;
+        throw new WorkspaceError(
+          'invalid_record',
+          `the record stored as journal entry ${built.seq} is not the entry the symbol graph was built to`
+        );
+      }
     }
     const permanent =
       slot.stopped !== null &&
@@ -1341,12 +1356,14 @@ export class Workspaces {
     }
     // What the journal holds now, so `ready` means the head, also when
     // another process committed while this one worked.
-    await this.#sync(state, true);
+    await this.#syncRecords(state);
     const head: GraphPosition = { seq: state.seq, entry: state.head };
-    const done: GraphUpdate = {
+    const now: GraphUpdate = {
       ...update,
       ms: Math.round(performance.now() - started),
     };
+    if (update.rebuilt || update.entries > 0) slot.last = now;
+    const done = slot.last ?? now;
     const model = slot.model;
     if (model === null) {
       return {
@@ -1376,9 +1393,20 @@ export class Workspaces {
         { hidden: unseen }
       );
     }
-    const current =
+    // The graph read the journal from the store; this process folded it
+    // earlier. Two entries at one sequence mean the store changed under it.
+    if (
       model.at.seq === state.seq &&
-      (state.seq === 0 || model.at.entry === state.head);
+      state.seq > 0 &&
+      model.at.entry !== state.head
+    ) {
+      slot.model = null;
+      throw new WorkspaceError(
+        'invalid_record',
+        `journal entry ${state.seq} is not the entry this service read before`
+      );
+    }
+    const current = model.at.seq === state.seq;
     return graphOf(model, {
       workspace: state.meta.id,
       state:
@@ -1393,6 +1421,47 @@ export class Workspaces {
       path,
       allows: (file) => access.allows(file),
     });
+  }
+
+  // #sync for the graph, which reports records that do not decode or hold
+  // the wrong shapes as damaged records; a backend fault stays the error
+  // the backend threw.
+  async #syncRecords(state: State): Promise<void> {
+    try {
+      await this.#sync(state, true);
+    } catch (error) {
+      if (error instanceof SyntaxError || error instanceof TypeError) {
+        throw new WorkspaceError(
+          'invalid_record',
+          'a record of this workspace does not decode as the record its place calls for'
+        );
+      }
+      throw error;
+    }
+  }
+
+  // The journal entry at `seq`, checked to hash to its id and to sit where
+  // it is stored.
+  async #journalRecord(state: State, seq: number): Promise<JournalEntry> {
+    const { tenant, repo, id } = state.meta;
+    let entry: JournalEntry | undefined;
+    try {
+      entry = await this.#read<JournalEntry>(journalKey(tenant, repo, id, seq));
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+    try {
+      if (entry !== undefined && entry !== null && entry.seq === seq) {
+        const { id: entryHash, ...body } = entry;
+        if (entry.workspace === id && entryId(body) === entryHash) return entry;
+      }
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+    }
+    throw new WorkspaceError(
+      'invalid_record',
+      `the record stored as journal entry ${seq} is not that entry`
+    );
   }
 
   // One journal entry, read for the graph, checked to be the entry its place

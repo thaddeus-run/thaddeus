@@ -21,6 +21,10 @@ import {
 
 import { inspectWorkspaceFile, type WorkspaceFile } from './workspace-file';
 
+// How long an inspection waits for the symbol graph before it answers
+// without it.
+const GRAPH_WAIT_MS = 2_000;
+
 export interface InspectionRequest {
   readonly id: string;
   readonly path: string | null;
@@ -29,6 +33,10 @@ export interface InspectionRequest {
   readonly from: 'base' | 'previous';
   readonly pending?: boolean;
   readonly fileHead?: string;
+  // Whether to build and answer the symbol graph. Off unless asked for:
+  // the first graph a tenant object builds loads the compiler, which holds
+  // the object for seconds.
+  readonly graph?: boolean;
 }
 
 interface Save {
@@ -53,9 +61,12 @@ export interface WorkspaceInspection {
   readonly file: WorkspaceFile | null;
   // The workspace's symbol graph and how fresh it is (THA-36), or how many
   // files keep a reader whose share leaves some out from seeing it.
+  // Null when the request did not ask for it.
   readonly graph:
     | GraphResult
-    | { readonly state: 'partial'; readonly hidden: number };
+    | { readonly state: 'partial'; readonly hidden: number }
+    | { readonly state: 'building' }
+    | null;
 }
 
 // A workspace status pins the last durable transaction. Only return the
@@ -204,8 +215,30 @@ export async function inspectWorkspace(
     );
   }
   // The graph describes its own position, so it may trail the head read
-  // above; the inspector shows both.
-  const graph = await workspaces
+  // above; the inspector shows both. Building it can take seconds the first
+  // time a tenant object loads the compiler, so the inspection waits for it
+  // briefly and otherwise answers `building`; the work goes on, and a later
+  // refresh finds it done.
+  if (request.graph !== true) {
+    return {
+      workspace,
+      pending: saving(),
+      lastSave: save,
+      changes,
+      checkpoints,
+      file,
+      graph: null,
+      baseMoved: next !== null,
+      landing: landed
+        ? {
+            proposal: next.attempt,
+            version: next.version,
+            evidence: next.evidence.length,
+          }
+        : null,
+    };
+  }
+  const building = workspaces
     .graph(auth, id, path === null ? {} : { path })
     .catch((error: unknown) => {
       const hidden = (error as { details?: { hidden?: unknown } }).details
@@ -219,6 +252,13 @@ export async function inspectWorkspace(
       }
       throw error;
     });
+  building.catch(() => undefined);
+  const graph = await Promise.race([
+    building,
+    new Promise<{ state: 'building' }>((resolve) =>
+      setTimeout(() => resolve({ state: 'building' }), GRAPH_WAIT_MS)
+    ),
+  ]);
   return {
     workspace,
     pending: saving(),

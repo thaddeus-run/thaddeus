@@ -128,6 +128,8 @@ export interface GraphResult {
     readonly imports: number;
     readonly unresolvedImports: number;
   } | null;
+  // What the last refresh of this graph did: the call that built it or
+  // brought it forward, which may be an earlier call than this one.
   readonly update: GraphUpdate | null;
   // The identity changes of the latest journal entries, oldest first. The
   // base, where every symbol is born, is not one of them.

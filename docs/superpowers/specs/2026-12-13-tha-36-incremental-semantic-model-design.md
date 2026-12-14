@@ -3,7 +3,7 @@
 Status: built by [THA-36](https://linear.app/thaddeus-run/issue/THA-36),
 mirrored on GitHub as [#89](https://github.com/thaddeus-run/thaddeus/issues/89).
 The rules come from the
-[semantic authority design](2026-10-18-thaddeus-semantic-authority-design.md)
+[semantic authority design](../../specs/2026-10-18-thaddeus-semantic-authority-design.md)
 (THA-113,
 [ADR 0005](../../adr/0005-content-journal-is-the-semantic-authority.md)), which
 stays the authority. This note records what section 9 of that design left to
@@ -84,10 +84,13 @@ and it refuses a second `apply` while one runs.
 A workspace whose base is over the model's bounds gets no model. One that goes
 over them later has its entries applied with no file analyzed: every supported
 file counts as unanalyzed with reason `bounds`, so its symbols keep their ids,
-unverified, until the workspace is back within the bounds. The bounds are
-therefore part of what identity depends on: two services with different bounds
-can disagree about a symbol renamed by hand while a workspace was over one of
-them.
+unverified, until the workspace is back within the bounds. Declared renames and
+moves still apply to the symbols it holds. The model keeps no file text while
+over the bounds: it reads each entry's changed files to count them, drops the
+text, and reads the files again when the workspace is back within them. The
+bounds are therefore part of what identity depends on: two services with
+different bounds can disagree about a symbol renamed by hand while a workspace
+was over one of them.
 
 ### Incremental analysis
 
@@ -99,10 +102,12 @@ change can affect them. After an entry it works them out again for:
   added or removed;
 - every file that imports any of those, directly or through other imports, where
   an import includes `import type`, `import("…")` with or without options, JSDoc
-  `import("…")` types, `/// <reference path>` and the module a
-  `declare module './a'` augments;
-- every file, when that set reaches a file that declares into the global scope
-  or augments a module, since any file may use what such a file declares;
+  `import("…")` types and `@import` tags, `/// <reference path>` and the module
+  a `declare module './a'` augments;
+- every file, when that set reaches a file that can declare into the global
+  scope: any script (a file with no import or export, whose `var` in a block,
+  JSDoc typedef or function is global), `declare global`, an ambient module, a
+  module augmentation or `export as namespace`;
 - every file with a declaration whose group key moved, and every file whose kept
   results name a group key that moved. Group keys are worked out for every
   declaration on every run, so a merge that changes anywhere, such as an
@@ -112,9 +117,10 @@ Name-matched candidates for unresolved members and imports are filled in again
 on every run, from the current declarations, because a new declaration anywhere
 can become a candidate. Tests check that a model brought forward through entries
 holds exactly the structure a model built from nothing holds, for plain imports,
-a global declared from an import, a module augmentation, a JSDoc import type and
-a dynamic import with options, and that a parse cache too small to keep anything
-gives the same ids as one that keeps everything.
+a global declared from an import, a module augmentation, a JSDoc import type, a
+JSDoc `@import`, a global JSDoc typedef, a UMD global, a script `var` in a block
+and a dynamic import with options, and that a parse cache too small to keep
+anything gives the same ids as one that keeps everything.
 
 ### Coverage
 
@@ -148,14 +154,17 @@ first:
 
 - A rename names a symbol by id, or by the locator it was born at when an
   earlier step of the entry created it. A rename in place renames every
-  declaration of a merged symbol, such as an interface declared in two files. A
-  rename takes the id off the locator it leaves, so in `f → a`, `a → z` a new
-  `a` is another symbol.
+  declaration of a merged symbol, each in its own file and enclosing
+  declarations: an interface declared in two files, its module augmentation, a
+  function and the namespace merged with it. A rename takes the id off the
+  locator it leaves, so in `f → a`, `a → z` a new `a` is another symbol.
 - A container rename carries the members the container had when the entry began,
   not whatever an earlier step moved under its name, so swapping two classes
-  keeps each class's members.
+  keeps each class's members. Members born earlier in the entry move with it.
 - A file move carries every symbol in the file, and the birth locators of
   symbols born earlier in the entry move with it.
+- A locator an entry declares a newborn at belongs to the newborn: a symbol that
+  was deleted there ends instead of passing its id on.
 
 Then a locator present before and after keeps its id. A symbol whose locators
 now fall into two symbols splits: its id ends and each part is new. Two symbols
@@ -166,9 +175,12 @@ one entry, one renamed away before the other was written, take ordinals in the
 order they left it, so they never share an id.
 
 A file that stops analyzing keeps its last analyzed declarations, flagged
-unverified, until it analyzes again. A symbol merged across files stays one
-while one of its files does not analyze: the held declarations join the
-declarations elsewhere that were in their group when the file last analyzed.
+unverified, until it analyzes again. Declared renames and moves apply to held
+declarations and their group keys, in every file. A symbol merged across files
+stays one while one of its files does not analyze, however many entries that
+lasts: when the file stops analyzing, the model records which declarations
+elsewhere shared each of its groups, and holds them together until it analyzes
+again.
 
 Symbols already in a workspace's base are born at the base's head record, so
 every workspace on one base gives them the same ids. Carrying identity across
@@ -197,8 +209,12 @@ HTTP or MCP yet; THA-42 and THA-148 own the query API.
   one the model was opened with, and a file outside the caller's reach is
   refused without naming it. A graph that describes an earlier entry is answered
   only if the caller can read every file of that entry.
-- A model whose last entry the journal no longer holds is built again from the
-  base.
+- The journal is append-only. If the entry a model was built to has changed in
+  the store, or the store holds another entry at a sequence this process read
+  before, the answer is `invalid_record` and the model is dropped; a call after
+  the store is repaired builds it again from the base. Records that do not
+  decode or hold the wrong shapes are `invalid_record` too, wherever they are
+  read.
 - A base over the model's bounds answers `unavailable` with the bound. A
   workspace that goes over them later answers `unavailable` at the head, with
   every file unanalyzed and every id held. An analyzer that throws leaves the
@@ -209,9 +225,10 @@ HTTP or MCP yet; THA-42 and THA-148 own the query API.
   committed meanwhile.
 - The answer carries `head` (where the journal stands), `at` (the entry and
   revision the graph describes), the analyzer version, coverage, counts, what
-  the call did (`rebuilt`, entries applied, files parsed, resolved and reused,
-  milliseconds), the identity changes of the latest entries, and, for `path`,
-  that file's symbols, imports and ambiguities with candidate ids.
+  the last refresh did (`rebuilt`, entries applied, files parsed, resolved and
+  reused, milliseconds), the identity changes of the latest entries (the base
+  left out, at most 20 births and 20 ends each), and, for `path`, that file's
+  symbols, imports and ambiguities with candidate ids.
 
 Nothing is persisted. A restarted process rebuilds the model from the base and
 the journal and computes the same ids, which the tests check.
@@ -221,7 +238,14 @@ the journal and computes the same ids, which the tests check.
 The workspace inspector shows the graph's state and freshness, what it describes
 against the journal head, the analyzer version, coverage, what the last refresh
 analyzed, recent identity changes, and the selected file's symbols with their
-ids. ThadHub is development surface for this: the Vite build defines
+ids. The graph is off until a reader asks for it with **Show symbol graph**
+(`graph=1`). Evaluating the 8 MB compiler module holds a tenant object for
+seconds, and with the graph built on every inspection the existing inspector's
+browser test timed out waiting for a diff behind it; with the graph off by
+default it passes again. An inspection with the graph waits at most 2 seconds
+for it and otherwise answers `Building`.
+
+ThadHub is development surface for this: the Vite build defines
 `__HUB_ANALYZER__` false when `HUB_STATE=cloudflare`, which only
 `moonx hub:deploy` sets, so a deployed Worker contains neither the analyzer nor
 the compiler, and its inspector shows what it showed before. A build made that

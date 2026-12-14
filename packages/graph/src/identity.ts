@@ -167,34 +167,20 @@ function carried(l: Locator, from: Locator, to: Locator): Locator | null {
   };
 }
 
-/**
- * The identity map after an entry, from the map before it, the symbols the
- * entry's result holds and the identity changes it declares, in step order.
- * Rules, in order:
- *
- * 1. Start from the map before the entry.
- * 2. Apply declared changes. They decide which id a locator carries.
- * 3. A locator held before and after keeps its id. A symbol whose locators
- *    now fall in two symbols split: its id ends and each part is new. Two
- *    symbols that merged both end, since nothing says which continues.
- * 4. A symbol whose locators all disappeared ends.
- * 5. An ended id never comes back to another symbol (minting hashes the
- *    entry id).
- * 6. Anything else is new: `symbolId(entry, birth locator)`, where a merged
- *    new symbol takes the first of its birth locators in sorted order.
- * 7. Shapes from files that do not analyze arrive `unverified` with their
- *    last analyzed locators, so they keep their ids under rule 3.
- *
- * An ambiguous locator gets no id; a symbol that falls on one ends, because
- * nothing says which of the two declarations continues it.
- */
-export function nextIdentity(
+// Rules 1 and 2: each id's locators with the declared changes applied, in
+// step order, and what the changes said about symbols born in the entry.
+interface Declared {
+  readonly current: Map<string, Locator[]>;
+  readonly declaredTo: Map<string, string>;
+  readonly births: Map<string, { birth: Locator; left: number }>;
+  readonly declaredOut: { id: string; from: Locator; to: Locator }[];
+  readonly unresolved: DeclaredChange[];
+}
+
+function applyDeclared(
   previous: IdentityMap,
-  shapes: readonly SymbolShape[],
-  declared: readonly DeclaredChange[],
-  at: IdentityPosition
-): { readonly map: IdentityMap; readonly change: IdentityChange } {
-  // Rule 1, then rule 2: each id's locators with the declared changes applied.
+  declared: readonly DeclaredChange[]
+): Declared {
   const current = new Map<string, Locator[]>();
   for (const [id, symbol] of previous.symbols) {
     current.set(id, [...symbol.locators]);
@@ -288,24 +274,22 @@ export function nextIdentity(
       unresolved.push(change);
       return;
     }
-    // A rename in place renames every declaration of a merged symbol, such
-    // as an interface declared in two files; a move renames the one it
-    // names.
+    // A rename in place renames every declaration of a merged symbol: an
+    // interface declared in two files, its module augmentation, a function
+    // and the namespace merged with it. Each keeps its own file, enclosing
+    // declarations and kind. A move renames the one declaration it names.
+    const inPlace =
+      change.from.path === change.to.path &&
+      change.from.kind === change.to.kind &&
+      change.from.container.join('\0') === change.to.container.join('\0');
     const renames = new Map<string, { from: Locator; to: Locator }>();
     for (const l of held) {
-      const same =
-        locatorKey(l) === fromKey ||
-        (change.from.path === change.to.path &&
-          l.kind === change.from.kind &&
-          l.name === change.from.name &&
-          l.container.join('\0') === change.from.container.join('\0'));
-      if (same) {
+      if (locatorKey(l) === fromKey) {
+        renames.set(fromKey, { from: l, to: change.to });
+      } else if (inPlace && l.name === change.from.name) {
         renames.set(locatorKey(l), {
           from: l,
-          to:
-            locatorKey(l) === fromKey
-              ? change.to
-              : { ...change.to, path: l.path },
+          to: { ...l, name: change.to.name },
         });
       }
     }
@@ -322,8 +306,75 @@ export function nextIdentity(
         return null;
       });
     }
+    // Members born earlier in this entry move with their container too.
+    for (const [key, entry] of [...births]) {
+      for (const { from, to } of renames.values()) {
+        const inside = carried(parseLocator(key), from, to);
+        if (inside === null) continue;
+        births.delete(key);
+        births.set(locatorKey(inside), entry);
+        break;
+      }
+    }
     declaredOut.push({ id: target, from: change.from, to: change.to });
   });
+
+  return { current, declaredTo, births, declaredOut, unresolved };
+}
+
+/**
+ * Where an entry's declared changes put each locator of the symbols the map
+ * holds, by the locator's key before the entry: only locators that moved.
+ * A model applies them to the declarations it holds for files that do not
+ * analyze, so those follow a declared rename or move too.
+ */
+export function relocations(
+  previous: IdentityMap,
+  declared: readonly DeclaredChange[]
+): Map<string, Locator> {
+  const { current } = applyDeclared(previous, declared);
+  const out = new Map<string, Locator>();
+  for (const [id, symbol] of previous.symbols) {
+    const now = current.get(id) ?? [];
+    symbol.locators.forEach((l, i) => {
+      const to = now[i];
+      if (to !== undefined && locatorKey(to) !== locatorKey(l)) {
+        out.set(locatorKey(l), to);
+      }
+    });
+  }
+  return out;
+}
+
+/**
+ * The identity map after an entry, from the map before it, the symbols the
+ * entry's result holds and the identity changes it declares, in step order.
+ * Rules, in order:
+ *
+ * 1. Start from the map before the entry.
+ * 2. Apply declared changes. They decide which id a locator carries.
+ * 3. A locator held before and after keeps its id. A symbol whose locators
+ *    now fall in two symbols split: its id ends and each part is new. Two
+ *    symbols that merged both end, since nothing says which continues.
+ * 4. A symbol whose locators all disappeared ends.
+ * 5. An ended id never comes back to another symbol (minting hashes the
+ *    entry id).
+ * 6. Anything else is new: `symbolId(entry, birth locator)`, where a merged
+ *    new symbol takes the first of its birth locators in sorted order.
+ * 7. Shapes from files that do not analyze arrive `unverified` with their
+ *    last analyzed locators, so they keep their ids under rule 3.
+ *
+ * An ambiguous locator gets no id; a symbol that falls on one ends, because
+ * nothing says which of the two declarations continues it.
+ */
+export function nextIdentity(
+  previous: IdentityMap,
+  shapes: readonly SymbolShape[],
+  declared: readonly DeclaredChange[],
+  at: IdentityPosition
+): { readonly map: IdentityMap; readonly change: IdentityChange } {
+  const { current, declaredTo, births, declaredOut, unresolved } =
+    applyDeclared(previous, declared);
 
   // Which id each locator carries now. A declared change wins over an id
   // that merely held the locator before.
@@ -332,6 +383,11 @@ export function nextIdentity(
     for (const l of locators) claims.set(locatorKey(l), id);
   }
   for (const [key, id] of declaredTo) claims.set(key, id);
+  // A locator an entry declares a newborn at is the newborn's, whatever
+  // held it before: a symbol deleted there ends.
+  for (const key of births.keys()) {
+    if (!declaredTo.has(key)) claims.delete(key);
+  }
 
   // Where each id's locators land among the shapes.
   const landing = new Map<string, Set<number>>();

@@ -424,6 +424,23 @@ export function use(any: any, box: Box) {
         'c.ts':
           "export async function call() { const m = await import('./a', {}); new m.A().foo(); }",
       },
+      'a JSDoc @import': {
+        'c.js':
+          '/** @import { A } from "./a" */\n/** @param {A} a */\nexport function call(a) { a.foo(); }',
+      },
+      'a global JSDoc typedef': {
+        'g.js': '/** @typedef {import("./a").A} Glob */',
+        'c.ts': 'export function call(a: Glob) { a.foo(); }',
+      },
+      'a UMD global': {
+        'g.d.ts':
+          'import { A } from "./a"; export as namespace U; export const a: A;',
+        'c.ts': 'export function call() { U.a.foo(); }',
+      },
+      'a script var in a block': {
+        'g.ts': 'if (Math.random() > 1) { var a: import("./a").A; }',
+        'c.ts': 'export function call() { a.foo(); }',
+      },
     };
     const failures: string[] = [];
     for (const [name, rest] of Object.entries(cases)) {
@@ -570,11 +587,43 @@ describe('THA-36 stable symbol identity', () => {
     const merged = ids(scripts, 'b.ts')['b.ts#X'];
     await scripts.apply(entry(scripts, { 'a.ts': 'interface X {' }));
     expect(ids(scripts, 'b.ts')['b.ts#X']).toBe(merged);
+    await scripts.apply(entry(scripts, { 'notes.md': 'an unrelated save' }));
+    expect(ids(scripts, 'b.ts')['b.ts#X']).toBe(merged);
     expect(scripts.history.at(-1)?.ended).toEqual([]);
     await scripts.apply(
       entry(scripts, { 'a.ts': 'interface X { a: string }' })
     );
     expect(ids(scripts, 'a.ts')['a.ts#X']).toBe(merged);
+
+    // Over the bounds nothing is analyzed, yet a declared rename still moves
+    // the id it names, which the next analysis finds there.
+    const small = await SemanticModel.open(
+      {
+        analyzer,
+        partition: 'tenant',
+        load: (_p, id) => Promise.resolve(blobs.get(id) ?? null),
+        limits: { files: 1 },
+      },
+      { head: 'small', files: [['a.ts', put('export function f() {}\n')]] }
+    );
+    const f = ids(small, 'a.ts')['a.ts#f'];
+    const fn = (name: string): Locator => ({
+      path: 'a.ts',
+      container: [],
+      name,
+      kind: 'function',
+    });
+    await small.apply(
+      entry(
+        small,
+        { 'a.ts': 'export function g() {}\n', 'b.ts': 'export const b = 1;\n' },
+        [{ kind: 'rename', symbol: f, from: fn('f'), to: fn('g') }]
+      )
+    );
+    expect(small.bounds).toContain('bound of 1');
+    await small.apply(entry(small, { 'b.ts': null }));
+    expect(small.bounds).toBeNull();
+    expect(ids(small, 'a.ts')).toEqual({ 'a.ts#g': f });
 
     // Another workspace on the same base shares the base's ids, but the same
     // declaration written in its own journal is another symbol.
@@ -884,5 +933,60 @@ describe('THA-36 stable symbol identity', () => {
       'b.ts#B.two': before['b.ts#A.two'],
     });
     expect(merged.history.at(-1)?.ended).toEqual([]);
+
+    // A rename covers a function merged with a namespace, and an interface
+    // with its module augmentation, members included.
+    const forms = await open({
+      'a.ts':
+        'export function F() {}\nexport namespace F { export const x = 1; }\nexport interface I { one: number }\n',
+      'g.ts':
+        "export {};\ndeclare module './a' { interface I { two: number } }\n",
+    });
+    const formerly = { ...ids(forms, 'a.ts'), ...ids(forms, 'g.ts') };
+    await forms.apply(
+      entry(
+        forms,
+        {
+          'a.ts':
+            'export function G() {}\nexport namespace G { export const x = 1; }\nexport interface J { one: number }\n',
+          'g.ts':
+            "export {};\ndeclare module './a' { interface J { two: number } }\n",
+        },
+        [
+          {
+            kind: 'rename',
+            symbol: formerly['a.ts#F'],
+            from: loc('F', 'function'),
+            to: loc('G', 'function'),
+          },
+          {
+            kind: 'rename',
+            symbol: formerly['a.ts#I'],
+            from: loc('I', 'interface'),
+            to: loc('J', 'interface'),
+          },
+        ]
+      )
+    );
+    const now = { ...ids(forms, 'a.ts'), ...ids(forms, 'g.ts') };
+    expect(now['a.ts#G.x']).toBe(formerly['a.ts#F.x']);
+    expect(now['g.ts#"./a".J.two']).toBe(formerly['g.ts#"./a".I.two']);
+    expect(forms.history.at(-1)?.ended).toEqual([]);
+
+    // A newborn declared at a name whose symbol was deleted is new.
+    const reuse = await open({ 'a.ts': 'function f() {}' });
+    const old = ids(reuse, 'a.ts')['a.ts#f'];
+    await reuse.apply(
+      entry(reuse, { 'a.ts': 'function f() { return 1; }' }, [
+        {
+          kind: 'rename',
+          symbol: { born: loc('g', 'function') },
+          from: loc('g', 'function'),
+          to: loc('f', 'function'),
+        },
+      ])
+    );
+    expect(ids(reuse, 'a.ts')['a.ts#f']).not.toBe(old);
+    expect(reuse.history.at(-1)?.ended.map((e) => e.id)).toEqual([old]);
   });
 });

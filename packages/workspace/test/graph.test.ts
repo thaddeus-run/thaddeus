@@ -452,9 +452,11 @@ describe('THA-36 workspace symbol graph', () => {
       )
     );
 
-    // A model whose last entry the journal no longer holds is built again
-    // from the base; a record stored under another sequence is a damaged
-    // record, never a read that goes on forever.
+    // The journal is append-only: when the entry a graph was built to has
+    // changed in the store, the graph says the record is damaged instead of
+    // building on it, and builds again from the base once it is repaired. A
+    // record stored under another sequence is a damaged record too, never a
+    // read that goes on forever.
     const key1 = journalKey('acme', 'web', workspace, 1);
     const first = (await s.backend.get(key1)) as Uint8Array;
     const fresh = await reopen({ analyzer });
@@ -465,10 +467,26 @@ describe('THA-36 workspace symbol graph', () => {
     const moved = decodeRecord(six) as JournalEntry;
     const { id: _id, ...body } = { ...moved, at: moved.at + 1 };
     await s.backend.put(sixth, encodeRecord({ ...body, id: entryId(body) }));
-    expect(
-      (await fresh.workspaces.graph(freshRead, workspace)).update
-    ).toMatchObject({ rebuilt: true });
+    await refused(
+      fresh.workspaces.graph(freshRead, workspace),
+      'invalid_record'
+    );
+    // The same rewrite in a process that folded the journal before it and
+    // builds its first graph after it.
+    const folded = await reopen({ analyzer });
+    const foldedRead = await reader(folded, alice);
     await s.backend.put(sixth, six);
+    await folded.workspaces.get(foldedRead, workspace);
+    await s.backend.put(sixth, encodeRecord({ ...body, id: entryId(body) }));
+    await refused(
+      folded.workspaces.graph(foldedRead, workspace),
+      'invalid_record'
+    );
+    await s.backend.put(sixth, six);
+    expect(await fresh.workspaces.graph(freshRead, workspace)).toMatchObject({
+      state: 'ready',
+      update: { rebuilt: true },
+    });
     await s.backend.put(
       key1,
       encodeRecord({ ...(decodeRecord(first) as JournalEntry), seq: 0 })

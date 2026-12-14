@@ -21,6 +21,7 @@ const fields = [
   'after',
   'position',
   'checkpointAfter',
+  'graph',
 ] as const;
 type Search = Partial<Record<(typeof fields)[number], string>>;
 
@@ -310,7 +311,11 @@ function Inspection({ data }: { data: WorkspaceInspection }): ReactNode {
   const { workspace: w, changes, lastSave, checkpoints, landing, file } = data;
   const search = Route.useSearch();
   const previous = search.from === 'previous';
-  const filePage = { workspace: w.id, checkpointAfter: search.checkpointAfter };
+  const filePage = {
+    workspace: w.id,
+    checkpointAfter: search.checkpointAfter,
+    graph: search.graph,
+  };
   const paths = previous ? (lastSave?.changes ?? []) : changes.changes;
   const next = changes.next;
   return (
@@ -406,12 +411,20 @@ function Inspection({ data }: { data: WorkspaceInspection }): ReactNode {
         <div className="flex flex-wrap items-center gap-3">
           <h2 className="font-semibold">File changes</h2>
           <nav className="seg" aria-label="Compare changes">
-            <Link to="." search={{ workspace: w.id }} {...open(!previous)}>
+            <Link
+              to="."
+              search={{ workspace: w.id, graph: search.graph }}
+              {...open(!previous)}
+            >
               {!previous && <SegHere id="compare" />}Since base
             </Link>
             <Link
               to="."
-              search={{ workspace: w.id, from: 'previous' }}
+              search={{
+                workspace: w.id,
+                from: 'previous',
+                graph: search.graph,
+              }}
               {...open(previous)}
             >
               {previous && <SegHere id="compare" />}Last save
@@ -465,14 +478,34 @@ function Inspection({ data }: { data: WorkspaceInspection }): ReactNode {
           </Link>
         )}
       </section>
-      {!noAnalyzer(data.graph) && <GraphPanel graph={data.graph} />}
+      {data.graph === null ? (
+        <section className="panel flex flex-wrap items-center gap-3 p-4">
+          <h2 className="font-semibold">Symbol graph</h2>
+          <Link
+            to="."
+            className="lnk"
+            search={{ ...search, graph: '1' }}
+            data-testid="show-graph"
+          >
+            Show symbol graph
+          </Link>
+          <span className="text-muted text-[13px]">
+            The first one loads the analyzer, which takes a few seconds.
+          </span>
+        </section>
+      ) : (
+        !noAnalyzer(data.graph) && <GraphPanel graph={data.graph} />
+      )}
       {file !== null && (
         <FileChange
           file={file}
           seq={w.seq}
           graph={
-            'at' in data.graph && !noAnalyzer(data.graph) ? data.graph : null
+            data.graph !== null && 'at' in data.graph && !noAnalyzer(data.graph)
+              ? data.graph
+              : null
           }
+          building={data.graph?.state === 'building'}
         />
       )}
     </>
@@ -481,7 +514,7 @@ function Inspection({ data }: { data: WorkspaceInspection }): ReactNode {
 
 // A hub built without the analyzer, as a deploy is: the page shows what it
 // showed before graphs existed.
-function noAnalyzer(graph: WorkspaceInspection['graph']): boolean {
+function noAnalyzer(graph: NonNullable<WorkspaceInspection['graph']>): boolean {
   return (
     'at' in graph && graph.state === 'unavailable' && graph.analyzer === null
   );
@@ -516,8 +549,22 @@ function saveName(seq: number): string {
 function GraphPanel({
   graph,
 }: {
-  graph: WorkspaceInspection['graph'];
+  graph: NonNullable<WorkspaceInspection['graph']>;
 }): ReactNode {
+  if (graph.state === 'building') {
+    return (
+      <section className="panel space-y-2 p-4" data-testid="graph">
+        <div className="flex flex-wrap items-center gap-3">
+          <h2 className="font-semibold">Symbol graph</h2>
+          <span className="tag">Building</span>
+        </div>
+        <p className="text-muted">
+          The service is analyzing this workspace. A later refresh shows the
+          graph.
+        </p>
+      </section>
+    );
+  }
   if (!('at' in graph)) {
     return (
       <section className="panel space-y-2 p-4" data-testid="graph">
@@ -741,10 +788,12 @@ function FileChange({
   file,
   seq,
   graph,
+  building,
 }: {
   file: WorkspaceFile;
   seq: number;
   graph: GraphResult | null;
+  building: boolean;
 }): ReactNode {
   const theme = useTheme();
   return (
@@ -788,7 +837,7 @@ function FileChange({
           )}
         {graph?.file?.path === file.path && <FileGraph file={graph.file} />}
         <p className="text-muted text-[13px]">
-          {graph === null
+          {graph === null && !building
             ? 'This workspace has no indexed symbol graph or recorded structured-edit intent.'
             : 'No structured-edit intent is recorded yet.'}
         </p>

@@ -1070,6 +1070,11 @@ function declarationsOf(
     }
   };
   statements(source.statements, [], true);
+  // A script shares the global scope with every other script, through
+  // whatever it declares: a `var` in a block, a JSDoc typedef, a function
+  // declared in a statement. `export as namespace` makes a module a global.
+  if (!isModule) global = true;
+  if (source.statements.some(ts.isNamespaceExportDeclaration)) global = true;
   return { drafts, global };
 }
 
@@ -1140,6 +1145,17 @@ function importsOf(
         specifier: node.argument.literal.text,
         kind: 'type',
         span: at(node.argument.literal),
+        typeOnly: true,
+      });
+    } else if (
+      ts.isJSDocImportTag(node) &&
+      ts.isStringLiteral(node.moduleSpecifier)
+    ) {
+      // `/** @import { A } from './a' */` in JavaScript.
+      out.push({
+        specifier: node.moduleSpecifier.text,
+        kind: 'type',
+        span: at(node.moduleSpecifier),
         typeOnly: true,
       });
     } else if (
@@ -1339,7 +1355,8 @@ function calleeName(node: ts.Node): ts.Node | null {
   if (ts.isPropertyAccessExpression(expression)) return expression.name;
   if (
     ts.isElementAccessExpression(expression) &&
-    ts.isStringLiteralLike(expression.argumentExpression)
+    (ts.isStringLiteralLike(expression.argumentExpression) ||
+      ts.isNumericLiteral(expression.argumentExpression))
   ) {
     return expression.argumentExpression;
   }
@@ -1623,26 +1640,57 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
       });
     }
     if (
-      ts.isStringLiteralLike(node) &&
+      (ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) &&
       ts.isElementAccessExpression(node.parent) &&
       node.parent.argumentExpression === node
     ) {
       const symbol = checker.getSymbolAtLocation(node);
+      // `list[0]` on a typed array reads an index signature, not a member;
+      // only an untyped receiver leaves a numeric key unresolved.
+      const untyped =
+        ts.isStringLiteralLike(node) ||
+        (checker.getTypeAtLocation(node.parent.expression).flags &
+          (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !==
+          0;
       if (symbol === undefined) {
-        byName.push({
-          ...nodeSpan(node),
-          reason: 'unresolved-member',
-          name: node.text,
-        });
+        if (untyped) {
+          byName.push({
+            ...nodeSpan(node),
+            reason: 'unresolved-member',
+            name: node.text,
+          });
+        }
       } else {
         reference(node, symbol, 'use');
       }
     }
     // `const { open } = box` names the property `open` of the box's type.
-    if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent)) {
+    if (
+      ts.isBindingElement(node) &&
+      ts.isObjectBindingPattern(node.parent) &&
+      node.dotDotDotToken === undefined
+    ) {
       const key = node.propertyName ?? node.name;
       const name = nameText(key);
-      if (name !== null && !ts.isComputedPropertyName(key)) {
+      if (ts.isComputedPropertyName(key)) {
+        // `const { [k]: v } = box` may take any member of the box's type.
+        const type = checker.getTypeAtLocation(node.parent);
+        ambiguities.push({
+          ...nodeSpan(key),
+          reason: 'computed-access',
+          name: null,
+          candidates:
+            (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0
+              ? []
+              : [
+                  ...new Set(
+                    type
+                      .getProperties()
+                      .flatMap((p) => groupsOf(p, checker, groupFor))
+                  ),
+                ].sort(),
+        });
+      } else if (name !== null) {
         const property = checker
           .getTypeAtLocation(node.parent)
           .getProperty(name);

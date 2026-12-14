@@ -24,6 +24,7 @@ import {
   type IdentityMap,
   type IdentityPosition,
   nextIdentity,
+  relocations,
   type SymbolShape,
 } from './identity';
 
@@ -200,6 +201,12 @@ export class SemanticModel {
   // model's bounds; null otherwise.
   #bounds: string | null = null;
   #applying = false;
+  // Paths whose text was dropped while the workspace was over the bounds,
+  // read again once it is back within them.
+  #unloaded = new Set<string>();
+  // For each group key held for a file that does not analyze, the locators
+  // elsewhere that were in that group when the file last analyzed (rule 7).
+  #heldWith = new Map<string, ReadonlySet<string>>();
 
   private constructor(
     options: ModelOptions,
@@ -269,7 +276,7 @@ export class SemanticModel {
     const frozen = freeze(new Map(), structure);
     const { map, change } = nextIdentity(
       EMPTY_IDENTITY,
-      shapesOf(structure, frozen),
+      shapesOf(structure, frozen, new Map()),
       [],
       { seq: 0, entry: base.head }
     );
@@ -395,27 +402,38 @@ export class SemanticModel {
       if (!(error instanceof ModelLimitError)) throw error;
       bounds = error.message;
     }
+    const unloaded = new Set<string>();
+    if (bounds === null) {
+      // Back within the bounds: read again what was dropped meanwhile.
+      const again = [...this.#unloaded].filter((path) => {
+        const input = sources.get(path);
+        return input !== undefined && input.text === null;
+      });
+      const reread = await pooled(again, (path) =>
+        loadSource(
+          load,
+          this.#limits,
+          path,
+          (sources.get(path) as SourceInput).contentId
+        )
+      );
+      for (const input of reread) {
+        sources.set(input.path, input);
+        changed.add(input.path);
+      }
+    }
     if (rules !== this.#rules) {
       // Which files are generated or excluded may have changed anywhere.
       for (const path of sources.keys()) changed.add(path);
     }
-    // A declared file move carries the symbols of a file that does not
-    // analyze, too.
-    const frozenBefore = new Map(this.#frozen);
-    for (const change of entry.declared ?? []) {
-      if (change.kind !== 'move') continue;
-      const held = frozenBefore.get(change.from);
-      if (held === undefined) continue;
-      frozenBefore.delete(change.from);
-      frozenBefore.set(
-        change.to,
-        held.map((d) => ({
-          ...d,
-          locator: { ...d.locator, path: change.to },
-          symbol: movedKey(d.symbol, change.from, change.to),
-        }))
-      );
-    }
+    // Declared renames and moves apply to the declarations held for files
+    // that do not analyze too, group keys included.
+    const declared = entry.declared ?? [];
+    const frozenBefore = relocate(
+      this.#frozen,
+      relocations(this.#identity, declared),
+      declared
+    );
     const structure =
       bounds === null
         ? analyzer.analyze({
@@ -427,11 +445,29 @@ export class SemanticModel {
             changed,
           })
         : unanalyzed(analyzer.version, sources, rules);
+    if (bounds !== null) {
+      // Nothing is analyzed while over the bounds, so no text is kept.
+      for (const [path, input] of sources) {
+        if (input.text === null) continue;
+        sources.set(path, { ...input, text: null });
+        unloaded.add(path);
+      }
+      for (const path of this.#unloaded) {
+        if (sources.has(path)) unloaded.add(path);
+      }
+    }
     const frozen = freeze(frozenBefore, structure);
+    const heldWith = held(
+      this.#heldWith,
+      this.#structure,
+      structure,
+      frozenBefore,
+      frozen
+    );
     const { map, change } = nextIdentity(
       this.#identity,
-      shapesOf(structure, frozen, frozenBefore),
-      entry.declared ?? [],
+      shapesOf(structure, frozen, heldWith),
+      declared,
       { seq: entry.seq, entry: entry.id }
     );
     this.#files = files;
@@ -442,6 +478,8 @@ export class SemanticModel {
     this.#identity = map;
     this.#work = structure.work;
     this.#bounds = bounds;
+    this.#unloaded = unloaded;
+    this.#heldWith = heldWith;
     this.#usage = null;
     this.#history.push(change);
     const keep = Math.max(1, this.#options.history ?? 32);
@@ -642,12 +680,12 @@ function freeze(
 // The merged symbols identity works on: analyzed files' declarations, and
 // the held declarations of files that do not analyze, marked unverified. A
 // symbol merged across files stays one while one of its files does not
-// analyze: the held declarations join the declarations elsewhere that were
-// in their group when that file last analyzed (rule 7).
+// analyze: held declarations join the declarations elsewhere that were in
+// their group when that file last analyzed (`heldWith`, rule 7).
 function shapesOf(
   structure: Structure,
   frozen: ReadonlyMap<string, readonly Declaration[]>,
-  before: ReadonlyMap<string, readonly Declaration[]> = new Map()
+  heldWith: ReadonlyMap<string, ReadonlySet<string>>
 ): SymbolShape[] {
   const parent = new Map<string, string>();
   const find = (key: string): string => {
@@ -663,29 +701,27 @@ function shapesOf(
     const y = find(b);
     if (x !== y) parent.set(x < y ? y : x, x < y ? x : y);
   };
+  const partners = new Map<string, string[]>();
+  for (const [group, locators] of heldWith) {
+    for (const l of locators) {
+      const list = partners.get(l) ?? [];
+      list.push(group);
+      partners.set(l, list);
+    }
+  }
   const members: { d: Declaration; unverified: boolean }[] = [];
-  const held = new Set<string>();
   for (const file of structure.files.values()) {
     if (file.status === 'analyzed') {
-      for (const d of file.declarations) members.push({ d, unverified: false });
+      for (const d of file.declarations) {
+        members.push({ d, unverified: false });
+        for (const group of partners.get(locatorKey(d.locator)) ?? []) {
+          union(group, d.symbol);
+        }
+      }
     } else if (file.status === 'unanalyzed') {
       for (const d of frozen.get(file.path) ?? []) {
         members.push({ d, unverified: true });
-        held.add(d.symbol);
       }
-    }
-  }
-  if (held.size > 0) {
-    const previousGroup = new Map<string, string>();
-    for (const declarations of before.values()) {
-      for (const d of declarations) {
-        previousGroup.set(locatorKey(d.locator), d.symbol);
-      }
-    }
-    for (const { d, unverified } of members) {
-      if (unverified) continue;
-      const was = previousGroup.get(locatorKey(d.locator));
-      if (was !== undefined && held.has(was)) union(was, d.symbol);
     }
   }
   const groups = new Map<
@@ -711,6 +747,79 @@ function shapesOf(
       ambiguous: g.ambiguous,
       unverified: g.unverified,
     }));
+}
+
+// The groups held for files that do not analyze now, each with the
+// locators elsewhere that shared it when the file last analyzed. A file
+// that just stopped analyzing takes them from the last analyzed
+// declarations; one that was held already keeps what it had.
+function held(
+  before: ReadonlyMap<string, ReadonlySet<string>>,
+  previous: Structure,
+  structure: Structure,
+  last: ReadonlyMap<string, readonly Declaration[]>,
+  frozen: ReadonlyMap<string, readonly Declaration[]>
+): Map<string, ReadonlySet<string>> {
+  const out = new Map<string, ReadonlySet<string>>();
+  for (const file of structure.files.values()) {
+    if (file.status !== 'unanalyzed') continue;
+    const declarations = frozen.get(file.path) ?? [];
+    const wasHeld = previous.files.get(file.path)?.status === 'unanalyzed';
+    for (const d of declarations) {
+      if (out.has(d.symbol)) continue;
+      const kept = wasHeld ? before.get(d.symbol) : undefined;
+      if (kept !== undefined) {
+        out.set(d.symbol, kept);
+        continue;
+      }
+      const with_ = new Set<string>();
+      for (const [path, others] of last) {
+        if (path === file.path) continue;
+        for (const o of others) {
+          if (o.symbol === d.symbol) with_.add(locatorKey(o.locator));
+        }
+      }
+      out.set(d.symbol, with_);
+    }
+  }
+  return out;
+}
+
+// Held declarations after an entry's declared renames and moves: each
+// locator and group key the changes moved, and each file a move moved.
+function relocate(
+  frozen: ReadonlyMap<string, readonly Declaration[]>,
+  moved: ReadonlyMap<string, Locator>,
+  declared: readonly DeclaredChange[]
+): Map<string, readonly Declaration[]> {
+  const fileMoves = declared.filter(
+    (c): c is Extract<DeclaredChange, { kind: 'move' }> => c.kind === 'move'
+  );
+  const movePath = (path: string): string => {
+    let at = path;
+    for (const m of fileMoves) if (at === m.from) at = m.to;
+    return at;
+  };
+  const moveKey = (key: string): string => {
+    const to = moved.get(key);
+    if (to !== undefined) return locatorKey(to);
+    let at = key;
+    for (const m of fileMoves) at = movedKey(at, m.from, m.to);
+    return at;
+  };
+  const out = new Map<string, Declaration[]>();
+  for (const declarations of frozen.values()) {
+    for (const d of declarations) {
+      const locator = moved.get(locatorKey(d.locator)) ?? {
+        ...d.locator,
+        path: movePath(d.locator.path),
+      };
+      const list = out.get(locator.path) ?? [];
+      list.push({ ...d, locator, symbol: moveKey(d.symbol) });
+      out.set(locator.path, list);
+    }
+  }
+  return out;
 }
 
 // A structure in which no file is analyzed: the workspace is over the

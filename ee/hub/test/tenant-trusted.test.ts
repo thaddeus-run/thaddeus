@@ -183,6 +183,27 @@ async function withSql<T>(fn: (db: postgres.Sql) => Promise<T>): Promise<T> {
   }
 }
 
+// The inspection at `url` once its symbol graph is built: the inspector
+// answers `building` while a tenant object builds it, and a reader
+// refreshes, as the page does.
+async function graphOf(
+  jar: CookieJar,
+  url: string
+): Promise<{ graph: GraphResult }> {
+  for (let i = 0; i < 120; i += 1) {
+    const body = await (
+      await jar.fetch(url)
+    ).json<{
+      graph: GraphResult | { state: 'building' };
+    }>();
+    if (body.graph.state !== 'building') {
+      return body as { graph: GraphResult };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  throw new Error('the symbol graph was still building after a minute');
+}
+
 async function agent(
   machine: Identity,
   scopes: ('read' | 'edit' | 'integrate')[] = ['read', 'edit']
@@ -1313,10 +1334,8 @@ describe('remote workspaces through signed hub routes', () => {
       [{ did: aliceWeb, scopes: ['read'], paths: ['**'] }],
       0
     );
-    graphUrl = `${api}?workspace=${ws.id}&path=src/use.ts`;
-    const ready = await (
-      await alice.fetch(graphUrl)
-    ).json<{ graph: GraphResult }>();
+    graphUrl = `${api}?workspace=${ws.id}&path=src/use.ts&graph=1`;
+    const ready = await graphOf(alice, graphUrl);
     expect(ready.graph).toMatchObject({
       state: 'ready',
       head: { seq: 1, entry: saved.entry },
@@ -1351,9 +1370,7 @@ describe('remote workspaces through signed hub routes', () => {
       ],
       { expect: { seq: 1 } }
     );
-    const half = await (
-      await alice.fetch(graphUrl)
-    ).json<{ graph: GraphResult }>();
+    const half = await graphOf(alice, graphUrl);
     expect(half.graph).toMatchObject({
       state: 'ready',
       at: { seq: 2 },
@@ -1387,7 +1404,7 @@ describe('remote workspaces through signed hub routes', () => {
       1
     );
     const narrow = await (
-      await bob.fetch(`${api}?workspace=${ws.id}`)
+      await bob.fetch(`${api}?workspace=${ws.id}&graph=1`)
     ).json<{ graph: unknown }>();
     expect(narrow.graph).toEqual({ state: 'partial', hidden: 1 });
   });
@@ -1665,9 +1682,7 @@ describe('durability across eviction and dev restart', () => {
 
     // THA-36: the restarted tenant object rebuilds the graph from the
     // journal and gives every symbol the id it had.
-    const rebuilt = await (
-      await alice.fetch(graphUrl)
-    ).json<{ graph: GraphResult }>();
+    const rebuilt = await graphOf(alice, graphUrl);
     expect(rebuilt.graph).toMatchObject({
       state: 'ready',
       at: { seq: 2 },

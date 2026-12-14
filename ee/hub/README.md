@@ -346,18 +346,23 @@ content IDs and a patch for UTF-8 text up to 512 KiB combined. For Rust it
 computes a heuristic function outline from those same versions. Names can
 collide and renames change the projected ID.
 
-On local stages the inspector also shows the workspace's symbol graph for
-TypeScript and JavaScript (THA-36): which save it describes against the newest
-save, the analyzer version, which files did not analyze and why, generated and
-excluded files, ambiguous code, what the last refresh analyzed, recent identity
-changes, and the selected file's symbols with their stable ids. The tenant
-object builds it from the journal, so its ids survive a restart and are the same
-for every reader. Only a web key that may read every file of the workspace sees
-it; a narrower share sees how many files it leaves out. A graph reads at most
-200 supported files and 1 MiB, analyzed against TypeScript's ES5 library so it
-fits in one tenant object's memory. `moonx hub:deploy` builds without the
-analyzer (`__HUB_ANALYZER__` in `vite.config.ts`), so a deployed hub shows no
-graph. No structured-edit intent is recorded yet (THA-145).
+On local stages, **Show symbol graph** adds the workspace's symbol graph for
+TypeScript and JavaScript (THA-36) to the inspector: which save it describes
+against the newest save, the analyzer version, which files did not analyze and
+why, generated and excluded files, ambiguous code, what the last refresh
+analyzed, recent identity changes, and the selected file's symbols with their
+stable ids. It is off until asked for, as `graph=1` on the page and its API
+request, because the first graph a tenant object builds loads the compiler,
+which holds the object for a few seconds; the panel says Building until a
+refresh shows it. The tenant object builds the graph from the journal, so its
+ids survive a restart and are the same for every reader. Only a web key that may
+read every file of the workspace sees it; a narrower share sees how many files
+it leaves out. A graph analyzes at most 200 supported files and 1 MiB, against
+TypeScript's ES5 library so it fits in one tenant object's memory. Past that it
+analyzes nothing, keeps no file text and holds every id until the workspace is
+back within the bound. `moonx hub:deploy` builds without the analyzer
+(`__HUB_ANALYZER__` in `vite.config.ts`), so a deployed hub shows no graph. No
+structured-edit intent is recorded yet (THA-145).
 
 The original admin endpoint, `GET /api/workspaces/:org/:repo`, answers an
 organization's admins every workspace of a repository as JSON: its id and name,
