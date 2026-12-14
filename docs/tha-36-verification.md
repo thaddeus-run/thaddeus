@@ -43,39 +43,46 @@ backend. It checks:
   answers `unavailable`. With one entry per call the graph goes `behind 1`,
   `behind 2`, `ready 3`. An analyzer that throws leaves the graph `failed` at
   the entry before, and it goes on once the analyzer works. Past the bounds
-  after the base, the graph is `unavailable` at the head with every id held.
+  after the base, the graph is `unavailable` at the head, and every symbol of
+  the workspace's four TypeScript files keeps its id.
 - A journal record changed in the store after a graph was built to it, or after
-  the process folded the journal, is `invalid_record`, and the graph builds
-  again from the base once the record is repaired. A record stored under another
-  sequence, and bytes that decode to no record, are `invalid_record` instead of
-  an endless read or the end of the journal.
+  the process folded the journal, is `invalid_record`. That process then refuses
+  the workspace, a graph read and a write alike, also once the record is
+  repaired; a restarted process answers `ready` at the head.
 - Entry 2 rewritten with an id that matches its new body folds in a new process,
   and the damage shows at entry 3 as `invalid_record`. That process keeps
-  answering `invalid_record` after the original is back, since it cannot tell
-  which history is genuine; a restarted process answers `ready` at entry 4 with
-  every id the same.
+  answering `invalid_record` after the original is back; a restarted process
+  answers `ready` at entry 4 with every id the same.
+- A record stored under another sequence, bytes that decode to no record, and a
+  record whose change names a path outside the workspace (with an id that
+  matches its body) are `invalid_record` instead of an endless read, the end of
+  the journal or a folded path; after the last, the same process reads the
+  journal once the original is back.
+- A graph call held mid-read while its workspace's state was evicted, entry 2
+  written and the graph advanced by another call answers `ready` at entry 2
+  without a rebuild.
 
 I also ran the reviewers' service probes, which swap one record while the
 service reads it.
 
-- Swapped only while the graph replays (`actor: null` or `unchanged: {}`, a
-  different correctly hashed entry between fold and replay, bytes that stop
-  decoding): `invalid_record` while the store held the swapped record, then
-  `behind` and `ready` on the original once it was back.
-- Swapped before a new process folded it (a wrong `before`, a rewritten actor, a
-  record that changes one file twice): with a later entry after it,
-  `invalid_record` throughout, also after the original was back, in that
-  process. As the only entry, the rewritten actor was not detectable: the graph
-  answered `ready` on it, and `invalid_record` once the original was back.
-- Two adjacent entries swapped for another consistent history after the fold:
-  one `behind` answer on the other history, then `invalid_record`, as the design
-  note says.
+- The fold rejects what does not fit before applying any of it: a wrong
+  `before`, a file changed twice, a numeric or missing path, a path outside the
+  workspace, a numeric content id, bytes of `{}` or an envelope with no record.
+  Each was `invalid_record` while the store held it, and the same process read
+  on once the original was back.
+- A record changed after the graph or the fold read it (a different correctly
+  hashed entry, `actor: null` or `unchanged: {}` during replay, a rehashed
+  head): `invalid_record`, then every call refused in that process, after an
+  eviction of its state and once the original was back too.
+- With a write paused after it folded a swapped entry 2 and the graph then
+  seeing the change, the write was refused when it resumed.
+- A rewritten actor in the only entry was not detectable: the graph answered
+  `ready` on it until the original came back, as the design note says.
+- With five entries swapped for another consistent history and one entry per
+  call, the graph answered `behind` on the other history up to entry 4 and was
+  refused at the head, as the design note says.
 - A backend that threw `TypeError` or `SyntaxError` reached the caller as that
-  error; bytes of `{}` or an envelope with no record were `invalid_record`.
-- With a write paused after it folded a swapped entry 2, graph reads answered
-  `invalid_record` while the original was back, and the write then committed
-  entry 3 after the swapped record. That write path is the journal fold on
-  `main`; the design note lists it.
+  error.
 
 The full workspace suite passed 63 tests and the graph suite 14. The `mcp` (20),
 `migrate` (35), `query` (4) and `watch` (6) suites passed.
@@ -108,7 +115,8 @@ headless Chromium.
 - Without `graph=1` the inspector shows **Show symbol graph** and nothing else
   new.
 - With it, at save 3: `Current`, `Describes save #3`, analyzer
-  `typescript@5.9.2+thaddeus.1+lib.615527a6b439`, 18 of 19 files analyzed,
+  `typescript@5.9.2+thaddeus.1+lib.615527a6b439` (before the library root joined
+  the digest; it is `…lib.42711ebc99c8` now), 18 of 19 files analyzed,
   `src/demo/gen.ts` generated, `src/demo/fixtures/broken.ts` excluded by
   `.gitattributes`, the hand rename as `new src/demo/auth.ts#rotate` and
   `ended src/demo/auth.ts#refresh (removed)`, and a first refresh of 985 ms.
@@ -137,7 +145,7 @@ server bundle was 61 MB, against 82 MB for a local build.
 ## Review
 
 Codex `gpt-6.3-astra` at high reasoning effort reviewed the change. Two attempts
-stopped on its provider's cybersecurity filter before reviewing. Four rounds
+stopped on its provider's cybersecurity filter before reviewing. Five rounds
 completed. The first found a blocker (ids that depended on the parse cache) and
 ten other confirmed problems; the second found two blockers (a held merged id
 lost after another save, calls left stale through global declarations) and six
@@ -170,15 +178,32 @@ were displaced locators paired by index, nested destructuring, `var` in `for`
 heads, a generated flag kept after a rules change over the bounds, and the
 design note promising a 2-second bound.
 
-The fourth round's held key, stale calls, births, library root and CommonJS
-fixes, and its minor ones, have tests that failed on the previous commit. The
-fail-closed service is checked by the service test as a restart, and the
-decoding by the reviewer's probes and one service test line. Three things are
-not changed, and the design note says so: a `behind` answer can show another
-history for one call before the graph refuses it; a write that folded a record
-the store later replaces chains to it, which is the journal fold on `main`; and
-a rewritten head entry whose id matches its body cannot be told from the
-original until another entry follows.
+The fourth round's held key, births, library root and CommonJS fixes have tests
+that failed on the commit before them. Its stale-call and minor fixes were first
+checked by the reviewer's probes; the fifth round showed those were not in the
+suite, and tests for them were added then. The decoding is checked by the
+reviewer's probes and two service test lines. A rewritten head entry whose id
+matches its body still cannot be told from the original until another entry
+follows, and the design note says so.
+
+The fifth round found that failing closed relied on the folded state staying
+cached: an eviction let the replacement history through, and a write after the
+refusal appended to it. The process now refuses the workspace for its lifetime
+once the graph sees its journal change, writes in flight included. The round
+also found a regression of the fourth round's CommonJS fix (a script that only
+reads `module.exports` counted as a module, leaving its callers stale), JSX
+pragmas on one line read differently from the compiler, ids handed back by a
+later move or a container rename, a held partner taking an export moved onto its
+old file, births that lost their place in swaps, replaced containers and
+repeated names, a numeric path that reached the file walker, and members of a
+CommonJS class export left undeclared. Each is fixed, with a test that failed on
+the previous commit or a reviewer probe that now passes. Its minor points
+(`.gitattributes` patterns that still differed from Git, now a port of Git's
+`wildmatch` that agreed with `git check-attr` on 31 paths; generated flags of
+excluded files over the bounds; the import-ambiguity wording) are fixed too. Two
+points are documented instead of changed: answers while `behind` can come from
+another consistent history until the graph reaches the head, and the byte bound
+counts only files the model reads.
 
 Review bots on the pull request found more in the same code, which this change
 also fixes with tests: `.gitattributes` patterns matched directories

@@ -895,8 +895,11 @@ function unanalyzed(
       status: rules.excluded(path) ? 'excluded' : 'unanalyzed',
       reason: rules.excluded(path) ? null : 'bounds',
       // The rules as they are now, and the marker the file's text carried
-      // when it was last read.
-      generated: rules.generated(path) || markers.get(path) === true,
+      // when it was last read; an excluded file is never read for one, as
+      // the analyzer reads it.
+      generated:
+        rules.generated(path) ||
+        (!rules.excluded(path) && markers.get(path) === true),
       diagnostics: [],
       declarations: [],
       references: [],

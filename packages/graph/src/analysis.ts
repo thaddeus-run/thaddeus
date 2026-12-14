@@ -269,8 +269,9 @@ export function repositoryRules(text: string | null): RepositoryRules {
     const parsed = splitPattern(line);
     if (parsed === null) continue;
     const { pattern, attributes } = parsed;
-    // `[attr]name …` defines a macro, not a pattern.
-    if (pattern.startsWith('[attr]')) continue;
+    // `[attr]name …` defines a macro, not a pattern, and Git ignores
+    // negative patterns in attributes files.
+    if (pattern.startsWith('[attr]') || pattern.startsWith('!')) continue;
     let generated: AttributeState;
     let analyze: AttributeState;
     for (const attribute of attributes) {
@@ -314,15 +315,27 @@ function attributeValue(attribute: string, name: string): AttributeState {
 
 // A line's pattern and its attributes. A pattern may be quoted C-style, as
 // Git writes paths with spaces or bytes outside ASCII: `"my file.ts" attr`.
+// A quote Git cannot read is part of an unquoted pattern, as in Git.
 function splitPattern(
   line: string
 ): { pattern: string; attributes: string[] } | null {
-  if (!line.startsWith('"')) {
-    const [pattern, ...attributes] = line.split(/\s+/);
-    return pattern === undefined ? null : { pattern, attributes };
+  if (line.startsWith('"')) {
+    const quoted = unquote(line);
+    if (quoted !== null) {
+      const rest = line.slice(quoted.end).trim();
+      return {
+        pattern: quoted.text,
+        attributes: rest === '' ? [] : rest.split(/\s+/),
+      };
+    }
   }
-  const bytes: number[] = [];
-  const encoder = new TextEncoder();
+  const [pattern, ...attributes] = line.split(/\s+/);
+  return pattern === undefined ? null : { pattern, attributes };
+}
+
+// Git's C-style unquoting of a string that opens with `"`: the text and
+// where the closing quote ends, or null when Git would not accept it.
+function unquote(line: string): { text: string; end: number } | null {
   const escapes: Record<string, number> = {
     a: 7,
     b: 8,
@@ -331,99 +344,242 @@ function splitPattern(
     r: 13,
     t: 9,
     v: 11,
+    '\\': 92,
+    '"': 34,
   };
+  const encoder = new TextEncoder();
+  const bytes: number[] = [];
   let i = 1;
-  for (; i < line.length; i += 1) {
-    const c = line[i];
-    if (c === '"') break;
+  while (i < line.length) {
+    const point = line.codePointAt(i) as number;
+    const c = String.fromCodePoint(point);
+    if (c === '"') {
+      const text = new TextDecoder().decode(new Uint8Array(bytes));
+      return { text, end: i + 1 };
+    }
     if (c !== '\\') {
       bytes.push(...encoder.encode(c));
+      i += c.length;
       continue;
     }
-    i += 1;
-    const next = line[i];
+    const next = line[i + 1];
     if (next === undefined) return null;
-    const octal = /^[0-7]{3}/.exec(line.slice(i));
+    const octal = /^[0-3][0-7]{2}/.exec(line.slice(i + 1));
     if (octal !== null) {
-      bytes.push(Number.parseInt(octal[0], 8) & 0xff);
+      bytes.push(Number.parseInt(octal[0], 8));
+      i += 4;
+    } else if (next in escapes) {
+      bytes.push(escapes[next]);
       i += 2;
     } else {
-      bytes.push(escapes[next] ?? next.charCodeAt(0));
+      return null;
     }
   }
-  // An unterminated quote is no pattern, as in Git.
-  if (line[i] !== '"') return null;
-  const pattern = new TextDecoder().decode(new Uint8Array(bytes));
-  const rest = line.slice(i + 1).trim();
-  return { pattern, attributes: rest === '' ? [] : rest.split(/\s+/) };
+  return null;
 }
 
-// A gitattributes pattern, matched as Git matches it against a file path:
-// one without a slash matches a file name at any depth, one with a slash is
-// anchored at the root. `*`, `?` and `[a-z]` stay within a segment, `**`
-// crosses them, and `\` escapes the next character. A pattern names paths,
-// not what is below them: `dir/**` covers a directory's files, while `dir`
-// matches only a file named `dir`, and `dir/` matches no file at all.
+// A gitattributes pattern, matched as Git matches it against a file path.
+// One with a slash other than a trailing one matches the whole path, from
+// the root; one without matches the file name. One that ends with a slash
+// names directories only, and attributes never reach the files below a
+// directory, so it matches no file: `dir/**` covers a directory's files.
 function attributePattern(pattern: string): (path: string) => boolean {
   if (pattern.endsWith('/')) return () => false;
-  let body = pattern;
-  const anchored = body.includes('/');
-  if (body.startsWith('/')) body = body.slice(1);
-  const literal = (c: string): string =>
-    c.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&');
-  let source = '';
-  for (let i = 0; i < body.length; i += 1) {
-    const c = body[i];
-    if (c === '\\' && i + 1 < body.length) {
-      i += 1;
-      source += literal(body[i]);
-    } else if (c === '*' && body[i + 1] === '*') {
-      i += 1;
-      if (body[i + 1] === '/') {
-        i += 1;
-        source += '(?:.*/)?';
-      } else {
-        source += '.*';
-      }
-    } else if (c === '*') {
-      source += '[^/]*';
-    } else if (c === '?') {
-      source += '[^/]';
-    } else if (c === '[') {
-      const end = classEnd(body, i);
-      if (end === -1) {
-        source += literal(c);
-        continue;
-      }
-      let inner = body.slice(i + 1, end);
-      const negated = inner.startsWith('!') || inner.startsWith('^');
-      if (negated) inner = inner.slice(1);
-      const members = inner.replace(/[\\\]^]/g, '\\$&');
-      source += negated ? `[^/${members}]` : `[${members}]`;
-      i = end;
-    } else {
-      source += literal(c);
-    }
-  }
-  // A pattern no regular expression can hold, such as the range `[z-a]`,
-  // matches nothing, as Git matches nothing with it.
-  let regex: RegExp;
-  try {
-    regex = new RegExp(anchored ? `^${source}$` : `^(?:.*/)?${source}$`);
-  } catch {
-    return () => false;
-  }
-  return (path) => regex.test(path);
+  const encoder = new TextEncoder();
+  const whole = pattern.includes('/');
+  const glob = encoder.encode(
+    whole && pattern.startsWith('/') ? pattern.slice(1) : pattern
+  );
+  return (path) => {
+    const text = whole ? path : path.slice(path.lastIndexOf('/') + 1);
+    return wildmatch(glob, 0, encoder.encode(text), 0, whole) === MATCH;
+  };
 }
 
-// Where the bracket expression opened at `start` closes, or -1. A `]` right
-// after `[`, `[!` or `[^` is a member, not the end.
-function classEnd(body: string, start: number): number {
-  let i = start + 1;
-  if (body[i] === '!' || body[i] === '^') i += 1;
-  if (body[i] === ']') i += 1;
-  const end = body.indexOf(']', i);
-  return end;
+const MATCH = 0;
+const NO_MATCH = 1;
+const ABORT_ALL = -1;
+const ABORT_TO_STARSTAR = -2;
+const SLASH = 0x2f;
+const STAR = 0x2a;
+const BACKSLASH = 0x5c;
+
+// The character classes `[[:name:]]` names, over ASCII bytes.
+const CLASSES: Record<string, (c: number) => boolean> = {
+  alnum: (c) => isAlpha(c) || isDigit(c),
+  alpha: (c) => isAlpha(c),
+  blank: (c) => c === 0x20 || c === 0x09,
+  cntrl: (c) => c < 0x20 || c === 0x7f,
+  digit: (c) => isDigit(c),
+  graph: (c) => c > 0x20 && c < 0x7f,
+  lower: (c) => c >= 0x61 && c <= 0x7a,
+  print: (c) => c >= 0x20 && c < 0x7f,
+  punct: (c) => c > 0x20 && c < 0x7f && !isAlpha(c) && !isDigit(c),
+  space: (c) => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d,
+  upper: (c) => c >= 0x41 && c <= 0x5a,
+  xdigit: (c) =>
+    isDigit(c) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66),
+};
+function isAlpha(c: number): boolean {
+  return (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a);
+}
+function isDigit(c: number): boolean {
+  return c >= 0x30 && c <= 0x39;
+}
+
+// A port of Git's wildmatch (wildmatch.c) over bytes, without case
+// folding. `pathname` is WM_PATHNAME: `*` and `?` stop at slashes, and `**`
+// crosses them only as a whole path segment; elsewhere `**` is `*`.
+function wildmatch(
+  p: Uint8Array,
+  pi: number,
+  text: Uint8Array,
+  ti: number,
+  pathname: boolean
+): number {
+  for (; pi < p.length; ti += 1, pi += 1) {
+    let pc = p[pi];
+    const tc = ti < text.length ? text[ti] : -1;
+    if (tc === -1 && pc !== STAR) return ABORT_ALL;
+    if (pc === BACKSLASH) {
+      pi += 1;
+      pc = pi < p.length ? p[pi] : -1;
+      if (tc !== pc) return NO_MATCH;
+      continue;
+    }
+    if (pc === 0x3f) {
+      if (pathname && tc === SLASH) return NO_MATCH;
+      continue;
+    }
+    if (pc === STAR) {
+      let matchSlash: boolean;
+      pi += 1;
+      if (p[pi] === STAR) {
+        const before = pi - 2;
+        while (p[pi + 1] === STAR) pi += 1;
+        pi += 1;
+        if (
+          (before < 0 || p[before] === SLASH) &&
+          (pi >= p.length ||
+            p[pi] === SLASH ||
+            (p[pi] === BACKSLASH && p[pi + 1] === SLASH))
+        ) {
+          if (
+            p[pi] === SLASH &&
+            wildmatch(p, pi + 1, text, ti, pathname) === MATCH
+          ) {
+            return MATCH;
+          }
+          matchSlash = true;
+        } else {
+          matchSlash = !pathname;
+        }
+      } else {
+        matchSlash = !pathname;
+      }
+      if (pi >= p.length) {
+        if (!matchSlash && text.indexOf(SLASH, ti) !== -1) return NO_MATCH;
+        return MATCH;
+      }
+      if (!matchSlash && p[pi] === SLASH) {
+        const slash = text.indexOf(SLASH, ti);
+        if (slash === -1) return NO_MATCH;
+        ti = slash;
+        continue;
+      }
+      for (;;) {
+        if (ti >= text.length) break;
+        const next = p[pi];
+        if (
+          next !== STAR &&
+          next !== 0x3f &&
+          next !== 0x5b &&
+          next !== BACKSLASH
+        ) {
+          while (
+            ti < text.length &&
+            (matchSlash || text[ti] !== SLASH) &&
+            text[ti] !== next
+          ) {
+            ti += 1;
+          }
+          if (ti >= text.length || text[ti] !== next) {
+            return matchSlash ? ABORT_ALL : ABORT_TO_STARSTAR;
+          }
+        }
+        const matched = wildmatch(p, pi, text, ti, pathname);
+        if (matched !== NO_MATCH) {
+          if (!matchSlash || matched !== ABORT_TO_STARSTAR) return matched;
+        } else if (!matchSlash && text[ti] === SLASH) {
+          return ABORT_TO_STARSTAR;
+        }
+        ti += 1;
+      }
+      return ABORT_ALL;
+    }
+    if (pc === 0x5b) {
+      pi += 1;
+      pc = pi < p.length ? p[pi] : -1;
+      const negated = pc === 0x21 || pc === 0x5e;
+      if (negated) {
+        pi += 1;
+        pc = pi < p.length ? p[pi] : -1;
+      }
+      let previous = -1;
+      let matched = false;
+      do {
+        if (pc === -1) return ABORT_ALL;
+        if (pc === BACKSLASH) {
+          pi += 1;
+          pc = pi < p.length ? p[pi] : -1;
+          if (pc === -1) return ABORT_ALL;
+          if (tc === pc) matched = true;
+        } else if (
+          pc === 0x2d &&
+          previous > 0 &&
+          pi + 1 < p.length &&
+          p[pi + 1] !== 0x5d
+        ) {
+          pi += 1;
+          pc = p[pi];
+          if (pc === BACKSLASH) {
+            pi += 1;
+            pc = pi < p.length ? p[pi] : -1;
+            if (pc === -1) return ABORT_ALL;
+          }
+          if (tc <= pc && tc >= previous) matched = true;
+          pc = 0;
+        } else if (pc === 0x5b && p[pi + 1] === 0x3a) {
+          const start = pi + 2;
+          let end = start;
+          while (end < p.length && p[end] !== 0x5d) end += 1;
+          if (end >= p.length) return ABORT_ALL;
+          if (end - start - 1 < 0 || p[end - 1] !== 0x3a) {
+            // No `:]`: an ordinary `[` in the set.
+            pi = start - 2;
+            pc = 0x5b;
+            if (tc === pc) matched = true;
+          } else {
+            const name = new TextDecoder().decode(p.subarray(start, end - 1));
+            const test = CLASSES[name];
+            if (test === undefined) return ABORT_ALL;
+            if (tc !== -1 && test(tc)) matched = true;
+            pi = end;
+            pc = 0;
+          }
+        } else if (tc === pc) {
+          matched = true;
+        }
+        previous = pc;
+        pi += 1;
+        pc = pi < p.length ? p[pi] : -1;
+      } while (pc !== 0x5d);
+      if (matched === negated || (pathname && tc === SLASH)) return NO_MATCH;
+      continue;
+    }
+    if (tc !== pc) return NO_MATCH;
+  }
+  return ti < text.length ? NO_MATCH : MATCH;
 }
 
 // A generated marker in the first lines of a file: `@generated`, as Meta's

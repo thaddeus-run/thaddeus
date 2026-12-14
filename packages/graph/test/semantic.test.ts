@@ -2,7 +2,7 @@ import { address } from '@thaddeus.run/store';
 import { describe, expect, test } from 'bun:test';
 
 import { formatLocator, type Locator } from '../src/analysis';
-import { nextIdentity, type SymbolShape } from '../src/identity';
+import { nextIdentity, symbolId, type SymbolShape } from '../src/identity';
 import { type ModelEntry, ModelLimitError, SemanticModel } from '../src/model';
 import { installedLib, TypeScriptAnalyzer } from '../src/typescript';
 
@@ -118,6 +118,8 @@ const PLAIN = `exports.rotate = function () { return 1; };
 const auth = require('./legacy');
 auth.rotate();
 exports.rotate = () => auth.rotate();
+exports.Box = class { open() {} };
+new auth.Box().open();
 `;
 
 describe('THA-36 TypeScript and JavaScript analyzer', () => {
@@ -193,6 +195,10 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
       'src/legacy.js:3',
       'src/legacy.js:4',
     ]);
+    // A class assigned to an export declares its members.
+    expect(referencesTo(model, 'src/legacy.js#Box.open')).toEqual([
+      'src/legacy.js:6',
+    ]);
 
     const use = model.structure.files.get('src/use.ts');
     const display = (group: string | null): string =>
@@ -240,6 +246,7 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
     ).toEqual([
       '(top level) -> src/legacy.js#rotate',
       'src/legacy.js#rotate -> src/legacy.js#rotate',
+      '(top level) -> src/legacy.js#Box.open',
     ]);
     expect(model.coverage()).toMatchObject({
       supported: 3,
@@ -275,7 +282,8 @@ function twice() {}
 function twice() {}
 `,
       'src/pkg.ts': `import { Box } from '@acme/box';\nexport const made = new Box();\n`,
-      'src/twice.ts': 'let x = 1;\nvar x = 2;\nif (x) { var y = x; }\n',
+      'src/twice.ts':
+        'let x = 1;\nvar x = 2;\nif (x) { var y = x; }\nfor (var i = 0; i < 1; i++) {}\n',
       'src/loose.ts': `import { Box } from './box';
 export function use(any: any, box: Box) {
   any['open']();
@@ -285,6 +293,7 @@ export function use(any: any, box: Box) {
   let shut;
   ({ close: shut } = box);
   const { ['close']: also } = box;
+  ({ lid: { close: shut } } = { lid: box });
 }
 `,
       'src/half.ts': 'export function half( {\n',
@@ -372,8 +381,10 @@ export function use(any: any, box: Box) {
       model
         .symbolsIn('src/box.ts')
         .find((s) => s.display === 'src/box.ts#Box.close')
-    ).toMatchObject({ references: 3 });
-    expect(Object.keys(ids(model, 'src/twice.ts'))).toContain('src/twice.ts#y');
+    ).toMatchObject({ references: 4 });
+    expect(Object.keys(ids(model, 'src/twice.ts'))).toEqual(
+      expect.arrayContaining(['src/twice.ts#y', 'src/twice.ts#i'])
+    );
     expect(coverage.unresolved).toBe(1);
   });
 
@@ -504,6 +515,26 @@ export function use(any: any, box: Box) {
           'export namespace JSX { export interface IntrinsicElements { b: {} } }',
         'c.tsx': '/** @jsxImportSource ./x */\nexport const c = <b />;',
       },
+      'a JSX import source beside another pragma on its line': {
+        'x/jsx-runtime.ts':
+          'export namespace JSX { export interface IntrinsicElements { b: {} } }',
+        'c.tsx':
+          '/** @jsxImportSource ./x @jsxRuntime classic */\nexport const c = <b />;',
+      },
+      'Object.defineProperty on globalThis': {
+        'g.js':
+          "import { A } from './a'; Object.defineProperty(globalThis, 'a', { value: new A() });",
+        'c.js': 'export function call() { globalThis.a.foo(); }',
+      },
+      'a nested write through globalThis': {
+        'g.js': "import { A } from './a'; globalThis.a.b = new A();",
+        'c.js': 'export function call() { globalThis.a.b.foo(); }',
+      },
+      'a script that only reads module.exports': {
+        'g.js':
+          '/** @type {import("./a").A} */\nvar a;\nif (module.exports) {}',
+        'c.js': 'export function call() { a.foo(); }',
+      },
     };
     // The change a case makes instead of the rename: a directive that drops
     // the default library for every file, and a JSX runtime the pragma
@@ -514,6 +545,10 @@ export function use(any: any, box: Box) {
           '/// <reference no-default-lib="true"/>\nexport class A { foo() {} }',
       },
       'a JSX import source': {
+        'x/jsx-runtime.ts':
+          'export namespace JSX { export interface IntrinsicElements { d: {} } }',
+      },
+      'a JSX import source beside another pragma on its line': {
         'x/jsx-runtime.ts':
           'export namespace JSX { export interface IntrinsicElements { d: {} } }',
       },
@@ -1177,6 +1212,131 @@ describe('THA-36 stable symbol identity', () => {
     expect(ids(regroup, 'a.ts')['a.ts#D.c']).toBe(grouped['a.ts#A.c']);
     expect(regroup.history.at(-1)?.ended).toEqual([]);
 
+    // A later step never hands back a locator an earlier one declared. A
+    // renamed onto a replaced B keeps its id when the file then moves, and
+    // the new member is born where it was declared.
+    const later = await open({ 'a.ts': 'class A {} class B { x() {} }' });
+    const laterIds = ids(later, 'a.ts');
+    await later.apply(
+      entry(later, { 'a.ts': null, 'z.ts': 'class B { x() {} }' }, [
+        {
+          kind: 'rename',
+          symbol: { born: member('A', 'y') },
+          from: member('A', 'y'),
+          to: member('A', 'x'),
+        },
+        {
+          kind: 'rename',
+          symbol: laterIds['a.ts#A'],
+          from: loc('A'),
+          to: loc('B'),
+        },
+        { kind: 'move', from: 'a.ts', to: 'z.ts' },
+      ])
+    );
+    expect(ids(later, 'z.ts')['z.ts#B']).toBe(laterIds['a.ts#A']);
+    expect(
+      later.history
+        .at(-1)
+        ?.ended.map((e) => e.id)
+        .sort()
+    ).toEqual([laterIds['a.ts#B'], laterIds['a.ts#B.x']].sort());
+
+    // An existing member moved into a new container follows the container's
+    // rename, and a swap carries a member born in one class with that class.
+    const into = await open({ 'a.ts': 'class A { x() {} }' });
+    const intoIds = ids(into, 'a.ts');
+    await into.apply(
+      entry(into, { 'a.ts': 'class A {} class C { x() {} }' }, [
+        {
+          kind: 'rename',
+          symbol: intoIds['a.ts#A.x'],
+          from: member('A', 'x'),
+          to: member('B', 'x'),
+        },
+        {
+          kind: 'rename',
+          symbol: { born: loc('B') },
+          from: loc('B'),
+          to: loc('C'),
+        },
+      ])
+    );
+    expect(ids(into, 'a.ts')['a.ts#C.x']).toBe(intoIds['a.ts#A.x']);
+    expect(into.history.at(-1)?.ended).toEqual([]);
+    const swapBirth = await open({ 'a.ts': 'class A {} class B {}' });
+    const swapIds = ids(swapBirth, 'a.ts');
+    await swapBirth.apply(
+      entry(swapBirth, { 'a.ts': 'class B { x() {} } class A {}' }, [
+        {
+          kind: 'rename',
+          symbol: { born: member('A', 'y') },
+          from: member('A', 'y'),
+          to: member('A', 'x'),
+        },
+        {
+          kind: 'rename',
+          symbol: swapIds['a.ts#A'],
+          from: loc('A'),
+          to: loc('B'),
+        },
+        {
+          kind: 'rename',
+          symbol: swapIds['a.ts#B'],
+          from: loc('B'),
+          to: loc('A'),
+        },
+      ])
+    );
+    expect(
+      swapBirth.history.at(-1)?.born.map((b) => formatLocator(b.locator))
+    ).toEqual(['a.ts#A.y']);
+
+    // A new class declared over an existing one replaces its members too;
+    // and two new classes born at one name give their members birth
+    // ordinals in step order.
+    const over = await open({ 'a.ts': 'class B { x() {} }' });
+    const overIds = ids(over, 'a.ts');
+    await over.apply(
+      entry(over, { 'a.ts': 'class B { x() {} }' }, [
+        {
+          kind: 'rename',
+          symbol: { born: loc('A') },
+          from: loc('A'),
+          to: loc('B'),
+        },
+      ])
+    );
+    expect(
+      over.history
+        .at(-1)
+        ?.ended.map((e) => e.id)
+        .sort()
+    ).toEqual([overIds['a.ts#B'], overIds['a.ts#B.x']].sort());
+    const twice = await open({ 'a.ts': 'class A {}' });
+    const twiceEntry = entry(
+      twice,
+      { 'a.ts': 'class A {} class Z { x() {} } class B { x() {} }' },
+      [
+        {
+          kind: 'rename',
+          symbol: { born: loc('X') },
+          from: loc('X'),
+          to: loc('Z'),
+        },
+        {
+          kind: 'rename',
+          symbol: { born: loc('X') },
+          from: loc('X'),
+          to: loc('B'),
+        },
+      ]
+    );
+    await twice.apply(twiceEntry);
+    expect(ids(twice, 'a.ts')['a.ts#Z.x']).toBe(
+      symbolId(twiceEntry.id, member('X', 'x'), 0)
+    );
+
     // A newborn class takes an existing class's name and a newborn member
     // its member's locator, and the file moves: both replaced ids end.
     const replacedBy = await open({ 'a.ts': 'class B { x() {} }' });
@@ -1225,6 +1385,53 @@ describe('THA-36 stable symbol identity', () => {
     );
     expect(ids(heldPair, 'a.ts')['a.ts#X']).not.toBe(heldId);
     expect(ids(heldPair, 'b.ts')['b.ts#X']).toBe(heldId);
+
+    // ... and so does an existing export moved onto a.ts: it keeps its own
+    // id, and the held declaration keeps the merged one.
+    const movedIn = await open({
+      'a.ts': 'interface X {}',
+      'b.ts': 'interface X {}',
+      'c.ts': 'export interface X {}',
+    });
+    const mergedIn = ids(movedIn, 'b.ts')['b.ts#X'];
+    const exported = ids(movedIn, 'c.ts')['c.ts#X'];
+    await movedIn.apply(entry(movedIn, { 'b.ts': 'interface X {' }));
+    await movedIn.apply(
+      entry(movedIn, { 'a.ts': 'export interface X {}', 'c.ts': null }, [
+        { kind: 'move', from: 'c.ts', to: 'a.ts' },
+      ])
+    );
+    expect(ids(movedIn, 'a.ts')['a.ts#X']).toBe(exported);
+    expect(ids(movedIn, 'b.ts')['b.ts#X']).toBe(mergedIn);
+
+    // A newborn takes the first locator of a merged interface while its
+    // held partner moves: the partner arrives once, with the merged id.
+    const relocated = await open({
+      'a.ts': 'interface X {}',
+      'b.ts': 'interface X {}',
+    });
+    const relocatedId = ids(relocated, 'b.ts')['b.ts#X'];
+    await relocated.apply(entry(relocated, { 'b.ts': 'interface X {' }));
+    await relocated.apply(
+      entry(
+        relocated,
+        {
+          'a.ts': 'export interface X {}',
+          'b.ts': null,
+          'z.ts': 'interface X {',
+        },
+        [
+          {
+            kind: 'rename',
+            symbol: { born: loc('Y', 'interface') },
+            from: loc('Y', 'interface'),
+            to: loc('X', 'interface'),
+          },
+          { kind: 'move', from: 'b.ts', to: 'z.ts' },
+        ]
+      )
+    );
+    expect(relocated.symbolsIn('z.ts').map((x) => x.id)).toEqual([relocatedId]);
 
     // Renaming an interface declared in two files keeps every member.
     const merged = await open({

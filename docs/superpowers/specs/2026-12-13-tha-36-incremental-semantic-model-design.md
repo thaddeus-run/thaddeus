@@ -41,8 +41,9 @@ adapter asks the checker about each identifier in the files it re-analyzes.
 declarations. By default that is `lib.esnext.full.d.ts` and the files it
 references (ES next and the DOM); a host may pass another set. They ship inside
 the pinned `typescript` package, and the adapter hashes their text into its
-version string: `typescript@5.9.2+thaddeus.1+lib.dd1868ccd5d9` for the default
-set, `…+lib.615527a6b439` for ThadHub's ES5 set. Nothing is installed:
+version string, together with the file the program starts from:
+`typescript@5.9.2+thaddeus.1+lib.9dd8fde84498` for the default set,
+`…+lib.42711ebc99c8` for ThadHub's ES5 set. Nothing is installed:
 `node_modules`, `@types/*`, `tsconfig.json` and `package.json` are not read. An
 import of a package therefore does not resolve. When the imported name matches
 an exported declaration in the workspace, the graph reports an
@@ -91,7 +92,9 @@ generated marker, drops the text, and reads the files again when the workspace
 is back within them. Text stops being kept at the first file that takes the
 total past the bound, and reading a base stops there, since a base over the
 bounds is final. The service checks a file's stored size before it fetches the
-file's content. The bounds are therefore part of what identity depends on: two
+file's content. The byte bound counts the files the model reads: a file over the
+per-file bound is not read, counts as unanalyzed (`too-large`) and adds nothing
+to the total. The bounds are therefore part of what identity depends on: two
 services with different bounds can disagree about a symbol renamed by hand while
 a workspace was over one of them.
 
@@ -107,16 +110,21 @@ change can affect them. After an entry it works them out again for:
   an import includes `import type`, `import("…")` with or without options, JSDoc
   `import("…")` types and `@import` tags, `/// <reference path>`, the module a
   `declare module './a'` augments, and the `jsx-runtime` and `jsx-dev-runtime`
-  of a `@jsxImportSource` pragma, read as the compiler reads it: from the
-  comments that open the file, in any case, the last one winning;
+  of a `@jsxImportSource` pragma, read as the compiler's parser reads pragmas:
+  from the block comments that open the file, one per line (the first `@name` on
+  it, in any case), the last one winning unless the last `@jsxRuntime` says
+  `classic`;
 - every file, when that set reaches a file that can declare into the global
   scope or change what every file sees: any script (a file with no import or
   export, whose `var` in a block, JSDoc typedef or function is global; a
-  JavaScript file that calls `require` or writes `exports` or `module.exports`
-  is a CommonJS module, not a script), `declare global`, an ambient module, a
-  module augmentation, `export as namespace`, a write through `globalThis`,
-  `window`, `self` or `global` (an assignment to any property chain they start,
-  or `Object.defineProperty`, `defineProperties` or `assign` and
+  JavaScript file is a CommonJS module, not a script, on the signs the
+  compiler's binder takes: a one-argument `require(…)` call, an assignment to
+  `module.exports` or to a property chain from `exports` or `module.exports`, or
+  `Object.defineProperty(exports, …)`; reading them is not one),
+  `declare global`, an ambient module, a module augmentation,
+  `export as namespace`, a write through `globalThis`, `window`, `self` or
+  `global` (an assignment to any property chain they start, or
+  `Object.defineProperty`, `defineProperties` or `assign` and
   `Reflect.defineProperty` or `set` on them), and `no-default-lib`, `lib` and
   `types` reference directives. A local variable named `self` counts too, which
   costs a wider refresh and nothing else;
@@ -143,8 +151,11 @@ Every answer says how complete it is:
 - `unanalyzed`: a supported file with a syntax diagnostic, bytes that are not
   UTF-8, or more than the per-file bound, with its diagnostics as byte ranges;
 - `excluded`: paths the root `.gitattributes` marks `-thaddeus-analyze`. Its
-  patterns match as Git matches them: `dir/**` covers a directory's files, `dir`
-  matches only a file of that name, and `dir/` matches no file;
+  patterns match as Git matches them, through a port of Git's `wildmatch`:
+  `dir/**` covers a directory's files, `dir` matches only a file of that name,
+  `dir/` matches no file, a pattern without a slash matches file names, and
+  quoted patterns, bracket ranges and classes such as `[[:digit:]]` work as in
+  Git;
 - `generated`: paths `.gitattributes` marks `linguist-generated`, and files
   whose first 2 KiB carry `@generated` or Go's `Code generated … DO NOT EDIT.`.
   They are analyzed, so references from them count;
@@ -152,8 +163,10 @@ Every answer says how complete it is:
   destructuring declaration or assignment, with the receiver type's members as
   candidates when the type is known), `unresolved-member` (a property the
   checker cannot resolve, with same-named members as candidates),
-  `unresolved-import`, `unanalyzed-target` (an import of a file that does not
-  analyze), `eval`, `with`, `computed-require` and `computed-import`;
+  `unresolved-import`, `unanalyzed-target` (a name imported from a file that
+  does not analyze; side-effect imports, re-exports and `require` of such a file
+  are listed as imports only), `eval`, `with`, `computed-require` and
+  `computed-import`;
 - ambiguous locators: two declarations at one locator that do not merge, such as
   two function bodies, two classes, `let x` beside `var x`, or a non-exported
   interface in two blocks of one namespace. The checker's symbols decide. They
@@ -175,16 +188,21 @@ first:
   function and the namespace merged with it. A rename takes the id off the
   locator it leaves, so in `f → a`, `a → z` a new `a` is another symbol.
 - A container rename carries the members the container had when the entry began,
-  not whatever an earlier step moved under its name, so swapping two classes
-  keeps each class's members. Members born earlier in the entry move with it,
-  and keep the locators they were born at. The members of a container born in
-  the entry and renamed were born under its first name.
+  and those an earlier step moved into it, not whatever merely sits under its
+  name, so swapping two classes keeps each class's members. Members born earlier
+  in the entry inside it move with it and keep the locators they were born at.
+  The members of a container born in the entry were born under its birth
+  locator, and take its turn among births at one locator.
 - A file move carries every symbol in the file, and the birth locators of
-  symbols born earlier in the entry move with it.
-- The latest step that names a locator decides who holds it. A locator an entry
-  declares a newborn at belongs to the newborn: a symbol deleted there, or
-  renamed or moved onto it by an earlier step, ends instead of passing its id
-  on.
+  symbols born earlier in the entry move with it. What it lands on in the
+  destination is replaced.
+- The latest step that names a locator decides who holds it. Only a step that
+  names a locator claims it: members carried by a container rename, and files
+  moved, keep whatever claim they had, so a later step never hands a locator
+  back to the symbol an earlier step replaced. A locator an entry declares a
+  newborn at belongs to the newborn: a symbol deleted there, or renamed or moved
+  onto it by an earlier step, ends instead of passing its id on, and so do the
+  members of a container the newborn replaces.
 
 Then a locator present before and after keeps its id. A symbol whose locators
 now fall into two symbols splits: its id ends and each part is new. Two symbols
@@ -238,19 +256,21 @@ HTTP or MCP yet; THA-42 and THA-148 own the query API.
 - The journal is append-only. If the entry a model was built to has changed in
   the store, an entry does not follow the one the model was built to, or the
   store holds another entry at a sequence this process read before, the answer
-  is `invalid_record` and the model is dropped. The journal this process folded
-  stays: it is the record of what the process read, and the process cannot tell
-  which of two histories is genuine. A call after the store holds that journal
-  again builds the model from the base; a store repaired to another history
-  keeps failing in this process until it restarts and reads the store afresh.
-  Records that do not decode, or decode to no record, are `invalid_record`
-  wherever the journal is read, and so are records of the wrong shapes the graph
-  reads. A backend that fails, whatever it throws, is the caller's error.
+  is `invalid_record`, and this process refuses every call to the workspace,
+  writes included and a write already under way, until it restarts and reads the
+  store afresh. It cannot tell which of two histories is genuine, and what it
+  folded may already have left its cache.
+- The journal fold checks each entry before applying any of it: records that do
+  not decode, decode to no record, name a path that is not a valid workspace
+  path or name one twice, or hold content ids of the wrong type are
+  `invalid_record` wherever the journal is read, and leave the folded state as
+  it was, so a process reads the journal on once the record is back. A backend
+  that fails, whatever it throws, is the caller's error.
 - While the graph is `behind`, each replayed entry is checked against the one
   before it, and against the folded journal only once the graph reaches the
-  head. A store that serves another history between the fold and the replay can
-  therefore show in a `behind` answer for one call, and is `invalid_record`
-  before the graph is `ready`.
+  head. A store that serves another consistent history between the fold and the
+  replay can therefore show in `behind` answers, one per call, until the graph
+  reaches the head; there it is refused as above, before it is `ready`.
 - A base over the model's bounds answers `unavailable` with the bound. A
   workspace that goes over them later answers `unavailable` at the head, with
   every file unanalyzed and every id held. An analyzer that throws leaves the
@@ -306,8 +326,8 @@ bundle was 61 MB against 82 MB for a local build.
 - Locals and parameters have no id. Object literal properties and CommonJS-style
   `module.exports = {…}` objects are not declarations; top-level `exports.x = …`
   assignments are, and two assignments to one export are one symbol.
-- The journal fold is not changed beyond what the graph needs. A write that
-  folded a record the store later replaces chains to the record it folded, and
-  the fold does not check fields the graph does not read, such as an entry's
-  actor. A rewritten head entry whose id matches its new body cannot be told
-  from the original until another entry follows it.
+- The journal fold does not check fields the graph does not read, such as an
+  entry's actor. A process that never read the original of a replaced record,
+  one started after the replacement, takes the store's history as it finds it,
+  and a rewritten head entry whose id matches its new body cannot be told from
+  the original until another entry follows it.

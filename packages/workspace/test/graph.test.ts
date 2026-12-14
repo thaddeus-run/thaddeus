@@ -156,6 +156,7 @@ describe('THA-36 workspace symbol graph', () => {
       references: 4,
       callers: 2,
     });
+    expect(await ids(s, read, ws.id)).toMatchObject(base);
     // The checkpoint of this entry names the revision the graph describes.
     const point = await s.workspaces.checkpoint(
       await alice.can('edit'),
@@ -453,20 +454,16 @@ describe('THA-36 workspace symbol graph', () => {
       file: { status: 'unanalyzed', reason: 'bounds' },
     });
     expect(past.reason).toContain("over the analyzer's bound of 4");
-    const held = Object.fromEntries(
-      (past.file?.symbols ?? []).map((x) => [x.display, x.id])
-    );
-    expect(held).toEqual(
-      Object.fromEntries(
-        Object.entries(await ids(s, read, workspace, ['src/auth.ts']))
-      )
+    expect(await ids(bounded, boundedRead, workspace)).toEqual(
+      await ids(s, read, workspace)
     );
 
     // The journal is append-only: when the entry a graph was built to has
     // changed in the store, the graph says the record is damaged instead of
-    // building on it, and builds again from the base once it is repaired. A
-    // record stored under another sequence is a damaged record too, never a
-    // read that goes on forever.
+    // building on it, and that process refuses the workspace, writes
+    // included, until it restarts; a restarted process reads the repaired
+    // store. A record stored under another sequence is a damaged record too,
+    // never a read that goes on forever.
     const key1 = journalKey('acme', 'web', workspace, 1);
     const first = (await s.backend.get(key1)) as Uint8Array;
     const fresh = await reopen({ analyzer });
@@ -493,10 +490,26 @@ describe('THA-36 workspace symbol graph', () => {
       'invalid_record'
     );
     await s.backend.put(sixth, six);
-    expect(await fresh.workspaces.graph(freshRead, workspace)).toMatchObject({
-      state: 'ready',
-      update: { rebuilt: true },
-    });
+    await refused(
+      fresh.workspaces.graph(freshRead, workspace),
+      'invalid_record'
+    );
+    await refused(
+      fresh.workspaces.write(
+        await authorize(fresh, alice.who, 'edit', { token: alice.token }),
+        workspace,
+        {
+          retry: retry(),
+          expect: { seq: 6 },
+          edits: [put('src/after.ts', 'export const after = 1;\n')],
+        }
+      ),
+      'invalid_record'
+    );
+    const repaired = await reopen({ analyzer });
+    expect(
+      await repaired.workspaces.graph(await reader(repaired, alice), workspace)
+    ).toMatchObject({ state: 'ready', at: { seq: 6 } });
     await s.backend.put(
       key1,
       encodeRecord({ ...(decodeRecord(first) as JournalEntry), seq: 0 })
@@ -515,6 +528,28 @@ describe('THA-36 workspace symbol graph', () => {
       'invalid_record'
     );
     await s.backend.put(key1, first);
+    // So is a record whose change names no valid path, even with an id that
+    // matches its body; the fold keeps nothing of it, so the same process
+    // reads the journal once the original is back.
+    const { id: _one, ...one } = decodeRecord(first) as JournalEntry;
+    const climbing = {
+      ...one,
+      changes: one.changes.map((c) => ({ ...c, path: `../${c.path}` })),
+    };
+    await s.backend.put(
+      key1,
+      encodeRecord({ ...climbing, id: entryId(climbing) })
+    );
+    const pathless = await reopen({ analyzer });
+    const pathlessRead = await reader(pathless, alice);
+    await refused(
+      pathless.workspaces.graph(pathlessRead, workspace),
+      'invalid_record'
+    );
+    await s.backend.put(key1, first);
+    expect(
+      await pathless.workspaces.graph(pathlessRead, workspace)
+    ).toMatchObject({ state: 'ready' });
 
     // A call that folded the journal, then waited while its state was
     // evicted and another state advanced the graph, folds again before it

@@ -261,6 +261,10 @@ interface Served {
 const stateKey = (at: Served, id: string): string =>
   `${at.tenant}\n${at.repo}\n${at.generation}\n${id}`;
 
+// A workspace across cutovers, for the set of damaged ones.
+const damagedKey = (tenant: string, repo: string, id: string): string =>
+  `${tenant}\n${repo}\n${id}`;
+
 // One changed path as a workspace holds it in memory: what the base holds
 // there and what the workspace holds now. A path whose two sides are equal
 // again is dropped, so the overlay lists exactly the paths that differ.
@@ -476,6 +480,12 @@ export class Workspaces {
   readonly #maxGraphs: number;
   readonly #graphEntries: number;
   readonly #graphs = new Map<string, GraphSlot>();
+  // Workspaces whose journal the symbol graph saw change after this process
+  // read it, by tenant, repository and id. This process refuses every call
+  // to one, writes included, until it restarts and reads the store afresh:
+  // it cannot tell which history is genuine, and what it folded may already
+  // be gone from its cache.
+  readonly #damaged = new Set<string>();
 
   constructor(options: WorkspacesOptions) {
     if (typeof options.backend.putIfAbsent !== 'function') {
@@ -1192,14 +1202,12 @@ export class Workspaces {
         this.#graphStep(authorization, at, state, base, analyzer, path, access)
       );
     } catch (error) {
-      // A damaged or changed journal record: the graph is dropped and built
-      // again from the base by a later call. What this process folded stays.
-      // It is the record of the journal as this process read it, so a store
-      // that now holds another history keeps failing here, and so do writes
-      // to it, until the store holds that journal again or a restarted
-      // process reads the store afresh.
+      // A damaged or changed journal record: the graph is dropped, and the
+      // workspace is refused in this process until it restarts.
       if (error instanceof WorkspaceError && error.code === 'invalid_record') {
         this.#graphs.delete(key);
+        this.#states.delete(key);
+        this.#damaged.add(damagedKey(at.tenant, at.repo, id));
       }
       throw error;
     }
@@ -2268,6 +2276,9 @@ export class Workspaces {
           ...(batch === undefined ? {} : { batch }),
         };
         const entry: JournalEntry = { ...body, id: entryId(body) };
+        // A write that began before the graph saw the journal change does
+        // not append to it either.
+        this.#refuseDamaged(tenant, repo, id);
         if (
           !(await this.#create(journalKey(tenant, repo, id, entry.seq), entry))
         ) {
@@ -2555,11 +2566,22 @@ export class Workspaces {
     };
   }
 
+  // Refuses a workspace whose journal the graph saw change (see #damaged).
+  #refuseDamaged(tenant: string, repo: string, id: string): void {
+    if (this.#damaged.has(damagedKey(tenant, repo, id))) {
+      throw new WorkspaceError(
+        'invalid_record',
+        "this workspace's journal changed after this service read it, and the workspace is refused until the service restarts"
+      );
+    }
+  }
+
   // A workspace's state in this process, read from its meta record when the
   // process has not seen it. Its membership and journal are read by #sync.
   async #open(at: Served, id: string): Promise<State> {
     if (typeof id !== 'string' || !WORKSPACE_ID.test(id)) throw unknown(id);
     const { tenant, repo } = at;
+    this.#refuseDamaged(tenant, repo, id);
     const key = stateKey(at, id);
     const cached = this.#states.get(key);
     if (cached !== undefined) {
@@ -2915,6 +2937,45 @@ export class Workspaces {
         `the record stored as journal entry ${state.seq + 1} is not that entry`
       );
     }
+    // Every change is checked before any is applied, so an entry that does
+    // not fit leaves the state as it was: each names a valid workspace path
+    // once, with content ids or null, and starts from what the workspace
+    // holds there.
+    const content = (value: unknown): boolean =>
+      value === null || typeof value === 'string';
+    const valid = (path: unknown): path is string => {
+      try {
+        exactPath('path', path);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const paths = new Set<string>();
+    for (const change of entry.changes as unknown[]) {
+      const c = change as Partial<PathChange> | null;
+      if (
+        c === null ||
+        typeof c !== 'object' ||
+        !valid(c.path) ||
+        !content(c.before) ||
+        !content(c.after) ||
+        paths.has(c.path)
+      ) {
+        throw new WorkspaceError(
+          'invalid_record',
+          `the record stored as journal entry ${entry.seq} is not that entry`
+        );
+      }
+      paths.add(c.path);
+      const tracked = state.overlay.get(c.path);
+      if (tracked !== undefined && tracked.now !== c.before) {
+        throw new WorkspaceError(
+          'invalid_record',
+          `journal entry ${entry.seq} changes ${c.path} from content the workspace does not hold`
+        );
+      }
+    }
     for (const change of entry.changes) {
       const tracked = state.overlay.get(change.path);
       if (tracked === undefined) {
@@ -2926,12 +2987,6 @@ export class Workspaces {
           state.sorted = null;
         }
         continue;
-      }
-      if (tracked.now !== change.before) {
-        throw new WorkspaceError(
-          'invalid_record',
-          `journal entry ${entry.seq} changes ${change.path} from content the workspace does not hold`
-        );
       }
       tracked.now = change.after;
       if (tracked.now === tracked.base) {

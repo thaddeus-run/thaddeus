@@ -961,6 +961,17 @@ function declarationsOf(
           scoped ? 'impl' : null
         );
       }
+      // `const A = class { foo() {} }` declares A's members too.
+      if (
+        ts.isIdentifier(declaration.name) &&
+        declaration.initializer !== undefined &&
+        ts.isClassExpression(declaration.initializer)
+      ) {
+        members(declaration.initializer.members, [
+          ...container,
+          declaration.name.text,
+        ]);
+      }
     }
   };
 
@@ -1123,6 +1134,10 @@ function declarationsOf(
             null,
             statement.expression
           );
+          // `exports.A = class { foo() {} }` declares A's members too.
+          if (ts.isClassExpression(right)) {
+            members(right.members, [...container, left.name.text]);
+          }
         }
       }
     }
@@ -1281,34 +1296,88 @@ function writesGlobalObject(source: ts.SourceFile): boolean {
   return found;
 }
 
-// True for a JavaScript file the compiler binds as a CommonJS module: one
-// that calls `require('…')` or writes `exports` or `module.exports`. The
-// binder records that, but declarations are read before any binding, so the
-// same signs are looked for here.
+// True for a JavaScript file the compiler binds as a CommonJS module. Its
+// binder decides that when it meets a `require(…)` call with one argument,
+// an assignment to `module.exports` or to a property chain that starts at
+// `exports` or `module.exports`, or `Object.defineProperty(exports, 'x', …)`.
+// Declarations are read before any binding, so the same signs are looked
+// for here and no others: a file that only reads `module.exports` is a
+// script to the compiler, and so it is here.
 function isCommonJs(source: ts.SourceFile): boolean {
   if (!/\.(?:c?js|jsx)$/.test(source.fileName)) return false;
+  // The name a static property access reads: `a.b` or `a['b']`.
+  const staticName = (node: ts.Expression): string | null => {
+    if (ts.isPropertyAccessExpression(node)) return node.name.text;
+    if (
+      ts.isElementAccessExpression(node) &&
+      (ts.isStringLiteralLike(node.argumentExpression) ||
+        ts.isNumericLiteral(node.argumentExpression))
+    ) {
+      return node.argumentExpression.text;
+    }
+    return null;
+  };
+  // The identifier a static chain such as `module.exports.x` starts from,
+  // with the name right after it.
+  const root = (
+    node: ts.Expression
+  ): { id: string; first: string | null } | null => {
+    let at = node;
+    let first: string | null = null;
+    while (
+      ts.isPropertyAccessExpression(at) ||
+      ts.isElementAccessExpression(at)
+    ) {
+      const name = staticName(at);
+      if (name === null) return null;
+      first = name;
+      at = at.expression;
+    }
+    return ts.isIdentifier(at) ? { id: at.text, first } : null;
+  };
+  const exportsChain = (node: ts.Expression): boolean => {
+    const r = root(node);
+    if (r === null || r.first === null) return false;
+    return r.id === 'exports' || (r.id === 'module' && r.first === 'exports');
+  };
   let found = false;
   const visit = (node: ts.Node): void => {
     if (found) return;
-    if (
-      ts.isCallExpression(node) &&
-      ts.isIdentifier(node.expression) &&
-      node.expression.text === 'require' &&
-      node.arguments.length === 1 &&
-      ts.isStringLiteralLike(node.arguments[0])
-    ) {
-      found = true;
-      return;
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      if (
+        ts.isIdentifier(callee) &&
+        callee.text === 'require' &&
+        node.arguments.length === 1
+      ) {
+        found = true;
+        return;
+      }
+      const [target, key] = node.arguments;
+      if (
+        ts.isPropertyAccessExpression(callee) &&
+        ts.isIdentifier(callee.expression) &&
+        callee.expression.text === 'Object' &&
+        callee.name.text === 'defineProperty' &&
+        node.arguments.length === 3 &&
+        target !== undefined &&
+        key !== undefined &&
+        (ts.isStringLiteralLike(key) || ts.isNumericLiteral(key)) &&
+        ((ts.isIdentifier(target) && target.text === 'exports') ||
+          (exportsChain(target) &&
+            (root(target) as { id: string }).id === 'module' &&
+            ts.isIdentifier(
+              (target as ts.PropertyAccessExpression).expression
+            )))
+      ) {
+        found = true;
+        return;
+      }
     }
     if (
-      ts.isPropertyAccessExpression(node) &&
-      ((ts.isIdentifier(node.expression) &&
-        node.expression.text === 'module' &&
-        node.name.text === 'exports') ||
-        (ts.isIdentifier(node.expression) &&
-          node.expression.text === 'exports' &&
-          ts.isBinaryExpression(node.parent) &&
-          node.parent.left === node))
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      exportsChain(node.left)
     ) {
       found = true;
       return;
@@ -1319,30 +1388,37 @@ function isCommonJs(source: ts.SourceFile): boolean {
   return found;
 }
 
-// The import source the compiler gives JSX in a file: the last
-// `@jsxImportSource` pragma in the comments that open the file, matched in
-// any case, unless a later `@jsxRuntime classic` turns it off.
+// The import source the compiler gives JSX in a file, read as its parser
+// reads pragmas: from the block comments that open the file, one pragma per
+// line (the first `@name` on it, in any case), its first word as the value.
+// The last `@jsxImportSource` counts, unless the last `@jsxRuntime` says
+// `classic`.
 function jsxImportSource(
   source: ts.SourceFile
 ): { value: string; start: number; end: number } | null {
   let found: { value: string; start: number; end: number } | null = null;
-  let classic = false;
+  let runtime: string | null = null;
   for (const range of ts.getLeadingCommentRanges(source.text, 0) ?? []) {
     if (range.kind !== ts.SyntaxKind.MultiLineCommentTrivia) continue;
     const comment = source.text.slice(range.pos, range.end);
-    for (const match of comment.matchAll(
-      /@(jsximportsource|jsxruntime)\s+(\S+)/gi
-    )) {
-      const value = match[2].replace(/\*\/$/, '');
-      if (match[1].toLowerCase() === 'jsxruntime') {
-        classic = value === 'classic';
+    for (const match of comment.matchAll(/@(\S+)(\s+(?:\S.*)?)?$/gm)) {
+      const name = match[1].toLowerCase();
+      if (name !== 'jsximportsource' && name !== 'jsxruntime') continue;
+      const value = (match[2] ?? '').trim().split(/\s+/)[0] ?? '';
+      if (value === '') continue;
+      if (name === 'jsxruntime') {
+        runtime = value;
         continue;
       }
       const start = range.pos + (match.index ?? 0);
-      found = { value, start, end: start + match[0].length };
+      found = {
+        value: value.replace(/\*\/$/, ''),
+        start,
+        end: start + match[0].length,
+      };
     }
   }
-  return classic ? null : found;
+  return runtime === 'classic' ? null : found;
 }
 
 function isExportsObject(node: ts.Expression): boolean {
