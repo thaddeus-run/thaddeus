@@ -200,11 +200,24 @@ export interface WorkspacesOptions {
 // it changes.
 interface GraphSlot {
   model: SemanticModel | null;
+  // Why the model is not built or could not go on. A base over the bounds
+  // stays so: the base of a workspace never changes. An analyzer failure is
+  // tried again by the next call.
   stopped: {
     readonly state: Extract<GraphState, 'unavailable' | 'failed'>;
     readonly reason: string;
-    readonly head: number;
   } | null;
+}
+
+// A failure to read a file for the graph: storage or custody, never the
+// analyzer. Carries the error the read threw.
+class ReadFailure extends Error {
+  readonly error: unknown;
+
+  constructor(error: unknown) {
+    super('a read for the symbol graph failed');
+    this.error = error;
+  }
 }
 
 /** What a call that stores something takes besides its input. */
@@ -1239,66 +1252,96 @@ export class Workspaces {
       }
     };
     const target = state.seq;
-    const blocked =
+    // A model built from a journal that no longer holds its entry, after a
+    // rollback or a damaged store was repaired, describes another history.
+    // It is dropped and built again from the base.
+    if (slot.model !== null && slot.model.at.seq > 0) {
+      const built = slot.model.at;
+      const held =
+        built.seq <= target
+          ? await this.#read<JournalEntry>(
+              journalKey(at.tenant, at.repo, state.meta.id, built.seq)
+            ).catch(() => undefined)
+          : undefined;
+      if (held?.id !== built.entry) slot.model = null;
+    }
+    const permanent =
       slot.stopped !== null &&
       slot.stopped.state === 'unavailable' &&
-      slot.stopped.head === target;
-    if (!blocked) {
+      slot.model === null;
+    if (!permanent) {
       slot.stopped = null;
-      try {
-        if (slot.model === null) {
-          slot.model = await SemanticModel.open(
+      // Errors from a read the model asked for reach here wrapped, so a
+      // storage or custody fault is told apart from an analyzer that threw.
+      const read = async (file: string, contentId: string, max: number) => {
+        try {
+          return await load(file, contentId, max);
+        } catch (error) {
+          throw new ReadFailure(error);
+        }
+      };
+      const analyzing = async <T>(
+        work: () => Promise<T>
+      ): Promise<T | null> => {
+        try {
+          return await work();
+        } catch (error) {
+          if (error instanceof ReadFailure) throw error.error;
+          if (error instanceof ModelLimitError) {
+            slot.stopped = { state: 'unavailable', reason: error.message };
+          } else {
+            slot.stopped = {
+              state: 'failed',
+              reason: `the analyzer failed: ${error instanceof Error ? error.message : String(error)}`,
+            };
+          }
+          return null;
+        }
+      };
+      if (slot.model === null) {
+        slot.model = await analyzing(() =>
+          SemanticModel.open(
             {
               analyzer,
               partition: at.tenant,
-              load,
+              load: read,
               limits: this.#graphLimits,
             },
             { head: state.meta.base.head, files: base.ids }
-          );
+          )
+        );
+        if (slot.model !== null) {
           update.rebuilt = true;
           count(slot.model.work);
         }
-        const model = slot.model;
-        while (model.at.seq < target && update.entries < this.#graphEntries) {
-          const seq = model.at.seq + 1;
-          const entry = await this.#graphEntry(
-            state,
-            seq,
-            seq === 1 ? null : model.at.entry,
-            model.files
-          );
-          // Read with this caller's authorization, never the one the model
-          // was opened with.
-          const { work } = await model.apply(
-            { seq, id: entry.id, changes: entry.changes },
-            load
-          );
-          update.entries += 1;
-          count(work);
-        }
-      } catch (error) {
-        if (error instanceof ModelLimitError) {
-          slot.stopped = {
-            state: 'unavailable',
-            reason: error.message,
-            head: target,
-          };
-        } else if (
-          error instanceof WorkspaceError ||
-          error instanceof AuthorityError
-        ) {
-          // Storage and authority faults are the caller's to see and retry.
-          throw error;
-        } else {
-          slot.stopped = {
-            state: 'failed',
-            reason: `the analyzer failed: ${error instanceof Error ? error.message : String(error)}`,
-            head: target,
-          };
-        }
+      }
+      const model = slot.model;
+      while (
+        model !== null &&
+        slot.stopped === null &&
+        model.at.seq < target &&
+        update.entries < this.#graphEntries
+      ) {
+        const seq = model.at.seq + 1;
+        const entry = await this.#graphEntry(
+          state,
+          seq,
+          seq === 1 ? null : model.at.entry,
+          model.files
+        );
+        // Read with this caller's authorization, never the one the model
+        // was opened with.
+        const applied = await analyzing(() =>
+          model.apply({ seq, id: entry.id, changes: entry.changes }, read)
+        );
+        if (applied === null) break;
+        update.entries += 1;
+        count(applied.work);
       }
     }
+    // What the journal holds now, so `ready` means the head, also when
+    // another process committed while this one worked.
+    await this.#sync(state, true);
     const head: GraphPosition = { seq: state.seq, entry: state.head };
     const done: GraphUpdate = {
       ...update,
@@ -1333,12 +1376,15 @@ export class Workspaces {
         { hidden: unseen }
       );
     }
+    const current =
+      model.at.seq === state.seq &&
+      (state.seq === 0 || model.at.entry === state.head);
     return graphOf(model, {
       workspace: state.meta.id,
       state:
         slot.stopped?.state ??
-        (model.at.seq === state.seq ? 'ready' : 'behind'),
-      reason: slot.stopped?.reason ?? null,
+        (model.bounds !== null ? 'unavailable' : current ? 'ready' : 'behind'),
+      reason: slot.stopped?.reason ?? model.bounds,
       head,
       revision: revisionId(
         [...model.files].map(([file, contentId]) => ({ path: file, contentId }))
@@ -1358,19 +1404,35 @@ export class Workspaces {
     files: ReadonlyMap<string, string>
   ): Promise<JournalEntry> {
     const { tenant, repo, id } = state.meta;
-    const entry = await this.#read<JournalEntry>(
-      journalKey(tenant, repo, id, seq)
-    );
+    let entry: JournalEntry | undefined;
+    try {
+      entry = await this.#read<JournalEntry>(journalKey(tenant, repo, id, seq));
+    } catch (error) {
+      // Bytes that do not decode are a damaged record; a backend that
+      // fails is the caller's to see and retry.
+      if (error instanceof SyntaxError) entry = undefined;
+      else throw error;
+    }
     const valid = (() => {
-      if (entry === undefined) return false;
+      if (entry === undefined || entry === null || typeof entry !== 'object') {
+        return false;
+      }
       const { v, id: entryHash, ...body } = entry;
       return (
         v === 1 &&
         entry.workspace === id &&
         entry.seq === seq &&
         entry.previous === previous &&
-        entryId({ v, ...body }) === entryHash &&
-        entry.changes.every((c) => (files.get(c.path) ?? null) === c.before)
+        Array.isArray(entry.changes) &&
+        entry.changes.every(
+          (c) =>
+            c !== null &&
+            typeof c === 'object' &&
+            typeof c.path === 'string' &&
+            (c.after === null || typeof c.after === 'string') &&
+            (files.get(c.path) ?? null) === c.before
+        ) &&
+        entryId({ v, ...body }) === entryHash
       );
     })();
     if (!valid || entry === undefined) {
@@ -2699,10 +2761,18 @@ export class Workspaces {
         )
       );
       let ended = false;
-      for (const entry of entries) {
+      for (const [i, entry] of entries.entries()) {
         if (entry === undefined) {
           ended = true;
           break;
+        }
+        // A record stored under another sequence than its own would be
+        // skipped below and read again forever.
+        if (entry.seq !== from + i) {
+          throw new WorkspaceError(
+            'invalid_record',
+            `the record stored as journal entry ${from + i} is not that entry`
+          );
         }
         // Another call in this process may have applied it meanwhile.
         if (entry.seq <= state.seq) continue;

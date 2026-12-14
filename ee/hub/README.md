@@ -354,9 +354,10 @@ changes, and the selected file's symbols with their stable ids. The tenant
 object builds it from the journal, so its ids survive a restart and are the same
 for every reader. Only a web key that may read every file of the workspace sees
 it; a narrower share sees how many files it leaves out. A graph reads at most
-300 supported files and 4 MiB. `moonx hub:deploy` builds without the analyzer
-(`__HUB_ANALYZER__` in `vite.config.ts`), so a deployed hub shows no graph. No
-structured-edit intent is recorded yet (THA-145).
+200 supported files and 1 MiB, analyzed against TypeScript's ES5 library so it
+fits in one tenant object's memory. `moonx hub:deploy` builds without the
+analyzer (`__HUB_ANALYZER__` in `vite.config.ts`), so a deployed hub shows no
+graph. No structured-edit intent is recorded yet (THA-145).
 
 The original admin endpoint, `GET /api/workspaces/:org/:repo`, answers an
 organization's admins every workspace of a repository as JSON: its id and name,

@@ -62,6 +62,10 @@ function entry(
   };
 }
 
+// A structure's files without their content ids, to compare two runs.
+const strip = (m: SemanticModel) =>
+  [...m.structure.files.values()].map(({ contentId: _c, ...rest }) => rest);
+
 // `path#name` for each id-carrying symbol of a file.
 function ids(model: SemanticModel, path: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -239,6 +243,15 @@ function twice() {}
 function twice() {}
 `,
       'src/pkg.ts': `import { Box } from '@acme/box';\nexport const made = new Box();\n`,
+      'src/twice.ts': 'let x = 1;\nvar x = 2;\n',
+      'src/loose.ts': `import { Box } from './box';
+export function use(any: any, box: Box) {
+  any['open']();
+  any.nothingDeclaresThis();
+  const { close } = box;
+  close();
+}
+`,
       'src/half.ts': 'export function half( {\n',
       'src/typed.js': 'let n: number = 1;\n',
       'src/latin1.ts': new Uint8Array([0x63, 0x6f, 0x6e, 0x73, 0x74, 0xe9]),
@@ -269,7 +282,10 @@ function twice() {}
     });
     expect(coverage.excluded).toEqual(['fixtures/broken.ts']);
     expect(coverage.generated).toEqual(['gen/api.ts', 'src/marked.ts']);
-    expect(coverage.ambiguousLocators).toEqual(['src/dynamic.js#twice']);
+    expect(coverage.ambiguousLocators).toEqual([
+      'src/dynamic.js#twice',
+      'src/twice.ts#x',
+    ]);
     expect(ids(model, 'src/dynamic.js')).not.toHaveProperty(
       'src/dynamic.js#twice'
     );
@@ -301,11 +317,22 @@ function twice() {}
         [ids(model, 'src/box.ts')['src/box.ts#Box']],
       ],
     ]);
+    // `any['open']` may be Box.open; `const { close } = box` names
+    // Box.close; a member no declaration has is counted, not listed.
+    expect(reasons('src/loose.ts')).toEqual([
+      ['unresolved-member', 'open', [box]],
+    ]);
     expect(
       model
         .symbolsIn('src/box.ts')
         .find((s) => s.display === 'src/box.ts#Box.open')
-    ).toMatchObject({ ambiguities: 2, references: 0 });
+    ).toMatchObject({ ambiguities: 3, references: 0 });
+    expect(
+      model
+        .symbolsIn('src/box.ts')
+        .find((s) => s.display === 'src/box.ts#Box.close')
+    ).toMatchObject({ references: 1 });
+    expect(coverage.unresolved).toBe(1);
   });
 
   test('updates incrementally across files and answers what a run from nothing answers', async () => {
@@ -371,9 +398,101 @@ function twice() {}
 
     // The same files analyzed from nothing give the same structure.
     const fresh = await open(files, 'other', 'other-partition');
-    const strip = (m: SemanticModel) =>
-      [...m.structure.files.values()].map(({ contentId: _c, ...rest }) => rest);
     expect(strip(model)).toEqual(strip(fresh));
+  });
+
+  test('stays equal to a run from nothing when a change reaches files through globals, augmentations, JSDoc and evicted caches', async () => {
+    // Each case: files that see `A.foo` only through something other than
+    // a plain import of a.ts, then a.ts renames the method by hand.
+    const cases: Record<string, Record<string, string>> = {
+      'a global declared from an import': {
+        'g.ts': "import { A } from './a'; declare global { const a: A }",
+        'c.ts': 'export function call() { a.foo(); }',
+      },
+      'a module augmentation': {
+        'g.ts':
+          "import { A } from './a'; declare module './b' { interface B { a: A } }",
+        'b.ts': 'export interface B {}',
+        'c.ts':
+          "import { B } from './b'; export function call(b: B) { b.a.foo(); }",
+      },
+      'a JSDoc import type': {
+        'c.js':
+          '/** @param {import("./a").A} a */\nexport function call(a) { a.foo(); }',
+      },
+      'a dynamic import with options': {
+        'c.ts':
+          "export async function call() { const m = await import('./a', {}); new m.A().foo(); }",
+      },
+    };
+    const failures: string[] = [];
+    for (const [name, rest] of Object.entries(cases)) {
+      const model = await open({
+        'a.ts': 'export class A { foo() {} }',
+        ...rest,
+      });
+      await model.apply(
+        entry(model, { 'a.ts': 'export class A { bar() {} }' })
+      );
+      const fresh = await open(
+        { 'a.ts': 'export class A { bar() {} }', ...rest },
+        'other',
+        `fresh-${name}`
+      );
+      if (JSON.stringify(strip(model)) !== JSON.stringify(strip(fresh))) {
+        failures.push(name);
+      }
+    }
+    expect(failures).toEqual([]);
+
+    // A parse cache too small to keep anything gives the same ids for the
+    // same journal as one that keeps everything.
+    const journal = {
+      base: {
+        '0.ts': "export {}; declare module './a' { interface A { x: number } }",
+        'a/index.ts': 'export interface A { m: number }',
+        'use.ts':
+          "import { A } from './a/index'; export function f(a: A) { return a.x; }",
+      },
+      next: { 'a.ts': 'export interface A { n: number }' },
+    };
+    const replay = async (cachedFiles: number) => {
+      const small = new TypeScriptAnalyzer({ cachedFiles });
+      const model = await SemanticModel.open(
+        {
+          analyzer: small,
+          partition: 'evict',
+          load: (_p, id) => Promise.resolve(blobs.get(id) ?? null),
+        },
+        {
+          head: 'evict-base',
+          files: Object.entries(journal.base).map(
+            ([p, c]) => [p, put(c)] as const
+          ),
+        }
+      );
+      // Another workspace of the partition fills the small cache.
+      await SemanticModel.open(
+        {
+          analyzer: small,
+          partition: 'evict',
+          load: (_p, id) => Promise.resolve(blobs.get(id) ?? null),
+        },
+        {
+          head: 'other',
+          files: ['d', 'e', 'f', 'g'].map(
+            (n) => [`${n}.ts`, put(`export const ${n} = 1;`)] as const
+          ),
+        }
+      );
+      await model.apply({
+        seq: 1,
+        id: 'evict-entry',
+        changes: [{ path: 'a.ts', after: put(journal.next['a.ts']) }],
+      });
+      return [...model.identity.symbols.keys()].sort();
+    };
+    expect(await replay(1)).toEqual(await replay(10_000));
   });
 });
 
@@ -441,6 +560,21 @@ describe('THA-36 stable symbol identity', () => {
     for (const next of journal) await rebuilt.apply(next);
     expect(rebuilt.at).toEqual(author.at);
     expect(ids(rebuilt, 'src/auth.ts')).toEqual(ids(author, 'src/auth.ts'));
+
+    // An interface merged across two scripts keeps its one id while one of
+    // the files does not analyze, and after it analyzes again.
+    const scripts = await open({
+      'a.ts': 'interface X { a: string }',
+      'b.ts': 'interface X { b: string }',
+    });
+    const merged = ids(scripts, 'b.ts')['b.ts#X'];
+    await scripts.apply(entry(scripts, { 'a.ts': 'interface X {' }));
+    expect(ids(scripts, 'b.ts')['b.ts#X']).toBe(merged);
+    expect(scripts.history.at(-1)?.ended).toEqual([]);
+    await scripts.apply(
+      entry(scripts, { 'a.ts': 'interface X { a: string }' })
+    );
+    expect(ids(scripts, 'a.ts')['a.ts#X']).toBe(merged);
 
     // Another workspace on the same base shares the base's ids, but the same
     // declaration written in its own journal is another symbol.
@@ -624,5 +758,131 @@ describe('THA-36 stable symbol identity', () => {
     ).toEqual(['m.ts#M', 'n.ts#M', 'x.ts#X']);
     const before = new Set(start.symbols.keys());
     expect(rest.change.born.every((b) => !before.has(b.id))).toBe(true);
+  });
+
+  test('identity rules: members follow their own class through a swap, a chained rename frees its name, and births in one entry never collide', async () => {
+    // Swapping two classes keeps each class's members with it.
+    const swap = await open({
+      'a.ts': 'class A { foo() {} } class B { bar() {} }',
+    });
+    const was = ids(swap, 'a.ts');
+    const loc = (name: string, kind: Locator['kind'] = 'class') => ({
+      path: 'a.ts',
+      container: [],
+      name,
+      kind,
+    });
+    await swap.apply(
+      entry(swap, { 'a.ts': 'class B { foo() {} } class A { bar() {} }' }, [
+        {
+          kind: 'rename',
+          symbol: was['a.ts#A'],
+          from: loc('A'),
+          to: loc('B'),
+        },
+        {
+          kind: 'rename',
+          symbol: was['a.ts#B'],
+          from: loc('B'),
+          to: loc('A'),
+        },
+      ])
+    );
+    expect(ids(swap, 'a.ts')).toEqual({
+      'a.ts#B': was['a.ts#A'],
+      'a.ts#B.foo': was['a.ts#A.foo'],
+      'a.ts#A': was['a.ts#B'],
+      'a.ts#A.bar': was['a.ts#B.bar'],
+    });
+
+    // f becomes a, then z, and a new `a` is another symbol.
+    const chain = await open({ 'a.ts': 'function f() {}' });
+    const f = ids(chain, 'a.ts')['a.ts#f'];
+    await chain.apply(
+      entry(chain, { 'a.ts': 'function z() {} function a() {}' }, [
+        {
+          kind: 'rename',
+          symbol: f,
+          from: loc('f', 'function'),
+          to: loc('a', 'function'),
+        },
+        {
+          kind: 'rename',
+          symbol: f,
+          from: loc('a', 'function'),
+          to: loc('z', 'function'),
+        },
+      ])
+    );
+    const chained = ids(chain, 'a.ts');
+    expect(chained['a.ts#z']).toBe(f);
+    expect(chained['a.ts#a']).not.toBe(f);
+
+    // Born at `a`, renamed to z, and `a` written again: two births at one
+    // locator, two ids. Born in a.ts and moved: born at a.ts.
+    const births = await open({});
+    await births.apply(
+      entry(
+        births,
+        {
+          'a.ts': 'function z() {} function a() {}',
+          'b.ts': 'function y() {}',
+        },
+        [
+          {
+            kind: 'rename',
+            symbol: { born: loc('a', 'function') },
+            from: loc('a', 'function'),
+            to: loc('z', 'function'),
+          },
+          { kind: 'move', from: 'c.ts', to: 'b.ts' },
+          {
+            kind: 'rename',
+            symbol: { born: { ...loc('x', 'function'), path: 'c.ts' } },
+            from: { ...loc('x', 'function'), path: 'b.ts' },
+            to: { ...loc('y', 'function'), path: 'b.ts' },
+          },
+        ]
+      )
+    );
+    const last = births.history.at(-1);
+    expect(last?.born.map((b) => formatLocator(b.locator)).sort()).toEqual([
+      'a.ts#a',
+      'a.ts#a',
+      'c.ts#x',
+    ]);
+    expect(new Set(last?.born.map((b) => b.id)).size).toBe(3);
+    expect(last?.unresolved).toEqual([]);
+
+    // Renaming an interface declared in two files keeps every member.
+    const merged = await open({
+      'a.ts': 'interface A { one(): void }',
+      'b.ts': 'interface A { two(): void }',
+    });
+    const before = { ...ids(merged, 'a.ts'), ...ids(merged, 'b.ts') };
+    await merged.apply(
+      entry(
+        merged,
+        {
+          'a.ts': 'interface B { one(): void }',
+          'b.ts': 'interface B { two(): void }',
+        },
+        [
+          {
+            kind: 'rename',
+            symbol: before['a.ts#A'],
+            from: loc('A', 'interface'),
+            to: loc('B', 'interface'),
+          },
+        ]
+      )
+    );
+    expect({ ...ids(merged, 'a.ts'), ...ids(merged, 'b.ts') }).toEqual({
+      'a.ts#B': before['a.ts#A'],
+      'a.ts#B.one': before['a.ts#A.one'],
+      'b.ts#B': before['b.ts#A'],
+      'b.ts#B.two': before['b.ts#A.two'],
+    });
+    expect(merged.history.at(-1)?.ended).toEqual([]);
   });
 });

@@ -5,6 +5,7 @@ import {
   byLocator,
   type Declaration,
   type Diagnostic,
+  type FileAnalysis,
   formatLocator,
   type Locator,
   locatorKey,
@@ -142,6 +143,9 @@ export interface Coverage {
   readonly generated: readonly string[];
   // Sites that may refer to declared symbols but do not resolve statically.
   readonly ambiguities: number;
+  // Sites that resolve to nothing and name no declared symbol (see
+  // FileAnalysis.unresolved).
+  readonly unresolved: number;
   // Locators two declarations claim without merging; they have no id.
   readonly ambiguousLocators: readonly string[];
   // Symbols held from a file's last analyzed state.
@@ -192,6 +196,10 @@ export class SemanticModel {
   #history: IdentityChange[];
   #work: AnalysisWork;
   #usage: Usage | null = null;
+  // Why nothing is analyzed at this position, when the workspace is over the
+  // model's bounds; null otherwise.
+  #bounds: string | null = null;
+  #applying = false;
 
   private constructor(
     options: ModelOptions,
@@ -234,7 +242,10 @@ export class SemanticModel {
     const wanted = [...files].filter(
       ([path]) => options.analyzer.supports(path) || path === RULES_PATH
     );
-    checkCount(wanted.length, limits);
+    checkCount(
+      wanted.filter(([path]) => options.analyzer.supports(path)).length,
+      limits
+    );
     const loaded = await pooled(wanted, ([path, contentId]) =>
       loadSource(options.load, limits, path, contentId)
     );
@@ -306,6 +317,14 @@ export class SemanticModel {
   }
 
   /**
+   * Why no file is analyzed at this position: the workspace went over the
+   * model's bounds after its base. Null while it is within them.
+   */
+  get bounds(): string | null {
+    return this.#bounds;
+  }
+
+  /**
    * Moves the model forward by one journal entry. Only supported files the
    * entry changed are read, through `load`, the options' loader when left
    * out. Nothing changes when this throws, so the same entry can be applied
@@ -315,11 +334,23 @@ export class SemanticModel {
     entry: ModelEntry,
     load: Loader = this.#options.load
   ): Promise<EntryUpdate> {
+    if (this.#applying) {
+      throw new Error('another entry is being applied to this model');
+    }
     if (entry.seq !== this.at.seq + 1) {
       throw new RangeError(
         `entry ${entry.seq} does not follow position ${this.at.seq}`
       );
     }
+    this.#applying = true;
+    try {
+      return await this.#apply(entry, load);
+    } finally {
+      this.#applying = false;
+    }
+  }
+
+  async #apply(entry: ModelEntry, load: Loader): Promise<EntryUpdate> {
     const { analyzer } = this.#options;
     const files = new Map(this.#files);
     const sources = new Map(this.#sources);
@@ -339,10 +370,6 @@ export class SemanticModel {
         reads.push({ path, contentId: after });
       }
     }
-    checkCount(
-      [...files.keys()].filter((p) => analyzer.supports(p)).length,
-      this.#limits
-    );
     const loaded = await pooled(reads, ({ path, contentId }) =>
       loadSource(load, this.#limits, path, contentId)
     );
@@ -354,7 +381,20 @@ export class SemanticModel {
       sources.set(input.path, input);
       changed.add(input.path);
     }
-    checkBytes(sources, this.#limits);
+    // Over the bounds, the entry is applied with no file analyzed: rule 7
+    // holds every symbol at its last analyzed state, so identity goes on
+    // through the entries the model cannot analyze.
+    let bounds: string | null = null;
+    try {
+      checkCount(
+        [...files.keys()].filter((p) => analyzer.supports(p)).length,
+        this.#limits
+      );
+      checkBytes(sources, this.#limits);
+    } catch (error) {
+      if (!(error instanceof ModelLimitError)) throw error;
+      bounds = error.message;
+    }
     if (rules !== this.#rules) {
       // Which files are generated or excluded may have changed anywhere.
       for (const path of sources.keys()) changed.add(path);
@@ -369,20 +409,28 @@ export class SemanticModel {
       frozenBefore.delete(change.from);
       frozenBefore.set(
         change.to,
-        held.map((d) => ({ ...d, locator: { ...d.locator, path: change.to } }))
+        held.map((d) => ({
+          ...d,
+          locator: { ...d.locator, path: change.to },
+          symbol: movedKey(d.symbol, change.from, change.to),
+        }))
       );
     }
-    const structure = analyzer.analyze({
-      partition: this.#options.partition,
-      files: sources,
-      rules,
-      previous: this.#structure,
-      changed,
-    });
+    const structure =
+      bounds === null
+        ? analyzer.analyze({
+            partition: this.#options.partition,
+            files: sources,
+            rules,
+            // A position over the bounds left no analysis to go on from.
+            previous: this.#bounds === null ? this.#structure : null,
+            changed,
+          })
+        : unanalyzed(analyzer.version, sources, rules);
     const frozen = freeze(frozenBefore, structure);
     const { map, change } = nextIdentity(
       this.#identity,
-      shapesOf(structure, frozen),
+      shapesOf(structure, frozen, frozenBefore),
       entry.declared ?? [],
       { seq: entry.seq, entry: entry.id }
     );
@@ -393,6 +441,7 @@ export class SemanticModel {
     this.#frozen = frozen;
     this.#identity = map;
     this.#work = structure.work;
+    this.#bounds = bounds;
     this.#usage = null;
     this.#history.push(change);
     const keep = Math.max(1, this.#options.history ?? 32);
@@ -420,7 +469,9 @@ export class SemanticModel {
           : [];
     const usage = this.#usageIndex();
     return declarations.map((d) => ({
-      id: d.ambiguous ? null : this.idOf(d.symbol),
+      id: d.ambiguous
+        ? null
+        : (this.#identity.byLocator.get(locatorKey(d.locator)) ?? null),
       locator: d.locator,
       display: formatLocator(d.locator),
       line: d.name.line,
@@ -457,11 +508,13 @@ export class SemanticModel {
     const ambiguousLocators = new Set<string>();
     let analyzed = 0;
     let ambiguities = 0;
+    let unresolved = 0;
     for (const file of this.#structure.files.values()) {
       if (file.generated) generated.push(file.path);
       if (file.status === 'analyzed') {
         analyzed += 1;
         ambiguities += file.ambiguities.length;
+        unresolved += file.unresolved;
         for (const d of file.declarations) {
           if (d.ambiguous) ambiguousLocators.add(formatLocator(d.locator));
         }
@@ -487,6 +540,7 @@ export class SemanticModel {
       excluded,
       generated,
       ambiguities,
+      unresolved,
       ambiguousLocators: [...ambiguousLocators].sort(),
       unverified,
     };
@@ -586,32 +640,69 @@ function freeze(
 }
 
 // The merged symbols identity works on: analyzed files' declarations, and
-// the held declarations of files that do not analyze, marked unverified.
+// the held declarations of files that do not analyze, marked unverified. A
+// symbol merged across files stays one while one of its files does not
+// analyze: the held declarations join the declarations elsewhere that were
+// in their group when that file last analyzed (rule 7).
 function shapesOf(
   structure: Structure,
-  frozen: ReadonlyMap<string, readonly Declaration[]>
+  frozen: ReadonlyMap<string, readonly Declaration[]>,
+  before: ReadonlyMap<string, readonly Declaration[]> = new Map()
 ): SymbolShape[] {
+  const parent = new Map<string, string>();
+  const find = (key: string): string => {
+    let at = key;
+    for (;;) {
+      const up = parent.get(at) ?? at;
+      if (up === at) return at;
+      at = up;
+    }
+  };
+  const union = (a: string, b: string): void => {
+    const x = find(a);
+    const y = find(b);
+    if (x !== y) parent.set(x < y ? y : x, x < y ? x : y);
+  };
+  const members: { d: Declaration; unverified: boolean }[] = [];
+  const held = new Set<string>();
+  for (const file of structure.files.values()) {
+    if (file.status === 'analyzed') {
+      for (const d of file.declarations) members.push({ d, unverified: false });
+    } else if (file.status === 'unanalyzed') {
+      for (const d of frozen.get(file.path) ?? []) {
+        members.push({ d, unverified: true });
+        held.add(d.symbol);
+      }
+    }
+  }
+  if (held.size > 0) {
+    const previousGroup = new Map<string, string>();
+    for (const declarations of before.values()) {
+      for (const d of declarations) {
+        previousGroup.set(locatorKey(d.locator), d.symbol);
+      }
+    }
+    for (const { d, unverified } of members) {
+      if (unverified) continue;
+      const was = previousGroup.get(locatorKey(d.locator));
+      if (was !== undefined && held.has(was)) union(was, d.symbol);
+    }
+  }
   const groups = new Map<
     string,
     { locators: Map<string, Locator>; ambiguous: boolean; unverified: boolean }
   >();
-  const add = (declarations: readonly Declaration[], unverified: boolean) => {
-    for (const d of declarations) {
-      const group = groups.get(d.symbol) ?? {
-        locators: new Map<string, Locator>(),
-        ambiguous: false,
-        unverified: false,
-      };
-      group.locators.set(locatorKey(d.locator), d.locator);
-      group.ambiguous ||= d.ambiguous;
-      group.unverified ||= unverified;
-      groups.set(d.symbol, group);
-    }
-  };
-  for (const file of structure.files.values()) {
-    if (file.status === 'analyzed') add(file.declarations, false);
-    else if (file.status === 'unanalyzed')
-      add(frozen.get(file.path) ?? [], true);
+  for (const { d, unverified } of members) {
+    const root = find(d.symbol);
+    const group = groups.get(root) ?? {
+      locators: new Map<string, Locator>(),
+      ambiguous: false,
+      unverified: false,
+    };
+    group.locators.set(locatorKey(d.locator), d.locator);
+    group.ambiguous ||= d.ambiguous;
+    group.unverified ||= unverified;
+    groups.set(root, group);
   }
   return [...groups.entries()]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
@@ -620,4 +711,47 @@ function shapesOf(
       ambiguous: g.ambiguous,
       unverified: g.unverified,
     }));
+}
+
+// A structure in which no file is analyzed: the workspace is over the
+// model's bounds at this position.
+function unanalyzed(
+  version: AnalyzerVersion,
+  sources: ReadonlyMap<string, SourceInput>,
+  rules: RepositoryRules
+): Structure {
+  const files = new Map<string, FileAnalysis>();
+  for (const path of [...sources.keys()].sort()) {
+    const input = sources.get(path) as SourceInput;
+    files.set(path, {
+      path,
+      contentId: input.contentId,
+      status: rules.excluded(path) ? 'excluded' : 'unanalyzed',
+      reason: rules.excluded(path) ? null : 'bounds',
+      generated: rules.generated(path),
+      diagnostics: [],
+      declarations: [],
+      references: [],
+      calls: [],
+      imports: [],
+      ambiguities: [],
+      unresolved: 0,
+    });
+  }
+  return {
+    analyzer: version,
+    files,
+    work: { parsed: [], resolved: [], reused: 0 },
+  };
+}
+
+// A group key, which is a locator key, with its path moved.
+function movedKey(key: string, from: string, to: string): string {
+  const [path, container, name, kind] = JSON.parse(key) as [
+    string,
+    string[],
+    string,
+    string,
+  ];
+  return path === from ? JSON.stringify([to, container, name, kind]) : key;
 }

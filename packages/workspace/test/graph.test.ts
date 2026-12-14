@@ -5,7 +5,12 @@ import { Identity } from '@thaddeus.run/identity';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { beforeAll, describe, expect, test } from 'bun:test';
 
-import { type GraphResult, type JournalEntry, journalKey } from '../src';
+import {
+  entryId,
+  type GraphResult,
+  type JournalEntry,
+  journalKey,
+} from '../src';
 import {
   authorize,
   DUMMY_READ,
@@ -418,5 +423,61 @@ describe('THA-36 workspace symbol graph', () => {
       state: 'ready',
       at: { seq: 6 },
     });
+
+    // Past the bounds after the base, saves are applied with nothing
+    // analyzed: the graph keeps up with the head, says why it shows no
+    // analysis, and holds every id until the workspace is back within them.
+    const bounded = await reopen({
+      analyzer,
+      graph: { graphLimits: { files: 4 } },
+    });
+    const boundedRead = await reader(bounded, alice);
+    const past = await bounded.workspaces.graph(boundedRead, workspace, {
+      path: 'src/auth.ts',
+    });
+    expect(past).toMatchObject({
+      state: 'unavailable',
+      head: { seq: 6 },
+      at: { seq: 6 },
+      coverage: { analyzed: 0 },
+      file: { status: 'unanalyzed', reason: 'bounds' },
+    });
+    expect(past.reason).toContain("over the analyzer's bound of 4");
+    const held = Object.fromEntries(
+      (past.file?.symbols ?? []).map((x) => [x.display, x.id])
+    );
+    expect(held).toEqual(
+      Object.fromEntries(
+        Object.entries(await ids(s, read, workspace, ['src/auth.ts']))
+      )
+    );
+
+    // A model whose last entry the journal no longer holds is built again
+    // from the base; a record stored under another sequence is a damaged
+    // record, never a read that goes on forever.
+    const key1 = journalKey('acme', 'web', workspace, 1);
+    const first = (await s.backend.get(key1)) as Uint8Array;
+    const fresh = await reopen({ analyzer });
+    const freshRead = await reader(fresh, alice);
+    await fresh.workspaces.graph(freshRead, workspace);
+    const sixth = journalKey('acme', 'web', workspace, 6);
+    const six = (await s.backend.get(sixth)) as Uint8Array;
+    const moved = decodeRecord(six) as JournalEntry;
+    const { id: _id, ...body } = { ...moved, at: moved.at + 1 };
+    await s.backend.put(sixth, encodeRecord({ ...body, id: entryId(body) }));
+    expect(
+      (await fresh.workspaces.graph(freshRead, workspace)).update
+    ).toMatchObject({ rebuilt: true });
+    await s.backend.put(sixth, six);
+    await s.backend.put(
+      key1,
+      encodeRecord({ ...(decodeRecord(first) as JournalEntry), seq: 0 })
+    );
+    const damaged = await reopen({ analyzer });
+    await refused(
+      damaged.workspaces.graph(await reader(damaged, alice), workspace),
+      'invalid_record'
+    );
+    await s.backend.put(key1, first);
   });
 });

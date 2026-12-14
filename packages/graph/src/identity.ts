@@ -89,11 +89,18 @@ export interface IdentityChange {
 }
 
 /** `hash(domain tag, entry id, birth locator)`, rule 6. */
-export function symbolId(entry: string, birth: Locator): string {
+export function symbolId(
+  entry: string,
+  birth: Locator,
+  // How many symbols this entry gave the same birth locator before this
+  // one: a declaration created, renamed away and created again in one
+  // entry. 0 for all others, which leaves their ids as the bare hash.
+  ordinal = 0
+): string {
   return bytesToHex(
     blake3(
       new TextEncoder().encode(
-        `${SYMBOL_ID_DOMAIN}\0${entry}\0${locatorKey(birth)}`
+        `${SYMBOL_ID_DOMAIN}\0${entry}\0${locatorKey(birth)}${ordinal === 0 ? '' : `\0${ordinal}`}`
       )
     )
   );
@@ -123,6 +130,28 @@ function startsWith(
     container.length >= prefix.length &&
     prefix.every((part, i) => container[i] === part)
   );
+}
+
+// Orders births by birth locator, then by the step that took each away from
+// it, a symbol never taken away last.
+function byOrigin(
+  a: { readonly birth: Locator; readonly left: number },
+  b: { readonly birth: Locator; readonly left: number }
+): number {
+  const order = byLocator(a.birth, b.birth);
+  if (order !== 0) return order;
+  return a.left === b.left ? 0 : a.left < b.left ? -1 : 1;
+}
+
+// The locator a key names.
+function parseLocator(key: string): Locator {
+  const [path, container, name, kind] = JSON.parse(key) as [
+    string,
+    string[],
+    string,
+    Locator['kind'],
+  ];
+  return { path, container, name, kind };
 }
 
 // A locator inside the container `from` names, carried to sit inside `to`;
@@ -170,11 +199,42 @@ export function nextIdentity(
   for (const [id, symbol] of previous.symbols) {
     current.set(id, [...symbol.locators]);
   }
+  // The container each symbol sat in when the entry began, by id. A
+  // container rename carries the members it had then, not whatever an
+  // earlier step of the entry moved under its name, so a swap of two
+  // classes keeps each class's members.
+  const holder = new Map<string, string>();
+  for (const [id, symbol] of previous.symbols) {
+    for (const l of symbol.locators) {
+      if (CONTAINERS.has(l.kind)) {
+        holder.set(JSON.stringify([l.path, [...l.container, l.name]]), id);
+      }
+    }
+  }
+  const parentOf = new Map<string, string>();
+  for (const [id, symbol] of previous.symbols) {
+    for (const l of symbol.locators) {
+      if (l.container.length === 0) continue;
+      const owner = holder.get(JSON.stringify([l.path, l.container]));
+      if (owner !== undefined && owner !== id) parentOf.set(id, owner);
+    }
+  }
+  const within = (id: string, container: string): boolean => {
+    const seen = new Set<string>();
+    for (let at = parentOf.get(id); at !== undefined; at = parentOf.get(at)) {
+      if (at === container) return true;
+      if (seen.has(at)) return false;
+      seen.add(at);
+    }
+    return false;
+  };
   const declaredTo = new Map<string, string>();
   const declaredOut: { id: string; from: Locator; to: Locator }[] = [];
   const unresolved: DeclaredChange[] = [];
-  // Renames of symbols born in this entry: final locator to birth locator.
-  const bornRenames: { from: Locator; to: Locator }[] = [];
+  // Symbols born in this entry and renamed or moved by a later step: the
+  // locator each holds now, to the locator it was born at and the step
+  // that first took it away from there.
+  const births = new Map<string, { birth: Locator; left: number }>();
   const rewrite = (
     id: string,
     map: (l: Locator) => Locator | null
@@ -185,46 +245,85 @@ export function nextIdentity(
       const to = map(l);
       if (to === null) return l;
       moved = true;
+      // The id no longer claims where it was; a later declaration there is
+      // another symbol.
+      if (declaredTo.get(locatorKey(l)) === id) {
+        declaredTo.delete(locatorKey(l));
+      }
       declaredTo.set(locatorKey(to), id);
       return to;
     });
     if (moved) current.set(id, next);
     return moved;
   };
-  for (const change of declared) {
+  declared.forEach((change, step) => {
     if (change.kind === 'move') {
-      let any = false;
       for (const id of current.keys()) {
-        if (
-          rewrite(id, (l) =>
-            l.path === change.from ? { ...l, path: change.to } : null
-          )
-        ) {
-          any = true;
-        }
+        rewrite(id, (l) =>
+          l.path === change.from ? { ...l, path: change.to } : null
+        );
       }
-      if (!any) unresolved.push(change);
-      continue;
+      for (const [key, entry] of [...births]) {
+        const l = parseLocator(key);
+        if (l.path !== change.from) continue;
+        births.delete(key);
+        births.set(locatorKey({ ...l, path: change.to }), entry);
+      }
+      return;
     }
     if (typeof change.symbol !== 'string') {
-      bornRenames.push({ from: change.from, to: change.to });
-      continue;
+      const from = locatorKey(change.from);
+      const entry = births.get(from) ?? {
+        birth: change.symbol.born,
+        left: step,
+      };
+      births.delete(from);
+      births.set(locatorKey(change.to), entry);
+      return;
     }
     const target = change.symbol;
     const fromKey = locatorKey(change.from);
-    if (!(current.get(target) ?? []).some((l) => locatorKey(l) === fromKey)) {
+    const held = current.get(target) ?? [];
+    if (!held.some((l) => locatorKey(l) === fromKey)) {
       unresolved.push(change);
-      continue;
+      return;
+    }
+    // A rename in place renames every declaration of a merged symbol, such
+    // as an interface declared in two files; a move renames the one it
+    // names.
+    const renames = new Map<string, { from: Locator; to: Locator }>();
+    for (const l of held) {
+      const same =
+        locatorKey(l) === fromKey ||
+        (change.from.path === change.to.path &&
+          l.kind === change.from.kind &&
+          l.name === change.from.name &&
+          l.container.join('\0') === change.from.container.join('\0'));
+      if (same) {
+        renames.set(locatorKey(l), {
+          from: l,
+          to:
+            locatorKey(l) === fromKey
+              ? change.to
+              : { ...change.to, path: l.path },
+        });
+      }
     }
     for (const id of current.keys()) {
-      rewrite(id, (l) =>
-        id === target && locatorKey(l) === fromKey
-          ? change.to
-          : carried(l, change.from, change.to)
-      );
+      const member = within(id, target);
+      rewrite(id, (l) => {
+        const own = id === target ? renames.get(locatorKey(l)) : undefined;
+        if (own !== undefined) return own.to;
+        if (!member) return null;
+        for (const { from, to } of renames.values()) {
+          const inside = carried(l, from, to);
+          if (inside !== null) return inside;
+        }
+        return null;
+      });
     }
     declaredOut.push({ id: target, from: change.from, to: change.to });
-  }
+  });
 
   // Which id each locator carries now. A declared change wins over an id
   // that merely held the locator before.
@@ -287,19 +386,13 @@ export function nextIdentity(
     }
   });
 
-  // Rule 6: mint the rest from their birth locators.
-  const birthOf = (l: Locator): Locator => {
-    let at = l;
-    for (let i = bornRenames.length - 1; i >= 0; i -= 1) {
-      const { from, to } = bornRenames[i] as { from: Locator; to: Locator };
-      if (locatorKey(at) === locatorKey(to)) at = from;
-      else at = carried(at, to, from) ?? at;
-    }
-    return at;
-  };
+  // Rule 6: mint the rest from their birth locators. Two symbols born at
+  // one locator in this entry, one renamed away before the other was
+  // written, take ordinals in the order they left it.
   const symbols = new Map<string, IdentifiedSymbol>();
   const born: { id: string; locator: Locator }[] = [];
   let kept = 0;
+  const fresh: { index: number; birth: Locator; left: number }[] = [];
   shapes.forEach((shape, index) => {
     if (shape.ambiguous) return;
     const id = chosen[index];
@@ -314,18 +407,37 @@ export function nextIdentity(
       kept += 1;
       return;
     }
-    const birth = [...shape.locators].map(birthOf).sort(byLocator)[0];
-    if (birth === undefined) return;
-    const minted = symbolId(at.entry, birth);
-    if (symbols.has(minted)) return;
-    symbols.set(minted, {
-      id: minted,
-      locators: shape.locators,
-      born: { seq: at.seq, entry: at.entry, locator: birth },
-      unverified: shape.unverified,
-    });
-    born.push({ id: minted, locator: birth });
+    const origins = shape.locators
+      .map((l) => births.get(locatorKey(l)) ?? { birth: l, left: Infinity })
+      .sort(byOrigin);
+    const first = origins[0];
+    if (first !== undefined) fresh.push({ index, ...first });
   });
+  const ordinals = new Map<string, number>();
+  fresh
+    .sort((a, b) => {
+      const order = byOrigin(a, b);
+      return order !== 0
+        ? order
+        : byLocator(shapes[a.index]?.locators[0], shapes[b.index]?.locators[0]);
+    })
+    .forEach(({ index, birth }) => {
+      const key = locatorKey(birth);
+      const ordinal = ordinals.get(key) ?? 0;
+      ordinals.set(key, ordinal + 1);
+      const minted = symbolId(at.entry, birth, ordinal);
+      if (symbols.has(minted)) {
+        throw new Error(`two symbols would take the id ${minted}`);
+      }
+      const shape = shapes[index];
+      symbols.set(minted, {
+        id: minted,
+        locators: shape.locators,
+        born: { seq: at.seq, entry: at.entry, locator: birth },
+        unverified: shape.unverified,
+      });
+      born.push({ id: minted, locator: birth });
+    });
 
   const ended: IdentityChange['ended'][number][] = [];
   for (const [id, before] of previous.symbols) {

@@ -38,10 +38,11 @@ symbol at a time, and the graph needs every reference in a file at once. The
 adapter asks the checker about each identifier in the files it re-analyzes.
 
 **Inputs from outside the revision.** Only one: the compiler's standard library
-declarations, `lib.esnext.full.d.ts` and the files it references (ES next and
-the DOM). They ship inside the pinned `typescript` package, and the adapter
-hashes their text into its version string, for example
-`typescript@5.9.2+thaddeus.1+lib.5b1f0c2e9d4a`. Nothing is installed:
+declarations. By default that is `lib.esnext.full.d.ts` and the files it
+references (ES next and the DOM); a host may pass another set. They ship inside
+the pinned `typescript` package, and the adapter hashes their text into its
+version string: `typescript@5.9.2+thaddeus.1+lib.dd1868ccd5d9` for the default
+set, `…+lib.615527a6b439` for ThadHub's ES5 set. Nothing is installed:
 `node_modules`, `@types/*`, `tsconfig.json` and `package.json` are not read. An
 import of a package therefore does not resolve. When the imported name matches
 an exported declaration in the workspace, the graph reports an
@@ -57,19 +58,36 @@ content id, so workspaces on one base parse each base file once per process.
 Programs and identity maps are per workspace. The cache never crosses tenants,
 as section 6 of the THA-70 design requires for derived results.
 
-**Memory and latency.** No targets are set here; THA-117 owns them. One
-measurement, not a target: on the 4-vCPU KVM host, analyzing this repository's
+**Memory and latency.** No targets are set here; THA-117 owns them. These are
+measurements on the 4-vCPU KVM host, not targets. Analyzing this repository's
 `packages/` (280 TypeScript files) from nothing took 5.7 s and about 580 MB of
 resident memory in Bun, and an entry that touched one widely imported file
-re-analyzed 21 files in 0.77 s. ThadHub bounds a graph at 300 supported files
-and 4 MiB, and answers `unavailable` past that.
+re-analyzed 21 files in 0.77 s. For the 15 files of `packages/graph/src` and
+`packages/workspace/src` the analyzer held 55 MB of heap with the default
+library, 45 MB with ES next alone, 34 MB with ES5 and 11 MB with none.
+
+A tenant object's isolate is bounded at 128 MB, and with the default library the
+local hub lost its Worker on those 15 files. ThadHub therefore analyzes against
+the ES5 library, so built-ins of later editions resolve to nothing and more
+member accesses are reported as ambiguous than with the default, never resolved
+wrongly. It bounds a graph at 200 supported files and 1 MiB, and each file at
+256 KiB.
 
 ## The model
 
 A model starts at a workspace's base and applies journal entries in order.
-`apply` reads only the supported files an entry changed, asks the analyzer for
-the new structure and derives the identity map. It changes nothing when it
-throws, so the same entry can be applied again.
+`apply` reads only the supported files an entry changed, through the loader the
+caller passes, asks the analyzer for the new structure and derives the identity
+map. It changes nothing when it throws, so the same entry can be applied again,
+and it refuses a second `apply` while one runs.
+
+A workspace whose base is over the model's bounds gets no model. One that goes
+over them later has its entries applied with no file analyzed: every supported
+file counts as unanalyzed with reason `bounds`, so its symbols keep their ids,
+unverified, until the workspace is back within the bounds. The bounds are
+therefore part of what identity depends on: two services with different bounds
+can disagree about a symbol renamed by hand while a workspace was over one of
+them.
 
 ### Incremental analysis
 
@@ -79,16 +97,24 @@ change can affect them. After an entry it works them out again for:
 - the files the entry changed, and files that started or stopped analyzing;
 - files whose imports now resolve to another path, which happens when a path is
   added or removed;
-- every file that imports any of those, directly or through other imports;
-- every file that declares into the global scope or augments a module, since
-  such a file can merge with declarations anywhere.
+- every file that imports any of those, directly or through other imports, where
+  an import includes `import type`, `import("…")` with or without options, JSDoc
+  `import("…")` types, `/// <reference path>` and the module a
+  `declare module './a'` augments;
+- every file, when that set reaches a file that declares into the global scope
+  or augments a module, since any file may use what such a file declares;
+- every file with a declaration whose group key moved, and every file whose kept
+  results name a group key that moved. Group keys are worked out for every
+  declaration on every run, so a merge that changes anywhere, such as an
+  augmentation that starts to target another file, is never left stale.
 
-When a changed file declares into the global scope, every file is analyzed
-again. Name-matched candidates for unresolved members and imports are filled in
-again on every run, from the current declarations, because a new declaration
-anywhere can become a candidate. A test checks that a model brought forward
-through several entries holds exactly the structure a model built from nothing
-holds.
+Name-matched candidates for unresolved members and imports are filled in again
+on every run, from the current declarations, because a new declaration anywhere
+can become a candidate. Tests check that a model brought forward through entries
+holds exactly the structure a model built from nothing holds, for plain imports,
+a global declared from an import, a module augmentation, a JSDoc import type and
+a dynamic import with options, and that a parse cache too small to keep anything
+gives the same ids as one that keeps everything.
 
 ### Coverage
 
@@ -107,19 +133,42 @@ Every answer says how complete it is:
   `unresolved-import`, `unanalyzed-target` (an import of a file that does not
   analyze), `eval`, `with`, `computed-require` and `computed-import`;
 - ambiguous locators: two declarations at one locator that do not merge, such as
-  two function bodies, two classes or two `let`s. They get no id.
+  two function bodies, two classes, `let x` beside `var x`, or a non-exported
+  interface in two blocks of one namespace. The checker's symbols decide. They
+  get no id;
+- `unresolved`: member accesses and imports that resolve to nothing and name no
+  declared symbol of the workspace, such as `x.a()` on an untyped `x` when
+  nothing declares `a`. They are counted, not listed, since no symbol of the
+  workspace can be behind them.
 
 ### Identity
 
 `nextIdentity` applies the rules of section 6 in order. Declared changes come
-first (renames by id or by birth locator, container renames carrying their
-members, file moves carrying every symbol in the file). Then a locator present
-before and after keeps its id. A symbol whose locators now fall into two symbols
-splits: its id ends and each part is new. Two symbols that merge both end, since
-nothing says which continues. A symbol whose locator turns ambiguous ends for
-the same reason. Everything else is minted as
-`blake3(domain, entry id, birth locator)`. A file that stops analyzing keeps its
-last analyzed declarations, flagged unverified, until it analyzes again.
+first:
+
+- A rename names a symbol by id, or by the locator it was born at when an
+  earlier step of the entry created it. A rename in place renames every
+  declaration of a merged symbol, such as an interface declared in two files. A
+  rename takes the id off the locator it leaves, so in `f → a`, `a → z` a new
+  `a` is another symbol.
+- A container rename carries the members the container had when the entry began,
+  not whatever an earlier step moved under its name, so swapping two classes
+  keeps each class's members.
+- A file move carries every symbol in the file, and the birth locators of
+  symbols born earlier in the entry move with it.
+
+Then a locator present before and after keeps its id. A symbol whose locators
+now fall into two symbols splits: its id ends and each part is new. Two symbols
+that merge both end, since nothing says which continues. A symbol whose locator
+turns ambiguous ends for the same reason. Everything else is minted as
+`blake3(domain, entry id, birth locator)`. Two symbols born at one locator in
+one entry, one renamed away before the other was written, take ordinals in the
+order they left it, so they never share an id.
+
+A file that stops analyzing keeps its last analyzed declarations, flagged
+unverified, until it analyzes again. A symbol merged across files stays one
+while one of its files does not analyze: the held declarations join the
+declarations elsewhere that were in their group when the file last analyzed.
 
 Symbols already in a workspace's base are born at the base's head record, so
 every workspace on one base gives them the same ids. Carrying identity across
@@ -139,13 +188,25 @@ HTTP or MCP yet; THA-42 and THA-148 own the query API.
 - Each call applies at most `graphEntries` journal entries (256 by default) and
   answers `behind` when more remain, so a long journal never makes one call
   unbounded.
-- Each entry is read from the backend and checked: its id hashes its fields, it
-  follows the entry before it, and every change starts from what the model
-  holds. A damaged entry is `invalid_record`, never a graph.
-- A workspace over the model's bounds answers `unavailable` with the bound, and
-  is not read again until its journal moves. An analyzer that throws leaves the
+- Each entry is read from the backend and checked: it decodes, its id hashes its
+  fields, it follows the entry before it, and every change starts from what the
+  model holds. A damaged entry is `invalid_record`, never a graph. A backend or
+  key custody failure is the caller's error to see and retry, never reported as
+  an analyzer failure.
+- Files are read with the caller's authorization on every call, never with the
+  one the model was opened with, and a file outside the caller's reach is
+  refused without naming it. A graph that describes an earlier entry is answered
+  only if the caller can read every file of that entry.
+- A model whose last entry the journal no longer holds is built again from the
+  base.
+- A base over the model's bounds answers `unavailable` with the bound. A
+  workspace that goes over them later answers `unavailable` at the head, with
+  every file unanalyzed and every id held. An analyzer that throws leaves the
   model at the last entry it analyzed and answers `failed` with the message; the
   next call tries again.
+- The journal is read again before answering, so `ready` means the model
+  describes the head entry, by sequence and id, also when another process
+  committed meanwhile.
 - The answer carries `head` (where the journal stands), `at` (the entry and
   revision the graph describes), the analyzer version, coverage, counts, what
   the call did (`rebuilt`, entries applied, files parsed, resolved and reused,
@@ -163,7 +224,9 @@ analyzed, recent identity changes, and the selected file's symbols with their
 ids. ThadHub is development surface for this: the Vite build defines
 `__HUB_ANALYZER__` false when `HUB_STATE=cloudflare`, which only
 `moonx hub:deploy` sets, so a deployed Worker contains neither the analyzer nor
-the compiler, and its inspector answers `unavailable` as before.
+the compiler, and its inspector shows what it showed before. A build made that
+way had no compiler code in it, and its server bundle was 60 MB against 82 MB
+for a local build.
 
 ## What this does not do
 

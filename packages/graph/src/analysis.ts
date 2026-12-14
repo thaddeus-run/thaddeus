@@ -159,7 +159,9 @@ export interface Diagnostic extends Span {
  */
 export type FileStatus = 'analyzed' | 'unanalyzed' | 'excluded';
 
-export type UnanalyzedReason = 'syntax' | 'encoding' | 'too-large';
+// `bounds`: the whole workspace is over the bounds of the model that
+// analyzes it, so no file is analyzed at this revision.
+export type UnanalyzedReason = 'syntax' | 'encoding' | 'too-large' | 'bounds';
 
 /** Everything one analyzer run knows about one supported file. */
 export interface FileAnalysis {
@@ -174,6 +176,11 @@ export interface FileAnalysis {
   readonly calls: readonly Call[];
   readonly imports: readonly Import[];
   readonly ambiguities: readonly Ambiguity[];
+  // Member accesses and imports that resolve to nothing and name no
+  // declared symbol of the workspace, such as `x.a()` on an untyped `x`
+  // when nothing declares `a`. Counted rather than listed, since no
+  // symbol of the workspace can be behind them.
+  readonly unresolved: number;
 }
 
 /** One supported file as the model hands it to an analyzer. */

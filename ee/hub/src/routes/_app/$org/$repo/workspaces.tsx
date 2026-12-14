@@ -498,7 +498,13 @@ const UNANALYZED: Record<string, string> = {
   syntax: 'syntax error',
   encoding: 'not UTF-8',
   'too-large': 'over the size bound',
+  bounds: 'the workspace is over the analyzer bounds',
 };
+
+// Ends `text` with a full stop unless the compiler's message already does.
+function sentence(text: string): string {
+  return text.endsWith('.') ? text : `${text}.`;
+}
 
 // "the base" or "save #n": the journal position a graph describes.
 function saveName(seq: number): string {
@@ -599,11 +605,13 @@ function GraphPanel({
             </p>
           )}
           <p className="text-muted">
-            {coverage.ambiguities} places the analyzer cannot resolve statically
+            {coverage.ambiguities} places that may refer to a symbol but cannot
+            be resolved statically · {coverage.unresolved} that resolve to
+            nothing and name no symbol here
             {coverage.ambiguousLocators.length > 0 &&
-              ` · ${coverage.ambiguousLocators.length} names declared twice, with no id`}
+              ` · ${coverage.ambiguousLocators.length} ${coverage.ambiguousLocators.length === 1 ? 'name' : 'names'} declared twice, with no id`}
             {coverage.unverified > 0 &&
-              ` · ${coverage.unverified} symbols held from their file's last analyzed save`}
+              ` · ${coverage.unverified} ${coverage.unverified === 1 ? 'symbol' : 'symbols'} held from ${coverage.unverified === 1 ? "its file's" : "their files'"} last analyzed save`}
           </p>
         </>
       )}
@@ -668,10 +676,14 @@ function FileGraph({ file }: { file: GraphFile }): ReactNode {
       )}
       {file.status === 'unanalyzed' && (
         <p>
-          Not analyzed: {UNANALYZED[file.reason ?? 'syntax']}
-          {file.diagnostics[0] !== undefined &&
-            ` at line ${file.diagnostics[0].line}: ${file.diagnostics[0].message}`}
-          . Its symbols keep the ids from its last analyzed save.
+          {sentence(
+            `Not analyzed: ${UNANALYZED[file.reason ?? 'syntax']}${
+              file.diagnostics[0] === undefined
+                ? ''
+                : ` at line ${file.diagnostics[0].line}: ${file.diagnostics[0].message}`
+            }`
+          )}{' '}
+          Its symbols keep the ids from its last analyzed save.
         </p>
       )}
       {file.generated && <p className="text-muted">Generated file.</p>}

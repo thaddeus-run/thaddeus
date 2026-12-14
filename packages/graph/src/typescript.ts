@@ -265,6 +265,8 @@ interface Internal {
   readonly resolved: ReadonlyMap<string, Resolved>;
   // Each analyzed file's resolved import targets, for the reverse closure.
   readonly targets: ReadonlyMap<string, readonly string[]>;
+  // Locators where the checker found two distinct symbols, per file.
+  readonly ambiguous: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
 const MEMBER_KINDS: ReadonlySet<SymbolKind> = new Set([
@@ -480,12 +482,6 @@ export class TypeScriptAnalyzer implements Analyzer {
     if (previous === undefined || globalChange) {
       for (const path of analyzable) affected.add(path);
     } else if (changed.size > 0) {
-      // A file that declares into the global scope or augments a module
-      // can merge with declarations anywhere, so it is resolved again
-      // whenever anything changed.
-      for (const path of analyzable) {
-        if (parsed.get(path)?.global === true) changed.add(path);
-      }
       const importers = new Map<string, string[]>();
       for (const [path, list] of targets) {
         for (const target of list) {
@@ -502,13 +498,23 @@ export class TypeScriptAnalyzer implements Analyzer {
         if (analyzable.has(path)) affected.add(path);
         for (const importer of importers.get(path) ?? []) queue.push(importer);
       }
+      // A file that declares into the global scope or augments a module
+      // passes what reached it on to every file, since any file may use
+      // what it declares.
+      if ([...affected].some((path) => parsed.get(path)?.global === true)) {
+        for (const path of analyzable) affected.add(path);
+      }
     }
 
-    // One program over the analyzable files; only affected files are asked
-    // anything, and the checker resolves lazily.
+    // One program over the analyzable files whenever anything changed. Group
+    // keys and ambiguous locators are worked out for every file, since a
+    // merge can change anywhere; references, calls and imports only for the
+    // affected files and for files whose results name a group that moved.
     const resolved = new Map<string, Resolved>();
     const resolvedNow: string[] = [];
-    if (affected.size > 0) {
+    let ambiguous =
+      previous?.ambiguous ?? new Map<string, ReadonlySet<string>>();
+    if (changed.size > 0 || previous === undefined) {
       const program = ts.createProgram({
         rootNames: [...analyzable].sort().map(toName),
         options: PROGRAM_OPTIONS,
@@ -516,16 +522,90 @@ export class TypeScriptAnalyzer implements Analyzer {
       });
       const checker = program.getTypeChecker();
       const index = new DeclarationIndex(parsed, analyzable);
+      const symbols = new Map<ts.Node, ts.Symbol | undefined>();
+      const groupCache = new Map<ts.Node, string>();
+      const groupFor = (node: ts.Node): string | null => {
+        const found = index.byNode.get(node);
+        if (found === undefined) return null;
+        let group = groupCache.get(node);
+        if (group === undefined) {
+          group = groupOf(
+            found.file.drafts[found.index],
+            checker,
+            index,
+            symbols
+          );
+          groupCache.set(node, group);
+        }
+        return group;
+      };
+      const now = new Map<string, string[]>();
+      const ambiguousNow = new Map<string, ReadonlySet<string>>();
+      for (const path of analyzable) {
+        const file = parsed.get(path) as Parsed;
+        now.set(
+          path,
+          file.drafts.map((d) => groupFor(d.node) as string)
+        );
+        // Two distinct symbols at one locator, such as `let x` and `var x`
+        // or a non-exported interface in two blocks of one namespace.
+        const at = new Map<string, Set<ts.Symbol>>();
+        for (const draft of file.drafts) {
+          const symbol = symbols.get(draft.node);
+          if (symbol === undefined) continue;
+          const key = locatorKey(draft.locator);
+          const set = at.get(key) ?? new Set<ts.Symbol>();
+          set.add(symbol);
+          at.set(key, set);
+        }
+        const twice = new Set<string>();
+        for (const [key, set] of at) if (set.size > 1) twice.add(key);
+        ambiguousNow.set(path, twice);
+      }
+      ambiguous = ambiguousNow;
+      if (previous !== undefined) {
+        // Group keys that some declaration no longer carries.
+        const before = new Map<string, string>();
+        for (const [path, result] of previous.resolved) {
+          const file = previous.parsed.get(path);
+          file?.drafts.forEach((d, i) => {
+            const group = result.groups[i];
+            if (group !== undefined) before.set(locatorKey(d.locator), group);
+          });
+        }
+        const moved = new Set<string>();
+        for (const path of analyzable) {
+          const file = parsed.get(path) as Parsed;
+          const groups = now.get(path) as string[];
+          let differs = false;
+          file.drafts.forEach((d, i) => {
+            const old = before.get(locatorKey(d.locator));
+            if (old !== undefined && old !== groups[i]) {
+              moved.add(old);
+              differs = true;
+            }
+          });
+          if (differs) affected.add(path);
+        }
+        if (moved.size > 0) {
+          for (const path of analyzable) {
+            if (affected.has(path)) continue;
+            const kept = previous.resolved.get(path);
+            if (kept !== undefined && names(kept, moved)) affected.add(path);
+          }
+        }
+      }
       for (const path of [...affected].sort()) {
         const file = parsed.get(path) as Parsed;
         resolved.set(
           path,
           resolveFile(file, {
             checker,
-            index,
+            groupFor,
             targets: targets.get(path) ?? [],
             analyzable,
             paths,
+            groups: now.get(path) as string[],
           })
         );
         resolvedNow.push(path);
@@ -540,7 +620,7 @@ export class TypeScriptAnalyzer implements Analyzer {
       resolved.set(path, kept);
     }
 
-    const out = assemble(files, parsed, analyzable, resolved, rules);
+    const out = assemble(files, parsed, analyzable, resolved, rules, ambiguous);
     const work: AnalysisWork = {
       parsed: parsedNow.sort(),
       resolved: resolvedNow,
@@ -558,6 +638,7 @@ export class TypeScriptAnalyzer implements Analyzer {
       parsed,
       resolved,
       targets,
+      ambiguous,
     });
     return structure;
   }
@@ -670,6 +751,12 @@ function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
     ts.canHaveModifiers(node) &&
     (ts.getModifiers(node) ?? []).some((m) => m.kind === kind)
   );
+}
+
+// The JSDoc comments attached to a node. Types and links in them are code
+// in JavaScript files.
+function jsDocOf(node: ts.Node): readonly ts.Node[] {
+  return (node as { jsDoc?: readonly ts.Node[] }).jsDoc ?? [];
 }
 
 // The text of a declared name, or null for a computed one.
@@ -1055,13 +1142,26 @@ function importsOf(
         span: at(node.argument.literal),
         typeOnly: true,
       });
+    } else if (
+      ts.isModuleDeclaration(node) &&
+      ts.isStringLiteral(node.name) &&
+      ts.isSourceFile(node.parent) &&
+      ts.isExternalModule(node.parent)
+    ) {
+      // `declare module './a' { … }` in a module augments './a'.
+      out.push({
+        specifier: node.name.text,
+        kind: 'type',
+        span: at(node.name),
+        typeOnly: true,
+      });
     } else if (ts.isCallExpression(node)) {
       const [argument] = node.arguments;
       const literal =
         argument !== undefined && ts.isStringLiteralLike(argument)
           ? argument
           : null;
-      if (literal !== null && node.arguments.length === 1) {
+      if (literal !== null) {
         if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
           out.push({
             specifier: literal.text,
@@ -1082,6 +1182,7 @@ function importsOf(
         }
       }
     }
+    for (const doc of jsDocOf(node)) visit(doc);
     ts.forEachChild(node, visit);
   };
   visit(source);
@@ -1108,20 +1209,36 @@ class DeclarationIndex {
   }
 }
 
+// True when a file's kept results name one of `groups`.
+function names(result: Resolved, groups: ReadonlySet<string>): boolean {
+  return (
+    result.references.some((r) => groups.has(r.symbol)) ||
+    result.calls.some(
+      (c) => groups.has(c.to) || (c.from !== null && groups.has(c.from))
+    ) ||
+    result.ambiguities.some((a) => a.candidates.some((c) => groups.has(c)))
+  );
+}
+
 // The group key of a declaration: the key of the first locator, in sorted
-// order, among the declarations the checker merged with it.
+// order, among the declarations the checker merged with it. The symbol it
+// found is kept in `symbols`.
 function groupOf(
   draft: Draft,
   checker: ts.TypeChecker,
-  index: DeclarationIndex
+  index: DeclarationIndex,
+  symbols: Map<ts.Node, ts.Symbol | undefined>
 ): string {
   // A nameless default export has no name to ask about; the binder's own
   // symbol for the node stands in.
-  const symbol =
+  const found =
     (draft.nameNode === null
       ? undefined
       : checker.getSymbolAtLocation(draft.nameNode)) ??
     (draft.node as { symbol?: ts.Symbol }).symbol;
+  const symbol =
+    found === undefined ? undefined : checker.getExportSymbolOfSymbol(found);
+  symbols.set(draft.node, symbol);
   const keys = [locatorKey(draft.locator)];
   for (const node of symbol?.declarations ?? []) {
     const found = index.byNode.get(node);
@@ -1206,8 +1323,16 @@ function calleeName(node: ts.Node): ts.Node | null {
     expression = node.tagName;
   }
   if (expression === undefined) return null;
-  while (ts.isParenthesizedExpression(expression))
+  // `(x.open)()`, `x.open!()`, `(x.open as F)()` call what they wrap.
+  while (
+    ts.isParenthesizedExpression(expression) ||
+    ts.isNonNullExpression(expression) ||
+    ts.isAsExpression(expression) ||
+    ts.isTypeAssertionExpression(expression) ||
+    ts.isSatisfiesExpression(expression)
+  ) {
     expression = expression.expression;
+  }
   if (ts.isIdentifier(expression) || ts.isPrivateIdentifier(expression)) {
     return expression;
   }
@@ -1223,7 +1348,10 @@ function calleeName(node: ts.Node): ts.Node | null {
 
 interface ResolveContext {
   readonly checker: ts.TypeChecker;
-  readonly index: DeclarationIndex;
+  // The group key of a tracked declaration node, null for any other node.
+  readonly groupFor: (node: ts.Node) => string | null;
+  // This file's group keys, by declaration index.
+  readonly groups: readonly string[];
   // This file's import targets, in the order of its import drafts.
   readonly targets: readonly string[];
   readonly analyzable: ReadonlySet<string>;
@@ -1237,7 +1365,7 @@ function groupName(group: string): string {
 
 // References, calls, imports and ambiguities of one analyzable file.
 function resolveFile(file: Parsed, context: ResolveContext): Resolved {
-  const { checker, index } = context;
+  const { checker, groupFor, groups } = context;
   const { source, offsets } = file;
   const span = (start: number, end: number): Span => ({
     start: offsets.at(start),
@@ -1247,19 +1375,6 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
   const nodeSpan = (node: ts.Node): Span =>
     span(node.getStart(source), node.end);
 
-  // Group keys, computed once per declaration node in this run.
-  const groupCache = new Map<ts.Node, string>();
-  const groupFor = (node: ts.Node): string | null => {
-    const found = index.byNode.get(node);
-    if (found === undefined) return null;
-    let group = groupCache.get(node);
-    if (group === undefined) {
-      group = groupOf(found.file.drafts[found.index], checker, index);
-      groupCache.set(node, group);
-    }
-    return group;
-  };
-  const groups = file.drafts.map((draft) => groupFor(draft.node) as string);
   const ownGroups = [...new Set(groups)].sort();
 
   const imports: Import[] = file.imports.map((draft, i) => {
@@ -1290,10 +1405,10 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
   const calleeNodes = new Set<ts.Node>();
 
   // The declared symbol a node sits in, null at the top level.
+  const own = new Set(file.drafts.map((d) => d.node));
   const enclosing = (node: ts.Node): string | null => {
     for (let at = node.parent; at !== undefined; at = at.parent) {
-      const found = index.byNode.get(at);
-      if (found !== undefined && found.file === file) return groupFor(at);
+      if (own.has(at)) return groupFor(at);
     }
     return null;
   };
@@ -1512,11 +1627,41 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
       ts.isElementAccessExpression(node.parent) &&
       node.parent.argumentExpression === node
     ) {
-      reference(node, checker.getSymbolAtLocation(node), 'use');
+      const symbol = checker.getSymbolAtLocation(node);
+      if (symbol === undefined) {
+        byName.push({
+          ...nodeSpan(node),
+          reason: 'unresolved-member',
+          name: node.text,
+        });
+      } else {
+        reference(node, symbol, 'use');
+      }
     }
+    // `const { open } = box` names the property `open` of the box's type.
+    if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent)) {
+      const key = node.propertyName ?? node.name;
+      const name = nameText(key);
+      if (name !== null && !ts.isComputedPropertyName(key)) {
+        const property = checker
+          .getTypeAtLocation(node.parent)
+          .getProperty(name);
+        if (property === undefined) {
+          byName.push({ ...nodeSpan(key), reason: 'unresolved-member', name });
+        } else {
+          reference(key, property, 'use');
+        }
+      }
+    }
+    const bindingKey =
+      (node.parent as ts.Node | undefined) !== undefined &&
+      ts.isBindingElement(node.parent) &&
+      ts.isObjectBindingPattern(node.parent.parent) &&
+      node.parent.propertyName === node;
     if (
       (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) &&
-      !definitionNames.has(node)
+      !definitionNames.has(node) &&
+      !bindingKey
     ) {
       const symbol = checker.getSymbolAtLocation(node);
       const parent = node.parent;
@@ -1548,6 +1693,7 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
         }
       }
     }
+    for (const doc of jsDocOf(node)) visit(doc);
     ts.forEachChild(node, visit);
   };
   visit(source);
@@ -1563,7 +1709,8 @@ function assemble(
   parsed: ReadonlyMap<string, Parsed>,
   analyzable: ReadonlySet<string>,
   resolved: ReadonlyMap<string, Resolved>,
-  rules: AnalysisRequest['rules']
+  rules: AnalysisRequest['rules'],
+  twice: ReadonlyMap<string, ReadonlySet<string>>
 ): Map<string, FileAnalysis> {
   const members = new Map<string, Set<string>>();
   const exportsByName = new Map<string, Set<string>>();
@@ -1578,7 +1725,7 @@ function assemble(
       const key = `${locatorKey(draft.locator)}\0${draft.slot}`;
       slots.set(key, (slots.get(key) ?? 0) + 1);
     }
-    const ambiguous = new Set<string>();
+    const ambiguous = new Set<string>(twice.get(path) ?? []);
     for (const [key, count] of slots) {
       if (count > 1) ambiguous.add(key.split('\0')[0]);
     }
@@ -1617,6 +1764,7 @@ function assemble(
       path,
       contentId,
       generated,
+      unresolved: 0,
       references: [],
       calls: [],
       imports: [],
@@ -1673,11 +1821,13 @@ function assemble(
       references: result.references,
       calls: result.calls,
       imports: result.imports,
+      // A name that matches no declaration cannot refer to a symbol of the
+      // workspace: it is counted, not listed.
       ambiguities: [
         ...result.ambiguities,
-        // A name that matches no declaration here is not ours to report.
         ...named.filter((a) => a.candidates.length > 0),
       ].sort((a, b) => a.start - b.start),
+      unresolved: named.filter((a) => a.candidates.length === 0).length,
     });
   }
   return out;
