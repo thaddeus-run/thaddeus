@@ -253,9 +253,13 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
     // Fixture text is parsed, never run: `eval` and `with` here are code
     // the analyzer must report as unresolvable.
     const model = await open({
-      // As in Git, `src` names a file called src, not the directory's files.
+      // As in Git, `src` names a file called src, not the directory's files,
+      // and a range no pattern can hold matches nothing.
       '.gitattributes':
-        'gen/** linguist-generated\nfixtures/** -thaddeus-analyze\nsrc -thaddeus-analyze\n',
+        'gen/** linguist-generated\nfixtures/** -thaddeus-analyze\nsrc -thaddeus-analyze\n[z-a].ts -thaddeus-analyze\n',
+      // A reference path that climbs out of the repository names nothing.
+      'top.ts': '/// <reference path="../types.d.ts" />\nexport {};\n',
+      'types.d.ts': 'declare const typed: number;\n',
       'src/box.ts': `export class Box { open(): void {} ['close'](): void {} }
 export function poke(box: Box, key: 'open' | 'close', loose: any) {
   box[key]();
@@ -312,6 +316,9 @@ export function use(any: any, box: Box) {
       message: "'}' expected.",
     });
     expect(coverage.excluded).toEqual(['fixtures/broken.ts']);
+    expect(
+      model.structure.files.get('top.ts')?.imports.map((i) => i.resolved)
+    ).toEqual([null]);
     expect(coverage.generated).toEqual(['gen/api.ts', 'src/marked.ts']);
     expect(coverage.ambiguousLocators).toEqual([
       'src/dynamic.js#twice',
@@ -713,6 +720,19 @@ describe('THA-36 stable symbol identity', () => {
     expect(ids(pair, 'a.ts')['a.ts#X']).not.toBe(paired);
     await pair.apply(entry(pair, { 'b.ts': 'interface X { b: string }' }));
     expect(ids(pair, 'b.ts')['b.ts#X']).toBe(paired);
+    // Two held files whose declarations once shared a group key but no
+    // longer share an id stay two symbols.
+    const apart = await open({
+      'a.ts': 'interface X {}',
+      'b.ts': 'interface X {}',
+    });
+    await apart.apply(entry(apart, { 'b.ts': 'interface X {' }));
+    await apart.apply(entry(apart, { 'a.ts': null }));
+    await apart.apply(entry(apart, { 'a.ts': 'interface X { y: 1 }' }));
+    const recreated = ids(apart, 'a.ts')['a.ts#X'];
+    await apart.apply(entry(apart, { 'a.ts': 'interface X {' }));
+    expect(ids(apart, 'a.ts')['a.ts#X']).toBe(recreated);
+    expect(ids(apart, 'b.ts')['b.ts#X']).not.toBe(recreated);
 
     // Over the bounds nothing is analyzed, yet a declared rename still moves
     // the id it names, which the next analysis finds there, and a generated

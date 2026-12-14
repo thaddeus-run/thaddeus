@@ -405,7 +405,14 @@ function attributePattern(pattern: string): (path: string) => boolean {
       source += literal(c);
     }
   }
-  const regex = new RegExp(anchored ? `^${source}$` : `^(?:.*/)?${source}$`);
+  // A pattern no regular expression can hold, such as the range `[z-a]`,
+  // matches nothing, as Git matches nothing with it.
+  let regex: RegExp;
+  try {
+    regex = new RegExp(anchored ? `^${source}$` : `^(?:.*/)?${source}$`);
+  } catch {
+    return () => false;
+  }
   return (path) => regex.test(path);
 }
 

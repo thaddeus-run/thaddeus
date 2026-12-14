@@ -673,8 +673,13 @@ function resolveSpecifier(
     const base = from.split('/').slice(0, -1);
     const parts = [...base];
     for (const part of draft.specifier.split('/')) {
-      if (part === '..') parts.pop();
-      else if (part !== '.' && part !== '') parts.push(part);
+      if (part === '..') {
+        // A path that climbs out of the repository names nothing in it.
+        if (parts.length === 0) return null;
+        parts.pop();
+      } else if (part !== '.' && part !== '') {
+        parts.push(part);
+      }
     }
     const path = parts.join('/');
     return host.fileExists(toName(path)) ? path : null;

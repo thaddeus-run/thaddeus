@@ -775,12 +775,12 @@ function shapesOf(
     const y = find(b);
     if (x !== y) parent.set(x < y ? y : x, x < y ? x : y);
   };
-  // A held declaration's group key is the one it had when its file last
-  // analyzed. It lives apart from the keys of this analysis, so a new
-  // declaration that happens to get the same key is never joined to it;
-  // held declarations join others only through `sharedBefore`.
+  // A held declaration is grouped by its own locator, not by the group key
+  // it had when its file last analyzed: that key may since name another
+  // symbol, analyzed or held. Held declarations join others only through
+  // `sharedBefore`, by the ids they had at the previous position.
   const groupOf = (d: Declaration, unverified: boolean): string =>
-    unverified ? `\0held\0${d.symbol}` : d.symbol;
+    unverified ? `\0held\0${locatorKey(d.locator)}` : d.symbol;
   const members: { d: Declaration; unverified: boolean }[] = [];
   const groupsAt = new Map<string, string[]>();
   for (const file of structure.files.values()) {
