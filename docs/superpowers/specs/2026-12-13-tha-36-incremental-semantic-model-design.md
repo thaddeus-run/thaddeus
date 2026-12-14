@@ -174,21 +174,22 @@ revision analyzes leaves its names to the checker. A type imported under the
 name of a local value (`import type { Fn }` beside `const Fn`) is one symbol to
 the compiler: its type positions (an interface's `extends` included) and the
 import or export of the name are the type, and its uses as a value (a class's
-`extends` included) are the local value when that declaration has a value (a
-variable, function, class or enum; an interface or type alias beside a value
-import leaves the value to the import). A namespace re-exported from a relative
-module that does not analyze (`export * as api from './broken'`), used through
-an import of `api` in another file, counts as an unresolved member rather than
-an `unanalyzed-target`, since a file's resolution does not read another file's
-module resolution. Two `export default` declarations in one file, named or not,
-are an ambiguous locator; `export { f as default }` beside one is not counted.
-Tests check that a model brought forward through entries holds exactly the
-structure a model built from nothing holds, for plain imports, a global declared
-from an import, a module augmentation, a JSDoc import type, a JSDoc `@import`, a
-global JSDoc typedef, a UMD global, a script `var` in a block, a dynamic import
-with options, an assignment to `globalThis`, a `no-default-lib` directive and a
-JSX import source, and that a parse cache too small to keep anything gives the
-same ids as one that keeps everything.
+`extends` included) are the local value when that declaration has a value at run
+time, destructured variables and namespaces with values included. An interface,
+a type alias, a JSDoc typedef, a const enum or a namespace of types only beside
+a value import leaves the value to the import. A namespace re-exported from a
+relative module that does not analyze (`export * as api from './broken'`), used
+through an import of `api` in another file, counts as an unresolved member
+rather than an `unanalyzed-target`, since a file's resolution does not read
+another file's module resolution. Two `export default` declarations in one file,
+named or not, are an ambiguous locator; `export { f as default }` beside one is
+not counted. Tests check that a model brought forward through entries holds
+exactly the structure a model built from nothing holds, for plain imports, a
+global declared from an import, a module augmentation, a JSDoc import type, a
+JSDoc `@import`, a global JSDoc typedef, a UMD global, a script `var` in a
+block, a dynamic import with options, an assignment to `globalThis`, a
+`no-default-lib` directive and a JSX import source, and that a parse cache too
+small to keep anything gives the same ids as one that keeps everything.
 
 ### Coverage
 
@@ -222,9 +223,11 @@ Every answer says how complete it is:
   file that does not analyze, also through `require('./x').A`; side-effect
   imports, `export *` and a bare `require` of such a file are listed as imports
   only), `eval` (with the file's declarations and the values imported where it
-  runs, worked out once per enclosing function, as candidates; not types it
+  runs, worked out once per enclosing block, as candidates; not types it
   imports, and not another script's globals, which a script with thousands of
-  them would list at every `eval`), `with`, `computed-require` and
+  them would list at every `eval`. The compiler binds a JavaScript
+  `const { x } = require(…)` in a block to the whole function, so an `eval`
+  outside that block lists `x` too), `with`, `computed-require` and
   `computed-import`;
 - ambiguous locators: two declarations at one locator that do not merge, such as
   two function bodies, two classes, `let x` beside `var x`, or a non-exported
@@ -437,9 +440,14 @@ bundle was 61 MB against 82 MB for a local build.
   the compiler's name for the module's own value, so it never meets an
   `exports.default`. Another expression exported that way is not a declaration,
   and neither is `module.exports = …` in a `.cts` file, where the compiler reads
-  `export =` instead. `module.exports` assigned twice is one symbol, which an
-  import or `require` of the module reaches as its last value: a name assigned
-  last stands for what it names, a class or function the declaration `export=`.
+  `export =` instead. `module.exports` assigned twice is one symbol. When every
+  assignment is a top-level statement, an import or `require` of the module
+  reaches its last value: a name assigned last stands for what it names, a class
+  or function the declaration `export=`. An assignment in a function or a
+  branch, or a last value that is another expression such as
+  `Object.assign(a, { b })`, leaves the answer to the checker, which takes the
+  first declared value. A module that requires itself between two assignments
+  reads the first value at run time; the graph gives it the last.
 - The journal fold does not check fields the graph does not read, such as an
   entry's actor. A process that never read the original of a replaced record,
   one started after the replacement, takes the store's history as it finds it,

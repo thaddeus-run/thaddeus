@@ -151,11 +151,11 @@ server bundle was 61 MB, against 82 MB for a local build.
 ## Review
 
 Codex `gpt-6.3-astra` at high reasoning effort reviewed the change. Two attempts
-stopped on its provider's cybersecurity filter before reviewing. Sixteen rounds
-completed. The first found a blocker (ids that depended on the parse cache) and
-ten other confirmed problems; the second found two blockers (a held merged id
-lost after another save, calls left stale through global declarations) and six
-more. Each fix has a test that failed before it.
+stopped on its provider's cybersecurity filter before reviewing. Seventeen
+rounds completed. The first found a blocker (ids that depended on the parse
+cache) and ten other confirmed problems; the second found two blockers (a held
+merged id lost after another save, calls left stale through global declarations)
+and six more. Each fix has a test that failed before it.
 
 The third round found two blockers: a merged id split when its files stopped
 analyzing on successive saves, and calls left stale through an assignment to
@@ -439,6 +439,26 @@ enclosing function now, and the reviewer's 500-`eval` probe still answers in
 ambiguous `Item` declarations and is left out again, and typedefs are declared
 in source order. Assertions that failed on f8328e4 cover each; this repository's
 own code gives the same declarations, references and calls as before.
+
+The seventeenth round reviewed e51a1d2 and found the round's own rules too broad
+in four places. The local-value rule skipped a destructured local and a
+namespace with values, so `const { Opt } = …` beside `import type { Opt }` sent
+`Opt()` to the type; any declaration with a value at run time counts now, and
+only interfaces, type aliases, JSDoc typedefs, const enums and namespaces of
+types only defer to the import. "Last value" took a `module.exports` assigned in
+a function that may never run, in a branch, or through `Object.assign(…)`; only
+a module whose every assignment is a top-level statement gets its last value,
+and the rest goes back to the checker. A variable from `await import` kept its
+import origin after `for (mod of xs)` or a second `var mod = …`; both count as
+reassignment now, and a destructuring assignment counts only when the variable
+is one of its targets (Macroscope's finding on the same code). `eval`
+candidates, worked out per function, missed a local in a block hiding an import;
+they are worked out per block now. Assertions that failed on e51a1d2 cover each,
+and the reviewer's own probes give the expected answer. Two cases stay as
+limits: a module that requires itself between two assignments, and an `eval`
+outside a block that holds a JavaScript `const { x } = require(…)`, which lists
+`x` because the compiler binds it to the whole function (its checker resolves
+`x` there too).
 
 While this round ran, the full `tenant-trusted.test.ts` twice lost its local
 Worker partway through (`write EPIPE`). A bisect of the commits found no commit

@@ -816,12 +816,36 @@ export function use(any: any, box: Box) {
         'mx2req.js': "const r = require('./mx2');\nr();\n",
         // A `let` nothing assigns again keeps its import origin.
         'letimp.ts':
-          "export async function k() { let mod = await import('@acme/box'); return mod.Crate; }\n",
+          "export async function k() { let mod = await import('@acme/box'); return mod.Crate; }\nexport async function k2() { let ns = await import('@acme/box'); let a, b; [a, b] = [1, 2]; return [a, b, ns.Crate]; }\n",
         // A qualified JSDoc typedef is left out; others keep source order.
         'qtd.js':
           '/** @typedef {string} A.Item */\n/** @typedef {number} B.Item */\nexport const u = 1;\n',
         'order.js':
           'export const one = 1;\n/** @typedef {string} Two */\nexport const three = 3;\n',
+        // `module.exports` assigned again in a function, in a branch or
+        // through a call is not known to be the module's last value.
+        'mxf.js':
+          'function a() { return 1; }\nfunction b() { return 2; }\nmodule.exports = a;\nfunction replace() { module.exports = b; }\n',
+        'mxb.js':
+          "function a() { return 1; }\nmodule.exports = a;\nif (typeof window !== 'undefined') module.exports = () => 2;\n",
+        'mxo.js':
+          'function a() { return 1; }\nfunction b() { return 2; }\nmodule.exports = a;\nmodule.exports = Object.assign(a, { b });\n',
+        'mxsome.ts':
+          "import F from './mxf';\nimport B from './mxb';\nimport O from './mxo';\nF();\nB();\nO();\n",
+        // A destructured local and a namespace with a value take value uses
+        // from a type-only import of their name.
+        'tval.ts':
+          "import type { Opt } from './types';\nconst { Opt } = { Opt: () => 1 };\nexport const x = Opt();\n",
+        'tns.ts':
+          "import type { Opt } from './types';\nnamespace Opt { export const k = () => 1; }\nexport const y = Opt.k();\n",
+        // A loop or a second `var` reassigns an awaited import.
+        'forof.js':
+          "exports.l = async function (xs) { let mod = await import('@acme/box'); for (mod of xs) mod.Crate; };\n",
+        'revar.js':
+          "exports.v = async function (xs) { var mod = await import('@acme/box'); var mod = xs; return mod.Crate; };\n",
+        // A local in a block hides an import from `eval` there only.
+        'evb.ts':
+          "import { Val } from './types';\nexport function f() { { let Val = 1; eval('Val'); } return eval('Val'); }\n",
       },
       'modules-head'
     );
@@ -840,6 +864,32 @@ export function use(any: any, box: Box) {
       called('vuse.ts'),
     ]).toEqual([['mx2.js#export='], ['mx2.js#export='], ['vimp.ts#Fn']]);
     expect([
+      called('mxsome.ts'),
+      called('tval.ts'),
+      modules.structure.files
+        .get('tns.ts')
+        ?.references.filter((r) => r.line === 3)
+        .map((r) => {
+          const [file, , name] = JSON.parse(r.symbol) as [
+            string,
+            unknown,
+            string,
+          ];
+          return `${file}#${name}`;
+        }),
+    ]).toEqual([
+      ['mxf.js#a', 'mxb.js#a', 'mxo.js#a'],
+      ['tval.ts#Opt'],
+      ['tns.ts#Opt', 'tns.ts#k'],
+    ]);
+    const evb = ids(modules, 'types.ts')['types.ts#Val'];
+    expect(
+      modules.structure.files
+        .get('evb.ts')
+        ?.ambiguities.filter((a) => a.reason === 'eval')
+        .map((a) => a.candidates.map((c) => modules.idOf(c)).includes(evb))
+    ).toEqual([false, true]);
+    expect([
       Object.keys(ids(modules, 'bracket.js')),
       modules.symbolsIn('qtd.js').map((s) => s.display),
       modules.symbolsIn('order.js').map((s) => s.display),
@@ -852,7 +902,10 @@ export function use(any: any, box: Box) {
       modules.structure.files
         .get('letimp.ts')
         ?.ambiguities.map((a) => [a.reason, a.name, a.candidates.length])
-    ).toEqual([['unresolved-import', 'Crate', 1]]);
+    ).toEqual([
+      ['unresolved-import', 'Crate', 1],
+      ['unresolved-import', 'Crate', 1],
+    ]);
     const evalOf = (path: string) =>
       modules.structure.files
         .get(path)
@@ -869,12 +922,12 @@ export function use(any: any, box: Box) {
       ['exd.js#default', true],
     ]);
     expect(
-      ['lr.js', 'loop.js', 'aw.ts'].map((path) =>
+      ['lr.js', 'loop.js', 'aw.ts', 'forof.js', 'revar.js'].map((path) =>
         modules.structure.files
           .get(path)
           ?.ambiguities.filter((a) => a.reason === 'unresolved-import')
       )
-    ).toEqual([[], [], []]);
+    ).toEqual([[], [], [], [], []]);
     const evalSite = modules.structure.files
       .get('evt.ts')
       ?.ambiguities.find((a) => a.reason === 'eval');

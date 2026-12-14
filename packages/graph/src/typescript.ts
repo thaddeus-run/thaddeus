@@ -1904,9 +1904,37 @@ function inGlobalScope(node: ts.Node): boolean {
   return false;
 }
 
+// True for a declaration with no value at run time.
+function typeOnlyDeclaration(node: ts.Node): boolean {
+  if (
+    ts.isInterfaceDeclaration(node) ||
+    ts.isTypeAliasDeclaration(node) ||
+    ts.isJSDocTypedefTag(node) ||
+    ts.isJSDocCallbackTag(node) ||
+    (ts.isEnumDeclaration(node) &&
+      hasModifier(node, ts.SyntaxKind.ConstKeyword))
+  ) {
+    return true;
+  }
+  if (ts.isModuleDeclaration(node)) {
+    const body = node.body;
+    if (body === undefined) return true;
+    if (ts.isModuleDeclaration(body)) return typeOnlyDeclaration(body);
+    if (!ts.isModuleBlock(body)) return false;
+    return body.statements.every(
+      (statement) =>
+        typeOnlyDeclaration(statement) ||
+        (ts.isImportDeclaration(statement) &&
+          statement.importClause?.isTypeOnly === true)
+    );
+  }
+  return false;
+}
+
 // The groups of the value a module assigns to `module.exports` last, when
-// it assigns it more than once; null otherwise. A name assigned last stands
-// for what it names, a class or function the declaration `export=`.
+// it assigns it more than once at its top level; null otherwise. A name
+// assigned last stands for what it names, a class or function the
+// declaration `export=`.
 function lastModuleValue(
   symbol: ts.Symbol,
   checker: ts.TypeChecker,
@@ -1917,7 +1945,9 @@ function lastModuleValue(
     (d): d is ts.BinaryExpression =>
       ts.isBinaryExpression(d) && isModuleExports(d.left)
   );
-  if (assignments.length < 2) return null;
+  // Only assignments that run as the module loads, at its top level, in
+  // order: one in a function or a branch may never run.
+  if (assignments.length < 2 || !assignments.every(atTopLevel)) return null;
   const last = assignments.reduce((a, b) => (b.pos > a.pos ? b : a));
   let value = bare(last.right);
   while (
@@ -1933,8 +1963,25 @@ function lastModuleValue(
   ) {
     return groupsOf(symbolOfValue(value, checker), checker, groupFor, seen);
   }
+  // Another expression, such as `Object.assign(a, { b })`, says nothing
+  // the checker does not; it is left to the checker.
   const group = groupFor(last);
-  return group === null ? [] : [group];
+  return group === null ? null : [group];
+}
+
+// True for an assignment that is a top-level statement of its file, alone or
+// in a chain such as `exports = module.exports = …`.
+function atTopLevel(node: ts.Node): boolean {
+  let at = node;
+  while (
+    ts.isBinaryExpression(at.parent) &&
+    at.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+  ) {
+    at = at.parent;
+  }
+  return (
+    ts.isExpressionStatement(at.parent) && ts.isSourceFile(at.parent.parent)
+  );
 }
 
 // The `export=` symbol of the module an import or `require` names.
@@ -2131,11 +2178,19 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
   // imported where it runs, in scope there. Globals from other files are
   // left out, since a script with thousands of them would list them at
   // every `eval`; so are imports of types only. Worked out once per
-  // enclosing function.
+  // enclosing block.
   const evaluated = new Map<ts.Node, string[]>();
   const evalCandidates = (site: ts.Node): string[] => {
     let scope: ts.Node = site;
-    while (!ts.isFunctionLike(scope) && !ts.isSourceFile(scope)) {
+    while (
+      !ts.isFunctionLike(scope) &&
+      !ts.isSourceFile(scope) &&
+      !ts.isBlock(scope) &&
+      !ts.isModuleBlock(scope) &&
+      !ts.isCaseBlock(scope) &&
+      !ts.isCatchClause(scope) &&
+      !ts.isIterationStatement(scope, false)
+    ) {
       scope = scope.parent;
     }
     const known = evaluated.get(scope);
@@ -2285,19 +2340,10 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
         imported = true;
         continue;
       }
-      // Only a declaration with a value at run time: an interface or a type
-      // alias beside a value import leaves the value to the import.
-      if (
-        !ts.isVariableDeclaration(declaration) &&
-        !ts.isFunctionDeclaration(declaration) &&
-        !ts.isClassDeclaration(declaration) &&
-        !(
-          ts.isEnumDeclaration(declaration) &&
-          !hasModifier(declaration, ts.SyntaxKind.ConstKeyword)
-        )
-      ) {
-        continue;
-      }
+      // Only a declaration with a value at run time: an interface, a type
+      // alias, a const enum or a namespace of types only beside a value
+      // import leaves the value to the import.
+      if (typeOnlyDeclaration(declaration)) continue;
       const group = groupFor(declaration);
       if (group !== null) values.add(group);
     }
@@ -2398,17 +2444,21 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     const receiver = bare(expression);
     if (!ts.isIdentifier(receiver)) return null;
     const symbol = checker.getSymbolAtLocation(receiver);
+    // The initializer is checked first: looking for reassignments costs a
+    // walk of the scope, which only an awaited import needs.
     const declaration = symbol?.valueDeclaration;
     if (
       declaration !== undefined &&
       ts.isVariableDeclaration(declaration) &&
-      ts.isVariableDeclarationList(declaration.parent) &&
-      ((declaration.parent.flags & ts.NodeFlags.Const) !== 0 ||
-        neverReassigned(declaration)) &&
       declaration.initializer !== undefined
     ) {
       const awaited = awaitedImport(declaration.initializer);
-      if (awaited !== null) {
+      if (
+        awaited !== null &&
+        ts.isVariableDeclarationList(declaration.parent) &&
+        ((declaration.parent.flags & ts.NodeFlags.Const) !== 0 ||
+          neverReassigned(declaration))
+      ) {
         return missingModule(awaited)
           ? { specifier: awaited, foreign: false }
           : null;
@@ -2462,6 +2512,32 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
         checker.getSymbolAtLocation(target) === symbol
       );
     };
+    // A destructuring assignment reassigns it only when the variable is one
+    // of the pattern's targets: `[ns] = …` or `({ ns } = …)`.
+    const assigns = (target: ts.Expression): boolean => {
+      const value = bare(target);
+      if (same(value)) return true;
+      const element = (e: ts.Expression): ts.Expression =>
+        ts.isSpreadElement(e)
+          ? e.expression
+          : ts.isBinaryExpression(e) &&
+              e.operatorToken.kind === ts.SyntaxKind.EqualsToken
+            ? e.left
+            : e;
+      if (ts.isArrayLiteralExpression(value)) {
+        return value.elements.some((e) => assigns(element(e)));
+      }
+      if (ts.isObjectLiteralExpression(value)) {
+        return value.properties.some((p) =>
+          ts.isPropertyAssignment(p)
+            ? assigns(element(p.initializer))
+            : ts.isShorthandPropertyAssignment(p)
+              ? same(p.name)
+              : ts.isSpreadAssignment(p) && assigns(p.expression)
+        );
+      }
+      return false;
+    };
     let found = false;
     const look = (node: ts.Node): void => {
       if (found) return;
@@ -2469,14 +2545,24 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
         (ts.isBinaryExpression(node) &&
           node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
           node.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
-          (same(node.left) ||
-            ts.isObjectLiteralExpression(node.left) ||
-            ts.isArrayLiteralExpression(node.left))) ||
+          (node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+            ? assigns(node.left)
+            : same(node.left))) ||
         ((ts.isPrefixUnaryExpression(node) ||
           ts.isPostfixUnaryExpression(node)) &&
           (node.operator === ts.SyntaxKind.PlusPlusToken ||
             node.operator === ts.SyntaxKind.MinusMinusToken) &&
-          same(node.operand))
+          same(node.operand)) ||
+        // `for (mod of xs)` and `for (mod in o)` assign it each time round.
+        ((ts.isForOfStatement(node) || ts.isForInStatement(node)) &&
+          !ts.isVariableDeclarationList(node.initializer) &&
+          assigns(node.initializer)) ||
+        // `var mod = …` again.
+        (ts.isVariableDeclaration(node) &&
+          node !== declaration &&
+          node.initializer !== undefined &&
+          ts.isIdentifier(node.name) &&
+          same(node.name))
       ) {
         found = true;
         return;
