@@ -102,12 +102,16 @@ change can affect them. After an entry it works them out again for:
   added or removed;
 - every file that imports any of those, directly or through other imports, where
   an import includes `import type`, `import("…")` with or without options, JSDoc
-  `import("…")` types and `@import` tags, `/// <reference path>` and the module
-  a `declare module './a'` augments;
+  `import("…")` types and `@import` tags, `/// <reference path>`, the module a
+  `declare module './a'` augments, and the `jsx-runtime` and `jsx-dev-runtime`
+  of a `@jsxImportSource` pragma;
 - every file, when that set reaches a file that can declare into the global
-  scope: any script (a file with no import or export, whose `var` in a block,
-  JSDoc typedef or function is global), `declare global`, an ambient module, a
-  module augmentation or `export as namespace`;
+  scope or change what every file sees: any script (a file with no import or
+  export, whose `var` in a block, JSDoc typedef or function is global),
+  `declare global`, an ambient module, a module augmentation,
+  `export as namespace`, an assignment to a property of `globalThis`, `window`,
+  `self` or `global`, and `no-default-lib`, `lib` and `types` reference
+  directives;
 - every file with a declaration whose group key moved, and every file whose kept
   results name a group key that moved. Group keys are worked out for every
   declaration on every run, so a merge that changes anywhere, such as an
@@ -118,9 +122,10 @@ on every run, from the current declarations, because a new declaration anywhere
 can become a candidate. Tests check that a model brought forward through entries
 holds exactly the structure a model built from nothing holds, for plain imports,
 a global declared from an import, a module augmentation, a JSDoc import type, a
-JSDoc `@import`, a global JSDoc typedef, a UMD global, a script `var` in a block
-and a dynamic import with options, and that a parse cache too small to keep
-anything gives the same ids as one that keeps everything.
+JSDoc `@import`, a global JSDoc typedef, a UMD global, a script `var` in a
+block, a dynamic import with options, an assignment to `globalThis`, a
+`no-default-lib` directive and a JSX import source, and that a parse cache too
+small to keep anything gives the same ids as one that keeps everything.
 
 ### Coverage
 
@@ -133,8 +138,9 @@ Every answer says how complete it is:
 - `generated`: paths `.gitattributes` marks `linguist-generated`, and files
   whose first 2 KiB carry `@generated` or Go's `Code generated … DO NOT EDIT.`.
   They are analyzed, so references from them count;
-- ambiguities: `computed-access` (`obj[key]`, with the receiver type's members
-  as candidates when the type is known), `unresolved-member` (a property the
+- ambiguities: `computed-access` (`obj[key]`, or a computed key in a
+  destructuring declaration or assignment, with the receiver type's members as
+  candidates when the type is known), `unresolved-member` (a property the
   checker cannot resolve, with same-named members as candidates),
   `unresolved-import`, `unanalyzed-target` (an import of a file that does not
   analyze), `eval`, `with`, `computed-require` and `computed-import`;
@@ -160,11 +166,15 @@ first:
   locator it leaves, so in `f → a`, `a → z` a new `a` is another symbol.
 - A container rename carries the members the container had when the entry began,
   not whatever an earlier step moved under its name, so swapping two classes
-  keeps each class's members. Members born earlier in the entry move with it.
+  keeps each class's members. Members born earlier in the entry move with it,
+  and keep the locators they were born at. The members of a container born in
+  the entry and renamed were born under its first name.
 - A file move carries every symbol in the file, and the birth locators of
   symbols born earlier in the entry move with it.
-- A locator an entry declares a newborn at belongs to the newborn: a symbol that
-  was deleted there ends instead of passing its id on.
+- The latest step that names a locator decides who holds it. A locator an entry
+  declares a newborn at belongs to the newborn: a symbol deleted there, or
+  renamed or moved onto it by an earlier step, ends instead of passing its id
+  on.
 
 Then a locator present before and after keeps its id. A symbol whose locators
 now fall into two symbols splits: its id ends and each part is new. Two symbols
@@ -177,10 +187,12 @@ order they left it, so they never share an id.
 A file that stops analyzing keeps its last analyzed declarations, flagged
 unverified, until it analyzes again. Declared renames and moves apply to held
 declarations and their group keys, in every file. A symbol merged across files
-stays one while one of its files does not analyze, however many entries that
-lasts: when the file stops analyzing, the model records which declarations
-elsewhere shared each of its groups, and holds them together until it analyzes
-again.
+stays one while any of its files does not analyze, however many entries that
+lasts and whether its files stop analyzing together or one after another: a held
+declaration joins the declarations, analyzed or held, that shared its id at the
+previous position and are still there after the entry's declared changes. A
+partner that is deleted or replaced by an unrelated declaration leaves the
+group.
 
 Symbols already in a workspace's base are born at the base's head record, so
 every workspace on one base gives them the same ids. Carrying identity across
@@ -210,11 +222,14 @@ HTTP or MCP yet; THA-42 and THA-148 own the query API.
   refused without naming it. A graph that describes an earlier entry is answered
   only if the caller can read every file of that entry.
 - The journal is append-only. If the entry a model was built to has changed in
-  the store, or the store holds another entry at a sequence this process read
-  before, the answer is `invalid_record` and the model is dropped; a call after
-  the store is repaired builds it again from the base. Records that do not
-  decode or hold the wrong shapes are `invalid_record` too, wherever they are
-  read.
+  the store, an entry does not follow the one the model was built to, or the
+  store holds another entry at a sequence this process read before, the answer
+  is `invalid_record`. The process then forgets the model and the workspace's
+  folded journal, since a damaged record can fold before the damage shows at the
+  next entry; a call after the store is repaired reads the journal again and
+  builds the model from the base. Records that do not decode or hold the wrong
+  shapes are `invalid_record` too, wherever they are read. A backend that fails,
+  whatever it throws, is the caller's error.
 - A base over the model's bounds answers `unavailable` with the bound. A
   workspace that goes over them later answers `unavailable` at the head, with
   every file unanalyzed and every id held. An analyzer that throws leaves the
@@ -243,14 +258,18 @@ ids. The graph is off until a reader asks for it with **Show symbol graph**
 seconds, and with the graph built on every inspection the existing inspector's
 browser test timed out waiting for a diff behind it; with the graph off by
 default it passes again. An inspection with the graph waits at most 2 seconds
-for it and otherwise answers `Building`.
+for it and otherwise answers `Building`. The wait cannot cut short what the
+compiler does synchronously: loading the module and each analysis run to
+completion, bounded by 200 files and 1 MiB. Without the graph, a selected file
+says that no structured-edit intent is recorded yet.
 
 ThadHub is development surface for this: the Vite build defines
 `__HUB_ANALYZER__` false when `HUB_STATE=cloudflare`, which only
 `moonx hub:deploy` sets, so a deployed Worker contains neither the analyzer nor
 the compiler, and its inspector shows what it showed before. A build made that
-way had no compiler code in it, and its server bundle was 60 MB against 82 MB
-for a local build.
+way had no compiler code in it, its server and client chunks held the
+inspector's old sentence and no **Show symbol graph** link, and its server
+bundle was 61 MB against 82 MB for a local build.
 
 ## What this does not do
 

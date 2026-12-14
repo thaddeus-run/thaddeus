@@ -7,6 +7,7 @@ import {
   type Diagnostic,
   type FileAnalysis,
   formatLocator,
+  hasGeneratedMarker,
   type Locator,
   locatorKey,
   type Reference,
@@ -204,9 +205,6 @@ export class SemanticModel {
   // Paths whose text was dropped while the workspace was over the bounds,
   // read again once it is back within them.
   #unloaded = new Set<string>();
-  // For each group key held for a file that does not analyze, the locators
-  // elsewhere that were in that group when the file last analyzed (rule 7).
-  #heldWith = new Map<string, ReadonlySet<string>>();
 
   private constructor(
     options: ModelOptions,
@@ -429,11 +427,8 @@ export class SemanticModel {
     // Declared renames and moves apply to the declarations held for files
     // that do not analyze too, group keys included.
     const declared = entry.declared ?? [];
-    const frozenBefore = relocate(
-      this.#frozen,
-      relocations(this.#identity, declared),
-      declared
-    );
+    const moved = relocations(this.#identity, declared);
+    const frozenBefore = relocate(this.#frozen, moved, declared);
     const structure =
       bounds === null
         ? analyzer.analyze({
@@ -444,7 +439,7 @@ export class SemanticModel {
             previous: this.#bounds === null ? this.#structure : null,
             changed,
           })
-        : unanalyzed(analyzer.version, sources, rules);
+        : unanalyzed(analyzer.version, sources, rules, this.#structure);
     if (bounds !== null) {
       // Nothing is analyzed while over the bounds, so no text is kept.
       for (const [path, input] of sources) {
@@ -457,16 +452,17 @@ export class SemanticModel {
       }
     }
     const frozen = freeze(frozenBefore, structure);
-    const heldWith = held(
-      this.#heldWith,
-      this.#structure,
-      structure,
-      frozenBefore,
-      frozen
-    );
+    // Which locators shared an id before this entry, where its declared
+    // changes put them: a held declaration stays with them (rule 7).
+    const moveKey = keyMover(moved, declared);
+    const sharedBefore = new Map<string, readonly string[]>();
+    for (const symbol of this.#identity.symbols.values()) {
+      const keys = symbol.locators.map((l) => moveKey(locatorKey(l)));
+      for (const key of keys) sharedBefore.set(key, keys);
+    }
     const { map, change } = nextIdentity(
       this.#identity,
-      shapesOf(structure, frozen, heldWith),
+      shapesOf(structure, frozen, sharedBefore),
       declared,
       { seq: entry.seq, entry: entry.id }
     );
@@ -479,7 +475,6 @@ export class SemanticModel {
     this.#work = structure.work;
     this.#bounds = bounds;
     this.#unloaded = unloaded;
-    this.#heldWith = heldWith;
     this.#usage = null;
     this.#history.push(change);
     const keep = Math.max(1, this.#options.history ?? 32);
@@ -679,13 +674,13 @@ function freeze(
 
 // The merged symbols identity works on: analyzed files' declarations, and
 // the held declarations of files that do not analyze, marked unverified. A
-// symbol merged across files stays one while one of its files does not
-// analyze: held declarations join the declarations elsewhere that were in
-// their group when that file last analyzed (`heldWith`, rule 7).
+// symbol merged across files stays one while any of its files does not
+// analyze: a held declaration joins the declarations, analyzed or held, that
+// shared its id at the previous position and are still there (rule 7).
 function shapesOf(
   structure: Structure,
   frozen: ReadonlyMap<string, readonly Declaration[]>,
-  heldWith: ReadonlyMap<string, ReadonlySet<string>>
+  sharedBefore: ReadonlyMap<string, readonly string[]>
 ): SymbolShape[] {
   const parent = new Map<string, string>();
   const find = (key: string): string => {
@@ -701,27 +696,27 @@ function shapesOf(
     const y = find(b);
     if (x !== y) parent.set(x < y ? y : x, x < y ? x : y);
   };
-  const partners = new Map<string, string[]>();
-  for (const [group, locators] of heldWith) {
-    for (const l of locators) {
-      const list = partners.get(l) ?? [];
-      list.push(group);
-      partners.set(l, list);
+  const members: { d: Declaration; unverified: boolean }[] = [];
+  const groupsAt = new Map<string, string[]>();
+  for (const file of structure.files.values()) {
+    const declarations =
+      file.status === 'analyzed'
+        ? file.declarations
+        : file.status === 'unanalyzed'
+          ? (frozen.get(file.path) ?? [])
+          : [];
+    for (const d of declarations) {
+      members.push({ d, unverified: file.status !== 'analyzed' });
+      const key = locatorKey(d.locator);
+      const list = groupsAt.get(key) ?? [];
+      list.push(d.symbol);
+      groupsAt.set(key, list);
     }
   }
-  const members: { d: Declaration; unverified: boolean }[] = [];
-  for (const file of structure.files.values()) {
-    if (file.status === 'analyzed') {
-      for (const d of file.declarations) {
-        members.push({ d, unverified: false });
-        for (const group of partners.get(locatorKey(d.locator)) ?? []) {
-          union(group, d.symbol);
-        }
-      }
-    } else if (file.status === 'unanalyzed') {
-      for (const d of frozen.get(file.path) ?? []) {
-        members.push({ d, unverified: true });
-      }
+  for (const { d, unverified } of members) {
+    if (!unverified) continue;
+    for (const key of sharedBefore.get(locatorKey(d.locator)) ?? []) {
+      for (const group of groupsAt.get(key) ?? []) union(d.symbol, group);
     }
   }
   const groups = new Map<
@@ -749,71 +744,38 @@ function shapesOf(
     }));
 }
 
-// The groups held for files that do not analyze now, each with the
-// locators elsewhere that shared it when the file last analyzed. A file
-// that just stopped analyzing takes them from the last analyzed
-// declarations; one that was held already keeps what it had.
-function held(
-  before: ReadonlyMap<string, ReadonlySet<string>>,
-  previous: Structure,
-  structure: Structure,
-  last: ReadonlyMap<string, readonly Declaration[]>,
-  frozen: ReadonlyMap<string, readonly Declaration[]>
-): Map<string, ReadonlySet<string>> {
-  const out = new Map<string, ReadonlySet<string>>();
-  for (const file of structure.files.values()) {
-    if (file.status !== 'unanalyzed') continue;
-    const declarations = frozen.get(file.path) ?? [];
-    const wasHeld = previous.files.get(file.path)?.status === 'unanalyzed';
-    for (const d of declarations) {
-      if (out.has(d.symbol)) continue;
-      const kept = wasHeld ? before.get(d.symbol) : undefined;
-      if (kept !== undefined) {
-        out.set(d.symbol, kept);
-        continue;
-      }
-      const with_ = new Set<string>();
-      for (const [path, others] of last) {
-        if (path === file.path) continue;
-        for (const o of others) {
-          if (o.symbol === d.symbol) with_.add(locatorKey(o.locator));
-        }
-      }
-      out.set(d.symbol, with_);
-    }
-  }
-  return out;
-}
-
 // Held declarations after an entry's declared renames and moves: each
 // locator and group key the changes moved, and each file a move moved.
-function relocate(
-  frozen: ReadonlyMap<string, readonly Declaration[]>,
+// A locator key after an entry's declared changes: where a declared rename
+// or move put it.
+function keyMover(
   moved: ReadonlyMap<string, Locator>,
   declared: readonly DeclaredChange[]
-): Map<string, readonly Declaration[]> {
+): (key: string) => string {
   const fileMoves = declared.filter(
     (c): c is Extract<DeclaredChange, { kind: 'move' }> => c.kind === 'move'
   );
-  const movePath = (path: string): string => {
-    let at = path;
-    for (const m of fileMoves) if (at === m.from) at = m.to;
-    return at;
-  };
-  const moveKey = (key: string): string => {
+  return (key) => {
     const to = moved.get(key);
     if (to !== undefined) return locatorKey(to);
     let at = key;
     for (const m of fileMoves) at = movedKey(at, m.from, m.to);
     return at;
   };
+}
+
+function relocate(
+  frozen: ReadonlyMap<string, readonly Declaration[]>,
+  moved: ReadonlyMap<string, Locator>,
+  declared: readonly DeclaredChange[]
+): Map<string, readonly Declaration[]> {
+  const moveKey = keyMover(moved, declared);
   const out = new Map<string, Declaration[]>();
   for (const declarations of frozen.values()) {
     for (const d of declarations) {
-      const locator = moved.get(locatorKey(d.locator)) ?? {
-        ...d.locator,
-        path: movePath(d.locator.path),
-      };
+      const key = moveKey(locatorKey(d.locator));
+      const locator =
+        key === locatorKey(d.locator) ? d.locator : parseKey(key, d.locator);
       const list = out.get(locator.path) ?? [];
       list.push({ ...d, locator, symbol: moveKey(d.symbol) });
       out.set(locator.path, list);
@@ -822,12 +784,19 @@ function relocate(
   return out;
 }
 
+// The locator a key names, keeping `like`'s kind type.
+function parseKey(key: string, like: Locator): Locator {
+  const [path, container, name] = JSON.parse(key) as [string, string[], string];
+  return { ...like, path, container, name };
+}
+
 // A structure in which no file is analyzed: the workspace is over the
 // model's bounds at this position.
 function unanalyzed(
   version: AnalyzerVersion,
   sources: ReadonlyMap<string, SourceInput>,
-  rules: RepositoryRules
+  rules: RepositoryRules,
+  previous: Structure
 ): Structure {
   const files = new Map<string, FileAnalysis>();
   for (const path of [...sources.keys()].sort()) {
@@ -837,7 +806,14 @@ function unanalyzed(
       contentId: input.contentId,
       status: rules.excluded(path) ? 'excluded' : 'unanalyzed',
       reason: rules.excluded(path) ? null : 'bounds',
-      generated: rules.generated(path),
+      // A generated marker is in the text when the entry changed the file,
+      // and in the last structure when it did not.
+      generated:
+        rules.generated(path) ||
+        (input.text === null
+          ? previous.files.get(path)?.contentId === input.contentId &&
+            previous.files.get(path)?.generated === true
+          : hasGeneratedMarker(input.text)),
       diagnostics: [],
       declarations: [],
       references: [],

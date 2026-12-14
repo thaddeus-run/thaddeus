@@ -762,6 +762,13 @@ function jsDocOf(node: ts.Node): readonly ts.Node[] {
 // The text of a declared name, or null for a computed one.
 function nameText(name: ts.Node | undefined): string | null {
   if (name === undefined) return null;
+  // `['open']() {}` and `[0]() {}` name their members statically.
+  if (ts.isComputedPropertyName(name)) {
+    const inner = name.expression;
+    return ts.isStringLiteralLike(inner) || ts.isNumericLiteral(inner)
+      ? inner.text
+      : null;
+  }
   if (
     ts.isIdentifier(name) ||
     ts.isPrivateIdentifier(name) ||
@@ -908,6 +915,36 @@ function declarationsOf(
     }
   };
 
+  const variables = (
+    statement: ts.VariableStatement,
+    container: readonly string[],
+    top: boolean
+  ): void => {
+    const flags = statement.declarationList.flags;
+    const scoped =
+      (flags & (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using)) !==
+      0;
+    for (const declaration of statement.declarationList.declarations) {
+      const names: ts.Identifier[] = [];
+      bindingNames(declaration.name, names);
+      for (const id of names) {
+        const node = ts.isIdentifier(declaration.name)
+          ? declaration
+          : id.parent;
+        add(
+          node,
+          id,
+          id.text,
+          'variable',
+          container,
+          hasModifier(statement, ts.SyntaxKind.ExportKeyword) ||
+            (top && exportedNames.has(id.text)),
+          scoped ? 'impl' : null
+        );
+      }
+    }
+  };
+
   const statements = (
     list: ts.NodeArray<ts.Statement>,
     container: readonly string[],
@@ -1020,30 +1057,19 @@ function declarationsOf(
         }
         if (top && !isModule) global = true;
       } else if (ts.isVariableStatement(statement)) {
-        const flags = statement.declarationList.flags;
-        const scoped =
-          (flags &
-            (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using)) !==
-          0;
-        for (const declaration of statement.declarationList.declarations) {
-          const names: ts.Identifier[] = [];
-          bindingNames(declaration.name, names);
-          for (const id of names) {
-            const node = ts.isIdentifier(declaration.name)
-              ? declaration
-              : id.parent;
-            add(
-              node,
-              id,
-              id.text,
-              'variable',
-              container,
-              hasModifier(statement, ts.SyntaxKind.ExportKeyword) ||
-                (top && exportedNames.has(id.text)),
-              scoped ? 'impl' : null
-            );
-            if (top && !isModule) global = true;
-          }
+        variables(statement, container, top);
+      } else if (
+        ts.isBlock(statement) ||
+        ts.isIfStatement(statement) ||
+        ts.isIterationStatement(statement, false) ||
+        ts.isTryStatement(statement) ||
+        ts.isSwitchStatement(statement) ||
+        ts.isLabeledStatement(statement)
+      ) {
+        // A `var` in a block belongs to the enclosing scope: the module, the
+        // namespace or, in a script, the global scope.
+        for (const nested of blockVars(statement)) {
+          variables(nested, container, top);
         }
       } else if (
         top &&
@@ -1073,9 +1099,73 @@ function declarationsOf(
   // A script shares the global scope with every other script, through
   // whatever it declares: a `var` in a block, a JSDoc typedef, a function
   // declared in a statement. `export as namespace` makes a module a global.
+  // Directives that change the library of the whole program, and
+  // assignments to the global object, reach every file too.
   if (!isModule) global = true;
   if (source.statements.some(ts.isNamespaceExportDeclaration)) global = true;
+  if (
+    source.hasNoDefaultLib ||
+    source.libReferenceDirectives.length > 0 ||
+    source.typeReferenceDirectives.length > 0 ||
+    assignsGlobalObject(source)
+  ) {
+    global = true;
+  }
   return { drafts, global };
+}
+
+// The `var` statements nested in a block statement, outside any function
+// or class, which hoist to the scope around the block.
+function blockVars(statement: ts.Statement): ts.VariableStatement[] {
+  const out: ts.VariableStatement[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isVariableStatement(node)) {
+      const flags = node.declarationList.flags;
+      if (
+        (flags &
+          (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using)) ===
+        0
+      ) {
+        out.push(node);
+      }
+      return;
+    }
+    if (
+      ts.isFunctionLike(node) ||
+      ts.isClassLike(node) ||
+      ts.isModuleDeclaration(node)
+    ) {
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  ts.forEachChild(statement, visit);
+  return out;
+}
+
+// True when the file assigns to a property of the global object, such as
+// `globalThis.a = …`, which declares a global other files may use.
+function assignsGlobalObject(source: ts.SourceFile): boolean {
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (found) return;
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      (ts.isPropertyAccessExpression(node.left) ||
+        ts.isElementAccessExpression(node.left)) &&
+      ts.isIdentifier(node.left.expression) &&
+      ['globalThis', 'window', 'self', 'global'].includes(
+        node.left.expression.text
+      )
+    ) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
 }
 
 function isExportsObject(node: ts.Expression): boolean {
@@ -1102,6 +1192,20 @@ function importsOf(
       span: span(ref.pos, ref.end),
       typeOnly: true,
     });
+  }
+  // `/** @jsxImportSource ./a */` makes JSX in the file resolve through
+  // `./a/jsx-runtime`, an import no statement names.
+  const pragma = /@jsxImportSource\s+(\S+)/.exec(source.text);
+  if (pragma !== null) {
+    const base = pragma[1].replace(/\*\/$/, '');
+    for (const runtime of ['jsx-runtime', 'jsx-dev-runtime']) {
+      out.push({
+        specifier: `${base}/${runtime}`,
+        kind: 'type',
+        span: span(pragma.index, pragma.index + pragma[0].length),
+        typeOnly: true,
+      });
+    }
   }
   const visit = (node: ts.Node): void => {
     if (
@@ -1430,6 +1534,9 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     return null;
   };
   let insideWith = 0;
+  // Property names of destructuring assignments, resolved where the pattern
+  // is visited.
+  const patternKeys = new Set<ts.Node>();
 
   // An import whose module did not give the program the name: an unanalyzed
   // file, or a module the revision does not hold, such as a package.
@@ -1664,6 +1771,51 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
         reference(node, symbol, 'use');
       }
     }
+    // `({ open: o } = box)` names the property `open` of the box's type,
+    // as a binding pattern does below.
+    if (
+      ts.isObjectLiteralExpression(node) &&
+      ts.isBinaryExpression(node.parent) &&
+      node.parent.left === node &&
+      node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    ) {
+      const type = checker.getTypeOfAssignmentPattern(node);
+      for (const property of node.properties) {
+        if (
+          !ts.isPropertyAssignment(property) &&
+          !ts.isShorthandPropertyAssignment(property)
+        ) {
+          continue;
+        }
+        const key = property.name;
+        const name = nameText(key);
+        if (name === null) {
+          ambiguities.push({
+            ...nodeSpan(key),
+            reason: 'computed-access',
+            name: null,
+            candidates:
+              (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0
+                ? []
+                : [
+                    ...new Set(
+                      type
+                        .getProperties()
+                        .flatMap((p) => groupsOf(p, checker, groupFor))
+                    ),
+                  ].sort(),
+          });
+          continue;
+        }
+        if (ts.isPropertyAssignment(property)) patternKeys.add(key);
+        const target = type.getProperty(name);
+        if (target === undefined) {
+          byName.push({ ...nodeSpan(key), reason: 'unresolved-member', name });
+        } else {
+          reference(key, target, 'use');
+        }
+      }
+    }
     // `const { open } = box` names the property `open` of the box's type.
     if (
       ts.isBindingElement(node) &&
@@ -1709,7 +1861,8 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     if (
       (ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) &&
       !definitionNames.has(node) &&
-      !bindingKey
+      !bindingKey &&
+      !patternKeys.has(node)
     ) {
       const symbol = checker.getSymbolAtLocation(node);
       const parent = node.parent;

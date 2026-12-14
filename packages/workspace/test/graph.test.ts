@@ -347,19 +347,19 @@ describe('THA-36 workspace symbol graph', () => {
     });
 
     // A journal entry that is not the entry its place calls for is a
-    // damaged record, never a graph built on it.
+    // damaged record, never a graph built on it. Entry 2 rewritten with an
+    // id that matches its new body folds, and the damage shows at entry 3;
+    // once the record is repaired, the same process reads the journal
+    // afresh instead of keeping what it folded.
     const cold = await reopen({ analyzer });
     const coldRead = await reader(cold, alice);
-    await cold.workspaces.get(coldRead, workspace);
     const key = journalKey('acme', 'web', workspace, 2);
     const original = (await s.backend.get(key)) as Uint8Array;
-    const entry = decodeRecord(original) as JournalEntry;
+    const { id: _two, ...second } = decodeRecord(original) as JournalEntry;
+    const rewritten = { ...second, at: second.at + 1 };
     await s.backend.put(
       key,
-      encodeRecord({
-        ...entry,
-        changes: entry.changes.map((c) => ({ ...c, path: `${c.path}.moved` })),
-      })
+      encodeRecord({ ...rewritten, id: entryId(rewritten) })
     );
     await refused(cold.workspaces.graph(coldRead, workspace), 'invalid_record');
     await s.backend.put(key, original);

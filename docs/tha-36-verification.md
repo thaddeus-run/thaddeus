@@ -48,9 +48,21 @@ backend. It checks:
   the process folded the journal, is `invalid_record`, and the graph builds
   again from the base once the record is repaired. A record stored under another
   sequence is `invalid_record` instead of an endless read.
+- Entry 2 rewritten with an id that matches its new body folds in a new process,
+  and the damage shows at entry 3 as `invalid_record`. Once the store holds the
+  original again, the same process answers `ready` at entry 4.
 
-The full workspace suite passed 63 tests, the graph suite 14, and the `mcp`,
-`migrate`, `query` and `watch` suites passed.
+I also ran the reviewer's third-round service probes, which swap one record
+while the service reads it: `actor: null` or `unchanged: {}` during replay, a
+different correctly hashed entry between fold and replay, bytes that stop
+decoding, a wrong `before`, a rewritten actor, and a record that changes one
+file twice. Each answered `invalid_record` while the store held the damaged
+record, never a graph built on it, and `behind` or `ready` once it held the
+original again. A backend that threw `TypeError('fetch failed')` reached the
+caller as that error.
+
+The full workspace suite passed 63 tests and the graph suite 14. The `mcp` (20),
+`migrate` (35), `query` (4) and `watch` (6) suites passed.
 
 ## ThadHub through its signed routes
 
@@ -90,14 +102,20 @@ headless Chromium.
 - After restarting the hub, the panel said it rebuilt from the base and 4 saves,
   and `login` had the same id.
 
+Without `graph=1`, the selected file's panel says "No structured-edit intent is
+recorded yet." under **Show symbol graph**. Before the third review round it
+said the workspace had no indexed symbol graph, which contradicted the button.
+
 With the default library the local hub lost its Worker on this workspace; the
 analyzer held 55 MB of heap for these 15 files in Bun, against 34 MB with the
 ES5 library, and a tenant object's isolate is bounded at 128 MB. The hub now
 uses ES5 and smaller bounds.
 
 A build made with `HUB_STATE=cloudflare`, as `moonx hub:deploy` makes it, held
-no compiler code (no `createSourceFile` in any server chunk) and its server
-bundle was 60 MB, against 82 MB for a local build.
+no compiler code (no `createSourceFile` in any server chunk). Its server and
+client chunks held the inspector's old sentence and no **Show symbol graph**
+link; those appear only in the source maps, which carry the original source. Its
+server bundle was 61 MB, against 82 MB for a local build.
 
 ## Review
 
@@ -107,6 +125,25 @@ completed. The first found a blocker (ids that depended on the parse cache) and
 ten other confirmed problems; the second found two blockers (a held merged id
 lost after another save, calls left stale through global declarations) and six
 more. Each fix has a test that failed before it.
+
+The third round found two blockers: a merged id split when its files stopped
+analyzing on successive saves, and calls left stale through an assignment to
+`globalThis`, a JSX import source and a `no-default-lib` directive. It also
+found five major problems. A bounded replay could answer from another history. A
+process could not read a repaired journal again. Record errors and backend
+errors were classified the wrong way round. Held partners did not follow moves
+and deletions. Declared births lost their origin or their claim. Three minor
+ones were missed assignment destructuring, computed literal member names with
+block `var`s, and generated files dropped while over the bounds. There was one
+suspected problem and one nit (the inspector said there was no graph before one
+was asked for).
+
+All but the suspected one are fixed. The tests that cover them failed on the
+previous commit, except the bounded-replay check and the error classification,
+which only the reviewer's probes exercise. The suspected one is that the
+2-second wait cannot interrupt the compiler's synchronous work. That is true and
+not changed; the design note now says the wait does not bound it, and the graph
+stays opt-in for that reason.
 
 ## Not verified
 

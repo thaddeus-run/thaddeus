@@ -506,7 +506,6 @@ function Inspection({ data }: { data: WorkspaceInspection }): ReactNode {
               ? data.graph
               : null
           }
-          building={data.graph?.state === 'building'}
         />
       )}
     </>
@@ -789,12 +788,10 @@ function FileChange({
   file,
   seq,
   graph,
-  building,
 }: {
   file: WorkspaceFile;
   seq: number;
   graph: GraphResult | null;
-  building: boolean;
 }): ReactNode {
   const theme = useTheme();
   return (
@@ -838,9 +835,10 @@ function FileChange({
           )}
         {graph?.file?.path === file.path && <FileGraph file={graph.file} />}
         <p className="text-muted text-[13px]">
-          {graph === null && !building
-            ? 'This workspace has no indexed symbol graph or recorded structured-edit intent.'
-            : 'No structured-edit intent is recorded yet.'}
+          {/* A deploy has no analyzer and says what it said before graphs. */}
+          {__HUB_ANALYZER__
+            ? 'No structured-edit intent is recorded yet.'
+            : 'This workspace has no indexed symbol graph or recorded structured-edit intent.'}
         </p>
       </section>
       {file.status === 'text' ? (

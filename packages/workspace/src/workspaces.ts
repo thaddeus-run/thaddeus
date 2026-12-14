@@ -1132,8 +1132,14 @@ export class Workspaces {
     const path =
       input.path === undefined ? null : exactPath('path', input.path);
     const at = await this.#enter(authorization, 'read');
+    const key = stateKey(at, id);
     const state = await this.#open(at, id);
-    await this.#syncRecords(state);
+    try {
+      await this.#sync(state, true);
+    } catch (error) {
+      this.#forgetDamaged(key, error);
+      throw error;
+    }
     this.#access(authorization, state);
     const none = (graphState: GraphState, reason: string): GraphResult => ({
       workspace: id,
@@ -1184,10 +1190,26 @@ export class Workspaces {
         `the analyzer did not load: ${error instanceof Error ? error.message : String(error)}`
       );
     }
-    const key = stateKey(at, id);
-    return this.#locked(`graph\n${key}`, () =>
-      this.#graphStep(authorization, at, state, base, analyzer, path, access)
-    );
+    try {
+      return await this.#locked(`graph\n${key}`, () =>
+        this.#graphStep(authorization, at, state, base, analyzer, path, access)
+      );
+    } catch (error) {
+      this.#forgetDamaged(key, error);
+      throw error;
+    }
+  }
+
+  // After a damaged or changed journal record, this process forgets the
+  // workspace's folded state and symbol graph. A record that folded before
+  // the damage showed, or a fold that stopped halfway, would otherwise hold
+  // every later call to it, and a call after the store is repaired reads
+  // the journal afresh.
+  #forgetDamaged(key: string, error: unknown): void {
+    if (error instanceof WorkspaceError && error.code === 'invalid_record') {
+      this.#states.delete(key);
+      this.#graphs.delete(key);
+    }
   }
 
   // Brings one workspace's model forward, within the per-call bound, and
@@ -1353,10 +1375,21 @@ export class Workspaces {
         update.entries += 1;
         count(applied.work);
       }
+      // Stopped short of the head: the next entry must follow this one, or
+      // the graph was built on entries the journal no longer holds.
+      if (model !== null && model.at.seq < target) {
+        const next = await this.#journalRecord(state, model.at.seq + 1);
+        if (next.previous !== (model.at.seq === 0 ? null : model.at.entry)) {
+          throw new WorkspaceError(
+            'invalid_record',
+            `journal entry ${model.at.seq + 1} does not follow the entry the symbol graph was built to`
+          );
+        }
+      }
     }
     // What the journal holds now, so `ready` means the head, also when
     // another process committed while this one worked.
-    await this.#syncRecords(state);
+    await this.#sync(state, true);
     const head: GraphPosition = { seq: state.seq, entry: state.head };
     const now: GraphUpdate = {
       ...update,
@@ -1423,23 +1456,6 @@ export class Workspaces {
     });
   }
 
-  // #sync for the graph, which reports records that do not decode or hold
-  // the wrong shapes as damaged records; a backend fault stays the error
-  // the backend threw.
-  async #syncRecords(state: State): Promise<void> {
-    try {
-      await this.#sync(state, true);
-    } catch (error) {
-      if (error instanceof SyntaxError || error instanceof TypeError) {
-        throw new WorkspaceError(
-          'invalid_record',
-          'a record of this workspace does not decode as the record its place calls for'
-        );
-      }
-      throw error;
-    }
-  }
-
   // The journal entry at `seq`, checked to hash to its id and to sit where
   // it is stored.
   async #journalRecord(state: State, seq: number): Promise<JournalEntry> {
@@ -1451,11 +1467,17 @@ export class Workspaces {
       if (!(error instanceof SyntaxError)) throw error;
     }
     try {
-      if (entry !== undefined && entry !== null && entry.seq === seq) {
+      if (
+        entry !== undefined &&
+        entry !== null &&
+        typeof entry === 'object' &&
+        entry.seq === seq
+      ) {
         const { id: entryHash, ...body } = entry;
         if (entry.workspace === id && entryId(body) === entryHash) return entry;
       }
     } catch (error) {
+      // A field of the wrong shape fails while the id is worked out.
       if (!(error instanceof TypeError)) throw error;
     }
     throw new WorkspaceError(
@@ -1501,7 +1523,7 @@ export class Workspaces {
             (c.after === null || typeof c.after === 'string') &&
             (files.get(c.path) ?? null) === c.before
         ) &&
-        entryId({ v, ...body }) === entryHash
+        hashes(() => entryId({ v, ...body }) === entryHash)
       );
     })();
     if (!valid || entry === undefined) {
@@ -2824,11 +2846,24 @@ export class Workspaces {
         ? 1
         : Math.min(FOLD_WINDOW, Math.max(1, state.seq));
       const from = state.seq + 1;
-      const entries = await Promise.all(
-        Array.from({ length: width }, (_, i) =>
-          this.#read<JournalEntry>(journalKey(tenant, repo, id, from + i))
-        )
-      );
+      let entries: (JournalEntry | undefined)[];
+      try {
+        entries = await Promise.all(
+          Array.from({ length: width }, (_, i) =>
+            this.#read<JournalEntry>(journalKey(tenant, repo, id, from + i))
+          )
+        );
+      } catch (error) {
+        // Bytes that do not decode are a damaged record. A backend that
+        // fails, whatever it throws, is the caller's to see and retry.
+        if (error instanceof SyntaxError) {
+          throw new WorkspaceError(
+            'invalid_record',
+            `a record stored in the journal from entry ${from} does not decode`
+          );
+        }
+        throw error;
+      }
       let ended = false;
       for (const [i, entry] of entries.entries()) {
         if (entry === undefined) {
@@ -2837,7 +2872,11 @@ export class Workspaces {
         }
         // A record stored under another sequence than its own would be
         // skipped below and read again forever.
-        if (entry.seq !== from + i) {
+        if (
+          entry === null ||
+          typeof entry !== 'object' ||
+          entry.seq !== from + i
+        ) {
           throw new WorkspaceError(
             'invalid_record',
             `the record stored as journal entry ${from + i} is not that entry`
@@ -2845,7 +2884,18 @@ export class Workspaces {
         }
         // Another call in this process may have applied it meanwhile.
         if (entry.seq <= state.seq) continue;
-        this.#apply(state, entry);
+        try {
+          this.#apply(state, entry);
+        } catch (error) {
+          // A field of the wrong shape fails while the entry is checked.
+          if (error instanceof TypeError) {
+            throw new WorkspaceError(
+              'invalid_record',
+              `the record stored as journal entry ${entry.seq} is not that entry`
+            );
+          }
+          throw error;
+        }
       }
       if (ended) {
         state.folded = true;
@@ -3349,6 +3399,17 @@ function contentOf(
     if (contentId !== null) entries.push({ path, contentId });
   }
   return entries.sort((a, b) => byCodeUnit(a.path, b.path));
+}
+
+// Whether `check` holds, false when a record field of the wrong shape makes
+// it throw while an id is worked out.
+function hashes(check: () => boolean): boolean {
+  try {
+    return check();
+  } catch (error) {
+    if (error instanceof TypeError) return false;
+    throw error;
+  }
 }
 
 // The refusal for a checkpoint whose view moved past its base: what it was

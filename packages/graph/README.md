@@ -51,7 +51,7 @@ model.coverage(); // unanalyzed, excluded and generated files, ambiguities
 - `apply` reads only the files an entry changed and works out references again
   only for files the change can affect: the changed files, files that import
   them, directly or not, and everything when a file that declares into the
-  global scope changed.
+  global scope, or changes the library every file sees, changed.
 - `nextIdentity` derives ids with the rules in section 6 of the design: a symbol
   keeps its id while its locator survives or an entry declares where it went,
   and a rename by hand ends one identity and starts another. Ids are
