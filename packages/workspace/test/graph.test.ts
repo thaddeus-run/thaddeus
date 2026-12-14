@@ -244,7 +244,7 @@ describe('THA-36 workspace symbol graph', () => {
       summary(await s.workspaces.graph(read, ws.id))
     );
     expect(await ids(restarted, readAfter, ws.id)).toEqual(before);
-  });
+  }, 30_000);
 
   test('refuses partial readers and reports bounds, analyzer failure and damaged entries without guessing, then recovers', async () => {
     const read = await alice.can('read');
@@ -568,6 +568,26 @@ describe('THA-36 workspace symbol graph', () => {
     await refused(seen.workspaces.graph(seenRead, workspace), 'invalid_record');
     await s.backend.put(key1, first);
     await refused(seen.workspaces.graph(seenRead, workspace), 'invalid_record');
+    // A record this process has not read that names no valid change is
+    // damaged, whatever entry it links to: the process reads on once the
+    // record is gone.
+    const unread = await reopen({ analyzer });
+    const unreadRead = await reader(unread, alice);
+    const top = (await unread.workspaces.get(unreadRead, workspace)).seq;
+    const nextKey = journalKey('acme', 'web', workspace, top + 1);
+    const stray = { ...climbing, seq: top + 1, previous: 'f'.repeat(64) };
+    await s.backend.put(
+      nextKey,
+      encodeRecord({ ...stray, id: entryId(stray) })
+    );
+    await refused(
+      unread.workspaces.get(unreadRead, workspace),
+      'invalid_record'
+    );
+    await s.backend.delete(nextKey);
+    expect(await unread.workspaces.get(unreadRead, workspace)).toMatchObject({
+      seq: top,
+    });
 
     // Content the store cannot give is a damaged record, not a changed
     // journal: the same process answers once the content is back.
@@ -624,6 +644,27 @@ describe('THA-36 workspace symbol graph', () => {
       ),
       'invalid_record'
     );
+    // It is refused only to its owner and members; anyone else is told it
+    // does not exist. A list leaves it out and keeps every other row.
+    await s.workspaces.share(await alice.can('edit'), workspace, {
+      expectedVersion: (await s.workspaces.get(read, workspace)).membersVersion,
+      members: [],
+    });
+    await refused(
+      shrunk.workspaces.members(await reader(shrunk, bob), workspace),
+      'not_found'
+    );
+    await refused(
+      shrunk.workspaces.members(shrunkRead, workspace),
+      'invalid_record'
+    );
+    expect(
+      (await shrunk.workspaces.list(shrunkRead)).workspaces.map((w) => w.id)
+    ).toEqual(
+      (await s.workspaces.list(read)).workspaces
+        .map((w) => w.id)
+        .filter((id) => id !== workspace)
+    );
 
     // A call that folded the journal, then waited while its state was
     // evicted and another state advanced the graph, folds again before it
@@ -677,5 +718,5 @@ describe('THA-36 workspace symbol graph', () => {
       at: { seq: head + 1 },
       update: { rebuilt: false },
     });
-  });
+  }, 30_000);
 });

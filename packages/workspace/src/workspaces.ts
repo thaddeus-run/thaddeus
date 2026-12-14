@@ -254,6 +254,9 @@ interface Served {
   readonly tenant: string;
   readonly repo: string;
   readonly generation: number;
+  // Who the call is for, which decides whether a refused workspace is
+  // shown to exist (see #open).
+  readonly subject: string;
 }
 
 // The name a workspace's state and lock are kept under in one process. It
@@ -1528,14 +1531,20 @@ export class Workspaces {
         `the record stored as journal entry ${seq} is not the entry this service read before`
       );
     }
-    for (const c of entry.changes) {
-      const now = files.get(c.path) ?? null;
-      if (now === c.before) continue;
-      if (now !== (base.get(c.path) ?? null)) {
-        throw journalChanged(
-          `journal entry ${seq} changes ${c.path} from content the workspace did not hold when this service read it`
-        );
-      }
+    // Every change is looked at before answering, so which of them comes
+    // first never decides between the two.
+    const misfits = entry.changes.filter(
+      (c) => (files.get(c.path) ?? null) !== c.before
+    );
+    const changed = misfits.find(
+      (c) => (files.get(c.path) ?? null) !== (base.get(c.path) ?? null)
+    );
+    if (changed !== undefined) {
+      throw journalChanged(
+        `journal entry ${seq} changes ${changed.path} from content the workspace did not hold when this service read it`
+      );
+    }
+    if (misfits.length > 0) {
       throw new WorkspaceError(
         'invalid_record',
         `the record stored as journal entry ${seq} is not that entry`
@@ -2450,7 +2459,7 @@ export class Workspaces {
         `${repo} is not a repository this service serves`
       );
     }
-    return { tenant, repo, generation };
+    return { tenant, repo, generation, subject: authorization.subject };
   }
 
   // True when the caller's key owns the workspace or is one of its members.
@@ -2562,8 +2571,13 @@ export class Workspaces {
         await this.#sync(state, journal);
         return state;
       } catch (error) {
-        // An index entry whose workspace was never written, or is gone.
-        if (error instanceof WorkspaceError && error.code === 'not_found') {
+        // An index entry whose workspace was never written, or is gone, or
+        // one this process refuses (see #damaged), which is left out of the
+        // page rather than costing the caller every other row.
+        if (
+          error instanceof WorkspaceError &&
+          (error.code === 'not_found' || REFUSED.has(error))
+        ) {
           return null;
         }
         throw error;
@@ -2578,19 +2592,37 @@ export class Workspaces {
   // Refuses a workspace whose journal the graph saw change (see #damaged).
   #refuseDamaged(tenant: string, repo: string, id: string): void {
     if (this.#damaged.has(damagedKey(tenant, repo, id))) {
-      throw new WorkspaceError(
+      const error = new WorkspaceError(
         'invalid_record',
         "this workspace's journal changed after this service read it, and the workspace is refused until the service restarts"
       );
+      REFUSED.add(error);
+      throw error;
     }
   }
 
   // A workspace's state in this process, read from its meta record when the
   // process has not seen it. Its membership and journal are read by #sync.
+  // A refused workspace is refused only to its owner and members; anyone
+  // else is told it does not exist, as for any workspace they cannot reach,
+  // from its meta and membership records and never its journal.
   async #open(at: Served, id: string): Promise<State> {
     if (typeof id !== 'string' || !WORKSPACE_ID.test(id)) throw unknown(id);
     const { tenant, repo } = at;
-    this.#refuseDamaged(tenant, repo, id);
+    if (this.#damaged.has(damagedKey(tenant, repo, id))) {
+      const meta = await this.#read<WorkspaceMeta>(metaKey(tenant, repo, id));
+      if (meta === undefined) throw unknown(id);
+      this.#checkMeta(meta, at, id);
+      const seen = newState(meta);
+      await this.#syncMembers(seen);
+      if (
+        meta.owner.subject !== at.subject &&
+        !seen.members.some((m) => m.did === at.subject)
+      ) {
+        throw unknown(id);
+      }
+      this.#refuseDamaged(tenant, repo, id);
+    }
     const key = stateKey(at, id);
     const cached = this.#states.get(key);
     if (cached !== undefined) {
@@ -2604,22 +2636,7 @@ export class Workspaces {
     this.#checkMeta(meta, at, id);
     const again = this.#states.get(key);
     if (again !== undefined) return again;
-    const state: State = {
-      meta,
-      membersVersion: 0,
-      members: [],
-      membersBy: null,
-      folded: false,
-      seq: 0,
-      head: null,
-      updatedAt: meta.createdAt,
-      overlay: new Map(),
-      sorted: null,
-      retries: new Map(),
-      batches: new Map(),
-      checkpoints: [],
-      proposals: [],
-    };
+    const state = newState(meta);
     this.#states.set(key, state);
     for (const oldest of this.#states.keys()) {
       if (this.#states.size <= this.#maxStates) break;
@@ -2950,21 +2967,22 @@ export class Workspaces {
         `the record stored as journal entry ${state.seq + 1} is not that entry`
       );
     }
+    // Every change is checked before any is applied, so an entry that does
+    // not fit leaves the state as it was: each names a valid workspace path
+    // once, with content ids or null, and starts from what the workspace
+    // holds there. A record that names no valid change is damaged, whatever
+    // it links to, so it is checked first.
+    if (!changesFit(entry.changes)) {
+      throw new WorkspaceError(
+        'invalid_record',
+        `the record stored as journal entry ${entry.seq} is not that entry`
+      );
+    }
     // A sound entry that does not follow the entry this process folded
     // before it: the journal changed after this process read it.
     if (entry.previous !== state.head) {
       throw journalChanged(
         `journal entry ${entry.seq} does not follow the entry this service read before`
-      );
-    }
-    // Every change is checked before any is applied, so an entry that does
-    // not fit leaves the state as it was: each names a valid workspace path
-    // once, with content ids or null, and starts from what the workspace
-    // holds there.
-    if (!changesFit(entry.changes)) {
-      throw new WorkspaceError(
-        'invalid_record',
-        `the record stored as journal entry ${entry.seq} is not that entry`
       );
     }
     for (const c of entry.changes) {
@@ -3456,6 +3474,26 @@ function contentOf(
   return entries.sort((a, b) => byCodeUnit(a.path, b.path));
 }
 
+// A workspace's state before any of its membership or journal is read.
+function newState(meta: WorkspaceMeta): State {
+  return {
+    meta,
+    membersVersion: 0,
+    members: [],
+    membersBy: null,
+    folded: false,
+    seq: 0,
+    head: null,
+    updatedAt: meta.createdAt,
+    overlay: new Map(),
+    sorted: null,
+    retries: new Map(),
+    batches: new Map(),
+    checkpoints: [],
+    proposals: [],
+  };
+}
+
 // A journal record whose bytes do not decode.
 const DAMAGED = Symbol('damaged record');
 
@@ -3463,6 +3501,8 @@ const DAMAGED = Symbol('damaged record');
 // opposed to a record that is damaged: only these have the workspace
 // refused for the rest of the process.
 const CHANGED = new WeakSet<WorkspaceError>();
+// The refusals of a workspace this process refuses for its lifetime.
+const REFUSED = new WeakSet<WorkspaceError>();
 function journalChanged(message: string): WorkspaceError {
   const error = new WorkspaceError('invalid_record', message);
   CHANGED.add(error);

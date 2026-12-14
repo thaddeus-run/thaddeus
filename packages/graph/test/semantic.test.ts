@@ -1,7 +1,7 @@
 import { address } from '@thaddeus.run/store';
 import { describe, expect, test } from 'bun:test';
 
-import { formatLocator, type Locator } from '../src/analysis';
+import { formatLocator, type Locator, repositoryRules } from '../src/analysis';
 import { nextIdentity, symbolId, type SymbolShape } from '../src/identity';
 import { type ModelEntry, ModelLimitError, SemanticModel } from '../src/model';
 import { installedLib, TypeScriptAnalyzer } from '../src/typescript';
@@ -292,11 +292,24 @@ describe('THA-36 TypeScript and JavaScript analyzer', () => {
       // ... and so is one exported by `export default (A)`, and one a module
       // re-exports under another name.
       'src/paren.ts': 'class Wrapped {}\nexport default (Wrapped);\n',
+      // An arrow function exported as the default is a declaration, which
+      // an import of it references and calls.
+      'src/arrow.ts': 'export default () => 1;\n',
+      'src/arrowuse.ts': "import f from './arrow';\nexport const g = f();\n",
       'src/barrel.ts': "export { Box as Boxed } from './box';\n",
+      // `export default (Wrapped)` stands for Wrapped through a re-export
+      // and `export *`, for candidates and for resolved uses alike.
+      'src/pbarrel.ts': "export { default as Wrapper } from './paren';\n",
+      'src/pstar.ts': "export * from './pbarrel';\n",
+      'src/puse.ts':
+        "import { Wrapper } from './pstar';\nexport const w = new Wrapper();\n",
+      // A CommonJS export of a value the revision does not declare is still
+      // a candidate under its name.
+      'src/shim.js': 'exports.Shimmed = Array;\n',
       // The binder declares these CommonJS exports, `empty` excepted, and
       // in a `.mjs` file without import or export too.
       'src/forms.js':
-        "const ex = module.exports;\nex.viaAlias = function () {};\nexports['viaKey'] = function () {};\nexports.empty = void 0;\n",
+        "const ex = module.exports;\nex.viaAlias = function () {};\nexports['viaKey'] = function () {};\nexports.empty = void 0;\nexports[1] = function () {};\n",
       'src/esm.mjs': 'exports.inMjs = function named() {};\n',
       // A local `exports` in a module is an ordinary binding, not CommonJS.
       'src/localexports.ts':
@@ -328,7 +341,7 @@ function poke() {}
 function twice() {}
 function twice() {}
 `,
-      'src/pkg.ts': `import { Box, Crate, Boxed, Kept } from '@acme/box';\nimport Fallback from '@acme/fallback';\nexport const made = new Box();\nexport const other = new Crate();\nexport const third = new Fallback();\nimport * as api from '@acme/api';\nexport const fourth = [api.Box, api['Box']];\n`,
+      'src/pkg.ts': `import { Box, Crate, Boxed, Kept, Wrapper, Shimmed } from '@acme/box';\nimport Fallback from '@acme/fallback';\nexport const made = new Box();\nexport const other = new Crate();\nexport const third = new Fallback();\nimport * as api from '@acme/api';\nexport const fourth = [api.Box, api['Box']];\nconst { Crate: c1 } = api;\nlet c2;\n({ Crate: c2 } = api);\nexport const fifth = [c1, c2];\nexport const sixth = [(api).Box, api!.Box, (api)['Box'], api[1]];\n`,
       'src/twice.ts':
         'let x = 1;\nvar x = 2;\nif (x) { var y = x; }\nfor (var i = 0; i < 1; i++) {}\n',
       'src/loose.ts': `import { Box } from './box';
@@ -425,6 +438,7 @@ export function use(any: any, box: Box) {
     // ... also under a name it is exported as.
     // `Kept` is exported only as a default, so `{ Kept }` names nothing.
     const boxId = ids(model, 'src/box.ts')['src/box.ts#Box'];
+    const wrappedId = ids(model, 'src/paren.ts')['src/paren.ts#Wrapped'];
     expect(
       reasons('src/pkg.ts')?.map(([reason, name, candidates]) => [
         reason,
@@ -435,25 +449,55 @@ export function use(any: any, box: Box) {
       ['unresolved-import', 'Box', [boxId]],
       ['unresolved-import', 'Crate', [boxId]],
       ['unresolved-import', 'Boxed', [boxId]],
+      ['unresolved-import', 'Wrapper', [wrappedId]],
+      [
+        'unresolved-import',
+        'Shimmed',
+        [ids(model, 'src/shim.js')['src/shim.js#Shimmed']],
+      ],
       [
         'unresolved-import',
         'default',
         [
+          ids(model, 'src/arrow.ts')['src/arrow.ts#default'],
           ids(model, 'src/dflt.ts')['src/dflt.ts#Kept'],
-          ids(model, 'src/paren.ts')['src/paren.ts#Wrapped'],
+          wrappedId,
         ].sort(),
       ],
-      // A namespace member names the export the same way with either syntax.
+      // A namespace member names the export the same way with any syntax:
+      // `api.Box`, `api['Box']`, `const { Crate } = api` and
+      // `({ Crate } = api)`.
+      ['unresolved-import', 'Box', [boxId]],
+      ['unresolved-import', 'Box', [boxId]],
+      ['unresolved-import', 'Crate', [boxId]],
+      ['unresolved-import', 'Crate', [boxId]],
+      // ... also through parentheses, `!` and a numeric key.
+      ['unresolved-import', 'Box', [boxId]],
+      ['unresolved-import', 'Box', [boxId]],
+      ['unresolved-import', 'Box', [boxId]],
       [
         'unresolved-import',
-        'Box',
-        [ids(model, 'src/box.ts')['src/box.ts#Box']],
+        '1',
+        [ids(model, 'src/forms.js')['src/forms.js#1']],
       ],
-      [
-        'unresolved-import',
-        'Box',
-        [ids(model, 'src/box.ts')['src/box.ts#Box']],
-      ],
+    ]);
+    expect(referencesTo(model, 'src/paren.ts#Wrapped')).toEqual([
+      'src/paren.ts:2',
+      'src/pbarrel.ts:1 (alias)',
+      'src/puse.ts:1 (alias)',
+      'src/puse.ts:2 (alias)',
+    ]);
+    // The alias of `module.exports` is used where it assigns an export.
+    expect(referencesTo(model, 'src/forms.js#ex')).toEqual(['src/forms.js:2']);
+    expect(referencesTo(model, 'src/arrow.ts#default')).toEqual([
+      'src/arrowuse.ts:1 (alias)',
+      'src/arrowuse.ts:2 (alias)',
+    ]);
+    expect(
+      model.structure.files.get('src/arrowuse.ts')?.calls.map((c) => c.to)
+    ).toEqual([
+      model.structure.files.get('src/arrow.ts')?.declarations[0]
+        ?.symbol as string,
     ]);
     expect([
       ...Object.keys(ids(model, 'src/forms.js')),
@@ -462,8 +506,16 @@ export function use(any: any, box: Box) {
       'src/forms.js#ex',
       'src/forms.js#viaAlias',
       'src/forms.js#viaKey',
+      'src/forms.js#1',
       'src/esm.mjs#inMjs',
     ]);
+    // Git drops a CR only before an LF, and reads a class name as bytes.
+    const rules = (text: string) =>
+      repositoryRules(new TextEncoder().encode(text)).excluded('a.ts');
+    expect([
+      rules(`${'a.ts -thaddeus-analyze'.padEnd(2047, ' ')}\r`),
+      rules('"[[:\\357\\273\\277alpha:]].ts" -thaddeus-analyze\n'),
+    ]).toEqual([false, false]);
     expect(Object.keys(ids(model, 'src/localexports.ts')).sort()).toEqual([
       'src/localexports.ts#Holder',
       'src/localexports.ts#Holder.value',
@@ -944,6 +996,24 @@ describe('THA-36 stable symbol identity', () => {
     await small.apply(entry(small, { 'b.ts': null }));
     expect(small.bounds).toBeNull();
     expect(ids(small, 'a.ts')).toEqual({ 'a.ts#g': f });
+
+    // A declared rename that changes the kind moves a held declaration to
+    // the new locator, kind included, with its id.
+    const kinds = await open({ 'k.ts': 'export function f() {}\n' }, 'kinds');
+    const kf = ids(kinds, 'k.ts')['k.ts#f'];
+    await kinds.apply(
+      entry(kinds, { 'k.ts': 'export const g = (\n' }, [
+        {
+          kind: 'rename',
+          symbol: kf,
+          from: { path: 'k.ts', container: [], name: 'f', kind: 'function' },
+          to: { path: 'k.ts', container: [], name: 'g', kind: 'variable' },
+        },
+      ])
+    );
+    expect(
+      kinds.symbolsIn('k.ts').map((s) => [s.locator.kind, s.id, s.unverified])
+    ).toEqual([['variable', kf, true]]);
 
     // A base over the byte bound is not read to the end: reading stops at
     // the first files that take the total past the bound.

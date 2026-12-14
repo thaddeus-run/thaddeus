@@ -254,7 +254,7 @@ export const RULES_PATH = '.gitattributes';
  * decoding them; null means the file is absent.
  */
 export function repositoryRules(bytes: Uint8Array | null): RepositoryRules {
-  // Lines as Git's attr.c reads a file: one CR before the LF is dropped and
+  // Lines as Git's attr.c reads a file: one CR before an LF is dropped and
   // a UTF-8 byte order mark opening the file is skipped; blanks are space,
   // tab, CR and LF; a line of 2048 bytes or more, or with an attribute token
   // Git does not accept, is ignored whole; `[attr]name …` defines a macro,
@@ -268,10 +268,12 @@ export function repositoryRules(bytes: Uint8Array | null): RepositoryRules {
     /^\xEF\xBB\xBF/,
     ''
   );
-  for (const whole of body.split('\n')) {
+  const all = body.split('\n');
+  for (const [i, whole] of all.entries()) {
     // Git reads a line as a C string: it ends at a NUL byte, and its length
-    // is measured to there.
-    const ended = whole.endsWith('\r') ? whole.slice(0, -1) : whole;
+    // is measured to there. Only a line an LF ends loses a CR before it.
+    const ended =
+      i < all.length - 1 && whole.endsWith('\r') ? whole.slice(0, -1) : whole;
     const nul = ended.indexOf('\0');
     const raw = nul === -1 ? ended : ended.slice(0, nul);
     if (raw.length >= 2048) continue;
@@ -619,7 +621,7 @@ function wildmatch(
             pc = 0x5b;
             if (tc === pc) matched = true;
           } else {
-            const name = new TextDecoder().decode(p.subarray(start, end - 1));
+            const name = String.fromCharCode(...p.subarray(start, end - 1));
             // Only the classes Git knows: `[[:constructor:]]` is no class.
             const test = Object.hasOwn(CLASSES, name)
               ? CLASSES[name]

@@ -145,15 +145,19 @@ Name-matched candidates for unresolved members and imports are filled in again
 on every run, from the current declarations, because a new declaration anywhere
 can become a candidate. An import's candidates are the declarations each module
 exports under that name, as the checker reads the module's exports: own exports,
-`export { a as b }`, `export default a`, re-exports and `export *`, and not a
-declaration exported only as `default` under its own name. Tests check that a
-model brought forward through entries holds exactly the structure a model built
-from nothing holds, for plain imports, a global declared from an import, a
-module augmentation, a JSDoc import type, a JSDoc `@import`, a global JSDoc
-typedef, a UMD global, a script `var` in a block, a dynamic import with options,
-an assignment to `globalThis`, a `no-default-lib` directive and a JSX import
-source, and that a parse cache too small to keep anything gives the same ids as
-one that keeps everything.
+`export { a as b }`, `export default a` (in parentheses, or with `as` or
+`satisfies`, too), re-exports and `export *`, and not a declaration exported
+only as `default` under its own name. A CommonJS export whose value the revision
+does not declare, such as `exports.B = Array`, stands for its own declaration.
+Resolved uses follow the same rules, so a call through a re-export of
+`export default (A)` is a call of A. Tests check that a model brought forward
+through entries holds exactly the structure a model built from nothing holds,
+for plain imports, a global declared from an import, a module augmentation, a
+JSDoc import type, a JSDoc `@import`, a global JSDoc typedef, a UMD global, a
+script `var` in a block, a dynamic import with options, an assignment to
+`globalThis`, a `no-default-lib` directive and a JSX import source, and that a
+parse cache too small to keep anything gives the same ids as one that keeps
+everything.
 
 ### Coverage
 
@@ -171,8 +175,10 @@ Every answer says how complete it is:
   quoted patterns, bracket ranges, classes such as `[[:digit:]]`, macros and
   their cancellation work as in Git on every case compared with
   `git check-attr`. A `.gitattributes` over the bound for one file cannot be
-  read, so the model is over its bounds (`unavailable`) until a smaller one
-  replaces it; it never goes on as if there were no rules;
+  read, so the model is over its bounds (`unavailable`); it never goes on as if
+  there were no rules. When an entry brought it, a later entry that makes it
+  smaller brings the analysis back; when the base holds it, the workspace stays
+  `unavailable`, as for any base over the bounds;
 - `generated`: paths `.gitattributes` marks `linguist-generated`, and files
   whose first 2 KiB carry `@generated` or Go's `Code generated … DO NOT EDIT.`.
   They are analyzed, so references from them count;
@@ -279,24 +285,30 @@ HTTP or MCP yet; THA-42 and THA-148 own the query API.
   until it restarts and reads the store afresh. It cannot tell which of two
   histories is genuine, and what it folded may already have left its cache. A
   write that has not yet asked the store to append is refused too; one whose
-  append is already with the store completes, since nothing can recall it. A
-  damaged record, or content the store cannot give, is `invalid_record` without
-  that refusal: the graph is dropped and a later call reads again.
-- The fold checks each entry before applying any of it: records that do not
-  decode, decode to no record, name a path that is not a valid workspace path or
-  name one twice, or hold content ids of the wrong type are `invalid_record`,
-  and the fold leaves its state as it was, so a process reads the journal on
-  once the record is back. It checks a change's `before` against what earlier
-  entries of the workspace changed.
+  append is already with the store completes, since nothing can recall it. Only
+  the workspace's owner and members are told it is refused; anyone else gets
+  `not_found`, as for any workspace they cannot reach, decided from its meta and
+  membership records and never its journal. A list leaves it out and keeps the
+  rest of the page. A damaged record, or content the store cannot give, is
+  `invalid_record` without that refusal: the graph is dropped and a later call
+  reads again.
+- The fold checks each entry before applying any of it, its changes before its
+  link to the entry before it, so a record that names no valid change is damaged
+  whatever it links to: records that do not decode, decode to no record, name a
+  path that is not a valid workspace path or name one twice, or hold content ids
+  of the wrong type are `invalid_record`, and the fold leaves its state as it
+  was, so a process reads the journal on once the record is back. It checks a
+  change's `before` against what earlier entries of the workspace changed.
 - The replay reads again entries the fold accepted. One that fails a check the
   fold made shows the journal changed, and the workspace is refused as above: it
   is gone, does not decode, is no longer a sound entry of its place, no longer
   follows the entry replayed before it, names a path the fold would refuse, or
   starts a path an earlier entry changed from other content. A change that
   starts a path still as the base has it from other content is `invalid_record`
-  without the refusal, since the fold does not read the base. The replay width
-  decides none of this. A backend that fails, whatever it throws, is the
-  caller's error.
+  without the refusal, since the fold does not read the base. Every change of
+  the entry is looked at first, so one such change never hides another that
+  shows the journal changed. The replay width decides none of this. A backend
+  that fails, whatever it throws, is the caller's error.
 - While the graph is `behind`, each replayed entry is checked against the one
   before it, and against the folded journal only once the graph reaches the
   head. A store that serves another consistent history between the fold and the
@@ -358,16 +370,22 @@ bundle was 61 MB against 82 MB for a local build.
   a deleted one whose nested containers have members of their own, two newborn
   members in two classes that are then swapped, a newborn member moved to
   another container that is then renamed, an existing declaration renamed onto a
-  locator a held, merged declaration shares. A single declared move of a file
-  that does not analyze over another file goes wrong too: it keeps the
-  declarations and ids held for the file it replaced.
+  locator a held, merged declaration shares, and a newborn declaration renamed
+  onto a locator two held declarations claim without ids, in a file that does
+  not analyze, which keeps both. A single declared move of a file that does not
+  analyze over another file goes wrong too: it keeps the declarations and ids
+  held for the file it replaced. Moves also work out displacement once per
+  arriving declaration, which a move of thousands of declarations would feel.
 - No query API or subscriptions (THA-42, THA-148), no semantic diff (THA-37), no
   symbol-scoped authority (THA-115).
 - No identity across landings (THA-12, THA-155), and no analyzer migration that
   maps old ids to new ones when the analyzer version changes.
 - Locals and parameters have no id. Object literal properties and CommonJS-style
   `module.exports = {…}` objects are not declarations; top-level `exports.x = …`
-  assignments are, and two assignments to one export are one symbol.
+  assignments are, and two assignments to one export are one symbol. An arrow
+  function, function expression or class expression exported by `export default`
+  is the declaration `default`, as `export default function` is; another
+  expression exported that way is not.
 - The journal fold does not check fields the graph does not read, such as an
   entry's actor. A process that never read the original of a replaced record,
   one started after the replacement, takes the store's history as it finds it,

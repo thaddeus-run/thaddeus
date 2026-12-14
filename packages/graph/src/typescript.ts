@@ -1149,6 +1149,38 @@ function declarationsOf(
         }
       } else if (
         top &&
+        ts.isExportAssignment(statement) &&
+        statement.isExportEquals !== true
+      ) {
+        // `export default () => …`, and a function or class expression
+        // exported the same way: the binder declares the default export at
+        // the statement, as it declares `export default function () {}` at
+        // the function.
+        const value = unwrap(statement.expression);
+        const kind: SymbolKind | null =
+          ts.isArrowFunction(value) || ts.isFunctionExpression(value)
+            ? 'function'
+            : ts.isClassExpression(value)
+              ? 'class'
+              : null;
+        if (kind !== null) {
+          add(
+            statement,
+            null,
+            'default',
+            kind,
+            container,
+            true,
+            'impl',
+            statement,
+            value
+          );
+          if (ts.isClassExpression(value)) {
+            members(value.members, [...container, 'default']);
+          }
+        }
+      } else if (
+        top &&
         ts.isExpressionStatement(statement) &&
         ts.isBinaryExpression(statement.expression) &&
         statement.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken
@@ -1292,6 +1324,22 @@ function blockVars(
 function unwrap(node: ts.Expression): ts.Expression {
   let at = node;
   while (ts.isParenthesizedExpression(at)) at = at.expression;
+  return at;
+}
+
+// An expression without what leaves its value as it is: parentheses, `!`,
+// `as`, `satisfies` and `<T>` assertions.
+function bare(node: ts.Expression): ts.Expression {
+  let at = node;
+  while (
+    ts.isParenthesizedExpression(at) ||
+    ts.isNonNullExpression(at) ||
+    ts.isAsExpression(at) ||
+    ts.isTypeAssertionExpression(at) ||
+    ts.isSatisfiesExpression(at)
+  ) {
+    at = at.expression;
+  }
   return at;
 }
 
@@ -1590,7 +1638,8 @@ function groupOf(
 function groupsOf(
   symbol: ts.Symbol | undefined,
   checker: ts.TypeChecker,
-  groupFor: (node: ts.Node) => string | null
+  groupFor: (node: ts.Node) => string | null,
+  depth = 0
 ): string[] {
   if (symbol === undefined) return [];
   let target = symbol;
@@ -1600,7 +1649,28 @@ function groupsOf(
   const out = new Set<string>();
   for (const node of target.declarations ?? []) {
     const group = groupFor(node);
-    if (group !== null) out.add(group);
+    if (group !== null) {
+      out.add(group);
+    } else if (ts.isExportAssignment(node) && depth < 8) {
+      // `export default (A)`: the binder makes the default export no alias
+      // of A, yet it stands for A, through re-exports too.
+      for (const found of groupsOf(
+        checker.getSymbolAtLocation(bare(node.expression)),
+        checker,
+        groupFor,
+        depth + 1
+      )) {
+        out.add(found);
+      }
+    }
+  }
+  // An alias whose target the revision does not declare, such as
+  // `exports.B = Array`, stands for its own declaration.
+  if (out.size === 0 && target !== symbol) {
+    for (const node of symbol.declarations ?? []) {
+      const group = groupFor(node);
+      if (group !== null) out.add(group);
+    }
   }
   return [...out].sort();
 }
@@ -1834,10 +1904,33 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     }
   };
 
-  // `ns.name` or `ns['name']` where `ns` imports a module the program does
-  // not hold.
+  // The module specifier of `receiver` when it is a namespace import of a
+  // module the program does not hold: `ns` in `ns.name`, `ns['name']` or
+  // `const { name } = ns`.
+  const unresolvedNamespace = (expression: ts.Expression): string | null => {
+    const receiver = bare(expression);
+    if (!ts.isIdentifier(receiver)) return null;
+    const symbol = checker.getSymbolAtLocation(receiver);
+    if (!unresolvedAlias(symbol, checker)) return null;
+    for (const declaration of symbol?.declarations ?? []) {
+      if (
+        ts.isNamespaceImport(declaration) &&
+        ts.isStringLiteral(declaration.parent.parent.moduleSpecifier)
+      ) {
+        return declaration.parent.parent.moduleSpecifier.text;
+      }
+    }
+    return null;
+  };
+
+  // `ns.name`, `ns['name']` or `ns[1]` where `ns` imports a module the
+  // program does not hold.
   const namespaceOrigin = (
-    node: ts.Identifier | ts.PrivateIdentifier | ts.StringLiteralLike
+    node:
+      | ts.Identifier
+      | ts.PrivateIdentifier
+      | ts.StringLiteralLike
+      | ts.NumericLiteral
   ): { specifier: string; name: string } | null => {
     const parent = node.parent;
     const receiverNode =
@@ -1847,21 +1940,9 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
             parent.argumentExpression === node
           ? parent.expression
           : null;
-    if (receiverNode === null || !ts.isIdentifier(receiverNode)) return null;
-    const receiver = checker.getSymbolAtLocation(receiverNode);
-    if (!unresolvedAlias(receiver, checker)) return null;
-    for (const declaration of receiver?.declarations ?? []) {
-      if (
-        ts.isNamespaceImport(declaration) &&
-        ts.isStringLiteral(declaration.parent.parent.moduleSpecifier)
-      ) {
-        return {
-          specifier: declaration.parent.parent.moduleSpecifier.text,
-          name: node.text,
-        };
-      }
-    }
-    return null;
+    if (receiverNode === null) return null;
+    const specifier = unresolvedNamespace(receiverNode);
+    return specifier === null ? null : { specifier, name: node.text };
   };
 
   // A global the revision does not declare, such as `eval` or `require`:
@@ -1872,7 +1953,14 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     );
 
   const visit = (node: ts.Node): void => {
-    if (skip.has(node)) return;
+    if (skip.has(node)) {
+      // `ex.x = …` after `const ex = module.exports` still uses `ex`.
+      const receiver = (node as ts.AccessExpression).expression;
+      if (ts.isIdentifier(receiver) && receiver.text !== 'exports') {
+        visit(receiver);
+      }
+      return;
+    }
     const callee = calleeName(node);
     if (callee !== null) calleeNodes.add(callee);
 
@@ -1990,9 +2078,7 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
         (checker.getTypeAtLocation(node.parent.expression).flags &
           (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !==
           0;
-      const origin = ts.isStringLiteralLike(node)
-        ? namespaceOrigin(node)
-        : null;
+      const origin = namespaceOrigin(node);
       if (symbol === undefined && origin !== null) {
         unresolvedImport(node, origin);
       } else if (symbol === undefined) {
@@ -2041,7 +2127,16 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
         }
         if (ts.isPropertyAssignment(property)) patternKeys.add(key);
         const target = type.getProperty(name);
-        if (target === undefined) {
+        // `({ name } = ns)` names what `ns.name` names.
+        const specifier =
+          target === undefined &&
+          ts.isBinaryExpression(node.parent) &&
+          node.parent.left === node
+            ? unresolvedNamespace(node.parent.right)
+            : null;
+        if (specifier !== null) {
+          unresolvedImport(key, { specifier, name });
+        } else if (target === undefined) {
           byName.push({ ...nodeSpan(key), reason: 'unresolved-member', name });
         } else {
           reference(key, target, 'use');
@@ -2079,7 +2174,17 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
         const property = checker
           .getTypeAtLocation(node.parent)
           .getProperty(name);
-        if (property === undefined) {
+        // `const { name } = ns` names what `ns.name` names.
+        const holder = node.parent.parent;
+        const specifier =
+          property === undefined &&
+          ts.isVariableDeclaration(holder) &&
+          holder.initializer !== undefined
+            ? unresolvedNamespace(holder.initializer)
+            : null;
+        if (specifier !== null) {
+          unresolvedImport(key, { specifier, name });
+        } else if (property === undefined) {
           byName.push({ ...nodeSpan(key), reason: 'unresolved-member', name });
         } else {
           reference(key, property, 'use');
@@ -2139,21 +2244,7 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     checker.getSymbolAtLocation(source) ?? (source as BoundFile).symbol;
   if (moduleSymbol !== undefined) {
     for (const symbol of checker.getExportsOfModule(moduleSymbol)) {
-      let found = groupsOf(symbol, checker, groupFor);
-      // `export default (A)` exports A's value, though the binder makes it
-      // no alias of A.
-      const declaration = symbol.declarations?.[0];
-      if (
-        found.length === 0 &&
-        declaration !== undefined &&
-        ts.isExportAssignment(declaration)
-      ) {
-        found = groupsOf(
-          checker.getSymbolAtLocation(unwrap(declaration.expression)),
-          checker,
-          groupFor
-        );
-      }
+      const found = groupsOf(symbol, checker, groupFor);
       if (found.length > 0) exports.set(symbol.getName(), found);
     }
   }

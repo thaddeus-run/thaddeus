@@ -371,7 +371,10 @@ export class SemanticModel {
   /**
    * Moves the model forward by one journal entry. Only supported files the
    * entry changed are read, through `load`, the options' loader when left
-   * out. Nothing changes when this throws, so the same entry can be applied
+   * out, and two more: a `.gitattributes` the entry changes, and, when the
+   * entry brings the workspace back within the bounds, the files whose text
+   * was dropped while it was over them. `load` must serve those too.
+   * Nothing changes when this throws, so the same entry can be applied
    * again.
    */
   async apply(
@@ -922,10 +925,15 @@ function relocate(
   return out;
 }
 
-// The locator a key names, keeping `like`'s kind type.
+// The locator a key names.
 function parseKey(key: string, like: Locator): Locator {
-  const [path, container, name] = JSON.parse(key) as [string, string[], string];
-  return { ...like, path, container, name };
+  const [path, container, name, kind] = JSON.parse(key) as [
+    string,
+    string[],
+    string,
+    Locator['kind'],
+  ];
+  return { ...like, path, container, name, kind };
 }
 
 // A structure in which no file is analyzed: the workspace is over the

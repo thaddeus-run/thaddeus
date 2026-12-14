@@ -151,7 +151,7 @@ server bundle was 61 MB, against 82 MB for a local build.
 ## Review
 
 Codex `gpt-6.3-astra` at high reasoning effort reviewed the change. Two attempts
-stopped on its provider's cybersecurity filter before reviewing. Eight rounds
+stopped on its provider's cybersecurity filter before reviewing. Nine rounds
 completed. The first found a blocker (ids that depended on the parse cache) and
 ten other confirmed problems; the second found two blockers (a held merged id
 lost after another save, calls left stale through global declarations) and six
@@ -282,8 +282,25 @@ restarted service and a second workspace, and its attribute probe agrees with
 replay accepting a rehashed entry with a path or a `before` the fold would have
 refused, recovering once the record was restored; such an entry now counts as a
 changed journal, and a service test checks that the workspace stays refused
-after the repair. It also found a test that claimed a write refusal without
+after the repair (for an illegal path; a wrong `before` was checked with the
+reviewer's probes). It also found a test that claimed a write refusal without
 making one, which now writes.
+
+The ninth round found no blocker. In ordinary use it found two regressions of
+the eighth round's changes, a CommonJS export of a value the revision does not
+declare (`exports.B = Array`) dropped from import candidates and the alias in
+`ex.x = …` no longer counted as used, and older gaps: calls through a re-export
+of `export default (A)` lost, `export default () => …` declaring nothing (which
+a review bot also found), `(ns).x`, `ns!.x` and `ns[1]` on an unresolved
+namespace import treated differently from `ns.x`, and two `.gitattributes` edges
+(a CR at the end of the file without an LF, and a byte order mark inside a
+character class name). All are fixed with assertions that failed before, and the
+reviewer's candidate, export and attribute probes agree at the new head. For a
+store that rewrites history it found the replay's answer depending on the order
+of changes within one entry; every change is now looked at first, and its probes
+with one and with 32 entries per call stay refused after the repair in either
+order. It also saw the long service test pass its 5-second default timeout once
+under load; both service tests now allow 30 seconds.
 
 While this round ran, the full `tenant-trusted.test.ts` twice lost its local
 Worker partway through (`write EPIPE`). A bisect of the commits found no commit
@@ -304,7 +321,16 @@ repository resolved inside it. A graph call that waited while its workspace's
 state was evicted reported `invalid_record` and threw the graph away; it now
 folds the journal again first, which a service test checks with a call held
 mid-read. A loader that throws before returning a promise now answers `failed`,
-and the service checks a file's stored size before fetching it.
+and the service checks a file's stored size before fetching it. After the eighth
+round, the bots found `api['x']` and `const { x } = api` on an unresolved
+namespace import counted as naming nothing while `api.x` listed the export,
+`export default () => …` declaring nothing so its importers' calls were lost, a
+held declaration keeping its old kind and losing its id after a declared rename
+that changed the kind, the lifetime refusal answering a caller who is not a
+member (who should get `not_found`) and failing a whole list page, and a new
+record with an invalid path and a broken link locking the workspace instead of
+counting as damaged. Each is fixed with a test that failed on the commit before
+it; the list test shows the other workspace kept on the page.
 
 ## Not verified
 
