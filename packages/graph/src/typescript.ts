@@ -1995,8 +1995,9 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     ) {
       const key = node.propertyName ?? node.name;
       const name = nameText(key);
-      if (ts.isComputedPropertyName(key)) {
-        // `const { [k]: v } = box` may take any member of the box's type.
+      if (ts.isComputedPropertyName(key) && name === null) {
+        // `const { [k]: v } = box` may take any member of the box's type;
+        // `const { ['open']: v } = box` names `open` as plainly as `open`.
         const type = checker.getTypeAtLocation(node.parent);
         ambiguities.push({
           ...nodeSpan(key),

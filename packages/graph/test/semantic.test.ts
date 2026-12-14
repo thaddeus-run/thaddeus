@@ -280,6 +280,7 @@ export function use(any: any, box: Box) {
   close();
   let shut;
   ({ close: shut } = box);
+  const { ['close']: also } = box;
 }
 `,
       'src/half.ts': 'export function half( {\n',
@@ -348,7 +349,8 @@ export function use(any: any, box: Box) {
       ],
     ]);
     // `any['open']` may be Box.open; `const { close } = box` and
-    // `({ close: shut } = box)` name Box.close, declared as `['close']`; a
+    // `({ close: shut } = box)` and `const { ['close']: also } = box` name
+    // Box.close, declared as `['close']`; a
     // member no declaration has is counted, not listed. A `var` in a block
     // is the script's.
     expect(reasons('src/loose.ts')).toEqual([
@@ -363,7 +365,7 @@ export function use(any: any, box: Box) {
       model
         .symbolsIn('src/box.ts')
         .find((s) => s.display === 'src/box.ts#Box.close')
-    ).toMatchObject({ references: 2 });
+    ).toMatchObject({ references: 3 });
     expect(Object.keys(ids(model, 'src/twice.ts'))).toContain('src/twice.ts#y');
     expect(coverage.unresolved).toBe(1);
   });
