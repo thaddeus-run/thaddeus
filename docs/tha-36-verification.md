@@ -151,7 +151,7 @@ server bundle was 61 MB, against 82 MB for a local build.
 ## Review
 
 Codex `gpt-6.3-astra` at high reasoning effort reviewed the change. Two attempts
-stopped on its provider's cybersecurity filter before reviewing. Fourteen rounds
+stopped on its provider's cybersecurity filter before reviewing. Fifteen rounds
 completed. The first found a blocker (ids that depended on the parse cache) and
 ten other confirmed problems; the second found two blockers (a held merged id
 lost after another save, calls left stale through global declarations) and six
@@ -389,6 +389,21 @@ parameter named `require` still counts in the import list and for JavaScript's
 from `await import('m')` of a missing module, and `eval` candidates that left
 out imports and globals in scope; both are fixed with assertions that failed on
 b770d70.
+
+The fifteenth round, limited to regressions since 3a6f90d, found six. Counting
+`module.exports` assignments as reassignments split an ES import (sent to the
+first value) from a `require` (sent to the last); `module.exports` is left to
+the checker again. Listing every global in scope at each `eval` turned 500 sites
+in scripts with 2,000 globals into a 67 MB graph answer (1.5 s, from 43 KB and
+290 ms); the candidates are now the file's declarations and the values it
+imports, worked out once per file, which also drops type-only imports, and the
+reviewer's probe is back to 43 KB in 279 ms. A top-level `function require` in a
+CommonJS file and a loop binding named `require` passed for the global loader;
+both are local now. A `let` reassigned after `await import` kept its import
+origin; only a `const` counts. The Express chain's declaration shared the
+locator `default` with an `exports.default`, so both lost their ids; the
+module's own value is now the declaration `export=`. Assertions that failed on
+247abce cover each.
 
 While this round ran, the full `tenant-trusted.test.ts` twice lost its local
 Worker partway through (`write EPIPE`). A bisect of the commits found no commit

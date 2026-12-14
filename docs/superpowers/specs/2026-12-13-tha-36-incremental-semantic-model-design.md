@@ -212,8 +212,9 @@ Every answer says how complete it is:
   does not hold), `unanalyzed-target` (a name imported or re-exported from a
   file that does not analyze; side-effect imports, `export *` and `require` of
   such a file are listed as imports only), `eval` (with the file's declarations
-  and every name in scope where it runs, imports and globals, as candidates),
-  `with`, `computed-require` and `computed-import`;
+  and the values it imports as candidates; not types it imports, and not another
+  script's globals, which a script with thousands of them would list at every
+  `eval`), `with`, `computed-require` and `computed-import`;
 - ambiguous locators: two declarations at one locator that do not merge, such as
   two function bodies, two classes, `let x` beside `var x`, or a non-exported
   interface in two blocks of one namespace. The checker's symbols decide. They
@@ -411,14 +412,16 @@ bundle was 61 MB against 82 MB for a local build.
   `module.exports = {…}` objects are not declarations; top-level `exports.x = …`
   assignments are, and two assignments to one export are one symbol. An arrow
   function, function expression or class expression exported by `export default`
-  or `export =`, or assigned to `module.exports` at the top of a JavaScript file
+  is the declaration `default`, as `export default function` is; one exported by
+  `export =`, or assigned to `module.exports` at the top of a JavaScript file
   the compiler reads as CommonJS (also in a chain such as
-  `exports = module.exports = function app() {}`), is the declaration `default`,
-  as `export default function` is; another expression exported that way is not,
+  `exports = module.exports = function app() {}`), is the declaration `export=`,
+  the compiler's name for the module's own value, so it never meets an
+  `exports.default`. Another expression exported that way is not a declaration,
   and neither is `module.exports = …` in a `.cts` file, where the compiler reads
-  `export =` instead. `module.exports` assigned twice is one symbol; when the
-  first value is a name, a `require` of the module still reaches that name, as
-  the checker resolves it.
+  `export =` instead. `module.exports` assigned twice is one symbol; when one of
+  its values is a name, an import or `require` of the module reaches that name,
+  as the checker resolves it.
 - The journal fold does not check fields the graph does not read, such as an
   entry's actor. A process that never read the original of a replaced record,
   one started after the replacement, takes the store's history as it finds it,

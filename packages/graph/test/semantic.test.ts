@@ -606,23 +606,23 @@ export function use(any: any, box: Box) {
       'src/parenclass.js#Klass.lid',
     ]);
     expect(Object.keys(ids(model, 'src/eqcls.cts'))).toEqual([
-      'src/eqcls.cts#default',
-      'src/eqcls.cts#default.pin',
+      'src/eqcls.cts#export=',
+      'src/eqcls.cts#export=.pin',
     ]);
     expect(
       model.structure.files
         .get('src/equse.cts')
         ?.calls.map((c) => (JSON.parse(c.to) as string[])[2])
-    ).toEqual(['default', 'pin']);
+    ).toEqual(['export=', 'pin']);
     expect(Object.keys(ids(model, 'src/cjsclass.js'))).toEqual([
-      'src/cjsclass.js#default',
-      'src/cjsclass.js#default.latch',
+      'src/cjsclass.js#export=',
+      'src/cjsclass.js#export=.latch',
     ]);
     expect(
       model.structure.files
         .get('src/cjsuse.js')
         ?.calls.map((c) => (JSON.parse(c.to) as string[])[2])
-    ).toEqual(['default', 'latch']);
+    ).toEqual(['export=', 'latch']);
     expect(reasons('src/nsuse.ts')).toEqual([
       ['unresolved-import', 'Box', [boxId]],
     ]);
@@ -745,18 +745,71 @@ export function use(any: any, box: Box) {
         'rq.ts': "export const v = require('@acme/box').Crate;\n",
         'mexp.js': 'module.exports = () => 1;\nmodule.exports = () => 2;\n',
         'app.js': 'exports = module.exports = function app() {};\n',
+        // The module's last value is what an import and a `require` call.
+        'mx.js':
+          'module.exports = () => 1;\nfunction final() { return 2; }\nmodule.exports = final;\n',
+        'mxuse.ts': "import d from './mx';\nd();\n",
+        'mxreq.js': "const r = require('./mx');\nr();\n",
+        // `exports.default` beside the Express chain keeps its own id.
+        'exd.js':
+          'exports = module.exports = function app() {};\nexports.default = function fallback() {};\n',
+        // A local `require` and a loop binding of that name are no loader;
+        // neither is a `let` reassigned after `await import`.
+        'lr.js':
+          "function require(id) { return globalThis.plugins[id]; }\nmodule.exports = require('@acme/box').Crate;\n",
+        'loop.js':
+          "for (const require of []) { require('@acme/box').Crate; }\n",
+        'aw.ts':
+          "export async function h() { let mod = await import('@acme/box'); mod = mod.default; return mod.Crate; }\n",
+        // `eval` may use the file's declarations and the values it
+        // imports, not types it imports nor another script's globals.
+        'types.ts': 'export interface Opt {}\nexport class Val {}\n',
+        'globals.js': 'var shared = 1;\n',
+        'evt.ts':
+          "import type { Opt } from './types';\nimport { Val } from './types';\nexport function run(s: string) { return [Val, eval(s)]; }\n",
       },
       'modules-head'
+    );
+    const called = (path: string) =>
+      modules.structure.files.get(path)?.calls.map((c) => {
+        const [file, , name] = JSON.parse(c.to) as [string, string[], string];
+        return `${file}#${name}`;
+      });
+    expect([called('mxuse.ts'), called('mxreq.js')?.slice(-1)]).toEqual([
+      ['mx.js#final'],
+      ['mx.js#final'],
+    ]);
+    expect(
+      modules.symbolsIn('exd.js').map((s) => [s.display, s.id !== null])
+    ).toEqual([
+      ['exd.js#export=', true],
+      ['exd.js#default', true],
+    ]);
+    expect(
+      ['lr.js', 'loop.js', 'aw.ts'].map((path) =>
+        modules.structure.files
+          .get(path)
+          ?.ambiguities.filter((a) => a.reason === 'unresolved-import')
+      )
+    ).toEqual([[], [], []]);
+    const evalSite = modules.structure.files
+      .get('evt.ts')
+      ?.ambiguities.find((a) => a.reason === 'eval');
+    expect(evalSite?.candidates.map((c) => modules.idOf(c)).sort()).toEqual(
+      [
+        ids(modules, 'types.ts')['types.ts#Val'],
+        ids(modules, 'evt.ts')['evt.ts#run'],
+      ].sort()
     );
     const twiceExported = modules.symbolsIn('mexp.js');
     expect(
       twiceExported.map((s) => [s.display, s.id !== null, s.references])
     ).toEqual([
-      ['mexp.js#default', true, 0],
-      ['mexp.js#default', true, 0],
+      ['mexp.js#export=', true, 0],
+      ['mexp.js#export=', true, 0],
     ]);
     expect(twiceExported[0]?.id).toBe(twiceExported[1]?.id as string);
-    expect(Object.keys(ids(modules, 'app.js'))).toEqual(['app.js#default']);
+    expect(Object.keys(ids(modules, 'app.js'))).toEqual(['app.js#export=']);
     expect(
       modules.structure.files
         .get('rq.ts')

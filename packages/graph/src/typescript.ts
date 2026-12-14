@@ -1161,11 +1161,14 @@ function declarationsOf(
             : ts.isClassExpression(value)
               ? 'class'
               : null;
+        // `export =` is the module's own value, which the compiler names
+        // `export=`; `export default` is its `default`.
+        const name = statement.isExportEquals === true ? 'export=' : 'default';
         if (kind !== null) {
           add(
             statement,
             null,
-            'default',
+            name,
             kind,
             container,
             true,
@@ -1174,7 +1177,7 @@ function declarationsOf(
             value
           );
           if (ts.isClassExpression(value)) {
-            members(value.members, [...container, 'default']);
+            members(value.members, [...container, name]);
           }
         }
       } else if (
@@ -1271,7 +1274,7 @@ function declarationsOf(
                 add(
                   at,
                   null,
-                  'default',
+                  'export=',
                   kind,
                   container,
                   true,
@@ -1280,7 +1283,7 @@ function declarationsOf(
                   shown
                 );
                 if (ts.isClassExpression(shown)) {
-                  members(shown.members, [...container, 'default']);
+                  members(shown.members, [...container, 'export=']);
                 }
               }
               break;
@@ -1819,11 +1822,17 @@ function groupsOf(
   return [];
 }
 
-// True for a declaration in the global scope: at the top of a script, or in
-// `declare global { … }`.
+// True for a declaration in the global scope: at the top of a script (not a
+// module, nor a file the compiler reads as CommonJS), or in
+// `declare global { … }`; a loop's binding is the loop's.
 function inGlobalScope(node: ts.Node): boolean {
   for (let at = node.parent; at !== undefined; at = at.parent) {
-    if (ts.isSourceFile(at)) return !ts.isExternalModule(at);
+    if (ts.isSourceFile(at)) {
+      return (
+        !ts.isExternalModule(at) &&
+        (at as unknown as BoundFile).commonJsModuleIndicator === undefined
+      );
+    }
     if (ts.isModuleBlock(at)) {
       const declaration = at.parent;
       return (
@@ -1835,7 +1844,8 @@ function inGlobalScope(node: ts.Node): boolean {
       ts.isFunctionLike(at) ||
       ts.isClassLike(at) ||
       ts.isBlock(at) ||
-      ts.isCatchClause(at)
+      ts.isCatchClause(at) ||
+      ts.isIterationStatement(at, false)
     ) {
       return false;
     }
@@ -1844,19 +1854,17 @@ function inGlobalScope(node: ts.Node): boolean {
 }
 
 // True for a CommonJS export the file assigns more than once, such as
-// `exports.X = first; exports.X = () => 2`, or `module.exports` twice.
+// `exports.X = first; exports.X = () => 2`. `module.exports` assigned more
+// than once is left to the checker, which follows its last value.
 function reassignedExport(symbol: ts.Symbol): boolean {
   let assignments = 0;
-  for (const declaration of symbol.declarations ?? []) {
-    const node: ts.Node = declaration;
-    const assignment = ts.isBinaryExpression(node)
-      ? node
-      : (node.parent as ts.Node | undefined);
+  for (const node of symbol.declarations ?? []) {
     if (
-      assignment !== undefined &&
-      ts.isBinaryExpression(assignment) &&
-      assignment.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-      (assignment === node || assignment.left === node)
+      (ts.isPropertyAccessExpression(node) ||
+        ts.isElementAccessExpression(node)) &&
+      ts.isBinaryExpression(node.parent) &&
+      node.parent.left === node &&
+      node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
     ) {
       assignments += 1;
     }
@@ -2003,6 +2011,43 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     span(node.getStart(source), node.end);
 
   const ownGroups = [...new Set(groups)].sort();
+
+  // What evaluated code may use: the file's declarations and the values it
+  // imports. Globals from other files are left out, since a script with
+  // thousands of them would list them at every `eval`; so are imports of
+  // types only. Worked out once per file.
+  let evaluated: string[] | null = null;
+  const evalCandidates = (): string[] => {
+    if (evaluated !== null) return evaluated;
+    const visible = new Set(ownGroups);
+    for (const symbol of checker.getSymbolsInScope(
+      source,
+      ts.SymbolFlags.Alias
+    )) {
+      if (
+        !(symbol.declarations ?? []).some(
+          (d) =>
+            d.getSourceFile() === source &&
+            !(ts.isImportSpecifier(d) && d.isTypeOnly) &&
+            !(ts.isImportClause(d) && d.isTypeOnly) &&
+            !(ts.isImportSpecifier(d) && d.parent.parent.isTypeOnly)
+        )
+      ) {
+        continue;
+      }
+      if (
+        (checker.getAliasedSymbol(symbol).flags & ts.SymbolFlags.Value) ===
+        0
+      ) {
+        continue;
+      }
+      for (const group of groupsOf(symbol, checker, groupFor)) {
+        visible.add(group);
+      }
+    }
+    evaluated = [...visible].sort();
+    return evaluated;
+  };
 
   const imports: Import[] = file.imports.map((draft, i) => {
     const resolved = context.targets[i] ?? '';
@@ -2159,7 +2204,7 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
         ? { specifier: required, foreign: false }
         : null;
     }
-    // `await import('m')`, and a variable it initializes.
+    // `await import('m')`, and a `const` it initializes.
     const imported = awaitedImport(expression);
     if (imported !== null) {
       return missingModule(imported)
@@ -2173,6 +2218,8 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     if (
       declaration !== undefined &&
       ts.isVariableDeclaration(declaration) &&
+      ts.isVariableDeclarationList(declaration.parent) &&
+      (declaration.parent.flags & ts.NodeFlags.Const) !== 0 &&
       declaration.initializer !== undefined
     ) {
       const awaited = awaitedImport(declaration.initializer);
@@ -2367,22 +2414,11 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
             candidates: [],
           });
         } else if (node.expression.text === 'eval') {
-          // The evaluated code may use any of the file's declarations and
-          // any name in scope where it runs: imports and globals too.
-          const visible = new Set(ownGroups);
-          for (const symbol of checker.getSymbolsInScope(
-            node,
-            ts.SymbolFlags.Value | ts.SymbolFlags.Alias
-          )) {
-            for (const group of groupsOf(symbol, checker, groupFor)) {
-              visible.add(group);
-            }
-          }
           ambiguities.push({
             ...nodeSpan(node),
             reason: 'eval',
             name: null,
-            candidates: [...visible].sort(),
+            candidates: evalCandidates(),
           });
         }
       }
