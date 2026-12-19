@@ -31,7 +31,9 @@ History & meaning
   veto   <op> [-m "<reason>"] [--grant id]  veto an operation
   veto withdraw <veto-id>         withdraw a veto
   vetoes <op>                     list the standing vetoes on one op
-  rename <old> <new> [-m "<why>"] [--actor-kind kind]  rename a symbol
+  edit-targets <workspace> <path> --credential <file>  save targets and revision as JSON
+  rename <old> <new>             rename a workspace symbol with --at, or a legacy symbol
+  edit-function <symbol> <file>  replace a workspace function body or declaration
   history <symbol>                a symbol's signed rename chain
   release <tag>                   sign immutable server-history metadata
   releases [tag]                  list releases or show one
@@ -166,7 +168,7 @@ thaddeus hub agent --renew <file> [--ttl 15m] [--json]
   Protocol, on stdin and stdout, for one agent credential file from
   'thaddeus hub agent'. The tools are the workspace calls under their own
   names: session, create, list, get, files, changes, read, write, patch,
-  query, members, share, checkpoint, checkpoints, propose and land. Each call
+  edit-targets, query, members, share, checkpoint, checkpoints, propose and land. Each call
   is signed with the agent's key in the file. The file is read again when it
   changes, so a session renewed with 'thaddeus hub agent --renew' takes
   effect at the next call. stdout carries only JSON-RPC messages, in every
@@ -365,7 +367,24 @@ thaddeus query references <name> [--json]
   List veto IDs, signature validity, and lifecycle for an op resolved by prefix.
   Offline log and vetoes show last-synced review state; pull refreshes history.`,
 
-  rename: `thaddeus rename <old> <new> [-m "<why>"] [--actor-kind human|agent:<name>@<version>] [--no-land] [--json]
+  'edit-targets': `thaddeus edit-targets <workspace> <path> --credential <file> [--json]
+
+  Save the JSON answer to a file. Use a ready answer as --at for rename or
+  edit-function. If behind, repeat to advance the graph.`,
+
+  'edit-function': `thaddeus edit-function <name-or-id> <file> [--declaration] --at <targets.json> --credential <file> --retry <id> [--json]
+
+  Replace the body (including braces, or an arrow expression) with the exact
+  file contents. --declaration replaces the whole declaration. Use the same
+  inputs and retry id after a lost response. The result is JSON.`,
+
+  rename: `thaddeus rename <name-or-id> <new> --at <targets.json> --credential <file> --retry <id> [--json]
+
+  Rename a workspace symbol and its references using a saved edit-targets
+  answer. Use the same inputs and retry id after a lost response. The result is JSON.
+
+  For legacy encrypted working copies:
+  thaddeus rename <old> <new> [-m "<why>"] [--actor-kind human|agent:<name>@<version>] [--no-land] [--json]
 
   Rename a symbol as ONE signed SymbolOp rendered across its definition and
   every reference, then push + land. -m attaches a why; --no-land uploads only.

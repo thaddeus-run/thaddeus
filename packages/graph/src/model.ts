@@ -328,6 +328,41 @@ export class SemanticModel {
     });
   }
 
+  // A transaction previews each step on a private copy. Applying an entry
+  // replaces the maps as a unit, so only the mutable history needs copying.
+  fork(): SemanticModel {
+    const copy = new SemanticModel(this.#options, {
+      files: this.#files,
+      sources: this.#sources,
+      rules: this.#rules,
+      structure: this.#structure,
+      frozen: this.#frozen,
+      identity: this.#identity,
+      change: this.#history[0],
+      markers: this.#markers,
+    });
+    copy.#history = [...this.#history];
+    copy.#bounds = this.#bounds;
+    copy.#rulesBound = this.#rulesBound;
+    copy.#unloaded = this.#unloaded;
+    return copy;
+  }
+
+  /** Exact source bytes, including any BOM, for this revision only. */
+  source(path: string): Uint8Array | null {
+    const text = this.#sources.get(path)?.text;
+    return text == null ? null : new TextEncoder().encode(text);
+  }
+
+  mentions(
+    name: string,
+    limit: number
+  ): readonly (import('./analysis').Span & { path: string })[] {
+    return (
+      this.#options.analyzer.mentions?.(this.#structure, name, limit) ?? []
+    );
+  }
+
   /** The journal position the model describes. */
   get at(): IdentityPosition {
     return this.#identity.at;

@@ -8,6 +8,11 @@ import {
   type Scope,
   SCOPES,
 } from '@thaddeus.run/authority';
+import {
+  type Locator,
+  SYMBOL_KINDS,
+  type SymbolKind,
+} from '@thaddeus.run/graph';
 import { PublicIdentity } from '@thaddeus.run/identity';
 
 import { WorkspaceError } from './errors';
@@ -29,6 +34,11 @@ import {
   type WorkspaceBase,
   type WorkspaceMember,
 } from './records';
+import type {
+  TransactionInput,
+  TransactionRecord,
+  TransactionStep,
+} from './transaction';
 
 // The calls a workspace takes, what each one carries and answers, and the
 // action a caller signs for it. The service, the HTTP handler and the client
@@ -51,6 +61,7 @@ export const OPS = [
   'read',
   'write',
   'patch',
+  'edit-targets',
   'query',
   'members',
   'share',
@@ -69,6 +80,7 @@ export const WORKSPACE_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
   'read',
   'write',
   'patch',
+  'edit-targets',
   'query',
   'members',
   'share',
@@ -100,6 +112,7 @@ const OP_SCOPE: Readonly<Record<Exclude<WorkspaceOp, 'session'>, Scope>> = {
   read: 'read',
   write: 'edit',
   patch: 'edit',
+  'edit-targets': 'read',
   query: 'read',
   members: 'read',
   share: 'edit',
@@ -421,6 +434,7 @@ export interface ReadResult {
 }
 
 export interface WriteResult {
+  readonly transaction?: TransactionRecord;
   readonly seq: number;
   // The id of the journal entry this transaction committed as.
   readonly entry: string;
@@ -854,6 +868,159 @@ export function parseWrite(value: unknown): WriteInput {
   };
 }
 
+function locator(value: unknown): Locator {
+  const l = object('locator', value);
+  if (
+    !Array.isArray(l.container) ||
+    !l.container.every((x) => typeof x === 'string') ||
+    typeof l.name !== 'string' ||
+    l.name === '' ||
+    typeof l.kind !== 'string' ||
+    !SYMBOL_KINDS.includes(l.kind as SymbolKind)
+  )
+    malformed('invalid symbol locator');
+  return {
+    path: exactPath('locator.path', l.path),
+    container: [...l.container],
+    name: l.name,
+    kind: l.kind as SymbolKind,
+  };
+}
+
+function sourceText(text: unknown): string {
+  if (typeof text !== 'string' || /[\ud800-\udfff]/u.test(text))
+    malformed('expected well-formed text');
+  return text;
+}
+
+function generated(value: unknown, forStep: 'rename' | 'revert') {
+  if (value === undefined) return {};
+  if (!Array.isArray(value) || value.length > CALL_FILES)
+    malformed('expected a list of generated files');
+  const files = value.map((item: unknown) => {
+    const g = object('generated file', item);
+    return {
+      path: exactPath('path', g.path),
+      text: sourceText(g.text),
+      expect: contentId('expect', g.expect),
+    };
+  });
+  // A revert may undo multiple renames that each reached the same path.
+  if (forStep === 'rename')
+    distinctPaths(
+      'generated',
+      files.map((g) => g.path)
+    );
+  return { generated: files };
+}
+
+function transactionStep(value: unknown): TransactionStep {
+  const s = object('step', value);
+  const { kind } = s;
+  switch (kind) {
+    case 'write':
+      return {
+        kind,
+        path: exactPath('path', s.path),
+        text: sourceText(s.text),
+        expect: s.expect === null ? null : contentId('expect', s.expect),
+      };
+    case 'delete':
+      return {
+        kind,
+        path: exactPath('path', s.path),
+        expect: contentId('expect', s.expect),
+      };
+    case 'move':
+      return {
+        kind,
+        from: exactPath('from', s.from),
+        to: exactPath('to', s.to),
+        expect: contentId('expect', s.expect),
+      };
+    case 'rename-symbol':
+    case 'edit-function': {
+      const target = isObject(s.target)
+        ? { born: locator(s.target.born) }
+        : contentId('target', s.target);
+      const e = object('expect', s.expect);
+      const expect = { locator: locator(e.locator) };
+      if (kind === 'rename-symbol')
+        return {
+          kind,
+          target,
+          expect,
+          to: label('to', s.to),
+          ...generated(s.generated, 'rename'),
+        };
+      if (s.part !== 'body' && s.part !== 'declaration')
+        malformed('part must be body or declaration');
+      return {
+        kind,
+        target,
+        expect: {
+          ...expect,
+          declaration: contentId('declaration', e.declaration),
+        },
+        part: s.part,
+        text: sourceText(s.text),
+      };
+    }
+    default:
+      malformed('unknown transaction step');
+  }
+}
+
+// Structured patches use the same pair of proofs as text patches. Their
+// affected paths depend on the graph, so both proofs cover path patterns.
+export function parseTransaction(value: unknown): TransactionInput {
+  const input = object('transaction', value);
+  if (
+    input.files !== undefined ||
+    input.batch !== undefined ||
+    input.expect !== undefined
+  )
+    malformed('use observed and a precondition on each step');
+  const o = object('observed', input.observed);
+  const seq = whole('seq', o.seq);
+  const observed = {
+    seq,
+    entry: seq === 0 && o.entry === null ? null : contentId('entry', o.entry),
+    revision: contentId('revision', o.revision),
+  };
+  const proof = object('read.proof', object('read', input.read).proof);
+  const common = {
+    retry: label('retry', input.retry),
+    observed,
+    read: { proof: proof as unknown as Proof },
+    ...covered(input),
+  };
+  if (input.revert !== undefined) {
+    if (input.steps !== undefined) malformed('a revert cannot carry steps');
+    const r = object('revert', input.revert);
+    return {
+      ...common,
+      revert: {
+        seq: whole('revert.seq', r.seq),
+        entry: contentId('revert.entry', r.entry),
+      },
+      ...generated(input.generated, 'revert'),
+    };
+  }
+  if (
+    !Array.isArray(input.steps) ||
+    input.steps.length === 0 ||
+    input.steps.length > PATCH_FILES
+  )
+    malformed(`expected 1 to ${PATCH_FILES} steps`);
+  const steps = input.steps.map(transactionStep);
+  if (
+    !steps.some((s) => s.kind === 'rename-symbol' || s.kind === 'edit-function')
+  )
+    malformed('expected a structured edit');
+  return { ...common, steps };
+}
+
 export function parsePatch(value: unknown): PatchInput {
   const input = object('the request', value);
   if (input.batch !== undefined)
@@ -1084,8 +1251,15 @@ export function parseInput(op: WorkspaceOp, value: unknown): unknown {
       return parseRead(value);
     case 'write':
       return parseWrite(value);
+    case 'edit-targets': {
+      const input = object('request', value);
+      return { ...covered(input), path: exactPath('path', input.path) };
+    }
     case 'patch':
-      return parsePatch(value);
+      return isObject(value) &&
+        ('steps' in value || 'revert' in value || 'observed' in value)
+        ? parseTransaction(value)
+        : parsePatch(value);
     case 'query':
       return parseQuery(value);
     case 'share':
@@ -1119,7 +1293,7 @@ export function actionFor(
     edits?: readonly { path: string }[];
   };
   const named =
-    op === 'read' || op === 'patch'
+    op === 'read' || (op === 'patch' && !('observed' in given))
       ? (given.files ?? []).map((f) => f.path)
       : op === 'write'
         ? (given.edits ?? []).map((e) => e.path)
@@ -1142,9 +1316,10 @@ export function actionFor(
  */
 export function readActionFor(
   target: { readonly tenant: string; readonly repo: string },
-  input: PatchInput,
+  input: PatchInput | TransactionInput,
   digest?: string
 ): Action {
+  if ('observed' in input) return actionFor('get', target, input, digest);
   return {
     scope: 'read',
     tenant: target.tenant,

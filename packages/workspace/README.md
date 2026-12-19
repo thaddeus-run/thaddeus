@@ -66,24 +66,25 @@ const found = await client.query(ws.id, { text: 'timeout' });
 
 ## Calls
 
-| Call          | Scope             | What it does                                           |
-| ------------- | ----------------- | ------------------------------------------------------ |
-| `session`     | the one it names  | Says what the credential may do right now              |
-| `create`      | `edit`            | Opens a workspace on a view's version                  |
-| `list`        | `read`            | The workspaces the caller's key owns or is a member of |
-| `get`         | `read`            | Base, sequence, changed-path count and access          |
-| `files`       | `read`            | The files in path order, a page at a time              |
-| `changes`     | `read`            | The paths that differ from the base                    |
-| `read`        | `read`            | Files, whole or in slices, at most 8 MiB a call        |
-| `write`       | `edit`            | File edits with exact bytes, as one transaction        |
-| `patch`       | `edit` and `read` | Text edits the service applies, as one transaction     |
-| `query`       | `read`            | Lines that hold a text, a page at a time               |
-| `members`     | `read`            | Who the workspace is shared with                       |
-| `share`       | `edit`            | Replaces who it is shared with, for its owner          |
-| `checkpoint`  | `edit`            | Names what the workspace holds now                     |
-| `checkpoints` | `read`            | The checkpoints in order, with their proposals         |
-| `propose`     | `edit`            | Offers a checkpoint for landing on its base's view     |
-| `land`        | `integrate`       | Makes a proposed checkpoint the view's next version    |
+| Call           | Scope             | What it does                                           |
+| -------------- | ----------------- | ------------------------------------------------------ |
+| `session`      | the one it names  | Says what the credential may do right now              |
+| `create`       | `edit`            | Opens a workspace on a view's version                  |
+| `list`         | `read`            | The workspaces the caller's key owns or is a member of |
+| `get`          | `read`            | Base, sequence, changed-path count and access          |
+| `files`        | `read`            | The files in path order, a page at a time              |
+| `changes`      | `read`            | The paths that differ from the base                    |
+| `read`         | `read`            | Files, whole or in slices, at most 8 MiB a call        |
+| `write`        | `edit`            | File edits with exact bytes, as one transaction        |
+| `patch`        | `edit` and `read` | Text or structured edits, as one transaction           |
+| `edit-targets` | `read`            | Symbols and preconditions for a structured edit        |
+| `query`        | `read`            | Lines that hold a text, a page at a time               |
+| `members`      | `read`            | Who the workspace is shared with                       |
+| `share`        | `edit`            | Replaces who it is shared with, for its owner          |
+| `checkpoint`   | `edit`            | Names what the workspace holds now                     |
+| `checkpoints`  | `read`            | The checkpoints in order, with their proposals         |
+| `propose`      | `edit`            | Offers a checkpoint for landing on its base's view     |
+| `land`         | `integrate`       | Makes a proposed checkpoint the view's next version    |
 
 `openSession` and `closeSession` issue and revoke the credential a session is.
 Every call has a bound, listed in `src/limits.ts`. A call that names more files,
@@ -126,6 +127,88 @@ try {
   }
 }
 ```
+
+## Structured edits
+
+The workspace service must load an analyzer. Local ThadHub enables the
+TypeScript and JavaScript analyzer. The hosted build currently leaves it out, so
+`edit-targets` there reports `unavailable`.
+
+With a credential from `thaddeus hub agent`, save a file's symbols and the
+revision at which you read them. Use a fresh retry id for each change. After a
+lost reply, repeat the command with the same id and the same inputs.
+
+```sh
+thaddeus edit-targets "$workspace" src/auth.ts --credential agent.json > before.json
+thaddeus rename refresh renew --at before.json --credential agent.json --retry rename-1
+thaddeus edit-targets "$workspace" src/auth.ts --credential agent.json > after.json
+printf '{ return 42; }' > body.txt
+thaddeus edit-function renew body.txt --at after.json --credential agent.json --retry body-1
+```
+
+A name must identify one declaration in the file. Pass its full symbol id to
+disambiguate. When renaming a private member, quote both names and keep the `#`
+on each, as in `rename '#refresh' '#renew'`. Use `--declaration` to replace the
+whole declaration at the same locator. Supply exactly the requested syntax,
+including the braces of a block or the expression of an arrow function. The
+command leaves the surrounding whitespace alone. These commands save to the
+remote workspace. Checkpoint and land as for file edits. The legacy encrypted
+working-copy form of `rename` still uses its signed Rust-style records.
+
+The SDK's `client.editTargets(workspace, path)` and the MCP tool `edit-targets`
+return the same answer. Repeat while `state` is `behind`. On a ready graph, use
+`at` as `observed` and take the id, locator and declaration hash from
+`file.symbols`. For example, with the original `refresh` symbol selected, this
+changes its body and renames it in one save.
+
+```ts
+const { id, locator, declaration } = symbol;
+await client.transaction(workspace, {
+  retry: 'both-1',
+  observed: at,
+  steps: [
+    {
+      kind: 'edit-function',
+      target: id,
+      expect: { locator, declaration },
+      part: 'body',
+      text: '{ return 42; }',
+    },
+    { kind: 'rename-symbol', target: id, expect: { locator }, to: 'renew' },
+  ],
+});
+```
+
+Over HTTP and MCP send the same fields to `patch` in place of `files`. Steps run
+in order. Interleave `write` with `path`, UTF-8 `text` and `expect`, `delete`
+with `path` and `expect`, or `move` with `from`, `to` and `expect`. Expect the
+current content id, or null for a new file. Target a symbol born earlier in this
+transaction with `{ born: locator }`. One transaction takes up to 50 steps, 200
+paths and 8 MiB of output including intermediate versions.
+
+The service needs read access to the whole workspace and edit access to every
+affected file. It checks the observed journal position and revision, then checks
+each target at the current head. A later caller joins a rename. A changed
+function hash or locator fails with `stale_precondition`. Rename requires every
+included TypeScript and JavaScript file to parse. The service refuses ambiguous
+references and name conflicts. For generated references pass the generator's
+output in `generated: [{ path, expect, text }]` on the rename. The service never
+runs the generator. The result lists up to 200 mentions in comments and strings
+per rename.
+
+The transaction record names the base and result revisions, analyzer and ordered
+steps. Each edit replaces bytes `[start, end)` of the step's before image with
+`[resultStart, resultEnd)` of its sealed after image. The inspector API with
+`graph=1` returns the declared intent in `graph.intent`. Compare its position
+with the last save before pairing it with the file patch.
+
+To undo a structured save, send a new retry id, the current observation and
+`revert: { seq, entry }` in place of `steps`. The inverse rename includes later
+references. Supply regenerated content for every generated caller at the current
+head, including any added since the rename. If two inverse renames reach the
+same generated file, list its outputs in undo order. The first `expect` matches
+the current file and the next matches the preceding output. A file step whose
+content changed again conflicts. The original entry stays in the journal.
 
 ## Autosave
 
@@ -297,7 +380,7 @@ from `@thaddeus.run/graph/typescript`, or a function that loads one; without it
 `graph` answers `unavailable`. The service brings one model per workspace
 forward from the journal, at most `graphEntries` entries a call, and rebuilds it
 after a restart with the same ids. Only a caller who may read every file gets
-it. It is a host method like `overview`, not an HTTP or MCP call yet.
+it. The `edit-targets` call selects one file from this graph.
 
 A host with its own transport calls `callWorkspace`. Every call carries the
 `digest` its caller signed, which the transport works out again from what it

@@ -43,7 +43,7 @@ import {
 
 // Raise when this adapter's output for the same files changes. It is part
 // of the analyzer version, which every graph answer carries.
-const ADAPTER = 1;
+const ADAPTER = 2;
 
 const EXTENSIONS: readonly string[] = [
   '.ts',
@@ -110,6 +110,7 @@ const bindSourceFile = (
 // it CommonJS, and the globals its assignments add (`Site.a = …` in a
 // JavaScript file that does not declare `Site`).
 interface BoundFile {
+  readonly locals?: ts.SymbolTable;
   readonly symbol?: ts.Symbol;
   readonly commonJsModuleIndicator?: ts.Node;
   readonly jsGlobalAugmentations?: ReadonlyMap<string, ts.Symbol>;
@@ -225,6 +226,7 @@ interface Draft {
   readonly locator: Locator;
   readonly name: Span;
   readonly whole: Span;
+  readonly body?: Span;
   readonly exported: boolean;
   // Two declarations that both fill one slot at one locator do not merge:
   // two function bodies, two classes, two `let`s. Null for declarations
@@ -408,6 +410,57 @@ export class TypeScriptAnalyzer implements Analyzer {
 
   supports(path: string): boolean {
     return EXTENSIONS.some((extension) => path.endsWith(extension));
+  }
+
+  // Report comments and literal text independently of semantic references.
+  // Visiting token trivia also finds comments between two punctuation tokens.
+  mentions(
+    structure: Structure,
+    name: string,
+    limit: number
+  ): readonly (Span & { path: string })[] {
+    const hits: (Span & { path: string })[] = [];
+    const parsed = this.#internal.get(structure)?.parsed;
+    for (const [path, file] of structure.files) {
+      const input = parsed?.get(path);
+      if (
+        file.status !== 'analyzed' ||
+        input === undefined ||
+        !input.source.text.includes(name)
+      )
+        continue;
+      const { source, offsets } = input;
+      const find = (pos: number, end: number): void => {
+        if (end - pos < name.length || name === '') return;
+        const text = source.text.slice(pos, end);
+        for (
+          let at = text.indexOf(name);
+          at >= 0 && hits.length < limit;
+          at = text.indexOf(name, at + name.length)
+        ) {
+          const i = at + pos;
+          hits.push({
+            path,
+            start: offsets.at(i),
+            end: offsets.at(i + name.length),
+            line: source.getLineAndCharacterOfPosition(i).line + 1,
+          });
+        }
+      };
+      const visit = (node: ts.Node): void => {
+        if (hits.length >= limit) return;
+        if (node.kind > ts.SyntaxKind.LastToken) {
+          for (const child of node.getChildren(source)) visit(child);
+          return;
+        }
+        find(node.pos, node.getStart(source));
+        if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node))
+          find(node.getStart(source), node.end);
+      };
+      visit(source);
+      if (hits.length >= limit) break;
+    }
+    return hits;
   }
 
   analyze(request: AnalysisRequest): Structure {
@@ -887,6 +940,17 @@ function declarationsOf(
   ): void => {
     const start = node.getStart(source);
     const at = nameNode ?? node;
+    const value =
+      ts.isVariableDeclaration(node) && node.initializer !== undefined
+        ? bare(node.initializer)
+        : (also ?? node);
+    const body =
+      ts.isFunctionDeclaration(value) ||
+      ts.isMethodDeclaration(value) ||
+      ts.isFunctionExpression(value) ||
+      ts.isArrowFunction(value)
+        ? value.body
+        : undefined;
     drafts.push({
       ...(also === undefined ? {} : { also }),
       node,
@@ -894,6 +958,9 @@ function declarationsOf(
       locator: { path, container, name, kind },
       name: span(at.getStart(source), nameNode === null ? start : at.end),
       whole: span(extent.getStart(source), extent.end),
+      ...(body === undefined
+        ? {}
+        : { body: span(body.getStart(source), body.end) }),
       exported,
       slot,
     });
@@ -2169,6 +2236,35 @@ function groupName(group: string): string {
   return (JSON.parse(group) as [string, string[], string, string])[2];
 }
 
+// A name explicitly chosen with `as` stays local even if it matches the
+// declaration. Follow each re-export to find that choice. The imported
+// side of the alias itself still names the upstream symbol.
+function followsAlias(
+  symbol: ts.Symbol | undefined,
+  node: ts.Node,
+  checker: ts.TypeChecker
+): boolean {
+  const seen = new Set<ts.Symbol>();
+  while (
+    symbol !== undefined &&
+    (symbol.flags & ts.SymbolFlags.Alias) !== 0 &&
+    !seen.has(symbol)
+  ) {
+    seen.add(symbol);
+    if (
+      symbol.declarations?.some(
+        (d) =>
+          (ts.isImportSpecifier(d) || ts.isExportSpecifier(d)) &&
+          d.propertyName !== undefined &&
+          d.propertyName !== node
+      ) === true
+    )
+      return true;
+    symbol = checker.getImmediateAliasedSymbol(symbol);
+  }
+  return false;
+}
+
 // References, calls, imports and ambiguities of one analyzable file.
 function resolveFile(file: Parsed, context: ResolveContext): Resolved {
   const { checker, groupFor, groups } = context;
@@ -2372,6 +2468,7 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     return typeUse ? null : [...values].sort();
   };
 
+  let syntaxIndex = 0;
   const reference = (
     node: ts.Node,
     symbol: ts.Symbol | undefined,
@@ -2403,12 +2500,25 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
       });
       return;
     }
+    const localAlias = followsAlias(symbol, node, checker);
     for (const group of found) {
       references.push({
         ...nodeSpan(node),
         symbol: group,
+        syntaxIndex,
         via,
-        named: text === groupName(group),
+        named: !localAlias && text === groupName(group),
+        ...((ts.isImportSpecifier(node.parent) ||
+          ts.isExportSpecifier(node.parent)) &&
+        node.parent.propertyName !== undefined
+          ? { aliased: true }
+          : {}),
+        ...(ts.isBindingElement(node.parent) &&
+        node.parent.name === node &&
+        node.parent.propertyName === undefined &&
+        ts.isObjectBindingPattern(node.parent.parent)
+          ? { binding: true }
+          : {}),
       });
     }
     if (calleeNodes.has(node)) {
@@ -2647,6 +2757,7 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
     );
 
   const visit = (node: ts.Node): void => {
+    syntaxIndex++;
     if (skip.has(node)) {
       // `ex.x = …` after `const ex = module.exports` still uses `ex`.
       const receiver = (node as ts.AccessExpression).expression;
@@ -3034,6 +3145,12 @@ function assemble(
         symbol: group,
         name: draft.name,
         whole: draft.whole,
+        ...(draft.body === undefined ? {} : { body: draft.body }),
+        ...(ts.isBindingElement(draft.node) &&
+        draft.node.propertyName === undefined &&
+        ts.isObjectBindingPattern(draft.node.parent)
+          ? { binding: true }
+          : {}),
         exported: draft.exported,
         ambiguous: ambiguous.has(locatorKey(locator)),
       } satisfies Declaration;
@@ -3099,9 +3216,14 @@ function assemble(
         ) ?? []),
       ].sort(),
     }));
+    const bound = file.source as BoundFile;
     out.set(path, {
       ...base,
       status: 'analyzed',
+      bindings: Array.from(bound.locals?.values() ?? [], (s) => s.getName()),
+      exportNames: Array.from(bound.symbol?.exports?.values() ?? [], (s) =>
+        s.getName()
+      ),
       reason: null,
       diagnostics: [],
       declarations: declarations.get(path) ?? [],

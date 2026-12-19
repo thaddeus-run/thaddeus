@@ -3,6 +3,8 @@ import { bytesToHex } from '@noble/hashes/utils';
 import type { PrincipalKind } from '@thaddeus.run/authority';
 import { trustedPrefix } from '@thaddeus.run/migrate';
 
+import type { TransactionRecord } from './transaction';
+
 // What a workspace stores, and where. Everything lives under the
 // repository's own trusted-format prefix, so a host counts it as that
 // repository's storage and a rollback of the repository removes it:
@@ -118,6 +120,7 @@ export interface JournalEntry {
   // What the caller asked for: file edits it sent, or text edits the service
   // applied to files it read.
   readonly kind: 'write' | 'patch';
+  readonly transaction?: TransactionRecord;
   // The paths whose content changed, sorted. A transaction that changed
   // nothing still commits, so its retry is answered from the journal.
   readonly changes: readonly PathChange[];
@@ -315,6 +318,7 @@ export function entryId(entry: Omit<JournalEntry, 'id'>): string {
         entry.actor.credential,
       ],
       entry.at,
+      ...(entry.transaction === undefined ? [] : [entry.transaction]),
       ...(entry.batch === undefined
         ? []
         : [[entry.batch.client, entry.batch.seq]]),

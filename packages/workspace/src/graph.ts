@@ -11,6 +11,9 @@ import {
   type SymbolView,
   type UnanalyzedReason,
 } from '@thaddeus.run/graph';
+import { address } from '@thaddeus.run/store';
+
+import type { TransactionRecord } from './transaction';
 
 // What `Workspaces.graph` answers: a workspace's symbol graph bound to the
 // journal entry, content revision and analyzer version it describes, with
@@ -38,6 +41,10 @@ export type GraphState = 'ready' | 'behind' | 'unavailable' | 'failed';
 export interface GraphSymbol {
   readonly id: string | null;
   readonly locator: Locator;
+  // Hash of the complete declaration, including the body, at this position.
+  readonly declaration: string | null;
+  // Overload signatures share their implementation's id and locator.
+  readonly implementation: boolean;
   readonly display: string;
   readonly line: number;
   readonly exported: boolean;
@@ -122,6 +129,14 @@ export interface GraphIdentityChange {
 const IDENTITY_LIST = 20;
 
 export interface GraphResult {
+  // What the actor asked for at this graph position. The inspector pairs
+  // these with the last-save diff when the entry ids agree.
+  readonly intent?: readonly {
+    kind: 'rename-symbol' | 'edit-function';
+    locator: Locator;
+    to?: string;
+    part?: 'body' | 'declaration';
+  }[];
   readonly workspace: string;
   readonly state: GraphState;
   // Why the graph is unavailable or failed; null otherwise.
@@ -166,6 +181,7 @@ function position(seq: number, entry: string): GraphPosition {
 export function graphOf(
   model: SemanticModel,
   options: {
+    readonly steps: TransactionRecord['steps'];
     readonly workspace: string;
     readonly state: GraphState;
     readonly reason: string | null;
@@ -193,6 +209,16 @@ export function graphOf(
     locators.every((l) => options.allows(l.path));
   return {
     workspace: options.workspace,
+    intent: options.steps
+      .filter(
+        (step) => step.kind === 'rename-symbol' || step.kind === 'edit-function'
+      )
+      .filter((step) => options.allows(step.expect.locator.path))
+      .map((step) =>
+        step.kind === 'rename-symbol'
+          ? { kind: step.kind, locator: step.expect.locator, to: step.to }
+          : { kind: step.kind, locator: step.expect.locator, part: step.part }
+      ),
     state: options.state,
     reason: options.reason,
     head: options.head,
@@ -259,11 +285,18 @@ function fileOf(model: SemanticModel, path: string): GraphFile | null {
         }
       : null;
   }
-  const symbols = model.symbolsIn(path).map((s: SymbolView) => {
+  const source = model.source(path);
+  const symbols = model.symbolsIn(path).map((s: SymbolView, i) => {
+    const whole = file.declarations[i]?.whole;
     const born = s.id === null ? undefined : model.identity.symbols.get(s.id);
     return {
       id: s.id,
       locator: s.locator,
+      implementation: file.declarations[i]?.body !== undefined,
+      declaration:
+        source !== null && whole !== undefined
+          ? address(source.subarray(whole.start, whole.end))
+          : null,
       display: s.display,
       line: s.line,
       exported: s.exported,

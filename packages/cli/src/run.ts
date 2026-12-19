@@ -13,12 +13,19 @@ import {
 import { Workspace } from '@thaddeus.run/fs';
 import {
   HeuristicExtractor,
+  type Locator,
+  locatorKey,
   SymbolGraph,
   SymbolOpLog,
 } from '@thaddeus.run/graph';
 import { type Identity, PublicIdentity } from '@thaddeus.run/identity';
 import type { Conflict, Op } from '@thaddeus.run/log';
-import { CredentialError, serveMcp } from '@thaddeus.run/mcp';
+import {
+  CredentialError,
+  CredentialFile,
+  serveMcp,
+  Tools,
+} from '@thaddeus.run/mcp';
 import {
   compareInventories,
   copyBackend,
@@ -207,6 +214,125 @@ interface Io {
   readonly out: (line: string) => void;
   readonly err: (line: string) => void;
   readonly emit: (value: unknown) => void;
+}
+
+// Take expectations from the saved answer, including its workspace and
+// revision. A retry never refreshes them behind the caller's back.
+async function structuredCommand(
+  command: string,
+  args: string[],
+  env: CliEnv,
+  io: Io
+): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      credential: { type: 'string' },
+      at: { type: 'string' },
+      retry: { type: 'string' },
+      declaration: { type: 'boolean' },
+    },
+  });
+  const [name, value] = positionals;
+  if (
+    !values.credential ||
+    name === '' ||
+    value === '' ||
+    positionals.length !== 2
+  )
+    throw usageError(HELP[command]);
+  const tools = new Tools(
+    new CredentialFile(resolve(env.cwd, values.credential)),
+    env.fetchImpl
+  );
+  if (command === 'edit-targets') {
+    const result = await tools.run('edit-targets', {
+      workspace: name,
+      path: value,
+    });
+    if (!result.ok)
+      throw new CliError(result.error.code, result.error.message, result.error);
+    io.emit(result.value);
+    return 0;
+  }
+  if (
+    !values.at ||
+    !values.retry ||
+    (command === 'rename' && values.declaration === true)
+  )
+    throw usageError(HELP[command]);
+  const saved: unknown = JSON.parse(
+    readFileSync(resolve(env.cwd, values.at), 'utf8')
+  );
+  if (
+    saved === null ||
+    typeof saved !== 'object' ||
+    !('workspace' in saved) ||
+    !('at' in saved) ||
+    !('state' in saved) ||
+    saved.state !== 'ready' ||
+    !('file' in saved) ||
+    saved.file === null ||
+    typeof saved.file !== 'object' ||
+    !('symbols' in saved.file) ||
+    !Array.isArray(saved.file.symbols)
+  )
+    throw usageError('pass a ready edit-targets answer in --at');
+  // Overload signatures and the implementation share a target. Only
+  // the implementation's hash can guard a function replacement.
+  type Row = {
+    id: string | null;
+    locator: Locator;
+    declaration: string | null;
+    ambiguous: boolean;
+    unverified: boolean;
+    implementation: boolean;
+  };
+  const rows: Row[] = saved.file.symbols;
+  const matches = rows.filter(
+    (s) =>
+      (s?.id === name || s?.locator?.name === name) &&
+      (command === 'rename' || s.implementation)
+  );
+  const [symbol] = matches;
+  if (
+    typeof symbol?.id !== 'string' ||
+    matches.some(
+      (s) =>
+        s.ambiguous !== false ||
+        s.unverified !== false ||
+        s.id !== symbol.id ||
+        locatorKey(s.locator) !== locatorKey(symbol.locator)
+    ) ||
+    (command !== 'rename' && matches.length !== 1)
+  )
+    throw new CliError(
+      'ambiguous_reference',
+      'select one verified symbol by name or full id'
+    );
+  const target = symbol.id;
+  const locator = symbol.locator;
+  const step =
+    command === 'rename'
+      ? { kind: 'rename-symbol', target, expect: { locator }, to: value }
+      : {
+          kind: 'edit-function',
+          target,
+          expect: { locator, declaration: symbol.declaration },
+          part: values.declaration === true ? 'declaration' : 'body',
+          text: readFileSync(resolve(env.cwd, value), 'utf8'),
+        };
+  const result = await tools.run('patch', {
+    workspace: saved.workspace,
+    retry: values.retry,
+    observed: saved.at,
+    steps: [step],
+  });
+  if (!result.ok)
+    throw new CliError(result.error.code, result.error.message, result.error);
+  io.emit(result.value);
+  return 0;
 }
 
 // Read-only remote view inspection is cached under the land/ internal prefix
@@ -2424,7 +2550,12 @@ async function dispatch(
         }
         return 0;
       }
+      case 'edit-targets':
+      case 'edit-function':
+        return await structuredCommand(command, rest, env, io);
       case 'rename': {
+        if (rest.some((arg) => /^--(credential|at|retry)(=|$)/.test(arg)))
+          return await structuredCommand(command, rest, env, io);
         const { values, positionals } = parseArgs({
           args: [...rest],
           options: {
@@ -2497,13 +2628,10 @@ async function dispatch(
           out('nothing renamed');
           return 0;
         }
-        // Advance local main to the rename commit and write the renamed code to
-        // disk so the working tree reflects it.
+        // Legacy encrypted repositories have no workspace journal. Keep the
+        // rendered ops off the working branch until the upload includes the
+        // signed rename, so a failed upload cannot leave text for push alone.
         const heads = [...local.log.heads('rename')];
-        await local.log.repoint(view, heads);
-        await materializeToDisk(local, view, identity, root);
-        // Persist the SymbolOp locally so `history` reads it offline.
-        await symopLog.ingest(symbolOp);
         // A `-m "<why>"` attaches a signed provenance record to each rendered op.
         const provenance: Provenance[] = [];
         const message = values.message;
@@ -2529,6 +2657,16 @@ async function dispatch(
         const pushed = await client.push(cfg.repo, local, heads, provenance, [
           symbolOp,
         ]);
+        const refused = pushed.rejected.find((r) => r.kind === 'symop');
+        if (refused !== undefined)
+          throw new CliError(
+            'rejected',
+            `rename record rejected: ${refused.reason}`,
+            { details: { rejected: pushed.rejected } }
+          );
+        await symopLog.ingest(symbolOp);
+        await local.log.repoint(view, heads);
+        await materializeToDisk(local, view, identity, root);
         const renamed = {
           from: oldName,
           to: newName,

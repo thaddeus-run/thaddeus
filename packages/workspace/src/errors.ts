@@ -32,6 +32,13 @@ export type WorkspaceErrorCode =
   | 'batch_sequence'
   // A text edit could not be applied to the file as it is now.
   | 'patch_failed'
+  | 'stale_precondition'
+  | 'graph_unavailable'
+  | 'incomplete_graph'
+  | 'generated_reference'
+  | 'ambiguous_reference'
+  | 'locator_changed'
+  | 'name_conflict'
   // The request passes a bound, such as the bytes of one write.
   | 'too_large'
   // The workspace kept moving under this call; ask again.
@@ -93,6 +100,13 @@ const STATUS: Readonly<Record<string, number>> = {
   no_changes: 422,
   too_large: 413,
   patch_failed: 422,
+  stale_precondition: 409,
+  graph_unavailable: 503,
+  incomplete_graph: 422,
+  generated_reference: 422,
+  ambiguous_reference: 422,
+  locator_changed: 422,
+  name_conflict: 409,
   expectation_required: 428,
   replay_capacity: 429,
   invalid_record: 500,

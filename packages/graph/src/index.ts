@@ -20,6 +20,7 @@ export {
   locatorKey,
   repositoryRules,
   RULES_PATH,
+  SYMBOL_KINDS,
 } from './analysis';
 export type {
   Ambiguity,

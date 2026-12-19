@@ -222,7 +222,9 @@ holds the rules, the comparison with a graph-authoritative model and the
 observed baseline. THA-36 implements the TypeScript and JavaScript analyzer, the
 revision-bound graph and the identity rules
 ([design note](superpowers/specs/2026-12-13-tha-36-incremental-semantic-model-design.md)).
-Transactions with structured edits are not implemented yet.
+THA-145 implements
+[mixed file and structured edits](../packages/workspace/README.md#structured-edits)
+in remote workspaces.
 
 - Immutable file content plus a change journal per workspace is the source of
   truth.

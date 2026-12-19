@@ -5,6 +5,7 @@ import {
   type FilePatchRequest,
   type FileRequest,
   type ReadResult,
+  type TransactionRequest,
   WorkspaceClient,
   type WorkspaceMember,
   WorkspaceRefusal,
@@ -258,15 +259,66 @@ export const TOOLS: readonly ToolDefinition[] = [
     annotations: WRITE,
   },
   {
-    name: 'patch',
-    title: 'Replace text in files',
+    name: 'edit-targets',
+    title: 'Read structured edit targets',
     description:
-      'Applies exact text replacements on the service, as one transaction, so only the change travels. Each find must occur exactly once in the file, or at least once with all: true. Up to 50 files and 200 edits a file. Refused as patch_failed (reason no_match, ambiguous, binary or missing) and nothing applies.',
+      'Returns the workspace graph for a file. Repeat while behind. For a structured patch use the ready at as observed, the symbol id as target and its locator and declaration hash as expect.',
+    inputSchema: object({ workspace, path: { type: 'string' } }, [
+      'workspace',
+      'path',
+    ]),
+    annotations: READ,
+  },
+  {
+    name: 'patch',
+    title: 'Edit text or symbols',
+    description:
+      'For structured edits send observed from edit-targets and ordered steps instead of files. A rename takes target id, expect.locator and to. An edit-function also expects the declaration hash and replaces the body (including braces) or declaration with text. To undo, send observed and revert with the original seq and entry. For files, applies exact text replacements on the service, as one transaction, so only the change travels. Each find must occur exactly once in the file, or at least once with all: true. Up to 50 files and 200 edits a file. Refused as patch_failed (reason no_match, ambiguous, binary or missing) and nothing applies.',
     inputSchema: object(
       {
         workspace,
         retry,
         expect: expectSeq,
+        observed: object(
+          {
+            seq: { type: 'integer' },
+            entry: { type: ['string', 'null'] },
+            revision: contentId,
+          },
+          ['seq', 'entry', 'revision']
+        ),
+        revert: object({ seq: { type: 'integer' }, entry: contentId }, [
+          'seq',
+          'entry',
+        ]),
+        steps: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 50,
+          items: object(
+            {
+              kind: {
+                enum: [
+                  'rename-symbol',
+                  'edit-function',
+                  'write',
+                  'delete',
+                  'move',
+                ],
+              },
+              target: { type: ['string', 'object'] },
+              expect: { type: ['string', 'object', 'null'] },
+              path: { type: 'string' },
+              from: { type: 'string' },
+              to: { type: 'string' },
+              text: { type: 'string' },
+              part: { enum: ['body', 'declaration'] },
+              generated: { type: 'array', items: { type: 'object' } },
+            },
+            ['kind']
+          ),
+        },
+        generated: { type: 'array', items: { type: 'object' } },
         files: {
           type: 'array',
           minItems: 1,
@@ -293,7 +345,7 @@ export const TOOLS: readonly ToolDefinition[] = [
           ),
         },
       },
-      ['workspace', 'retry', 'files']
+      ['workspace', 'retry']
     ),
     annotations: WRITE,
   },
@@ -664,7 +716,17 @@ async function call(
           ? {}
           : { expect: args.expect as { seq: number } }),
       });
+    case 'edit-targets':
+      return client.editTargets(given(args, 'workspace'), given(args, 'path'));
     case 'patch':
+      if ('steps' in args || 'revert' in args || 'observed' in args) {
+        if ('files' in args || 'expect' in args)
+          throw new ToolInputError('use either files or structured steps');
+        return client.transaction(given(args, 'workspace'), {
+          retry: given(args, 'retry'),
+          ...some(args, ['observed', 'steps', 'revert', 'generated']),
+        } as TransactionRequest);
+      }
       for (const file of files('files', args.files)) {
         if (typeof file === 'string' || !Array.isArray(file.edits)) {
           throw new ToolInputError(

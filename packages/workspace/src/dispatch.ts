@@ -33,6 +33,7 @@ import {
   type WorkspaceOp,
   type WriteInput,
 } from './protocol';
+import type { TransactionInput } from './transaction';
 import type { StoringOptions, Workspaces } from './workspaces';
 
 // One workspace call as any transport hands it over: what was asked, and
@@ -164,7 +165,7 @@ export async function callWorkspace(
     case 'write':
       return workspaces.write(authorization, id, input as WriteInput, options);
     case 'patch': {
-      const patch = input as PatchInput;
+      const patch = input as PatchInput | TransactionInput;
       // The second proof, from the same key for the same credential. Its
       // nonce is spent here too, before anything is opened.
       const reader = await authority.authorize(
@@ -172,8 +173,12 @@ export async function callWorkspace(
         readActionFor(target, patch, call.readDigest),
         patch.read.proof
       );
-      return workspaces.patch(authorization, reader, id, patch, options);
+      return 'observed' in patch
+        ? workspaces.transaction(authorization, reader, id, patch, options)
+        : workspaces.patch(authorization, reader, id, patch, options);
     }
+    case 'edit-targets':
+      return workspaces.graph(authorization, id, input as { path: string });
     case 'query':
       return workspaces.query(authorization, id, input as QueryInput);
     case 'members':
