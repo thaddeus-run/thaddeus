@@ -943,7 +943,7 @@ function declarationsOf(
     const value =
       ts.isVariableDeclaration(node) && node.initializer !== undefined
         ? bare(node.initializer)
-        : node;
+        : (also ?? node);
     const body =
       ts.isFunctionDeclaration(value) ||
       ts.isMethodDeclaration(value) ||

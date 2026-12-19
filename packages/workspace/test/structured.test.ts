@@ -375,6 +375,23 @@ test('undoing a rename, deletion and move restores both ids even when the names 
   ).toEqual(moved);
 });
 
+test('editing a default arrow replaces only the exported function body', async () => {
+  const { commit, file, change } = await fixture();
+  const path = 'default.ts';
+  const born = { ...change.expect.locator, path, name: 'default' };
+  const text = 'export default () => /* keep */ { return 1; };';
+  await commit(
+    'default',
+    { kind: 'write', path, expect: null, text },
+    {
+      ...change,
+      target: { born },
+      expect: { locator: born, declaration: address(bytes(text)) },
+    }
+  );
+  expect(await file(path)).toEqual(bytes(text.replace('1', '42')));
+});
+
 test('a revert names a temporary symbol by its birth in the inverse', async () => {
   const { w, read, edit, id, commit, graph, file, rename } = await fixture();
   const born = { ...rename.expect.locator, path: 'scratch.ts' };
