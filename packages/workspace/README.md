@@ -320,3 +320,76 @@ future work. `@thaddeus.run/mcp` serves these calls as MCP tools, and
 [design](../../docs/superpowers/specs/2026-12-10-tha-152-remote-workspace-api-design.md)
 has the full contract and its limits, and the
 [verification](../../docs/tha-152-verification.md) what was observed.
+
+## Indexed queries and subscriptions
+
+A trusted host can ask `Workspaces.indexed` about the current workspace with a
+`read` authorization. For example, look up a declaration, then ask for its
+callers at the same version.
+
+```ts
+const found = await workspaces.indexed(read, ws.id, {
+  kind: 'symbols',
+  path: 'src/api.ts',
+  name: 'run',
+});
+if (found.answer.kind === 'symbols') {
+  const symbol = found.answer.rows[0]?.id;
+  if (symbol) {
+    const query = { kind: 'callers', symbol } as const;
+    const callers = await workspaces.indexed(
+      read,
+      ws.id,
+      query,
+      found.version.id
+    );
+    const updates = workspaces.subscribe(read, ws.id, query, found.version.id);
+    const first = await updates.poll();
+  }
+}
+```
+
+- `files` takes an optional path `prefix`. It reads the pinned base with journal
+  edits applied, in path order.
+- `history` returns one row per visible path in a service head or journal entry.
+  Filter by exact `path`, `author`, or inclusive `from` and `to` times in
+  milliseconds. Ties follow record order. The author is the key the service
+  recorded as requesting the head advance or making the edit.
+- `ancestor` tests whether a visible head or entry id precedes or equals
+  `descendant` on this chain. Omit `descendant` for the current position.
+- `symbols` filters declarations by optional exact `name` and `path`.
+  `references` and `callers` take a stable `symbol` id and return individual
+  sites. Check `coverage` for files and uses the analyzer could not resolve.
+  Without a usable analyzer these calls raise `index_unavailable`.
+
+Each answer has at most 200 rows and sets `truncated` if more matched. The
+version binds the workspace, base head, journal position, readable tree
+revision, access and analyzer. With full access the revision matches a
+checkpoint at that position. The service filters paths before analysis for
+scoped readers. Metadata queries have null analyzer and coverage, so use their
+version ids with other metadata queries.
+
+Each poll rechecks access. For `references` and `callers`, pass the version id
+from the symbol lookup as the fourth argument to `subscribe`. The first poll
+requires that version. Each subscription handles polls in order. Later polls
+return a null answer until the rows, truncation, access or analyzer change.
+Polls always return the current version, coverage and work counts. Intermediate
+edits can coalesce. Drop the subscription to stop polling and create a new one
+after reconnecting. Losing access can refuse a poll even when no file changed.
+
+On `stale_result`, check `details.reason`. For `behind`, repeat the call. Each
+call can advance the workspace fold and the selected index by up to
+`graphEntries` records each. A subscription holds its unfinished replay across
+cache evictions until it catches up or the host drops it. The service rebuilds
+indexes from the pinned view and journal after a restart.
+
+For `changed`, read a fresh version before asking dependent questions again. If
+the paths a subscriber can read change, a `references` or `callers` poll returns
+this error. Look up the symbol again and start a new subscription. A merged
+declaration can have a different id when only part of it is visible.
+
+Run `bun packages/workspace/test/fixtures/measure-indexed.ts` after
+`moon run workspace:build` for cold, warm and post-edit timings on a local file
+backend. The timer includes permission checks and excludes writes. `work` counts
+index replay, parsing, resolution and file index updates. Computing the revision
+after a change still visits visible file metadata.

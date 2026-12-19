@@ -17,6 +17,10 @@ export type WorkspaceErrorCode =
   | 'not_owner'
   // A write named content or a sequence the workspace no longer holds.
   | 'stale_write'
+  // The selected version changed or the index needs another catch-up step.
+  | 'stale_result'
+  // There is no analyzer or it cannot analyze the current workspace.
+  | 'index_unavailable'
   // A shared workspace refuses a write that says nothing of what it expects.
   | 'expectation_required'
   // A membership change named a membership version that is no longer current.
@@ -76,6 +80,8 @@ const STATUS: Readonly<Record<string, number>> = {
   unknown_tenant: 404,
   wrong_state: 409,
   stale_write: 409,
+  stale_result: 409,
+  index_unavailable: 503,
   stale_members: 409,
   retry_reused: 409,
   batch_sequence: 409,

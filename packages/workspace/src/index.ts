@@ -1,4 +1,16 @@
 export type {
+  HistoryQuery,
+  HistoryRow,
+  IndexedAnswer,
+  IndexedQuery,
+  IndexedResult,
+  QueryCoverage,
+  QuerySubscription,
+  QueryVersion,
+  SymbolQuery,
+  SymbolRow,
+} from './indexed';
+export type {
   Autosave,
   AutosaveOptions,
   SaveState,
