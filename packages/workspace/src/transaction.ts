@@ -291,8 +291,8 @@ function splice(
 
 type Rename = Extract<TransactionStep, { kind: 'rename-symbol' }>;
 
-function checkGenerated(remaining: Map<string, Generated> | undefined): void {
-  if (remaining !== undefined && remaining.size > 0)
+function checkGenerated(remaining: readonly Generated[] | undefined): void {
+  if (remaining !== undefined && remaining.length > 0)
     throw new WorkspaceError(
       'generated_reference',
       'unexpected regenerated file'
@@ -327,7 +327,7 @@ async function renameEdits(
   write: (path: string, bytes: Uint8Array) => void,
   open: Open,
   undo: RecordedStep | undefined,
-  generated: Map<string, Generated>
+  generated: Generated[]
 ): Promise<(next: SemanticModel) => void> {
   checkCoverage(model, id);
   const old = step.expect.locator.name;
@@ -354,7 +354,10 @@ async function renameEdits(
     if (defs.length === 0 && refs.length === 0) continue;
     declarationsBefore += defs.length;
     if (file.generated) {
-      const g = generated.get(path);
+      // Take the next image for this path in inverse step order. Its
+      // precondition must match the preceding step's output.
+      const index = generated.findIndex((g) => g.path === path);
+      const g = generated[index];
       if (g === undefined)
         throw new WorkspaceError(
           'generated_reference',
@@ -366,7 +369,7 @@ async function renameEdits(
           'stale_write',
           `generated file ${path} changed`
         );
-      generated.delete(path);
+      generated.splice(index, 1);
       write(path, encoder.encode(g.text));
       // Regeneration can change every byte offset. Check the same syntax
       // sites, so dropping one call and adding another cannot cancel out.
@@ -643,9 +646,7 @@ export async function prepare(
   // An inverse rename can reach callers added since the original. Each
   // step consumes only the generated files it actually reaches at the head.
   const regeneration =
-    'revert' in request
-      ? new Map(request.generated?.map((g) => [g.path, g]))
-      : undefined;
+    'revert' in request ? [...(request.generated ?? [])] : undefined;
   // Each inverse step undoes exactly one saved step, in reverse order.
   const restored = (undo?.transaction?.ended ?? []).map(({ step, symbol }) => ({
     step: steps.length - 1 - step,
@@ -730,8 +731,7 @@ export async function prepare(
       const id = resolve(model, target, locator, base.at.seq);
       if (step.kind === 'rename-symbol') {
         const previous = undo?.transaction?.steps.at(-records.length - 1);
-        const generated =
-          regeneration ?? new Map(step.generated?.map((g) => [g.path, g]));
+        const generated = regeneration ?? [...(step.generated ?? [])];
         validate = await renameEdits(
           model,
           id,

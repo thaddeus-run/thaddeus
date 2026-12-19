@@ -893,7 +893,7 @@ function sourceText(text: unknown): string {
   return text;
 }
 
-function generated(value: unknown) {
+function generated(value: unknown, forStep: 'rename' | 'revert') {
   if (value === undefined) return {};
   if (!Array.isArray(value) || value.length > CALL_FILES)
     malformed('expected a list of generated files');
@@ -905,10 +905,12 @@ function generated(value: unknown) {
       expect: contentId('expect', g.expect),
     };
   });
-  distinctPaths(
-    'generated',
-    files.map((g) => g.path)
-  );
+  // A revert may undo multiple renames that each reached the same path.
+  if (forStep === 'rename')
+    distinctPaths(
+      'generated',
+      files.map((g) => g.path)
+    );
   return { generated: files };
 }
 
@@ -949,7 +951,7 @@ function transactionStep(value: unknown): TransactionStep {
           target,
           expect,
           to: label('to', s.to),
-          ...generated(s.generated),
+          ...generated(s.generated, 'rename'),
         };
       if (s.part !== 'body' && s.part !== 'declaration')
         malformed('part must be body or declaration');
@@ -1002,7 +1004,7 @@ export function parseTransaction(value: unknown): TransactionInput {
         seq: whole('revert.seq', r.seq),
         entry: contentId('revert.entry', r.entry),
       },
-      ...generated(input.generated),
+      ...generated(input.generated, 'revert'),
     };
   }
   if (

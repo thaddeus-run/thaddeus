@@ -205,8 +205,10 @@ with the last save before pairing it with the file patch.
 To undo a structured save, send a new retry id, the current observation and
 `revert: { seq, entry }` in place of `steps`. The inverse rename includes later
 references. Supply regenerated content for every generated caller at the current
-head, including any added since the rename. A file step whose content changed
-again conflicts. The original entry stays in the journal.
+head, including any added since the rename. If two inverse renames reach the
+same generated file, list its outputs in undo order. The first `expect` matches
+the current file and the next matches the preceding output. A file step whose
+content changed again conflicts. The original entry stays in the journal.
 
 ## Autosave
 

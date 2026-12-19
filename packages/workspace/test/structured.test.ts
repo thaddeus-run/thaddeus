@@ -290,13 +290,22 @@ test('a refused step rolls back the batch and leaves its retry available', async
   await refused(commit('again', rename), 'stale_precondition');
 });
 
-test('the next step sees a new declaration and checks the regenerated caller', async () => {
-  const { w, read, id, commit, graph, file, first, rename } = await fixture();
+test('a new declaration can be renamed twice with a regenerated caller and reverted', async () => {
+  const { w, edit, read, id, commit, graph, file, first, rename } =
+    await fixture();
   const locator = { ...rename.expect.locator, path: 'added.ts', name: 'added' };
   const born = { ...locator, path: 'start.ts' };
   const text = 'export function added() {}';
   const caller = "// @generated\nimport { added } from './added'; added();";
   const path = 'gen.ts';
+  const image = (from: string, text: string) => ({
+    path,
+    expect: address(bytes(from)),
+    text,
+  });
+  const final = caller
+    .replaceAll('added', 'again')
+    .replace('./again', './added');
   const batch = (output: string) =>
     commit(
       'generated',
@@ -319,7 +328,14 @@ test('the next step sees a new declaration and checks the regenerated caller', a
         ...rename,
         target: { born },
         expect: { locator },
-        generated: [{ path, expect: address(bytes(caller)), text: output }],
+        generated: [image(caller, output)],
+      },
+      {
+        ...rename,
+        target: { born },
+        expect: { locator: { ...locator, name: 'renew' } },
+        to: 'again',
+        generated: [image(output, final)],
       }
     );
   await refused(batch(caller), 'name_conflict');
@@ -335,10 +351,26 @@ test('the next step sees a new declaration and checks the regenerated caller', a
   expect(
     (await w.graph(read, id, { path: locator.path })).file!.symbols[0].id
   ).toBe(symbolId(saved.entry, born));
-  expect(await file(path)).toEqual(bytes(updated));
+  expect(await file(path)).toEqual(bytes(final));
   expect(await file(locator.path)).toEqual(
-    bytes('export function renew(): number { return 7 }')
+    bytes('export function again(): number { return 7 }')
   );
+  const undo = {
+    retry: 'undo',
+    read: DUMMY_READ,
+    observed: (await graph()).at!,
+    revert: { seq: saved.seq, entry: saved.entry },
+    generated: [image(final, updated), image(updated, caller)],
+  };
+  await refused(
+    w.transaction(edit, read, id, {
+      ...undo,
+      generated: [...undo.generated].reverse(),
+    }),
+    'stale_write'
+  );
+  await w.transaction(edit, read, id, undo);
+  expect((await graph()).at!.revision).toBe(first.at!.revision);
 });
 
 test('undoing a rename, deletion and move restores both ids even when the names coincide', async () => {
