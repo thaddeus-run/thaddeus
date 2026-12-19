@@ -290,6 +290,15 @@ function splice(
 }
 
 type Rename = Extract<TransactionStep, { kind: 'rename-symbol' }>;
+
+function checkGenerated(remaining: Map<string, Generated> | undefined): void {
+  if (remaining !== undefined && remaining.size > 0)
+    throw new WorkspaceError(
+      'generated_reference',
+      'unexpected regenerated file'
+    );
+}
+
 function checkCoverage(model: SemanticModel, id: string): void {
   const [broken] = model.coverage().unanalyzed;
   if (broken !== undefined) incomplete(broken.path);
@@ -317,19 +326,24 @@ async function renameEdits(
   edits: Range[],
   write: (path: string, bytes: Uint8Array) => void,
   open: Open,
-  undo: RecordedStep | undefined
+  undo: RecordedStep | undefined,
+  generated: Map<string, Generated>
 ): Promise<(next: SemanticModel) => void> {
   checkCoverage(model, id);
   const old = step.expect.locator.name;
+  if (old.startsWith('#') !== step.to.startsWith('#'))
+    throw new WorkspaceError(
+      'malformed',
+      'a rename must preserve the private identifier prefix'
+    );
   if (
     step.to === old ||
-    !/^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u.test(step.to)
+    !/^#?[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u.test(step.to)
   )
     throw new WorkspaceError(
       'malformed',
       'rename needs a different identifier'
     );
-  const generated = new Map(step.generated?.map((g) => [g.path, g]));
   const expected = new Map<string, number[]>();
   let declarationsBefore = 0;
   for (const [path, file] of model.structure.files) {
@@ -473,11 +487,6 @@ async function renameEdits(
       })
     );
   }
-  if (generated.size > 0)
-    throw new WorkspaceError(
-      'generated_reference',
-      'unexpected regenerated file'
-    );
   return (next) => {
     checkCoverage(next, id);
     let count = 0;
@@ -527,8 +536,7 @@ type InverseStep =
 // includes later callers. File writes conflict if the path changed again.
 async function inverse(
   entry: JournalEntry,
-  open: Open,
-  generated: readonly Generated[]
+  open: Open
 ): Promise<InverseStep[]> {
   const saved = entry.transaction;
   if (saved === undefined)
@@ -547,7 +555,6 @@ async function inverse(
           target,
           expect: { locator: { ...locator, name: step.to } },
           to: locator.name,
-          generated: generated.filter((g) => step.generated.includes(g.path)),
         });
       } else {
         const [range] = step.edits;
@@ -630,9 +637,15 @@ export async function prepare(
       ? request.steps
       : undo === null
         ? null
-        : await inverse(undo, open, request.generated ?? []);
+        : await inverse(undo, open);
   if (steps === null)
     throw new WorkspaceError('stale_precondition', 'unknown entry to revert');
+  // An inverse rename can reach callers added since the original. Each
+  // step consumes only the generated files it actually reaches at the head.
+  const regeneration =
+    'revert' in request
+      ? new Map(request.generated?.map((g) => [g.path, g]))
+      : undefined;
   // Each inverse step undoes exactly one saved step, in reverse order.
   const restored = (undo?.transaction?.ended ?? []).map(({ step, symbol }) => ({
     step: steps.length - 1 - step,
@@ -717,6 +730,8 @@ export async function prepare(
       const id = resolve(model, target, locator, base.at.seq);
       if (step.kind === 'rename-symbol') {
         const previous = undo?.transaction?.steps.at(-records.length - 1);
+        const generated =
+          regeneration ?? new Map(step.generated?.map((g) => [g.path, g]));
         validate = await renameEdits(
           model,
           id,
@@ -724,14 +739,20 @@ export async function prepare(
           edits,
           put,
           open,
-          previous
+          previous,
+          generated
         );
+        if (regeneration === undefined) checkGenerated(generated);
         intent = {
           kind: step.kind,
           target,
           expect: step.expect,
           to: step.to,
-          generated: step.generated?.map((g) => g.path) ?? [],
+          generated: changes
+            .filter(
+              (c) => model.structure.files.get(c.path)?.generated === true
+            )
+            .map((c) => c.path),
           mentions: model.mentions(locator.name, 200),
         };
       } else {
@@ -806,6 +827,7 @@ export async function prepare(
         removed.set(id, { step: records.length - 1, symbol: prior });
     }
   }
+  checkGenerated(regeneration);
   const ended = [...removed.values()].filter(
     (e) => !model.identity.symbols.has(e.symbol.id)
   );

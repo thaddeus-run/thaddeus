@@ -147,12 +147,13 @@ thaddeus edit-function renew body.txt --at after.json --credential agent.json --
 ```
 
 A name must identify one declaration in the file. Pass its full symbol id to
-disambiguate. Use `--declaration` to replace the whole declaration at the same
-locator. Supply exactly the requested syntax, including the braces of a block or
-the expression of an arrow function. The command leaves the surrounding
-whitespace alone. These commands save to the remote workspace. Checkpoint and
-land as for file edits. The legacy encrypted working-copy form of `rename` still
-uses its signed Rust-style records.
+disambiguate. When renaming a private member, quote both names and keep the `#`
+on each, as in `rename '#refresh' '#renew'`. Use `--declaration` to replace the
+whole declaration at the same locator. Supply exactly the requested syntax,
+including the braces of a block or the expression of an arrow function. The
+command leaves the surrounding whitespace alone. These commands save to the
+remote workspace. Checkpoint and land as for file edits. The legacy encrypted
+working-copy form of `rename` still uses its signed Rust-style records.
 
 The SDK's `client.editTargets(workspace, path)` and the MCP tool `edit-targets`
 return the same answer. Repeat while `state` is `behind`. On a ready graph, use
@@ -203,8 +204,9 @@ with the last save before pairing it with the file patch.
 
 To undo a structured save, send a new retry id, the current observation and
 `revert: { seq, entry }` in place of `steps`. The inverse rename includes later
-references. Supply fresh generated files again when needed. A file step whose
-content changed again conflicts. The original entry stays in the journal.
+references. Supply regenerated content for every generated caller at the current
+head, including any added since the rename. A file step whose content changed
+again conflicts. The original entry stays in the journal.
 
 ## Autosave
 

@@ -168,14 +168,25 @@ test('THA-145: one replayable entry edits a function and renames its uses, inclu
   ).toMatchObject({ ...result, retried: true });
   await refused(commit('both', rename), 'retry_reused');
   const extra = "import { renew } from './a'; renew();";
-  await w.write(edit, id, { retry: 'later', edits: [put('extra.ts', extra)] });
-  const inverse = await w.transaction(edit, read, id, {
+  const generated = '// @generated\n' + extra;
+  await w.write(edit, id, {
+    retry: 'later',
+    edits: [put('extra.ts', extra), put('gen.ts', generated)],
+  });
+  const undo = {
     retry: 'undo',
     observed: g.at!,
     revert: { seq: 2, entry: result.entry },
     read: DUMMY_READ,
+  };
+  await refused(w.transaction(edit, read, id, undo), 'generated_reference');
+  const text = generated.replaceAll('renew', 'refresh');
+  const inverse = await w.transaction(edit, read, id, {
+    ...undo,
+    generated: [{ path: 'gen.ts', expect: address(bytes(generated)), text }],
   });
   expect(inverse.seq).toBe(4);
+  expect(await file('gen.ts')).toEqual(bytes(text));
   expect(await file('extra.ts')).toEqual(
     bytes(extra.replaceAll('renew', 'refresh'))
   );
@@ -373,6 +384,30 @@ test('undoing a rename, deletion and move restores both ids even when the names 
     (await restarted.workspaces.graph(reader, id, { path: from })).file!
       .symbols[0]
   ).toEqual(moved);
+});
+
+test('a rename keeps a private member private at its declaration and its use', async () => {
+  const { commit, file, rename } = await fixture();
+  const path = 'private.ts';
+  const text = 'class A { #refresh() {} run() { this.#refresh() } }';
+  const born = {
+    path,
+    container: ['A'],
+    name: '#refresh',
+    kind: 'method',
+  } as const;
+  const apply = (to: string) =>
+    commit(
+      'private',
+      { kind: 'write', path, expect: null, text },
+      { ...rename, target: { born }, expect: { locator: born }, to }
+    );
+  await refused(apply('renew'), 'malformed');
+  expect(await file(path)).toBeNull();
+  await apply('#renew');
+  expect(await file(path)).toEqual(
+    bytes(text.replaceAll('#refresh', '#renew'))
+  );
 });
 
 test('editing a default arrow replaces only the exported function body', async () => {
