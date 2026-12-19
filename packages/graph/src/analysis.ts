@@ -16,22 +16,24 @@ export interface AnalyzerVersion {
  * when they belong to the class itself, so `C.x` and a static `C.x` are two
  * locators.
  */
-export type SymbolKind =
-  | 'function'
-  | 'class'
-  | 'interface'
-  | 'type'
-  | 'enum'
-  | 'enum-member'
-  | 'variable'
-  | 'namespace'
-  | 'module'
-  | 'method'
-  | 'property'
-  | 'accessor'
-  | 'static-method'
-  | 'static-property'
-  | 'static-accessor';
+export const SYMBOL_KINDS = [
+  'function',
+  'class',
+  'interface',
+  'type',
+  'enum',
+  'enum-member',
+  'variable',
+  'namespace',
+  'module',
+  'method',
+  'property',
+  'accessor',
+  'static-method',
+  'static-property',
+  'static-accessor',
+] as const;
+export type SymbolKind = (typeof SYMBOL_KINDS)[number];
 
 /**
  * Where a declaration sits at one revision: the file, the declarations that
@@ -88,6 +90,10 @@ export interface Declaration {
   readonly name: Span;
   // The whole declaration, body included.
   readonly whole: Span;
+  // The block, including braces, or the expression of an arrow function.
+  readonly body?: Span;
+  // In a destructuring declaration the property keeps its old name.
+  readonly binding?: boolean;
   readonly exported: boolean;
   readonly ambiguous: boolean;
 }
@@ -100,6 +106,12 @@ export interface Reference extends Span {
   // False when the text at the span is another name for the symbol, such as
   // the local name of `import { a as b }`.
   readonly named: boolean;
+  // Position in syntax traversal, independent of whitespace or name length.
+  readonly syntaxIndex?: number;
+  // An explicit alias keeps its local or exported name.
+  readonly aliased?: boolean;
+  // A shorthand binding reads this property under the old local name.
+  readonly binding?: boolean;
 }
 
 /** A call, `new`, tagged template, decorator or JSX element whose target resolved. */
@@ -172,6 +184,9 @@ export interface FileAnalysis {
   readonly generated: boolean;
   readonly diagnostics: readonly Diagnostic[];
   readonly declarations: readonly Declaration[];
+  // Includes unused imports, which have no declaration of their own here.
+  readonly bindings?: readonly string[];
+  readonly exportNames?: readonly string[];
   readonly references: readonly Reference[];
   readonly calls: readonly Call[];
   readonly imports: readonly Import[];
@@ -221,6 +236,11 @@ export interface Analyzer {
   readonly version: AnalyzerVersion;
   supports(path: string): boolean;
   analyze(request: AnalysisRequest): Structure;
+  mentions?(
+    structure: Structure,
+    name: string,
+    limit: number
+  ): readonly (Span & { path: string })[];
 }
 
 export interface AnalysisRequest {

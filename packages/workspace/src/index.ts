@@ -170,3 +170,9 @@ export type {
 } from './records';
 export { servedBy, whileServedBy, Workspaces } from './workspaces';
 export type { StoringOptions, WorkspacesOptions } from './workspaces';
+export type {
+  TransactionInput,
+  TransactionRequest,
+  TransactionStep,
+  TransactionRecord,
+} from './transaction';

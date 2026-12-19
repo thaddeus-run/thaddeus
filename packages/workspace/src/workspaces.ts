@@ -100,6 +100,7 @@ import {
   parseQuery,
   parseRead,
   parseShare,
+  parseTransaction,
   parseWrite,
   type PatchInput,
   type ProposalInfo,
@@ -143,6 +144,24 @@ import {
   type WorkspaceMember,
   type WorkspaceMeta,
 } from './records';
+import {
+  declarations,
+  prepare,
+  type Prepared,
+  revision,
+  type TransactionInput,
+  type TransactionRecord,
+} from './transaction';
+
+// Birth records can refer to historical paths outside today's grants.
+// Return the edits and intent, keeping restoration metadata in the journal.
+function receipt({
+  ended: _ended,
+  restored: _restored,
+  ...record
+}: TransactionRecord): TransactionRecord {
+  return record;
+}
 
 export interface WorkspacesOptions {
   readonly authority: Authority;
@@ -1293,7 +1312,7 @@ export class Workspaces {
               );
             }
           );
-          const step = await this.#advanceGraph(
+          const { update: step } = await this.#advanceGraph(
             authorization,
             at,
             state,
@@ -1427,6 +1446,136 @@ export class Workspaces {
     return count;
   }
 
+  // A structured patch waits for the exact graph, previews the ordered
+  // steps off the write lock, then uses the same append as autosave. If an
+  // autosave wins, the attempt under the lock recomputes from the new head.
+  async transaction(
+    authorization: Authorization,
+    read: Authorization,
+    id: string,
+    input: TransactionInput,
+    options: StoringOptions = {}
+  ): Promise<WriteResult> {
+    const {
+      read: _proof,
+      paths: _paths,
+      except: _except,
+      ...request
+    } = parseTransaction(input);
+    const at = await this.#enter(authorization, 'edit');
+    await this.#enter(read, 'read');
+    if (
+      read.tenant !== at.tenant ||
+      read.repo !== at.repo ||
+      read.credential !== authorization.credential
+    )
+      throw new WorkspaceError(
+        'scope_denied',
+        'both proofs must use the same credential'
+      );
+    const retry = {
+      id: request.retry,
+      digest: digest(
+        'thaddeus.workspace.transaction.v1',
+        JSON.stringify(request)
+      ),
+    };
+    const plan = async (state: State): Promise<Prepared> => {
+      const graph = await this.graph(read, id);
+      const current = this.#graphs.get(stateKey(at, id))?.model;
+      if (
+        graph.state !== 'ready' ||
+        current == null ||
+        current.at.seq !== graph.at?.seq ||
+        current.at.seq !== state.seq ||
+        (state.seq > 0 && current.at.entry !== state.head)
+      ) {
+        throw new WorkspaceError(
+          'graph_unavailable',
+          graph.reason ?? 'refresh the workspace graph and retry'
+        );
+      }
+      const model = current.fork();
+      const access = this.#access(read, state);
+      const { observed } = request;
+      let observedRevision = state.meta.base.revision;
+      let observedEntry: string | null = null;
+      if (observed.seq > 0 && observed.seq <= model.at.seq) {
+        const files = new Map(model.files);
+        observedEntry = model.at.entry;
+        for (let seq = model.at.seq; seq > observed.seq; seq--) {
+          const record = await this.#journalRecord(state, seq);
+          if (record.id !== observedEntry)
+            throw journalChanged('the observed journal changed');
+          observedEntry = record.previous;
+          for (const c of record.changes) {
+            if (c.before === null) files.delete(c.path);
+            else files.set(c.path, c.before);
+          }
+        }
+        observedRevision = revision(files);
+      }
+      if (
+        observed.seq > model.at.seq ||
+        observed.entry !== observedEntry ||
+        observed.revision !== observedRevision
+      )
+        throw new WorkspaceError(
+          'stale_precondition',
+          'observed does not name this workspace revision',
+          { observed, actual: graph.at }
+        );
+      let undo: JournalEntry | null = null;
+      if ('revert' in request) {
+        const { seq, entry } = request.revert;
+        if (seq < 1 || seq > observed.seq)
+          throw new WorkspaceError(
+            'stale_precondition',
+            'unknown entry to revert'
+          );
+        undo = await this.#journalRecord(state, seq);
+        if (undo.id !== entry)
+          throw new WorkspaceError(
+            'stale_precondition',
+            'wrong entry to revert'
+          );
+      }
+      const open = async (path: string, hash: string) => {
+        this.#within(access, path, 'read');
+        return this.#openFile(read, at.tenant, at.repo, path, hash, CALL_BYTES);
+      };
+      return prepare(model, request, open, undo);
+    };
+    const state = await this.#open(at, id);
+    await this.#sync(state, true);
+    this.#access(authorization, state);
+    const head = state.head;
+    let preview: Prepared | undefined;
+    if (!state.retries.has(writerKey(authorization.subject, retry.id))) {
+      try {
+        preview = await plan(state);
+      } catch (error) {
+        // A concurrent retry may have committed while this one prepared.
+        await this.#sync(state, true);
+        if (state.head === head) throw error;
+      }
+    }
+    return this.#commit(
+      authorization,
+      at,
+      id,
+      'patch',
+      retry,
+      undefined,
+      undefined,
+      [],
+      async (latest) =>
+        preview !== undefined && latest.head === head ? preview : plan(latest),
+      options.storing,
+      read
+    );
+  }
+
   /**
    * The workspace's symbol graph (THA-36): definitions, references, calls
    * and imports with stable symbol ids, bound to the journal entry, content
@@ -1496,7 +1645,7 @@ export class Workspaces {
     }
     return this.#withIndex(at, id, key, async () => {
       const slot = this.#slot(key);
-      const now = await this.#advanceGraph(
+      const { update, steps } = await this.#advanceGraph(
         authorization,
         at,
         state,
@@ -1506,7 +1655,15 @@ export class Workspaces {
         slot,
         'graph'
       );
-      return this.#describeGraph(state, slot, now, analyzer, path, access);
+      return this.#describeGraph(
+        state,
+        slot,
+        update,
+        analyzer,
+        path,
+        access,
+        steps
+      );
     });
   }
 
@@ -1578,7 +1735,7 @@ export class Workspaces {
     access: Access,
     slot: GraphSlot,
     projection: 'graph' | 'whole' | 'scoped'
-  ): Promise<GraphUpdate> {
+  ): Promise<{ update: GraphUpdate; steps: TransactionRecord['steps'] }> {
     const scoped = projection === 'scoped';
     const started = performance.now();
     const update = {
@@ -1639,6 +1796,7 @@ export class Workspaces {
     // object if this one was evicted meanwhile; fold it forward first.
     if (projection === 'graph') await this.#sync(state, true);
     const target = state.seq;
+    let last: JournalEntry | undefined;
     // The journal is append-only: the entry a model was built to must
     // still be there, unchanged. One that is not is a damaged record, never
     // a graph built again on whatever the store holds now.
@@ -1651,6 +1809,7 @@ export class Workspaces {
         );
       }
       const held = await this.#journalRecord(state, built.seq);
+      last = held;
       if (held.id !== built.entry) {
         slot.model = null;
         throw journalChanged(
@@ -1732,7 +1891,18 @@ export class Workspaces {
         // Read with this caller's authorization, never the one the model
         // was opened with.
         const applied = await analyzing(() =>
-          model.apply({ seq, id: entry.id, changes: entry.changes }, read)
+          model.apply(
+            {
+              seq,
+              id: entry.id,
+              changes: entry.changes,
+              declared: declarations(
+                entry.transaction?.steps ?? [],
+                entry.transaction?.restored
+              ),
+            },
+            read
+          )
         );
         if (applied === null) break;
         if (slot.symbols !== undefined) {
@@ -1741,6 +1911,7 @@ export class Workspaces {
             slot.symbols = undefined;
           else slot.symbols.invalidate(changed, applied.work.resolved);
         }
+        last = entry;
         update.entries += 1;
         count(applied.work);
       }
@@ -1777,7 +1948,7 @@ export class Workspaces {
         `journal entry ${state.seq} is not the entry this service read before`
       );
     }
-    return now;
+    return { update: now, steps: last?.transaction?.steps ?? [] };
   }
 
   #describeGraph(
@@ -1786,7 +1957,8 @@ export class Workspaces {
     now: GraphUpdate,
     analyzer: Analyzer,
     path: string | null,
-    access: Access
+    access: Access,
+    steps: TransactionRecord['steps']
   ): GraphResult {
     const head: GraphPosition = { seq: state.seq, entry: state.head };
     const done = slot.last ?? now;
@@ -1821,6 +1993,7 @@ export class Workspaces {
     }
     const current = model.at.seq === state.seq;
     return graphOf(model, {
+      steps,
       workspace: state.meta.id,
       state:
         slot.stopped?.state ??
@@ -2588,10 +2761,11 @@ export class Workspaces {
     build: (
       state: State,
       base: BaseTree
-    ) => Promise<ReadonlyMap<string, string | null>>,
+    ) => Promise<ReadonlyMap<string, string | null> | Prepared>,
     // A host's check before the transaction stores anything new (see
     // StoringOptions).
-    storing?: () => void | Promise<void>
+    storing?: () => void | Promise<void>,
+    reader?: Authorization
   ): Promise<WriteResult> {
     const { tenant, repo } = at;
     return this.#locked(stateKey(at, id), async () => {
@@ -2619,7 +2793,10 @@ export class Workspaces {
             state,
             earlier,
             retry,
-            expects.map((e) => e.path)
+            expects.map((e) => e.path),
+            reader !== undefined
+              ? { access, read: this.#access(reader, state) }
+              : undefined
           );
         }
         // A batch out of order, or a write that is stale, is told so before
@@ -2639,7 +2816,36 @@ export class Workspaces {
           if (state.seq !== seen) continue;
         }
         const checkedAt = state.seq;
-        const after = await build(state, base);
+        const built = await build(state, base);
+        const plan = 'transaction' in built ? built : null;
+        const after = 'transaction' in built ? built.after : built;
+        const paths =
+          plan !== null
+            ? [...after.keys()].sort(byCodeUnit)
+            : expects.map((e) => e.path);
+        if (plan !== null && reader !== undefined) {
+          if (state.seq !== checkedAt) continue;
+          const readAccess = this.#access(reader, state);
+          const editAccess = this.#access(authorization, state);
+          for (const path of paths) {
+            this.#within(readAccess, path, 'read');
+            this.#within(editAccess, path, 'edit');
+          }
+          await pooled(
+            plan.objects,
+            FILE_POOL,
+            async ({ path, contentId, bytes }) => {
+              await this.#seal(
+                authorization,
+                tenant,
+                repo,
+                path,
+                contentId,
+                bytes
+              );
+            }
+          );
+        }
         // Building awaited, and a read in this process may have applied
         // entries another process wrote meanwhile. The checks and what was
         // built hold for the sequence they saw, so start over on a newer
@@ -2647,7 +2853,7 @@ export class Workspaces {
         if (state.seq !== checkedAt) continue;
         const changes: PathChange[] = [];
         const unchanged: { path: string; contentId: string | null }[] = [];
-        for (const { path } of expects) {
+        for (const path of paths) {
           const before = this.#current(state, base, path);
           const next = after.get(path) ?? null;
           if (before !== next) changes.push({ path, before, after: next });
@@ -2661,6 +2867,7 @@ export class Workspaces {
           seq: state.seq + 1,
           previous: state.head,
           kind,
+          ...(plan !== null ? { transaction: plan.transaction } : {}),
           changes,
           ...(unchanged.length === 0 ? {} : { unchanged }),
           retry,
@@ -2683,7 +2890,8 @@ export class Workspaces {
         return {
           seq: entry.seq,
           entry: entry.id,
-          files: expects.map(({ path }) => ({
+          ...(plan !== null ? { transaction: receipt(plan.transaction) } : {}),
+          files: paths.map((path) => ({
             path,
             contentId: after.get(path) ?? null,
           })),
@@ -2706,7 +2914,8 @@ export class Workspaces {
     state: State,
     seq: number,
     retry: JournalEntry['retry'],
-    paths: readonly string[]
+    paths: readonly string[],
+    grants?: { access: Access; read: Access }
   ): Promise<WriteResult> {
     const entry = await this.#read<JournalEntry>(
       journalKey(tenant, repo, state.meta.id, seq)
@@ -2731,6 +2940,27 @@ export class Workspaces {
       ...(entry.unchanged ?? []).map((u) => [u.path, u.contentId] as const),
       ...entry.changes.map((c) => [c.path, c.after] as const),
     ]);
+    if (grants !== undefined) {
+      if (entry.transaction === undefined || entryId(entry) !== entry.id)
+        throw new WorkspaceError(
+          'invalid_record',
+          'invalid structured transaction'
+        );
+      paths = [...held.keys()].sort(byCodeUnit);
+      for (const path of paths) {
+        this.#within(grants.access, path, 'edit');
+        this.#within(grants.read, path, 'read');
+      }
+      for (const step of entry.transaction.steps)
+        if (step.kind === 'rename-symbol') {
+          for (const m of step.mentions)
+            if (!grants.read.allows(m.path))
+              throw new WorkspaceError(
+                'scope_denied',
+                'the recorded mentions include an unreadable file'
+              );
+        }
+    }
     // A graph call may have seen the journal change while this one read
     // the entry: then the entry is no answer to give.
     this.#refuseDamaged(tenant, repo, state.meta.id);
@@ -2743,6 +2973,9 @@ export class Workspaces {
       })),
       changed: entry.changes,
       retried: true,
+      ...(entry.transaction !== undefined
+        ? { transaction: receipt(entry.transaction) }
+        : {}),
       ...(entry.batch === undefined ? {} : { batch: entry.batch }),
     };
   }

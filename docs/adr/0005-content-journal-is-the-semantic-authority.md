@@ -16,6 +16,8 @@ shipped CLI does today. A symbol keeps its identity only through renames and
 moves that an edit declares, and a structured edit runs only against a graph
 built for the exact state it commits on. TypeScript and JavaScript are the first
 language family; THA-36 implements the analyzer and the identity rules, and
-transactions with structured edits are not implemented yet. The
+THA-145 implements
+[structured transactions](../../packages/workspace/README.md#structured-edits)
+in remote workspaces. The
 [design](../specs/2026-10-18-thaddeus-semantic-authority-design.md) holds the
 rules, the comparison and the observed baseline.

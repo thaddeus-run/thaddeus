@@ -51,13 +51,20 @@ export interface IdentifiedSymbol {
  * move, which carries every symbol in the file.
  */
 export type DeclaredChange =
+  | { readonly kind: 'restore'; readonly symbols: readonly IdentifiedSymbol[] }
   | {
       readonly kind: 'rename';
       readonly symbol: string | { readonly born: Locator };
       readonly from: Locator;
       readonly to: Locator;
     }
-  | { readonly kind: 'move'; readonly from: string; readonly to: string };
+  | {
+      readonly kind: 'move';
+      readonly from: string;
+      readonly to: string;
+      // Declarations first written earlier in this same entry.
+      readonly born?: readonly { at: Locator; birth: Locator }[];
+    };
 
 /** The identity map after one journal entry. */
 export interface IdentityMap {
@@ -324,7 +331,29 @@ function applyDeclared(
     }
   };
   declared.forEach((change, step) => {
+    if (change.kind === 'restore') {
+      // Earlier inverse moves must leave these ids alone. Only subsequent
+      // steps can carry the restored declarations and their members.
+      for (const { id, locators } of change.symbols) {
+        if (!previous.symbols.has(id)) current.set(id, [...locators]);
+      }
+      for (const { id, locators } of change.symbols) {
+        if (previous.symbols.has(id)) continue;
+        for (const l of locators) {
+          const owner = ownerOf(l);
+          if (owner !== null && owner !== id) parentOf.set(id, owner);
+        }
+      }
+      return;
+    }
     if (change.kind === 'move') {
+      // The final files no longer show where these declarations were
+      // created. Preserve any earlier rename or move's birth claim.
+      for (const { at, birth } of change.born ?? []) {
+        const key = locatorKey(at);
+        if (!births.has(key))
+          births.set(key, { birth, left: step, owner: ownerOf(at) });
+      }
       // What lands in the destination takes the locators it lands on.
       if (change.from !== change.to) {
         const arriving = new Set<string>();
@@ -627,9 +656,11 @@ export function nextIdentity(
   // that merely held the locator before.
   const claims = new Map<string, string>();
   for (const [id, locators] of current) {
+    if (!previous.symbols.has(id)) continue;
     for (const l of locators) claims.set(locatorKey(l), id);
   }
-  for (const [key, id] of declaredTo) claims.set(key, id);
+  for (const [key, id] of declaredTo)
+    if (previous.symbols.has(id)) claims.set(key, id);
   // A locator an entry declares a newborn at is the newborn's, whatever
   // held it before: a symbol deleted there ends.
   for (const key of births.keys()) {
@@ -695,6 +726,19 @@ export function nextIdentity(
   const symbols = new Map<string, IdentifiedSymbol>();
   const born: { id: string; locator: Locator }[] = [];
   let kept = 0;
+  // Only an explicit revert can revive an ended id. It must restore
+  // the same group of locators and cannot displace a live symbol.
+  const revived = new Map<string, IdentifiedSymbol>();
+  for (const change of declared) {
+    if (change.kind !== 'restore') continue;
+    for (const symbol of change.symbols) {
+      const locators = current.get(symbol.id) ?? [];
+      revived.set(
+        JSON.stringify([...locators].sort(byLocator).map(locatorKey)),
+        symbol
+      );
+    }
+  }
   const fresh: { index: number; birth: Locator; left: number }[] = [];
   shapes.forEach((shape, index) => {
     if (shape.ambiguous) return;
@@ -709,6 +753,17 @@ export function nextIdentity(
       });
       kept += 1;
       return;
+    }
+    if (revived.size > 0) {
+      const prior = revived.get(JSON.stringify(shape.locators.map(locatorKey)));
+      if (prior !== undefined && !previous.symbols.has(prior.id)) {
+        symbols.set(prior.id, {
+          ...prior,
+          locators: shape.locators,
+          unverified: shape.unverified,
+        });
+        return;
+      }
     }
     const origins = shape.locators
       .map((l) => births.get(locatorKey(l)) ?? bornAt(l))

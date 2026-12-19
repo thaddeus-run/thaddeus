@@ -14,6 +14,7 @@ import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { type Autosave, type AutosaveOptions, openAutosave } from './autosave';
 import type { SessionToken } from './dispatch';
 import type { WorkspaceErrorDetails } from './errors';
+import type { GraphResult } from './graph';
 import {
   actionFor,
   type ChangesInput,
@@ -51,6 +52,7 @@ import {
   type WriteResult,
 } from './protocol';
 import type { WorkspaceMember } from './records';
+import type { TransactionRequest } from './transaction';
 
 export type FetchLike = (request: Request) => Promise<Response>;
 
@@ -430,6 +432,18 @@ export class WorkspaceClient {
       ...(options.expect === undefined ? {} : { expect: options.expect }),
       files,
     });
+  }
+
+  /** Read the revision, stable ids and declaration hashes used by transaction. */
+  editTargets(workspace: string, path: string): Promise<GraphResult> {
+    return this.#call('edit-targets', workspace, { path }, true);
+  }
+
+  transaction(
+    workspace: string,
+    request: TransactionRequest
+  ): Promise<WriteResult> {
+    return this.#call('patch', workspace, { ...request }, true);
   }
 
   /** Finds lines that hold `text`, a page at a time. */
