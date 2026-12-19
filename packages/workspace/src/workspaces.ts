@@ -10,6 +10,7 @@ import {
   type Analyzer,
   ModelLimitError,
   type ModelLimits,
+  RULES_PATH,
   SemanticModel,
 } from '@thaddeus.run/graph';
 import {
@@ -40,6 +41,16 @@ import {
   type GraphState,
   type GraphUpdate,
 } from './graph';
+import {
+  HistoryIndex,
+  type IndexedAnswer,
+  type IndexedQuery,
+  type IndexedResult,
+  page,
+  type QuerySubscription,
+  subscription,
+  SymbolIndex,
+} from './indexed';
 import {
   APPEND_TRIES,
   CALL_BYTES,
@@ -188,10 +199,17 @@ export interface WorkspacesOptions {
   readonly analyzer?: Analyzer | (() => Promise<Analyzer>);
   // Bounds on what `graph` reads for one workspace (see ModelLimits).
   readonly graphLimits?: Partial<ModelLimits>;
-  // How many workspaces keep a symbol graph in memory.
+  // Maximum cached projections across workspaces and scopes.
   readonly cachedGraphs?: number;
-  // The most journal entries one `graph` call applies before it answers.
+  // The most records one graph or history replay applies per call.
   readonly graphEntries?: number;
+}
+
+// A subscriber keeps a replay in progress across cache evictions. Once
+// caught up it needs only the projection key and the last answer digest.
+interface SubscriptionCursor {
+  projection?: string;
+  replay?: { key: string; state: State; slot: GraphSlot };
 }
 
 // One workspace's symbol graph as a process holds it. `stopped` says why
@@ -199,6 +217,9 @@ export interface WorkspacesOptions {
 // found, so a workspace over the analyzer's bounds is not read again until
 // it changes.
 interface GraphSlot {
+  revision?: State['revision'];
+  history?: HistoryIndex;
+  symbols?: SymbolIndex;
   model: SemanticModel | null;
   // What the last call that did any work did, so a call that finds the
   // graph current still says how it got there.
@@ -280,6 +301,7 @@ interface Tracked {
 // from the backend: the meta record, the membership log and the journal.
 interface State {
   readonly meta: WorkspaceMeta;
+  revision?: { key: string; entry: string | null; id: string };
   membersVersion: number;
   members: readonly WorkspaceMember[];
   // The key that made the newest membership change, to answer its retry.
@@ -1115,13 +1137,296 @@ export class Workspaces {
     );
   }
 
+  /** Bind the first poll for a symbol id to the query that supplied it. */
+  subscribe(
+    authorization: Authorization,
+    id: string,
+    ...input:
+      | [question: Exclude<IndexedQuery, { symbol: string }>]
+      | [question: IndexedQuery, version: string]
+  ): QuerySubscription {
+    const query = { ...input[0] };
+    let expect = input[1];
+    if ('symbol' in query && expect === undefined)
+      throw new WorkspaceError(
+        'malformed',
+        'a symbol subscription needs the version that supplied its id'
+      );
+    const cursor: SubscriptionCursor = {};
+    return subscription(async () => {
+      const result = await this.#indexed(
+        authorization,
+        id,
+        query,
+        expect,
+        cursor
+      );
+      expect = undefined;
+      return result;
+    });
+  }
+
   /**
-   * Finds lines that hold `text` in a workspace's files, in path order, a
-   * page at a time. One call opens at most CALL_FILES files and CALL_BYTES
-   * of them and answers at most QUERY_MATCHES lines, then names where the
-   * next page starts. The text is matched as it stands; binary files are
-   * skipped.
+   * Read the workspace at its current journal entry. Pass a previous version
+   * id to refuse an answer from a different revision or permission set.
    */
+  indexed(
+    authorization: Authorization,
+    id: string,
+    question: IndexedQuery,
+    expect?: string
+  ): Promise<IndexedResult> {
+    return this.#indexed(authorization, id, { ...question }, expect);
+  }
+
+  async #indexed(
+    authorization: Authorization,
+    id: string,
+    query: IndexedQuery,
+    expect?: string,
+    cursor?: SubscriptionCursor
+  ): Promise<IndexedResult> {
+    const replay = cursor?.replay;
+    if (cursor !== undefined) cursor.replay = undefined;
+    const at = await this.#enter(authorization, 'read');
+    const opened = await this.#open(at, id);
+    const state =
+      replay?.state.meta.generation === at.generation &&
+      replay.state.seq > opened.seq
+        ? replay.state
+        : opened;
+    await this.#syncMembers(state);
+    const access = this.#access(authorization, state);
+    const member = access.member;
+    const scoped =
+      !authorization.whole ||
+      (member !== null &&
+        (!member.paths.includes('**') || (member.except?.length ?? 0) > 0));
+    const key =
+      stateKey(at, id) +
+      (scoped
+        ? '\n' +
+          JSON.stringify([
+            authorization.paths,
+            authorization.except,
+            member?.paths,
+            member?.except,
+          ])
+        : '');
+    // A different set of readable declarations can give a merged symbol
+    // a different birth locator. Its old id would silently miss uses.
+    if (cursor !== undefined && 'symbol' in query) {
+      cursor.projection ??= key;
+      if (cursor.projection !== key) throw stale();
+    }
+    const members = state.membersVersion;
+    const policy = this.#authority.policy(at.tenant).version;
+    const visibility = digest(
+      'thaddeus.query.access.v1',
+      JSON.stringify([key, authorization.subject, policy, members])
+    );
+    const base = await this.#base(state.meta);
+    return this.#withIndex(at, id, key, async () => {
+      const slot =
+        query.kind === 'files'
+          ? emptySlot()
+          : this.#slot(key, replay?.key === key ? replay.slot : undefined);
+      const behind = () => {
+        if (cursor !== undefined) cursor.replay = { key, state, slot };
+        return stale('behind');
+      };
+      // Limit the workspace fold too. A cold read need not traverse the
+      // whole journal before it can start advancing the selected index.
+      await this.#sync(state, true, state.seq + this.#graphEntries);
+      this.#access(authorization, state);
+      if (state.membersVersion !== members) throw stale();
+      const { seq, head } = state;
+      const nextKey = journalKey(at.tenant, at.repo, id, seq + 1);
+      // The workspace fold and its indexes can be evicted separately. An
+      // index ahead of a partial fold does not imply a shortened journal.
+      if (seq < (slot.model?.at.seq ?? 0) || seq < (slot.history?.seq ?? 0)) {
+        if ((await this.#journalRead(nextKey)) === undefined)
+          throw journalChanged('the journal ends before the indexed position');
+        throw behind();
+      }
+      if (seq > 0 && (await this.#journalRecord(state, seq)).id !== head)
+        throw journalChanged(
+          'the indexed journal no longer matches the workspace'
+        );
+      let answer: IndexedAnswer;
+      let coverage: IndexedResult['coverage'] = null;
+      let analyzer: IndexedResult['version']['analyzer'] = null;
+      const work = { records: 0, indexedFiles: 0, parsed: 0, resolved: 0 };
+      switch (query.kind) {
+        case 'files': {
+          const files = this.#walk(state, base, { prefix: query.prefix });
+          function* visible() {
+            for (const { path, contentId, changed } of files) {
+              if (access.allows(path)) yield { path, contentId, changed };
+            }
+          }
+          answer = { kind: 'files', ...page(visible()) };
+          break;
+        }
+        case 'history':
+        case 'ancestor': {
+          const history = (slot.history ??= new HistoryIndex());
+          const records = await this.#advanceHistory(state, history, access);
+          if (records === null) throw behind();
+          work.records = records;
+          answer = history.answer(query);
+          break;
+        }
+        case 'symbols':
+        case 'callers':
+        case 'references': {
+          if (this.#analyzerSource === undefined)
+            throw new WorkspaceError(
+              'index_unavailable',
+              'this service runs no analyzer'
+            );
+          const adapter = await this.#loadAnalyzer(this.#analyzerSource).catch(
+            () => {
+              throw new WorkspaceError(
+                'index_unavailable',
+                'the analyzer did not load'
+              );
+            }
+          );
+          const step = await this.#advanceGraph(
+            authorization,
+            at,
+            state,
+            base,
+            adapter,
+            access,
+            slot,
+            scoped ? 'scoped' : 'whole'
+          );
+          const model = slot.model;
+          if (model === null || slot.stopped !== null) {
+            throw new WorkspaceError(
+              'index_unavailable',
+              'the analyzer could not index this workspace'
+            );
+          }
+          if (model.at.seq !== seq) throw behind();
+          if (model.bounds !== null) {
+            // A later edit can bring the model back within its limits.
+            if ((await this.#journalRead(nextKey)) !== undefined)
+              throw behind();
+            throw new WorkspaceError(
+              'index_unavailable',
+              'the workspace exceeds the analyzer limits'
+            );
+          }
+          const symbols = (slot.symbols ??= new SymbolIndex());
+          work.records = step.entries;
+          work.parsed = step.parsed;
+          work.resolved = step.resolved;
+          work.indexedFiles = symbols.refresh(model);
+          answer = symbols.answer(model, query);
+          coverage = symbols.coverage(model);
+          analyzer = model.analyzer;
+          break;
+        }
+      }
+      // Analysis and replay may have waited on storage or another reader.
+      // Never publish the old projection after access or the head moved.
+      const next = await this.#journalRead(nextKey);
+      await this.#syncMembers(state);
+      const current = await this.#enter(authorization, 'read');
+      this.#access(authorization, state);
+      this.#refuseDamaged(at.tenant, at.repo, id);
+      if (
+        current.generation !== at.generation ||
+        state.seq !== seq ||
+        members !== state.membersVersion ||
+        policy !== this.#authority.policy(at.tenant).version
+      )
+        throw stale();
+      if (next !== undefined) throw behind();
+      // Each projection retains its own revision. File listings don't
+      // occupy an index slot, so use the workspace's last listing for those.
+      const memo = query.kind === 'files' ? state : slot;
+      if (memo.revision?.key !== key || memo.revision.entry !== head) {
+        const revision =
+          seq === 0 && !scoped
+            ? state.meta.base.revision
+            : revisionId(
+                [...this.#walk(state, base, {})].filter((f) =>
+                  access.allows(f.path)
+                )
+              );
+        memo.revision = { key, entry: head, id: revision };
+      }
+      const position = {
+        workspace: id,
+        base: state.meta.base.head,
+        seq,
+        entry: state.head,
+        revision: memo.revision.id,
+        access: visibility,
+        analyzer,
+      };
+      const version = {
+        ...position,
+        id: digest('thaddeus.query.version.v1', JSON.stringify(position)),
+      };
+      if (expect !== undefined && expect !== version.id) throw stale();
+      // The host may keep or mutate the result. Never hand it cached rows.
+      return structuredClone({ version, answer, coverage, work });
+    });
+  }
+
+  // Verify each link through the selected base and then along its journal.
+  // Stop at the same replay budget as a graph read, retaining progress.
+  async #advanceHistory(
+    state: State,
+    index: HistoryIndex,
+    access: Access
+  ): Promise<number | null> {
+    const { tenant, repo, base } = state.meta;
+    const target = state.seq;
+    let count = 0;
+    while (index.heads <= base.version) {
+      if (count++ >= this.#graphEntries) return null;
+      const head = await this.#authority.headAt(
+        tenant,
+        repo,
+        base.view,
+        index.heads
+      );
+      if (
+        head === null ||
+        head.previous !== index.head ||
+        (head.version === base.version &&
+          (head.id !== base.head || head.revision !== base.revision))
+      ) {
+        throw new WorkspaceError(
+          'invalid_record',
+          'the view history does not lead to the workspace base'
+        );
+      }
+      index.append(head, access.allows);
+    }
+    while (index.seq < target) {
+      if (count++ >= this.#graphEntries) return null;
+      const entry = await this.#journalRecord(state, index.seq + 1);
+      if (entry.previous !== index.entry)
+        throw journalChanged(
+          'the indexed journal no longer matches the workspace'
+        );
+      index.append(entry, access.allows);
+    }
+    if (index.seq !== state.seq) throw stale();
+    if (index.entry !== state.head)
+      throw journalChanged(
+        'the indexed journal no longer matches the workspace'
+      );
+    return count;
+  }
+
   /**
    * The workspace's symbol graph (THA-36): definitions, references, calls
    * and imports with stable symbol ids, bound to the journal entry, content
@@ -1180,6 +1485,34 @@ export class Workspaces {
       );
     }
     if (path !== null) this.#within(access, path, 'read');
+    let analyzer: Analyzer;
+    try {
+      analyzer = await this.#loadAnalyzer(source);
+    } catch (error) {
+      return none(
+        'failed',
+        `the analyzer did not load: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+    return this.#withIndex(at, id, key, async () => {
+      const slot = this.#slot(key);
+      const now = await this.#advanceGraph(
+        authorization,
+        at,
+        state,
+        base,
+        analyzer,
+        access,
+        slot,
+        'graph'
+      );
+      return this.#describeGraph(state, slot, now, analyzer, path, access);
+    });
+  }
+
+  #loadAnalyzer(
+    source: NonNullable<WorkspacesOptions['analyzer']>
+  ): Promise<Analyzer> {
     if (this.#analyzer === undefined) {
       // A loader that throws before it returns a promise fails the same way.
       const loading = Promise.resolve().then(() =>
@@ -1191,58 +1524,63 @@ export class Workspaces {
         if (this.#analyzer === loading) this.#analyzer = undefined;
       });
     }
-    let analyzer: Analyzer;
+    return this.#analyzer;
+  }
+
+  // A scoped projection shares the graph cache bound, but never a model
+  // with a reader who sees a different set of files.
+  async #withIndex<T>(
+    at: Served,
+    id: string,
+    key: string,
+    work: () => Promise<T>
+  ): Promise<T> {
     try {
-      analyzer = await this.#analyzer;
+      return await this.#locked(`graph\n${key}`, () => {
+        this.#refuseDamaged(at.tenant, at.repo, id);
+        return work();
+      });
     } catch (error) {
-      return none(
-        'failed',
-        `the analyzer did not load: ${error instanceof Error ? error.message : String(error)}`
-      );
-    }
-    try {
-      return await this.#locked(`graph\n${key}`, () =>
-        this.#graphStep(authorization, at, state, base, analyzer, path, access)
-      );
-    } catch (error) {
-      // A damaged record drops the graph, to be built again by a later
-      // call. A journal that changed after this process read it also has
-      // the workspace refused here until the process restarts.
       if (error instanceof WorkspaceError && error.code === 'invalid_record') {
         this.#graphs.delete(key);
       }
       if (changedJournal(error)) {
-        this.#states.delete(key);
+        this.#states.delete(stateKey(at, id));
         this.#damaged.add(damagedKey(at.tenant, at.repo, id));
       }
       throw error;
     }
   }
 
-  // Brings one workspace's model forward, within the per-call bound, and
-  // answers from it.
-  async #graphStep(
-    authorization: Authorization,
-    at: Served,
-    state: State,
-    base: BaseTree,
-    analyzer: Analyzer,
-    path: string | null,
-    access: Access
-  ): Promise<GraphResult> {
-    const started = performance.now();
-    const key = stateKey(at, state.meta.id);
-    const slot: GraphSlot = this.#graphs.get(key) ?? {
-      model: null,
-      last: null,
-      stopped: null,
-    };
+  #slot(key: string, replay?: GraphSlot): GraphSlot {
+    const cached = this.#graphs.get(key);
+    // If another reader started over after eviction, let this subscriber
+    // finish its own replay without replacing the other reader's index.
+    if (replay !== undefined && cached !== undefined && replay !== cached)
+      return replay;
+    const slot = cached ?? replay ?? emptySlot();
     this.#graphs.delete(key);
     this.#graphs.set(key, slot);
     for (const oldest of this.#graphs.keys()) {
       if (this.#graphs.size <= this.#maxGraphs) break;
       if (oldest !== key) this.#graphs.delete(oldest);
     }
+    return slot;
+  }
+
+  // Bring the model forward once for both the inspector and indexed reads.
+  async #advanceGraph(
+    authorization: Authorization,
+    at: Served,
+    state: State,
+    base: BaseTree,
+    analyzer: Analyzer,
+    access: Access,
+    slot: GraphSlot,
+    projection: 'graph' | 'whole' | 'scoped'
+  ): Promise<GraphUpdate> {
+    const scoped = projection === 'scoped';
+    const started = performance.now();
     const update = {
       entries: 0,
       rebuilt: false,
@@ -1299,7 +1637,7 @@ export class Workspaces {
     // The state this call folded before it waited for the graph lock may
     // be behind the model a call before it advanced, through another state
     // object if this one was evicted meanwhile; fold it forward first.
-    await this.#sync(state, true);
+    if (projection === 'graph') await this.#sync(state, true);
     const target = state.seq;
     // The journal is append-only: the entry a model was built to must
     // still be there, unchanged. One that is not is a damaged record, never
@@ -1362,7 +1700,12 @@ export class Workspaces {
               load: read,
               limits: this.#graphLimits,
             },
-            { head: state.meta.base.head, files: base.ids }
+            {
+              head: state.meta.base.head,
+              files: scoped
+                ? [...base.ids].filter(([path]) => access.allows(path))
+                : base.ids,
+            }
           )
         );
         if (slot.model !== null) {
@@ -1383,7 +1726,8 @@ export class Workspaces {
           seq,
           seq === 1 ? null : model.at.entry,
           model.files,
-          base.ids
+          base.ids,
+          scoped ? access.allows : undefined
         );
         // Read with this caller's authorization, never the one the model
         // was opened with.
@@ -1391,6 +1735,12 @@ export class Workspaces {
           model.apply({ seq, id: entry.id, changes: entry.changes }, read)
         );
         if (applied === null) break;
+        if (slot.symbols !== undefined) {
+          const changed = entry.changes.map((c) => c.path);
+          if (model.bounds !== null || changed.includes(RULES_PATH))
+            slot.symbols = undefined;
+          else slot.symbols.invalidate(changed, applied.work.resolved);
+        }
         update.entries += 1;
         count(applied.work);
       }
@@ -1407,13 +1757,38 @@ export class Workspaces {
     }
     // What the journal holds now, so `ready` means the head, also when
     // another process committed while this one worked.
-    await this.#sync(state, true);
-    const head: GraphPosition = { seq: state.seq, entry: state.head };
+    if (projection === 'graph') await this.#sync(state, true);
     const now: GraphUpdate = {
       ...update,
       ms: Math.round(performance.now() - started),
     };
     if (update.rebuilt || update.entries > 0) slot.last = now;
+    const model = slot.model;
+    // The graph read the journal from the store; this process folded it
+    // earlier. Two entries at one sequence mean the store changed under it.
+    if (
+      model !== null &&
+      model.at.seq === state.seq &&
+      state.seq > 0 &&
+      model.at.entry !== state.head
+    ) {
+      slot.model = null;
+      throw journalChanged(
+        `journal entry ${state.seq} is not the entry this service read before`
+      );
+    }
+    return now;
+  }
+
+  #describeGraph(
+    state: State,
+    slot: GraphSlot,
+    now: GraphUpdate,
+    analyzer: Analyzer,
+    path: string | null,
+    access: Access
+  ): GraphResult {
+    const head: GraphPosition = { seq: state.seq, entry: state.head };
     const done = slot.last ?? now;
     const model = slot.model;
     if (model === null) {
@@ -1442,18 +1817,6 @@ export class Workspaces {
         'scope_denied',
         `the symbol graph describes ${model.at.seq === 0 ? 'the base' : `entry ${model.at.seq}`}, where ${unseen} ${unseen === 1 ? 'file is' : 'files are'} outside the paths you may read`,
         { hidden: unseen }
-      );
-    }
-    // The graph read the journal from the store; this process folded it
-    // earlier. Two entries at one sequence mean the store changed under it.
-    if (
-      model.at.seq === state.seq &&
-      state.seq > 0 &&
-      model.at.entry !== state.head
-    ) {
-      slot.model = null;
-      throw journalChanged(
-        `journal entry ${state.seq} is not the entry this service read before`
       );
     }
     const current = model.at.seq === state.seq;
@@ -1510,7 +1873,8 @@ export class Workspaces {
     seq: number,
     previous: string | null,
     files: ReadonlyMap<string, string>,
-    base: ReadonlyMap<string, string>
+    base: ReadonlyMap<string, string>,
+    allows?: (path: string) => boolean
   ): Promise<JournalEntry> {
     // Every entry replayed is one this process's fold accepted, so a
     // record that fails a check the fold made has changed since: one that
@@ -1533,7 +1897,11 @@ export class Workspaces {
     }
     // Every change is looked at before answering, so which of them comes
     // first never decides between the two.
-    const misfits = entry.changes.filter(
+    const changes =
+      allows === undefined
+        ? entry.changes
+        : entry.changes.filter((c) => allows(c.path));
+    const misfits = changes.filter(
       (c) => (files.get(c.path) ?? null) !== c.before
     );
     const changed = misfits.find(
@@ -1550,9 +1918,16 @@ export class Workspaces {
         `the record stored as journal entry ${seq} is not that entry`
       );
     }
-    return entry;
+    return { ...entry, changes };
   }
 
+  /**
+   * Finds lines that hold `text` in a workspace's files, in path order, a
+   * page at a time. One call opens at most CALL_FILES files and CALL_BYTES
+   * of them and answers at most QUERY_MATCHES lines, then names where the
+   * next page starts. The text is matched as it stands; binary files are
+   * skipped.
+   */
   async query(
     authorization: Authorization,
     id: string,
@@ -2848,10 +3223,10 @@ export class Workspaces {
   // looked: newer membership versions and, when `journal` is set, newer
   // journal entries. When nothing changed it costs one read per log that
   // finds no key, run at the same time.
-  async #sync(state: State, journal: boolean): Promise<void> {
+  async #sync(state: State, journal: boolean, until?: number): Promise<void> {
     await Promise.all([
       this.#syncMembers(state),
-      journal ? this.#syncJournal(state) : Promise.resolve(),
+      journal ? this.#syncJournal(state, until) : Promise.resolve(),
     ]);
   }
 
@@ -2881,16 +3256,16 @@ export class Workspaces {
     }
   }
 
-  async #syncJournal(state: State): Promise<void> {
+  async #syncJournal(state: State, until = Infinity): Promise<void> {
     const { tenant, repo, id } = state.meta;
-    for (;;) {
+    while (state.seq < until) {
       // A first read takes as many entries at a time as it has found so
       // far, up to a window, so a short journal costs few reads that find
       // no key and a long one few rounds. Once folded, one read of the next
       // sequence says whether anything is new.
       const width = state.folded
         ? 1
-        : Math.min(FOLD_WINDOW, Math.max(1, state.seq));
+        : Math.min(FOLD_WINDOW, Math.max(1, state.seq), until - state.seq);
       const from = state.seq + 1;
       const entries = (await Promise.all(
         Array.from({ length: width }, (_, i) =>
@@ -3345,6 +3720,20 @@ export class Workspaces {
 // of each owner and member, for `overview`. It is no did:key, so no key's
 // own index can collide with it.
 const EVERY = 'every';
+
+function emptySlot(): GraphSlot {
+  return { model: null, last: null, stopped: null };
+}
+
+function stale(reason: 'behind' | 'changed' = 'changed'): WorkspaceError {
+  return new WorkspaceError(
+    'stale_result',
+    reason === 'behind'
+      ? 'the index is catching up to the workspace. Retry the query'
+      : 'the workspace or access changed. Read the current version',
+    { reason }
+  );
+}
 
 function unknown(id: unknown): WorkspaceError {
   return new WorkspaceError(

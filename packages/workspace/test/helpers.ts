@@ -305,16 +305,17 @@ export interface Migrated {
   again(on?: Service): Promise<void>;
 }
 
-/** Publishes and migrates `acme/web` into `s` and cuts it over. */
+/** Publishes and migrates a tenant's `web` into `s` and cuts it over. */
 export async function migrated(
   s: Service,
   members: readonly Member[] = [],
   versions: readonly Record<string, string | null>[] = VERSIONS,
-  maxBytes?: number
+  maxBytes?: number,
+  tenant = 'acme'
 ): Promise<Migrated> {
   const owner = Identity.create();
-  const keyless = await publish(owner, 'acme/web', versions, maxBytes);
-  await s.authority.createTenant('acme', {
+  const keyless = await publish(owner, `${tenant}/web`, versions, maxBytes);
+  await s.authority.createTenant(tenant, {
     admins: [owner.did],
     members: [
       { subject: owner.did, kind: 'human', grants: everything() },
@@ -328,17 +329,20 @@ export async function migrated(
   const moveIn = async (on: Service): Promise<void> => {
     const src = await Source.read(
       new Client(keyless.url, owner, keyless.fetch),
-      'acme/web',
+      `${tenant}/web`,
       { server: keyless.url }
     );
     const consent = src.consent(owner, {
       service: on.authority.did,
-      tenant: 'acme',
+      tenant,
       repo: 'web',
     });
-    const ed = await authorize(on, owner, 'edit', { kind: 'human' });
-    const rd = await authorize(on, owner, 'read', { kind: 'human' });
-    const ig = await authorize(on, owner, 'integrate', { kind: 'human' });
+    const ed = await authorize(on, owner, 'edit', { kind: 'human', tenant });
+    const rd = await authorize(on, owner, 'read', { kind: 'human', tenant });
+    const ig = await authorize(on, owner, 'integrate', {
+      kind: 'human',
+      tenant,
+    });
     await on.migrator.begin(ed, consent, src.evidence);
     await transfer(src, owner, on.migrator, ed, consent);
     while (!(await on.migrator.patches(rd, ed, PATCH_FILES)).done) {
@@ -352,7 +356,7 @@ export async function migrated(
     owner,
     rollback: async (on = s) => {
       await on.migrator.rollback(
-        await authorize(on, owner, 'integrate', { kind: 'human' })
+        await authorize(on, owner, 'integrate', { kind: 'human', tenant })
       );
     },
     again: (on = s) => moveIn(on),
@@ -369,6 +373,7 @@ export async function authorize(
     kind?: 'human' | 'agent' | 'worker';
     via?: Identity;
     repo?: string;
+    tenant?: string;
     token?: string;
   } = {}
 ): Promise<Authorization> {
@@ -378,11 +383,12 @@ export async function authorize(
   const token =
     opts.token ??
     (await session(s, who, {
+      tenant: opts.tenant,
       ...(opts.kind === undefined ? {} : { kind: opts.kind }),
       ...(opts.via === undefined ? {} : { via: opts.via }),
       grants: [{ repo, scopes: [scope], paths, ...ex }],
     }));
-  const action = { scope, tenant: 'acme', repo, paths, ...ex };
+  const action = { scope, tenant: opts.tenant ?? 'acme', repo, paths, ...ex };
   return s.authority.authorize(
     token,
     action,
@@ -395,6 +401,7 @@ export async function session(
   who: Identity,
   opts: {
     grants: readonly Grant[];
+    tenant?: string;
     kind?: 'human' | 'agent' | 'worker';
     via?: Identity;
     ttlMs?: number;
@@ -403,7 +410,7 @@ export async function session(
   const principal = opts.via ?? who;
   const req = {
     service: s.authority.did,
-    tenant: 'acme',
+    tenant: opts.tenant ?? 'acme',
     principal: principal.did,
     subject: who.did,
     kind: opts.kind ?? ('agent' as const),
