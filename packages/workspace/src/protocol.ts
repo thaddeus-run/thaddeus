@@ -1152,6 +1152,13 @@ export function parseRepositoryQuery(
             : contentId('descendant', input.descendant),
       };
       break;
+    case 'semantic-diff':
+      query = {
+        kind,
+        from: input.from === undefined ? undefined : checkpointRef(input.from),
+        to: checkpointRef(input.to),
+      };
+      break;
     case 'changed-paths':
     case 'diff': {
       const fromHead =

@@ -2333,3 +2333,86 @@ describe('THA-36 stable symbol identity', () => {
     expect(reuse.history.at(-1)?.ended.map((e) => e.id)).toEqual([old]);
   });
 });
+
+test('THA-37 classifies parsed syntax, including significant newlines and comment-like literals', async () => {
+  const cases = [
+    ['return 1', '/* Contact dev@example.com */ return 1', 'comment-only'],
+    ['return 1', 'return\n1', 'logical'],
+    ['return "// x"', 'return "// y"', 'logical'],
+    ['return 1', '// @ts-ignore\nreturn 1', 'logical'],
+    [
+      '// Old description\n// @ts-ignore\nreturn 1',
+      '// New description\n// @ts-ignore\nreturn 1',
+      'comment-only',
+    ],
+    [
+      '/* @ts-expect-error */ /* note */ const x: string = 1',
+      '/* @ts-expect-error */\n/* note */ const x: string = 1',
+      'logical',
+    ],
+    [
+      '// @ts-expect-error\nconst x = missing',
+      '// @ts-expect-error\nconst x =\nmissing',
+      'logical',
+    ],
+    [
+      '// @ts-expect-error\n// note\nconst x = missing',
+      '// @ts-expect-error\n/* note */\nconst x = missing',
+      'logical',
+    ],
+    ['return 1', 'return  1', 'formatting'],
+  ] as const;
+  const tree = (side: 0 | 1) =>
+    Object.fromEntries(
+      cases.map((pair, i) => [
+        i + '.ts',
+        `export function f(){ ${pair[side]} }`,
+      ])
+    );
+  const model = await open(tree(0));
+  const before = model.structure;
+  await model.apply(entry(model, tree(1)));
+  expect(
+    cases.map(
+      (_, i) =>
+        analyzer.classify(before, model.structure, i + '.ts')?.classification
+    )
+  ).toEqual(cases.map((pair) => pair[2]));
+});
+
+test('THA-37 a named CommonJS export changes with its assigned value', async () => {
+  const path = 'api.js';
+  const source = 'exports.run = function () { return 1; };';
+  const model = await open({ [path]: source });
+  const before = model.structure;
+  await model.apply(entry(model, { [path]: source.replace('1', '2') }));
+  expect(analyzer.classify(before, model.structure, path)).toEqual({
+    classification: 'logical',
+    modified: [expect.any(String)],
+  });
+});
+
+test('THA-37 wrapping JSDoc changes a type only when it moves out of a suppression', async () => {
+  const variable = '/** @type {Bogus} */\nexport const v = 1';
+  const fn = '/** @returns {{x: *, y: string}} */\nexport function f() {}';
+  const model = await open({
+    'vars.js': '// @ts-expect-error\n' + variable,
+    'types.js': fn,
+  });
+  const before = model.structure;
+  await model.apply(
+    entry(model, {
+      'vars.js':
+        '// @ts-expect-error\n' + variable.replace(' @type', '\n * @type'),
+      'types.js': fn.replace('x: *, y', 'x:\n * *,\n * y'),
+    })
+  );
+  expect(analyzer.classify(before, model.structure, 'vars.js')).toEqual({
+    classification: 'logical',
+    modified: [expect.any(String)],
+  });
+  expect(analyzer.classify(before, model.structure, 'types.js')).toEqual({
+    classification: 'comment-only',
+    modified: [],
+  });
+});

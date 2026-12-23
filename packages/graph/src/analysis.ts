@@ -226,6 +226,12 @@ export interface Structure {
   readonly work: AnalysisWork;
 }
 
+export interface FileComparison {
+  readonly classification: 'logical' | 'comment-only' | 'formatting';
+  // Locator keys whose declaration syntax changed, including overloads.
+  readonly modified: readonly string[];
+}
+
 /**
  * A language family's adapter. `analyze` is given every supported file of
  * a revision and the structure it returned for the previous revision of the
@@ -236,6 +242,13 @@ export interface Analyzer {
   readonly version: AnalyzerVersion;
   supports(path: string): boolean;
   analyze(request: AnalysisRequest): Structure;
+  // Compare parsed files from two positions without guessing at comment
+  // boundaries in string literals, templates or regular expressions.
+  classify?(
+    before: Structure,
+    after: Structure,
+    path: string
+  ): FileComparison | null;
   mentions?(
     structure: Structure,
     name: string,

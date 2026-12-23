@@ -1,4 +1,10 @@
 export type {
+  DiffBinding,
+  SemanticDiff,
+  SemanticDiffQuery,
+  SemanticDiffRow,
+} from './semantic-diff';
+export type {
   HistoryQuery,
   HistoryRow,
   IndexedAnswer,

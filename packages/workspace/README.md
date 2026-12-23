@@ -470,13 +470,14 @@ authorization.
 | `ancestor`              | Whether `ancestor` precedes or equals `descendant` on this chain. Use ids from history. Omit the descendant for the workspace tip. Hidden and unknown ids both give false. |
 | `changed-paths`         | Visible paths with different content ids, in path order. A missing side has a null id.                                                                                     |
 | `diff`                  | A Git patch for one exact `path`. Binary files have null text. Hidden, missing and unchanged paths return no rows. The two inputs together can hold up to 4 MiB.           |
+| `semantic-diff`         | File patches, declared steps, symbol changes and direct impact between checkpoints. Requires full workspace read access.                                                   |
 | `symbols`               | Declarations filtered by optional exact `name` and `path`.                                                                                                                 |
 | `callers`, `references` | Sites for a stable `symbol` id. Supply the `version` that returned it.                                                                                                     |
 
-Changes and diffs compare the pinned base to the workspace. To start earlier,
-pass a visible service head id from history as `fromHead`. The service checks
-that head on the chain leading to the base. You can also name an empty pinned
-base by id. A journal entry cannot stand in for a signed head.
+`changed-paths` and `diff` compare the pinned base to the workspace. To start
+earlier, pass a visible service head id from history as `fromHead`. The service
+checks that head on the chain leading to the base. You can also name an empty
+pinned base by id. A journal entry cannot stand in for a signed head.
 
 Each page carries an opaque `version`. It binds the workspace, base, journal
 position, readable revision, caller, access and analyzer. Use a metadata version
@@ -484,6 +485,38 @@ for history, ancestry, changed paths and diffs. The three semantic queries share
 an analyzer-bound version. Their `coverage` describes the readable files. Symbol
 grants expose only permitted declarations and sites, with null coverage and
 caller ids. They cannot read history, changed paths or patches.
+
+For `semantic-diff`, use checkpoint names or numbers in journal order. Omit
+`from` to compare with the workspace base. Later saves do not change the
+comparison. Use its own version for every page.
+
+```ts
+const review = await client.indexed(ws.id, {
+  kind: 'semantic-diff',
+  from: 'before',
+  to: 'candidate',
+});
+```
+
+Each page binds both checkpoint ids, journal positions and revisions to the
+workspace base, analyzer, limits, classifier and current policy version.
+`beforeCoverage` describes the starting point and `coverage` the end. File rows
+keep both content ids. If the inputs exceed 4 MiB or the encoded row exceeds 8
+MiB, `patch` is null and paging continues. Intent rows show transaction steps in
+order, including steps later undone. Symbol rows follow stable ids. A hand
+rename ends one id and starts another.
+
+Call and reference rows explain why each direct site appears. `changed-symbol`
+means its target changed. `changed-edge` includes calls redirected by a
+re-export. For sites inside an edit that the service cannot pair confidently,
+`edited-range` shows both sides without claiming that the target changed.
+
+`verified` describes the structural comparison under that analyzer. `heuristic`
+covers comment-only and formatting classifications, gaps in resolution and
+uncertain impact. `unavailable` means analysis was missing or a file could not
+be analyzed. Held symbols appear as `unverified`. No result proves the complete
+impact or reduces a review requirement. A path or symbol grant cannot read this
+full comparison. Use `diff` for a file within a path grant.
 
 A history row's `verification` says what the service checked. It verifies the
 service signature on a head (`service-signature`) and the content hash and links

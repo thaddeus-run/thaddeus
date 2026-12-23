@@ -32,6 +32,7 @@ export type {
   Declaration,
   Diagnostic,
   FileAnalysis,
+  FileComparison,
   FileStatus,
   Import,
   Locator,
