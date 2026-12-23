@@ -2382,7 +2382,7 @@ test('THA-37 classifies parsed syntax, including significant newlines and commen
 
 test('THA-37 wrapping JSDoc changes a type only when it moves out of a suppression', async () => {
   const variable = '/** @type {Bogus} */\nexport const v = 1';
-  const fn = '/** @returns {{x: string, y: string}} */\nexport function f() {}';
+  const fn = '/** @returns {{x: *, y: string}} */\nexport function f() {}';
   const model = await open({
     'vars.js': '// @ts-expect-error\n' + variable,
     'types.js': fn,
@@ -2392,7 +2392,7 @@ test('THA-37 wrapping JSDoc changes a type only when it moves out of a suppressi
     entry(model, {
       'vars.js':
         '// @ts-expect-error\n' + variable.replace(' @type', '\n * @type'),
-      'types.js': fn.replace(', y', ',\n * y'),
+      'types.js': fn.replace('x: *, y', 'x:\n * *,\n * y'),
     })
   );
   expect(analyzer.classify(before, model.structure, 'vars.js')).toEqual({

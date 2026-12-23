@@ -360,14 +360,14 @@ function tagSyntax(
   const visit = (node: ts.Node): void => {
     if (node.kind === ts.SyntaxKind.JSDocText || ts.isJSDocLinkLike(node))
       return;
-    if (node.kind <= ts.SyntaxKind.LastToken) {
-      const start = node.getStart(source);
+    // A wrapped wildcard can have two star children, the line decoration
+    // and the type itself. Only the final star carries the type.
+    const wildcard = ts.isJSDocAllType(node);
+    if (wildcard || node.kind <= ts.SyntaxKind.LastToken) {
+      const start = wildcard ? node.end - 1 : node.getStart(source);
       const { line } = source.getLineAndCharacterOfPosition(start);
-      // getChildren also returns the decorative star before a wrapped
-      // member. A wildcard type has its own JSDocAllType node.
       if (
         node.kind === ts.SyntaxKind.AsteriskToken &&
-        !ts.isJSDocAllType(node.parent) &&
         source.text.slice(source.getLineStarts()[line], start).trim() === ''
       )
         return;
