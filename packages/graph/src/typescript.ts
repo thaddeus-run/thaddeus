@@ -224,6 +224,9 @@ class ByteOffsets {
 // A declaration as parsing finds it, before the checker groups it.
 interface Draft {
   readonly node: ts.Node;
+  // For a named CommonJS export the binder sees the left side, but the
+  // declaration spans the whole assignment, including its value.
+  readonly extent: ts.Node;
   readonly locator: Locator;
   readonly name: Span;
   readonly whole: Span;
@@ -430,7 +433,7 @@ function syntaxOf({ source, drafts }: Parsed) {
   for (const draft of drafts) {
     // Destructured bindings share their initializer. Variable declarations
     // also inherit the keyword, modifiers and JSDoc on their statement.
-    let node = draft.node;
+    let node = draft.extent;
     while (ts.isBindingElement(node)) node = node.parent.parent;
     const group = declarations.get(node) ?? [];
     group.push(draft);
@@ -1150,6 +1153,7 @@ function declarationsOf(
     drafts.push({
       ...(also === undefined ? {} : { also }),
       node,
+      extent,
       nameNode,
       locator: { path, container, name, kind },
       name: span(at.getStart(source), nameNode === null ? start : at.end),

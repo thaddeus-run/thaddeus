@@ -2380,6 +2380,18 @@ test('THA-37 classifies parsed syntax, including significant newlines and commen
   ).toEqual(cases.map((pair) => pair[2]));
 });
 
+test('THA-37 a named CommonJS export changes with its assigned value', async () => {
+  const path = 'api.js';
+  const source = 'exports.run = function () { return 1; };';
+  const model = await open({ [path]: source });
+  const before = model.structure;
+  await model.apply(entry(model, { [path]: source.replace('1', '2') }));
+  expect(analyzer.classify(before, model.structure, path)).toEqual({
+    classification: 'logical',
+    modified: [expect.any(String)],
+  });
+});
+
 test('THA-37 wrapping JSDoc changes a type only when it moves out of a suppression', async () => {
   const variable = '/** @type {Bogus} */\nexport const v = 1';
   const fn = '/** @returns {{x: *, y: string}} */\nexport function f() {}';
