@@ -434,6 +434,82 @@ future work. `@thaddeus.run/mcp` serves these calls as MCP tools, and
 has the full contract and its limits, and the
 [verification](../../docs/tha-152-verification.md) what was observed.
 
+## Query a repository without a checkout
+
+Use a workspace you own or one shared with your key for `read`. Its base pins a
+repository view and version. Queries include the workspace's saved changes. A
+read-only agent needs only the workspace id and its session.
+
+```ts
+const found = await client.indexed(ws.id, { kind: 'symbols', name: 'run' });
+if (found.answer.kind === 'symbols') {
+  const symbol = found.answer.rows[0]?.id;
+  if (symbol) {
+    const query = { kind: 'callers', symbol } as const;
+    const { version } = found;
+    const first = await client.indexed(ws.id, query, { version, limit: 20 });
+    if (first.next) {
+      const second = await client.indexed(ws.id, query, {
+        version,
+        after: first.next,
+      });
+    }
+  }
+}
+```
+
+The public HTTP handler accepts signed POST requests to
+`/<tenant>/<repo>/workspaces/<id>/queries/<kind>`. The body holds the filters,
+covered grant, and page options. The proof covers the route and body. A host
+with its own transport can call `Workspaces.queryPage` with a read
+authorization.
+
+| Kind                    | Result                                                                                                                                                                     |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `history`               | One row per visible path, oldest first. Filter by exact `path`, `author`, or inclusive `from` and `to` times in milliseconds.                                              |
+| `ancestor`              | Whether `ancestor` precedes or equals `descendant` on this chain. Use ids from history. Omit the descendant for the workspace tip. Hidden and unknown ids both give false. |
+| `changed-paths`         | Visible paths with different content ids, in path order. A missing side has a null id.                                                                                     |
+| `diff`                  | A Git patch for one exact `path`. Binary files have null text. Hidden, missing and unchanged paths return no rows. The two inputs together can hold up to 4 MiB.           |
+| `symbols`               | Declarations filtered by optional exact `name` and `path`.                                                                                                                 |
+| `callers`, `references` | Sites for a stable `symbol` id. Supply the `version` that returned it.                                                                                                     |
+
+Changes and diffs compare the pinned base to the workspace. To start earlier,
+pass a visible service head id from history as `fromHead`. The service checks
+that head on the chain leading to the base. You can also name an empty pinned
+base by id. A journal entry cannot stand in for a signed head.
+
+Each page carries an opaque `version`. It binds the workspace, base, journal
+position, readable revision, caller, access and analyzer. Use a metadata version
+for history, ancestry, changed paths and diffs. The three semantic queries share
+an analyzer-bound version. Their `coverage` describes the readable files. Symbol
+grants expose only permitted declarations and sites, with null coverage and
+caller ids. They cannot read history, changed paths or patches.
+
+A history row's `verification` says what the service checked. It verifies the
+service signature on a head (`service-signature`) and the content hash and links
+of journal entries (`journal-hash`). The `author` is the requesting key as
+recorded by the service. Neither check proves the author signed the record or
+that the service supplied every match. Every page says
+`completeness: 'unproven'`.
+
+Pages hold up to 200 rows and 8 MiB of row data. Pass `next` back as `after`
+with the same query, credential and version. Only visible matches count toward
+the cursor. A null cursor ends this projection. Each call checks access again.
+
+- On HTTP 409 `stale_result` with `details.reason` equal to `behind`, repeat the
+  call. The service advances the index in bounded steps. A comparison inspects
+  up to 20,000 candidate paths per call by default. The server keeps progress
+  for the four most recent comparison bases per projection. Cache eviction or a
+  restart can require more retries.
+- On `changed`, discard the cursor and read a fresh version. Repeat the symbol
+  lookup before asking about its sites. Access loss can instead refuse a read.
+- Pass an `AbortSignal` as `signal` to cancel. The SDK rejects with the abort
+  reason. The service can finish an in-progress read or analysis step before it
+  observes cancellation. No cursor advances on the server.
+- After cancellation, a lost reply or a restart, call the SDK again with the
+  same inputs and a fresh signal. It signs a new request. An unpinned first page
+  can see later saves. The SDK never retries or switches versions itself.
+
 ## Indexed queries and subscriptions
 
 A trusted host can ask `Workspaces.indexed` about the current workspace with a

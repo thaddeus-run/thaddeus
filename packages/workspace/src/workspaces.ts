@@ -19,6 +19,8 @@ import {
   factsKey,
   fileFacts,
   type Migrator,
+  PATCH_TEXT_BYTES,
+  patchFor,
   revisionId,
   revisionKey,
   type StoredContent,
@@ -43,12 +45,17 @@ import {
   type GraphUpdate,
 } from './graph';
 import {
+  checkCancelled,
   HistoryIndex,
   type IndexedAnswer,
   type IndexedQuery,
   type IndexedResult,
   page,
+  type QueryOptions,
+  type QueryPage,
   type QuerySubscription,
+  type QueryWindow,
+  type RepositoryQuery,
   subscription,
   SymbolIndex,
 } from './indexed';
@@ -100,6 +107,7 @@ import {
   parsePropose,
   parseQuery,
   parseRead,
+  parseRepositoryQuery,
   parseShare,
   parseTransaction,
   parseWrite,
@@ -226,7 +234,8 @@ export interface WorkspacesOptions {
   readonly cachedWorkspaces?: number;
   // How many paths one page of `files`, `changes` or `query` looks at
   // before it ends, PAGE_INSPECT when left out. A page for a caller who may
-  // read few of the paths is short and names a next one.
+  // read few of the paths is short and names a next one. Changed-path
+  // queries use the same budget but keep scan progress on the service.
   readonly pageInspect?: number;
   /**
    * The language analyzer `graph` builds symbol graphs with, such as
@@ -258,6 +267,12 @@ interface SubscriptionCursor {
 interface GraphSlot {
   revision?: State['revision'];
   history?: HistoryIndex;
+  comparisons?: {
+    entry: string | null;
+    from: string;
+    paths: Iterator<string, void> | null;
+    rows: PathChange[];
+  }[];
   symbols?: SymbolIndex;
   model: SemanticModel | null;
   // What the last call that did any work did, so a call that finds the
@@ -390,6 +405,21 @@ interface Walked {
   readonly contentId: string;
   readonly changed: boolean;
   readonly index: number | null;
+}
+
+// Merge the ordered trees so a short page doesn't copy and sort both.
+// A path present on just one side is an addition or deletion.
+function* comparisonPaths(
+  before: readonly string[],
+  current: Iterable<string>
+): Generator<string> {
+  let i = 0;
+  for (const path of current) {
+    while (i < before.length && before[i] < path) yield before[i++];
+    if (before[i] === path) i++;
+    yield path;
+  }
+  while (i < before.length) yield before[i++];
 }
 
 // Where the page after one that ended at a path starts, without naming a
@@ -1213,19 +1243,93 @@ export class Workspaces {
   indexed(
     authorization: Authorization,
     id: string,
-    question: IndexedQuery,
+    question: IndexedQuery | RepositoryQuery,
     expect?: string
   ): Promise<IndexedResult> {
     return this.#indexed(authorization, id, { ...question }, expect);
   }
 
+  // The cursor counts only visible matches. It never authorizes a read:
+  // #indexed rechecks the credential, membership and version on every page.
+  async queryPage(
+    authorization: Authorization,
+    id: string,
+    question: RepositoryQuery,
+    input: QueryOptions = {}
+  ): Promise<QueryPage> {
+    const { query, options } = parseRepositoryQuery(question.kind, {
+      ...question,
+      ...input,
+    });
+    const { signal } = input;
+    const { after, version: expect, limit = QUERY_MATCHES } = options;
+    checkCancelled(signal);
+    const binding = (version: string, offset: number) =>
+      digest(
+        'thaddeus.query.cursor.v1',
+        JSON.stringify([authorization.credential, version, query, offset])
+      );
+    if (
+      after !== undefined &&
+      (expect === undefined || after.binding !== binding(expect, after.offset))
+    )
+      throw stale();
+    const offset = after?.offset ?? 0;
+    const { version, coverage, answer } = await this.#indexed(
+      authorization,
+      id,
+      query,
+      expect,
+      undefined,
+      { offset, limit, signal }
+    ).catch((error: unknown) => {
+      // The full model and journal can fail on a file this reader cannot see.
+      if (
+        (error instanceof WorkspaceError && error.code === 'invalid_record') ||
+        (error instanceof AuthorityError && error.code === 'decrypt_failed')
+      )
+        throw new WorkspaceError(
+          'invalid_record',
+          'a repository record could not be verified'
+        );
+      throw error;
+    });
+    if (answer.kind === 'files')
+      throw new WorkspaceError('malformed', 'unknown query');
+    const end = offset + answer.rows.length;
+    return {
+      version: version.id,
+      analyzer: version.analyzer,
+      coverage,
+      completeness: 'unproven',
+      answer:
+        answer.kind === 'history'
+          ? {
+              ...answer,
+              rows: answer.rows.map((row) => ({
+                ...row,
+                verification:
+                  row.kind === 'head'
+                    ? ('service-signature' as const)
+                    : ('journal-hash' as const),
+              })),
+            }
+          : answer,
+      next: answer.truncated
+        ? { offset: end, binding: binding(version.id, end) }
+        : null,
+    };
+  }
+
   async #indexed(
     authorization: Authorization,
     id: string,
-    query: IndexedQuery,
+    query: IndexedQuery | RepositoryQuery,
     expect?: string,
-    cursor?: SubscriptionCursor
+    cursor?: SubscriptionCursor,
+    window?: QueryWindow
   ): Promise<IndexedResult> {
+    const signal = window?.signal;
     const replay = cursor?.replay;
     if (cursor !== undefined) cursor.replay = undefined;
     const at = await this.#enter(authorization, 'read', 'symbols');
@@ -1283,6 +1387,7 @@ export class Workspaces {
         if (cursor !== undefined) cursor.replay = { key, state, slot };
         return stale('behind');
       };
+      checkCancelled(signal);
       // Limit the workspace fold too. A cold read need not traverse the
       // whole journal before it can start advancing the selected index.
       await this.#sync(state, true, state.seq + this.#graphEntries);
@@ -1301,10 +1406,56 @@ export class Workspaces {
         throw journalChanged(
           'the indexed journal no longer matches the workspace'
         );
+      checkCancelled(signal);
       let answer: IndexedAnswer;
       let coverage: IndexedResult['coverage'] = null;
       let analyzer: IndexedResult['version']['analyzer'] = null;
+      const checkedVersion = () => {
+        if (state.seq !== seq) throw stale();
+        // Each projection retains its own revision. File listings don't
+        // occupy an index slot, so use the workspace's last listing for those.
+        const memo = query.kind === 'files' ? state : slot;
+        if (memo.revision?.key !== key || memo.revision.entry !== head) {
+          const revision =
+            seq === 0 && (!scoped || access.symbols !== undefined)
+              ? state.meta.base.revision
+              : revisionId(
+                  [...this.#walk(state, base, {})].filter(
+                    (f) => access.symbols !== undefined || access.allows(f.path)
+                  )
+                );
+          memo.revision = { key, entry: head, id: revision };
+        }
+        const position = {
+          workspace: id,
+          base: state.meta.base.head,
+          seq,
+          entry: head,
+          revision: memo.revision.id,
+          access: visibility,
+          analyzer,
+        };
+        const version = {
+          ...position,
+          id: digest('thaddeus.query.version.v1', JSON.stringify(position)),
+        };
+        if (expect !== undefined && expect !== version.id) throw stale();
+        return version;
+      };
       const work = { records: 0, indexedFiles: 0, parsed: 0, resolved: 0 };
+      const history = async () => {
+        const index = (slot.history ??= new HistoryIndex());
+        const records = await this.#advanceHistory(
+          state,
+          index,
+          access,
+          !scoped,
+          signal
+        );
+        if (records === null) throw behind();
+        work.records = records;
+        return index;
+      };
       switch (query.kind) {
         case 'files': {
           const files = this.#walk(state, base, { prefix: query.prefix });
@@ -1317,12 +1468,50 @@ export class Workspaces {
           break;
         }
         case 'history':
-        case 'ancestor': {
-          const history = (slot.history ??= new HistoryIndex());
-          const records = await this.#advanceHistory(state, history, access);
-          if (records === null) throw behind();
-          work.records = records;
-          answer = history.answer(query);
+        case 'ancestor':
+          answer = (await history()).answer(query, window);
+          break;
+        case 'changed-paths':
+        case 'diff': {
+          // A partial fold can still reach the requested version. Once current,
+          // refuse stale reads before opening either side of the comparison.
+          if ((await this.#journalRead(nextKey)) !== undefined) throw behind();
+          if (expect !== undefined) checkedVersion();
+          const from =
+            query.fromHead === undefined
+              ? state.meta.base.revision
+              : (await history()).revision(query.fromHead);
+          const before = await this.#base(state.meta, from);
+          if (state.seq !== seq) throw stale();
+          if (query.kind === 'changed-paths') {
+            answer = {
+              kind: query.kind,
+              ...this.#differences(
+                slot,
+                state,
+                base,
+                before,
+                from,
+                access,
+                window
+              ),
+            };
+          } else {
+            const { path } = query;
+            const left = before.ids.get(path) ?? null;
+            const right = this.#current(state, base, path);
+            const patches = [];
+            if (access.allows(path) && left !== right) {
+              patches.push(
+                await this.#diff(
+                  authorization,
+                  { path, before: left, after: right },
+                  signal
+                )
+              );
+            }
+            answer = { kind: query.kind, ...page(patches, window) };
+          }
           break;
         }
         case 'symbols':
@@ -1349,7 +1538,8 @@ export class Workspaces {
             adapter,
             access,
             slot,
-            scoped && access.symbols === undefined ? 'scoped' : 'whole'
+            scoped && access.symbols === undefined ? 'scoped' : 'whole',
+            signal
           );
           const model = slot.model;
           if (model === null || slot.stopped !== null) {
@@ -1378,11 +1568,12 @@ export class Workspaces {
             work.indexedFiles = indexedFiles;
             coverage = symbols.coverage(model);
           }
-          answer = symbols.answer(model, query, access.symbols);
+          answer = symbols.answer(model, query, access.symbols, window);
           analyzer = model.analyzer;
           break;
         }
       }
+      checkCancelled(signal);
       // Analysis and replay may have waited on storage or another reader.
       // Never publish the old projection after access or the head moved.
       const next = await this.#journalRead(nextKey);
@@ -1398,37 +1589,94 @@ export class Workspaces {
       )
         throw stale();
       if (next !== undefined) throw behind();
-      // Each projection retains its own revision. File listings don't
-      // occupy an index slot, so use the workspace's last listing for those.
-      const memo = query.kind === 'files' ? state : slot;
-      if (memo.revision?.key !== key || memo.revision.entry !== head) {
-        const revision =
-          seq === 0 && (!scoped || access.symbols !== undefined)
-            ? state.meta.base.revision
-            : revisionId(
-                [...this.#walk(state, base, {})].filter(
-                  (f) => access.symbols !== undefined || access.allows(f.path)
-                )
-              );
-        memo.revision = { key, entry: head, id: revision };
-      }
-      const position = {
-        workspace: id,
-        base: state.meta.base.head,
-        seq,
-        entry: state.head,
-        revision: memo.revision.id,
-        access: visibility,
-        analyzer,
-      };
-      const version = {
-        ...position,
-        id: digest('thaddeus.query.version.v1', JSON.stringify(position)),
-      };
-      if (expect !== undefined && expect !== version.id) throw stale();
+      const version = checkedVersion();
+      checkCancelled(signal);
       // The host may keep or mutate the result. Never hand it cached rows.
       return structuredClone({ version, answer, coverage, work });
     });
+  }
+
+  // Keep the scan position private and cache only visible differences. One
+  // extra match tells us a next page exists without counting hidden paths.
+  #differences(
+    slot: GraphSlot,
+    state: State,
+    base: BaseTree,
+    before: BaseTree,
+    from: string,
+    access: Access,
+    window?: QueryWindow
+  ) {
+    const scans = slot.comparisons?.filter((s) => s.entry === state.head) ?? [];
+    let scan = scans.find((s) => s.from === from);
+    if (scan === undefined) {
+      const own = this.#changedPaths(state);
+      const paths =
+        from === state.meta.base.revision
+          ? own.values()
+          : comparisonPaths(before.paths, comparisonPaths(base.paths, own));
+      scan = { entry: state.head, from, paths, rows: [] };
+    }
+    // Retain the four most recent bases per projection so interleaved
+    // retries can advance independently without pinning every old tree.
+    slot.comparisons = [scan, ...scans.filter((s) => s !== scan)].slice(0, 4);
+    const offset = window?.offset ?? 0;
+    const end = offset + (window?.limit ?? QUERY_MATCHES);
+    let inspected = 0;
+    while (scan.paths !== null && scan.rows.length <= end) {
+      if (inspected++ >= this.#inspect) throw stale('behind');
+      const next = scan.paths.next();
+      if (next.done === true) {
+        scan.paths = null;
+        break;
+      }
+      const path = next.value;
+      if (!access.allows(path)) continue;
+      const left = before.ids.get(path) ?? null;
+      const right = this.#current(state, base, path);
+      if (left !== right) scan.rows.push({ path, before: left, after: right });
+    }
+    return page(
+      scan.rows.slice(offset, end + 1),
+      window === undefined ? undefined : { ...window, offset: 0 }
+    );
+  }
+
+  // Open just the requested pair, within the migration patcher's text budget.
+  async #diff(
+    authorization: Authorization,
+    change: PathChange,
+    signal?: AbortSignal
+  ) {
+    const { tenant, repo } = authorization;
+    const { path } = change;
+    let remaining = PATCH_TEXT_BYTES;
+    const open = async (contentId: string | null) => {
+      if (contentId === null) return null;
+      checkCancelled(signal);
+      const facts = await this.#read<StoredFacts>(
+        factsKey(tenant, repo, { path, contentId })
+      );
+      if (facts !== undefined && facts.size > remaining)
+        throw new WorkspaceError(
+          'too_large',
+          'the diff exceeds the input byte limit'
+        );
+      const bytes = await this.#openFile(
+        authorization,
+        tenant,
+        repo,
+        path,
+        contentId,
+        remaining
+      );
+      remaining -= bytes.length;
+      return bytes;
+    };
+    const left = await open(change.before);
+    const right = await open(change.after);
+    checkCancelled(signal);
+    return patchFor(path, left, right);
   }
 
   // Verify each link through the selected base and then along its journal.
@@ -1436,12 +1684,15 @@ export class Workspaces {
   async #advanceHistory(
     state: State,
     index: HistoryIndex,
-    access: Access
+    access: Access,
+    whole: boolean,
+    signal?: AbortSignal
   ): Promise<number | null> {
     const { tenant, repo, base } = state.meta;
     const target = state.seq;
     let count = 0;
     while (index.heads <= base.version) {
+      checkCancelled(signal);
       if (count++ >= this.#graphEntries) return null;
       const head = await this.#authority.headAt(
         tenant,
@@ -1460,16 +1711,18 @@ export class Workspaces {
           'the view history does not lead to the workspace base'
         );
       }
-      index.append(head, access.allows);
+      // Readers know their own pinned base even when it has no paths.
+      index.append(head, access.allows, whole || head.id === base.head);
     }
     while (index.seq < target) {
+      checkCancelled(signal);
       if (count++ >= this.#graphEntries) return null;
       const entry = await this.#journalRecord(state, index.seq + 1);
       if (entry.previous !== index.entry)
         throw journalChanged(
           'the indexed journal no longer matches the workspace'
         );
-      index.append(entry, access.allows);
+      index.append(entry, access.allows, whole);
     }
     if (index.seq !== state.seq) throw stale();
     if (index.entry !== state.head)
@@ -1799,7 +2052,8 @@ export class Workspaces {
     analyzer: Analyzer,
     access: Access,
     slot: GraphSlot,
-    projection: 'graph' | 'whole' | 'scoped'
+    projection: 'graph' | 'whole' | 'scoped',
+    signal?: AbortSignal
   ): Promise<{ update: GraphUpdate; steps: TransactionRecord['steps'] }> {
     const scoped = projection === 'scoped';
     const started = performance.now();
@@ -1824,6 +2078,7 @@ export class Workspaces {
     // were recorded is refused by the size its content record states,
     // before it is decrypted. The model reports either as too large.
     const load = async (file: string, contentId: string, max: number) => {
+      checkCancelled(signal);
       // A file the workspace held earlier may lie outside the caller's
       // reach even when every file it holds now does not. The refusal
       // names no path, since the caller may not know it.
@@ -1944,6 +2199,7 @@ export class Workspaces {
         model.at.seq < target &&
         update.entries < this.#graphEntries
       ) {
+        checkCancelled(signal);
         const seq = model.at.seq + 1;
         const entry = await this.#graphEntry(
           state,
@@ -2090,6 +2346,8 @@ export class Workspaces {
         typeof entry === 'object' &&
         entry.v === 1 &&
         entry.seq === seq &&
+        (entry.kind === 'write' || entry.kind === 'patch') &&
+        !('requestedBy' in entry) &&
         (entry.previous === null || typeof entry.previous === 'string')
       ) {
         const { id: entryHash, ...body } = entry;
@@ -3963,15 +4221,15 @@ export class Workspaces {
   // workspace on it. The record holds every path of the repository, so the
   // first call for a revision costs what the repository's size costs, and
   // every later one a map lookup.
-  #base(meta: WorkspaceMeta): Promise<BaseTree> {
-    const key = revisionKey(meta.tenant, meta.repo, meta.base.revision);
+  #base(meta: WorkspaceMeta, revision = meta.base.revision): Promise<BaseTree> {
+    const key = revisionKey(meta.tenant, meta.repo, revision);
     const cached = this.#bases.get(key);
     if (cached !== undefined) {
       this.#bases.delete(key);
       this.#bases.set(key, cached);
       return cached;
     }
-    const loading = this.#loadBase(key, meta.base.revision);
+    const loading = this.#loadBase(key, revision);
     this.#bases.set(key, loading);
     loading.catch(() => {
       if (this.#bases.get(key) === loading) this.#bases.delete(key);

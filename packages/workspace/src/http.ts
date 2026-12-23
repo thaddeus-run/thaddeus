@@ -14,8 +14,10 @@ import {
 } from './errors';
 import { CALL_BYTES } from './limits';
 import {
+  actionFor,
   decodeProof,
   OPS,
+  parseRepositoryQuery,
   PROOF_HEADER,
   requestDigest,
   TOKEN_HEADER,
@@ -33,6 +35,7 @@ import { WORKSPACE_ID } from './records';
 //   /<tenant>/<repo>/workspaces/<id>/<call>  get, files, changes, read,
 //                                            write, patch, query, members,
 //                                            share
+//   /<tenant>/<repo>/workspaces/<id>/queries/<kind>  repository query page
 //
 // A workspace call carries the credential token and a proof in two headers.
 // The proof signs the action `actionFor` works out from the call and its
@@ -178,9 +181,10 @@ export function createWorkspaceHandler(
     }
     const repo = segment(parts[1]);
     if (repo === undefined || parts[2] !== 'workspaces') return notFound();
-    const named = parts.length === 5;
+    const indexed = parts.length === 6 && parts[4] === 'queries';
+    const named = parts.length === 5 || indexed;
     const workspace = named ? parts[3] : undefined;
-    const op = named ? parts[4] : parts[3];
+    const op = indexed ? 'query' : named ? parts[4] : parts[3];
     if (
       (parts.length !== 4 && !named) ||
       !isOp(op) ||
@@ -195,16 +199,35 @@ export function createWorkspaceHandler(
     }
     const body = await boundedBody(request);
     const path = url.pathname + url.search;
+    const digest = await requestDigest(request.method, path, body);
+    const input = decodeBody(body);
+    if (indexed && workspace !== undefined) {
+      const page = parseRepositoryQuery(parts[5], input);
+      const read = await options.authority.authorize(
+        token,
+        actionFor('query', { tenant, repo }, page.covered, digest),
+        decodeProof(proof)
+      );
+      const result = await options.workspaces.queryPage(
+        read,
+        workspace,
+        page.query,
+        { ...page.options, signal: request.signal }
+      );
+      const response = recordResponse(result);
+      response.headers.set('cache-control', 'private, no-store');
+      return response;
+    }
     return recordResponse(
       await callWorkspace(options, {
         op,
         tenant,
         repo,
         ...(workspace === undefined ? {} : { workspace }),
-        input: decodeBody(body),
+        input,
         token,
         proof: decodeProof(proof),
-        digest: await requestDigest(request.method, path, body),
+        digest,
         ...(op === 'patch'
           ? {
               readDigest: await requestDigest(

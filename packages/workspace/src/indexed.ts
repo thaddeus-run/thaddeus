@@ -9,12 +9,18 @@ import {
   type SemanticReference,
   type Span,
 } from '@thaddeus.run/graph';
+import type { FilePatch } from '@thaddeus.run/migrate';
 
 import { WorkspaceError } from './errors';
 import type { GraphPosition } from './graph';
-import { QUERY_MATCHES } from './limits';
+import { CALL_BYTES, QUERY_MATCHES } from './limits';
 import type { FileEntry } from './protocol';
-import { byCodeUnit, digest, type JournalEntry } from './records';
+import {
+  byCodeUnit,
+  digest,
+  type JournalEntry,
+  type PathChange,
+} from './records';
 import { denied, resolvedSymbols, type SymbolAccess } from './symbol-access';
 
 export type HistoryQuery =
@@ -36,10 +42,39 @@ export type SymbolQuery =
   | { readonly kind: 'symbols'; readonly name?: string; readonly path?: string }
   | { readonly kind: 'references' | 'callers'; readonly symbol: string };
 
+export type RepositoryQuery =
+  | HistoryQuery
+  | SymbolQuery
+  | { readonly kind: 'changed-paths'; readonly fromHead?: string }
+  | {
+      readonly kind: 'diff';
+      readonly path: string;
+      readonly fromHead?: string;
+    };
+
 export type IndexedQuery =
   | { readonly kind: 'files'; readonly prefix?: string }
   | HistoryQuery
   | SymbolQuery;
+
+export interface QueryOptions {
+  readonly limit?: number;
+  readonly version?: string;
+  readonly after?: { readonly offset: number; readonly binding: string };
+  readonly signal?: AbortSignal;
+}
+
+export interface QueryWindow {
+  readonly limit: number;
+  readonly offset: number;
+  readonly signal?: AbortSignal;
+}
+
+// Stop between storage reads. An interrupted read leaves no acknowledged cursor.
+export function checkCancelled(signal?: AbortSignal): void {
+  if (signal?.aborted === true)
+    throw new WorkspaceError('cancelled', 'query cancelled');
+}
 
 /** A path the service recorded a key changing or advancing, never a signature. */
 export interface HistoryRow {
@@ -66,6 +101,8 @@ interface Page<T> {
 export type IndexedAnswer =
   | ({ readonly kind: 'files' } & Page<FileEntry>)
   | ({ readonly kind: 'history' } & Page<HistoryRow>)
+  | ({ readonly kind: 'changed-paths' } & Page<PathChange>)
+  | ({ readonly kind: 'diff' } & Page<FilePatch>)
   | ({ readonly kind: 'ancestor' } & Page<boolean>)
   | ({ readonly kind: 'symbols' } & Page<SymbolRow>)
   | ({ readonly kind: 'callers' } & Page<
@@ -111,6 +148,22 @@ export interface IndexedResult {
   };
 }
 
+/** The public projection omits journal positions, cache work and full-tree digests. */
+export interface QueryPage {
+  readonly version: string;
+  readonly analyzer: AnalyzerVersion | null;
+  readonly coverage: QueryCoverage | null;
+  readonly completeness: 'unproven';
+  readonly answer:
+    | Exclude<IndexedAnswer, { kind: 'files' | 'history' }>
+    | ({ readonly kind: 'history' } & Page<
+        HistoryRow & {
+          readonly verification: 'service-signature' | 'journal-hash';
+        }
+      >);
+  readonly next: NonNullable<QueryOptions['after']> | null;
+}
+
 export interface QuerySubscription {
   /** The latest snapshot, with a null answer if the visible result is unchanged. */
   poll(): Promise<
@@ -149,11 +202,31 @@ export function subscription(
   };
 }
 
+const encoder = new TextEncoder();
+
 // A result is bounded even when a single symbol has thousands of calls.
-export function page<T>(items: Iterable<T>): Page<T> {
+export function page<T>(items: Iterable<T>, window?: QueryWindow): Page<T> {
   const rows: T[] = [];
+  let skip = window?.offset ?? 0;
+  let bytes = 0;
   for (const item of items) {
-    if (rows.length === QUERY_MATCHES) return { rows, truncated: true };
+    if (skip > 0) {
+      skip--;
+      continue;
+    }
+    if (rows.length === (window?.limit ?? QUERY_MATCHES))
+      return { rows, truncated: true };
+    if (window !== undefined) {
+      bytes += encoder.encode(JSON.stringify(item)).length;
+      if (bytes > CALL_BYTES) {
+        if (rows.length === 0)
+          throw new WorkspaceError(
+            'too_large',
+            'one query row exceeds the byte limit'
+          );
+        return { rows, truncated: true };
+      }
+    }
     rows.push(item);
   }
   return { rows, truncated: false };
@@ -191,6 +264,7 @@ export class HistoryIndex {
   readonly #paths = new Map<string, HistoryRow[]>();
   readonly #authors = new Map<string, HistoryRow[]>();
   readonly #positions = new Map<string, number>();
+  readonly #revisions = new Map<string, string>();
   heads = 0;
   head: string | null = null;
   seq = 0;
@@ -198,14 +272,15 @@ export class HistoryIndex {
 
   append(
     record: ServiceHeadRecord | JournalEntry,
-    allows: (path: string) => boolean
+    allows: (path: string) => boolean,
+    includePathless: boolean
   ): void {
     const { id, at } = record;
     const shared = 'requestedBy' in record;
     const author = shared ? record.requestedBy.subject : record.actor.subject;
     const kind = shared ? 'head' : record.kind;
     const paths = shared ? record.paths : record.changes.map((c) => c.path);
-    let visible = paths.length === 0;
+    let visible = includePathless && paths.length === 0;
     for (const path of paths) {
       if (!allows(path)) continue;
       visible = true;
@@ -216,6 +291,7 @@ export class HistoryIndex {
     }
     if (visible) this.#positions.set(id, this.heads + this.seq);
     if (shared) {
+      if (visible) this.#revisions.set(id, record.revision);
       this.heads++;
       this.head = id;
     } else {
@@ -224,7 +300,15 @@ export class HistoryIndex {
     }
   }
 
-  answer(query: HistoryQuery): IndexedAnswer {
+  // Only a visible signed head on this chain can be a comparison base.
+  revision(head: string): string {
+    const revision = this.#revisions.get(head);
+    if (revision === undefined)
+      throw new WorkspaceError('unknown_base', 'no such visible head');
+    return revision;
+  }
+
+  answer(query: HistoryQuery, window?: QueryWindow): IndexedAnswer {
     if (query.kind === 'ancestor') {
       const from = this.#positions.get(query.ancestor);
       const to =
@@ -266,7 +350,7 @@ export class HistoryIndex {
         if (author === undefined || row.author === author) yield row;
       }
     }
-    return { kind: query.kind, ...page(matches()) };
+    return { kind: query.kind, ...page(matches(), window) };
   }
 }
 
@@ -361,7 +445,8 @@ export class SymbolIndex {
   answer(
     model: SemanticModel,
     query: SymbolQuery,
-    grant?: SymbolAccess
+    grant?: SymbolAccess,
+    window?: QueryWindow
   ): IndexedAnswer {
     const access =
       grant === undefined ? undefined : resolvedSymbols(model, grant);
@@ -370,7 +455,10 @@ export class SymbolIndex {
         denied();
     }
     if (query.kind === 'symbols') {
-      return { kind: query.kind, ...page(this.#symbols(model, query, access)) };
+      return {
+        kind: query.kind,
+        ...page(this.#symbols(model, query, access), window),
+      };
     }
     const keys =
       model.identity.symbols.get(query.symbol)?.locators.map(locatorKey) ?? [];
@@ -386,7 +474,8 @@ export class SymbolIndex {
             }),
             access,
             query.symbol
-          )
+          ),
+          window
         ),
       };
     }
@@ -403,7 +492,8 @@ export class SymbolIndex {
           }),
           access,
           query.symbol
-        )
+        ),
+        window
       ),
     };
   }
