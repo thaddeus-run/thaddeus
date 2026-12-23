@@ -1369,13 +1369,16 @@ export class Workspaces {
             );
           }
           const symbols = (slot.symbols ??= new SymbolIndex());
-          work.records = step.entries;
-          work.parsed = step.parsed;
-          work.resolved = step.resolved;
-          work.indexedFiles = symbols.refresh(model);
+          const indexedFiles = symbols.refresh(model);
+          // Full-model counts include files outside the symbol grant.
+          if (access.symbols === undefined) {
+            work.records = step.entries;
+            work.parsed = step.parsed;
+            work.resolved = step.resolved;
+            work.indexedFiles = indexedFiles;
+            coverage = symbols.coverage(model);
+          }
           answer = symbols.answer(model, query, access.symbols);
-          coverage =
-            access.symbols !== undefined ? null : symbols.coverage(model);
           analyzer = model.analyzer;
           break;
         }

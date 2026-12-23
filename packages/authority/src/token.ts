@@ -51,6 +51,17 @@ const CREDENTIAL_DOMAIN = 'thaddeus.authority.credential.v1';
 const TICKET_PREFIX = 'tht1';
 const TICKET_DOMAIN = 'thaddeus.authority.ticket.v1';
 
+// A ticket base64-encodes an already encoded credential alongside the
+// selected paths and ids. Enforce the same bound on issuance and decoding.
+function checkSize(prefix: string, token: string): void {
+  const limit = prefix === TICKET_PREFIX ? 128 * 1024 : 64 * 1024;
+  if (token.length > limit)
+    throw new AuthorityError(
+      'malformed',
+      `the ${prefix} token exceeds ${limit} bytes`
+    );
+}
+
 /**
  * Encodes `payload` as `<prefix>.<base64url JSON>.<base64url signature>`. The
  * signature covers the exact payload text, so verifying never depends on
@@ -66,7 +77,9 @@ async function sealToken(
   const sig = await signer.sign(
     serviceSigningBytes(utf8(`${domain}\n${body}`))
   );
-  return `${prefix}.${body}.${base64url(sig)}`;
+  const token = `${prefix}.${body}.${base64url(sig)}`;
+  checkSize(prefix, token);
+  return token;
 }
 
 /** Checks a token's form and the service signature, then returns its JSON. */
@@ -76,9 +89,10 @@ function openToken(
   token: unknown,
   issuer: string
 ): Record<string, unknown> {
-  if (typeof token !== 'string' || token.length > 64 * 1024) {
+  if (typeof token !== 'string') {
     throw new AuthorityError('malformed', 'a token must be a string');
   }
+  checkSize(prefix, token);
   const parts = token.split('.');
   if (parts.length !== 3 || parts[0] !== prefix) {
     throw new AuthorityError('malformed', `expected a ${prefix} token`);

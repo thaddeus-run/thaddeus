@@ -222,7 +222,8 @@ for members whose locators change. For a symbol grant the service checks the
 entire journal through the selected checkpoint before proposing, approving or
 landing it. Journal entries that predate the identity checks require file
 grants. `client.approve(workspace, name)` requires `review` and returns signed
-evidence. Pass its id in `evidence` to `land`, which requires `integrate`.
+evidence for that proposal only. Pass its id in `evidence` to `land`, which
+requires `integrate`.
 
 ### Transaction records
 
@@ -479,8 +480,9 @@ version binds the workspace, base head, journal position, readable tree
 revision, access and analyzer. With full access the revision matches a
 checkpoint at that position. For path grants, the service filters paths before
 analysis. For symbol grants, it resolves on the full tree and filters rows
-before pagination. Metadata queries have null analyzer and coverage, so use
-their version ids with other metadata queries.
+before pagination. Symbol grants return zero work counts and null coverage
+because the full model includes private files. Metadata queries have null
+analyzer and coverage, so use their version ids with other metadata queries.
 
 Each poll rechecks access. For `references` and `callers`, pass the version id
 from the symbol lookup as the fourth argument to `subscribe`. The first poll

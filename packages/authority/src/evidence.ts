@@ -46,11 +46,16 @@ export type EvidenceRecord = UnsignedEvidence & {
   readonly signature: string;
 };
 
-// Format 2 binds a symbol review to the proposal whose journal was checked.
+// Format 2 binds a workspace review to one proposal. A file reviewer
+// signs null for the symbol restriction.
 // Format 1 retains the original signed bytes for approvals and checks.
 export type EvidenceVersion =
   | { readonly v: 1; readonly symbols?: never; readonly proposal?: never }
-  | { readonly v: 2; readonly symbols: SymbolScope; readonly proposal: string };
+  | {
+      readonly v: 2;
+      readonly symbols: SymbolScope | null;
+      readonly proposal: string;
+    };
 
 export type UnsignedEvidence = EvidenceVersion & {
   readonly kind: 'approval' | 'check';

@@ -109,9 +109,9 @@ Use the
 [workspace service](../workspace/README.md#restrict-an-agent-to-selected-symbols)
 to resolve the ids and check the journal. Share the same backend instance
 between the service, authority and custody. Only that trusted service may open
-the analyzer's file inputs for a symbol action. A format 2 approval signs the
-symbol restriction and proposal id as well as the candidate and policy version.
-An ordinary file grant keeps its original encoding.
+the analyzer's file inputs for a symbol action. Workspace approvals use format 2
+and sign the proposal id, candidate, policy version and symbol restriction
+(`null` for a file reviewer). Direct candidate approvals keep format 1.
 
 A landing names its base and an attempt, cites evidence by id, and the view's
 rule decides what it needs:

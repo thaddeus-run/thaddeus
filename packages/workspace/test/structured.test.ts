@@ -666,6 +666,12 @@ test('THA-115: symbol grants follow declared edits, never sibling declarations, 
   const found = await reopened.workspaces.indexed(worker, id, {
     kind: 'symbols',
   });
+  expect(found.work).toEqual({
+    records: 0,
+    indexedFiles: 0,
+    parsed: 0,
+    resolved: 0,
+  });
   expect(found.answer.rows).toMatchObject([
     { id: first.id, locator: { name: 'renamed' } },
   ]);
@@ -692,15 +698,25 @@ test('THA-115: symbol grants follow declared edits, never sibling declarations, 
     ...target,
     principal,
     subject: key.did,
-    grants: editor(),
+    grants: [{ repo, scopes, paths }],
   });
   const writer = new WorkspaceClient({ ...target, key, ...ownerSession });
+  // Identical content under a different proposal needs its own review.
+  const fileApproval = await writer.approve(id, 'ready');
+  await writer.checkpoint(id, 'copy');
+  await writer.propose(id, 'copy');
+  await refused(
+    agent.land(id, 'copy', { evidence: [fileApproval.id] }),
+    'stale_evidence'
+  );
   await writer.write(id, [put('unsafe.ts', 'export const hidden = 1;')]);
   await writer.checkpoint(id, 'unsafe');
   await writer.propose(id, 'unsafe');
   await refused(agent.approve(id, 'unsafe'), 'scope_denied');
   await refused(agent.land(id, 'unsafe'), 'scope_denied');
-  const landed = await agent.land(id, 'ready', { evidence: [approval.id] });
+  const landed = await agent.land(id, 'ready', {
+    evidence: [approval.id, fileApproval.id],
+  });
   expect((await reopened.authority.head(tenant, repo, 'main'))?.id).toBe(
     landed.head
   );

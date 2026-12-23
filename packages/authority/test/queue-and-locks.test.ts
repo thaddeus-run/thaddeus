@@ -390,15 +390,18 @@ test('THA-115: symbol restrictions survive delegation, dispatch and worker redem
   const symbols = {
     family: 'typescript',
     version: 'v1',
-    ids: ['a'.repeat(64)],
+    ids: Array.from({ length: 200 }, (_, i) =>
+      i.toString(16).padStart(64, '0')
+    ),
+  };
+  // A ticket nests the credential and a second copy of the selected ids.
+  const readGrant = {
+    ...grant(['read'], ['src/**'], 'app', ['src/secret.ts']),
+    symbols,
   };
   const grants = [
-    {
-      ...grant(['read', 'edit', 'review', 'integrate'], ['src/**'], 'app', [
-        'src/secret.ts',
-      ]),
-      symbols,
-    },
+    readGrant,
+    { ...readGrant, scopes: ['edit', 'review', 'integrate'] as const },
   ];
   const memberPolicy = policy([admin], [member(worker, 'worker', grants)]);
   await w.authority.createTenant(TENANT, memberPolicy);
@@ -453,6 +456,11 @@ test('THA-115: symbol restrictions survive delegation, dispatch and worker redem
       use(w, worker, token, { ...action, symbols: { ...symbols, ids: [] } }),
     'malformed'
   );
+  const oversized = await use(w, worker, token, {
+    ...action,
+    paths: Array.from({ length: 20 }, (_, i) => `src/${i}/${'x'.repeat(4000)}`),
+  });
+  await refused(w.authority.queue(oversized), 'malformed');
   const ticket = await w.authority.queue(read);
   const other = await another(w);
   const redeemed = await other.authority.redeem(ticket);

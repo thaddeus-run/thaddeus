@@ -2323,9 +2323,9 @@ export class Authority {
       );
     }
     let version: EvidenceVersion = { v: 1 };
-    if (action.symbols !== undefined) {
+    if (proposal !== undefined || action.symbols !== undefined) {
       assertAttempt(proposal);
-      version = { v: 2, symbols: action.symbols, proposal };
+      version = { v: 2, symbols: action.symbols ?? null, proposal };
     }
     const c = canonicalCandidate(candidate);
     const { tenant } = claims;
