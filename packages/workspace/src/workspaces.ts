@@ -2,6 +2,7 @@ import {
   type Authority,
   AuthorityError,
   type Authorization,
+  type EvidenceRecord,
   type KeyCustody,
   patternCovers,
   type ServiceHeadRecord,
@@ -145,6 +146,15 @@ import {
   type WorkspaceMeta,
 } from './records';
 import {
+  checkAnalyzer,
+  checkRecord,
+  checkSteps,
+  denied,
+  resolvedSymbols,
+  symbolAccess,
+  type SymbolAccess,
+} from './symbol-access';
+import {
   declarations,
   prepare,
   type Prepared,
@@ -155,12 +165,22 @@ import {
 
 // Birth records can refer to historical paths outside today's grants.
 // Return the edits and intent, keeping restoration metadata in the journal.
-function receipt({
-  ended: _ended,
-  restored: _restored,
-  ...record
-}: TransactionRecord): TransactionRecord {
-  return record;
+function receipt(
+  {
+    effects: _effects,
+    ended: _ended,
+    restored: _restored,
+    ...record
+  }: TransactionRecord,
+  restricted: boolean
+): TransactionRecord {
+  if (!restricted) return record;
+  return {
+    ...record,
+    steps: record.steps.map((step) =>
+      step.kind === 'rename-symbol' ? { ...step, mentions: [] } : step
+    ),
+  };
 }
 
 export interface WorkspacesOptions {
@@ -358,6 +378,7 @@ interface BaseTree {
 interface Access {
   readonly owner: boolean;
   readonly member: WorkspaceMember | null;
+  readonly symbols: SymbolAccess | undefined;
   allows(path: string): boolean;
 }
 
@@ -564,7 +585,7 @@ export class Workspaces {
     options: StoringOptions = {}
   ): Promise<WorkspaceStatus> {
     const request = parseCreate(input);
-    const at = await this.#enter(authorization, 'edit');
+    const at = await this.#enter(authorization, 'edit', 'symbols');
     const { tenant, repo } = at;
     const view = request.base?.view ?? 'main';
     const wanted = request.base?.version;
@@ -1207,7 +1228,7 @@ export class Workspaces {
   ): Promise<IndexedResult> {
     const replay = cursor?.replay;
     if (cursor !== undefined) cursor.replay = undefined;
-    const at = await this.#enter(authorization, 'read');
+    const at = await this.#enter(authorization, 'read', 'symbols');
     const opened = await this.#open(at, id);
     const state =
       replay?.state.meta.generation === at.generation &&
@@ -1217,6 +1238,13 @@ export class Workspaces {
     await this.#syncMembers(state);
     const access = this.#access(authorization, state);
     const member = access.member;
+    if (
+      access.symbols !== undefined &&
+      query.kind !== 'symbols' &&
+      query.kind !== 'references' &&
+      query.kind !== 'callers'
+    )
+      denied();
     const scoped =
       !authorization.whole ||
       (member !== null &&
@@ -1230,6 +1258,7 @@ export class Workspaces {
             authorization.except,
             member?.paths,
             member?.except,
+            authorization.symbols,
           ])
         : '');
     // A different set of readable declarations can give a merged symbol
@@ -1320,7 +1349,7 @@ export class Workspaces {
             adapter,
             access,
             slot,
-            scoped ? 'scoped' : 'whole'
+            scoped && access.symbols === undefined ? 'scoped' : 'whole'
           );
           const model = slot.model;
           if (model === null || slot.stopped !== null) {
@@ -1340,12 +1369,16 @@ export class Workspaces {
             );
           }
           const symbols = (slot.symbols ??= new SymbolIndex());
-          work.records = step.entries;
-          work.parsed = step.parsed;
-          work.resolved = step.resolved;
-          work.indexedFiles = symbols.refresh(model);
-          answer = symbols.answer(model, query);
-          coverage = symbols.coverage(model);
+          const indexedFiles = symbols.refresh(model);
+          // Full-model counts include files outside the symbol grant.
+          if (access.symbols === undefined) {
+            work.records = step.entries;
+            work.parsed = step.parsed;
+            work.resolved = step.resolved;
+            work.indexedFiles = indexedFiles;
+            coverage = symbols.coverage(model);
+          }
+          answer = symbols.answer(model, query, access.symbols);
           analyzer = model.analyzer;
           break;
         }
@@ -1354,7 +1387,7 @@ export class Workspaces {
       // Never publish the old projection after access or the head moved.
       const next = await this.#journalRead(nextKey);
       await this.#syncMembers(state);
-      const current = await this.#enter(authorization, 'read');
+      const current = await this.#enter(authorization, 'read', 'symbols');
       this.#access(authorization, state);
       this.#refuseDamaged(at.tenant, at.repo, id);
       if (
@@ -1370,11 +1403,11 @@ export class Workspaces {
       const memo = query.kind === 'files' ? state : slot;
       if (memo.revision?.key !== key || memo.revision.entry !== head) {
         const revision =
-          seq === 0 && !scoped
+          seq === 0 && (!scoped || access.symbols !== undefined)
             ? state.meta.base.revision
             : revisionId(
-                [...this.#walk(state, base, {})].filter((f) =>
-                  access.allows(f.path)
+                [...this.#walk(state, base, {})].filter(
+                  (f) => access.symbols !== undefined || access.allows(f.path)
                 )
               );
         memo.revision = { key, entry: head, id: revision };
@@ -1460,10 +1493,11 @@ export class Workspaces {
       read: _proof,
       paths: _paths,
       except: _except,
+      symbols: _symbols,
       ...request
     } = parseTransaction(input);
-    const at = await this.#enter(authorization, 'edit');
-    await this.#enter(read, 'read');
+    const at = await this.#enter(authorization, 'edit', 'symbols');
+    await this.#enter(read, 'read', 'symbols');
     if (
       read.tenant !== at.tenant ||
       read.repo !== at.repo ||
@@ -1497,6 +1531,13 @@ export class Workspaces {
       }
       const model = current.fork();
       const access = this.#access(read, state);
+      const edit = this.#access(authorization, state);
+      for (const grant of [access.symbols, edit.symbols]) {
+        if (grant === undefined) continue;
+        if ('steps' in request)
+          checkSteps(resolvedSymbols(model, grant), request.steps);
+        else if ((request.generated?.length ?? 0) > 0) denied();
+      }
       const { observed } = request;
       let observedRevision = state.meta.base.revision;
       let observedEntry: string | null = null;
@@ -1540,11 +1581,28 @@ export class Workspaces {
             'wrong entry to revert'
           );
       }
+      if (undo !== null) {
+        for (const grant of [access.symbols, edit.symbols]) {
+          if (grant === undefined) continue;
+          if (undo.transaction === undefined) denied();
+          checkRecord(grant, undo.transaction);
+        }
+      }
       const open = async (path: string, hash: string) => {
-        this.#within(access, path, 'read');
+        if (access.symbols === undefined) this.#within(access, path, 'read');
         return this.#openFile(read, at.tenant, at.repo, path, hash, CALL_BYTES);
       };
-      return prepare(model, request, open, undo);
+      try {
+        return await prepare(model, request, open, undo);
+      } catch (error) {
+        // A compiler error or stale locator can name a different file.
+        if (access.symbols !== undefined && error instanceof WorkspaceError)
+          throw new WorkspaceError(
+            error.code,
+            'the symbol edit could not be applied'
+          );
+        throw error;
+      }
     };
     const state = await this.#open(at, id);
     await this.#sync(state, true);
@@ -1587,9 +1645,8 @@ export class Workspaces {
    * `behind` when more remain. A process that starts cold rebuilds the
    * model from the base and the journal and computes the same ids.
    *
-   * The graph is built from every file, so it is answered only to a caller
-   * who may read every file the workspace holds; anyone else is refused
-   * with `scope_denied` and the number of files it cannot read.
+   * Only a reader of every file may see the full graph. A symbol reader
+   * receives the authorized declarations after resolution on that graph.
    */
   async graph(
     authorization: Authorization,
@@ -1598,7 +1655,7 @@ export class Workspaces {
   ): Promise<GraphResult> {
     const path =
       input.path === undefined ? null : exactPath('path', input.path);
-    const at = await this.#enter(authorization, 'read');
+    const at = await this.#enter(authorization, 'read', 'symbols');
     const key = stateKey(at, id);
     const state = await this.#open(at, id);
     await this.#sync(state, true);
@@ -1624,7 +1681,8 @@ export class Workspaces {
     const access = this.#access(authorization, state);
     let hidden = 0;
     for (const file of this.#walk(state, base, {})) {
-      if (!access.allows(file.path)) hidden += 1;
+      if (access.symbols === undefined && !access.allows(file.path))
+        hidden += 1;
     }
     if (hidden > 0) {
       throw new WorkspaceError(
@@ -1633,14 +1691,17 @@ export class Workspaces {
         { hidden }
       );
     }
-    if (path !== null) this.#within(access, path, 'read');
+    if (path !== null && access.symbols === undefined)
+      this.#within(access, path, 'read');
     let analyzer: Analyzer;
     try {
       analyzer = await this.#loadAnalyzer(source);
     } catch (error) {
       return none(
         'failed',
-        `the analyzer did not load: ${error instanceof Error ? error.message : String(error)}`
+        access.symbols !== undefined
+          ? 'the analyzer did not load'
+          : `the analyzer did not load: ${error instanceof Error ? error.message : String(error)}`
       );
     }
     return this.#withIndex(at, id, key, async () => {
@@ -1655,13 +1716,17 @@ export class Workspaces {
         slot,
         'graph'
       );
+      if (access.symbols !== undefined) {
+        await this.#authority.recheck(authorization);
+        await this.#syncMembers(state);
+      }
       return this.#describeGraph(
         state,
         slot,
         update,
         analyzer,
         path,
-        access,
+        this.#access(authorization, state),
         steps
       );
     });
@@ -1762,7 +1827,7 @@ export class Workspaces {
       // A file the workspace held earlier may lie outside the caller's
       // reach even when every file it holds now does not. The refusal
       // names no path, since the caller may not know it.
-      if (!access.allows(file)) {
+      if (access.symbols === undefined && !access.allows(file)) {
         throw new WorkspaceError(
           'scope_denied',
           'the symbol graph is built through earlier files of this workspace that are outside the paths you may read'
@@ -1967,13 +2032,14 @@ export class Workspaces {
       return {
         workspace: state.meta.id,
         state: slot.stopped?.state ?? 'unavailable',
-        reason: slot.stopped?.reason ?? null,
+        reason:
+          access.symbols !== undefined ? null : (slot.stopped?.reason ?? null),
         head,
         at: null,
         analyzer: analyzer.version,
         coverage: null,
         counts: null,
-        update: done,
+        update: access.symbols === undefined ? done : null,
         identity: [],
         file: null,
       };
@@ -1982,7 +2048,7 @@ export class Workspaces {
     // may hold one the caller cannot read; it is answered only if not.
     let unseen = 0;
     for (const file of model.files.keys()) {
-      if (!access.allows(file)) unseen += 1;
+      if (access.symbols === undefined && !access.allows(file)) unseen += 1;
     }
     if (unseen > 0) {
       throw new WorkspaceError(
@@ -1993,6 +2059,7 @@ export class Workspaces {
     }
     const current = model.at.seq === state.seq;
     return graphOf(model, {
+      access: access.symbols,
       steps,
       workspace: state.meta.id,
       state:
@@ -2376,7 +2443,7 @@ export class Workspaces {
     options: StoringOptions = {}
   ): Promise<CheckpointResult> {
     const request = parseCheckpoint(input);
-    const at = await this.#enter(authorization, 'edit');
+    const at = await this.#enter(authorization, 'edit', 'symbols');
     const { tenant, repo } = at;
     const retry = {
       id: request.retry,
@@ -2411,6 +2478,7 @@ export class Workspaces {
               { checkpoint: earlier.seq }
             );
           }
+          await this.#checkJournal(authorization, state, earlier);
           return this.#checkpointResult(state, earlier, access, true);
         }
         const taken = state.checkpoints.find((c) => c.name === request.name);
@@ -2435,8 +2503,8 @@ export class Workspaces {
           checked = true;
           continue;
         }
-        // From here to the create nothing awaits, so the record describes
-        // one state of the workspace.
+        // Capture the journal position and changes together, before
+        // checking the immutable record against any symbol restriction.
         const changes: PathChange[] = this.#changedPaths(state).map((path) => {
           const tracked = state.overlay.get(path);
           return {
@@ -2459,6 +2527,10 @@ export class Workspaces {
           at: this.#now(),
         };
         const record: CheckpointRecord = { ...body, id: checkpointId(body) };
+        if (access.symbols !== undefined) {
+          await this.#checkJournal(authorization, state, record);
+          if (state.seq !== record.journal.seq) continue;
+        }
         if (
           !(await this.#create(
             checkpointKey(tenant, repo, id, record.seq),
@@ -2519,7 +2591,7 @@ export class Workspaces {
     options: StoringOptions = {}
   ): Promise<ProposeResult> {
     const request = parsePropose(input);
-    const at = await this.#enter(authorization, 'edit');
+    const at = await this.#enter(authorization, 'edit', 'symbols');
     const { tenant, repo } = at;
     return this.#locked(stateKey(at, id), async () => {
       const state = await this.#open(at, id);
@@ -2530,7 +2602,9 @@ export class Workspaces {
           this.#syncCheckpoints(state),
         ]);
         this.#access(authorization, state);
+        const members = state.membersVersion;
         const checkpoint = this.#checkpointOf(state, request.checkpoint);
+        await this.#checkJournal(authorization, state, checkpoint);
         const view = checkpoint.base.view;
         const proposed = this.#proposalOf(state, checkpoint);
         if (proposed !== null) {
@@ -2580,6 +2654,11 @@ export class Workspaces {
           at: this.#now(),
           id: proposalId(candidate),
         };
+        // A revocation can finish on another worker while we read the head.
+        await Promise.all([
+          this.#confirmMembership(state, members),
+          this.#authority.recheck(authorization),
+        ]);
         if (
           !(await this.#create(
             proposalKey(tenant, repo, id, record.seq),
@@ -2604,6 +2683,108 @@ export class Workspaces {
     });
   }
 
+  // Receipts and checkpoints can outlive the analyzer which produced them.
+  async #activeAnalyzer() {
+    const source = this.#analyzerSource;
+    if (source === undefined)
+      throw new WorkspaceError(
+        'graph_unavailable',
+        'this service runs no analyzer'
+      );
+    return (await this.#loadAnalyzer(source)).version;
+  }
+
+  // A checkpoint is immutable. Walk its hash chain, never today's head or a
+  // caller's account of which symbols changed. A file write anywhere in
+  // the chain needs file authority, even when a later rename touches it.
+  async #checkJournal(
+    authorization: Authorization,
+    state: State,
+    checkpoint: CheckpointRecord
+  ): Promise<void> {
+    if (authorization.symbols === undefined) return;
+    const version = state.membersVersion;
+    checkAnalyzer(authorization.symbols, await this.#activeAnalyzer());
+    const member = state.members.find((m) => m.did === authorization.subject);
+    const access = symbolAccess(
+      authorization,
+      (path) => member === undefined || within(member, path)
+    );
+    if (access === undefined || checkpoint.journal.entry === null) denied();
+    let entry: string | null = checkpoint.journal.entry;
+    let revision = checkpoint.revision;
+    for (let seq = checkpoint.journal.seq; seq > 0; seq--) {
+      const record = await this.#journalRecord(state, seq);
+      if (record.id !== entry)
+        throw journalChanged('checkpoint journal changed');
+      const transaction = record.transaction;
+      if (transaction === undefined || transaction.result !== revision)
+        denied();
+      checkRecord(access, transaction);
+      revision = transaction.base;
+      entry = record.previous;
+    }
+    if (entry !== null || revision !== state.meta.base.revision) denied();
+    await Promise.all([
+      this.#syncMembers(state),
+      this.#authority.recheck(authorization),
+    ]);
+    if (version !== state.membersVersion) denied();
+  }
+
+  // A share may be narrowed or withdrawn while a storage check waits.
+  // Never publish a decision made against the old membership.
+  async #confirmMembership(state: State, version: number): Promise<void> {
+    await this.#syncMembers(state);
+    if (state.membersVersion !== version) denied();
+  }
+
+  /** Record an approval only for the candidate the service has proposed. */
+  async approve(
+    authorization: Authorization,
+    id: string,
+    input: ProposeInput,
+    options: StoringOptions = {}
+  ): Promise<EvidenceRecord> {
+    const request = parsePropose(input);
+    const at = await this.#enter(authorization, 'review', 'symbols');
+    const state = await this.#open(at, id);
+    await Promise.all([this.#sync(state, false), this.#syncCheckpoints(state)]);
+    if (
+      !this.#reaches(authorization, state) &&
+      authorization.subject !== state.meta.owner.principal
+    )
+      throw unknown(id);
+    const members = state.membersVersion;
+    const checkpoint = this.#checkpointOf(state, request.checkpoint);
+    const proposal = this.#proposalOf(state, checkpoint);
+    if (proposal === null)
+      throw new WorkspaceError(
+        'not_proposed',
+        'propose the checkpoint before approving it'
+      );
+    await this.#checkJournal(authorization, state, checkpoint);
+    const member = state.members.find((m) => m.did === authorization.subject);
+    for (const path of proposal.paths) {
+      if (
+        (authorization.symbols === undefined && !authorization.allows(path)) ||
+        (member !== undefined && !within(member, path))
+      )
+        denied();
+    }
+    if (
+      (await this.#viewHead(at.tenant, at.repo, proposal.view)).id !==
+      proposal.base
+    )
+      throw new WorkspaceError('stale_base', 'the proposed base has moved');
+    await options.storing?.();
+    await this.#confirmMembership(state, members);
+    return this.#authority.approve(authorization, proposal, {
+      backend: this.#backend,
+      proposal: proposal.id,
+    });
+  }
+
   /**
    * Lands a proposed checkpoint on its view under an `integrate`
    * authorization, through the authority's compare-and-swap (`land`). The
@@ -2624,7 +2805,7 @@ export class Workspaces {
     options: StoringOptions = {}
   ): Promise<LandResult> {
     const request = parseLand(input);
-    const at = await this.#enter(authorization, 'integrate');
+    const at = await this.#enter(authorization, 'integrate', 'symbols');
     const { tenant, repo } = at;
     const state = await this.#open(at, id);
     await Promise.all([this.#sync(state, false), this.#syncCheckpoints(state)]);
@@ -2637,6 +2818,7 @@ export class Workspaces {
     ) {
       throw unknown(id);
     }
+    const members = state.membersVersion;
     const checkpoint = this.#checkpointOf(state, request.checkpoint);
     const proposal = this.#proposalOf(state, checkpoint);
     if (proposal === null) {
@@ -2646,6 +2828,7 @@ export class Workspaces {
         { checkpoint: checkpoint.seq }
       );
     }
+    await this.#checkJournal(authorization, state, checkpoint);
     const answer = (record: ServiceHeadRecord): LandResult => ({
       view: record.view,
       version: record.version,
@@ -2674,14 +2857,18 @@ export class Workspaces {
       const landed = await this.#landedAs(tenant, repo, proposal);
       if (landed === null) throw staleBase(checkpoint, head);
       if (landed.requestedBy.principal === authorization.principal) {
-        return answer(await this.#authority.land(authorization, landing));
+        return answer(
+          await this.#authority.land(authorization, landing, this.#backend)
+        );
       }
       return answer(landed);
     }
     // A path the credential cannot integrate is refused here, before the
     // revision record is written, as the authority would refuse it after.
+    const member = state.members.find((m) => m.did === authorization.subject);
     for (const path of proposal.paths) {
-      if (!authorization.allows(path)) {
+      if (member !== undefined && !within(member, path)) denied();
+      if (authorization.symbols === undefined && !authorization.allows(path)) {
         throw new WorkspaceError(
           'scope_denied',
           `${path} changed but is outside the paths your credential may integrate`,
@@ -2710,7 +2897,8 @@ export class Workspaces {
           id: proposal.revision,
           entries: entries.map((e) => [e.path, e.contentId]),
         });
-        return this.#authority.land(authorization, landing);
+        await this.#confirmMembership(state, members);
+        return this.#authority.land(authorization, landing, this.#backend);
       });
       if (landed === null) {
         throw new WorkspaceError(
@@ -2795,7 +2983,7 @@ export class Workspaces {
             retry,
             expects.map((e) => e.path),
             reader !== undefined
-              ? { access, read: this.#access(reader, state) }
+              ? { edit: authorization, read: reader }
               : undefined
           );
         }
@@ -2827,10 +3015,12 @@ export class Workspaces {
           if (state.seq !== checkedAt) continue;
           const readAccess = this.#access(reader, state);
           const editAccess = this.#access(authorization, state);
-          for (const path of paths) {
-            this.#within(readAccess, path, 'read');
-            this.#within(editAccess, path, 'edit');
-          }
+          this.#checkTransaction(
+            plan.transaction,
+            paths,
+            readAccess,
+            editAccess
+          );
           await pooled(
             plan.objects,
             FILE_POOL,
@@ -2844,6 +3034,19 @@ export class Workspaces {
                 bytes
               );
             }
+          );
+          // Storage checks and sealing can outlive a grant. Recheck even
+          // when every object was already present and custody never ran.
+          await Promise.all([
+            this.#syncMembers(state),
+            this.#authority.recheck(authorization),
+            this.#authority.recheck(reader),
+          ]);
+          this.#checkTransaction(
+            plan.transaction,
+            paths,
+            this.#access(reader, state),
+            this.#access(authorization, state)
           );
         }
         // Building awaited, and a read in this process may have applied
@@ -2890,7 +3093,14 @@ export class Workspaces {
         return {
           seq: entry.seq,
           entry: entry.id,
-          ...(plan !== null ? { transaction: receipt(plan.transaction) } : {}),
+          ...(plan !== null
+            ? {
+                transaction: receipt(
+                  plan.transaction,
+                  reader?.symbols !== undefined
+                ),
+              }
+            : {}),
           files: paths.map((path) => ({
             path,
             contentId: after.get(path) ?? null,
@@ -2907,6 +3117,23 @@ export class Workspaces {
     });
   }
 
+  // Check each step, including intermediate images and every reference the
+  // analyzer rewrites. A retry must pass the same checks as a fresh edit.
+  #checkTransaction(
+    record: TransactionRecord,
+    paths: readonly string[],
+    read: Access,
+    edit: Access
+  ): void {
+    for (const [access, scope] of [
+      [read, 'read'],
+      [edit, 'edit'],
+    ] as const) {
+      if (access.symbols !== undefined) checkRecord(access.symbols, record);
+      else for (const path of paths) this.#within(access, path, scope);
+    }
+  }
+
   // The answer to a request whose retry id an entry already carries.
   async #retried(
     tenant: string,
@@ -2915,7 +3142,7 @@ export class Workspaces {
     seq: number,
     retry: JournalEntry['retry'],
     paths: readonly string[],
-    grants?: { access: Access; read: Access }
+    grants?: { edit: Authorization; read: Authorization }
   ): Promise<WriteResult> {
     const entry = await this.#read<JournalEntry>(
       journalKey(tenant, repo, state.meta.id, seq)
@@ -2947,19 +3174,37 @@ export class Workspaces {
           'invalid structured transaction'
         );
       paths = [...held.keys()].sort(byCodeUnit);
-      for (const path of paths) {
-        this.#within(grants.access, path, 'edit');
-        this.#within(grants.read, path, 'read');
-      }
-      for (const step of entry.transaction.steps)
-        if (step.kind === 'rename-symbol') {
-          for (const m of step.mentions)
-            if (!grants.read.allows(m.path))
-              throw new WorkspaceError(
-                'scope_denied',
-                'the recorded mentions include an unreadable file'
-              );
+      if (
+        grants.read.symbols !== undefined ||
+        grants.edit.symbols !== undefined
+      ) {
+        const version = await this.#activeAnalyzer();
+        for (const auth of [grants.read, grants.edit]) {
+          if (auth.symbols !== undefined) checkAnalyzer(auth.symbols, version);
         }
+        await Promise.all([
+          this.#syncMembers(state),
+          this.#authority.recheck(grants.edit),
+          this.#authority.recheck(grants.read),
+        ]);
+      }
+      const read = this.#access(grants.read, state);
+      this.#checkTransaction(
+        entry.transaction,
+        paths,
+        read,
+        this.#access(grants.edit, state)
+      );
+      if (read.symbols === undefined)
+        for (const step of entry.transaction.steps)
+          if (step.kind === 'rename-symbol') {
+            for (const m of step.mentions)
+              if (!read.allows(m.path))
+                throw new WorkspaceError(
+                  'scope_denied',
+                  'the recorded mentions include an unreadable file'
+                );
+          }
     }
     // A graph call may have seen the journal change while this one read
     // the entry: then the entry is no answer to give.
@@ -2974,7 +3219,12 @@ export class Workspaces {
       changed: entry.changes,
       retried: true,
       ...(entry.transaction !== undefined
-        ? { transaction: receipt(entry.transaction) }
+        ? {
+            transaction: receipt(
+              entry.transaction,
+              grants?.read.symbols !== undefined
+            ),
+          }
         : {}),
       ...(entry.batch === undefined ? {} : { batch: entry.batch }),
     };
@@ -3053,9 +3303,11 @@ export class Workspaces {
   // scope the call needs, and that the repository is served.
   async #enter(
     authorization: Authorization,
-    scope: 'read' | 'edit' | 'integrate'
+    scope: 'read' | 'edit' | 'integrate' | 'review',
+    mode: 'files' | 'symbols' = 'files'
   ): Promise<Served> {
     await this.#authority.recheck(authorization);
+    if (mode === 'files' && authorization.symbols !== undefined) denied();
     if (authorization.scope !== scope) {
       throw new WorkspaceError(
         'scope_denied',
@@ -3099,6 +3351,10 @@ export class Workspaces {
     return {
       owner,
       member,
+      symbols: symbolAccess(
+        authorization,
+        (path) => member === null || within(member, path)
+      ),
       allows: (path) =>
         authorization.allows(path) && (member === null || within(member, path)),
     };
@@ -3791,7 +4047,12 @@ export class Workspaces {
     if ((await this.#backend.get(key)) !== undefined) return;
     const facts: StoredFacts = { v: 1, path, contentId, ...fileFacts(bytes) };
     await this.#backend.put(factsKey(tenant, repo, file), encodeRecord(facts));
-    const sealed = await this.#custody.seal(authorization, path, bytes);
+    const sealed = await this.#custody.seal(
+      authorization,
+      path,
+      bytes,
+      this.#backend
+    );
     const record: StoredContent = {
       v: 1,
       path,
@@ -3845,7 +4106,8 @@ export class Workspaces {
       const bytes = await this.#custody.open(
         authorization,
         path,
-        record.sealed
+        record.sealed,
+        this.#backend
       );
       if (address(bytes) !== contentId || bytes.length !== record.size) {
         throw new WorkspaceError(

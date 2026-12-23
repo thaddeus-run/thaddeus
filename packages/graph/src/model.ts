@@ -623,8 +623,12 @@ export class SemanticModel {
     return this.#identity.byLocator.get(group) ?? null;
   }
 
-  /** The symbols declared in one file, in source order. */
-  symbolsIn(path: string): readonly SymbolView[] {
+  /** Declarations in source order. Restrict usage counts to visible sites
+   * without changing which declaration a reference resolves to. */
+  symbolsIn(
+    path: string,
+    countSitesIn?: (path: string) => boolean
+  ): readonly SymbolView[] {
     const file = this.#structure.files.get(path);
     if (file === undefined) return [];
     const unverified = file.status !== 'analyzed';
@@ -634,7 +638,7 @@ export class SemanticModel {
         : file.status === 'unanalyzed'
           ? (this.#frozen.get(path) ?? [])
           : [];
-    const usage = this.#usageIndex();
+    const usage = this.#usageIndex(countSitesIn);
     return declarations.map((d) => {
       const id = d.ambiguous
         ? null
@@ -719,8 +723,8 @@ export class SemanticModel {
     };
   }
 
-  #usageIndex(): Usage {
-    if (this.#usage !== null) return this.#usage;
+  #usageIndex(countSitesIn?: (path: string) => boolean): Usage {
+    if (countSitesIn === undefined && this.#usage !== null) return this.#usage;
     const usage: Usage = {
       references: new Map(),
       callers: new Map(),
@@ -729,6 +733,7 @@ export class SemanticModel {
     // The id a group key carries, or the key itself when it carries none.
     const key = (group: string): string => this.idOf(group) ?? group;
     for (const file of this.#structure.files.values()) {
+      if (countSitesIn !== undefined && !countSitesIn(file.path)) continue;
       for (const r of file.references) {
         const k = key(r.symbol);
         usage.references.set(k, (usage.references.get(k) ?? 0) + 1);
@@ -751,7 +756,7 @@ export class SemanticModel {
         }
       }
     }
-    this.#usage = usage;
+    if (countSitesIn === undefined) this.#usage = usage;
     return usage;
   }
 }

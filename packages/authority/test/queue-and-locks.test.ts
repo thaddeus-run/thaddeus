@@ -1,3 +1,4 @@
+import { decodeRecord } from '@thaddeus.run/store';
 import { describe, expect, test } from 'bun:test';
 
 import { Authority, type TenantPolicy } from '../src';
@@ -380,4 +381,106 @@ describe('queued tickets and crash recovery', () => {
       cleanup();
     }
   }, 30_000);
+});
+
+test('THA-115: symbol restrictions survive delegation, dispatch and worker redemption', async () => {
+  const w = await world();
+  const admin = Identity.create();
+  const worker = Identity.create();
+  const symbols = {
+    family: 'typescript',
+    version: 'v1',
+    ids: Array.from({ length: 200 }, (_, i) =>
+      i.toString(16).padStart(64, '0')
+    ),
+  };
+  // A ticket nests the credential and a second copy of the selected ids.
+  const readGrant = {
+    ...grant(['read'], ['src/**'], 'app', ['src/secret.ts']),
+    symbols,
+  };
+  const grants = [
+    readGrant,
+    { ...readGrant, scopes: ['edit', 'review', 'integrate'] as const },
+  ];
+  const memberPolicy = policy([admin], [member(worker, 'worker', grants)]);
+  await w.authority.createTenant(TENANT, memberPolicy);
+  // Legacy workers read this record directly and only recognize paths.
+  const [key] = await w.backend.list('authority/policy/');
+  const stored = decodeRecord((await w.backend.get(key))!) as TenantPolicy;
+  expect(stored.members[0].grants[0].paths).toEqual([]);
+  const request = { tenant: TENANT, kind: 'worker' as const, grants };
+  const token = await issue(w, worker, request);
+  const action = { ...act('read'), symbols };
+  const read = await use(w, worker, token, action);
+  expect(read.allows('src/a.ts')).toBe(false);
+  const can = (scope: 'edit' | 'review' | 'integrate') =>
+    use(w, worker, token, { ...action, scope });
+  const candidate = {
+    view: 'main',
+    base: null,
+    revision: 'r',
+    paths: action.paths,
+  };
+  await refused(
+    async () => w.custody.seal(await can('edit'), 'src/a.ts', bytes('file')),
+    'scope_denied'
+  );
+  await refused(
+    async () => w.authority.approve(await can('review'), candidate),
+    'scope_denied'
+  );
+  await refused(
+    async () =>
+      w.authority.land(await can('integrate'), {
+        ...candidate,
+        changedPaths: action.paths,
+        attempt: 'raw',
+      }),
+    'scope_denied'
+  );
+  await refused(
+    issue(w, worker, { ...request, grants: [grant(['edit'], ['src/a.ts'])] }),
+    'policy_denied'
+  );
+  for (const outside of [
+    act('read'),
+    { ...action, symbols: { ...symbols, version: 'v2' } },
+    { ...action, symbols: { ...symbols, ids: ['b'.repeat(64)] } },
+    { ...action, paths: ['src/secret.ts'] },
+    { ...action, paths: ['other.ts'] },
+  ])
+    await refused(use(w, worker, token, outside), 'scope_denied');
+  await refused(
+    () =>
+      use(w, worker, token, { ...action, symbols: { ...symbols, ids: [] } }),
+    'malformed'
+  );
+  const oversized = await use(w, worker, token, {
+    ...action,
+    paths: Array.from({ length: 20 }, (_, i) => `src/${i}/${'x'.repeat(4000)}`),
+  });
+  await refused(w.authority.queue(oversized), 'malformed');
+  const ticket = await w.authority.queue(read);
+  const other = await another(w);
+  const redeemed = await other.authority.redeem(ticket);
+  expect(redeemed.symbols).toEqual(symbols);
+  expect(redeemed.allows('src/a.ts')).toBe(false);
+  const pending = await w.authority.queue(read);
+  await changePolicy(
+    w,
+    TENANT,
+    admin,
+    0,
+    policy(
+      [admin],
+      [
+        member(worker, 'worker', [
+          { ...grants[0], symbols: { ...symbols, ids: ['c'.repeat(64)] } },
+        ]),
+      ]
+    )
+  );
+  await refused(other.authority.redeem(pending), 'policy_denied');
+  await refused(other.authority.recheck(redeemed), 'policy_denied');
 });

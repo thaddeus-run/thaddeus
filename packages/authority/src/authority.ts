@@ -27,6 +27,7 @@ import {
   evidenceBytes,
   evidenceId,
   type EvidenceRecord,
+  type EvidenceVersion,
   MAX_EVIDENCE,
   MAX_VETO_REASON,
   type UnsignedEvidence,
@@ -83,6 +84,7 @@ import {
   type PrincipalKind,
   reaches,
   type Scope,
+  type SymbolScope,
 } from './scope';
 import {
   type CredentialClaims,
@@ -170,6 +172,7 @@ export interface AuditRecord {
   readonly paths?: readonly string[];
   // The patterns the request left out of `paths`, when it left any out.
   readonly except?: readonly string[];
+  readonly symbols?: SymbolScope;
   readonly code?: AuthorityErrorCode;
   readonly detail?: string;
   // For landings and advances: the gate state the decision was made under.
@@ -416,10 +419,12 @@ interface Internals {
 // refused.
 const genuine = new WeakMap<Authorization, Internals>();
 
-// The `except` field of an audit record or a ticket for an action: present
-// only when the action leaves patterns out.
-function exceptOf(action: Action): { except?: readonly string[] } {
-  return action.except === undefined ? {} : { except: action.except };
+// A queued action and its audit trail carry the same limits as the proof.
+function restrictions(action: Action): Pick<Action, 'except' | 'symbols'> {
+  return {
+    ...(action.except === undefined ? {} : { except: action.except }),
+    ...(action.symbols === undefined ? {} : { symbols: action.symbols }),
+  };
 }
 
 type AuditBase = Omit<AuditRecord, 'id' | 'at' | 'outcome'>;
@@ -450,6 +455,7 @@ export class Authorization {
   // The patterns the request left out of `paths`. Empty when it left out
   // none.
   readonly except: readonly string[];
+  readonly symbols: SymbolScope | undefined;
   readonly principal: string;
   readonly subject: string;
   readonly kind: PrincipalKind;
@@ -471,6 +477,7 @@ export class Authorization {
     this.scope = action.scope;
     this.paths = Object.freeze([...action.paths]);
     this.except = Object.freeze([...(action.except ?? [])]);
+    this.symbols = deepFreeze(action.symbols);
     this.principal = claims.principal;
     this.subject = claims.subject;
     this.kind = claims.kind;
@@ -488,7 +495,15 @@ export class Authorization {
    * search hits, logs and subscription events through this.
    */
   allows(path: string): boolean {
-    return reaches(this.paths, this.except, path);
+    return this.symbols === undefined && reaches(this.paths, this.except, path);
+  }
+
+  /** For the service after resolving the id in its own semantic model. */
+  allowsSymbol(path: string, id: string): boolean {
+    return (
+      reaches(this.paths, this.except, path) &&
+      (this.symbols === undefined || this.symbols.ids.includes(id))
+    );
   }
 
   /**
@@ -497,7 +512,11 @@ export class Authorization {
    * this.
    */
   get whole(): boolean {
-    return this.paths.includes('**') && this.except.length === 0;
+    return (
+      this.symbols === undefined &&
+      this.paths.includes('**') &&
+      this.except.length === 0
+    );
   }
 }
 
@@ -514,6 +533,23 @@ export function internalsOf(authorization: unknown): Internals {
     );
   }
   return internals;
+}
+
+// A worker predating symbol grants reads policy records directly, including
+// when it rechecks a file credential issued before a policy change. Leave
+// it no paths to authorize, while keeping exclusions in force.
+function storedPolicy(policy: TenantPolicy): TenantPolicy {
+  return {
+    ...policy,
+    members: policy.members.map((member) => ({
+      ...member,
+      grants: member.grants.map((grant) =>
+        grant.symbols === undefined
+          ? grant
+          : { ...grant, paths: [], symbolPaths: grant.paths }
+      ),
+    })),
+  };
 }
 
 // Backend layout. Tenants are slugs; repositories, views and DIDs are hashed
@@ -684,7 +720,7 @@ export class Authority {
       if (current === undefined || key > current) latest.set(tenant, key);
     }
     for (const key of latest.values()) {
-      const policy = await this.#read<TenantPolicy>(key);
+      const policy = await this.#readPolicy(key);
       if (policy !== undefined) {
         this.#policies.set(policy.tenant, deepFreeze(policy));
       }
@@ -717,6 +753,25 @@ export class Authority {
         }
       }
     }
+  }
+
+  // Restore the paths only alongside a validated symbol restriction.
+  async #readPolicy(key: string): Promise<TenantPolicy | undefined> {
+    const policy = await this.#read<TenantPolicy>(key);
+    if (policy === undefined) return undefined;
+    return {
+      ...policy,
+      members: policy.members.map((member) => ({
+        ...member,
+        grants: canonicalGrants(
+          member.grants.map((grant) =>
+            grant.symbols !== undefined && 'symbolPaths' in grant
+              ? { ...grant, paths: grant.symbolPaths }
+              : grant
+          )
+        ),
+      })),
+    };
   }
 
   async #read<T>(key: string): Promise<T | undefined> {
@@ -806,9 +861,7 @@ export class Authority {
   async #readPolicies(tenant: string): Promise<void> {
     let version = this.#policies.get(tenant)?.version ?? -1;
     for (;;) {
-      const next = await this.#read<TenantPolicy>(
-        policyKey(tenant, version + 1)
-      );
+      const next = await this.#readPolicy(policyKey(tenant, version + 1));
       if (next === undefined) return;
       if (next.tenant !== tenant || next.version !== version + 1) {
         throw new AuthorityError(
@@ -959,7 +1012,7 @@ export class Authority {
       // here even when this authority has not seen it.
       if (
         this.#policies.has(tenant) ||
-        !(await this.#create(policyKey(tenant, 0), policy))
+        !(await this.#create(policyKey(tenant, 0), storedPolicy(policy)))
       ) {
         throw new AuthorityError('tenant_exists', `${tenant} already exists`);
       }
@@ -1040,7 +1093,10 @@ export class Authority {
             changedAt: this.#now(),
           });
           if (
-            !(await this.#create(policyKey(change.tenant, next.version), next))
+            !(await this.#create(
+              policyKey(change.tenant, next.version),
+              storedPolicy(next)
+            ))
           ) {
             // Another process wrote that version after this one read.
             await this.#syncTenant(change.tenant);
@@ -1067,7 +1123,7 @@ export class Authority {
     if (!Number.isSafeInteger(change.expectedVersion)) return null;
     const current = this.policy(change.tenant);
     if (current.version <= change.expectedVersion) return null;
-    const stored = await this.#read<TenantPolicy>(
+    const stored = await this.#readPolicy(
       policyKey(change.tenant, change.expectedVersion + 1)
     );
     if (stored === undefined || stored.changedBy !== change.admin) return null;
@@ -1162,7 +1218,9 @@ export class Authority {
           }
         }
         const claims: CredentialClaims = {
-          v: 1,
+          // Older readers discard unknown grant fields. They must refuse
+          // this credential instead of treating it as file authority.
+          v: grants.some((g) => g.symbols !== undefined) ? 2 : 1,
           id: randomId(),
           issuer: this.did,
           tenant: request.tenant,
@@ -1351,7 +1409,7 @@ export class Authority {
               scope: canonical.scope,
               repo: canonical.repo,
               paths: canonical.paths,
-              ...exceptOf(canonical),
+              ...restrictions(canonical),
             }),
       }),
       async () => {
@@ -1440,7 +1498,14 @@ export class Authority {
     const except = action.except ?? [];
     for (const pattern of action.paths) {
       if (
-        !grantsCover(claims.grants, action.repo, action.scope, pattern, except)
+        !grantsCover(
+          claims.grants,
+          action.repo,
+          action.scope,
+          pattern,
+          except,
+          action.symbols
+        )
       ) {
         throw new AuthorityError(
           'scope_denied',
@@ -1452,7 +1517,14 @@ export class Authority {
     for (const pattern of action.paths) {
       if (
         member === undefined ||
-        !grantsCover(member.grants, action.repo, action.scope, pattern, except)
+        !grantsCover(
+          member.grants,
+          action.repo,
+          action.scope,
+          pattern,
+          except,
+          action.symbols
+        )
       ) {
         throw new AuthorityError(
           'policy_denied',
@@ -1513,13 +1585,13 @@ export class Authority {
     const id = randomId();
     const ticket = await encodeTicket(
       {
-        v: 1,
+        v: action.symbols === undefined ? 1 : 2,
         id,
         credential: token,
         scope: action.scope,
         repo: action.repo,
         paths: action.paths,
-        ...exceptOf(action),
+        ...restrictions(action),
         queuedAt: this.#now(),
       },
       this.#signer
@@ -1532,7 +1604,7 @@ export class Authority {
       scope: action.scope,
       repo: action.repo,
       paths: action.paths,
-      ...exceptOf(action),
+      ...restrictions(action),
       detail: `ticket ${id}`,
     });
     return ticket;
@@ -1554,6 +1626,7 @@ export class Authority {
       repo: claims.repo,
       paths: claims.paths,
       ...(claims.except === undefined ? {} : { except: claims.except }),
+      ...(claims.symbols === undefined ? {} : { symbols: claims.symbols }),
     });
     return this.#shared(credential.tenant, null, () =>
       this.#audited(
@@ -1564,7 +1637,7 @@ export class Authority {
           scope: action.scope,
           repo: action.repo,
           paths: action.paths,
-          ...exceptOf(action),
+          ...restrictions(action),
         },
         async () => {
           await this.#syncTenant(credential.tenant);
@@ -1709,7 +1782,7 @@ export class Authority {
     input: AdvanceInput
   ): Promise<ServiceHeadRecordV1> {
     const { claims, action } = internalsOf(authorization);
-    if (action.scope !== 'integrate') {
+    if (action.scope !== 'integrate' || action.symbols !== undefined) {
       throw new AuthorityError(
         'scope_denied',
         'advancing shared history needs an integrate authorization'
@@ -1855,10 +1928,14 @@ export class Authority {
    */
   land(
     authorization: Authorization,
-    input: LandInput
+    input: LandInput,
+    workspace?: Backend
   ): Promise<ServiceHeadRecordV2> {
     const { claims, action } = internalsOf(authorization);
-    if (action.scope !== 'integrate') {
+    if (
+      action.scope !== 'integrate' ||
+      (action.symbols !== undefined && workspace !== this.#backend)
+    ) {
       throw new AuthorityError(
         'scope_denied',
         'landing on shared history needs an integrate authorization'
@@ -1901,6 +1978,7 @@ export class Authority {
           tenant,
           event: 'history.land',
           ...this.#who(claims),
+          ...restrictions(action),
           scope: 'integrate',
           repo,
           paths: changed,
@@ -1999,7 +2077,8 @@ export class Authority {
             const records = await this.#citedEvidence(
               policy,
               content,
-              evidence
+              evidence,
+              attempt
             );
             this.#assertRules(policy, repo, view, records, claims.principal);
             const unsigned = {
@@ -2186,9 +2265,26 @@ export class Authority {
    */
   approve(
     authorization: Authorization,
-    candidate: Candidate
+    candidate: Candidate,
+    workspace?: { backend: Backend; proposal: string }
   ): Promise<EvidenceRecord> {
-    return this.#recordEvidence(authorization, 'review', candidate, null);
+    // Only the trusted workspace service holds the backing store and can
+    // verify a checkpoint's journal. A path-only candidate proves no ids.
+    if (
+      authorization.symbols !== undefined &&
+      workspace?.backend !== this.#backend
+    )
+      throw new AuthorityError(
+        'scope_denied',
+        'symbol review needs a verified workspace checkpoint'
+      );
+    return this.#recordEvidence(
+      authorization,
+      'review',
+      candidate,
+      null,
+      workspace?.proposal
+    );
   }
 
   /**
@@ -2215,7 +2311,8 @@ export class Authority {
     authorization: Authorization,
     scope: 'review' | 'execute',
     candidate: Candidate,
-    check: CheckResult | null
+    check: CheckResult | null,
+    proposal?: string
   ): Promise<EvidenceRecord> {
     const { claims, action } = internalsOf(authorization);
     const kind = check === null ? 'approval' : 'check';
@@ -2225,6 +2322,11 @@ export class Authority {
         `recording ${kind === 'approval' ? 'an approval' : 'a check'} needs a ${scope} authorization`
       );
     }
+    let version: EvidenceVersion = { v: 1 };
+    if (proposal !== undefined || action.symbols !== undefined) {
+      assertAttempt(proposal);
+      version = { v: 2, symbols: action.symbols ?? null, proposal };
+    }
     const c = canonicalCandidate(candidate);
     const { tenant } = claims;
     const { repo } = action;
@@ -2233,6 +2335,7 @@ export class Authority {
         tenant,
         event: 'evidence.record',
         ...this.#who(claims),
+        ...restrictions(action),
         scope,
         repo,
         paths: c.paths,
@@ -2248,7 +2351,7 @@ export class Authority {
         }
         await this.recheck(authorization);
         const unsigned: UnsignedEvidence = {
-          v: 1,
+          ...version,
           kind,
           tenant,
           repo,
@@ -2273,6 +2376,7 @@ export class Authority {
         });
         // The key is the hash of the content, so a record already there is
         // this same record.
+        await this.recheck(authorization);
         await this.#create(evidenceKey(tenant, record.id), record);
         return record;
       },
@@ -2307,7 +2411,8 @@ export class Authority {
   async #citedEvidence(
     policy: TenantPolicy,
     content: HeadContent,
-    ids: readonly string[]
+    ids: readonly string[],
+    attempt: string
   ): Promise<EvidenceRecord[]> {
     const records: EvidenceRecord[] = [];
     for (const id of ids) {
@@ -2336,6 +2441,8 @@ export class Authority {
       ) {
         stale('is for another revision or set of changed paths');
       }
+      if (record.v === 2 && record.proposal !== attempt)
+        stale('is for another proposal');
       if (record.policyVersion !== policy.version) {
         stale(
           `was recorded under policy version ${record.policyVersion}, and the policy is at version ${policy.version}; record it again`
@@ -2421,7 +2528,7 @@ export class Authority {
     }
   ): Promise<VetoRecord> {
     const { claims, action } = internalsOf(authorization);
-    if (action.scope !== 'review') {
+    if (action.scope !== 'review' || action.symbols !== undefined) {
       throw new AuthorityError(
         'scope_denied',
         'a veto needs a review authorization'
@@ -2457,7 +2564,7 @@ export class Authority {
           scope: 'review',
           repo,
           paths: action.paths,
-          ...exceptOf(action),
+          ...restrictions(action),
         },
         async () => {
           await this.recheck(authorization);
@@ -2514,7 +2621,7 @@ export class Authority {
     input: { readonly view: string; readonly veto: string }
   ): Promise<void> {
     const { claims, action } = internalsOf(authorization);
-    if (action.scope !== 'review') {
+    if (action.scope !== 'review' || action.symbols !== undefined) {
       throw new AuthorityError(
         'scope_denied',
         'withdrawing a veto needs a review authorization'
@@ -2535,7 +2642,7 @@ export class Authority {
           scope: 'review',
           repo,
           paths: action.paths,
-          ...exceptOf(action),
+          ...restrictions(action),
         },
         async () => {
           await this.recheck(authorization);

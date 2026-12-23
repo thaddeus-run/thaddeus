@@ -11,8 +11,10 @@ import {
   assertKind,
   assertTenant,
   canonicalGrants,
+  canonicalSymbols,
   type Grant,
   type PrincipalKind,
+  type SymbolScope,
 } from './scope';
 
 /**
@@ -26,7 +28,7 @@ export interface ServiceSigner {
 
 // What a credential says. The service signs it; `subject` must sign every use.
 export interface CredentialClaims {
-  readonly v: 1;
+  readonly v: 1 | 2;
   readonly id: string;
   readonly issuer: string;
   readonly tenant: string;
@@ -49,6 +51,17 @@ const CREDENTIAL_DOMAIN = 'thaddeus.authority.credential.v1';
 const TICKET_PREFIX = 'tht1';
 const TICKET_DOMAIN = 'thaddeus.authority.ticket.v1';
 
+// A ticket base64-encodes an already encoded credential alongside the
+// selected paths and ids. Enforce the same bound on issuance and decoding.
+function checkSize(prefix: string, token: string): void {
+  const limit = prefix === TICKET_PREFIX ? 128 * 1024 : 64 * 1024;
+  if (token.length > limit)
+    throw new AuthorityError(
+      'malformed',
+      `the ${prefix} token exceeds ${limit} bytes`
+    );
+}
+
 /**
  * Encodes `payload` as `<prefix>.<base64url JSON>.<base64url signature>`. The
  * signature covers the exact payload text, so verifying never depends on
@@ -64,7 +77,9 @@ async function sealToken(
   const sig = await signer.sign(
     serviceSigningBytes(utf8(`${domain}\n${body}`))
   );
-  return `${prefix}.${body}.${base64url(sig)}`;
+  const token = `${prefix}.${body}.${base64url(sig)}`;
+  checkSize(prefix, token);
+  return token;
 }
 
 /** Checks a token's form and the service signature, then returns its JSON. */
@@ -74,9 +89,10 @@ function openToken(
   token: unknown,
   issuer: string
 ): Record<string, unknown> {
-  if (typeof token !== 'string' || token.length > 64 * 1024) {
+  if (typeof token !== 'string') {
     throw new AuthorityError('malformed', 'a token must be a string');
   }
+  checkSize(prefix, token);
   const parts = token.split('.');
   if (parts.length !== 3 || parts[0] !== prefix) {
     throw new AuthorityError('malformed', `expected a ${prefix} token`);
@@ -142,7 +158,7 @@ export function decodeCredential(
     expiresAt,
     policyVersion,
   } = raw;
-  if (v !== 1 || claimedIssuer !== issuer) {
+  if ((v !== 1 && v !== 2) || claimedIssuer !== issuer) {
     throw new AuthorityError('bad_credential', 'unsupported credential');
   }
   if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id)) {
@@ -174,7 +190,7 @@ export function decodeCredential(
 // A queued unit of work: the authorization a request had when it was queued.
 // Redeeming it re-checks the credential and the policy as they are then.
 export interface TicketClaims {
-  readonly v: 1;
+  readonly v: 1 | 2;
   readonly id: string;
   readonly credential: string;
   readonly scope: string;
@@ -182,6 +198,7 @@ export interface TicketClaims {
   readonly paths: readonly string[];
   // The patterns the queued action left out. Absent when it left out none.
   readonly except?: readonly string[];
+  readonly symbols?: SymbolScope;
   readonly queuedAt: number;
 }
 
@@ -203,9 +220,10 @@ export function decodeTicket(token: unknown, issuer: string): TicketClaims {
     }
     throw error;
   }
-  const { v, id, credential, scope, repo, paths, except, queuedAt } = raw;
+  const { v, id, credential, scope, repo, paths, except, symbols, queuedAt } =
+    raw;
   if (
-    v !== 1 ||
+    (v !== 1 && v !== 2) ||
     typeof id !== 'string' ||
     !/^[0-9a-f]{32}$/.test(id) ||
     typeof credential !== 'string' ||
@@ -228,6 +246,7 @@ export function decodeTicket(token: unknown, issuer: string): TicketClaims {
     repo,
     paths: paths as string[],
     ...(except === undefined ? {} : { except: except as string[] }),
+    ...(symbols === undefined ? {} : { symbols: canonicalSymbols(symbols) }),
     queuedAt: queuedAt as number,
   };
 }

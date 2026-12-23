@@ -119,11 +119,11 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: 'session',
     title: 'What this credential may do',
     description:
-      'Says who the credential is for, which repository and paths it reaches for one scope, and when it expires. Call it first. Refused as `expired` or `revoked` when the credential no longer works.',
+      'Says who the credential is for, which repository, paths and symbols it reaches for one scope, and when it expires. Call it first. Refused as `expired` or `revoked` when the credential no longer works.',
     inputSchema: object({
       scope: {
         type: 'string',
-        enum: ['read', 'edit', 'integrate'],
+        enum: ['read', 'edit', 'review', 'integrate'],
         description: 'The scope to check, read when left out.',
       },
     }),
@@ -442,6 +442,17 @@ export const TOOLS: readonly ToolDefinition[] = [
       'checkpoint',
     ]),
     annotations: WRITE,
+  },
+  {
+    name: 'approve',
+    title: 'Approve a proposed checkpoint',
+    description:
+      'Records a review of this exact proposal and returns signed evidence to cite when landing. Requires review over every change.',
+    inputSchema: object({ workspace, checkpoint: checkpointRef }, [
+      'workspace',
+      'checkpoint',
+    ]),
+    annotations: { ...WRITE, idempotentHint: false },
   },
   {
     name: 'land',
@@ -781,6 +792,8 @@ async function call(
       );
     case 'propose':
       return client.propose(given(args, 'workspace'), checkpointOf(args));
+    case 'approve':
+      return client.approve(given(args, 'workspace'), checkpointOf(args));
     case 'land':
       if (args.evidence !== undefined && !Array.isArray(args.evidence)) {
         throw new ToolInputError('evidence must be a list of record ids');
@@ -897,6 +910,7 @@ export class Tools {
       previous.repo !== credential.repo ||
       previous.did !== credential.did ||
       previous.seed !== credential.seed ||
+      JSON.stringify(previous.symbols) !== JSON.stringify(credential.symbols) ||
       JSON.stringify(previous.paths) !== JSON.stringify(credential.paths) ||
       JSON.stringify(previous.except ?? []) !==
         JSON.stringify(credential.except ?? [])
@@ -909,6 +923,9 @@ export class Tools {
         token: credential.token,
         covered: {
           paths: credential.paths,
+          ...(credential.symbols === undefined
+            ? {}
+            : { symbols: credential.symbols }),
           ...(credential.except === undefined
             ? {}
             : { except: credential.except }),

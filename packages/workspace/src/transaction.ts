@@ -4,6 +4,7 @@ import {
   type Declaration,
   type DeclaredChange,
   type IdentifiedSymbol,
+  type IdentityMap,
   type Locator,
   locatorKey,
   type SemanticModel,
@@ -119,6 +120,9 @@ export interface TransactionRecord {
   readonly analyzer: AnalyzerVersion;
   readonly steps: readonly RecordedStep[];
   readonly reverts?: string;
+  // Every stable target and affected declaration path across all previews.
+  // Absent if any step requires file authority.
+  readonly effects?: readonly (readonly [string, readonly string[]])[];
   // Journal-only continuity records. A later inverse can restore these ids
   // even after the graph has discarded its in-memory change history.
   readonly ended?: readonly IdentityEvent[];
@@ -626,6 +630,36 @@ function inverseTarget(
   );
 }
 
+// A declaration edit can change the module boundary and split a merged
+// symbol in another file. Compare each preview with its immediate predecessor
+// so a later step cannot conceal that change. A birth or loss needs a file grant.
+function collectEffects(
+  before: IdentityMap,
+  after: IdentityMap,
+  target: Target,
+  effects: Map<string, Set<string>>
+): boolean {
+  if (typeof target !== 'string' || before.symbols.size !== after.symbols.size)
+    return false;
+  for (const [id, prior] of before.symbols) {
+    const next = after.symbols.get(id);
+    if (next === undefined || next.unverified !== prior.unverified)
+      return false;
+    if (
+      id !== target &&
+      prior.locators.length === next.locators.length &&
+      prior.locators.every((l) => after.byLocator.get(locatorKey(l)) === id)
+    )
+      continue;
+    if (prior.unverified) return false;
+    const paths = effects.get(id) ?? new Set<string>();
+    for (const l of prior.locators) paths.add(l.path);
+    for (const l of next.locators) paths.add(l.path);
+    effects.set(id, paths);
+  }
+  return true;
+}
+
 // Each preview starts from the same head and applies the cumulative changes
 // as one entry. Thus ids of symbols born within the batch use their birth
 // locators, and no provisional id ever enters the committed record.
@@ -655,6 +689,8 @@ export async function prepare(
   const removed = new Map<string, IdentityEvent>();
   const after = new Map<string, string | null>();
   const records: RecordedStep[] = [];
+  const effects = new Map<string, Set<string>>();
+  let stable = true;
   const objects: ObjectWrite[] = [];
   let total = 0;
   let model = base;
@@ -819,6 +855,9 @@ export async function prepare(
     if (model.bounds !== null)
       throw new WorkspaceError('graph_unavailable', model.bounds);
     validate?.(model);
+    stable &&=
+      'target' in intent &&
+      collectEffects(before, model.identity, intent.target, effects);
     // Keep the last live locator, which may have changed earlier in the
     // transaction. The inverse needs it before it can undo those changes.
     for (const { id } of change.ended) {
@@ -832,6 +871,11 @@ export async function prepare(
     (e) => !model.identity.symbols.has(e.symbol.id)
   );
   const transaction: TransactionRecord = {
+    ...(stable
+      ? {
+          effects: [...effects].map(([id, paths]) => [id, [...paths]] as const),
+        }
+      : {}),
     ...(ended.length > 0 ? { ended } : {}),
     ...(restored.length > 0 ? { restored } : {}),
     observed: request.observed,

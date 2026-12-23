@@ -84,11 +84,12 @@ export {
   assertPath,
   assertPattern,
   canonicalGrants,
+  canonicalSymbols,
   PRINCIPAL_KINDS,
   patternCovers,
   reaches,
   SCOPES,
 } from './scope';
-export type { Grant, PrincipalKind, Scope } from './scope';
+export type { Grant, PrincipalKind, Scope, SymbolScope } from './scope';
 export { decodeCredential } from './token';
 export type { CredentialClaims, ServiceSigner } from './token';

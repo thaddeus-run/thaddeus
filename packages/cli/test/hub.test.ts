@@ -649,15 +649,37 @@ describe('thaddeus hub agent', () => {
       expiresAt: 0,
     });
 
-    const forced = await cli(ownerHome, hub, [
+    const analyzer = { family: 'typescript', version: 'v1' };
+    const id = 'a'.repeat(64);
+    writeFileSync(
+      join(ownerHome, 'targets.json'),
+      JSON.stringify({
+        state: 'ready',
+        analyzer,
+        file: { symbols: [{ id, ambiguous: false, unverified: false }] },
+      })
+    );
+    const restrict = [
       'agent',
       'acme/small',
       '--out',
       out,
       '--force',
-    ]);
+      '--at',
+      'targets.json',
+      '--symbols',
+    ];
+    expect(
+      (await cli(ownerHome, hub, [...restrict, 'b'.repeat(64)])).code
+    ).toBe(2);
+    expect(readCredential(out)).toEqual(after);
+    const forced = await cli(ownerHome, hub, [...restrict, id]);
     expect(forced.code).toBe(0);
-    expect(readCredential(out).did).not.toBe(first.did);
+    const scoped = readCredential(out);
+    expect(
+      decodeCredential(scoped.token, scoped.service).grants[0].symbols
+    ).toEqual({ ...analyzer, ids: [id] });
+    expect(scoped.did).not.toBe(first.did);
   });
 
   test('a renewal after the organization was renamed asks under its new handle and writes it into the file', async () => {

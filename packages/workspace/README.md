@@ -84,6 +84,7 @@ const found = await client.query(ws.id, { text: 'timeout' });
 | `checkpoint`   | `edit`            | Names what the workspace holds now                     |
 | `checkpoints`  | `read`            | The checkpoints in order, with their proposals         |
 | `propose`      | `edit`            | Offers a checkpoint for landing on its base's view     |
+| `approve`      | `review`          | Records signed evidence for the proposed checkpoint    |
 | `land`         | `integrate`       | Makes a proposed checkpoint the view's next version    |
 
 `openSession` and `closeSession` issue and revoke the credential a session is.
@@ -186,8 +187,8 @@ current content id, or null for a new file. Target a symbol born earlier in this
 transaction with `{ born: locator }`. One transaction takes up to 50 steps, 200
 paths and 8 MiB of output including intermediate versions.
 
-The service needs read access to the whole workspace and edit access to every
-affected file. It checks the observed journal position and revision, then checks
+With file grants, the caller needs read access to the whole workspace and edit
+access to every affected file. The service checks the observation, then checks
 each target at the current head. A later caller joins a rename. A changed
 function hash or locator fails with `stale_precondition`. Rename requires every
 included TypeScript and JavaScript file to parse. The service refuses ambiguous
@@ -195,6 +196,36 @@ references and name conflicts. For generated references pass the generator's
 output in `generated: [{ path, expect, text }]` on the rename. The service never
 runs the generator. The result lists up to 200 mentions in comments and strings
 per rename.
+
+### Restrict an agent to selected symbols
+
+Select full ids from a ready `edit-targets` result. On a service with the same
+analyzer, issue the credential with the member's linked key.
+
+```sh
+thaddeus hub agent acme/web --out scoped.json --scope read,edit \
+  --paths 'src/**' --symbols "$id" --at before.json
+```
+
+In the SDK, pass `symbols: { ...answer.analyzer, ids: [id] }` in the grant and
+in the client's `covered` alongside `paths`. The service resolves the ids on the
+full graph. Only matching declarations and permitted reference sites are
+visible. Whole files, text searches and mentions remain private. A declared
+rename or move keeps the id, subject to the new paths. An unknown, ambiguous or
+unverified id or a different analyzer prevents the action.
+
+Each structured step needs both read and edit permission for its target and
+every path it changes. File steps, generated replacements and new declarations
+addressed by birth locator require file grants. This also applies to a step that
+creates or retires another identity. Renaming a container requires permission
+for members whose locators change. For a symbol grant the service checks the
+entire journal through the selected checkpoint before proposing, approving or
+landing it. Journal entries that predate the identity checks require file
+grants. `client.approve(workspace, name)` requires `review` and returns signed
+evidence for that proposal only. Pass its id in `evidence` to `land`, which
+requires `integrate`.
+
+### Transaction records
 
 The transaction record names the base and result revisions, analyzer and ordered
 steps. Each edit replaces bytes `[start, end)` of the step's before image with
@@ -380,7 +411,7 @@ from `@thaddeus.run/graph/typescript`, or a function that loads one; without it
 `graph` answers `unavailable`. The service brings one model per workspace
 forward from the journal, at most `graphEntries` entries a call, and rebuilds it
 after a restart with the same ids. Only a caller who may read every file gets
-it. The `edit-targets` call selects one file from this graph.
+the full graph. The `edit-targets` call selects one file from this graph.
 
 A host with its own transport calls `callWorkspace`. Every call carries the
 `digest` its caller signed, which the transport works out again from what it
@@ -392,10 +423,9 @@ second digest, `readDigest`: the digest of the same request with an empty body,
 as the client signs it. A patch without one is refused too.
 
 A host that limits storage passes `storing`, which runs when a `create`,
-`write`, `patch`, `share`, `checkpoint`, `propose` or `land` is about to store
-something new. A request sent again is answered from what it committed without
-that check, so a write that committed just under the limit still gets its
-answer.
+`write`, `patch`, `share`, `checkpoint`, `propose`, `approve` or `land` is about
+to store something new. Each approval records fresh evidence. A write retried
+with the same id gets its original answer without another storage check.
 
 Moving a workspace to a newer base (THA-11) and discarding one (THA-156) remain
 future work. `@thaddeus.run/mcp` serves these calls as MCP tools, and
@@ -448,9 +478,11 @@ if (found.answer.kind === 'symbols') {
 Each answer has at most 200 rows and sets `truncated` if more matched. The
 version binds the workspace, base head, journal position, readable tree
 revision, access and analyzer. With full access the revision matches a
-checkpoint at that position. The service filters paths before analysis for
-scoped readers. Metadata queries have null analyzer and coverage, so use their
-version ids with other metadata queries.
+checkpoint at that position. For path grants, the service filters paths before
+analysis. For symbol grants, it resolves on the full tree and filters rows
+before pagination. Symbol grants return zero work counts and null coverage
+because the full model includes private files. Metadata queries have null
+analyzer and coverage, so use their version ids with other metadata queries.
 
 Each poll rechecks access. For `references` and `callers`, pass the version id
 from the symbol lookup as the fourth argument to `subscribe`. The first poll

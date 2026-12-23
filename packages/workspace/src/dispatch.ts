@@ -144,6 +144,9 @@ export async function callWorkspace(
         scope: session.scope,
         paths: authorization.paths,
         except: authorization.except,
+        ...(authorization.symbols === undefined
+          ? {}
+          : { symbols: authorization.symbols }),
         expiresAt: authorization.expiresAt,
         policyVersion: authorization.policyVersion,
         now: (service.now ?? Date.now)(),
@@ -200,6 +203,13 @@ export async function callWorkspace(
       );
     case 'propose':
       return workspaces.propose(
+        authorization,
+        id,
+        input as ProposeInput,
+        options
+      );
+    case 'approve':
+      return workspaces.approve(
         authorization,
         id,
         input as ProposeInput,

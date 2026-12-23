@@ -123,6 +123,7 @@ thaddeus hub migrate <server-url> <source-repo> --to <org>/<repo> [--json]
 thaddeus hub status <org>/<repo> [--json]
 thaddeus hub rollback <org>/<repo> [--yes] [--json]
 thaddeus hub agent <org>/<repo> --out <file> [--scope read,edit] [--paths a,b]
+                   [--symbols id,... --at targets.json]
                    [--except a,b] [--ttl 15m] [--force] [--json]
 thaddeus hub agent --renew <file> [--ttl 15m] [--json]
 
@@ -154,9 +155,11 @@ thaddeus hub agent --renew <file> [--ttl 15m] [--json]
   agent makes a new agent key and writes it, with a session cut from your own
   grants in <org>/<repo>, to one credential file readable only by you. Give
   the file to the agent and serve it with 'thaddeus mcp --credential <file>'.
-  --scope takes read, edit and integrate (default read,edit; integrate lets
+  --scope takes read, edit, review and integrate (default read,edit; integrate lets
   the agent land its own changes). --paths and --except narrow it to path
-  patterns. --ttl is at most 1h for an agent; the default is 15m. An existing
+  patterns. --symbols restricts those paths to stable ids from the ready
+  edit-targets result saved in --at. File reads and writes then fail.
+  --ttl is at most 1h for an agent; the default is 15m. An existing
   file is refused unless --force. --renew <file> opens a new session for the
   same key, with the grants the service signed into the old one, and writes
   it into the same file, so the agent goes on in its workspaces. See
@@ -168,8 +171,8 @@ thaddeus hub agent --renew <file> [--ttl 15m] [--json]
   Protocol, on stdin and stdout, for one agent credential file from
   'thaddeus hub agent'. The tools are the workspace calls under their own
   names: session, create, list, get, files, changes, read, write, patch,
-  edit-targets, query, members, share, checkpoint, checkpoints, propose and land. Each call
-  is signed with the agent's key in the file. The file is read again when it
+  edit-targets, query, members, share, checkpoint, checkpoints, propose, approve and land.
+  Each call is signed with the agent's key in the file. The file is read again when it
   changes, so a session renewed with 'thaddeus hub agent --renew' takes
   effect at the next call. stdout carries only JSON-RPC messages, in every
   mode; diagnostics and failures go to stderr. Add it to Claude Code with

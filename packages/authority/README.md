@@ -99,6 +99,20 @@ it touches, and `Authorization.allows` then answers false for the excluded
 paths. A grant without `except` signs and encodes as it did before exclusions
 existed.
 
+To narrow a grant to stable declarations, include `symbols` with the analyzer
+`family`, `version` and one to 200 full symbol `ids`. The action must name a
+subset under that analyzer. Each id needs the requested operation on every
+requested path. Exclusions still win. Symbol actions never pass `allows(path)`
+or `whole`. Their signed credentials and queued tickets use format 2.
+
+Use the
+[workspace service](../workspace/README.md#restrict-an-agent-to-selected-symbols)
+to resolve the ids and check the journal. Share the same backend instance
+between the service, authority and custody. Only that trusted service may open
+the analyzer's file inputs for a symbol action. Workspace approvals use format 2
+and sign the proposal id, candidate, policy version and symbol restriction
+(`null` for a file reviewer). Direct candidate approvals keep format 1.
+
 A landing names its base and an attempt, cites evidence by id, and the view's
 rule decides what it needs:
 

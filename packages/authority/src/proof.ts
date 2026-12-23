@@ -14,9 +14,11 @@ import {
   assertTenant,
   canonicalExcept,
   canonicalGrants,
+  canonicalSymbols,
   type Grant,
   type PrincipalKind,
   type Scope,
+  type SymbolScope,
 } from './scope';
 
 // A holder's signature over one request, with the freshness inputs that make
@@ -45,6 +47,7 @@ export interface Action {
   readonly repo: string;
   readonly paths: readonly string[];
   readonly except?: readonly string[];
+  readonly symbols?: SymbolScope;
   readonly digest?: string;
 }
 
@@ -93,6 +96,8 @@ export function canonicalAction(action: Action): Action {
   }
   for (const pattern of action.paths) assertPattern(pattern);
   const except = canonicalExcept(action.except);
+  if (action.symbols !== undefined && action.scope === 'execute')
+    throw new AuthorityError('malformed', 'execution needs file authority');
   if (
     action.digest !== undefined &&
     (typeof action.digest !== 'string' || action.digest.length > 256)
@@ -105,6 +110,9 @@ export function canonicalAction(action: Action): Action {
     repo: action.repo,
     paths: [...new Set(action.paths)].sort(byCodeUnit),
     ...(except.length === 0 ? {} : { except }),
+    ...(action.symbols === undefined
+      ? {}
+      : { symbols: canonicalSymbols(action.symbols) }),
     ...(action.digest === undefined ? {} : { digest: action.digest }),
   };
 }
@@ -127,6 +135,7 @@ export function actionBody(token: string, action: Action): unknown {
     a.paths,
     a.digest ?? '',
     ...(a.except === undefined ? [] : [a.except]),
+    ...(a.symbols === undefined ? [] : [a.symbols]),
   ];
 }
 

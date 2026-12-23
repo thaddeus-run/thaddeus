@@ -1,4 +1,8 @@
-import type { Scope } from '@thaddeus.run/authority';
+import {
+  canonicalSymbols,
+  type Scope,
+  type SymbolScope,
+} from '@thaddeus.run/authority';
 import { Identity } from '@thaddeus.run/identity';
 import {
   chmodSync,
@@ -47,6 +51,7 @@ export interface AgentCredential {
   readonly scopes: readonly Scope[];
   readonly paths: readonly string[];
   readonly except?: readonly string[];
+  readonly symbols?: SymbolScope;
   // The member whose grants the session was cut from.
   readonly principal: string;
 }
@@ -123,6 +128,14 @@ export function parseCredential(
   if (scopes.some((s) => !SCOPE_NAMES.includes(s))) {
     fail(path, `scopes holds something other than ${SCOPE_NAMES.join(', ')}`);
   }
+  let symbols: SymbolScope | undefined;
+  if (v.symbols !== undefined) {
+    try {
+      symbols = canonicalSymbols(v.symbols);
+    } catch {
+      fail(path, 'invalid symbol scope');
+    }
+  }
   const paths = strings(path, 'paths', v.paths);
   const except =
     v.except === undefined ? undefined : strings(path, 'except', v.except);
@@ -138,6 +151,7 @@ export function parseCredential(
     token: v.token as string,
     expiresAt: v.expiresAt,
     scopes: scopes as Scope[],
+    ...(symbols === undefined ? {} : { symbols }),
     paths,
     ...(except === undefined || except.length === 0 ? {} : { except }),
     principal: v.principal as string,

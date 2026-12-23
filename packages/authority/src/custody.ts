@@ -163,11 +163,12 @@ export class KeyCustody {
 
   /** Encrypts plaintext for `path` under an `edit` authorization. */
   async seal(
-    authorization: Authorization,
+    auth: Authorization,
     path: string,
-    plaintext: Uint8Array
+    plaintext: Uint8Array,
+    store?: Backend
   ): Promise<SealedContent> {
-    return this.#gate(authorization, 'edit', path, async (checked) => {
+    return this.#gate(auth, 'edit', path, store, async (checked) => {
       await ready();
       const key = await this.#dataKey(checked.claims.tenant, checked.repo);
       const nonce = sodium.randombytes_buf(
@@ -192,11 +193,12 @@ export class KeyCustody {
    * lands meanwhile still withholds the content.
    */
   async open(
-    authorization: Authorization,
+    auth: Authorization,
     path: string,
-    sealed: SealedContent
+    sealed: SealedContent,
+    store?: Backend
   ): Promise<Uint8Array> {
-    return this.#gate(authorization, 'read', path, async (checked) => {
+    return this.#gate(auth, 'read', path, store, async (checked) => {
       if (
         sealed === null ||
         typeof sealed !== 'object' ||
@@ -230,7 +232,7 @@ export class KeyCustody {
         );
       }
       await this.#record(checked, 'plaintext.read', path, 'allow');
-      this.#authority.check(authorization);
+      this.#authority.check(auth);
       return plaintext;
     });
   }
@@ -241,6 +243,7 @@ export class KeyCustody {
     authorization: Authorization,
     scope: Scope,
     path: string,
+    workspace: Backend | undefined,
     work: (checked: Checked) => Promise<T>
   ): Promise<T> {
     const internals = internalsOf(authorization);
@@ -265,7 +268,15 @@ export class KeyCustody {
           `${event} needs a ${scope} authorization, not ${action.scope}`
         );
       }
-      if (!reaches(action.paths, action.except ?? [], path)) {
+      // Only the workspace service, identified by its store, may open
+      // analyzer inputs for a symbol action. Its result is filtered at
+      // the graph boundary. Sealing still needs the actual changed path.
+      const semantic = action.symbols !== undefined;
+      if (
+        (semantic && workspace !== this.#backend) ||
+        (!(semantic && scope === 'read') &&
+          !reaches(action.paths, action.except ?? [], path))
+      ) {
         throw new AuthorityError(
           'scope_denied',
           `${path} is outside the authorized paths`
