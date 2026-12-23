@@ -1,3 +1,4 @@
+import { proveChangePolicy } from '@thaddeus.run/authority';
 import { TypeScriptAnalyzer } from '@thaddeus.run/graph/typescript';
 import { Identity } from '@thaddeus.run/identity';
 import { contentKey } from '@thaddeus.run/migrate';
@@ -8,6 +9,7 @@ import {
   authorize,
   del,
   editor,
+  fp,
   id,
   migrated,
   put,
@@ -223,6 +225,10 @@ test('THA-148 restricts every site to the symbol grant and rejects a stale or ca
     { path: app },
   ]);
   await refused(agent.indexed(w, { kind: 'diff', path: api }), 'scope_denied');
+  await refused(
+    agent.indexed(w, { kind: 'semantic-diff', to: 'private' }),
+    'scope_denied'
+  );
   await refused(agent.indexed(w, calls), 'malformed');
   const control = new AbortController();
   const interrupted = new WorkspaceClient({
@@ -310,4 +316,337 @@ test('THA-148 interleaved comparisons resume bounded scans without exposing hidd
   });
   expect(rest.answer.rows).toMatchObject([{ path: app }, { path: 'src/z.ts' }]);
   expect(rest.next).toBeNull();
+});
+
+test('THA-37 compares pinned entries, including a mixed rename and its callers, after later saves', async () => {
+  const { full, ws, reader, shared, restart, s } = await fixture();
+  const w = ws.id;
+  await full.write(w, [
+    put(
+      app,
+      "import {run} from './api'; export function start() { return run() }"
+    ),
+  ]);
+  const start = await full.checkpoint(w, 'start');
+  const graph = await full.editTargets(w, api);
+  const run = graph.file!.symbols[0];
+  const caller = (await full.editTargets(w, app)).file!.symbols[0].id;
+  await full.transaction(w, {
+    retry: 'mixed',
+    observed: graph.at!,
+    steps: [
+      {
+        kind: 'rename-symbol',
+        target: run.id!,
+        expect: { locator: run.locator },
+        to: 'go',
+      },
+      {
+        kind: 'write',
+        path: 'extra.ts',
+        expect: null,
+        text: 'export const extra = 1',
+      },
+    ],
+  });
+  await full.patch(w, [fp(api, 'return 2', 'return 3')]);
+  const end = await full.checkpoint(w, 'end');
+  const query = { kind: 'semantic-diff', from: start.seq, to: 'end' } as const;
+  const first = await full.indexed(w, query, { limit: 1 });
+  expect(first.answer).toMatchObject({
+    analysis: 'verified',
+    binding: {
+      workspace: w,
+      base: ws.base,
+      analyzer: graph.analyzer,
+      policyVersion: s.authority.policy('acme').version,
+      from: {
+        checkpoint: start.id,
+        journal: start.journal,
+        revision: start.revision,
+      },
+      to: { checkpoint: end.id, journal: end.journal, revision: end.revision },
+    },
+  });
+  await full.write(w, [del(api)]);
+  await restart();
+  const resume = { version: first.version, after: first.next! };
+  const last = await full.indexed(w, query, resume);
+  const rows = [...first.answer.rows, ...last.answer.rows];
+  expect(rows).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        kind: 'intent',
+        operation: 'rename-symbol',
+        to: 'go',
+      }),
+      expect.objectContaining({
+        kind: 'symbol',
+        id: run.id,
+        change: 'renamed',
+      }),
+      expect.objectContaining({
+        kind: 'symbol',
+        change: 'added',
+        after: [expect.objectContaining({ name: 'extra' })],
+      }),
+      expect.objectContaining({
+        kind: 'call',
+        evidence: 'changed-symbol',
+        target: run.id,
+        caller,
+        path: app,
+        side: 'after',
+      }),
+      expect.objectContaining({
+        kind: 'file',
+        path: api,
+        classification: 'logical',
+        patch: expect.objectContaining({
+          text: expect.stringContaining('+export function go() { return 3 }'),
+        }),
+      }),
+    ])
+  );
+  await refused(
+    full.indexed(w, { ...query, from: undefined }, resume),
+    'stale_result'
+  );
+  await refused(
+    full.indexed(w, { ...query, from: 'end', to: 'start' }),
+    'malformed'
+  );
+  await full.share(w, [shared], 0);
+  await refused(reader.indexed(w, query), 'scope_denied');
+});
+
+test('THA-37 comments, hand renames and unparsed changes never grant a review exemption', async () => {
+  const { full, ws } = await fixture();
+  const w = ws.id;
+  const compare = async (from: string, to: string) => {
+    await full.checkpoint(w, to);
+    const { answer } = await full.indexed(w, {
+      kind: 'semantic-diff',
+      from,
+      to,
+    });
+    if (answer.kind !== 'semantic-diff')
+      throw new Error('expected semantic diff');
+    expect(answer.review).toBe('preserve');
+    return answer;
+  };
+  await full.checkpoint(w, 'base');
+  await full.patch(w, [fp(api, 'return 2', '/* why */ return 2')]);
+  expect(await compare('base', 'notes')).toMatchObject({
+    analysis: 'heuristic',
+    rows: [{ kind: 'file', classification: 'comment-only' }],
+  });
+  await full.patch(w, [fp(api, 'run()', 'manual()')]);
+  const renamed = await compare('notes', 'manual');
+  expect(
+    renamed.rows
+      .filter((r) => r.kind === 'symbol')
+      .map((r) => r.change)
+      .sort()
+  ).toEqual(['added', 'removed']);
+  await full.patch(w, [fp(api, 'manual()', 'manual(')]);
+  expect(await compare('manual', 'broken')).toMatchObject({
+    analysis: 'unavailable',
+    rows: [
+      { kind: 'file', classification: 'unavailable', reason: 'syntax' },
+      {
+        kind: 'symbol',
+        change: 'unverified',
+        id: renamed.rows
+          .filter((r) => r.kind === 'symbol')
+          .find((r) => r.change === 'added')?.id,
+      },
+    ],
+  });
+});
+
+test('THA-37 the base diff keeps patches without an analyzer and rejects an old policy version', async () => {
+  const s = await service({ graph: { graphEntries: 1 } });
+  const { owner } = await migrated(s);
+  const client = new WorkspaceClient({
+    url: 'http://service/acme',
+    tenant: 'acme',
+    repo: 'web',
+    key: owner,
+    token: await session(s, owner, { kind: 'human', grants: editor() }),
+    fetch: createWorkspaceHandler(s),
+  });
+  const w = await client.create();
+  const query = { kind: 'semantic-diff', to: 'candidate' } as const;
+  await client.write(w.id, [put(api, 'let n = 1')]);
+  await client.patch(w.id, [fp(api, '1', '2')]);
+  await client.checkpoint(w.id, query.to);
+  const behind = await refused(client.indexed(w.id, query), 'stale_result');
+  expect(behind.details?.reason).toBe('behind');
+  const { version, answer } = await client.indexed(w.id, query);
+  expect(answer).toMatchObject({
+    analysis: 'unavailable',
+    review: 'preserve',
+    binding: { from: { revision: w.base.revision }, analyzer: null },
+    rows: [
+      {
+        path: api,
+        classification: 'unavailable',
+        patch: { text: expect.stringContaining('+let n = 2') },
+      },
+    ],
+  });
+  const policy = s.authority.policy('acme');
+  const change = {
+    tenant: 'acme',
+    service: s.authority.did,
+    admin: owner.did,
+    expectedVersion: policy.version,
+    policy: { admins: policy.admins, members: policy.members },
+  };
+  await s.authority.changePolicy(
+    change,
+    proveChangePolicy(owner, change, { now: s.clock.now() })
+  );
+  await refused(client.indexed(w.id, query, { version }), 'stale_result');
+});
+
+test('THA-37 identical file revisions can retire and replace a symbol', async () => {
+  const { full, ws } = await fixture();
+  const start = await full.checkpoint(ws.id, 'original');
+  const original = (await full.editTargets(ws.id, api)).file!.symbols[0].id;
+  await full.write(ws.id, [del(api)]);
+  await full.write(ws.id, [put(api, 'export function run() { return 2 }')]);
+  const end = await full.checkpoint(ws.id, 'replaced');
+  expect(end.revision).toBe(start.revision);
+  const { answer } = await full.indexed(ws.id, {
+    kind: 'semantic-diff',
+    from: start.seq,
+    to: end.seq,
+  });
+  if (answer.kind !== 'semantic-diff')
+    throw new Error('expected semantic diff');
+  expect(answer.rows.some((r) => r.kind === 'file')).toBeFalse();
+  expect(answer.rows.filter((r) => r.kind === 'symbol')).toMatchObject([
+    { change: 'removed', id: original },
+    {
+      change: 'added',
+      id: (await full.editTargets(ws.id, api)).file!.symbols[0].id,
+    },
+  ]);
+});
+
+test('THA-37 follows a redirected call and separates comment edits from declaration changes', async () => {
+  const {
+    full,
+    ws: { id: w },
+  } = await fixture();
+  const source = `export function a() { return 1 }
+export function b() { return 2 }
+export { a as run, b as stop }
+export const n = 1`;
+  await full.write(w, [
+    put(api, source),
+    put(app, "import {run, stop} from './api'; run(); stop();"),
+    put('left.ts', "export {a as f} from './src/api'"),
+    put('right.ts', 'export {}'),
+    put('aliases.ts', "export {a as f, a as foo} from './src/api'"),
+    put('short.ts', "import * as api from './aliases'; api.f()"),
+    put('other.js', 'export class Widget {}'),
+    put(
+      'both.ts',
+      "import * as left from './left'; import * as right from './right'; left.f?.(); right.f?.()"
+    ),
+    put(
+      'types.js',
+      `/**
+ * @typedef {object} Options
+ * @property {string} title old description
+ */
+export const v = 1;
+/** @returns {keyof [string]} */
+export function typed() {}
+/** @returns {import("./other.js").Widget} */
+export function widget() {}`
+    ),
+  ]);
+  const [a, b] = (await full.editTargets(w, api)).file!.symbols;
+  await full.checkpoint(w, 'before');
+  await full.patch(w, [
+    {
+      path: api,
+      edits: [
+        { find: 'a as run, b as stop', replace: 'b as run, a as stop' },
+        { find: 'return 1', replace: '/* Contact dev@example.com */ return 1' },
+        { find: 'const n', replace: 'let n' },
+      ],
+    },
+    fp(app, 'stop();', 'stop(); run();'),
+    fp('short.ts', 'api.f()', 'api.foo()'),
+    fp('left.ts', "export {a as f} from './src/api'", 'export {}'),
+    fp('right.ts', 'export {}', "export {a as f} from './src/api'"),
+    fp('both.ts', 'import * as left', '// note\nimport * as left'),
+    {
+      path: 'types.js',
+      edits: [
+        { find: 'keyof', replace: 'readonly' },
+        { find: 'import(', replace: 'typeof import(' },
+        { find: 'old description', replace: 'new description' },
+      ],
+    },
+  ]);
+  await full.checkpoint(w, 'after');
+  const { answer } = await full.indexed(w, {
+    kind: 'semantic-diff',
+    from: 'before',
+    to: 'after',
+  });
+  if (answer.kind !== 'semantic-diff')
+    throw new Error('expected semantic diff');
+  expect(
+    answer.rows.filter((r) => r.kind === 'call' && r.path === app)
+  ).toMatchObject([
+    { side: 'before', target: a.id, evidence: 'changed-edge' },
+    { side: 'before', target: b.id, evidence: 'changed-edge' },
+    { side: 'after', target: b.id, evidence: 'changed-edge' },
+    { side: 'after', target: a.id, evidence: 'changed-edge' },
+    { side: 'after', target: b.id, evidence: 'edited-range' },
+  ]);
+  expect(
+    answer.rows.filter((r) => r.kind === 'reference' && r.path === app)
+  ).toHaveLength(9);
+  expect(
+    answer.rows
+      .filter((r) => r.kind === 'call' || r.kind === 'reference')
+      .filter((r) => r.path === 'both.ts' && r.target === a.id)
+      .map((r) => [r.kind, r.side])
+  ).toEqual([
+    ['reference', 'before'],
+    ['call', 'before'],
+    ['reference', 'after'],
+    ['call', 'after'],
+  ]);
+  expect(
+    answer.rows.filter((r) => r.kind === 'call' && r.path === hidden)
+  ).toMatchObject([
+    { side: 'before', target: a.id },
+    { side: 'after', target: b.id },
+  ]);
+  expect(
+    answer.rows
+      .filter((r) => r.kind === 'symbol')
+      .map((r) => r.after[0].name)
+      .sort()
+  ).toEqual(['n', 'typed', 'widget']);
+  expect(
+    answer.rows.filter(
+      (r) =>
+        (r.kind === 'reference' || r.kind === 'call') && r.path === 'short.ts'
+    )
+  ).toMatchObject([
+    { kind: 'reference', side: 'before', evidence: 'edited-range' },
+    { kind: 'call', side: 'before', evidence: 'edited-range' },
+    { kind: 'reference', side: 'after', evidence: 'edited-range' },
+    { kind: 'call', side: 'after', evidence: 'edited-range' },
+  ]);
 });

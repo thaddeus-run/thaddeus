@@ -9,6 +9,7 @@ import {
 } from '@thaddeus.run/authority';
 import {
   type Analyzer,
+  DEFAULT_LIMITS,
   ModelLimitError,
   type ModelLimits,
   RULES_PATH,
@@ -46,6 +47,7 @@ import {
 } from './graph';
 import {
   checkCancelled,
+  coverageOf,
   HistoryIndex,
   type IndexedAnswer,
   type IndexedQuery,
@@ -153,6 +155,12 @@ import {
   type WorkspaceMember,
   type WorkspaceMeta,
 } from './records';
+import {
+  comparison,
+  type DiffBinding,
+  intents,
+  type SemanticDiffRow,
+} from './semantic-diff';
 import {
   checkAnalyzer,
   checkRecord,
@@ -274,6 +282,12 @@ interface GraphSlot {
     rows: PathChange[];
   }[];
   symbols?: SymbolIndex;
+  review?: {
+    state: State;
+    before?: SemanticModel | null;
+    intent: ReturnType<typeof intents>;
+    analyzerChanged: boolean;
+  };
   model: SemanticModel | null;
   // What the last call that did any work did, so a call that finds the
   // graph current still says how it got there.
@@ -1377,7 +1391,55 @@ export class Workspaces {
       'thaddeus.query.access.v1',
       JSON.stringify([key, authorization.subject, policy, members])
     );
+    if (query.kind === 'semantic-diff' && scoped) denied();
     const base = await this.#base(state.meta);
+    // Analysis and replay may have waited on storage or another reader.
+    // Recheck the grant and membership before returning any projection.
+    const confirm = async () => {
+      await this.#syncMembers(state);
+      const current = await this.#enter(authorization, 'read', 'symbols');
+      this.#access(authorization, state);
+      this.#refuseDamaged(at.tenant, at.repo, id);
+      if (
+        current.generation !== at.generation ||
+        members !== state.membersVersion ||
+        policy !== this.#authority.policy(at.tenant).version
+      )
+        throw stale();
+      checkCancelled(signal);
+    };
+    if (query.kind === 'semantic-diff') {
+      await this.#syncCheckpoints(state);
+      const from =
+        query.from === undefined ? null : this.#checkpointOf(state, query.from);
+      const to = this.#checkpointOf(state, query.to);
+      if (from !== null && from.journal.seq > to.journal.seq)
+        throw new WorkspaceError(
+          'malformed',
+          'the starting checkpoint follows the end'
+        );
+      const adapter =
+        this.#analyzerSource === undefined
+          ? null
+          : await this.#loadAnalyzer(this.#analyzerSource).catch(() => null);
+      const pair =
+        key +
+        '\nreview\n' +
+        JSON.stringify([from?.id, to.id, adapter?.version]);
+      return this.#withIndex(at, id, pair, async () => {
+        const result = await this.#semanticDiff(
+          authorization,
+          at,
+          state,
+          access,
+          base,
+          this.#slot(pair),
+          { from, to, adapter, policy, visibility, expect, window }
+        );
+        await confirm();
+        return structuredClone(result);
+      });
+    }
     return this.#withIndex(at, id, key, async () => {
       const slot =
         query.kind === 'files'
@@ -1574,26 +1636,231 @@ export class Workspaces {
         }
       }
       checkCancelled(signal);
-      // Analysis and replay may have waited on storage or another reader.
-      // Never publish the old projection after access or the head moved.
       const next = await this.#journalRead(nextKey);
-      await this.#syncMembers(state);
-      const current = await this.#enter(authorization, 'read', 'symbols');
-      this.#access(authorization, state);
-      this.#refuseDamaged(at.tenant, at.repo, id);
-      if (
-        current.generation !== at.generation ||
-        state.seq !== seq ||
-        members !== state.membersVersion ||
-        policy !== this.#authority.policy(at.tenant).version
-      )
-        throw stale();
+      await confirm();
+      if (state.seq !== seq) throw stale();
       if (next !== undefined) throw behind();
       const version = checkedVersion();
       checkCancelled(signal);
       // The host may keep or mutate the result. Never hand it cached rows.
       return structuredClone({ version, answer, coverage, work });
     });
+  }
+
+  // A checkpoint pair gets its own bounded replay slot. Fork at the first
+  // position, then stop at the second, even if the live index is far ahead.
+  async #semanticDiff(
+    authorization: Authorization,
+    at: Served,
+    live: State,
+    access: Access,
+    base: BaseTree,
+    slot: GraphSlot,
+    options: {
+      from: CheckpointRecord | null;
+      to: CheckpointRecord;
+      adapter: Analyzer | null;
+      policy: number;
+      visibility: string;
+      expect?: string;
+      window?: QueryWindow;
+    }
+  ): Promise<IndexedResult> {
+    const { from, to, adapter, policy, visibility, expect, window } = options;
+    const signal = window?.signal;
+    const { meta } = live;
+    const review = (slot.review ??= {
+      state: newState(meta),
+      intent: [],
+      analyzerChanged: false,
+    });
+    const state = review.state;
+    const work = { records: 0, indexedFiles: 0, parsed: 0, resolved: 0 };
+    const endpoint = (point: CheckpointRecord | null) => ({
+      checkpoint: point?.id ?? null,
+      journal: point?.journal ?? { seq: 0, entry: null },
+      revision: point?.revision ?? meta.base.revision,
+    });
+    const binding: DiffBinding = {
+      workspace: meta.id,
+      base: meta.base,
+      from: endpoint(from),
+      to: endpoint(to),
+      policyVersion: policy,
+      analyzer: adapter?.version ?? null,
+      limits: { ...DEFAULT_LIMITS, ...this.#graphLimits },
+      classifier: 1,
+    };
+    const advance = async (
+      target: DiffBinding['from'],
+      checkpoint: CheckpointRecord | null
+    ) => {
+      checkCancelled(signal);
+      const start = state.seq;
+      const until = Math.min(
+        target.journal.seq,
+        start + this.#graphEntries - work.records
+      );
+      await this.#syncJournal(state, until, (entry) => {
+        const recorded = entry.transaction?.analyzer;
+        if (
+          recorded !== undefined &&
+          (recorded.family !== adapter?.version.family ||
+            recorded.version !== adapter.version.version)
+        )
+          review.analyzerChanged = true;
+        if (entry.seq > binding.from.journal.seq)
+          review.intent.push(...intents(entry));
+      });
+      work.records += state.seq - start;
+      if (state.seq < until)
+        throw journalChanged('the journal ends before the checkpoint');
+      if (adapter !== null && slot.stopped === null) {
+        const { update } = await this.#advanceGraph(
+          authorization,
+          at,
+          state,
+          base,
+          adapter,
+          access,
+          slot,
+          'whole',
+          signal
+        );
+        work.parsed += update.parsed;
+        work.resolved += update.resolved;
+      }
+      if (
+        state.seq < target.journal.seq ||
+        (slot.model !== null &&
+          slot.stopped === null &&
+          slot.model.at.seq !== state.seq)
+      )
+        throw stale('behind');
+      if (
+        state.head !== target.journal.entry ||
+        (state.seq > 0 &&
+          (await this.#journalRecord(state, state.seq)).id !== state.head)
+      )
+        throw journalChanged('the checkpoint names a different journal entry');
+      if (checkpoint !== null) {
+        const { changes } = checkpoint;
+        const paths = this.#changedPaths(state);
+        if (
+          checkpoint.base.head !== meta.base.head ||
+          checkpoint.base.revision !== meta.base.revision ||
+          changes.length !== paths.length ||
+          changes.some(
+            ({ path, before, after }, i) =>
+              paths[i] !== path ||
+              (base.ids.get(path) ?? null) !== before ||
+              state.overlay.get(path)?.base !== before ||
+              state.overlay.get(path)?.now !== after
+          ) ||
+          revisionId(contentOf(base, changes)) !== target.revision
+        )
+          throw new WorkspaceError(
+            'invalid_record',
+            'the checkpoint revision does not match the journal'
+          );
+      }
+      return slot.stopped === null ? slot.model : null;
+    };
+    if (review.before === undefined)
+      review.before = (await advance(binding.from, from))?.fork() ?? null;
+    const before = review.before;
+    const after = await advance(binding.to, to);
+    // Keep progress across bounded retries, but let the next comparison
+    // rebuild both endpoints after a transient analyzer failure.
+    if (slot.stopped?.state === 'failed') {
+      slot.review = undefined;
+      slot.model = null;
+      slot.stopped = null;
+    }
+    const left = new Map(from?.changes.map((c) => [c.path, c]));
+    const right = new Map(to.changes.map((c) => [c.path, c]));
+    const changes: PathChange[] = [];
+    for (const path of comparisonPaths([...left.keys()], right.keys())) {
+      const a = left.get(path);
+      const b = right.get(path);
+      const original = base.ids.get(path) ?? null;
+      const start = a === undefined ? original : a.after;
+      const end = b === undefined ? original : b.after;
+      if (start !== end) changes.push({ path, before: start, after: end });
+    }
+    const beforeCoverage = before === null ? null : coverageOf(before);
+    const coverage = after === null ? null : coverageOf(after);
+    const { analysis, rows } = comparison(
+      changes,
+      before,
+      after,
+      adapter,
+      [beforeCoverage, coverage],
+      review.intent,
+      review.analyzerChanged
+    );
+    const version = {
+      ...binding.to.journal,
+      revision: to.revision,
+      workspace: meta.id,
+      base: meta.base.head,
+      access: visibility,
+      analyzer: binding.analyzer,
+      id: digest(
+        'thaddeus.semantic-diff.v1',
+        JSON.stringify([
+          binding,
+          visibility,
+          analysis,
+          beforeCoverage,
+          coverage,
+        ])
+      ),
+    };
+    if (expect !== undefined && expect !== version.id) throw stale();
+    // Only open patches for this page. A binary or oversized input still
+    // has content ids and a classification, even without a text patch.
+    const slice = page(rows, window);
+    const materialized: SemanticDiffRow[] = [];
+    const budget = { remaining: CALL_BYTES };
+    for (const row of slice.rows) {
+      if (row.kind !== 'file') {
+        materialized.push(row);
+        continue;
+      }
+      if (budget.remaining < PATCH_TEXT_BYTES) break;
+      try {
+        const patched = {
+          ...row,
+          patch: await this.#diff(authorization, row, signal, budget),
+        };
+        // JSON escaping can exceed the page limit even for a small input.
+        materialized.push(
+          encoder.encode(JSON.stringify(patched)).length > CALL_BYTES
+            ? row
+            : patched
+        );
+      } catch (error) {
+        if (!(error instanceof WorkspaceError && error.code === 'too_large'))
+          throw error;
+        materialized.push(row);
+      }
+    }
+    const result = page(materialized, { offset: 0, limit: QUERY_MATCHES });
+    return {
+      version,
+      coverage,
+      work,
+      answer: {
+        kind: 'semantic-diff',
+        binding,
+        analysis,
+        beforeCoverage,
+        review: 'preserve',
+        rows: result.rows,
+        truncated: slice.truncated || result.rows.length < slice.rows.length,
+      },
+    };
   }
 
   // Keep the scan position private and cache only visible differences. One
@@ -1646,7 +1913,8 @@ export class Workspaces {
   async #diff(
     authorization: Authorization,
     change: PathChange,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    budget?: { remaining: number }
   ) {
     const { tenant, repo } = authorization;
     const { path } = change;
@@ -1671,6 +1939,7 @@ export class Workspaces {
         remaining
       );
       remaining -= bytes.length;
+      if (budget !== undefined) budget.remaining -= bytes.length;
       return bytes;
     };
     const left = await open(change.before);
@@ -4003,7 +4272,11 @@ export class Workspaces {
     }
   }
 
-  async #syncJournal(state: State, until = Infinity): Promise<void> {
+  async #syncJournal(
+    state: State,
+    until = Infinity,
+    observe?: (entry: JournalEntry) => void
+  ): Promise<void> {
     const { tenant, repo, id } = state.meta;
     while (state.seq < until) {
       // A first read takes as many entries at a time as it has found so
@@ -4047,6 +4320,7 @@ export class Workspaces {
         if (entry.seq <= state.seq) continue;
         try {
           this.#apply(state, entry);
+          observe?.(entry);
         } catch (error) {
           if (changedJournal(error)) {
             this.#damaged.add(damagedKey(tenant, repo, id));

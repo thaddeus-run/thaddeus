@@ -12,6 +12,7 @@ import {
   type Declaration,
   type Diagnostic,
   type FileAnalysis,
+  type FileComparison,
   hasGeneratedMarker,
   type Import,
   type Locator,
@@ -348,6 +349,170 @@ export interface TypeScriptAnalyzerOptions {
   readonly libRoot?: string;
 }
 
+// A typedef can span several @property descriptions. Visit the nested
+// types and names without copying any of the prose between them.
+function tagSyntax(
+  tag: ts.Node,
+  source: ts.SourceFile,
+  suppressed: ReadonlySet<number>
+): string {
+  const parts: (number | string | boolean)[] = [];
+  const visit = (node: ts.Node): void => {
+    if (node.kind === ts.SyntaxKind.JSDocText || ts.isJSDocLinkLike(node))
+      return;
+    if (node.kind <= ts.SyntaxKind.LastToken) {
+      const start = node.getStart(source);
+      const { line } = source.getLineAndCharacterOfPosition(start);
+      // getChildren also returns the decorative star before a wrapped
+      // member. A wildcard type has its own JSDocAllType node.
+      if (
+        node.kind === ts.SyntaxKind.AsteriskToken &&
+        !ts.isJSDocAllType(node.parent) &&
+        source.text.slice(source.getLineStarts()[line], start).trim() === ''
+      )
+        return;
+      if (suppressed.has(line)) parts.push(-2);
+      parts.push(node.kind, source.text.slice(start, node.end));
+      return;
+    }
+    parts.push(node.kind);
+    if (ts.isJSDocPropertyLikeTag(node)) parts.push(node.isBracketed);
+    if (ts.isJSDocTypeLiteral(node)) parts.push(node.isArrayType);
+    // getChildren includes the syntax tokens (e.g. typeof in import
+    // types) that forEachChild leaves in flags on the parent.
+    for (const child of node.getChildren(source)) visit(child);
+    parts.push(-1);
+  };
+  visit(tag);
+  return JSON.stringify(parts);
+}
+
+function significant(tag: ts.JSDocTag): boolean {
+  return (
+    !ts.isJSDocUnknownTag(tag) &&
+    !ts.isJSDocAuthorTag(tag) &&
+    !ts.isJSDocSeeTag(tag)
+  );
+}
+
+// TypeScript looks back from each diagnostic across blank lines and
+// single-line comments. Mark every token on a line a suppression can cover,
+// even if an earlier token of the same statement is on another line.
+function suppressedLines(source: ts.SourceFile): Set<number> {
+  const { commentDirectives } = source as ts.SourceFile & {
+    readonly commentDirectives?: readonly { range: ts.TextRange }[];
+  };
+  const lines = new Set<number>();
+  if (commentDirectives === undefined) return lines;
+  const starts = source.getLineStarts();
+  for (const { range } of commentDirectives) {
+    let line = source.getLineAndCharacterOfPosition(range.end).line + 1;
+    while (line < starts.length && !lines.has(line)) {
+      lines.add(line);
+      const text = source.text.slice(starts[line], starts[line + 1]).trim();
+      if (text !== '' && !text.startsWith('//')) break;
+      line++;
+    }
+  }
+  return lines;
+}
+
+// Keep the parse tree as well as token spelling. A newline after return can
+// change the tree without changing a single token. Capture each declaration
+// in the same pass so comments in a mixed edit do not change its signature.
+function syntaxOf({ source, drafts }: Parsed) {
+  const code: (number | string)[] = [];
+  const comments: string[] = [];
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false);
+  const suppressed = suppressedLines(source);
+  const signatures = new Map<string, string[]>();
+  const declarations = new Map<ts.Node, Draft[]>();
+  for (const draft of drafts) {
+    // Destructured bindings share their initializer. Variable declarations
+    // also inherit the keyword, modifiers and JSDoc on their statement.
+    let node = draft.node;
+    while (ts.isBindingElement(node)) node = node.parent.parent;
+    const group = declarations.get(node) ?? [];
+    group.push(draft);
+    declarations.set(node, group);
+  }
+  const visit = (node: ts.Node): void => {
+    const first = code.length;
+    if (ts.isJSDoc(node)) {
+      for (const tag of node.tags ?? []) {
+        if (significant(tag)) visit(tag);
+      }
+      return;
+    }
+    code.push(node.kind);
+    if (
+      node.kind >= ts.SyntaxKind.FirstJSDocTagNode &&
+      node.kind <= ts.SyntaxKind.LastJSDocTagNode
+    ) {
+      code.push(tagSyntax(node, source, suppressed));
+    } else if (node.kind > ts.SyntaxKind.LastToken) {
+      for (const child of node.getChildren(source)) visit(child);
+      code.push(-1);
+    } else {
+      const start = ts.isJsxText(node) ? node.pos : node.getStart(source);
+      // Directives affect the program. A neighboring comment does not.
+      if (start > node.pos) {
+        scanner.setText(source.text, node.pos, start - node.pos);
+        for (
+          let kind = scanner.scan();
+          kind !== ts.SyntaxKind.EndOfFileToken;
+          kind = scanner.scan()
+        ) {
+          if (
+            kind === ts.SyntaxKind.WhitespaceTrivia ||
+            kind === ts.SyntaxKind.NewLineTrivia
+          )
+            continue;
+          const text = scanner.getTokenText();
+          if (
+            /^#!|^\/\/\/\s*<(?:reference|amd-)|^(?:\/\/\/?|\/\*+|\s*\*)\s*@(?:ts-(?:ignore|expect-error|check|nocheck)|jsx(?:ImportSource|Runtime|Frag)?)\b/m.test(
+              text
+            )
+          )
+            code.push(text);
+          else comments.push(text);
+        }
+      }
+      if (
+        suppressed.size > 0 &&
+        suppressed.has(source.getLineAndCharacterOfPosition(start).line)
+      )
+        code.push(-2);
+      code.push(source.text.slice(start, node.end));
+    }
+    const group = declarations.get(node);
+    if (group === undefined) return;
+    const binding = ts.isVariableDeclaration(node)
+      ? [
+          node.parent.flags & ts.NodeFlags.BlockScoped,
+          ts.getCombinedModifierFlags(node),
+          ts
+            .getJSDocTags(node.parent.parent)
+            .filter(significant)
+            .map((tag) => tagSyntax(tag, source, suppressed)),
+        ]
+      : null;
+    const syntax = JSON.stringify([binding, code.slice(first)]);
+    for (const draft of group) {
+      const key = locatorKey(draft.locator);
+      const list = signatures.get(key) ?? [];
+      list.push(draft.exported ? 'export' : 'local', syntax);
+      signatures.set(key, list);
+    }
+  };
+  visit(source);
+  return {
+    code: JSON.stringify(code),
+    comments: JSON.stringify(comments),
+    signatures,
+  };
+}
+
 /**
  * The TypeScript and JavaScript analyzer: `.ts`, `.tsx`, `.mts`, `.cts`,
  * `.js`, `.jsx`, `.mjs`, `.cjs` and hand-written `.d.ts` files.
@@ -410,6 +575,37 @@ export class TypeScriptAnalyzer implements Analyzer {
 
   supports(path: string): boolean {
     return EXTENSIONS.some((extension) => path.endsWith(extension));
+  }
+
+  classify(
+    before: Structure,
+    after: Structure,
+    path: string
+  ): FileComparison | null {
+    const left = this.#internal.get(before)?.parsed.get(path);
+    const right = this.#internal.get(after)?.parsed.get(path);
+    if (left === undefined || right === undefined) return null;
+    const a = syntaxOf(left);
+    const b = syntaxOf(right);
+    const modified: string[] = [];
+    for (const [key, syntax] of a.signatures) {
+      const next = b.signatures.get(key);
+      if (
+        next !== undefined &&
+        (syntax.length !== next.length ||
+          syntax.some((part, i) => part !== next[i]))
+      )
+        modified.push(key);
+    }
+    return {
+      classification:
+        a.code !== b.code || modified.length > 0
+          ? 'logical'
+          : a.comments === b.comments
+            ? 'formatting'
+            : 'comment-only',
+      modified,
+    };
   }
 
   // Report comments and literal text independently of semantic references.

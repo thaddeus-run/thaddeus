@@ -21,6 +21,7 @@ import {
   type JournalEntry,
   type PathChange,
 } from './records';
+import type { SemanticDiff, SemanticDiffQuery } from './semantic-diff';
 import { denied, resolvedSymbols, type SymbolAccess } from './symbol-access';
 
 export type HistoryQuery =
@@ -43,6 +44,7 @@ export type SymbolQuery =
   | { readonly kind: 'references' | 'callers'; readonly symbol: string };
 
 export type RepositoryQuery =
+  | SemanticDiffQuery
   | HistoryQuery
   | SymbolQuery
   | { readonly kind: 'changed-paths'; readonly fromHead?: string }
@@ -99,6 +101,7 @@ interface Page<T> {
 }
 
 export type IndexedAnswer =
+  | SemanticDiff
   | ({ readonly kind: 'files' } & Page<FileEntry>)
   | ({ readonly kind: 'history' } & Page<HistoryRow>)
   | ({ readonly kind: 'changed-paths' } & Page<PathChange>)
@@ -126,6 +129,17 @@ export interface QueryCoverage {
   readonly unverified: number;
 }
 
+export function coverageOf(model: SemanticModel): QueryCoverage {
+  const c = model.coverage();
+  return {
+    ...c,
+    unanalyzed: c.unanalyzed.length,
+    excluded: c.excluded.length,
+    generated: c.generated.length,
+    ambiguousLocators: c.ambiguousLocators.length,
+  };
+}
+
 export interface QueryVersion extends GraphPosition {
   readonly id: string;
   readonly workspace: string;
@@ -148,7 +162,7 @@ export interface IndexedResult {
   };
 }
 
-/** The public projection omits journal positions, cache work and full-tree digests. */
+/** Only the full-read semantic diff exposes checkpoint positions and revisions. */
 export interface QueryPage {
   readonly version: string;
   readonly analyzer: AnalyzerVersion | null;
@@ -429,17 +443,7 @@ export class SymbolIndex {
   }
 
   coverage(model: SemanticModel): QueryCoverage {
-    if (this.#coverage === undefined) {
-      const c = model.coverage();
-      this.#coverage = {
-        ...c,
-        unanalyzed: c.unanalyzed.length,
-        excluded: c.excluded.length,
-        generated: c.generated.length,
-        ambiguousLocators: c.ambiguousLocators.length,
-      };
-    }
-    return this.#coverage;
+    return (this.#coverage ??= coverageOf(model));
   }
 
   answer(
