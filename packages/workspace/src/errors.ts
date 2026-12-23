@@ -19,6 +19,7 @@ export type WorkspaceErrorCode =
   | 'stale_write'
   // The selected version changed or the index needs another catch-up step.
   | 'stale_result'
+  | 'cancelled'
   // There is no analyzer or it cannot analyze the current workspace.
   | 'index_unavailable'
   // A shared workspace refuses a write that says nothing of what it expects.
@@ -88,6 +89,7 @@ const STATUS: Readonly<Record<string, number>> = {
   wrong_state: 409,
   stale_write: 409,
   stale_result: 409,
+  cancelled: 499,
   index_unavailable: 503,
   stale_members: 409,
   retry_reused: 409,

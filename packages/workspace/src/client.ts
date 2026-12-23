@@ -16,6 +16,7 @@ import { type Autosave, type AutosaveOptions, openAutosave } from './autosave';
 import type { SessionToken } from './dispatch';
 import type { WorkspaceErrorDetails } from './errors';
 import type { GraphResult } from './graph';
+import type { QueryOptions, QueryPage, RepositoryQuery } from './indexed';
 import {
   actionFor,
   type ChangesInput,
@@ -104,17 +105,23 @@ async function post(
   fetchImpl: FetchLike,
   url: string,
   body: Uint8Array,
-  headers: Record<string, string> = {}
+  headers: Record<string, string> = {},
+  signal?: AbortSignal
 ): Promise<unknown> {
+  signal?.throwIfAborted();
   const response = await fetchImpl(
     new Request(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...headers },
       body: body.slice(),
+      signal,
     })
   );
+  signal?.throwIfAborted();
   if (!response.ok) throw await refusal(response);
-  return decodeRecord(new Uint8Array(await response.arrayBuffer()));
+  const data = await response.arrayBuffer();
+  signal?.throwIfAborted();
+  return decodeRecord(new Uint8Array(data));
 }
 
 /** Where a tenant's workspace routes are, and what its service signs as. */
@@ -253,13 +260,16 @@ export class WorkspaceClient {
     op: WorkspaceOp,
     workspace: string | null,
     input: Record<string, unknown>,
-    covered = false
+    covered = false,
+    page?: { kind: RepositoryQuery['kind']; signal?: AbortSignal }
   ): Promise<T> {
     // One token for the whole call: `renew` may run while this awaits, and
     // a patch's two proofs and the header must name the same credential.
     const token = this.#token;
     const full = covered ? { ...this.#covered, ...input } : input;
-    const path = `${new URL(this.url).pathname}/${encodeURIComponent(this.repo)}/workspaces/${workspace === null ? '' : `${workspace}/`}${op}`;
+    const route =
+      page === undefined ? op : `queries/${encodeURIComponent(page.kind)}`;
+    const path = `${new URL(this.url).pathname}/${encodeURIComponent(this.repo)}/workspaces/${workspace === null ? '' : `${workspace}/`}${route}`;
     const target = { tenant: this.tenant, repo: this.repo };
     let body = encodeRecord(full);
     if (op === 'patch') {
@@ -288,7 +298,8 @@ export class WorkspaceClient {
       {
         [TOKEN_HEADER]: token,
         [PROOF_HEADER]: encodeProof(proveAction(this.#key, token, action)),
-      }
+      },
+      page?.signal
     )) as T;
   }
 
@@ -445,6 +456,20 @@ export class WorkspaceClient {
     request: TransactionRequest
   ): Promise<WriteResult> {
     return this.#call('patch', workspace, { ...request }, true);
+  }
+
+  /** Read one page at the current revision, or require a previously returned version. */
+  indexed(
+    workspace: string,
+    query: RepositoryQuery,
+    options: QueryOptions = {}
+  ): Promise<QueryPage> {
+    const { kind, ...filters } = query;
+    const { signal, ...paging } = options;
+    return this.#call('query', workspace, { ...filters, ...paging }, true, {
+      kind,
+      signal,
+    });
   }
 
   /** Finds lines that hold `text`, a page at a time. */

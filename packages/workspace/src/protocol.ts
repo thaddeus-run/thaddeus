@@ -18,6 +18,7 @@ import {
 import { PublicIdentity } from '@thaddeus.run/identity';
 
 import { WorkspaceError } from './errors';
+import type { QueryOptions, RepositoryQuery } from './indexed';
 import {
   CALL_FILES,
   MEMBERS,
@@ -1084,6 +1085,102 @@ export function parsePatch(value: unknown): PatchInput {
     files,
     read: { proof: proof as unknown as Proof },
   };
+}
+
+// Parse only the fields of the selected route. Their fixed order also gives
+// a query the same cursor binding regardless of the incoming JSON key order.
+export function parseRepositoryQuery(
+  kind: string,
+  value: unknown
+): {
+  covered: Covered;
+  query: RepositoryQuery;
+  options: QueryOptions;
+} {
+  const input = object('request', value);
+  const version =
+    input.version === undefined
+      ? undefined
+      : contentId('version', input.version);
+  const cursor =
+    input.after === undefined ? undefined : object('after', input.after);
+  if (
+    version === undefined &&
+    (cursor !== undefined || kind === 'callers' || kind === 'references')
+  )
+    malformed('a continuation or symbol id needs its query version');
+  const options = {
+    version,
+    limit:
+      input.limit === undefined
+        ? QUERY_MATCHES
+        : count('limit', input.limit, QUERY_MATCHES),
+    after:
+      cursor === undefined
+        ? undefined
+        : {
+            offset: count(
+              'after.offset',
+              cursor.offset,
+              Number.MAX_SAFE_INTEGER
+            ),
+            binding: contentId('after.binding', cursor.binding),
+          },
+  };
+  let query: RepositoryQuery;
+  switch (kind) {
+    case 'history':
+      query = {
+        kind,
+        path:
+          input.path === undefined ? undefined : exactPath('path', input.path),
+        author:
+          input.author === undefined
+            ? undefined
+            : label('author', input.author),
+        from: input.from === undefined ? undefined : whole('from', input.from),
+        to: input.to === undefined ? undefined : whole('to', input.to),
+      };
+      break;
+    case 'ancestor':
+      query = {
+        kind,
+        ancestor: contentId('ancestor', input.ancestor),
+        descendant:
+          input.descendant === undefined
+            ? undefined
+            : contentId('descendant', input.descendant),
+      };
+      break;
+    case 'changed-paths':
+    case 'diff': {
+      const fromHead =
+        input.fromHead === undefined
+          ? undefined
+          : contentId('fromHead', input.fromHead);
+      query =
+        kind === 'diff'
+          ? { kind, fromHead, path: exactPath('path', input.path) }
+          : { kind, fromHead };
+      break;
+    }
+    case 'symbols':
+      query = {
+        kind,
+        path:
+          input.path === undefined ? undefined : exactPath('path', input.path),
+        name:
+          input.name === undefined ? undefined : pathText('name', input.name),
+      };
+      break;
+    case 'references':
+    case 'callers':
+      query = { kind, symbol: contentId('symbol', input.symbol) };
+      break;
+    default:
+      malformed('unknown repository query');
+  }
+  return { covered: covered(input), query, options };
 }
 
 export function parseQuery(value: unknown): QueryInput {
