@@ -15,6 +15,7 @@ import type { GraphPosition } from './graph';
 import { QUERY_MATCHES } from './limits';
 import type { FileEntry } from './protocol';
 import { byCodeUnit, digest, type JournalEntry } from './records';
+import { denied, resolvedSymbols, type SymbolAccess } from './symbol-access';
 
 export type HistoryQuery =
   | {
@@ -357,9 +358,19 @@ export class SymbolIndex {
     return this.#coverage;
   }
 
-  answer(model: SemanticModel, query: SymbolQuery): IndexedAnswer {
+  answer(
+    model: SemanticModel,
+    query: SymbolQuery,
+    grant?: SymbolAccess
+  ): IndexedAnswer {
+    const access =
+      grant === undefined ? undefined : resolvedSymbols(model, grant);
+    if (access !== undefined) {
+      if ('symbol' in query && !access.scope.ids.includes(query.symbol))
+        denied();
+    }
     if (query.kind === 'symbols') {
-      return { kind: query.kind, ...page(this.#symbols(model, query)) };
+      return { kind: query.kind, ...page(this.#symbols(model, query, access)) };
     }
     const keys =
       model.identity.symbols.get(query.symbol)?.locators.map(locatorKey) ?? [];
@@ -367,28 +378,44 @@ export class SymbolIndex {
       return {
         kind: query.kind,
         ...page(
-          this.#sites(this.#references.get(keys), (r) => ({
-            via: r.via,
-            named: r.named,
-          }))
+          this.#sites(
+            this.#references.get(keys),
+            (r) => ({
+              via: r.via,
+              named: r.named,
+            }),
+            access,
+            query.symbol
+          )
         ),
       };
     }
     return {
       kind: query.kind,
       ...page(
-        this.#sites(this.#calls.get(keys), (c) => ({
-          caller: c.from === null ? null : model.idOf(c.from),
-        }))
+        this.#sites(
+          this.#calls.get(keys),
+          (c) => ({
+            caller:
+              c.from === null || access !== undefined
+                ? null
+                : model.idOf(c.from),
+          }),
+          access,
+          query.symbol
+        )
       ),
     };
   }
 
   *#sites<T extends Span, U>(
     sites: Iterable<[string, T]>,
-    fields: (site: T) => U
+    fields: (site: T) => U,
+    access: SymbolAccess | undefined,
+    symbol: string
   ) {
     for (const [path, site] of sites) {
+      if (access !== undefined && !access.allows(path, symbol)) continue;
       const { line, start, end } = site;
       yield { path, line, start, end, ...fields(site) };
     }
@@ -396,7 +423,8 @@ export class SymbolIndex {
 
   *#symbols(
     model: SemanticModel,
-    query: Extract<SymbolQuery, { kind: 'symbols' }>
+    query: Extract<SymbolQuery, { kind: 'symbols' }>,
+    access?: SymbolAccess
   ): Generator<SymbolRow> {
     const { name, path } = query;
     const row = (d: Declaration): SymbolRow => ({
@@ -407,15 +435,21 @@ export class SymbolIndex {
       exported: d.exported,
       ambiguous: d.ambiguous,
     });
+    const visible = (d: Declaration) => {
+      if (access === undefined) return true;
+      const id = model.idOf(locatorKey(d.locator));
+      return !d.ambiguous && id !== null && access.allows(d.locator.path, id);
+    };
     if (path === undefined && name !== undefined) {
-      for (const [, d] of this.#names.get([name])) yield row(d);
+      for (const [, d] of this.#names.get([name])) if (visible(d)) yield row(d);
       return;
     }
     for (const file of path === undefined
       ? model.structure.files.values()
       : [model.structure.files.get(path)]) {
       for (const d of file?.declarations ?? []) {
-        if (name === undefined || d.locator.name === name) yield row(d);
+        if ((name === undefined || d.locator.name === name) && visible(d))
+          yield row(d);
       }
     }
   }

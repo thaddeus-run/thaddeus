@@ -11,7 +11,7 @@ import {
 import { AuthorityError } from './errors';
 import type { RequestedBy } from './head';
 import { assertCheckName, MAX_EVIDENCE } from './policy';
-import { assertName, assertPath } from './scope';
+import { assertName, assertPath, type SymbolScope } from './scope';
 
 // One proposed landing: the exact revision that would become the view's
 // head, the head record it was built on and the paths it changes against
@@ -41,9 +41,18 @@ export interface CheckResult {
 // signed, so a head record that names the id names exactly this record.
 // `requestedBy` is who recorded it, taken from the credential; it is an
 // attribution, not a signature by that actor.
-export interface EvidenceRecord {
-  readonly v: 1;
+export type EvidenceRecord = UnsignedEvidence & {
   readonly id: string;
+  readonly signature: string;
+};
+
+// Format 2 binds a symbol review to the proposal whose journal was checked.
+// Format 1 retains the original signed bytes for approvals and checks.
+export type EvidenceVersion =
+  | { readonly v: 1; readonly symbols?: never; readonly proposal?: never }
+  | { readonly v: 2; readonly symbols: SymbolScope; readonly proposal: string };
+
+export type UnsignedEvidence = EvidenceVersion & {
   readonly kind: 'approval' | 'check';
   readonly tenant: string;
   readonly repo: string;
@@ -60,8 +69,7 @@ export interface EvidenceRecord {
   // When the recording credential was issued, so a later revocation of its
   // holder's DID can be matched against it as `authorize` matches one.
   readonly credentialIssuedAt: number;
-  readonly signature: string;
-}
+};
 
 // A reviewer's standing objection to landings on one view that change any
 // path its patterns reach. It stands until the reviewer withdraws it, or
@@ -143,32 +151,34 @@ export function assertCheckResult(
   }
 }
 
-export type UnsignedEvidence = Omit<EvidenceRecord, 'id' | 'signature'>;
-
 export function evidenceBytes(record: UnsignedEvidence): Uint8Array {
-  return signedBytes(EVIDENCE_DOMAIN, [
-    record.v,
-    record.service,
-    record.at,
-    record.policyVersion,
-    record.kind,
+  return signedBytes(
+    record.v === 1 ? EVIDENCE_DOMAIN : 'thaddeus.authority.evidence.v2',
     [
-      record.tenant,
-      record.repo,
-      record.view,
-      record.base,
-      record.revision,
-      [...record.paths].sort(byCodeUnit),
-    ],
-    record.check === null ? null : [record.check.name, record.check.outcome],
-    [
-      record.requestedBy.principal,
-      record.requestedBy.subject,
-      record.requestedBy.kind,
-      record.requestedBy.credential,
-    ],
-    record.credentialIssuedAt,
-  ]);
+      record.v,
+      record.service,
+      record.at,
+      record.policyVersion,
+      record.kind,
+      [
+        record.tenant,
+        record.repo,
+        record.view,
+        record.base,
+        record.revision,
+        [...record.paths].sort(byCodeUnit),
+      ],
+      record.check === null ? null : [record.check.name, record.check.outcome],
+      [
+        record.requestedBy.principal,
+        record.requestedBy.subject,
+        record.requestedBy.kind,
+        record.requestedBy.credential,
+      ],
+      record.credentialIssuedAt,
+      ...(record.v === 1 ? [] : [record.symbols, record.proposal]),
+    ]
+  );
 }
 
 /** The evidence id: hex BLAKE3 of the bytes the service signs. */
@@ -187,7 +197,12 @@ export function verifyEvidenceRecord(
   if (
     record === null ||
     typeof record !== 'object' ||
-    record.v !== 1 ||
+    (record.v === 1
+      ? 'symbols' in record || 'proposal' in record
+      : record.v !== 2 ||
+        record.symbols === undefined ||
+        typeof record.proposal !== 'string' ||
+        record.kind !== 'approval') ||
     record.service !== service ||
     (record.kind !== 'approval' && record.kind !== 'check') ||
     (record.kind === 'approval') !== (record.check === null)

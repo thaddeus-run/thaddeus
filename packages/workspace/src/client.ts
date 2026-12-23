@@ -1,4 +1,5 @@
 import {
+  type EvidenceRecord,
   type Grant,
   type HolderKey,
   type IssueRequest,
@@ -507,6 +508,14 @@ export class WorkspaceClient {
     checkpoint: CheckpointRef
   ): Promise<ProposeResult> {
     return this.#call('propose', workspace, { checkpoint }, true);
+  }
+
+  /** Sign a review request for the exact checkpoint proposed for landing. */
+  approve(
+    workspace: string,
+    checkpoint: CheckpointRef
+  ): Promise<EvidenceRecord> {
+    return this.#call('approve', workspace, { checkpoint }, true);
   }
 
   /**

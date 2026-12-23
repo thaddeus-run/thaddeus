@@ -3,10 +3,12 @@ import {
   assertPath,
   assertPattern,
   AuthorityError,
+  canonicalSymbols,
   MAX_EVIDENCE,
   type Proof,
   type Scope,
   SCOPES,
+  type SymbolScope,
 } from '@thaddeus.run/authority';
 import {
   type Locator,
@@ -68,6 +70,7 @@ export const OPS = [
   'checkpoint',
   'checkpoints',
   'propose',
+  'approve',
   'land',
 ] as const;
 export type WorkspaceOp = (typeof OPS)[number];
@@ -87,6 +90,7 @@ export const WORKSPACE_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
   'checkpoint',
   'checkpoints',
   'propose',
+  'approve',
   'land',
 ]);
 
@@ -98,6 +102,7 @@ export const STORING_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
   'share',
   'checkpoint',
   'propose',
+  'approve',
   'land',
 ]);
 
@@ -119,6 +124,7 @@ const OP_SCOPE: Readonly<Record<Exclude<WorkspaceOp, 'session'>, Scope>> = {
   checkpoint: 'edit',
   checkpoints: 'read',
   propose: 'edit',
+  approve: 'review',
   land: 'integrate',
 };
 
@@ -133,6 +139,7 @@ export function scopeOf(op: Exclude<WorkspaceOp, 'session'>): Scope {
  * is cut down to them.
  */
 export interface Covered {
+  readonly symbols?: SymbolScope;
   readonly paths?: readonly string[];
   readonly except?: readonly string[];
 }
@@ -557,6 +564,7 @@ export interface SessionResult {
   readonly scope: Scope;
   readonly paths: readonly string[];
   readonly except: readonly string[];
+  readonly symbols?: SymbolScope;
   readonly expiresAt: number;
   readonly policyVersion: number;
   // The service's clock when it answered.
@@ -605,11 +613,11 @@ function patterns(what: string, value: unknown): string[] {
   return [...new Set(value as string[])].sort(byCodeUnit);
 }
 
-function covered(input: Record<string, unknown>): {
-  paths?: string[];
-  except?: string[];
-} {
-  const out: { paths?: string[]; except?: string[] } = {};
+function covered(input: Record<string, unknown>): Covered {
+  const out: { paths?: string[]; except?: string[]; symbols?: SymbolScope } =
+    {};
+  if (input.symbols !== undefined)
+    out.symbols = checked(() => canonicalSymbols(input.symbols));
   if (input.paths !== undefined) out.paths = patterns('paths', input.paths);
   // An empty `except` leaves nothing out, the same as none.
   if (
@@ -1268,6 +1276,7 @@ export function parseInput(op: WorkspaceOp, value: unknown): unknown {
       return parseCheckpoint(value);
     case 'checkpoints':
       return parseCheckpoints(value);
+    case 'approve':
     case 'propose':
       return parsePropose(value);
     case 'land':
@@ -1304,6 +1313,9 @@ export function actionFor(
     tenant: target.tenant,
     repo: target.repo,
     paths: named ?? given.paths ?? ['**'],
+    ...(named === undefined && given.symbols !== undefined
+      ? { symbols: given.symbols }
+      : {}),
     ...(except === undefined || except.length === 0 ? {} : { except }),
     ...(digest === undefined ? {} : { digest }),
   };

@@ -13,6 +13,7 @@ import {
 } from '@thaddeus.run/graph';
 import { address } from '@thaddeus.run/store';
 
+import { denied, resolvedSymbols, type SymbolAccess } from './symbol-access';
 import type { TransactionRecord } from './transaction';
 
 // What `Workspaces.graph` answers: a workspace's symbol graph bound to the
@@ -181,6 +182,7 @@ function position(seq: number, entry: string): GraphPosition {
 export function graphOf(
   model: SemanticModel,
   options: {
+    readonly access?: SymbolAccess | undefined;
     readonly steps: TransactionRecord['steps'];
     readonly workspace: string;
     readonly state: GraphState;
@@ -194,6 +196,46 @@ export function graphOf(
     readonly allows: (path: string) => boolean;
   }
 ): GraphResult {
+  const { access, state, head, workspace, revision, path } = options;
+  if (access !== undefined) {
+    // Even the last intent, imports and coverage can name other symbols.
+    // Never return a partial graph while replay is catching up.
+    const current = state === 'ready';
+    const resolved = current ? resolvedSymbols(model, access) : undefined;
+    let file: GraphFile | null = null;
+    if (resolved !== undefined && path !== null) {
+      const full = fileOf(model, path, access.allowsPath);
+      const symbols = full?.symbols.filter(
+        (s) => s.id !== null && resolved.allows(path, s.id)
+      );
+      if (full === null || symbols === undefined || symbols.length === 0)
+        denied();
+      file = {
+        path,
+        status: 'analyzed',
+        reason: null,
+        generated: full.generated,
+        diagnostics: [],
+        imports: [],
+        ambiguities: [],
+        omitted: 0,
+        symbols,
+      };
+    }
+    return structuredClone({
+      workspace,
+      state,
+      head,
+      reason: null,
+      analyzer: model.analyzer,
+      file,
+      at: current ? { ...head, revision } : null,
+      coverage: null,
+      counts: null,
+      update: null,
+      identity: [],
+    });
+  }
   const { structure, identity } = model;
   let references = 0;
   let calls = 0;
@@ -268,7 +310,11 @@ export function graphOf(
   };
 }
 
-function fileOf(model: SemanticModel, path: string): GraphFile | null {
+function fileOf(
+  model: SemanticModel,
+  path: string,
+  countSitesIn?: (path: string) => boolean
+): GraphFile | null {
   const file = model.structure.files.get(path);
   if (file === undefined) {
     return model.files.has(path)
@@ -286,7 +332,8 @@ function fileOf(model: SemanticModel, path: string): GraphFile | null {
       : null;
   }
   const source = model.source(path);
-  const symbols = model.symbolsIn(path).map((s: SymbolView, i) => {
+  const declarations = model.symbolsIn(path, countSitesIn);
+  const symbols = declarations.map((s: SymbolView, i) => {
     const whole = file.declarations[i]?.whole;
     const born = s.id === null ? undefined : model.identity.symbols.get(s.id);
     return {

@@ -17,6 +17,43 @@ export type Scope = (typeof SCOPES)[number];
 export const PRINCIPAL_KINDS = ['human', 'agent', 'worker'] as const;
 export type PrincipalKind = (typeof PRINCIPAL_KINDS)[number];
 
+// A stable id only has meaning under the analyzer that assigned it.
+export interface SymbolScope {
+  readonly family: string;
+  readonly version: string;
+  readonly ids: readonly string[];
+}
+
+/** Empty or malformed restrictions must never turn into path grants. */
+export function canonicalSymbols(value: unknown): SymbolScope {
+  if (
+    value === null ||
+    typeof value !== 'object' ||
+    !('family' in value) ||
+    !('version' in value) ||
+    !('ids' in value)
+  ) {
+    throw new AuthorityError('malformed', 'symbols needs an analyzer and ids');
+  }
+  const { family, version, ids } = value;
+  assertName('analyzer family', family);
+  assertName('analyzer version', version);
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > 200) {
+    throw new AuthorityError('malformed', 'symbols needs 1-200 stable ids');
+  }
+  const unique = new Set<string>();
+  for (const id of ids) {
+    if (typeof id !== 'string' || !/^[0-9a-f]{64}$/.test(id)) {
+      throw new AuthorityError(
+        'malformed',
+        'a symbol id must be 64 hex digits'
+      );
+    }
+    unique.add(id);
+  }
+  return { family, version, ids: [...unique].sort(byCodeUnit) };
+}
+
 // What a policy entry or a credential allows inside one repository.
 export interface Grant {
   readonly repo: string;
@@ -29,6 +66,8 @@ export interface Grant {
   // second grant cannot bring an excluded path back. Absent when the grant
   // leaves nothing out.
   readonly except?: readonly string[];
+  // Within those paths, only these symbols. Omitted for file authority.
+  readonly symbols?: SymbolScope;
 }
 
 const TENANT_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -207,7 +246,7 @@ export function canonicalGrants(grants: unknown): Grant[] {
     if (grant === null || typeof grant !== 'object') {
       throw new AuthorityError('malformed', 'each grant must be an object');
     }
-    const { repo, scopes, paths } = grant as Record<string, unknown>;
+    const { repo, scopes, paths, symbols } = grant as Record<string, unknown>;
     assertName('grant repo', repo);
     if (!Array.isArray(scopes) || scopes.length === 0) {
       throw new AuthorityError('malformed', 'a grant needs at least one scope');
@@ -220,6 +259,9 @@ export function canonicalGrants(grants: unknown): Grant[] {
     }
     for (const scope of scopes) assertScope(scope);
     for (const pattern of paths) assertPattern(pattern);
+    if (symbols !== undefined && scopes.includes('execute')) {
+      throw new AuthorityError('malformed', 'execution needs file authority');
+    }
     const left = canonicalExcept((grant as Record<string, unknown>).except);
     return {
       repo,
@@ -228,6 +270,7 @@ export function canonicalGrants(grants: unknown): Grant[] {
       // Left off when empty, so a grant without exclusions encodes to the
       // bytes it had before exclusions existed.
       ...(left.length === 0 ? {} : { except: left }),
+      ...(symbols === undefined ? {} : { symbols: canonicalSymbols(symbols) }),
     };
   });
   return canonical.sort((a, b) =>
@@ -247,15 +290,28 @@ export function grantsCover(
   repo: string,
   scope: Scope,
   pattern: string,
-  except: readonly string[] = []
+  except: readonly string[] = [],
+  symbols?: SymbolScope
 ): boolean {
   const mine = grants.filter(
     (grant) => grant.repo === repo && grant.scopes.includes(scope)
   );
+  // Test each id against grants covering this very path and operation.
+  // Never combine a path from one grant with an id from a different one.
+  const covering = mine.filter((g) =>
+    g.paths.some((outer) => patternCovers(outer, pattern))
+  );
   return (
-    mine.some((grant) =>
-      grant.paths.some((outer) => patternCovers(outer, pattern))
-    ) &&
+    (covering.some((g) => g.symbols === undefined) ||
+      (symbols !== undefined &&
+        symbols.ids.every((id) =>
+          covering.some(
+            (g) =>
+              g.symbols?.family === symbols.family &&
+              g.symbols.version === symbols.version &&
+              g.symbols.ids.includes(id)
+          )
+        ))) &&
     mine.every((grant) =>
       (grant.except ?? []).every(
         (excluded) =>
@@ -279,7 +335,7 @@ export function grantsSubsume(
         .filter((g) => g.repo === grant.repo && g.scopes.includes(scope))
         .flatMap((g) => g.except ?? []);
       return grant.paths.every((pattern) =>
-        grantsCover(outer, grant.repo, scope, pattern, except)
+        grantsCover(outer, grant.repo, scope, pattern, except, grant.symbols)
       );
     })
   );

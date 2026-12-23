@@ -3,6 +3,7 @@ import {
   decodeCredential,
   type HolderKey,
   type Scope,
+  type SymbolScope,
 } from '@thaddeus.run/authority';
 import { Identity } from '@thaddeus.run/identity';
 import { type FetchLike, openSession } from '@thaddeus.run/workspace';
@@ -31,6 +32,7 @@ export interface IssueAgentOptions {
   readonly scopes: readonly Scope[];
   readonly paths: readonly string[];
   readonly except?: readonly string[];
+  readonly symbols?: SymbolScope;
   readonly ttlMs?: number;
   readonly fetch?: FetchLike;
 }
@@ -100,6 +102,7 @@ async function sessionFor(
         repo: options.repo,
         scopes: [...options.scopes],
         paths: [...options.paths],
+        ...(options.symbols === undefined ? {} : { symbols: options.symbols }),
         ...(except === undefined ? {} : { except }),
       },
     ],
@@ -124,6 +127,7 @@ async function sessionFor(
     expiresAt,
     scopes: [...grant.scopes],
     paths: [...grant.paths],
+    ...(grant.symbols === undefined ? {} : { symbols: grant.symbols }),
     ...(grant.except === undefined || grant.except.length === 0
       ? {}
       : { except: [...grant.except] }),
@@ -179,6 +183,7 @@ export function renewAgentCredential(
       principal,
       scopes: grant.scopes,
       paths: grant.paths,
+      ...(grant.symbols === undefined ? {} : { symbols: grant.symbols }),
       ...(grant.except === undefined ? {} : { except: grant.except }),
       ...(options.ttlMs === undefined ? {} : { ttlMs: options.ttlMs }),
       ...(options.fetch === undefined ? {} : { fetch: options.fetch }),

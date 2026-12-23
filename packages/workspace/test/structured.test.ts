@@ -1,15 +1,26 @@
+import { proveAction, verifyEvidenceRecord } from '@thaddeus.run/authority';
 import { symbolId } from '@thaddeus.run/graph';
 import { TypeScriptAnalyzer } from '@thaddeus.run/graph/typescript';
 import { Identity, ready } from '@thaddeus.run/identity';
 import { address, decodeRecord } from '@thaddeus.run/store';
 import { beforeAll, expect, test } from 'bun:test';
 
-import { type JournalEntry, journalKey, type TransactionStep } from '../src';
+import {
+  closeSession,
+  createWorkspaceHandler,
+  type JournalEntry,
+  journalKey,
+  openSession,
+  proposalKey,
+  type TransactionStep,
+  WorkspaceClient,
+} from '../src';
 import {
   authorize,
   DUMMY_READ,
   editor,
   holder,
+  interceptBackend,
   migrated,
   put,
   refused,
@@ -34,10 +45,10 @@ const files = {
 };
 beforeAll(ready);
 
-async function fixture() {
+async function fixture(tree: Record<string, string> = files) {
   const s = await service({ analyzer: () => new TypeScriptAnalyzer() });
   const who = Identity.create();
-  await migrated(s, [{ who, grants: editor() }], [files]);
+  await migrated(s, [{ who, grants: editor() }], [tree]);
   const actor = await holder(s, who);
   const edit = await actor.can('edit');
   const read = await actor.can('read');
@@ -523,4 +534,338 @@ test('moving a new class after a rename retains the original birth of its member
       kind: 'method',
     })
   );
+});
+
+test('THA-115: symbol grants follow declared edits, never sibling declarations, file replacements or a new birth', async () => {
+  const s = await service({ analyzer: () => new TypeScriptAnalyzer() });
+  const principal = Identity.create();
+  const key = Identity.create();
+  const repo = 'web';
+  const tenant = 'acme';
+  const scopes = ['read', 'edit', 'review', 'integrate'] as const;
+  const paths = ['**'];
+  const original = 'export function first() {}\nexport function other() {}';
+  await migrated(
+    s,
+    [{ who: principal, kind: 'human', grants: [{ repo, scopes, paths }] }],
+    [
+      {
+        'a.ts': original,
+        'b.ts': "import { first } from './a'; first();",
+        'hidden.md': 'first',
+      },
+    ]
+  );
+  const target = {
+    tenant,
+    repo,
+    url: 'http://service.test/acme',
+    service: s.authority.did,
+    fetch: createWorkspaceHandler(s),
+  };
+  const full = new WorkspaceClient({
+    ...target,
+    key: principal,
+    ...(await openSession({ ...target, principal, grants: editor() })),
+  });
+  const ws = await full.create();
+  const graph = await full.editTargets(ws.id, 'a.ts');
+  const [first, other] = graph.file!.symbols;
+  // The second id has no declaration on this base. It must not disable first.
+  const missing = '0'.repeat(64);
+  const symbols = { ...graph.analyzer!, ids: [missing, first.id!] };
+  const covered = { symbols, paths };
+  const { token } = await openSession({
+    ...target,
+    principal,
+    subject: key.did,
+    grants: [{ repo, scopes, ...covered }],
+  });
+  const agent = new WorkspaceClient({ ...target, key, token, covered });
+  const { id } = await agent.create();
+  const visible = await agent.editTargets(id, 'a.ts');
+  expect(visible.file!.symbols.map((row) => row.display)).toEqual([
+    'a.ts#first',
+  ]);
+  expect(visible.coverage).toBeNull();
+  expect(visible.file!.symbols[0].references).toBe(first.references);
+  expect(first.references).toBeGreaterThan(0);
+  const narrow = new WorkspaceClient({
+    ...target,
+    key,
+    token,
+    covered: { symbols, paths: ['a.ts'] },
+  });
+  expect(
+    (await narrow.editTargets(id, 'a.ts')).file!.symbols[0].references
+  ).toBe(0);
+  const stale = { ...symbols, version: 'retired' };
+  const staleSession = await openSession({
+    ...target,
+    principal,
+    subject: key.did,
+    grants: [{ repo, scopes: ['read'], paths, symbols: stale }],
+  });
+  await refused(
+    new WorkspaceClient({
+      ...target,
+      key,
+      ...staleSession,
+      covered: { paths, symbols: stale },
+    }).editTargets(id, 'a.ts'),
+    'stale_precondition'
+  );
+  const observed = visible.at!;
+  const rename = {
+    kind: 'rename-symbol',
+    target: first.id!,
+    expect: { locator: first.locator },
+    to: 'renamed',
+  } as const;
+  const change = (retry: string, ...steps: TransactionStep[]) =>
+    agent.transaction(id, { retry, observed, steps });
+  const write = {
+    kind: 'write',
+    path: 'a.ts',
+    text: original + '\nexport function born() {}',
+    expect: address(bytes(original)),
+  } as const;
+  for (const run of [
+    () => agent.readFile(id, 'a.ts'),
+    () => agent.write(id, [put('a.ts', '')]),
+    () =>
+      change('sibling', {
+        ...rename,
+        target: other.id!,
+        expect: { locator: other.locator },
+      }),
+    () => change('mixed', rename, write),
+    () =>
+      change('birth', write, {
+        ...rename,
+        target: { born: { ...first.locator, name: 'born' } },
+      }),
+    () => narrow.transaction(id, { retry: 'path', observed, steps: [rename] }),
+  ])
+    await refused(run(), 'scope_denied');
+  const changed = await change('rename', rename);
+  expect(changed.seq).toBe(1);
+  expect(changed.changed.map((c) => c.path)).toEqual(['a.ts', 'b.ts']);
+  expect(JSON.stringify(changed)).not.toContain('hidden.md');
+  expect((await change('rename', rename)).retried).toBe(true);
+  const reopened = await s.reopen();
+  const action = { tenant, repo, scope: 'read' as const, ...covered };
+  const read = await reopened.authority.authorize(
+    token,
+    action,
+    proveAction(key, token, action)
+  );
+  const worker = await reopened.authority.redeem(
+    await reopened.authority.queue(read)
+  );
+  const found = await reopened.workspaces.indexed(worker, id, {
+    kind: 'symbols',
+  });
+  expect(found.answer.rows).toMatchObject([
+    { id: first.id, locator: { name: 'renamed' } },
+  ]);
+  for (const symbol of [other.id!, missing])
+    await refused(
+      reopened.workspaces.indexed(worker, id, { kind: 'references', symbol }),
+      'scope_denied'
+    );
+  await agent.checkpoint(id, 'ready');
+  await agent.propose(id, 'ready');
+  const approval = await agent.approve(id, 'ready');
+  verifyEvidenceRecord(approval, target.service);
+  if (approval.v !== 2) throw new Error('expected a signed symbol approval');
+  expect(approval.symbols).toEqual(symbols);
+  expect(() =>
+    verifyEvidenceRecord(
+      { ...approval, symbols: { ...symbols, ids: [other.id!] } },
+      target.service
+    )
+  ).toThrow();
+  // A checkpoint is pinned. An unrelated later write invalidates a new
+  // proposal for these grants but cannot change the approved candidate.
+  const ownerSession = await openSession({
+    ...target,
+    principal,
+    subject: key.did,
+    grants: editor(),
+  });
+  const writer = new WorkspaceClient({ ...target, key, ...ownerSession });
+  await writer.write(id, [put('unsafe.ts', 'export const hidden = 1;')]);
+  await writer.checkpoint(id, 'unsafe');
+  await writer.propose(id, 'unsafe');
+  await refused(agent.approve(id, 'unsafe'), 'scope_denied');
+  await refused(agent.land(id, 'unsafe'), 'scope_denied');
+  const landed = await agent.land(id, 'ready', { evidence: [approval.id] });
+  expect((await reopened.authority.head(tenant, repo, 'main'))?.id).toBe(
+    landed.head
+  );
+
+  // The other workspace has the same base id. A declared move carries
+  // it; ordinary deletion and recreation retire it permanently.
+  await full.share(
+    ws.id,
+    [{ did: key.did, scopes: ['read', 'edit'], paths }],
+    0
+  );
+  await full.transaction(ws.id, {
+    retry: 'move',
+    observed,
+    steps: [
+      { kind: 'move', from: 'a.ts', to: 'moved.ts', expect: write.expect },
+      {
+        kind: 'edit-function',
+        target: first.id!,
+        expect: {
+          locator: { ...first.locator, path: 'moved.ts' },
+          declaration: first.declaration!,
+        },
+        part: 'body',
+        text: '{ return 1; }',
+      },
+    ],
+  });
+  const moved = await agent.editTargets(ws.id, 'moved.ts');
+  expect(moved.file!.symbols[0].id).toBe(first.id);
+  let expected = (await full.readFile(ws.id, 'moved.ts'))!.contentId;
+  for (const text of [
+    'export function first(',
+    original + '\nexport function first() {}',
+    original.replace('first', 'gone'),
+    original,
+  ]) {
+    await full.write(ws.id, [put('moved.ts', text, expected)]);
+    expected = address(bytes(text));
+    await refused(agent.editTargets(ws.id, 'moved.ts'), 'scope_denied');
+  }
+});
+
+async function scopedFixture(tree?: Record<string, string>, paths = ['**']) {
+  const f = await fixture(tree);
+  const { s, actor, first, change } = f;
+  const symbols = { ...first.analyzer!, ids: [change.target] };
+  const can = (scope: 'read' | 'edit', on = s) => {
+    const action = { repo: 'web', tenant: 'acme', paths, symbols, scope };
+    return on.authority.authorize(
+      actor.token,
+      action,
+      proveAction(actor.who, actor.token, action)
+    );
+  };
+  const revoke = (on = s) =>
+    closeSession({
+      tenant: 'acme',
+      service: s.authority.did,
+      url: 'http://service.test/acme',
+      fetch: createWorkspaceHandler(on),
+      actor: actor.who,
+      target: { credential: actor.token },
+    });
+  return { ...f, can, revoke };
+}
+
+test('THA-115: revocation while preparing an edit refuses the append even if content already exists', async () => {
+  const { s, w, can, revoke, first, id, change, graph } = await scopedFixture();
+  const second = await s.reopen();
+  const run = w.transaction(
+    await can('edit'),
+    await can('read'),
+    id,
+    {
+      retry: 'revoked',
+      observed: first.at!,
+      read: DUMMY_READ,
+      steps: [{ ...change, text: '{ return "refresh"; }' }],
+    },
+    { storing: () => revoke(second) }
+  );
+  await refused(run, 'revoked');
+  expect(await s.backend.get(journalKey('acme', 'web', id, 1))).toBeUndefined();
+  await refused(graph(), 'revoked');
+});
+
+test('THA-115: exporting a function that splits another symbol needs file authority', async () => {
+  const { w, can, first, change, id, commit, graph, edit } =
+    await scopedFixture(
+      {
+        'a.ts': 'function refresh() {}\ninterface Shared { x: string }',
+        'outside.ts': 'interface Shared { y: string }',
+      },
+      ['a.ts']
+    );
+  const step = {
+    ...change,
+    part: 'declaration' as const,
+    text: 'export function refresh() {}',
+  };
+  await refused(
+    w.transaction(await can('edit'), await can('read'), id, {
+      retry: 'split',
+      observed: first.at!,
+      read: DUMMY_READ,
+      steps: [step],
+    }),
+    'scope_denied'
+  );
+  await commit('full', step);
+  expect(
+    (await graph()).identity[0].ended.some((e) => e.reason === 'split')
+  ).toBe(true);
+  await w.checkpoint(edit, id, { name: 'full', retry: 'full' });
+  await refused(
+    w.propose(await can('edit'), id, { checkpoint: 'full' }),
+    'scope_denied'
+  );
+});
+
+test('THA-115: a retry checks the active analyzer and a proposal checks revocation after reading the head', async () => {
+  const { s, w, can, revoke, first, id, change, edit, commit } =
+    await scopedFixture();
+  await commit('body', change);
+  await w.checkpoint(edit, id, { name: 'ready', retry: 'ready' });
+  const upgraded = await service({
+    backend: s.backend,
+    identity: s.identity,
+    rootBytes: s.rootBytes,
+    analyzer: () => new TypeScriptAnalyzer({ libRoot: 'lib.es5.d.ts' }),
+  });
+  await refused(
+    upgraded.workspaces.transaction(
+      await can('edit', upgraded),
+      await can('read', upgraded),
+      id,
+      {
+        retry: 'body',
+        observed: first.at!,
+        read: DUMMY_READ,
+        steps: [change],
+      }
+    ),
+    'stale_precondition'
+  );
+  let revoked = false;
+  const second = await s.reopen(
+    interceptBackend(s.backend, {
+      async get(key, next) {
+        if (!revoked && key.includes('/head/')) {
+          revoked = true;
+          await revoke();
+        }
+        return next();
+      },
+    })
+  );
+  await refused(
+    second.workspaces.propose(await can('edit', second), id, {
+      checkpoint: 'ready',
+    }),
+    'revoked'
+  );
+  expect(
+    await s.backend.get(proposalKey('acme', 'web', id, 1))
+  ).toBeUndefined();
 });

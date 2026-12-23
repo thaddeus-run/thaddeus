@@ -11,8 +11,10 @@ import {
   assertKind,
   assertTenant,
   canonicalGrants,
+  canonicalSymbols,
   type Grant,
   type PrincipalKind,
+  type SymbolScope,
 } from './scope';
 
 /**
@@ -26,7 +28,7 @@ export interface ServiceSigner {
 
 // What a credential says. The service signs it; `subject` must sign every use.
 export interface CredentialClaims {
-  readonly v: 1;
+  readonly v: 1 | 2;
   readonly id: string;
   readonly issuer: string;
   readonly tenant: string;
@@ -142,7 +144,7 @@ export function decodeCredential(
     expiresAt,
     policyVersion,
   } = raw;
-  if (v !== 1 || claimedIssuer !== issuer) {
+  if ((v !== 1 && v !== 2) || claimedIssuer !== issuer) {
     throw new AuthorityError('bad_credential', 'unsupported credential');
   }
   if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id)) {
@@ -174,7 +176,7 @@ export function decodeCredential(
 // A queued unit of work: the authorization a request had when it was queued.
 // Redeeming it re-checks the credential and the policy as they are then.
 export interface TicketClaims {
-  readonly v: 1;
+  readonly v: 1 | 2;
   readonly id: string;
   readonly credential: string;
   readonly scope: string;
@@ -182,6 +184,7 @@ export interface TicketClaims {
   readonly paths: readonly string[];
   // The patterns the queued action left out. Absent when it left out none.
   readonly except?: readonly string[];
+  readonly symbols?: SymbolScope;
   readonly queuedAt: number;
 }
 
@@ -203,9 +206,10 @@ export function decodeTicket(token: unknown, issuer: string): TicketClaims {
     }
     throw error;
   }
-  const { v, id, credential, scope, repo, paths, except, queuedAt } = raw;
+  const { v, id, credential, scope, repo, paths, except, symbols, queuedAt } =
+    raw;
   if (
-    v !== 1 ||
+    (v !== 1 && v !== 2) ||
     typeof id !== 'string' ||
     !/^[0-9a-f]{32}$/.test(id) ||
     typeof credential !== 'string' ||
@@ -228,6 +232,7 @@ export function decodeTicket(token: unknown, issuer: string): TicketClaims {
     repo,
     paths: paths as string[],
     ...(except === undefined ? {} : { except: except as string[] }),
+    ...(symbols === undefined ? {} : { symbols: canonicalSymbols(symbols) }),
     queuedAt: queuedAt as number,
   };
 }

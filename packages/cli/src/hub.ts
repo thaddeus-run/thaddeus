@@ -1,3 +1,4 @@
+import { canonicalSymbols, type SymbolScope } from '@thaddeus.run/authority';
 import { Client } from '@thaddeus.run/client';
 import type { Identity } from '@thaddeus.run/identity';
 import {
@@ -73,7 +74,7 @@ const USAGE = [
   '       thaddeus hub migrate <server-url> <source-repo> --to <org>/<repo>',
   '       thaddeus hub status <org>/<repo>',
   '       thaddeus hub rollback <org>/<repo> [--yes]',
-  '       thaddeus hub agent <org>/<repo> --out <file> [--scope read,edit] [--paths a,b] [--except a,b] [--ttl 15m] [--force]',
+  '       thaddeus hub agent <org>/<repo> --out <file> [--scope read,edit] [--paths a,b] [--except a,b] [--symbols id,... --at targets.json] [--ttl 15m] [--force]',
   '       thaddeus hub agent --renew <file> [--ttl 15m]',
 ].join('\n');
 
@@ -361,7 +362,7 @@ async function resolveTarget(
 }
 
 // The scopes an agent session can be cut for: what the workspace calls use.
-const AGENT_SCOPES = ['read', 'edit', 'integrate'] as const;
+const AGENT_SCOPES = ['read', 'edit', 'review', 'integrate'] as const;
 type AgentScope = (typeof AGENT_SCOPES)[number];
 
 // A duration as `--ttl` takes it: a whole number of ms, s, m or h.
@@ -385,6 +386,48 @@ const list = (value: string | undefined): string[] =>
     .map((s) => s.trim())
     .filter((s) => s !== '');
 
+// Read the analyzer version and ids together, as edit-targets returned
+// them. A missing or ambiguous selection must never issue a file grant.
+function selectedSymbols(path: string, ids: string[]): SymbolScope {
+  const snapshot: unknown = JSON.parse(readFileSync(path, 'utf8'));
+  if (
+    snapshot !== null &&
+    typeof snapshot === 'object' &&
+    'state' in snapshot &&
+    snapshot.state === 'ready' &&
+    'analyzer' in snapshot &&
+    snapshot.analyzer !== null &&
+    typeof snapshot.analyzer === 'object' &&
+    'file' in snapshot &&
+    snapshot.file !== null &&
+    typeof snapshot.file === 'object' &&
+    'symbols' in snapshot.file &&
+    Array.isArray(snapshot.file.symbols)
+  ) {
+    const rows: unknown[] = snapshot.file.symbols;
+    if (
+      ids.length > 0 &&
+      ids.every((id) =>
+        rows.some(
+          (row) =>
+            row !== null &&
+            typeof row === 'object' &&
+            'id' in row &&
+            row.id === id &&
+            'ambiguous' in row &&
+            row.ambiguous === false &&
+            'unverified' in row &&
+            row.unverified === false
+        )
+      )
+    )
+      return canonicalSymbols({ ...snapshot.analyzer, ids });
+  }
+  throw usageError(
+    '--symbols needs stable ids from a ready edit-targets answer in --at'
+  );
+}
+
 // What `hub agent` reports about a credential file, in text and as JSON.
 function describeCredential(
   file: string,
@@ -401,6 +444,9 @@ function describeCredential(
     scopes: credential.scopes,
     paths: credential.paths,
     except: credential.except ?? [],
+    ...(credential.symbols === undefined
+      ? {}
+      : { symbols: credential.symbols }),
     principal: credential.principal,
     expiresAt,
   });
@@ -412,6 +458,10 @@ function describeCredential(
         : ` except ${credential.except.join(', ')}`
     } in ${org}/${credential.repo}, until ${expiresAt}`
   );
+  if (credential.symbols !== undefined)
+    env.out(
+      `  symbols ${credential.symbols.ids.join(', ')} under ${credential.symbols.version}`
+    );
   env.out(`  serve it to the agent: thaddeus mcp --credential ${file}`);
   env.out(`  renew it before then: thaddeus hub agent --renew ${file}`);
 }
@@ -431,6 +481,8 @@ async function agent(args: readonly string[], env: HubEnv): Promise<number> {
     scope: { type: 'string' },
     paths: { type: 'string' },
     except: { type: 'string' },
+    symbols: { type: 'string' },
+    at: { type: 'string' },
     ttl: { type: 'string' },
     renew: { type: 'string' },
     force: { type: 'boolean' },
@@ -451,10 +503,12 @@ async function agent(args: readonly string[], env: HubEnv): Promise<number> {
       values.out !== undefined ||
       values.scope !== undefined ||
       values.paths !== undefined ||
-      values.except !== undefined
+      values.except !== undefined ||
+      values.symbols !== undefined ||
+      values.at !== undefined
     ) {
       throw usageError(
-        `--renew keeps the repository, scopes and paths of the session it renews\n${USAGE}`
+        `--renew keeps the repository, scopes, symbols and paths of the session it renews\n${USAGE}`
       );
     }
     const file = at(values.renew);
@@ -533,6 +587,12 @@ async function agent(args: readonly string[], env: HubEnv): Promise<number> {
   }
   const paths = list(values.paths ?? '**');
   const except = list(values.except);
+  if ((values.symbols === undefined) !== (values.at === undefined))
+    throw usageError('--symbols and --at must be supplied together');
+  const symbols =
+    values.at === undefined
+      ? undefined
+      : selectedSymbols(at(values.at), list(values.symbols));
   const file = at(values.out);
   if (existsSync(file) && values.force !== true) {
     throw new CliError(
@@ -560,6 +620,7 @@ async function agent(args: readonly string[], env: HubEnv): Promise<number> {
     scopes: scopes as AgentScope[],
     paths,
     ...(except.length === 0 ? {} : { except }),
+    ...(symbols === undefined ? {} : { symbols }),
     ...(ttlMs === undefined ? {} : { ttlMs }),
     ...(env.fetchImpl === undefined ? {} : { fetch: env.fetchImpl }),
   });

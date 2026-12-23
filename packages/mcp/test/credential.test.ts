@@ -8,6 +8,7 @@ import {
   CredentialError,
   CredentialFile,
   credentialKey,
+  issueAgentCredential,
   parseCredential,
   readCredential,
   renewAgentCredential,
@@ -83,9 +84,24 @@ test('a renewal keeps the key and the grants, and only the member that opened th
 // The file is the agent's: what it says it may do is not what a renewal asks
 // for. The grants come from the session the service signed.
 test('a renewal asks for the signed grants, whatever the agent wrote into its file', async () => {
-  const { credential } = await service.agent({ scopes: ['read'] });
+  const symbols = {
+    family: 'typescript',
+    version: 'test',
+    ids: ['a'.repeat(64)],
+  };
+  const credential = await issueAgentCredential({
+    url: service.url,
+    tenant: 'acme',
+    repo: 'web',
+    service: service.authority.did,
+    principal: service.member,
+    scopes: ['read'],
+    paths: ['**'],
+    symbols,
+  });
   const widened = {
     ...credential,
+    symbols: { ...symbols, ids: ['b'.repeat(64)] },
     repo: 'other',
     scopes: ['read', 'edit', 'integrate'] as const,
     paths: ['**'],
@@ -93,9 +109,9 @@ test('a renewal asks for the signed grants, whatever the agent wrote into its fi
   const renewed = await renewAgentCredential(widened, service.member, {
     service: service.authority.did,
   });
-  expect(renewed).toMatchObject({ repo: 'web', scopes: ['read'] });
+  expect(renewed).toMatchObject({ repo: 'web', scopes: ['read'], symbols });
   expect(decodeCredential(renewed.token, service.authority.did).grants).toEqual(
-    [{ repo: 'web', scopes: ['read'], paths: ['**'] }]
+    [{ repo: 'web', scopes: ['read'], paths: ['**'], symbols }]
   );
   // A token checked against another service, as one the agent forged with
   // its own key would be, is refused before anything is signed.
