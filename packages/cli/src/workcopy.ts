@@ -104,7 +104,8 @@ export async function baseSnapshot(
   repo: Repo,
   view: string,
   reader: Identity,
-  onDenied?: (path: string) => void
+  onDenied?: (path: string) => void,
+  refreshed?: Repo['store']
 ): Promise<Map<string, Uint8Array>> {
   const snap = new Map<string, Uint8Array>();
   // Path order, so status lists deleted and unreadable files sorted.
@@ -114,7 +115,13 @@ export async function baseSnapshot(
   for (const [path, entry] of tree) {
     if (entry.ref !== null) {
       try {
-        snap.set(path, await repo.store.get(entry.ref, reader));
+        // A remote diff may bring newer grants or revocations for local
+        // objects. Never retry a denied remote read with a stale local key.
+        const store =
+          refreshed?.current(entry.ref.plaintext_id) === undefined
+            ? repo.store
+            : refreshed;
+        snap.set(path, await store.get(entry.ref, reader));
       } catch (err) {
         if (!(err instanceof AccessDenied)) {
           throw err;

@@ -26,6 +26,9 @@ server reputation attester is a separate host-security role described below.
 | `clone <repo> [dir] [--server URL] [--owner DID]`                        | Clone and pin a signed head chain                      |
 | `pull [--bootstrap-head]`                                                | Verify and fetch signed remote changes                 |
 | `status`                                                                 | Show working-tree changes                              |
+| `log [--path <path>] [--since <ISO>] [--until <ISO>]`                    | Read local history for a file or the whole branch      |
+| `diff --from <name> --to <name> [--tags] [path...]`                      | Compare branches or signed release tags                |
+| `next <tag>`                                                             | Find the first changes after a release                 |
 | `push [--no-land]`                                                       | Commit/upload; owner-sign the landing                  |
 | `land`                                                                   | Owner-land uploaded commits                            |
 | `grant <did> [--paths a,b] [--max-changes N] [--max-changes-per-hour N]` | Grant push rights to a DID/agent                       |

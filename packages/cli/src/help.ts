@@ -19,12 +19,13 @@ Working tree
   workspace <branch> [dir]      open a branch as its own working copy (COW)
   status                        show working-tree changes
   show   [--view B] [path...]   inspect a committed view without touching files
-  diff   [--staged] [path...]   show line diffs (or --from/--to views)
+  diff   [--staged] [path...]   show line diffs or compare branches and tags
   push   [-m "<why>"] [--actor-kind kind]  commit + upload; owner-sign the shared head
   land   [<branch>] [--dry-run] owner-land commits or a branch under policy
 
 History & meaning
-  log    [--since D] [--until D]  main's history with the why per change
+  log    [--path P] [--since D] [--until D]  local history with the why per change
+  next   <tag>                    show the first changes after a release
   query  <kind> ...               query why, history, callers, and references
   why    <op>                     alias for 'query why <op>'
   reviewer grant|list|revoke      manage scoped review authority
@@ -273,14 +274,16 @@ thaddeus hub agent --renew <file> [--ttl 15m] [--json]
   reports binary files by size. Missing or unreadable requested paths exit 1.`,
 
   diff: `thaddeus diff [--staged] [path...] [--json]
-thaddeus diff [--from <branch>] [--to <branch>] [path...] [--json]
+thaddeus diff [--from <branch-or-tag>] [--to <branch-or-tag>] [path...] [--json]
+thaddeus diff --tags --from <tag> --to <tag> [path...] [--json]
 
   Show a line-level diff of the working tree against the base snapshot. With
   [path...], limit the diff to those repo paths. --staged diffs the committed-
   but-unpublished ops against the last synced base instead of the disk.
-  --from/--to diff committed branch views without touching files; an omitted
-  side means this working copy's current branch. --staged cannot be combined
-  with --from/--to.`,
+  --from and --to look up each name on the server as a branch first, then
+  as a signed release tag. Use --tags to force both names to be tags.
+  An omitted side means the current local branch. Files unreadable on either
+  side are skipped. --staged cannot be combined with --from or --to.`,
 
   push: `thaddeus push [-m "<why>"] [--actor-kind human|agent:<name>@<version>] [--no-land] [--json]
 
@@ -306,13 +309,22 @@ thaddeus diff [--from <branch>] [--to <branch>] [path...] [--json]
   --dry-run previews a branch land locally — incoming ops and conflicts — without
   requiring a clean tree, calling server land, re-pointing, or writing files.`,
 
-  log: `thaddeus log [--since <ISO>] [--until <ISO>] [--json]
+  log: `thaddeus log [--path <path>] [--since <ISO>] [--until <ISO>] [--json]
 
-  Show 'main' history newest-first with the signed why per change and a ⛔
-  marker for a vetoed op. A why whose signature does not check out is shown
+  Show the current local branch's history newest-first. --path matches one
+  exact repository-relative path, including deletions. Each op shows its
+  signed why and a ⛔ if vetoed. A why whose signature does not check out is shown
   quoted, after [unverified]. --since/--until filter by the op's signed timestamp
   (op.at), inclusive, compared as instants (any ISO 8601 form, e.g.
-  2026-07-01 or 2026-07-01T12:00:00+02:00).`,
+  2026-07-01 or 2026-07-01T12:00:00+02:00). With --path, --until YYYY-MM-DD
+  includes the full UTC day. Without --path it still means midnight UTC.`,
+
+  next: `thaddeus next <tag> [--json]
+
+  Show the first operations after a signed release on its remote branch.
+  Each row gives the operation id, time, path and author. Deletions are marked.
+  Concurrent children can give multiple rows. At the tip, prints "no matches"
+  or [] with --json. This command leaves the working copy unchanged.`,
 
   why: `thaddeus why <op> [--json]
 

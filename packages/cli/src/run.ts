@@ -128,7 +128,7 @@ import {
   wantsJson,
   withoutJsonFlag,
 } from './json';
-import { runQuery } from './query';
+import { outputNext, RemoteHistory, runQuery } from './query';
 import { InitConflictError, initRepository } from './repo-init';
 import {
   checkS3Store,
@@ -427,10 +427,17 @@ function singleOp(matches: readonly Op[], prefix: string): Op {
 async function readableSnapshot(
   repo: Repo,
   view: string,
-  identity: Identity
+  identity: Identity,
+  refreshed?: Repo['store']
 ): Promise<{ snap: Map<string, Uint8Array>; skipped: string[] }> {
   const skipped: string[] = [];
-  const snap = await baseSnapshot(repo, view, identity, (p) => skipped.push(p));
+  const snap = await baseSnapshot(
+    repo,
+    view,
+    identity,
+    (p) => skipped.push(p),
+    refreshed
+  );
   skipped.sort();
   return { snap, skipped };
 }
@@ -2053,9 +2060,18 @@ async function dispatch(
             staged: { type: 'boolean' },
             from: { type: 'string' },
             to: { type: 'string' },
+            tags: { type: 'boolean' },
           },
           allowPositionals: true,
         });
+        if (
+          values.tags === true &&
+          (values.from === undefined || values.to === undefined)
+        ) {
+          throw usageError(
+            'usage: thaddeus diff --tags --from <tag> --to <tag> [path...] [--json]'
+          );
+        }
         if (
           values.staged === true &&
           (values.from !== undefined || values.to !== undefined)
@@ -2066,49 +2082,38 @@ async function dispatch(
         const cfg = loadConfig(root);
         const view = viewOf(cfg);
         const identity = loadIdentity(env.home);
-        const backend = new FileBackend(storePath(root, cfg));
-        const local = await new Platform().openDurable(cfg.repo, backend);
-        const client = new Client(cfg.server, identity, env.fetchImpl);
+        const local = await openLocal(root, cfg);
         if (values.from !== undefined || values.to !== undefined) {
-          const views = await client.listViews(cfg.repo, local);
-          const fetched = new Map<string, string>();
-          const resolve = async (
-            remoteView: string | undefined
-          ): Promise<string> => {
-            if (remoteView === undefined) {
-              return view;
+          const client = new Client(cfg.server, identity, env.fetchImpl);
+          const remote = new RemoteHistory(client, local);
+          const views =
+            values.tags === true ? {} : await client.listViews(cfg.repo, local);
+          const resolve = async (name: string | undefined) => {
+            if (name === undefined) return { repo: local, view };
+            if (Object.hasOwn(views, name)) {
+              return { repo: await remote.branch(name), view: name };
             }
-            const existing = fetched.get(remoteView);
-            if (existing !== undefined) {
-              return existing;
-            }
-            const localView = await fetchInspectView({
-              client,
-              repoName: cfg.repo,
-              local,
-              backend,
-              remoteView,
-              views,
-            });
-            fetched.set(remoteView, localView);
-            return localView;
+            const { repo, release } = await remote.release(name);
+            const tagView = `land/release/${release.id}`;
+            repo.log.view(tagView, release.heads);
+            return { repo, view: tagView };
           };
-          let fromView: string;
-          let toView: string;
-          try {
-            fromView = await resolve(values.from);
-            toView = await resolve(values.to);
-          } catch (error) {
-            await dropInspectViews(local, fetched.values());
-            throw error;
-          }
+          const from = await resolve(values.from);
+          const to = await resolve(values.to);
+          await remote.pin(root, cfg);
           const { snap: base, skipped: skippedBase } = await readableSnapshot(
-            local,
-            fromView,
-            identity
+            from.repo,
+            from.view,
+            identity,
+            from.repo === local ? to.repo.store : undefined
           );
           const { snap: target, skipped: skippedTarget } =
-            await readableSnapshot(local, toView, identity);
+            await readableSnapshot(
+              to.repo,
+              to.view,
+              identity,
+              to.repo === local ? from.repo.store : undefined
+            );
           const skipped = new Set([...skippedBase, ...skippedTarget]);
           const only = new Set(positionals);
           const skippedPaths = [...skipped]
@@ -2131,7 +2136,6 @@ async function dispatch(
             }
             changed.push(fileDiff(p, b, t));
           }
-          await dropInspectViews(local, fetched.values());
           if (json) {
             emit(changed);
             return 0;
@@ -2804,11 +2808,22 @@ async function dispatch(
         const { values } = parseArgs({
           args: [...rest],
           options: {
+            path: { type: 'string' },
             since: { type: 'string' },
             until: { type: 'string' },
           },
           allowPositionals: true,
         });
+        if (
+          values.path !== undefined &&
+          values.path
+            .split('/')
+            .some((part) => part === '' || part === '.' || part === '..')
+        ) {
+          throw usageError(
+            'invalid --path: expected an exact repository-relative path'
+          );
+        }
         const root = requireRoot(env.cwd);
         const cfg = loadConfig(root);
         const view = viewOf(cfg);
@@ -2825,8 +2840,15 @@ async function dispatch(
         // a non-UTC offset like `+05:30` against op.at's canonical `…Z` form.
         const sinceMs =
           values.since !== undefined ? Date.parse(values.since) : undefined;
-        const untilMs =
-          values.until !== undefined ? Date.parse(values.until) : undefined;
+        // A path query includes the last UTC day. Plain log keeps its
+        // existing midnight cutoff for date-only bounds.
+        const until =
+          values.path !== undefined &&
+          values.until !== undefined &&
+          /^\d{4}-\d{2}-\d{2}$/.test(values.until)
+            ? `${values.until}T23:59:59.999Z`
+            : values.until;
+        const untilMs = until !== undefined ? Date.parse(until) : undefined;
         if (sinceMs !== undefined && Number.isNaN(sinceMs)) {
           throw usageError(`invalid --since: ${values.since}`);
         }
@@ -2834,6 +2856,8 @@ async function dispatch(
           throw usageError(`invalid --until: ${values.until}`);
         }
         const ops = opsOnView(local, view).filter((op) => {
+          if (values.path !== undefined && op.path !== values.path)
+            return false;
           const t = Date.parse(op.at);
           return (
             (sinceMs === undefined || t >= sinceMs) &&
@@ -2884,6 +2908,28 @@ async function dispatch(
           });
           out(`    ${intents.length > 0 ? intents.join('; ') : '(no why)'}`);
         }
+        return 0;
+      }
+      case 'next': {
+        const { positionals } = parseArgs({
+          args: rest,
+          allowPositionals: true,
+        });
+        const tag = positionals[0];
+        if (tag === undefined || tag.length === 0 || positionals.length !== 1) {
+          throw usageError('usage: thaddeus next <tag> [--json]');
+        }
+        const root = requireRoot(env.cwd);
+        const cfg = loadConfig(root);
+        const client = new Client(
+          cfg.server,
+          loadIdentity(env.home),
+          env.fetchImpl
+        );
+        const remote = new RemoteHistory(client, await openLocal(root, cfg));
+        const { repo, release } = await remote.release(tag);
+        await remote.pin(root, cfg);
+        outputNext(repo, release, io);
         return 0;
       }
       case 'query':

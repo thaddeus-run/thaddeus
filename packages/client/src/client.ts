@@ -7,6 +7,8 @@ import {
   encodeHeadRecord,
   type HeadRecord,
   type HeadRecordWire,
+  HeadStore,
+  HeadVerificationError,
   signHead,
   verifyHead,
   verifyHeadChain,
@@ -316,6 +318,12 @@ interface HeadResponse {
   readonly chain: readonly HeadRecordWire[];
 }
 
+// Inspections can see a newer signed chain than the checked-out branch.
+// Keep it out of the checkout's projection repair on the next open.
+function inspectionPins(name: string, backend: Backend): Promise<HeadStore> {
+  return HeadStore.load(name, scoped(backend, `repo/${name}/inspect/`));
+}
+
 function verificationError(
   verification: Exclude<ReturnType<typeof verifyHeadChain>, { ok: true }>
 ): Error {
@@ -571,6 +579,36 @@ export class Client {
     };
   }
 
+  /** Remember verified remote history without importing objects or moving local views. */
+  async pinInspection(
+    local: Repo,
+    backend: Backend,
+    branches: ReadonlyMap<string, Repo>
+  ): Promise<void> {
+    const pins = await inspectionPins(local.name, backend);
+    for (const [view, repo] of branches) {
+      const history = repo.headRecords.history(view);
+      const chain = verifyHeadChain(history, {
+        repo: local.name,
+        view,
+        owner: local.headRecords.owner,
+        prefix: local.headRecords.history(view),
+      });
+      if (!chain.ok) throw verificationError(chain);
+      if (
+        pins.current(view) === undefined &&
+        local.headRecords.current(view)?.id === history.at(-1)?.id
+      )
+        continue;
+      try {
+        await pins.import(history, local.headRecords.owner);
+      } catch (error) {
+        if (!(error instanceof HeadVerificationError)) throw error;
+        throw verificationError(error.verification);
+      }
+    }
+  }
+
   // Fetch a view's current bundle into an EXISTING working copy: ingest the
   // objects (+ their capabilities) and ops, re-point the view, and refresh the
   // meta logs. The incremental twin of `clone` — the caller owns the already
@@ -595,6 +633,11 @@ export class Client {
       owner: repo.headRecords.owner,
       prefix: repo.headRecords.history(remoteView),
     });
+    const inspected = (await inspectionPins(name, backend)).history(remoteView);
+    if (inspected.length > 0) {
+      const check = verifyHeadChain(verified.chain, { prefix: inspected });
+      if (!check.ok) throw verificationError(check);
+    }
     const bundle = decodeBundle(body);
     bundle.ops.sort((left, right) =>
       left.lamport !== right.lamport
@@ -708,7 +751,7 @@ export class Client {
     }
     const expectedOwner = repo.headRecords.owner;
     let listedOwner = expectedOwner;
-    const views: Record<string, string[]> = {};
+    const views: [string, string[]][] = [];
     for (const [view, head] of Object.entries(body.views)) {
       const verification = verifyHead(head);
       if (!verification.ok) throw verificationError(verification);
@@ -756,9 +799,9 @@ export class Client {
           throw new ViewSnapshotChangedError();
         }
       }
-      views[view] = [...head.heads];
+      views.push([view, [...head.heads]]);
     }
-    return views;
+    return Object.fromEntries(views);
   }
 
   /** Returns one independently consumable page of decoded signed view heads. */
@@ -785,10 +828,11 @@ export class Client {
         'malformed_record: views must be an object'
       );
     }
-    const views: Record<string, HeadRecord> = {};
+    // Branch names such as __proto__ must survive as own properties.
+    const views: [string, HeadRecord][] = [];
     for (const [view, wire] of Object.entries(body.views)) {
       try {
-        views[view] = decodeHeadRecord(wire as HeadRecordWire);
+        views.push([view, decodeHeadRecord(wire as HeadRecordWire)]);
       } catch (error) {
         throw new ClientError(
           'malformed_record',
@@ -797,7 +841,7 @@ export class Client {
       }
     }
     return {
-      views,
+      views: Object.fromEntries(views),
       nextCursor: this.#nextCursor(body.nextCursor),
     };
   }
