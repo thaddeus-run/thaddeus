@@ -186,8 +186,9 @@ owns), and remove one you own with `thaddeus delete <repo> --yes`
 ## 5. Read the history and the why
 
 ```sh
-thaddeus log                       # main, newest-first, with the why per change (⛔ marks a vetoed op)
+thaddeus log                       # current branch, newest first (⛔ marks a vetoed op)
 thaddeus log --since 2026-07-01    # filter by the op's signed timestamp
+thaddeus log --path src/auth.rs --since 2026-03-01 --until 2026-03-31
 thaddeus query why <op>            # the signed why for one op (id prefix from `log`)
 thaddeus query touched-since 2026-07-01
 thaddeus query by did:key:z6Mk... --since 2026-07-01
@@ -198,6 +199,47 @@ thaddeus query references refreshToken
 `thaddeus why <op>` remains a compatibility alias. Every query also has `--json`
 for scripting or a TUI. Queries use the current committed branch and are
 local/read-only: they do not pull, commit, or include dirty disk edits.
+
+`log --path` matches one literal path from the repository root, including
+deletions. Use forward slashes. Empty, `.` and `..` segments cause exit 2. If
+nothing matches, the command prints `no history`.
+
+Both time bounds are inclusive. With `--path`, a date-only `--until` includes
+the entire UTC day. Without `--path`, the cutoff remains midnight at the start
+of that day. An explicit timestamp always names an exact instant.
+
+### Find what changed after a release
+
+Run `thaddeus releases` to find two signed tags. For example, if login broke
+between `v1` and `v2`, compare the releases and find the first change after
+`v1`.
+
+```sh
+thaddeus diff --from v1 --to v2
+thaddeus diff --from v1 --to v2 src/auth.rs
+thaddeus next v1
+```
+
+`diff` looks up each name as a remote branch first. If a branch and tag share a
+name, use `thaddeus diff --tags --from v1 --to v2` to require two tags. An
+omitted side without `--tags` still means the current local branch. The diff
+shows added, modified and deleted files at the signed revisions. It skips files
+you cannot decrypt on either side and reports the count in text mode. An empty
+diff prints `no changes`.
+
+`next` follows operation parents on the tag's remote branch. It lists children
+of a tagged head that fall outside the release but have all their parents in it.
+An empty release starts at the root operations. Concurrent children can produce
+several rows. Each row shows the id prefix, timestamp, path and author, with a
+marker for deletions. At the tip it prints `no matches`.
+
+Tag queries contact the server and leave your files and local branch alone. They
+use repository history and your local identity. Workspace checkpoints and symbol
+grants cannot substitute for release tags or file keys. An unknown tag or
+unreachable server exits 1. Check `thaddeus releases` or restore the connection
+and retry. A missing argument to `next` or incomplete `--tags` pair exits 2. All
+three commands accept `--json` and return an empty array on success with no
+matches. See [JSON output and errors](cli-json.md).
 
 ### Watch remote semantic changes
 

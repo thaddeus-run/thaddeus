@@ -197,6 +197,74 @@ describe('actor-kind attribution', () => {
 });
 
 describe('releases, reputation, and timed reveal', () => {
+  test('THA-38: path history stays local and tag queries leave a stale checkout intact', async () => {
+    const { invoke, root, wc } = await actorFixture();
+    const tag = '__proto__';
+    await invoke(['release', tag]);
+    const copy = join(root, 'copy');
+    await invoke(['clone', 'http://t', 'proj', copy], root);
+    writeFileSync(join(copy, 'auth.rs'), 'dirty');
+    const before = snapshot(copy);
+
+    rmSync(join(wc, 'auth.rs'));
+    await invoke(['push', '-m', 'remove login']);
+    await invoke(['release', 'v2']);
+    writeFileSync(join(wc, 'other.rs'), 'later');
+    await invoke(['push', '-m', 'unrelated']);
+    await invoke(['release', 'v3']);
+
+    const log = ['log', '--path', 'auth.rs'];
+    const history = JSON.parse(await invoke([...log, '--json']));
+    expect(history).toMatchObject([
+      { why: [{ intent: 'remove login' }] },
+      { why: [{ intent: 'initial' }] },
+    ]);
+    const day = history[0].at.slice(0, 10);
+    expect(await invoke([...log, '--since', day, '--until', day])).toContain(
+      'remove login'
+    );
+    expect(JSON.parse(await invoke([...log, '--json'], copy))).toMatchObject([
+      { why: [{ intent: 'initial' }] },
+    ]);
+    expect(
+      await invoke(['log', '--path', '../auth.rs', '--json'], wc, 2)
+    ).toContain('"usage"');
+
+    const diff = ['diff', '--from', tag, '--to', 'v2'];
+    expect(await invoke(diff, copy)).toContain('diff auth.rs (deleted)');
+    expect(
+      JSON.parse(await invoke(['next', tag, '--json'], copy))
+    ).toMatchObject([{ id: history[0].id, path: 'auth.rs', kind: 'delete' }]);
+    expect(await invoke(['next', 'v3', '--json'], copy)).toBe('[]');
+    for (const args of [
+      ['diff', '--from', 'main', '--to', 'missing'],
+      ['next', 'missing'],
+    ]) {
+      expect(
+        JSON.parse(await invoke([...args, '--json'], copy, 1))
+      ).toMatchObject({
+        error: { code: 'not_found' },
+      });
+    }
+    expect(
+      await invoke(['diff', '--from', 'main', '--to', 'v2'], copy)
+    ).toContain('diff other.rs (deleted)');
+    const guest = join(root, 'guest');
+    await invoke(['identity', 'init'], root, 0, guest);
+    expect(await invoke([...diff, '--json'], copy, 0, guest)).toBe('[]');
+    await invoke(['grant', loadIdentity(guest).did]);
+    expect(await invoke(['diff', '--to', 'main'], copy, 0, guest)).toContain(
+      '-fn login()'
+    );
+    expect(snapshot(copy)).toEqual(before);
+
+    await invoke(['branch', tag]);
+    expect(await invoke(diff)).toContain('diff other.rs (deleted)');
+    expect(await invoke([...diff, '--tags'])).toContain(
+      'diff auth.rs (deleted)'
+    );
+  });
+
   test('release uses server history only, hashes local + URI artifacts, and enforces tag/view checks', async () => {
     const server = createServer({ backend: new MemoryBackend() });
     const fetchImpl = server.fetch.bind(server);

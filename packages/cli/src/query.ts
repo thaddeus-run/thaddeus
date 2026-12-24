@@ -1,7 +1,12 @@
+import type { Client, Release } from '@thaddeus.run/client';
 import { Workspace } from '@thaddeus.run/fs';
 import { HeuristicExtractor, SymbolGraph } from '@thaddeus.run/graph';
-import type { Op } from '@thaddeus.run/log';
-import { FileBackend } from '@thaddeus.run/persist';
+import {
+  type Op,
+  verifyHeadChain,
+  verifyHeadSnapshot,
+} from '@thaddeus.run/log';
+import { FileBackend, MemoryBackend } from '@thaddeus.run/persist';
 import { Platform, type Repo } from '@thaddeus.run/platform';
 import { ProvenanceLog } from '@thaddeus.run/provenance';
 import { CodeDB } from '@thaddeus.run/query';
@@ -152,6 +157,81 @@ function outputOps(ops: readonly Op[], io: QueryIo): void {
       }`
     );
   }
+}
+
+// Keep each remote branch in memory for one command. Importing newer signed
+// heads into the checkout could advance its local branch on the next open.
+export class RemoteHistory {
+  readonly #branches = new Map<string, Repo>();
+
+  constructor(
+    private readonly client: Client,
+    private readonly local: Repo
+  ) {}
+
+  async branch(view: string): Promise<Repo> {
+    const cached = this.#branches.get(view);
+    if (cached !== undefined) return cached;
+    const { repo } = await this.client.clone(
+      this.local.name,
+      new MemoryBackend(),
+      view,
+      {
+        expectedOwner: this.local.headRecords.owner,
+      }
+    );
+    const chain = verifyHeadChain(repo.headRecords.history(view), {
+      prefix: this.local.headRecords.history(view),
+    });
+    if (!chain.ok) throw new CliError(chain.code, chain.message);
+    this.#branches.set(view, repo);
+    return repo;
+  }
+
+  async release(tag: string): Promise<{ repo: Repo; release: Release }> {
+    const release = await this.client.getRelease(this.local.name, tag);
+    const { view } = release;
+    const repo = await this.branch(view);
+    // The release signer can be a delegate. Bind the tag to an owner-signed
+    // revision and require exactly its operations, already verified by clone.
+    const heads = new Set(release.heads);
+    const revision = repo.headRecords
+      .history(view)
+      .find(
+        (record) =>
+          record.heads.length === heads.size &&
+          record.heads.every((id) => heads.has(id))
+      );
+    const invalid = new CliError(
+      'invalid_record',
+      `release ${tag} does not match signed history`
+    );
+    if (revision === undefined) throw invalid;
+    const ops = release.commits.map((id) => {
+      const op = repo.log.get(id);
+      if (op === undefined) throw invalid;
+      return op;
+    });
+    if (!verifyHeadSnapshot(revision, ops, { opsVerified: true }).ok)
+      throw invalid;
+    return { repo, release };
+  }
+}
+
+// A signed branch retains old heads. Later operations can still name one
+// of them as a parent, but a first child has no parents outside the tag.
+export function outputNext(repo: Repo, release: Release, io: QueryIo): void {
+  const commits = new Set(release.commits);
+  const heads = new Set(release.heads);
+  const children = opsOnView(repo, release.view).filter((op) => {
+    if (commits.has(op.id)) return false;
+    if (heads.size === 0) return op.parents.length === 0;
+    return (
+      op.parents.some((id) => heads.has(id)) &&
+      op.parents.every((id) => commits.has(id))
+    );
+  });
+  outputOps(children, io);
 }
 
 // A usage failure for a time bound that is not an ISO-8601 instant.

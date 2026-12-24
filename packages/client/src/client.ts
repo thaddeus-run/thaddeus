@@ -708,7 +708,7 @@ export class Client {
     }
     const expectedOwner = repo.headRecords.owner;
     let listedOwner = expectedOwner;
-    const views: Record<string, string[]> = {};
+    const views: [string, string[]][] = [];
     for (const [view, head] of Object.entries(body.views)) {
       const verification = verifyHead(head);
       if (!verification.ok) throw verificationError(verification);
@@ -756,9 +756,9 @@ export class Client {
           throw new ViewSnapshotChangedError();
         }
       }
-      views[view] = [...head.heads];
+      views.push([view, [...head.heads]]);
     }
-    return views;
+    return Object.fromEntries(views);
   }
 
   /** Returns one independently consumable page of decoded signed view heads. */
@@ -785,10 +785,11 @@ export class Client {
         'malformed_record: views must be an object'
       );
     }
-    const views: Record<string, HeadRecord> = {};
+    // Branch names such as __proto__ must survive as own properties.
+    const views: [string, HeadRecord][] = [];
     for (const [view, wire] of Object.entries(body.views)) {
       try {
-        views[view] = decodeHeadRecord(wire as HeadRecordWire);
+        views.push([view, decodeHeadRecord(wire as HeadRecordWire)]);
       } catch (error) {
         throw new ClientError(
           'malformed_record',
@@ -797,7 +798,7 @@ export class Client {
       }
     }
     return {
-      views,
+      views: Object.fromEntries(views),
       nextCursor: this.#nextCursor(body.nextCursor),
     };
   }
