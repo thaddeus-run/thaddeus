@@ -107,10 +107,11 @@ before you run `set` or `clear`.
 `thaddeus revoke <did>` ends a grant for good, rotates the keys of everything
 the owner can read, and stops fresh clones from getting them. It cannot take
 back what that key already read. To grant access again, the person needs a new
-identity. Ask the user first.
+identity. Only the user runs it: give them the command and let them run it in
+their own terminal.
 
 ## Also in `thaddeus help`
 
 `release` and `releases` sign named releases. `reputation` shows and moves a
 key's attested contribution record. `schedule-reveal` and `reveal` make a file
-public at a set time; ask the user before using them.
+public at a set time; only the user runs them.
