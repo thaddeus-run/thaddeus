@@ -233,13 +233,21 @@ An empty release starts at the root operations. Concurrent children can produce
 several rows. Each row shows the id prefix, timestamp, path and author, with a
 marker for deletions. At the tip it prints `no matches`.
 
-Tag queries contact the server and leave your files and local branch alone. They
-use repository history and your local identity. Workspace checkpoints and symbol
-grants cannot substitute for release tags or file keys. An unknown tag or
-unreachable server exits 1. Check `thaddeus releases` or restore the connection
-and retry. A missing argument to `next` or incomplete `--tags` pair exits 2. All
-three commands accept `--json` and return an empty array on success with no
-matches. See [JSON output and errors](cli-json.md).
+Remote diffs and `next` leave your files and local branch alone. They remember
+newer signed branch history separately so a later query or pull can reject a
+server rollback. Workspace checkpoints and symbol grants cannot substitute for
+release tags or file keys.
+
+The CLI checks the tag signature and matches the release to a revision signed by
+the repository owner. The server enforces who can publish a tag at creation
+time. The release record carries no proof of that policy decision. Use
+`thaddeus releases v1` to check the signer and release ID against a trusted
+source when the publisher matters.
+
+An unknown tag or unreachable server exits 1. Check `thaddeus releases` or
+restore the connection and retry. A missing argument to `next` or incomplete
+`--tags` pair exits 2. All three commands accept `--json` and return an empty
+array on success with no matches. See [JSON output and errors](cli-json.md).
 
 ### Watch remote semantic changes
 

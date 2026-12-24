@@ -2100,6 +2100,7 @@ async function dispatch(
           };
           const from = await resolve(values.from);
           const to = await resolve(values.to);
+          await remote.pin(root, cfg);
           const { snap: base, skipped: skippedBase } = await readableSnapshot(
             from.repo,
             from.view,
@@ -2927,6 +2928,7 @@ async function dispatch(
         );
         const remote = new RemoteHistory(client, await openLocal(root, cfg));
         const { repo, release } = await remote.release(tag);
+        await remote.pin(root, cfg);
         outputNext(repo, release, io);
         return 0;
       }

@@ -1,11 +1,7 @@
 import type { Client, Release } from '@thaddeus.run/client';
 import { Workspace } from '@thaddeus.run/fs';
 import { HeuristicExtractor, SymbolGraph } from '@thaddeus.run/graph';
-import {
-  type Op,
-  verifyHeadChain,
-  verifyHeadSnapshot,
-} from '@thaddeus.run/log';
+import { type Op, verifyHeadSnapshot } from '@thaddeus.run/log';
 import { FileBackend, MemoryBackend } from '@thaddeus.run/persist';
 import { Platform, type Repo } from '@thaddeus.run/platform';
 import { ProvenanceLog } from '@thaddeus.run/provenance';
@@ -180,10 +176,6 @@ export class RemoteHistory {
         expectedOwner: this.local.headRecords.owner,
       }
     );
-    const chain = verifyHeadChain(repo.headRecords.history(view), {
-      prefix: this.local.headRecords.history(view),
-    });
-    if (!chain.ok) throw new CliError(chain.code, chain.message);
     this.#branches.set(view, repo);
     return repo;
   }
@@ -215,6 +207,15 @@ export class RemoteHistory {
     if (!verifyHeadSnapshot(revision, ops, { opsVerified: true }).ok)
       throw invalid;
     return { repo, release };
+  }
+
+  // Check and remember signed chains only after all requested names resolve.
+  pin(root: string, cfg: Config): Promise<void> {
+    return this.client.pinInspection(
+      this.local,
+      new FileBackend(storePath(root, cfg)),
+      this.#branches
+    );
   }
 }
 

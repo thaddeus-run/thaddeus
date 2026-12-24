@@ -1,7 +1,7 @@
 import { Client } from '@thaddeus.run/client';
 import { Workspace } from '@thaddeus.run/fs';
 import { Identity, ready } from '@thaddeus.run/identity';
-import { FileBackend, MemoryBackend } from '@thaddeus.run/persist';
+import { copyBackend, FileBackend, MemoryBackend } from '@thaddeus.run/persist';
 import { Platform } from '@thaddeus.run/platform';
 import { signContribution } from '@thaddeus.run/reputation';
 import { createServer } from '@thaddeus.run/server';
@@ -36,11 +36,15 @@ type Why = {
   }[];
 };
 
-async function actorFixture() {
+async function actorFixture(backend = new MemoryBackend()) {
   const root = mkdtempSync(join(tmp, 'act-'));
   const home = join(root, 'home');
   const wc = join(root, 'wc');
-  const server = createServer({ backend: new MemoryBackend() });
+  let server = createServer({ backend });
+  const restore = async (backup: MemoryBackend) => {
+    await server.close();
+    server = createServer({ backend: backup });
+  };
   let requests = 0;
   const fetchImpl = (req: Request) => {
     requests++;
@@ -70,7 +74,7 @@ async function actorFixture() {
     'fn refresh() {}\nfn login() { refresh(); }\n'
   );
   await invoke(['push', '-m', 'initial']);
-  return { root, home, wc, invoke, requests: () => requests };
+  return { root, home, wc, invoke, restore, requests: () => requests };
 }
 
 function snapshot(root: string): Record<string, string> {
@@ -198,13 +202,15 @@ describe('actor-kind attribution', () => {
 
 describe('releases, reputation, and timed reveal', () => {
   test('THA-38: path history stays local and tag queries leave a stale checkout intact', async () => {
-    const { invoke, root, wc } = await actorFixture();
+    const backend = new MemoryBackend();
+    const { invoke, root, wc, restore } = await actorFixture(backend);
     const tag = '__proto__';
     await invoke(['release', tag]);
     const copy = join(root, 'copy');
     await invoke(['clone', 'http://t', 'proj', copy], root);
     writeFileSync(join(copy, 'auth.rs'), 'dirty');
-    const before = snapshot(copy);
+    const backup = new MemoryBackend();
+    await copyBackend(backend, backup);
 
     rmSync(join(wc, 'auth.rs'));
     await invoke(['push', '-m', 'remove login']);
@@ -223,9 +229,6 @@ describe('releases, reputation, and timed reveal', () => {
     expect(await invoke([...log, '--since', day, '--until', day])).toContain(
       'remove login'
     );
-    expect(JSON.parse(await invoke([...log, '--json'], copy))).toMatchObject([
-      { why: [{ intent: 'initial' }] },
-    ]);
     expect(
       await invoke(['log', '--path', '../auth.rs', '--json'], wc, 2)
     ).toContain('"usage"');
@@ -256,13 +259,26 @@ describe('releases, reputation, and timed reveal', () => {
     expect(await invoke(['diff', '--to', 'main'], copy, 0, guest)).toContain(
       '-fn login()'
     );
-    expect(snapshot(copy)).toEqual(before);
+    expect(readFileSync(join(copy, 'auth.rs'), 'utf8')).toBe('dirty');
+    expect(JSON.parse(await invoke(['log', '--json'], copy))).toMatchObject([
+      { why: [{ intent: 'initial' }] },
+    ]);
 
     await invoke(['branch', tag]);
     expect(await invoke(diff)).toContain('diff other.rs (deleted)');
     expect(await invoke([...diff, '--tags'])).toContain(
       'diff auth.rs (deleted)'
     );
+    await restore(backup);
+    for (const args of [
+      ['diff', '--to', 'main'],
+      ['next', tag],
+      ['show', '--view', 'main'],
+    ]) {
+      expect(await invoke([...args, '--json'], copy, 1)).toContain(
+        '"rollback"'
+      );
+    }
   });
 
   test('release uses server history only, hashes local + URI artifacts, and enforces tag/view checks', async () => {
