@@ -75,6 +75,15 @@ a version changed, and the web API is `/api/tree`, `/api/raw`, `/api/versions`,
   lead to the open file. A file too large to travel with the page is sized from
   the facts stored at upload and downloaded from `/api/raw` at the page's
   version.
+- **Search.** On local stages, `/:org/:repo/search` finds literal text or an
+  exact symbol name in the published files the viewer can read. A file page
+  pinned with `?at=<version>` keeps that version when opening Search. Each
+  result links to its file at the revision searched. The page shows the scan
+  count or the symbol index's coverage for that revision.
+  `POST /api/search/:org/:repo` takes `kind` (`code` or `symbols`), `text`, and
+  optional `at`, `limit` (1 to 200) and `after`. Pass `next` back as `after`
+  even on an empty page until it is null. A changed revision or permission can
+  invalidate the cursor (409). Each request checks access again.
 - **Changes.** `/api/changes/:org/:repo/:version` answers the changed paths the
   viewer may read, how many are hidden and the parts their patches come in;
   `?part=n` streams one part as NDJSON, signed for exactly its own paths.

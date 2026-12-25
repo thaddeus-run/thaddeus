@@ -149,6 +149,7 @@ function Files(): ReactNode {
           org={org}
           repo={repo}
           current="files"
+          at={at}
           public={shown.public}
           visitor={me === null}
         />

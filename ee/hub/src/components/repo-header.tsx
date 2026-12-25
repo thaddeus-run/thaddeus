@@ -67,7 +67,8 @@ export function VersionViews(props: {
 export function RepoHeader(props: {
   readonly org: string;
   readonly repo: string;
-  readonly current: 'files' | 'changes' | 'workspaces' | 'settings';
+  readonly current: 'files' | 'changes' | 'search' | 'workspaces' | 'settings';
+  readonly at?: number;
   readonly public?: boolean;
   readonly visitor?: boolean;
 }): ReactNode {
@@ -103,6 +104,7 @@ export function RepoHeader(props: {
         <Link
           to="/$org/$repo/tree/$"
           params={{ org: props.org, repo: props.repo, _splat: '' }}
+          search={current === 'search' ? { at: props.at } : {}}
           {...open(current === 'files')}
         >
           {current === 'files' && <SegHere id={track} />}
@@ -116,6 +118,17 @@ export function RepoHeader(props: {
           {current === 'changes' && <SegHere id={track} />}
           Changes
         </Link>
+        {__HUB_ANALYZER__ && (
+          <Link
+            to="/$org/$repo/search"
+            params={{ org: props.org, repo: props.repo }}
+            search={{ at: props.at }}
+            {...open(current === 'search')}
+          >
+            {current === 'search' && <SegHere id={track} />}
+            Search
+          </Link>
+        )}
         {canInspect && (
           <Link
             to="/$org/$repo/workspaces"

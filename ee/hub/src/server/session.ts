@@ -199,16 +199,16 @@ async function refusal(error: unknown, userId?: string): Promise<Response> {
 }
 
 // The answer to a member who asked under a handle their organization has
-// left: on GET or HEAD a permanent redirect to the same path and query with
-// `handle` in place of the old one, which is the second segment after
-// /api/. The redirect depends on who asked, so no cache may keep it. A write
-// is not redirected; it gets the shared 404.
+// left. Search is a read that posts its query to keep it out of the URL.
+// A 308 preserves that body. Writes still get the shared 404.
 function movedResponse(handle: string): Response {
   const request = currentRequest();
-  if (request.method !== 'GET' && request.method !== 'HEAD') {
+  const url = new URL(request.url);
+  const search =
+    request.method === 'POST' && url.pathname.startsWith('/api/search/');
+  if (request.method !== 'GET' && request.method !== 'HEAD' && !search) {
     return errorResponse(notFound());
   }
-  const url = new URL(request.url);
   const segments = url.pathname.split('/');
   segments[3] = handle;
   return new Response(null, {

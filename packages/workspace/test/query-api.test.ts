@@ -4,13 +4,14 @@ import { Identity } from '@thaddeus.run/identity';
 import { contentKey } from '@thaddeus.run/migrate';
 import { expect, test } from 'bun:test';
 
-import { createWorkspaceHandler, WorkspaceClient } from '../src';
+import { createWorkspaceHandler, QUERY_LINE, WorkspaceClient } from '../src';
 import {
   authorize,
   del,
   editor,
   fp,
   id,
+  interceptBackend,
   migrated,
   put,
   refused,
@@ -77,6 +78,177 @@ async function fixture(pageInspect?: number) {
     },
   };
 }
+
+test('repository searches page the published revision, separate from workspace edits and other read grants', async () => {
+  const { s, owner, key, token } = await fixture();
+  const full = await authorize(s, owner, 'read', { kind: 'human' });
+  const read = await authorize(s, key, 'read', { token, paths: ['src/**'] });
+  const search = { kind: 'code', text: 'return', limit: 1 } as const;
+  const first = await s.workspaces.searchRepository(read, 'main', search);
+  expect(first).toMatchObject({
+    version: 2,
+    revision: (await s.authority.head('acme', 'web', 'main'))?.revision,
+    rows: [{ path: api, text: 'export function run() { return 1 }' }],
+  });
+  if (first.next === null) throw new Error('expected a continuation');
+  const resume = { ...search, after: first.next };
+  expect(
+    (await s.workspaces.searchRepository(read, 'main', resume)).rows
+  ).toEqual([]);
+  for (const [auth, request] of [
+    [full, resume],
+    [read, { ...resume, text: 'other' }],
+    [read, { ...resume, at: 1 }],
+  ] as const) {
+    await refused(
+      s.workspaces.searchRepository(auth, 'main', request),
+      'stale_result'
+    );
+  }
+  const symbols = { kind: 'symbols', text: 'run' } as const;
+  const result = await s.workspaces.searchRepository(read, 'main', symbols);
+  expect(result).toMatchObject({
+    revision: first.revision,
+    coverage: { supported: 1 },
+    rows: [{ path: api, locator: { name: 'run' } }],
+  });
+  expect(await s.workspaces.list(read, {})).toMatchObject({ workspaces: [] });
+  const old = await s.workspaces.searchRepository(read, 'main', {
+    ...search,
+    at: 1,
+  });
+  expect(old).toMatchObject({
+    version: 1,
+    head: 2,
+    rows: [{ text: 'export function run() { return 0 }' }],
+  });
+});
+
+test('published searches leave a full workspace graph cache intact', async () => {
+  const s = await service({
+    analyzer: () => new TypeScriptAnalyzer(),
+    graph: { cachedGraphs: 1 },
+  });
+  const { owner } = await migrated(
+    s,
+    [],
+    [{ [api]: 'export function run() {}' }]
+  );
+  const read = await authorize(s, owner, 'read', { kind: 'human' });
+  const edit = await authorize(s, owner, 'edit', { kind: 'human' });
+  const ws = await s.workspaces.create(edit, { retry: 'workspace' });
+  const query = () =>
+    s.workspaces.indexed(read, ws.id, { kind: 'symbols', name: 'run' });
+  expect((await query()).work.indexedFiles).toBe(1);
+  const page = await s.workspaces.searchRepository(read, 'main', {
+    kind: 'symbols',
+    text: 'run',
+  });
+  expect(page.rows).toHaveLength(1);
+  expect((await query()).work.indexedFiles).toBe(0);
+});
+
+test('cached symbols disappear on interrupted rollback and return after a new cutover', async () => {
+  const s = await service({ analyzer: () => new TypeScriptAnalyzer() });
+  const { owner, rollback, again } = await migrated(
+    s,
+    [],
+    [{ [api]: 'export function run() {}' }]
+  );
+  const read = await authorize(s, owner, 'read', { kind: 'human' });
+  const search = () =>
+    s.workspaces.searchRepository(read, 'main', {
+      kind: 'symbols',
+      text: 'run',
+    });
+  expect((await search()).rows).toHaveLength(1);
+  const interrupted = new Error('rollback interrupted');
+  const other = await s.reopen(
+    interceptBackend(s.backend, {
+      async delete(key, remove) {
+        await remove();
+        if (key.includes('/content/')) throw interrupted;
+      },
+    })
+  );
+  expect(await rollback(other).catch((error: unknown) => error)).toBe(
+    interrupted
+  );
+  await refused(search(), 'wrong_state');
+  await rollback();
+  await refused(search(), 'wrong_state');
+  await again();
+  expect((await search()).rows).toHaveLength(1);
+});
+
+test('a pinned search previews late matches and refuses a gap in the published history', async () => {
+  const s = await service();
+  const line = 'x'.repeat(600) + 'target' + 'y'.repeat(600);
+  const { owner } = await migrated(
+    s,
+    [],
+    [{ [api]: line }, { [api]: 'second' }, { [api]: 'third' }]
+  );
+  const read = await authorize(s, owner, 'read', { kind: 'human' });
+  const search = () =>
+    s.workspaces.searchRepository(read, 'main', {
+      kind: 'code',
+      text: 'target',
+      at: 1,
+    });
+  const page = await search();
+  if (page.kind !== 'code') throw new Error('expected code matches');
+  const [match] = page.rows;
+  expect(match.column).toBe(601);
+  expect(match.text.length).toBeLessThanOrEqual(QUERY_LINE);
+  expect(match.text).toContain('xtargety');
+
+  const keys = [...(await s.backend.list('authority/head/acme/'))].sort();
+  await s.backend.delete(keys[2]);
+  await refused(s.migrator.snapshot(read, 'main', 1), 'incomplete');
+  await refused(search(), 'incomplete');
+});
+
+test('a symbol page resumes after restart only under the same analyzer version', async () => {
+  const s = await service({ analyzer: () => new TypeScriptAnalyzer() });
+  const { owner } = await migrated(
+    s,
+    [],
+    [
+      {
+        [api]: 'export function run() {}',
+        [app]: 'export function run() {}',
+      },
+    ]
+  );
+  const query = { kind: 'symbols', text: 'run', limit: 1 } as const;
+  const read = (instance: typeof s) =>
+    authorize(instance, owner, 'read', { kind: 'human' });
+  const first = await s.workspaces.searchRepository(
+    await read(s),
+    'main',
+    query
+  );
+  expect(first.rows).toMatchObject([{ path: api }]);
+  if (first.next === null) throw new Error('expected a second symbol');
+  const more = { ...query, after: first.next };
+  const restarted = await s.reopen();
+  expect(
+    await restarted.workspaces.searchRepository(
+      await read(restarted),
+      'main',
+      more
+    )
+  ).toMatchObject({ rows: [{ path: app }], next: null });
+  const changed = await service({
+    ...s,
+    analyzer: () => new TypeScriptAnalyzer({ libRoot: 'lib.es5.d.ts' }),
+  });
+  await refused(
+    changed.workspaces.searchRepository(await read(changed), 'main', more),
+    'stale_result'
+  );
+});
 
 test('THA-148 pages only visible records and pins both sides of a diff across restart', async () => {
   const { s, full, ws, reader, shared, restart, target, key, token } =

@@ -608,6 +608,9 @@ describe('THA-91 trusted-host boundary', () => {
           status: 401,
         },
       ],
+      'search/$org/$repo.ts': [
+        { method: 'POST', path: () => `/api/search/${acme}/web`, status: 401 },
+      ],
       'sessions/$id.revoke.ts': [
         { method: 'POST', path: () => '/api/sessions/any/revoke', status: 401 },
       ],

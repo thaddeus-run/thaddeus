@@ -725,6 +725,34 @@ describe('browser pages', () => {
     return page;
   }
 
+  test('THA-60: search a public repository by code and symbol and follow the pinned file', async () => {
+    const page = await browser.newPage();
+    try {
+      await page.goto(`${dev.base}/${org}/open/tree?at=1`);
+      await page.getByRole('link', { name: 'Search', exact: true }).click();
+      await page.getByLabel('Text', { exact: true }).fill('const one');
+      await page.getByRole('button', { name: 'Search code' }).click();
+      await page.getByText('export const one = 1;', { exact: false }).waitFor();
+      await page.getByRole('button', { name: 'Symbols' }).click();
+      await page.getByLabel('Symbol name').fill('one');
+      await page.getByRole('button', { name: 'Find symbol' }).click();
+      await page.getByText('Index current').waitFor();
+      expect(
+        await page
+          .getByText('Revision', { exact: true })
+          .locator('..')
+          .innerText()
+      ).toMatch(/[a-f0-9]{64}/);
+      await page.getByRole('link', { name: /src\/one\.ts.*Line 1/ }).click();
+      await page.waitForURL(`**/${org}/open/tree/src/one.ts?at=1`);
+      expect(await page.getByTestId('version').innerText()).toContain(
+        'Version 1'
+      );
+    } finally {
+      await page.close();
+    }
+  }, 90_000);
+
   test('THA-154: a public repository keeps workspace files private and refreshes the authorized diff until revoked', async () => {
     const page = await signedIn();
     const repo = 'open';
@@ -788,7 +816,11 @@ describe('browser pages', () => {
       expect(updates).toContain(200);
       expect(updates).not.toContain(409);
       await page.getByRole('link', { name: 'Last save' }).click();
-      await page.getByRole('link', { name: path }).click();
+      // The old comparison still shows the same path while Last save loads.
+      await page
+        .getByRole('link', { name: path })
+        .and(page.locator('a[href*="from=previous"]'))
+        .click();
       await page.reload();
       await lineOnScreen(page, /export const one = 3;/, { timeout: 20000 });
       await client.write(
