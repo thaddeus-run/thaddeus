@@ -28,9 +28,9 @@ import {
 } from './icons';
 import { GLIDE, m } from './motion';
 import { setTheme, useTheme } from '@/lib/theme';
-import type { getPlaces } from '@/server/fns';
+import type { getNavigation } from '@/server/fns';
 
-type Orgs = Awaited<ReturnType<typeof getPlaces>>;
+type Orgs = Awaited<ReturnType<typeof getNavigation>>['orgs'];
 
 // Both the member and public layouts already load this list for the rail.
 export const Places = createContext<Orgs>([]);
@@ -318,10 +318,6 @@ export function AppFrame(props: {
                         to="/$org/$repo/tree/$"
                         params={{ org: o.org, repo, _splat: '' }}
                         className="rail-link"
-                        // The rail is on the way to everything else, so a
-                        // repository loads ahead only under a pointer that
-                        // rests on it, not one passing over.
-                        preloadDelay={200}
                         onClick={close}
                         {...here(open)}
                       >

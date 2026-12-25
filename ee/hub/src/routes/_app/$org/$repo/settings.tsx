@@ -11,14 +11,19 @@ import { getRepoSettings } from '@/server/fns';
 // for admins.
 export const Route = createFileRoute('/_app/$org/$repo/settings')({
   head: () => ({ meta: [{ title: 'Repository settings · ThadHub' }] }),
-  loader: ({ params }) =>
-    getRepoSettings({ data: { org: params.org, repo: params.repo } }),
+  // Read in `beforeLoad` so a second navigation after revocation cannot reuse
+  // an in-flight loader authorized under the old grant.
+  beforeLoad: async ({ params }) => ({
+    settings: await getRepoSettings({
+      data: { org: params.org, repo: params.repo },
+    }),
+  }),
   ...PENDING,
   component: Settings,
 });
 
 function Settings(): ReactNode {
-  const s = Route.useLoaderData();
+  const { settings: s } = Route.useRouteContext();
   const router = useRouter();
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);

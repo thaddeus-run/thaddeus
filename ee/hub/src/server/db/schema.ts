@@ -1,4 +1,5 @@
 import type { Grant } from '@thaddeus.run/authority';
+import { sql } from 'drizzle-orm';
 import {
   bigint,
   boolean,
@@ -167,7 +168,14 @@ export const repositories = pgTable(
     // it without signing in. Null, the default, keeps it to its members.
     publicAt: time('public_at'),
   },
-  (t) => [primaryKey({ columns: [t.orgId, t.name] })]
+  (t) => [
+    primaryKey({ columns: [t.orgId, t.name] }),
+    // Navigation needs only names. Postgres adds and removes them in the
+    // same transaction as cutover and withdrawal.
+    index('repository_served_idx')
+      .on(t.orgId, t.name)
+      .where(sql`${t.cutoverAt} is not null and ${t.withdrawnAt} is null`),
+  ]
 );
 
 // The key ThadHub signs with when it reads a public repository of one

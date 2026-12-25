@@ -23,10 +23,13 @@ import { getChange } from '@/server/fns';
 // then show together, never one after another.
 export const Route = createFileRoute('/_open/$org/$repo/changes/$version')({
   head: () => ({ meta: [{ title: 'Change · ThadHub' }] }),
-  loader: ({ params }) =>
-    getChange({
+  // Read in `beforeLoad` so a second navigation after revocation cannot reuse
+  // an in-flight loader authorized under the old grant.
+  beforeLoad: async ({ params }) => ({
+    change: await getChange({
       data: { org: params.org, repo: params.repo, version: params.version },
     }),
+  }),
   // The loading screen shows at once and for no longer than the data takes:
   // the page goes on with the same screen, so no minimum is needed to keep
   // it from flashing.
@@ -56,9 +59,8 @@ function Pending(): ReactNode {
 }
 
 function Change(): ReactNode {
-  const first = Route.useLoaderData();
+  const { me, change: first } = Route.useRouteContext();
   const { org, repo } = Route.useParams();
-  const { me } = Route.useRouteContext();
   // One ChangePage per change, so another version opened on this route
   // starts under its own loading screen.
   return (

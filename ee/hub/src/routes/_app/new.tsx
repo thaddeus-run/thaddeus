@@ -26,8 +26,6 @@ function NewOrg(): ReactNode {
         body: JSON.stringify({ handle, name }),
       });
       if (res.ok) {
-        // The rail and the dashboard list organizations from the layout's
-        // data, which is kept for a while; this loads it again.
         await router.invalidate();
         await router.navigate({ to: '/' });
         return;

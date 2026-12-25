@@ -6,6 +6,8 @@ import {
   chromium,
   type Locator,
   type Page,
+  type Request,
+  type Route,
 } from 'playwright';
 
 import { lastEmail } from '../support/browser';
@@ -60,6 +62,20 @@ describe('in a browser', () => {
   let alice: Page;
   let bob: Page;
 
+  async function setBobRead(read: boolean): Promise<void> {
+    const grants = read
+      ? [{ repo: 'app', scopes: ['read'], paths: ['src/**'] }]
+      : [];
+    const res = await alice.request.post(
+      `${dev.base}/api/orgs/${org}/members`,
+      {
+        headers: { origin: dev.base },
+        data: { email: 'bob@hub.test', admin: false, grants },
+      }
+    );
+    expect(res.status()).toBe(204);
+  }
+
   test('signs in by magic link, creates org, and opens a migrated file and change', async () => {
     alice = await signIn(await browser.newContext(), 'alice@hub.test');
     await alice.getByRole('link', { name: 'New organization' }).click();
@@ -102,18 +118,7 @@ describe('in a browser', () => {
   }, 240_000);
 
   test('enforces member grants and exclusions live in UI and shows 404 outside grant', async () => {
-    const res = await alice.request.post(
-      `${dev.base}/api/orgs/${org}/members`,
-      {
-        headers: { origin: dev.base, 'content-type': 'application/json' },
-        data: {
-          email: 'bob@hub.test',
-          admin: false,
-          grants: [{ repo: 'app', scopes: ['read'], paths: ['src/**'] }],
-        },
-      }
-    );
-    expect(res.status()).toBe(204);
+    await setBobRead(true);
     bob = await signIn(await browser.newContext(), 'bob@hub.test');
 
     await open(bob, `/${org}/app/tree/src/a.ts`);
@@ -146,6 +151,108 @@ describe('in a browser', () => {
     ).toBe(404);
   }, 240_000);
 
+  test('THA-59: returning to private pages after revocation shows no cached repository data', async () => {
+    async function clickAcrossRevocation(
+      link: Locator,
+      matches: (url: string) => boolean
+    ): Promise<number> {
+      let requests = 0;
+      let firstHeld = (): void => undefined;
+      const held = new Promise<void>((resolve) => {
+        firstHeld = resolve;
+      });
+      let releaseFirst = (): void => undefined;
+      const release = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let firstDone = (): void => undefined;
+      const done = new Promise<void>((resolve) => {
+        firstDone = resolve;
+      });
+      const handler = async (route: Route) => {
+        const url = decodeURIComponent(route.request().url());
+        if (!matches(url)) {
+          await route.continue();
+          return;
+        }
+        requests += 1;
+        if (requests === 1) {
+          try {
+            const response = await route.fetch();
+            firstHeld();
+            await release;
+            await route.fulfill({ response });
+          } finally {
+            firstDone();
+          }
+          return;
+        }
+        releaseFirst();
+        await done;
+        await route.continue();
+      };
+      await bob.route('**/_serverFn/**', handler);
+      try {
+        await link.click();
+        await held;
+        await setBobRead(false);
+        await link.click();
+        const timer = setTimeout(releaseFirst, 500);
+        try {
+          await bob
+            .getByRole('heading', { name: 'Not found' })
+            .waitFor({ timeout: 10000 });
+        } finally {
+          clearTimeout(timer);
+        }
+        return requests;
+      } finally {
+        releaseFirst();
+        await bob.unroute('**/_serverFn/**', handler);
+        await setBobRead(true);
+      }
+    }
+
+    await open(bob, `/${org}/app/tree/`);
+    await bob.locator('button[data-item-path="src/"]').waitFor();
+    await bob.getByRole('link', { name: 'Repositories', exact: true }).click();
+    await bob.getByRole('heading', { name: 'Repositories' }).waitFor();
+    const link = bob.getByRole('link', { name: 'app', exact: true }).last();
+    // A click can adopt a request started on hover with the old grant.
+    const preloads: string[] = [];
+    const record = (request: Request) => {
+      if (request.url().includes('/_serverFn/')) preloads.push(request.url());
+    };
+    bob.on('request', record);
+    await link.hover();
+    await bob.waitForLoadState('networkidle');
+    bob.off('request', record);
+    expect(preloads).toEqual([]);
+    // Hold the first authorized response, revoke Bob, then click again.
+    // The second navigation must not adopt the in-flight response.
+    expect(
+      await clickAcrossRevocation(
+        link,
+        (url) => url.includes('app') && url.includes('path')
+      )
+    ).toBe(2);
+    expect(await bob.locator('[data-item-path]').count()).toBe(0);
+
+    await open(bob, `/${org}/app/tree/`);
+    const changes = bob.getByRole('link', { name: 'Changes', exact: true });
+    await changes.waitFor();
+    expect(
+      await clickAcrossRevocation(
+        changes,
+        (url) => url.includes('app') && !url.includes('path')
+      )
+    ).toBe(2);
+    expect(await bob.getByRole('link', { name: 'version 1' }).count()).toBe(0);
+    expect(
+      await bob.getByRole('link', { name: 'app', exact: true }).count()
+    ).toBe(0);
+  }, 120_000);
+
   test('toggles public repository visibility for visitors and shuts them out when made private', async () => {
     const visitor = await (await browser.newContext()).newPage();
     try {
@@ -164,6 +271,21 @@ describe('in a browser', () => {
       expect(
         await visitor.getByRole('link', { name: 'Settings' }).count()
       ).toBe(0);
+
+      // The public page stays readable when Bob loses his member grant.
+      // The next client navigation must drop both private links.
+      await open(bob, `/${org}/app/tree/src/a.ts`);
+      const workspace = bob.getByRole('link', { name: 'Workspaces' });
+      const repo = bob
+        .getByRole('navigation', { name: 'Acme' })
+        .getByRole('link', { name: 'app' });
+      await workspace.waitFor();
+      await repo.waitFor();
+      await setBobRead(false);
+      await bob.getByRole('link', { name: 'Changes', exact: true }).click();
+      await bob.waitForURL(`${dev.base}/${org}/app/changes`);
+      await workspace.waitFor({ state: 'detached', timeout: 5000 });
+      expect(await repo.count()).toBe(0);
 
       await alice.getByRole('button', { name: 'Make private' }).click();
       await alice

@@ -18,8 +18,13 @@ import { getVersionBriefs, getVersions } from '@/server/fns';
 // version, why it was made, who it is by, how much it changed and when.
 export const Route = createFileRoute('/_open/$org/$repo/changes/')({
   head: () => ({ meta: [{ title: 'Changes · ThadHub' }] }),
-  loader: ({ params }) =>
-    getVersions({ data: { org: params.org, repo: params.repo } }),
+  // Read in `beforeLoad` so a second navigation after revocation cannot reuse
+  // an in-flight loader authorized under the old grant.
+  beforeLoad: async ({ params }) => ({
+    versions: await getVersions({
+      data: { org: params.org, repo: params.repo },
+    }),
+  }),
   ...PENDING,
   component: Versions,
 });
@@ -57,9 +62,11 @@ function dayName(at: number, here: boolean): string {
 }
 
 function Versions(): ReactNode {
-  const { versions, briefs, public: isPublic } = Route.useLoaderData();
+  const {
+    me,
+    versions: { versions, briefs, public: isPublic },
+  } = Route.useRouteContext();
   const { org, repo } = Route.useParams();
-  const { me } = Route.useRouteContext();
   const here = useHere();
   // The lines in batches, each with the day to say before a line that is
   // the first of its day.

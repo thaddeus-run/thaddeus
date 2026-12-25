@@ -22,7 +22,7 @@ const count = (n: number, one: string, many: string): string =>
   `${n} ${n === 1 ? one : many}`;
 
 function Home(): ReactNode {
-  const orgs = app.useLoaderData();
+  const { orgs } = app.useRouteContext();
   const repositories = orgs.reduce((n, o) => n + o.repositories.length, 0);
   return (
     <Page narrow>

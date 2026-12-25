@@ -31,10 +31,13 @@ import type { WhyOperation } from '@/server/why';
 // to trust.
 export const Route = createFileRoute('/_open/$org/$repo/why/$version')({
   head: () => ({ meta: [{ title: 'Why · ThadHub' }] }),
-  loader: ({ params }) =>
-    getWhy({
+  // Read in `beforeLoad` so a second navigation after revocation cannot reuse
+  // an in-flight loader authorized under the old grant.
+  beforeLoad: async ({ params }) => ({
+    why: await getWhy({
       data: { org: params.org, repo: params.repo, version: params.version },
     }),
+  }),
   // The loading note shows from the first frame of a navigation, and
   // `Loading` keeps it unseen for a moment so a fast load never flashes it.
   pendingMs: 0,
@@ -81,9 +84,8 @@ function Failed(props: ErrorComponentProps): ReactNode {
 }
 
 function Why(): ReactNode {
-  const page = Route.useLoaderData();
+  const { me, why: page } = Route.useRouteContext();
   const { org, repo } = Route.useParams();
-  const { me } = Route.useRouteContext();
   return (
     <Page>
       <RepoHeader

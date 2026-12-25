@@ -131,7 +131,7 @@ function asPublic(
  * shared 404. A public repository opens for anyone, as the organization's
  * public reader, and all of it is readable. Any other opens only for a
  * member who holds a read grant on it, under that grant: the patterns of
- * every read grant on the repository, less every exclusion in them. Under a
+ * every file read grant, less the exclusions from all read grants. Under a
  * handle the organization has left, a member gets OrgMoved; nobody else
  * learns where it went, public repositories or not.
  *
@@ -196,7 +196,11 @@ export async function openRepo(
   const grants = mine.grants.filter(
     (g: Grant) => g.repo === repo && g.scopes.includes('read')
   );
-  const patterns = grants.flatMap((g) => g.paths);
+  // A symbol grant cannot authorize a whole file. Its exclusions still
+  // apply to other read grants, just as they do in the authority.
+  const patterns = grants.flatMap((g) =>
+    g.symbols === undefined ? g.paths : []
+  );
   if (patterns.length === 0) throw notFound();
   return {
     orgId: mine.id,

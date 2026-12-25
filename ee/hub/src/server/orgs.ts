@@ -6,7 +6,7 @@ import {
   proveRevoke,
   type TenantPolicy,
 } from '@thaddeus.run/authority';
-import { and, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNotNull, isNull, sql } from 'drizzle-orm';
 
 import { tenantOf, TrustedError, unwrap } from '../trusted/client';
 import { emailAllowed } from './auth';
@@ -223,50 +223,38 @@ export interface Membership {
 }
 
 /**
- * The organizations a user belongs to, by handle, with the repositories they
- * may see: every one for an admin, and for anyone else only those they hold
- * a grant on, so a repository they cannot read is not named to them.
+ * Read each membership and its directory in one snapshot. An admin can
+ * manage every served repository. Workspace links always need a personal
+ * read grant, even when the repository is public. A symbol-only grant
+ * cannot authorize the file reads these views make.
+ *
+ * Keep the grants in Postgres. They can name excluded paths, and neither
+ * the directory nor its callers need the original migration source.
  */
 export async function myOrganizations(userId: string) {
-  const rows = await db()
+  return db()
     .select({
-      id: organizations.id,
       org: organizations.handle,
-      admin: members.admin,
-      grants: members.grants,
       name: organizations.name,
+      admin: members.admin,
+      repositories: sql<{ name: string; read: boolean }[]>`(
+        select coalesce(jsonb_agg(jsonb_build_object(
+          'name', ${repositories.name}, 'read', readable.repo is not null
+        ) order by ${repositories.name}), '[]'::jsonb)
+        from ${repositories}
+        left join (
+          select distinct g->>'repo' as repo
+          from jsonb_array_elements(${members.grants}) g
+          where g->'scopes' ? 'read' and not (g ? 'symbols')
+        ) readable on readable.repo = ${repositories.name}
+        where ${repositories.orgId} = ${members.orgId} and ${served}
+          and (${members.admin} or readable.repo is not null)
+      )`,
     })
     .from(members)
     .innerJoin(organizations, eq(organizations.id, members.orgId))
     .where(eq(members.userId, userId))
     .orderBy(organizations.handle);
-  const repos =
-    rows.length === 0
-      ? []
-      : await db()
-          .select()
-          .from(repositories)
-          .where(
-            inArray(
-              repositories.orgId,
-              rows.map((r) => r.id)
-            )
-          )
-          .orderBy(repositories.name);
-  // The tenant ID stays on the server; the page names organizations by
-  // handle.
-  return rows.map(({ id, ...r }) => ({
-    ...r,
-    repositories: repos
-      .filter(
-        (x) =>
-          x.orgId === id &&
-          x.cutoverAt !== null &&
-          x.withdrawnAt === null &&
-          (r.admin || r.grants.some((g) => g.repo === x.name))
-      )
-      .map((x) => ({ name: x.name, sourceServer: x.sourceServer })),
-  }));
 }
 
 /** The user's membership in the organization with this handle, or null. */
