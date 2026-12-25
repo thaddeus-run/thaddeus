@@ -816,7 +816,11 @@ describe('browser pages', () => {
       expect(updates).toContain(200);
       expect(updates).not.toContain(409);
       await page.getByRole('link', { name: 'Last save' }).click();
-      await page.getByRole('link', { name: path }).click();
+      // The old comparison still shows the same path while Last save loads.
+      await page
+        .getByRole('link', { name: path })
+        .and(page.locator('a[href*="from=previous"]'))
+        .click();
       await page.reload();
       await lineOnScreen(page, /export const one = 3;/, { timeout: 20000 });
       await client.write(

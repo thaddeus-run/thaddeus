@@ -11,6 +11,7 @@ import {
   editor,
   fp,
   id,
+  interceptBackend,
   migrated,
   put,
   refused,
@@ -121,6 +122,63 @@ test('repository searches page the published revision, separate from workspace e
     head: 2,
     rows: [{ text: 'export function run() { return 0 }' }],
   });
+});
+
+test('published searches leave a full workspace graph cache intact', async () => {
+  const s = await service({
+    analyzer: () => new TypeScriptAnalyzer(),
+    graph: { cachedGraphs: 1 },
+  });
+  const { owner } = await migrated(
+    s,
+    [],
+    [{ [api]: 'export function run() {}' }]
+  );
+  const read = await authorize(s, owner, 'read', { kind: 'human' });
+  const edit = await authorize(s, owner, 'edit', { kind: 'human' });
+  const ws = await s.workspaces.create(edit, { retry: 'workspace' });
+  const query = () =>
+    s.workspaces.indexed(read, ws.id, { kind: 'symbols', name: 'run' });
+  expect((await query()).work.indexedFiles).toBe(1);
+  const page = await s.workspaces.searchRepository(read, 'main', {
+    kind: 'symbols',
+    text: 'run',
+  });
+  expect(page.rows).toHaveLength(1);
+  expect((await query()).work.indexedFiles).toBe(0);
+});
+
+test('cached symbols disappear on interrupted rollback and return after a new cutover', async () => {
+  const s = await service({ analyzer: () => new TypeScriptAnalyzer() });
+  const { owner, rollback, again } = await migrated(
+    s,
+    [],
+    [{ [api]: 'export function run() {}' }]
+  );
+  const read = await authorize(s, owner, 'read', { kind: 'human' });
+  const search = () =>
+    s.workspaces.searchRepository(read, 'main', {
+      kind: 'symbols',
+      text: 'run',
+    });
+  expect((await search()).rows).toHaveLength(1);
+  const interrupted = new Error('rollback interrupted');
+  const other = await s.reopen(
+    interceptBackend(s.backend, {
+      async delete(key, remove) {
+        await remove();
+        if (key.includes('/content/')) throw interrupted;
+      },
+    })
+  );
+  expect(await rollback(other).catch((error: unknown) => error)).toBe(
+    interrupted
+  );
+  await refused(search(), 'wrong_state');
+  await rollback();
+  await refused(search(), 'wrong_state');
+  await again();
+  expect((await search()).rows).toHaveLength(1);
 });
 
 test('a pinned search previews late matches and refuses a gap in the published history', async () => {

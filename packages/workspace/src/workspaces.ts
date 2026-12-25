@@ -279,6 +279,7 @@ interface SubscriptionCursor {
 // found, so a workspace over the analyzer's bounds is not read again until
 // it changes.
 interface GraphSlot {
+  published?: boolean;
   revision?: State['revision'];
   history?: HistoryIndex;
   comparisons?: {
@@ -1363,7 +1364,7 @@ export class Workspaces {
             allows: (path) => authorization.allows(path),
             symbols: undefined,
           },
-          slot: this.#slot(key),
+          slot: this.#slot(key, { published: true }),
           scoped: !authorization.whole,
           query: { kind, name: text },
           window: { limit, offset },
@@ -1574,7 +1575,9 @@ export class Workspaces {
       const slot =
         query.kind === 'files'
           ? emptySlot()
-          : this.#slot(key, replay?.key === key ? replay.slot : undefined);
+          : this.#slot(key, {
+              replay: replay?.key === key ? replay.slot : undefined,
+            });
       const behind = () => {
         if (cursor !== undefined) cursor.replay = { key, state, slot };
         return stale('behind');
@@ -2394,18 +2397,26 @@ export class Workspaces {
     }
   }
 
-  #slot(key: string, replay?: GraphSlot): GraphSlot {
+  #slot(
+    key: string,
+    { replay, published }: { replay?: GraphSlot; published?: boolean } = {}
+  ): GraphSlot {
     const cached = this.#graphs.get(key);
     // If another reader started over after eviction, let this subscriber
     // finish its own replay without replacing the other reader's index.
     if (replay !== undefined && cached !== undefined && replay !== cached)
       return replay;
     const slot = cached ?? replay ?? emptySlot();
+    if (published === true) slot.published = true;
     this.#graphs.delete(key);
     this.#graphs.set(key, slot);
-    for (const oldest of this.#graphs.keys()) {
-      if (this.#graphs.size <= this.#maxGraphs) break;
-      if (oldest !== key) this.#graphs.delete(oldest);
+    if (this.#graphs.size > this.#maxGraphs) {
+      // A public search may use spare slots, but cannot evict a workspace
+      // model that a transaction needs. If full, serve this search uncached.
+      const entries = [...this.#graphs];
+      const [oldest] =
+        entries.find(([, entry]) => entry.published === true) ?? entries[0];
+      this.#graphs.delete(oldest);
     }
     return slot;
   }

@@ -743,9 +743,8 @@ export class Migrator {
    * log each time, which a backend without ordered keys answers by walking
    * the whole store. This lists it once per repository, also when it finds
    * no state, and then reads the log forward from the newest state it has
-   * seen: one read that finds no key when nothing changed. A state another
-   * process appended is seen by the next call, so a rollback anywhere stops
-   * serving here.
+   * seen. Rollback removes the format record before deleting any files, so
+   * even a rollback interrupted before its final state stops cached reads.
    */
   async served(tenant: string, repo: string): Promise<number | null> {
     const key = `${tenant}\n${repo}`;
@@ -760,7 +759,11 @@ export class Migrator {
       newest = next;
     }
     this.#newest.set(key, newest);
-    return newest?.state === 'cutover' ? newest.seq : null;
+    if (newest?.state !== 'cutover') return null;
+    const format = await this.#backend.get(
+      `${trustedPrefix(tenant, repo)}format`
+    );
+    return format === undefined ? null : newest.seq;
   }
 
   /**
@@ -1352,7 +1355,11 @@ export class Migrator {
       for (const pinned of consent.views) {
         await this.#tip(tenant, repo, pinned.view, pinned.revisions);
       }
-      for (const key of await this.#backend.list(trustedPrefix(tenant, repo))) {
+      // Withdraw cached reads first. A retry can delete the marker again.
+      const prefix = trustedPrefix(tenant, repo);
+      if (state.state === 'cutover')
+        await this.#backend.delete(`${prefix}format`);
+      for (const key of await this.#backend.list(prefix)) {
         await this.#backend.delete(key);
       }
       return this.#transition(

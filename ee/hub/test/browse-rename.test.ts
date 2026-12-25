@@ -631,6 +631,25 @@ describe('organization handle rename', () => {
       `/api/raw/${renSecond}/web/src/a.ts?at=1`,
     ]);
     expect(redir.headers.get('cache-control')).toBe('private, no-store');
+    // An open Search tab still posts the query to the retired handle.
+    const oldSearch = `/api/search/${renFirst}/web`;
+    const found = await fetch(dev.base + oldSearch, {
+      method: 'POST',
+      headers: {
+        origin: dev.base,
+        cookie: alice.header(),
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ kind: 'code', text: 'one', at: 1 }),
+      keepalive: false,
+    });
+    expect(found.url).toBe(`${dev.base}/api/search/${renSecond}/web`);
+    expect(await found.json()).toMatchObject({
+      version: 1,
+      rows: [{ path: 'src/a.ts', text: "export const a = 'one';" }],
+    });
+    const hidden = await bob.json(oldSearch, symbols, { keepalive: false });
+    expect([hidden.status, await hidden.text()]).toEqual([404, NOT_FOUND]);
     // A saved inspector link must stay on the same file and comparison.
     const selection = new URLSearchParams({
       workspace: randomHex(16),
