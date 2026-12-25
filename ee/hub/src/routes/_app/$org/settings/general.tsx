@@ -37,8 +37,6 @@ function OrgSettings(): ReactNode {
       };
       if (res.ok && body.handle !== undefined) {
         setError(null);
-        // The rail names organizations by handle from the layout's data,
-        // which is kept for a while; this loads it again.
         await router.invalidate();
         await router.navigate({
           to: '/$org/settings/general',

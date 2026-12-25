@@ -46,6 +46,7 @@ let dev: Dev;
 let alice: CookieJar;
 let bob: CookieJar;
 let carol: CookieJar;
+let dave: CookieJar;
 let nobody: CookieJar;
 let aliceKey: Identity;
 let bobKey: Identity;
@@ -57,6 +58,14 @@ const renSecond = `ren2-${randomHex(5)}`;
 const neverHandle = `never-${randomHex(5)}`;
 let renOrgId = '';
 let renCurrent = renFirst;
+const edit = { repo: 'app', scopes: ['edit'], paths: ['**'] };
+const symbol = {
+  repo: 'app',
+  scopes: ['read'],
+  paths: ['secret/**'],
+  except: ['src/private/**'],
+  symbols: { family: 'typescript', version: '1', ids: ['a'.repeat(64)] },
+};
 let internalMig: Awaited<ReturnType<typeof migrateRepo>>;
 
 async function withSql<T>(run: (sql: postgres.Sql) => Promise<T>): Promise<T> {
@@ -182,7 +191,20 @@ beforeAll(async () => {
   await mkOrg(carol, betaOrg);
   const carolKey = Identity.create();
   await linkKeyByHook(dev, 'carol@hub.test', carolKey.did);
-  await migrateRepo(dev, carolKey, betaOrg, 'app', [{ 'src/a.ts': 'beta\n' }]);
+  await migrateRepo(dev, carolKey, betaOrg, 'app', [
+    {
+      'src/a.ts': 'beta\n',
+      'src/private/b.ts': 'excluded\n',
+      'secret/c.ts': 'symbol only\n',
+    },
+  ]);
+  const email = 'dave@hub.test';
+  const read = { repo: 'app', scopes: ['read'], paths: ['src/**'] };
+  expect((await setMember(carol, betaOrg, email, [read, symbol])).status).toBe(
+    204
+  );
+  expect((await setMember(alice, browseOrg, email, [edit])).status).toBe(204);
+  dave = await signInByMagicLink(dev.base, email);
 
   await mkOrg(alice, renFirst);
   renOrgId = await tenantIdOf(dev, renFirst);
@@ -202,6 +224,45 @@ beforeAll(async () => {
 afterAll(async () => {
   await dev?.stop();
 }, 30_000);
+
+async function directory(jar: CookieJar): Promise<unknown> {
+  const res = await get(jar, '/api/orgs');
+  expect(res.status).toBe(200);
+  return JSON.parse(res.body) as unknown;
+}
+
+// Both tenants have an app. Dave may only read the one in beta.
+const beta = {
+  org: betaOrg,
+  name: betaOrg,
+  admin: false,
+  repositories: [{ name: 'app' }],
+};
+const browse = {
+  org: browseOrg,
+  name: browseOrg,
+  admin: false,
+  repositories: [],
+};
+
+test('THA-59: repository discovery follows read grants per tenant and survives a rebuild', async () => {
+  const email = 'dave@hub.test';
+  const inspect = `/api/workspaces/${betaOrg}/app?directory=1`;
+  expect((await dave.fetch(inspect)).status).toBe(200);
+  expect((await tree(dave, '', betaOrg)).paths).toEqual(['src/a.ts']);
+  const internal = { repo: 'internal', scopes: ['read'], paths: ['**'] };
+  expect(
+    (await setMember(alice, browseOrg, email, [edit, symbol, internal])).status
+  ).toBe(204);
+  expect(await directory(dave)).toEqual([
+    beta,
+    { ...browse, repositories: [{ name: 'internal' }] },
+  ]);
+  expect((await setMember(alice, browseOrg, email, [edit])).status).toBe(204);
+  expect(await directory(dave)).toEqual([beta, browse]);
+  await withSql((sql) => sql`reindex index concurrently repository_served_idx`);
+  expect(await directory(dave)).toEqual([beta, browse]);
+});
 
 describe('versioned browsing and path exclusions', () => {
   test('reads pinned versions, deleted files, large files, and rejects invalid versions', async () => {
@@ -661,6 +722,7 @@ describe('organization handle rename', () => {
   test('public visibility, exclusions, and retired-handle redirects survive restart and eviction', async () => {
     await dev.restart();
     await evict(dev, await tenantIdOf(dev, browseOrg));
+    expect(await directory(dave)).toEqual([beta, browse]);
     expect((await raw(nobody, 'src/a.ts', '?at=2')).body).toBe(
       'export const a = 2;\n'
     );

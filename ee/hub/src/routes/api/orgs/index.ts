@@ -8,9 +8,15 @@ export const Route = createFileRoute('/api/orgs/')({
     handlers: {
       // The signed-in user's organizations and their repositories.
       GET: () =>
-        withWebSession(async ({ user }) =>
-          Response.json(await myOrganizations(user.id))
-        ),
+        withWebSession(async ({ user }) => {
+          const orgs = await myOrganizations(user.id);
+          return Response.json(
+            orgs.map(({ repositories, ...org }) => ({
+              ...org,
+              repositories: repositories.map(({ name }) => ({ name })),
+            }))
+          );
+        }),
       // Creates an organization with the signed-in user as its admin.
       POST: ({ request }) =>
         withWebSession(async ({ user }) => {

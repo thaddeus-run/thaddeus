@@ -13,7 +13,8 @@ export function OrgHeader(props: {
   readonly current: 'members' | 'usage' | 'general';
 }): ReactNode {
   const { org, current } = props;
-  const name = app.useLoaderData().find((o) => o.org === org)?.name ?? '';
+  const name =
+    app.useRouteContext().orgs.find((o) => o.org === org)?.name ?? '';
   return (
     <div className="ctx">
       {name !== '' && name !== org && (

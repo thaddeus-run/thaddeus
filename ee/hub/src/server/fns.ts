@@ -30,12 +30,6 @@ const MOVED = {
   headers: { 'cache-control': 'private, no-store' },
 };
 
-/** The signed-in user, or null. */
-export const getMe = createServerFn({ method: 'GET' }).handler(async () => {
-  const found = await webSession();
-  return found === null ? null : found.user;
-});
-
 /** The signed-in user's web sessions, with the current one marked. */
 export const getSessions = createServerFn({ method: 'GET' }).handler(
   async () => {
@@ -46,29 +40,23 @@ export const getSessions = createServerFn({ method: 'GET' }).handler(
   }
 );
 
-/**
- * The signed-in user's organizations and the repositories they may read in
- * each, as the rail and the dashboard list them: names, and whether the user
- * is an admin. Every page carries this list, so it leaves the user's grants
- * on the server: a grant names the paths it leaves out, and a page must not
- * tell a member the names of files they may not read.
- */
-export const getPlaces = createServerFn({ method: 'GET' }).handler(async () => {
-  const found = await webSession();
-  if (found === null) return [];
-  const orgs = await myOrganizations(found.user.id);
-  return orgs.map((o) => ({
-    org: o.org,
-    name: o.name,
-    admin: o.admin,
-    repositories: o.repositories.map((r) => r.name),
-    workspaceRepos: o.repositories
-      .filter((r) =>
-        o.grants.some((g) => g.repo === r.name && g.scopes.includes('read'))
-      )
-      .map((r) => r.name),
-  }));
-});
+// Resolve the viewer and the navigation links from the same web session
+// on every navigation. A visitor never gets a directory.
+export const getNavigation = createServerFn({ method: 'GET' }).handler(
+  async () => {
+    const found = await webSession();
+    if (found === null) return { me: null, orgs: [] };
+    const orgs = await myOrganizations(found.user.id);
+    return {
+      me: found.user,
+      orgs: orgs.map(({ repositories, ...org }) => ({
+        ...org,
+        repositories: repositories.map((r) => r.name),
+        workspaceRepos: repositories.filter((r) => r.read).map((r) => r.name),
+      })),
+    };
+  }
+);
 
 /** An organization's members, for its admins; anyone else gets a 404. */
 export const getMembers = createServerFn({ method: 'GET' })

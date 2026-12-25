@@ -43,22 +43,29 @@ export const Route = createFileRoute('/_open/$org/$repo/tree/$')({
     const at = Number(search.at);
     return { at: Number.isSafeInteger(at) && at > 0 ? at : 0 };
   },
-  loaderDeps: ({ search }) => ({ at: search.at }),
-  loader: ({ params, deps }) =>
-    getTreePage({
+  // Read in `beforeLoad` so a second navigation after revocation cannot reuse
+  // an in-flight loader authorized under the old grant.
+  beforeLoad: async ({ params, search }) => ({
+    tree: await getTreePage({
       data: {
         org: params.org,
         repo: params.repo,
         path: params._splat ?? '',
-        ...(deps.at === undefined ? {} : { at: deps.at }),
+        ...(search.at === undefined ? {} : { at: search.at }),
       },
     }),
-  head: ({ loaderData, params }) => {
-    const file = loaderData?.file ?? null;
+  }),
+  head: ({ match, params }) => {
+    const shown = (
+      match.context as
+        | { tree?: Awaited<ReturnType<typeof getTreePage>> }
+        | undefined
+    )?.tree;
+    const file = shown?.file ?? null;
     return {
       meta: [{ title: 'Files · ThadHub' }],
       scripts:
-        loaderData !== undefined &&
+        shown !== undefined &&
         file !== null &&
         !file.binary &&
         file.text === null
@@ -67,7 +74,7 @@ export const Route = createFileRoute('/_open/$org/$repo/tree/$')({
                 children: rawFetchScript(
                   versionUrl(
                     rawUrl(params.org, params.repo, file.path),
-                    loaderData.version
+                    shown.version
                   )
                 ),
               },
@@ -111,11 +118,10 @@ function useOpening(org: string, repo: string): string | null {
 }
 
 function Files(): ReactNode {
-  const shown = Route.useLoaderData();
+  const { me, tree: shown } = Route.useRouteContext();
   const { paths, file, version, head } = shown;
   const { org, repo, _splat } = Route.useParams();
   const { at } = Route.useSearch();
-  const { me } = Route.useRouteContext();
   const opening = useOpening(org, repo);
   const router = useRouter();
   const pinned = at !== undefined;

@@ -53,6 +53,14 @@ read code and what each store holds;
 
 ## Reading a repository
 
+The dashboard, sidebar and `GET /api/orgs` list repositories by organization. An
+admin sees every repository that has cut over and has not been withdrawn. Other
+members need a file read grant. The Workspaces link needs that grant even for an
+admin or a public repository. Opening a public URL still works without a grant.
+Each navigation checks the current session and membership. The directory API
+returns the organization handle, display name, admin flag and repository names.
+It omits grants and migration sources.
+
 [`src/server/repo.ts`](./src/server/repo.ts) opens a repository for whoever asks
 and reads it through the tenant object. The pages are `/:org/:repo/tree/…` for
 files, `/:org/:repo/changes` for versions and `/:org/:repo/why/:version` for why
@@ -687,6 +695,12 @@ object it touched sizes its rows again from the start, and its storage steps
 answer `usage_sizing` until that ends. A row the old Worker deleted leaves
 nothing to find, so the count stays too high by that row's bytes until
 `moonx hub:usage-check -- <origin> <handle> --recount`.
+
+`0005_repository_served` indexes only the tenant ID and repository name for the
+directory. Postgres updates the index on cutover and withdrawal. To rebuild it
+from the `repository` table while reads and writes continue, run
+`REINDEX INDEX CONCURRENTLY repository_served_idx` outside a transaction. The
+index holds no permissions. Changing a grant requires no rebuild.
 
 Release the hub before the CLI. A CLI built before tenant IDs keeps working on
 an organization whose tenant ID is its handle. On a new or renamed organization

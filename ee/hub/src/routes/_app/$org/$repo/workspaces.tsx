@@ -36,7 +36,11 @@ export const Route = createFileRoute('/_app/$org/$repo/workspaces')({
     }
     return search;
   },
-  loader: ({ params }) => getWorkspaceAccess({ data: params }),
+  // Read in `beforeLoad` so a second navigation after revocation cannot reuse
+  // an in-flight loader authorized under the old grant.
+  beforeLoad: async ({ params }) => ({
+    access: await getWorkspaceAccess({ data: params }),
+  }),
   ...PENDING,
   component: Workspaces,
 });
@@ -44,7 +48,7 @@ export const Route = createFileRoute('/_app/$org/$repo/workspaces')({
 function Workspaces(): ReactNode {
   const params = Route.useParams();
   const search = Route.useSearch();
-  const access = Route.useLoaderData();
+  const { access } = Route.useRouteContext();
   const query = new URLSearchParams(search);
   if (search.workspace === undefined) query.set('directory', '1');
   const url = `/api/workspaces/${encodeURIComponent(params.org)}/${encodeURIComponent(params.repo)}?${query}`;

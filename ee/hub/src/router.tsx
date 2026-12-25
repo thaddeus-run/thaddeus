@@ -8,7 +8,11 @@ export function getRouter() {
   return createTanStackRouter({
     routeTree,
     scrollRestoration: true,
-    defaultPreload: 'intent',
+    // Every page loader reads permission-sensitive data. A click can reuse
+    // even an unfinished hover request authorized before a revocation.
+    // Start the read on navigation and wait for it before showing cached data.
+    defaultPreload: false,
+    defaultStaleReloadMode: 'blocking',
   });
 }
 
