@@ -14,6 +14,7 @@ import {
   readFacts,
   readFile,
   repoSettings,
+  searchScope,
   type Viewer,
 } from './repo';
 import { listWebSessions, webSession } from './session';
@@ -198,6 +199,28 @@ async function asReader<T>(
     throw error;
   }
 }
+
+// Open the search page without sending the repository's tree to the browser.
+// The search itself checks the viewer again on every request.
+export const getSearchScope = createServerFn({ method: 'GET' })
+  .validator((input: { org: string; repo: string; at?: number }) => input)
+  .handler(async ({ data }) =>
+    asReader(
+      data.org,
+      async (viewer) => {
+        if (!__HUB_ANALYZER__) throw notFound();
+        pinnedVersion(data.at);
+        return searchScope(await openRepo(viewer, data.org, data.repo));
+      },
+      (handle) =>
+        redirect({
+          to: '/$org/$repo/search',
+          params: { org: handle, repo: data.repo },
+          search: { at: data.at },
+          ...MOVED,
+        })
+    )
+  );
 
 /**
  * The tree of one version and, when a file is open, that file: its text

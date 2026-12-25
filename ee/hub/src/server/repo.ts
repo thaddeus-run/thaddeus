@@ -1,5 +1,9 @@
 import type { Action, Grant } from '@thaddeus.run/authority';
 import type { FileFacts, Snapshot, VersionWhy } from '@thaddeus.run/migrate';
+import type {
+  RepositorySearch,
+  RepositorySearchPage,
+} from '@thaddeus.run/workspace';
 import { and, eq, isNotNull, isNull } from 'drizzle-orm';
 
 import { type Outcome, type Signed, tenantOf } from '../trusted/client';
@@ -226,6 +230,63 @@ export async function openRepo(
 // One signature over everything the viewer may read.
 function overAll(open: OpenRepo): Promise<Signed> {
   return open.sign(open.paths, open.except);
+}
+
+// Name the scope without sending grant patterns or excluded paths to the browser.
+export function searchScope(
+  open: OpenRepo
+): 'public' | 'repository' | 'restricted' {
+  if (open.public) return 'public';
+  return open.paths.includes('**') && open.except.length === 0
+    ? 'repository'
+    : 'restricted';
+}
+
+export type SearchPage = RepositorySearchPage & {
+  readonly scope: ReturnType<typeof searchScope>;
+  readonly index: 'direct' | 'current';
+};
+
+/** Every page opens and signs a new read. A continuation grants no access. */
+export async function searchRepo(
+  open: OpenRepo,
+  input: RepositorySearch
+): Promise<SearchPage> {
+  const outcome = await tenantOf(hubEnv(), open.orgId).search(
+    await overAll(open),
+    VIEW,
+    input
+  );
+  if (!outcome.ok) {
+    switch (outcome.code) {
+      case 'malformed':
+        throw new HubError(400, outcome.code, 'Invalid search request.');
+      case 'stale_result':
+        throw new HubError(
+          409,
+          outcome.code,
+          'The revision or your access changed. Search again.'
+        );
+      case 'index_unavailable':
+        throw new HubError(
+          503,
+          outcome.code,
+          'The symbol index is unavailable for this version. Try a code search.'
+        );
+      case 'invalid_record':
+        throw new HubError(
+          500,
+          outcome.code,
+          'ThadHub could not read this version.'
+        );
+    }
+  }
+  const page = value(open, outcome);
+  return {
+    ...page,
+    scope: searchScope(open),
+    index: page.kind === 'code' ? 'direct' : 'current',
+  };
 }
 
 /**

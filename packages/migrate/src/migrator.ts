@@ -620,6 +620,41 @@ function fileChanges(
 }
 
 /**
+ * Follow one link back from a signed head. Browsing and search both need
+ * the record its successor names, even if another record at that version
+ * also has a valid signature.
+ */
+export async function previousHead(
+  authority: Authority,
+  child: ServiceHeadRecord
+): Promise<ServiceHeadRecord> {
+  const { tenant, repo, view } = child;
+  const version = child.version - 1;
+  const record = await authority
+    .headAt(tenant, repo, view, version)
+    .catch((error: unknown) => {
+      if (!(error instanceof AuthorityError)) throw error;
+      throw new MigrationError(
+        'invalid_evidence',
+        `the service head record for ${view} version ${version} is not genuine`
+      );
+    });
+  if (record === null) {
+    throw new MigrationError(
+      'incomplete',
+      `the service head record for ${view} version ${version} is missing`
+    );
+  }
+  if (record.id !== child.previous) {
+    throw new MigrationError(
+      'invalid_evidence',
+      `the service head record for ${view} version ${version} is not the one version ${child.version} follows`
+    );
+  }
+  return record;
+}
+
+/**
  * Moves keyless repositories into trusted-service storage. Every step names
  * an authorization from the service's `Authority`, and only the repository
  * owner the consent names may run them:
@@ -1447,8 +1482,8 @@ export class Migrator {
     authorization: Authorization,
     view: string
   ): Promise<MigratedVersion[]> {
-    const { tenant, repo, head } = await this.#served(authorization, view);
-    const records = await this.#chain(tenant, repo, view, head, 0);
+    const { head } = await this.#served(authorization, view);
+    const records = await this.#chain(head, 0);
     return records.reverse().map((r) => ({
       version: r.version,
       revision: r.revision,
@@ -1484,7 +1519,7 @@ export class Migrator {
     const { tenant, repo, head } = await this.#served(authorization, view);
     const wanted = version ?? head.version;
     this.#has(view, head, wanted);
-    const records = await this.#chain(tenant, repo, view, head, wanted);
+    const records = await this.#chain(head, wanted);
     const record = records.at(-1) ?? head;
     const entries = await this.#entries(tenant, repo, record, true);
     return {
@@ -1661,7 +1696,7 @@ export class Migrator {
     }
     const { tenant, repo, head } = await this.#served(authorization, view);
     this.#has(view, head, version);
-    const records = await this.#chain(tenant, repo, view, head, version);
+    const records = await this.#chain(head, version);
     const record = records.at(-1);
     if (record?.version !== version) {
       throw new MigrationError(
@@ -1762,13 +1797,7 @@ export class Migrator {
   ): Promise<VersionChanges> {
     const { tenant, repo, head } = await this.#served(authorization, view);
     this.#has(view, head, version);
-    const records = await this.#chain(
-      tenant,
-      repo,
-      view,
-      head,
-      Math.max(0, version - 1)
-    );
+    const records = await this.#chain(head, Math.max(0, version - 1));
     const at = (v: number): ServiceHeadRecord | undefined =>
       records.find((r) => r.version === v);
     const after = await this.#entries(tenant, repo, at(version), true);
@@ -2050,13 +2079,7 @@ export class Migrator {
         );
       }
     }
-    const { at, records } = await this.#versionAt(
-      tenant,
-      repo,
-      view,
-      head,
-      version
-    );
+    const { at, records } = await this.#versionAt(head, version);
     return { tenant, repo, at, records };
   }
 
@@ -2064,19 +2087,11 @@ export class Migrator {
   // revisions it and the version before it hold, which a patch of it is
   // sealed for, and the head records back to the version before it.
   async #versionAt(
-    tenant: string,
-    repo: string,
-    view: string,
     head: ServiceHeadRecord,
     version: number
   ): Promise<{ at: PatchAt; records: ServiceHeadRecord[] }> {
-    const records = await this.#chain(
-      tenant,
-      repo,
-      view,
-      head,
-      Math.max(0, version - 1)
-    );
+    const { view } = head;
+    const records = await this.#chain(head, Math.max(0, version - 1));
     const revisionAt = (at: number): string => {
       const revision = records.find((r) => r.version === at)?.revision;
       if (revision === undefined) {
@@ -2143,13 +2158,7 @@ export class Migrator {
       throw new MigrationError('wrong_state', `${view} has no trusted history`);
     }
     this.#has(view, head, version);
-    const { at, records } = await this.#versionAt(
-      tenant,
-      repo,
-      view,
-      head,
-      version
-    );
+    const { at, records } = await this.#versionAt(head, version);
     const entriesAt = (v: number) =>
       this.#entries(
         tenant,
@@ -3409,45 +3418,16 @@ export class Migrator {
     }
   }
 
-  // The service head records of a view from `head` back to version
-  // `oldest`, newest first. The authority checks each record's signature and
-  // where it was stored; this checks that each is the record its successor's
-  // `previous` points at, so a record swapped in storage is refused rather
-  // than served.
+  // The verified records from head back to oldest, newest first.
   async #chain(
-    tenant: string,
-    repo: string,
-    view: string,
     head: ServiceHeadRecord,
     oldest: number
   ): Promise<ServiceHeadRecord[]> {
     const records = [head];
     let child = head;
     while (child.version > oldest) {
-      const version = child.version - 1;
-      const record = await this.#authority
-        .headAt(tenant, repo, view, version)
-        .catch((error: unknown) => {
-          if (!(error instanceof AuthorityError)) throw error;
-          throw new MigrationError(
-            'invalid_evidence',
-            `the service head record for ${view} version ${version} is not genuine`
-          );
-        });
-      if (record === null) {
-        throw new MigrationError(
-          'incomplete',
-          `the service head record for ${view} version ${version} is missing`
-        );
-      }
-      if (record.id !== child.previous) {
-        throw new MigrationError(
-          'invalid_evidence',
-          `the service head record for ${view} version ${version} is not the one version ${child.version} follows`
-        );
-      }
-      records.push(record);
-      child = record;
+      child = await previousHead(this.#authority, child);
+      records.push(child);
     }
     return records;
   }

@@ -22,6 +22,7 @@ import {
   type Migrator,
   PATCH_TEXT_BYTES,
   patchFor,
+  previousHead,
   revisionId,
   revisionKey,
   type StoredContent,
@@ -60,6 +61,7 @@ import {
   type RepositoryQuery,
   subscription,
   SymbolIndex,
+  type SymbolQuery,
 } from './indexed';
 import {
   APPEND_TRIES,
@@ -110,6 +112,7 @@ import {
   parseQuery,
   parseRead,
   parseRepositoryQuery,
+  parseRepositorySearch,
   parseShare,
   parseTransaction,
   parseWrite,
@@ -123,6 +126,9 @@ import {
   type QueryResult,
   type ReadInput,
   type ReadResult,
+  type RepositorySearch,
+  type RepositorySearchPage,
+  type SearchCursor,
   type ShareInput,
   type WorkspaceAccess,
   type WorkspaceInfo,
@@ -1263,6 +1269,130 @@ export class Workspaces {
     return this.#indexed(authorization, id, { ...question }, expect);
   }
 
+  /**
+   * Search one published revision under a file read grant. Resolve the
+   * signed head here so a caller cannot substitute an arbitrary revision
+   * or a workspace with unlanded edits. No workspace records are written.
+   */
+  async searchRepository(
+    authorization: Authorization,
+    view: string,
+    input: RepositorySearch
+  ): Promise<RepositorySearchPage> {
+    const {
+      kind,
+      text,
+      at: version,
+      limit = QUERY_MATCHES,
+      after,
+    } = parseRepositorySearch(input);
+    const at = await this.#enter(authorization, 'read');
+    const { tenant, repo } = at;
+    const policy = this.#authority.policy(tenant).version;
+    const latest = await this.#authority.head(tenant, repo, view);
+    if (latest === null || (version !== undefined && version > latest.version))
+      throw new WorkspaceError('unknown_base', 'unknown repository version');
+    let record = latest;
+    while (version !== undefined && record.version > version) {
+      record = await previousHead(this.#authority, record);
+    }
+    const id = 'revision:' + record.id;
+    const key =
+      stateKey(at, id) +
+      '\n' +
+      JSON.stringify([authorization.paths, authorization.except]);
+    // A cursor counts visible rows in one projection. A different analyzer
+    // can change the order even when the revision and grant are unchanged.
+    const continuation = (analyzer: QueryPage['analyzer']) => {
+      const binding = (cursor: SearchCursor['cursor']) =>
+        digest(
+          'thaddeus.repository.search.v1',
+          JSON.stringify([
+            key,
+            at.subject,
+            policy,
+            kind,
+            text,
+            analyzer,
+            cursor,
+          ])
+        );
+      if (after !== undefined && after.binding !== binding(after.cursor))
+        throw stale();
+      return (cursor: SearchCursor['cursor'] | null) =>
+        cursor === null ? null : { cursor, binding: binding(cursor) };
+    };
+    const point = {
+      view,
+      version: record.version,
+      revision: record.revision,
+      head: latest.version,
+    };
+    const base = await this.#base(record);
+    let result: RepositorySearchPage;
+    if (kind === 'code') {
+      const next = continuation(null);
+      const page = await this.#scan(authorization, base, authorization, {
+        text,
+        limit,
+        after:
+          after !== undefined && !('offset' in after.cursor)
+            ? after.cursor
+            : undefined,
+      });
+      result = {
+        ...point,
+        kind,
+        rows: page.matches,
+        scanned: page.scanned,
+        skipped: page.skipped ?? [],
+        next: next(page.next),
+      };
+    } else {
+      const offset =
+        after !== undefined && 'offset' in after.cursor
+          ? after.cursor.offset
+          : 0;
+      result = await this.#withIndex(at, id, key, async () => {
+        const { answer, symbols, model } = await this.#querySymbols({
+          authorization,
+          at,
+          source: record,
+          base,
+          access: {
+            allows: (path) => authorization.allows(path),
+            symbols: undefined,
+          },
+          slot: this.#slot(key),
+          scoped: !authorization.whole,
+          query: { kind, name: text },
+          window: { limit, offset },
+        });
+        const next = continuation(model.analyzer);
+        if (answer.kind !== 'symbols')
+          throw new WorkspaceError('invalid_record', 'expected symbols');
+        return structuredClone({
+          ...point,
+          kind,
+          rows: answer.rows,
+          coverage: symbols.coverage(model),
+          analyzer: model.analyzer,
+          completeness: 'unproven' as const,
+          next: next(
+            answer.truncated ? { offset: offset + answer.rows.length } : null
+          ),
+        });
+      });
+    }
+    const current = await this.#enter(authorization, 'read');
+    if (
+      current.generation !== at.generation ||
+      policy !== this.#authority.policy(tenant).version
+    )
+      throw stale();
+    return result;
+  }
+
   // The cursor counts only visible matches. It never authorizes a read:
   // #indexed rechecks the credential, membership and version on every page.
   async queryPage(
@@ -1579,59 +1709,27 @@ export class Workspaces {
         case 'symbols':
         case 'callers':
         case 'references': {
-          if (this.#analyzerSource === undefined)
-            throw new WorkspaceError(
-              'index_unavailable',
-              'this service runs no analyzer'
-            );
-          const adapter = await this.#loadAnalyzer(this.#analyzerSource).catch(
-            () => {
-              throw new WorkspaceError(
-                'index_unavailable',
-                'the analyzer did not load'
-              );
-            }
-          );
-          const { update: step } = await this.#advanceGraph(
+          const result = await this.#querySymbols({
             authorization,
             at,
-            state,
+            source: state,
             base,
-            adapter,
             access,
             slot,
-            scoped && access.symbols === undefined ? 'scoped' : 'whole',
-            signal
-          );
-          const model = slot.model;
-          if (model === null || slot.stopped !== null) {
-            throw new WorkspaceError(
-              'index_unavailable',
-              'the analyzer could not index this workspace'
-            );
-          }
-          if (model.at.seq !== seq) throw behind();
-          if (model.bounds !== null) {
-            // A later edit can bring the model back within its limits.
-            if ((await this.#journalRead(nextKey)) !== undefined)
-              throw behind();
-            throw new WorkspaceError(
-              'index_unavailable',
-              'the workspace exceeds the analyzer limits'
-            );
-          }
-          const symbols = (slot.symbols ??= new SymbolIndex());
-          const indexedFiles = symbols.refresh(model);
-          // Full-model counts include files outside the symbol grant.
+            scoped,
+            query,
+            window,
+            behind,
+          });
           if (access.symbols === undefined) {
-            work.records = step.entries;
-            work.parsed = step.parsed;
-            work.resolved = step.resolved;
-            work.indexedFiles = indexedFiles;
-            coverage = symbols.coverage(model);
+            work.records = result.update.entries;
+            work.parsed = result.update.parsed;
+            work.resolved = result.update.resolved;
+            work.indexedFiles = result.indexedFiles;
+            coverage = result.symbols.coverage(result.model);
           }
-          answer = symbols.answer(model, query, access.symbols, window);
-          analyzer = model.analyzer;
+          answer = result.answer;
+          analyzer = result.model.analyzer;
           break;
         }
       }
@@ -2312,18 +2410,95 @@ export class Workspaces {
     return slot;
   }
 
+  // Published revisions and live workspaces use the same analyzer, scoped
+  // model and postings. Only the latter can have a journal to catch up on.
+  async #querySymbols(input: {
+    authorization: Authorization;
+    at: Served;
+    source: State | ServiceHeadRecord;
+    base: BaseTree;
+    access: Pick<Access, 'allows' | 'symbols'>;
+    slot: GraphSlot;
+    scoped: boolean;
+    query: SymbolQuery;
+    window?: QueryWindow;
+    behind?: () => WorkspaceError;
+  }) {
+    const {
+      authorization,
+      at,
+      source,
+      base,
+      access,
+      slot,
+      scoped,
+      query,
+      window,
+      behind = () => stale('behind'),
+    } = input;
+    if (this.#analyzerSource === undefined)
+      throw new WorkspaceError(
+        'index_unavailable',
+        'this service runs no analyzer'
+      );
+    const adapter = await this.#loadAnalyzer(this.#analyzerSource).catch(() => {
+      throw new WorkspaceError(
+        'index_unavailable',
+        'the analyzer did not load'
+      );
+    });
+    const seq = 'meta' in source ? source.seq : 0;
+    const { update } = await this.#advanceGraph(
+      authorization,
+      at,
+      source,
+      base,
+      adapter,
+      access,
+      slot,
+      scoped && access.symbols === undefined ? 'scoped' : 'whole',
+      window?.signal
+    );
+    const model = slot.model;
+    if (model === null || slot.stopped !== null)
+      throw new WorkspaceError(
+        'index_unavailable',
+        'the analyzer could not index this revision'
+      );
+    if (model.at.seq !== seq) throw behind();
+    if (model.bounds !== null) {
+      // A later edit can bring the model back within its limits.
+      if (
+        'meta' in source &&
+        (await this.#journalRead(
+          journalKey(at.tenant, at.repo, source.meta.id, seq + 1)
+        )) !== undefined
+      )
+        throw behind();
+      throw new WorkspaceError(
+        'index_unavailable',
+        'the revision exceeds the analyzer limits'
+      );
+    }
+    const symbols = (slot.symbols ??= new SymbolIndex());
+    const indexedFiles = symbols.refresh(model);
+    const answer = symbols.answer(model, query, access.symbols, window);
+    return { answer, symbols, model, update, indexedFiles };
+  }
+
   // Bring the model forward once for both the inspector and indexed reads.
   async #advanceGraph(
     authorization: Authorization,
     at: Served,
-    state: State,
+    source: State | ServiceHeadRecord,
     base: BaseTree,
     analyzer: Analyzer,
-    access: Access,
+    access: Pick<Access, 'allows' | 'symbols'>,
     slot: GraphSlot,
     projection: 'graph' | 'whole' | 'scoped',
     signal?: AbortSignal
   ): Promise<{ update: GraphUpdate; steps: TransactionRecord['steps'] }> {
+    const state = 'meta' in source ? source : undefined;
     const scoped = projection === 'scoped';
     const started = performance.now();
     const update = {
@@ -2379,17 +2554,19 @@ export class Workspaces {
     };
     // A call that waited for the lock while another found the journal
     // changed is refused too.
-    this.#refuseDamaged(at.tenant, at.repo, state.meta.id);
+    if (state !== undefined)
+      this.#refuseDamaged(at.tenant, at.repo, state.meta.id);
     // The state this call folded before it waited for the graph lock may
     // be behind the model a call before it advanced, through another state
     // object if this one was evicted meanwhile; fold it forward first.
-    if (projection === 'graph') await this.#sync(state, true);
-    const target = state.seq;
+    if (state !== undefined && projection === 'graph')
+      await this.#sync(state, true);
+    const target = state?.seq ?? 0;
     let last: JournalEntry | undefined;
     // The journal is append-only: the entry a model was built to must
     // still be there, unchanged. One that is not is a damaged record, never
     // a graph built again on whatever the store holds now.
-    if (slot.model !== null && slot.model.at.seq > 0) {
+    if (state !== undefined && slot.model !== null && slot.model.at.seq > 0) {
       const built = slot.model.at;
       if (built.seq > target) {
         slot.model = null;
@@ -2449,7 +2626,7 @@ export class Workspaces {
               limits: this.#graphLimits,
             },
             {
-              head: state.meta.base.head,
+              head: 'meta' in source ? source.meta.base.head : source.id,
               files: scoped
                 ? [...base.ids].filter(([path]) => access.allows(path))
                 : base.ids,
@@ -2463,6 +2640,7 @@ export class Workspaces {
       }
       const model = slot.model;
       while (
+        state !== undefined &&
         model !== null &&
         slot.stopped === null &&
         model.at.seq < target &&
@@ -2507,7 +2685,7 @@ export class Workspaces {
       }
       // Stopped short of the head: the next entry must follow this one, or
       // the graph was built on entries the journal no longer holds.
-      if (model !== null && model.at.seq < target) {
+      if (state !== undefined && model !== null && model.at.seq < target) {
         const next = await this.#journalRecord(state, model.at.seq + 1);
         if (next.previous !== (model.at.seq === 0 ? null : model.at.entry)) {
           throw journalChanged(
@@ -2518,7 +2696,8 @@ export class Workspaces {
     }
     // What the journal holds now, so `ready` means the head, also when
     // another process committed while this one worked.
-    if (projection === 'graph') await this.#sync(state, true);
+    if (state !== undefined && projection === 'graph')
+      await this.#sync(state, true);
     const now: GraphUpdate = {
       ...update,
       ms: Math.round(performance.now() - started),
@@ -2528,6 +2707,7 @@ export class Workspaces {
     // The graph read the journal from the store; this process folded it
     // earlier. Two entries at one sequence mean the store changed under it.
     if (
+      state !== undefined &&
       model !== null &&
       model.at.seq === state.seq &&
       state.seq > 0 &&
@@ -2702,7 +2882,6 @@ export class Workspaces {
   ): Promise<QueryResult> {
     const request = parseQuery(input);
     const at = await this.#enter(authorization, 'read');
-    const { tenant, repo } = at;
     const state = await this.#open(at, id);
     await this.#sync(state, true);
     // The caller's access is settled before the base is loaded, so a key
@@ -2710,8 +2889,20 @@ export class Workspaces {
     this.#access(authorization, state);
     const base = await this.#base(state.meta);
     const access = this.#access(authorization, state);
+    return this.#scan(authorization, base, access, request, state);
+  }
+
+  // At a published revision there is no overlay or workspace membership.
+  async #scan(
+    authorization: Authorization,
+    base: BaseTree,
+    access: Pick<Access, 'allows'>,
+    request: QueryInput,
+    state?: State
+  ): Promise<QueryResult> {
+    const { tenant, repo } = authorization;
     const limit = request.limit ?? QUERY_MATCHES;
-    const seq = state.seq;
+    const seq = state?.seq ?? 0;
     // Where the page starts: after a path, or inside it when the cursor
     // names a line.
     const resume =
@@ -2799,11 +2990,18 @@ export class Workspaces {
           request.ignoreCase === true ? line.toLowerCase() : line
         ).indexOf(needle);
         if (column === -1) continue;
+        // Published search shows a preview around a late match. Workspace
+        // queries keep returning the start of the line as before.
+        const offset =
+          state === undefined && column + needle.length > QUERY_LINE
+            ? column - Math.max(0, Math.floor((QUERY_LINE - needle.length) / 2))
+            : 0;
         matches.push({
           path: file.path,
           line: i + 1,
           column: column + 1,
-          text: line.slice(0, QUERY_LINE),
+          ...(offset === 0 ? {} : { textOffset: offset }),
+          text: line.slice(offset, offset + QUERY_LINE),
         });
         if (matches.length === limit) {
           return this.#queried(
@@ -4439,7 +4637,7 @@ export class Workspaces {
   // the workspace's changes merged in, starting after `after` and limited
   // to `prefix`.
   *#walk(
-    state: State,
+    state: State | undefined,
     base: BaseTree,
     range: {
       readonly prefix?: string;
@@ -4452,7 +4650,7 @@ export class Workspaces {
     const afterCursor = range.after !== undefined && range.after >= prefix;
     const from = afterCursor ? range.after : prefix;
     const inclusive = afterCursor ? range.inclusive === true : true;
-    const own = this.#changedPaths(state);
+    const own = state === undefined ? [] : this.#changedPaths(state);
     let i = seek(base.paths, from, inclusive);
     let j = seek(own, from, inclusive);
     for (;;) {
@@ -4475,7 +4673,7 @@ export class Workspaces {
         }
       }
       if (!path.startsWith(prefix)) return;
-      const tracked = state.overlay.get(path);
+      const tracked = state?.overlay.get(path);
       const contentId =
         tracked === undefined ? (base.ids.get(path) ?? null) : tracked.now;
       if (contentId === null) continue;
@@ -4495,7 +4693,10 @@ export class Workspaces {
   // workspace on it. The record holds every path of the repository, so the
   // first call for a revision costs what the repository's size costs, and
   // every later one a map lookup.
-  #base(meta: WorkspaceMeta, revision = meta.base.revision): Promise<BaseTree> {
+  #base(
+    meta: WorkspaceMeta | ServiceHeadRecord,
+    revision = 'base' in meta ? meta.base.revision : meta.revision
+  ): Promise<BaseTree> {
     const key = revisionKey(meta.tenant, meta.repo, revision);
     const cached = this.#bases.get(key);
     if (cached !== undefined) {

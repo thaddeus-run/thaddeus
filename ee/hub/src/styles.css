@@ -474,6 +474,66 @@ file-tree-container {
     box-shadow: var(--ring);
   }
 
+  /* Search uses the design language's field edge and code scale. Keep
+   * these rules local while the rest of the Hub uses the older controls. */
+  .repo-search {
+    --field-edge: #808089;
+    --pill-ink: #1b2774;
+    line-height: 20px;
+  }
+
+  .dark .repo-search {
+    --ink: #f3f3f4;
+    --muted: #9b9ba3;
+    --rule: #2b2b31;
+    --fill: #2b2b31;
+    --pill-ink: var(--accent);
+    color: var(--ink);
+  }
+
+  .repo-search code {
+    font: 400 13px/20px var(--mono);
+  }
+
+  .repo-search .seg {
+    padding: 4px;
+    border-radius: 8px;
+    background: var(--rule);
+  }
+
+  .dark .repo-search .seg {
+    background: var(--rule-strong);
+  }
+
+  .repo-search .seg button {
+    height: 24px;
+    padding: 0 12px;
+  }
+
+  .repo-search .seg-here {
+    border-radius: 8px;
+  }
+
+  .repo-search .input {
+    height: 32px;
+    padding: 0 12px;
+    border-color: var(--field-edge);
+  }
+
+  .repo-search .input:focus {
+    border-color: var(--accent);
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .repo-search .btn {
+    padding: 0 16px;
+  }
+
+  .search-count {
+    color: var(--pill-ink);
+  }
+
   /* A pane that scrolls. It keeps a pixel of room for the outlines of the
    * panels in it and takes it back, so they still line up with the bar. */
   .scroller {

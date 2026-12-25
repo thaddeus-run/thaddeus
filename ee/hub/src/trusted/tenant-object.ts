@@ -48,6 +48,8 @@ import {
   decodeBody,
   isFault,
   type ListResult,
+  type RepositorySearch,
+  type RepositorySearchPage,
   servedBy,
   whileServedBy,
   type WorkspaceOp,
@@ -655,6 +657,16 @@ export class TenantObject extends DurableObject<HubEnv> {
     version: number | null
   ): Promise<Outcome<Snapshot>> {
     return this.#read(signed, (m, a) => m.snapshot(a, view, version));
+  }
+
+  async search(
+    signed: Signed,
+    view: string,
+    request: RepositorySearch
+  ): Promise<Outcome<RepositorySearchPage>> {
+    return this.#read(signed, async (_, auth) =>
+      this.#svc().workspaces.searchRepository(auth, view, request)
+    );
   }
 
   // A file's size, line count and type at the head, or at `version` when

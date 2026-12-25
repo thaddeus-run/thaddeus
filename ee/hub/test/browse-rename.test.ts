@@ -108,6 +108,10 @@ const raw = (
   r = 'app'
 ) => get(jar, `/api/raw/${o}/${r}/${path}${query}`);
 
+const search = (jar: CookieJar, body: unknown) =>
+  jar.json(`/api/search/${browseOrg}/app`, body, { keepalive: false });
+const symbols = { kind: 'symbols', text: 'a' };
+
 const visibility = (
   jar: CookieJar,
   isPublic: boolean,
@@ -264,6 +268,54 @@ test('THA-59: repository discovery follows read grants per tenant and survives a
   expect(await directory(dave)).toEqual([beta, browse]);
 });
 
+test('THA-60: search uses the current read grant for rows, coverage and continuations', async () => {
+  const email = 'dave@hub.test';
+  const grant = { repo: 'app', scopes: ['read'], paths: ['**'] };
+  expect((await setMember(alice, browseOrg, email, [grant])).status).toBe(204);
+  const code = { kind: 'code', text: 'export', limit: 1 };
+  const first = await search(dave, code);
+  expect(first.status).toBe(200);
+  expect(first.headers.get('cache-control')).toBe('private, no-store');
+  const page = await first.json<{ next: unknown }>();
+  expect(page).toMatchObject({
+    revision: (await tree(dave)).json?.revision,
+    version: 3,
+    scope: 'repository',
+    index: 'direct',
+    rows: [{ path: 'src/a.ts', line: 1, text: 'export const a = 3;' }],
+  });
+  expect(page.next).not.toBeNull();
+  expect(await (await search(dave, symbols)).json()).toMatchObject({
+    index: 'current',
+    coverage: { supported: 2 },
+    rows: [{ path: 'src/a.ts', locator: { name: 'a' } }],
+  });
+  const narrower = { ...grant, except: ['src/a.ts'] };
+  expect((await setMember(alice, browseOrg, email, [narrower])).status).toBe(
+    204
+  );
+  expect((await search(dave, { ...code, after: page.next })).status).toBe(409);
+  expect(await (await search(dave, symbols)).json()).toMatchObject({
+    scope: 'restricted',
+    coverage: { supported: 1 },
+    rows: [],
+  });
+  expect(await (await search(dave, code)).json()).toMatchObject({ rows: [] });
+  for (const bad of [
+    { text: '' },
+    { limit: 201 },
+    { kind: 'history' },
+    { after: {} },
+  ]) {
+    expect((await search(dave, { ...code, ...bad })).status).toBe(400);
+  }
+  expect((await setMember(alice, browseOrg, email, [edit])).status).toBe(204);
+  for (const jar of [dave, carol]) {
+    const refusal = await search(jar, symbols);
+    expect([refusal.status, await refusal.text()]).toEqual([404, NOT_FOUND]);
+  }
+});
+
 describe('versioned browsing and path exclusions', () => {
   test('reads pinned versions, deleted files, large files, and rejects invalid versions', async () => {
     const head = await tree(alice);
@@ -379,6 +431,14 @@ describe('public repositories', () => {
     expect(pubRaw.status).toBe(200);
     expect(pubRaw.body).toBe('export const a = 1;\n');
     expect(pubRaw.headers.get('cache-control')).toBe('private, no-store');
+    expect(
+      await (await search(nobody, { ...symbols, at: 1 })).json()
+    ).toMatchObject({
+      version: 1,
+      head: 3,
+      scope: 'public',
+      rows: [{ path: 'src/a.ts' }],
+    });
     expect((await raw(carol, '.env')).body).toBe('TOKEN=3\n');
 
     // Sibling private repos, other orgs, and settings stay closed.
@@ -396,6 +456,7 @@ describe('public repositories', () => {
 
     // Making private drops the worker reader and restores Bob's exclusions.
     expect((await visibility(alice, false)).status).toBe(204);
+    expect((await search(nobody, symbols)).status).toBe(401);
     expect((await raw(nobody, 'src/a.ts')).status).toBe(401);
     expect((await raw(bob, '.env')).status).toBe(404);
     expect(
@@ -722,6 +783,11 @@ describe('organization handle rename', () => {
   test('public visibility, exclusions, and retired-handle redirects survive restart and eviction', async () => {
     await dev.restart();
     await evict(dev, await tenantIdOf(dev, browseOrg));
+    expect(await (await search(nobody, symbols)).json()).toMatchObject({
+      version: 3,
+      index: 'current',
+      rows: [{ path: 'src/a.ts' }],
+    });
     expect(await directory(dave)).toEqual([beta, browse]);
     expect((await raw(nobody, 'src/a.ts', '?at=2')).body).toBe(
       'export const a = 2;\n'

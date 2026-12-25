@@ -18,7 +18,13 @@ import {
 import { PublicIdentity } from '@thaddeus.run/identity';
 
 import { WorkspaceError } from './errors';
-import type { QueryOptions, RepositoryQuery } from './indexed';
+import type {
+  QueryCoverage,
+  QueryOptions,
+  QueryPage,
+  RepositoryQuery,
+  SymbolRow,
+} from './indexed';
 import {
   CALL_FILES,
   MEMBERS,
@@ -292,6 +298,42 @@ export interface QueryInput extends Covered {
   readonly limit?: number;
 }
 
+export interface SearchCursor {
+  readonly cursor: QueryCursor | { readonly offset: number };
+  readonly binding: string;
+}
+
+/** Search a published view without opening an editable workspace. */
+export interface RepositorySearch {
+  readonly kind: 'code' | 'symbols';
+  readonly text: string;
+  readonly at?: number;
+  readonly limit?: number;
+  readonly after?: SearchCursor;
+}
+
+export type RepositorySearchPage = {
+  readonly view: string;
+  readonly version: number;
+  readonly revision: string;
+  readonly head: number;
+  readonly next: SearchCursor | null;
+} & (
+  | {
+      readonly kind: 'code';
+      readonly rows: readonly QueryMatch[];
+      readonly scanned: QueryResult['scanned'];
+      readonly skipped: readonly string[];
+    }
+  | {
+      readonly kind: 'symbols';
+      readonly rows: readonly SymbolRow[];
+      readonly analyzer: NonNullable<QueryPage['analyzer']>;
+      readonly coverage: QueryCoverage;
+      readonly completeness: 'unproven';
+    }
+);
+
 export type MembersInput = Covered;
 
 export interface ShareInput extends Covered {
@@ -466,6 +508,9 @@ export interface QueryMatch {
   // Counted from 1.
   readonly line: number;
   readonly column: number;
+  // Characters omitted before the preview. The column still counts from 1
+  // in the original line.
+  readonly textOffset?: number;
   readonly text: string;
 }
 
@@ -1188,6 +1233,46 @@ export function parseRepositoryQuery(
       malformed('unknown repository query');
   }
   return { covered: covered(input), query, options };
+}
+
+// Reuse the text query's bounds and canonical path cursor. Only symbol
+// searches count results by offset.
+export function parseRepositorySearch(value: unknown): RepositorySearch {
+  const input = object('request', value);
+  const { kind } = input;
+  if (kind !== 'code' && kind !== 'symbols') malformed('unknown search kind');
+  const after =
+    input.after === undefined ? undefined : object('after', input.after);
+  const cursor =
+    after === undefined ? undefined : object('cursor', after.cursor);
+  const {
+    text,
+    limit,
+    after: path,
+  } = parseQuery({
+    text: input.text,
+    limit: input.limit,
+    after: kind === 'code' ? cursor : undefined,
+  });
+  if (kind === 'symbols') pathText('name', text);
+  return {
+    kind,
+    text,
+    limit,
+    at:
+      input.at === undefined
+        ? undefined
+        : count('at', input.at, Number.MAX_SAFE_INTEGER),
+    after:
+      after === undefined
+        ? undefined
+        : {
+            binding: contentId('binding', after.binding),
+            cursor: path ?? {
+              offset: count('offset', cursor?.offset, Number.MAX_SAFE_INTEGER),
+            },
+          },
+  };
 }
 
 export function parseQuery(value: unknown): QueryInput {
