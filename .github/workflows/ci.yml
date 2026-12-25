@@ -7,12 +7,10 @@ on:
     branches: [main]
   pull_request:
 
-# Pushes to main run on Blacksmith. A pull request runs on Blacksmith only when
-# it already carries the vouch:trusted label (pr-vouch.yml), and on
-# GitHub-hosted runners otherwise, so untrusted PRs never spend Blacksmith
-# minutes. The labels are read from the event, so the first run on a new PR
-# usually lands on GitHub-hosted runners because pr-vouch.yml has not labelled
-# it yet; later pushes see the label.
+# Hub tests always use GitHub-hosted runners. The other jobs use Blacksmith
+# on main and on PRs that already carry vouch:trusted in the event payload.
+# The first run usually starts before pr-vouch.yml adds the label, so it
+# runs on GitHub-hosted runners too.
 jobs:
   check:
     runs-on:
@@ -106,15 +104,12 @@ jobs:
   #
   # Most test files start their own stage, one after another, which took
   # about 20 minutes in one job. `bun test --shard` deals the files out in
-  # turn across six jobs, on the same runners as the jobs above, so the
-  # slowest job is the bound. fail-fast is off so every shard reports, and
-  # `CI passed` fails if any shard does.
+  # turn across six jobs, so the slowest job sets the total wait time.
+  # With fail-fast off, every shard reports and `CI passed` fails if any
+  # shard does.
   hub:
     name: hub (${{ matrix.shard }}/6)
-    runs-on:
-      ${{ (github.event_name != 'pull_request' ||
-      contains(github.event.pull_request.labels.*.name, 'vouch:trusted')) &&
-      'blacksmith-4vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
