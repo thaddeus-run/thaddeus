@@ -439,16 +439,8 @@ jobs:
           # x86_64-apple-darwin natively, so we avoid the scarce Intel runners
           # (which can queue for tens of minutes and stall the release).
           # GitHub retired macos-14 on 2026-11-02 (actions/runner-images#15226).
-          - {
-              os: blacksmith-6vcpu-macos-15,
-              target: aarch64-apple-darwin,
-              name: darwin-arm64,
-            }
-          - {
-              os: blacksmith-6vcpu-macos-15,
-              target: x86_64-apple-darwin,
-              name: darwin-x64,
-            }
+          - { os: macos-15, target: aarch64-apple-darwin, name: darwin-arm64 }
+          - { os: macos-15, target: x86_64-apple-darwin, name: darwin-x64 }
           - {
               os: blacksmith-4vcpu-windows-2025,
               target: x86_64-pc-windows-msvc,
@@ -522,12 +514,12 @@ jobs:
               tuiArtifact: '',
             }
           - {
-              os: blacksmith-6vcpu-macos-15,
+              os: macos-15,
               cli: thaddeus-darwin-arm64,
               tui: lazythad-darwin-arm64,
               tuiArtifact: tui-darwin-arm64,
             }
-          # Blacksmith has no Intel Macs, so this one stays GitHub-hosted.
+          # Run the x64 binaries on a native Intel Mac.
           - {
               os: macos-15-intel,
               cli: thaddeus-darwin-x64,
