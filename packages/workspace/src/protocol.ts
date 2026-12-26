@@ -1584,8 +1584,41 @@ export function parseLand(value: unknown): LandInput {
   };
 }
 
+// Keep the existing routes. Older parsers require an object, so a tagged
+// pair makes them refuse a guard they would silently ignore as an extra field.
+const GUARDED = 'journal-v1';
+
+function structuredPatch(input: Record<string, unknown>): boolean {
+  return 'steps' in input || 'revert' in input || 'observed' in input;
+}
+
+function hasPosition(op: WorkspaceOp, input: Record<string, unknown>): boolean {
+  if (op === 'get') return input.after !== undefined;
+  return (
+    (op === 'write' ||
+      op === 'checkpoint' ||
+      op === 'update-base' ||
+      (op === 'patch' && !structuredPatch(input))) &&
+    isObject(input.expect) &&
+    input.expect.entry !== undefined
+  );
+}
+
+export function wireInput(
+  op: WorkspaceOp,
+  input: Record<string, unknown>
+): unknown {
+  return hasPosition(op, input) ? [GUARDED, input] : input;
+}
+
 /** The parsed input of `op`, or a `malformed` refusal. */
 export function parseInput(op: WorkspaceOp, value: unknown): unknown {
+  if (Array.isArray(value) && value.length === 2 && value[0] === GUARDED) {
+    const input = object('guarded request', value[1]);
+    if (!hasPosition(op, input))
+      malformed('a guarded call requires a journal position');
+    value = input;
+  }
   switch (op) {
     case 'session':
       return parseSession(value);
@@ -1612,8 +1645,7 @@ export function parseInput(op: WorkspaceOp, value: unknown): unknown {
       return { ...covered(input), path: exactPath('path', input.path) };
     }
     case 'patch':
-      return isObject(value) &&
-        ('steps' in value || 'revert' in value || 'observed' in value)
+      return isObject(value) && structuredPatch(value)
         ? parseTransaction(value)
         : parsePatch(value);
     case 'query':

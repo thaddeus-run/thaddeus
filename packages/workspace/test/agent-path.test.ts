@@ -440,6 +440,11 @@ describe('durable autosave (THA-153)', () => {
     const release = Promise.withResolvers<void>();
     const { client } = await agent({
       fetch: async (request) => {
+        // Hosts route autosave calls by exactly the workspace ID and operation.
+        if (/\/(get|write|checkpoint)$/.test(request.url))
+          expect(new URL(request.url).pathname).toMatch(
+            /\/workspaces\/[^/]+\/(get|write|checkpoint)$/
+          );
         if (request.url.endsWith('/write')) {
           started.resolve();
           await release.promise;

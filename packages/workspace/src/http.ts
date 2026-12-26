@@ -36,7 +36,6 @@ import { WORKSPACE_ID } from './records';
 //                                            write, patch, query, members,
 //                                            share
 //   /<tenant>/<repo>/workspaces/<id>/queries/<kind>  repository query page
-//   /<tenant>/<repo>/workspaces/<id>/guarded/<call>  requires journal position support
 //
 // A workspace call carries the credential token and a proof in two headers.
 // The proof signs the action `actionFor` works out from the call and its
@@ -183,22 +182,11 @@ export function createWorkspaceHandler(
     const repo = segment(parts[1]);
     if (repo === undefined || parts[2] !== 'workspaces') return notFound();
     const indexed = parts.length === 6 && parts[4] === 'queries';
-    const guarded = parts.length === 6 && parts[4] === 'guarded';
-    const named = parts.length === 5 || indexed || guarded;
+    const named = parts.length === 5 || indexed;
     const workspace = named ? parts[3] : undefined;
-    const op = indexed
-      ? 'query'
-      : guarded
-        ? parts[5]
-        : named
-          ? parts[4]
-          : parts[3];
+    const op = indexed ? 'query' : named ? parts[4] : parts[3];
     if (
       (parts.length !== 4 && !named) ||
-      (guarded &&
-        !['get', 'write', 'patch', 'checkpoint', 'update-base'].includes(
-          op ?? ''
-        )) ||
       !isOp(op) ||
       (workspace !== undefined && !WORKSPACE_ID.test(workspace))
     ) {

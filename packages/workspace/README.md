@@ -436,11 +436,11 @@ readable and writable. Their checks also scan for later entries because older
 writers can append without recording a parent. On FileBackend that scan can
 visit the whole store.
 
-The SDK sends `get` with `after` and mutations with `expect.entry` to
-`/<tenant>/<repo>/workspaces/<id>/guarded/<call>`. Older services return
-`not_found` on these routes. Keep the saved position and retry on an upgraded
-service. Removing the guard would let a different history at the same sequence
-accept the request.
+For `get` with `after` and mutations with `expect.entry`, the SDK sends
+`["journal-v1", input]` as the signed body on the existing route. Older services
+require an object and return `malformed` before processing the request. Keep the
+saved position and retry on an upgraded service. Removing the guard would let a
+different history at the same sequence accept the request.
 
 Before a rolling upgrade, set `integrationWrites: false` on new `Workspaces`
 instances. This blocks resolutions and updates of dirty workspaces to another
