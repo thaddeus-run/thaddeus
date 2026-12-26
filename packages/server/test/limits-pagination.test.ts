@@ -20,7 +20,11 @@ import {
   DEFAULT_REPO_CACHE_BYTES,
   resolveLimits,
 } from '../src/limits';
-import { CursorRegistry, type PageSource } from '../src/pagination';
+import {
+  asyncIteratorPageSource,
+  CursorRegistry,
+  type PageSource,
+} from '../src/pagination';
 import { createServer, type Server } from '../src/server';
 import {
   commitLocal,
@@ -325,6 +329,48 @@ describe('THA-9 limits and pagination', () => {
     finishRead();
     await continuing;
     await Promise.all([owned.close(), racing.close()]);
+  });
+
+  test('THA-173: a byte-limited page can finish before later records are available', async () => {
+    const registry = new CursorRegistry({
+      ...resolveLimits({}),
+      cursorCapacity: 1,
+      cursorTtlMs: 60_000,
+    });
+    let available = 1;
+    async function* records() {
+      yield 'a'.repeat(64);
+      if (available < 2) throw new Error('read past an oversized record');
+      yield 'b'.repeat(64);
+      if (available < 3) throw new Error('read past the next record');
+      yield 'c'.repeat(110);
+    }
+    const input = {
+      binding: 'pull',
+      revisionNow: () => 0,
+      createSource: () => Promise.resolve(asyncIteratorPageSource(records())),
+      itemBytes: (value: string) => value.length + 3,
+      render: (items: readonly string[], nextCursor: string | null) => ({
+        items,
+        nextCursor,
+      }),
+    };
+    const page = (cursor?: string, maxBytes = 150) =>
+      registry.page({ ...input, maxBytes, request: { limit: 100, cursor } });
+    expect(await expectRejects(page(undefined, 80))).toMatchObject({
+      code: 'page_item_too_large',
+    });
+    available = 2;
+    const first = await page();
+    expect(first.body).toMatchObject({ items: ['a'.repeat(64)] });
+    available = 3;
+    const second = await page(first.nextCursor!);
+    expect(second.body).toMatchObject({ items: ['b'.repeat(64)] });
+    expect((await page(second.nextCursor!)).body).toEqual({
+      items: ['c'.repeat(110)],
+      nextCursor: null,
+    });
+    await registry.close();
   });
 
   test('response byte cap is inclusive and an irreducible item returns 422', async () => {

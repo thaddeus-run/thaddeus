@@ -1455,6 +1455,7 @@ export function createServer(config: ServerConfig): Server {
       nextCursor: string | null
     ) => unknown;
     readonly maxBytes?: number;
+    readonly itemBytes?: (item: T) => number;
     readonly isWithinLimit?: (body: unknown) => boolean;
   }): Promise<Response> {
     try {
@@ -1472,6 +1473,7 @@ export function createServer(config: ServerConfig): Server {
         createSource: input.createSource,
         render: input.render,
         maxBytes: input.maxBytes,
+        itemBytes: input.itemBytes,
         isWithinLimit: input.isWithinLimit,
       });
       if (result.nextCursor === null) paginationOutcomes.completed += 1;
@@ -2840,8 +2842,14 @@ export function createServer(config: ServerConfig): Server {
         | 'symop';
       readonly value: string;
     };
-    const wire = (value: unknown): string =>
-      Buffer.from(encodeRecord(value)).toString('base64');
+    const wire = (value: unknown): string => {
+      const bytes = encodeRecord(value);
+      return Buffer.from(
+        bytes.buffer,
+        bytes.byteOffset,
+        bytes.byteLength
+      ).toString('base64');
+    };
 
     // Traverse only records already assigned to the current page. The server
     // revision binds this generator to the captured snapshot; the client sorts
@@ -2904,6 +2912,10 @@ export function createServer(config: ServerConfig): Server {
         repo: name,
         revisionNow,
         createSource: async () => asyncIteratorPageSource(records()),
+        // Chain entries are JSON. Base64 records need two quotes. Allow
+        // one comma per entry, including the first in each array.
+        itemBytes: ({ kind, value }) =>
+          kind === 'chain' ? Buffer.byteLength(value) + 1 : value.length + 3,
         render: (items, nextCursor) => {
           const values = (kind: string): string[] =>
             items
