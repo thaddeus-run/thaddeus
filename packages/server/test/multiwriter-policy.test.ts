@@ -12,8 +12,11 @@ import {
   enc,
   get,
   grantAgent,
+  json,
+  land,
   landBody,
   post,
+  push,
 } from './helpers';
 
 beforeAll(ready);
@@ -164,6 +167,33 @@ describe('multi-writer enforcement and repo policy', () => {
       );
       expect(over.landed).toBe(false);
       expect(over.reason?.toLowerCase()).toContain('budget');
+    }
+  });
+
+  test('THA-25: maxSpend counts a batch once across retry and restart', async () => {
+    const owner = Identity.create();
+    const agent = Identity.create();
+    const backend = new FailFirstMeterDeltaWrite();
+    const srv = createServer({ backend });
+    await createRepo(srv, 'r', owner);
+    await grantAgent(srv, 'r', agent, owner, { maxSpend: 2 });
+    const upload = async (path: string) => {
+      const { bundle, heads } = await commitLocal(agent, path);
+      expect((await push(srv, 'r', bundle, agent)).status).toBe(200);
+      return heads;
+    };
+    const batch = [...(await upload('a')), ...(await upload('b'))];
+    const submit = (heads: string[]) => json(land(srv, 'r', heads, owner));
+    expect(await submit(batch)).toMatchObject({ landed: true });
+    expect(await submit(batch)).toMatchObject({ code: 'nothing_to_land' });
+    expect(await submit(await upload('c'))).toMatchObject({ landed: true });
+    const last = await upload('d');
+    for (const server of [srv, createServer({ backend })]) {
+      expect(await json(land(server, 'r', last, owner))).toMatchObject({
+        landed: false,
+        code: 'delegation_denied',
+        reason: `agent ${agent.did} is over its spend budget`,
+      });
     }
   });
 
