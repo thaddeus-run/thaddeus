@@ -1,0 +1,63 @@
+{
+  "expected": {
+    "checkpoint": "1111111111111111111111111111111111111111111111111111111111111111",
+    "revision": "3333333333333333333333333333333333333333333333333333333333333333",
+    "base": "2222222222222222222222222222222222222222222222222222222222222222",
+    "command": "1f22c408a4a93b82b01971b9dec0fe55549cd3696de1121ed6ab91b80084d141",
+    "environment": "4444444444444444444444444444444444444444444444444444444444444444",
+    "runner": "did:key:z6Mkon3Necd6NkkyfoGoHxid2znGc59LU3K7mubaRcFbLfLX",
+    "attempt": 1,
+    "kind": "attestation",
+    "now": 150
+  },
+  "record": {
+    "v": 1,
+    "kind": "attestation",
+    "checkpoint": "1111111111111111111111111111111111111111111111111111111111111111",
+    "revision": "3333333333333333333333333333333333333333333333333333333333333333",
+    "base": "2222222222222222222222222222222222222222222222222222222222222222",
+    "command": "1f22c408a4a93b82b01971b9dec0fe55549cd3696de1121ed6ab91b80084d141",
+    "environment": "4444444444444444444444444444444444444444444444444444444444444444",
+    "runner": "did:key:z6Mkon3Necd6NkkyfoGoHxid2znGc59LU3K7mubaRcFbLfLX",
+    "attempt": 1,
+    "status": "pass",
+    "artifacts": [
+      "5555555555555555555555555555555555555555555555555555555555555555"
+    ],
+    "startedAt": 100,
+    "finishedAt": 120,
+    "expiresAt": 200,
+    "signature": "6eWj3tKL8hKw9wIKgEgYtiBR9tc9S9w57QfUI0zcPissdH-j-QZ5Rp4sGkfxCs--Wdlr4XAc27byfvPTUC44DQ"
+  },
+  "service": {
+    "kind": "service",
+    "service": "did:key:z6Mko9hTggMwjSTEaJaPUfE6tqcy2xvU6BnNq3e3o8qVBiyH",
+    "signature": "3UpgV7bypTm9ycJwkkLC8Q9qsVWDkfH0XwzJgbEBhGxeJHR6f2lLC8dkfuBr2gyNI6FysuKjBbIaX424-MTOBA"
+  },
+  "outcomes": [
+    {
+      "status": "fail",
+      "signature": "NVDkE1SHfx0ju3lJnh7fGp7zx3VjNrkRzmj6SXunscg8kQ6wLK0D0tz3jgP9HCaL1Bku4yKdXim0lnQz_eSdAQ"
+    },
+    {
+      "status": "retry",
+      "signature": "6IuUza7Sp7RalpyD9efANTuDR2jcQq5A6d-IA-mDbfmyG2XI-IxrkNY_gUQuzihoKQfNCIx6Z84lJF2QqAzzDQ"
+    },
+    {
+      "status": "cancelled",
+      "signature": "mGE8tyIhmnNAoRvRwifsbQX0gA3V62opOuIN5JIPQVVr9JjimRocb7HSjN7HEsL8XxSfiFB4nHugmNclO6qgCw"
+    },
+    {
+      "status": "partial",
+      "signature": "-sSQcSVQbXx8ELUNLCaXkfxZR-zjn7cvPmx5g1hqa06TTPq2JljK9xsjFQmnCZ6MGfzZmn0o3ymSmw3FDB7yCg"
+    },
+    {
+      "status": "expired",
+      "signature": "LBju2AeGfsurckfuYOn6PCUHYYSOu5_xcplDwGvgqBEfvbri8P3zXGpDP0evg6dYuWOGEJjrHh4ax1c5OEBzAA"
+    }
+  ],
+  "retried": {
+    "attempt": 2,
+    "signature": "oQda6Eqx0NaDKVXKu5zjAC_dRumhMDcSyGJkDDJjbsNX_4J2MItPSrW7OAoFSPQFLRz5hm9n_zVwOZIFc7fIAA"
+  }
+}

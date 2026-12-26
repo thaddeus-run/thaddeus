@@ -15,6 +15,19 @@ export type {
   LandInput,
   TtlRule,
 } from './authority';
+export {
+  checkTarget,
+  signCheckEvidence,
+  verifyCheckEvidence,
+} from './check-evidence';
+export type {
+  CheckEvidence,
+  CheckObservation,
+  CheckSource,
+  CheckStatus,
+  CheckTarget,
+  CheckVerification,
+} from './check-evidence';
 export { KeyCustody, LocalRootKey } from './custody';
 export type {
   KeyCustodyOptions,
