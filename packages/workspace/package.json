@@ -1,6 +1,6 @@
 {
   "name": "@thaddeus.run/workspace",
-  "version": "0.1.14-alpha",
+  "version": "0.1.15-alpha",
   "description": "Remote workspaces for a trusted Thaddeus service: an isolated view over an immutable base revision that stores only changed paths, with bounded, version-checked read, list, write, patch and query calls, explicit sharing, an HTTP handler and a signing client.",
   "keywords": [
     "agent",

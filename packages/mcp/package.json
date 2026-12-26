@@ -1,6 +1,6 @@
 {
   "name": "@thaddeus.run/mcp",
-  "version": "0.1.14-alpha",
+  "version": "0.1.15-alpha",
   "description": "A Model Context Protocol server over the Thaddeus remote workspace API: an agent opens a workspace, reads, edits, checkpoints, proposes and lands through tool calls signed with its own key, scoped by one credential file.",
   "keywords": [
     "agent",
