@@ -3853,8 +3853,16 @@ export function createServer(config: ServerConfig): Server {
             headRecord: decoded,
           });
         } catch (error) {
-          await effectsBackend.delete(effectsKey).catch(() => {});
-          await releaseAttestationReservations(prepared.reservations);
+          if (meters.length > 0) {
+            // The signed head may have committed before the write failed.
+            // Reopen against durable history to settle the pending charge,
+            // keeping the registry so its hourly window survives the retry.
+            repoCache.delete(name);
+            platform.forget(name);
+          } else {
+            await effectsBackend.delete(effectsKey).catch(() => {});
+            await releaseAttestationReservations(prepared.reservations);
+          }
           throw error;
         }
         if (!result.landed) {
