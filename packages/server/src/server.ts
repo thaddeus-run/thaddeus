@@ -3597,7 +3597,6 @@ export function createServer(config: ServerConfig): Server {
     return withRepoLock(name, async () => {
       // Shared head signatures are owner-only even when every incoming operation
       // was validly authored and uploaded by a delegate.
-      const reg = await registryFor(name);
       if (signer !== meta.owner || decoded.owner !== meta.owner) {
         return json(403, {
           error: 'shared landing requires the repo owner',
@@ -3608,6 +3607,8 @@ export function createServer(config: ServerConfig): Server {
       if (repo === undefined) {
         return json(404, { error: `no repo ${name}` });
       }
+      // Reopening can replace the registry while recovering pending charges.
+      const reg = await registryFor(name);
       try {
         await recoverLandEffects(name, repo);
       } catch (error) {
