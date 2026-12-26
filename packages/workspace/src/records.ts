@@ -12,6 +12,7 @@ import type { TransactionRecord } from './transaction';
 //
 //   trusted/<tenant>/<repo digest>/workspace/<id>/meta              create once
 //   trusted/<tenant>/<repo digest>/workspace/<id>/journal/<seq>     log
+//   trusted/<tenant>/<repo digest>/workspace/<id>/journal-parent/<seq> index
 //   trusted/<tenant>/<repo digest>/workspace/<id>/members/<version> log
 //   trusted/<tenant>/<repo digest>/workspace/<id>/checkpoint/<seq>  log
 //   trusted/<tenant>/<repo digest>/workspace/<id>/proposal/<seq>    log
@@ -67,7 +68,9 @@ export interface WorkspaceActor {
 
 /** A workspace's fixed facts, written once when it is created. */
 export interface WorkspaceMeta {
-  readonly v: 1;
+  // A v2 writer records each journal parent before publishing its successor.
+  // A v1 service refuses this metadata, so it cannot bypass that index.
+  readonly v: 1 | 2;
   readonly id: string;
   readonly tenant: string;
   readonly repo: string;

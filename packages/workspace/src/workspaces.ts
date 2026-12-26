@@ -746,7 +746,7 @@ export class Workspaces {
       );
     }
     const fresh: WorkspaceMeta = {
-      v: 1,
+      v: 2,
       id,
       tenant,
       repo,
@@ -880,40 +880,59 @@ export class Workspaces {
     if (after === undefined) return this.#status(state, access);
     await this.#acknowledged(state, after);
     const status = this.#status(state, this.#access(authorization, state));
-    await this.#verifyBoundary(state, authorization);
+    await this.#verifyBoundary(state, authorization, 'resume');
     return status;
   }
 
-  // A cached head can disappear, and a lagging node can miss a hole before
-  // a later append. Check the durable prefix before returning a resume
-  // position or creating a successor. Another writer can win during the
-  // listing, so confirm any apparent gap with a direct read.
-  async #verifyTail(state: State): Promise<void> {
-    const { seq, head } = state;
-    const { tenant, repo, id } = state.meta;
-    const prefix = workspacePrefix(tenant, repo, id) + 'journal/';
+  // Older processes can append to v1 workspaces without recording a parent.
+  // Only a scan can rule out a later key beyond an arbitrary gap there.
+  async #laterEntry(meta: WorkspaceMeta, next: number): Promise<boolean> {
+    const prefix =
+      workspacePrefix(meta.tenant, meta.repo, meta.id) + 'journal/';
     const scan = await this.#backend.openScan(prefix);
-    let seen = 0;
-    let later = false;
     try {
       for (;;) {
         const page = await scan.read(PAGE_ENTRIES);
-        for (const key of page.keys) {
-          const n = Number(key.slice(prefix.length));
-          if (n > 0 && n <= seq) seen++;
-          if (n > seq + 1) later = true;
-        }
-        if (page.done) break;
+        if (page.keys.some((key) => Number(key.slice(prefix.length)) > next))
+          return true;
+        if (page.done) return false;
       }
     } finally {
       await scan.close();
     }
-    if (seen < seq) {
-      for (let i = 1; i < seq; i++) await this.#journalRecord(state, i);
+  }
+
+  // A cached head can survive the loss of an earlier entry. Walk back from
+  // that exact head in bounded groups, reading only this workspace's keys.
+  async #verifyTail(state: State, append = false): Promise<void> {
+    const { seq, head, meta } = state;
+    const { tenant, repo, id } = meta;
+    let expected = head;
+    for (let end = seq; end > 0; end -= FOLD_WINDOW) {
+      const entries = await Promise.all(
+        Array.from({ length: Math.min(end, FOLD_WINDOW) }, (_, i) =>
+          this.#journalRecord(state, end - i)
+        )
+      );
+      for (const entry of entries) {
+        if (entry.id !== expected)
+          throw this.#changedJournal(
+            state,
+            'the stored workspace journal changed'
+          );
+        expected = entry.previous;
+      }
     }
-    if (seq > 0 && (await this.#journalRecord(state, seq)).id !== head)
-      throw this.#changedJournal(state, 'the stored workspace head changed');
+
+    // Before publishing a successor, record that its parent exists. A crash
+    // between these creates only records an already existing fact. A lagging
+    // writer can detect even several missing entries with a single lookup.
+    const parent = workspacePrefix(tenant, repo, id) + 'journal-parent/';
     const next = seq + 1;
+    const later =
+      meta.v === 1
+        ? await this.#laterEntry(meta, next)
+        : (await this.#backend.get(parent + next)) !== undefined;
     if (
       later &&
       (await this.#journalRead(journalKey(tenant, repo, id, next))) ===
@@ -923,6 +942,16 @@ export class Workspaces {
         state,
         `missing journal entry ${next} before a later entry`
       );
+    if (
+      append &&
+      meta.v === 2 &&
+      seq > 0 &&
+      !(await this.#create(parent + seq, { head }))
+    ) {
+      const saved = await this.#read<{ head: string }>(parent + seq);
+      if (saved?.head !== head)
+        throw this.#changedJournal(state, 'the journal parent changed');
+    }
   }
 
   // A grant can change on another node while the journal is being checked.
@@ -930,10 +959,11 @@ export class Workspaces {
   async #verifyBoundary(
     state: State,
     authorization: Authorization,
+    kind: 'resume' | 'append' | 'checkpoint',
     read?: Authorization
   ): Promise<void> {
     const members = state.membersVersion;
-    await this.#verifyTail(state);
+    await this.#verifyTail(state, kind === 'append');
     await Promise.all([
       this.#confirmMembership(state, members),
       this.#authority.recheck(authorization),
@@ -3687,6 +3717,7 @@ export class Workspaces {
         await this.#verifyBoundary(
           state,
           authorization,
+          'append',
           compare || request !== undefined ? read : undefined
         );
         if (state.seq !== expect.seq) continue;
@@ -3835,7 +3866,7 @@ export class Workspaces {
           at: this.#now(),
         };
         const record: CheckpointRecord = { ...body, id: checkpointId(body) };
-        await this.#verifyBoundary(state, authorization);
+        await this.#verifyBoundary(state, authorization, 'checkpoint');
         if (access.symbols !== undefined)
           await this.#checkJournal(authorization, state, record);
         if (state.seq !== record.journal.seq) continue;
@@ -4382,7 +4413,7 @@ export class Workspaces {
         }
         if (state.membersVersion !== members || state.seq !== checkedAt)
           continue;
-        await this.#verifyBoundary(state, authorization, reader);
+        await this.#verifyBoundary(state, authorization, 'append', reader);
         if (plan !== null && reader !== undefined) {
           this.#checkTransaction(
             plan.transaction,
@@ -5039,7 +5070,7 @@ export class Workspaces {
   // another workspace's key is refused.
   #checkMeta(meta: WorkspaceMeta, at: Served, id: string): void {
     if (
-      meta.v !== 1 ||
+      (meta.v !== 1 && meta.v !== 2) ||
       meta.id !== id ||
       meta.tenant !== at.tenant ||
       meta.repo !== at.repo

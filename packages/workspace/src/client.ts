@@ -274,8 +274,17 @@ export class WorkspaceClient {
     // a patch's two proofs and the header must name the same credential.
     const token = this.#token;
     const full = covered ? { ...this.#covered, ...input } : input;
+    // Older services ignore extra input fields. Use a distinct signed path
+    // so they cannot accept an entry guard while checking only the sequence.
+    const guarded =
+      (op === 'get' && input.after !== undefined) ||
+      (input.expect as ExpectSeq | undefined)?.entry !== undefined;
     const route =
-      page === undefined ? op : `queries/${encodeURIComponent(page.kind)}`;
+      page !== undefined
+        ? `queries/${encodeURIComponent(page.kind)}`
+        : guarded
+          ? `guarded/${op}`
+          : op;
     const path = `${new URL(this.url).pathname}/${encodeURIComponent(this.repo)}/workspaces/${workspace === null ? '' : `${workspace}/`}${route}`;
     const target = { tenant: this.tenant, repo: this.repo };
     let body = encodeRecord(full);

@@ -150,10 +150,18 @@ for (const { seq, changes, baseUpdate } of page.entries) {
 ```
 
 A page holds up to 1,000 entries and 1,000 path changes. Replay updates content
-IDs, not file bytes. Apply each visible path's change in order, checking its
-`before` ID against your copy. An empty list still advances the sequence. Save
-the new IDs and `page.through` together. Pass that position as `after` while
-`page.more` is true. After a lost reply, resume from the last position you
+IDs. Apply each visible path's change in order, checking its `before` ID against
+your copy. An empty list still advances the sequence.
+
+Membership can change without a journal entry. Before saving each page, even an
+empty one, call `client.get(ws.id, page.through)`. Compare its `membersVersion`
+and `access` with the values saved alongside the snapshot. If either changed, or
+you changed credentials or path filters, discard the page and refresh the
+snapshot. A newly granted path might have no recent edits to replay. If access
+was revoked, stop using that snapshot.
+
+Save the new IDs and `page.through` together. Pass that position as `after`
+while `page.more` is true. After a lost reply, resume from the last position you
 saved. Retry a lost write with its original inputs and retry ID.
 
 Only `updateBase` can move the base. For a pause, the owner can inspect
@@ -164,9 +172,12 @@ Only `updateBase` can move the base. For a pause, the owner can inspect
 2. Collect the live `files` pages and any `read` results you need. If any
    response has a different `seq` than `status.seq`, discard the partial
    snapshot and restart at step 1.
-3. Save the snapshot with `{ seq: status.seq, entry: status.head }` and resume
-   from that position. For example, a base advance at 2 followed by a save at 3
-   gives you a snapshot and cursor at 3, even if replay stopped at 2.
+3. Call `get` again. Restart if `seq`, `head`, `membersVersion` or `access`
+   changed while you read the files.
+4. Save the snapshot with its access, membership version and
+   `{ seq: status.seq, entry: status.head }`. For example, a base advance at 2
+   followed by a save at 3 gives you a snapshot and cursor at 3, even if replay
+   stopped at 2.
 
 Pass the position as `expect: { seq, entry }` to guard the next write, patch,
 checkpoint, or base update. A stale writer gets HTTP 409 `stale_write`.
@@ -415,6 +426,21 @@ Reopen autosave handles with their existing stores to pick up the new sequence.
 Existing checkpoints keep their ids, journal positions, revisions and bases.
 
 ### Upgrading a shared workspace backend
+
+Upgrade every serving process before creating new workspaces. New workspaces use
+version 2 metadata. Older services refuse that metadata. Each writer records the
+existing journal parent before publishing its successor. This lets the service
+detect a gap using workspace-local reads. Checking the stored chain still takes
+work proportional to the workspace's history. Version 1 workspaces remain
+readable and writable. Their checks also scan for later entries because older
+writers can append without recording a parent. On FileBackend that scan can
+visit the whole store.
+
+The SDK sends `get` with `after` and mutations with `expect.entry` to
+`/<tenant>/<repo>/workspaces/<id>/guarded/<call>`. Older services return
+`not_found` on these routes. Keep the saved position and retry on an upgraded
+service. Removing the guard would let a different history at the same sequence
+accept the request.
 
 Before a rolling upgrade, set `integrationWrites: false` on new `Workspaces`
 instances. This blocks resolutions and updates of dirty workspaces to another

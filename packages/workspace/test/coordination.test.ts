@@ -85,14 +85,16 @@ describe('multi-process coordination over a shared backend', () => {
       id,
       save('first')
     );
-    await appender.workspaces.get(await lagging.can('read'), id);
+    await appender.workspaces.get(await lagging.can('read'), id, { after });
     const edit = await other.can('edit');
     await writer.workspaces.write(edit, id, save('second'));
-    const last = await writer.workspaces.write(edit, id, save('third'));
+    await writer.workspaces.write(edit, id, save('third'));
+    const last = await writer.workspaces.write(edit, id, save('fourth'));
     const missing = journalKey('acme', 'web', id, 2);
     await backend.delete(missing);
+    await backend.delete(journalKey('acme', 'web', id, 3));
     await refused(
-      writer.workspaces.sync(await other.can('read'), id, { after: last }),
+      writer.workspaces.write(edit, id, { ...save('fifth'), expect: last }),
       'invalid_record'
     );
     await refused(
