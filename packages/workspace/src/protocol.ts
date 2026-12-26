@@ -81,10 +81,11 @@ export const OPS = [
   'approve',
   'land',
 ] as const;
-/** The standalone handler also accepts explicit base updates. */
-export const CORE_OPS: readonly [...typeof OPS, 'update-base'] = [
+/** The standalone handler also accepts base updates and conflict inspection. */
+export const CORE_OPS: readonly [...typeof OPS, 'update-base', 'conflicts'] = [
   ...OPS,
   'update-base',
+  'conflicts',
 ];
 export type WorkspaceOp = (typeof CORE_OPS)[number];
 
@@ -101,6 +102,7 @@ export const WORKSPACE_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
   'members',
   'share',
   'update-base',
+  'conflicts',
   'checkpoint',
   'checkpoints',
   'propose',
@@ -121,8 +123,8 @@ export const STORING_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
   'land',
 ]);
 
-// The scope each call's action carries. `session` names its own; `patch`
-// also carries a second proof for `read` (see PatchInput).
+// The scope each call signs for. A patch or base update can carry
+// a second proof for read access.
 const OP_SCOPE: Readonly<Record<Exclude<WorkspaceOp, 'session'>, Scope>> = {
   create: 'edit',
   list: 'read',
@@ -137,6 +139,7 @@ const OP_SCOPE: Readonly<Record<Exclude<WorkspaceOp, 'session'>, Scope>> = {
   members: 'read',
   share: 'edit',
   'update-base': 'edit',
+  conflicts: 'read',
   checkpoint: 'edit',
   checkpoints: 'read',
   propose: 'edit',
@@ -391,7 +394,18 @@ export interface LandInput extends Covered {
   readonly evidence?: readonly string[];
 }
 
+export interface ConflictsInput extends Covered {
+  readonly seq?: number;
+  readonly path?: string;
+  readonly side?: 'base' | 'ours' | 'theirs';
+}
+
 export interface UpdateBaseInput extends Covered {
+  readonly read?: { readonly proof: Proof };
+  readonly resolve?: {
+    readonly entry: string;
+    readonly edits: readonly FileEdit[];
+  };
   readonly expect: ExpectSeq;
   readonly retry: string;
 }
@@ -1406,7 +1420,48 @@ export function parseUpdateBase(value: unknown): UpdateBaseInput {
   const input = object('the request', value);
   const expect = expectSeq(input.expect);
   if (expect === undefined) malformed('update-base requires expect.seq');
-  return { expect, retry: label('retry', input.retry), ...covered(input) };
+  const retry = label('retry', input.retry);
+  const read =
+    input.read === undefined
+      ? undefined
+      : object('read.proof', object('read', input.read).proof);
+  const resolve =
+    input.resolve === undefined ? undefined : object('resolve', input.resolve);
+  return {
+    expect,
+    retry,
+    ...covered(input),
+    ...(read === undefined
+      ? {}
+      : { read: { proof: read as unknown as Proof } }),
+    ...(resolve === undefined
+      ? {}
+      : {
+          resolve: {
+            entry: contentId('resolve.entry', resolve.entry),
+            edits: parseWrite({ retry, edits: resolve.edits }).edits,
+          },
+        }),
+  };
+}
+
+export function parseConflicts(value: unknown): ConflictsInput {
+  const input = object('the request', value);
+  const { side } = input;
+  if (
+    side !== undefined &&
+    (input.path === undefined ||
+      (side !== 'base' && side !== 'ours' && side !== 'theirs'))
+  )
+    malformed('a side requires a path and must be base, ours or theirs');
+  return {
+    ...covered(input),
+    ...(side === undefined ? {} : { side }),
+    ...(input.seq === undefined ? {} : { seq: whole('seq', input.seq) }),
+    ...(input.path === undefined
+      ? {}
+      : { path: exactPath('path', input.path) }),
+  };
 }
 
 export function parseCheckpoint(value: unknown): CheckpointInput {
@@ -1501,6 +1556,8 @@ export function parseInput(op: WorkspaceOp, value: unknown): unknown {
       return parseQuery(value);
     case 'share':
       return parseShare(value);
+    case 'conflicts':
+      return parseConflicts(value);
     case 'update-base':
       return parseUpdateBase(value);
     case 'checkpoint':

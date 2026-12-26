@@ -1,9 +1,10 @@
-import type {
-  Authority,
-  Authorization,
-  IssueRequest,
-  Proof,
-  RevokeRequest,
+import {
+  type Authority,
+  AuthorityError,
+  type Authorization,
+  type IssueRequest,
+  type Proof,
+  type RevokeRequest,
 } from '@thaddeus.run/authority';
 
 import { WorkspaceError } from './errors';
@@ -12,6 +13,7 @@ import {
   type ChangesInput,
   type CheckpointInput,
   type CheckpointsInput,
+  type ConflictsInput,
   CORE_OPS,
   type CreateInput,
   type FilesInput,
@@ -59,8 +61,8 @@ export interface WorkspaceCall {
   // scope and paths, and would pass for another workspace or other content
   // at the same paths, so a call that carries none is refused.
   readonly digest: string;
-  // For `patch`: what binds its second proof, the same request with an
-  // empty body. A patch that carries none is refused.
+  // For a patch or base update with a read proof, the digest of the
+  // same request with an empty body.
   readonly readDigest?: string;
 }
 
@@ -189,13 +191,32 @@ export async function callWorkspace(
       return workspaces.members(authorization, id, input as MembersInput);
     case 'share':
       return workspaces.share(authorization, id, input as ShareInput, options);
-    case 'update-base':
-      return workspaces.updateBase(
-        authorization,
-        id,
-        input as UpdateBaseInput,
-        options
-      );
+    case 'conflicts':
+      return workspaces.conflicts(authorization, id, input as ConflictsInput);
+    case 'update-base': {
+      const request = input as UpdateBaseInput;
+      let reader: Authorization | undefined;
+      if (request.read !== undefined) {
+        if (!bound(call.readDigest))
+          throw new WorkspaceError('malformed', 'missing read digest');
+        try {
+          reader = await authority.authorize(
+            call.token,
+            actionFor('get', target, request, call.readDigest),
+            request.read.proof
+          );
+        } catch (error) {
+          // An edit-only owner can still advance a clean base. Never
+          // open plaintext or attempt a text merge without read access.
+          if (
+            !(error instanceof AuthorityError) ||
+            (error.code !== 'scope_denied' && error.code !== 'policy_denied')
+          )
+            throw error;
+        }
+      }
+      return workspaces.updateBase(authorization, id, request, options, reader);
+    }
     case 'checkpoint':
       return workspaces.checkpoint(
         authorization,

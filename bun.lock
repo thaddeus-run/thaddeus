@@ -445,6 +445,7 @@
         "@thaddeus.run/store": "workspace:*",
         "@thaddeus.run/trust": "workspace:*",
         "@thaddeus.run/watch": "workspace:*",
+        "@thaddeus.run/workspace": "workspace:*",
       },
       "devDependencies": {
         "@types/bun": "catalog:",
@@ -785,6 +786,7 @@
         "@thaddeus.run/identity": "workspace:*",
         "@thaddeus.run/migrate": "workspace:*",
         "@thaddeus.run/store": "workspace:*",
+        "diff": "catalog:",
       },
       "devDependencies": {
         "@thaddeus.run/client": "workspace:*",

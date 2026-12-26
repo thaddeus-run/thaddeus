@@ -1,4 +1,9 @@
 export type {
+  ConflictInspection,
+  Integration,
+  IntegrationFile,
+} from './integration';
+export type {
   DiffBinding,
   SemanticDiff,
   SemanticDiffQuery,
@@ -108,6 +113,7 @@ export type {
   CheckpointResult,
   CheckpointsInput,
   CheckpointsResult,
+  ConflictsInput,
   Covered,
   CreateInput,
   ExpectSeq,

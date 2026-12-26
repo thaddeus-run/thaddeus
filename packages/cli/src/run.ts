@@ -23,6 +23,7 @@ import type { Conflict, Op } from '@thaddeus.run/log';
 import {
   CredentialError,
   CredentialFile,
+  credentialKey,
   serveMcp,
   Tools,
 } from '@thaddeus.run/mcp';
@@ -86,6 +87,7 @@ import {
 import { type Backend, scoped } from '@thaddeus.run/store';
 import { checked, trustMark } from '@thaddeus.run/trust';
 import type { EventKind } from '@thaddeus.run/watch';
+import { WORKSPACE_ID, WorkspaceClient } from '@thaddeus.run/workspace';
 import { createHash } from 'node:crypto';
 import {
   mkdirSync,
@@ -2551,6 +2553,90 @@ async function dispatch(
           out(
             'published, but the remote has changes not in your clone — re-clone to sync'
           );
+        }
+        return 0;
+      }
+      case 'conflicts': {
+        const { values, positionals } = parseArgs({
+          args: rest,
+          allowPositionals: true,
+          options: {
+            credential: { type: 'string' },
+            seq: { type: 'string' },
+            side: { type: 'string' },
+          },
+        });
+        const [workspace, path] = positionals;
+        const { side } = values;
+        const seq = values.seq === undefined ? undefined : Number(values.seq);
+        if (
+          !values.credential ||
+          workspace === undefined ||
+          !WORKSPACE_ID.test(workspace) ||
+          positionals.length > 2 ||
+          (side !== undefined &&
+            (path === undefined ||
+              (side !== 'base' && side !== 'ours' && side !== 'theirs'))) ||
+          (seq !== undefined && (!Number.isSafeInteger(seq) || seq < 1))
+        )
+          throw usageError(HELP.conflicts);
+        const c = new CredentialFile(
+          resolve(env.cwd, values.credential)
+        ).current();
+        const client = new WorkspaceClient({
+          url: c.url,
+          tenant: c.tenant,
+          repo: c.repo,
+          key: credentialKey(c),
+          token: c.token,
+          ...(env.fetchImpl !== undefined ? { fetch: env.fetchImpl } : {}),
+        });
+        const result = await client.conflicts(workspace, {
+          ...(side === undefined ? {} : { side }),
+          ...(seq === undefined ? {} : { seq }),
+          ...(path === undefined ? {} : { path }),
+        });
+        if (result === null) {
+          if (json) emit(null);
+          else out('no conflicts');
+          return 0;
+        }
+        const { contents, ...record } = result;
+        if (json) {
+          const base64 = (bytes: Uint8Array | null | undefined) =>
+            bytes == null ? bytes : Buffer.from(bytes).toString('base64');
+          emit(
+            contents !== undefined
+              ? {
+                  ...record,
+                  base64: {
+                    base: base64(contents.base),
+                    ours: base64(contents.ours),
+                    theirs: base64(contents.theirs),
+                  },
+                }
+              : record
+          );
+          return 0;
+        }
+        out(
+          `${record.state} at ${record.seq} (${record.entry}) by ${record.actor.subject}`
+        );
+        if (record.resolves) out(`resolves ${record.resolves}`);
+        out(
+          `base ${record.from.revision}  ours ${record.ours}  theirs ${record.to.revision}`
+        );
+        for (const file of record.files) {
+          if (path !== undefined && path !== file.path) continue;
+          out(
+            `${file.path} (${file.reason}, ${file.result?.kind ?? 'unresolved'})`
+          );
+          for (const side of ['base', 'ours', 'theirs'] as const) {
+            const bytes = contents?.[side];
+            out(
+              `  ${side} ${file[side] ?? 'absent'}${bytes != null ? ' ' + JSON.stringify(new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes)) : ''}`
+            );
+          }
         }
         return 0;
       }

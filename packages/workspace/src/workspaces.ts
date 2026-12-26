@@ -64,6 +64,13 @@ import {
   type SymbolQuery,
 } from './indexed';
 import {
+  type ConflictInspection,
+  integrate,
+  type Integration,
+  prepareResolution,
+  resolved,
+} from './integration';
+import {
   APPEND_TRIES,
   CALL_BYTES,
   CALL_FILES,
@@ -83,6 +90,7 @@ import {
   type CheckpointResult,
   type CheckpointsInput,
   type CheckpointsResult,
+  type ConflictsInput,
   type CreateInput,
   exactPath,
   type FileContent,
@@ -102,6 +110,7 @@ import {
   parseChanges,
   parseCheckpoint,
   parseCheckpoints,
+  parseConflicts,
   parseCovered,
   parseCreate,
   parseFiles,
@@ -259,11 +268,13 @@ export interface WorkspacesOptions {
   /**
    * The language analyzer `graph` builds symbol graphs with, such as
    * `TypeScriptAnalyzer` from `@thaddeus.run/graph/typescript`, or a
-   * function that loads it on the first `graph` call, so a host that never
-   * asks for a graph never loads a compiler. Without one, `graph` answers
-   * `unavailable`.
+   * function that loads it for a graph or base update. Without one,
+   * `graph` answers `unavailable` and integration uses file contents alone.
    */
   readonly analyzer?: Analyzer | (() => Promise<Analyzer>);
+  // Disable while any process sharing the journal still needs a v1 reader.
+  // Inspection and retries of committed decisions remain available.
+  readonly integrationWrites?: boolean;
   // Bounds on what `graph` reads for one workspace (see ModelLimits).
   readonly graphLimits?: Partial<ModelLimits>;
   // Maximum cached projections across workspaces and scopes.
@@ -383,6 +394,7 @@ interface State {
   // Replay starts at meta.base. Live reads use the last accepted boundary.
   readonly base: WorkspaceBase;
   baseUpdate?: BaseUpdate;
+  boundary?: number;
   revision?: { key: string; entry: string | null; id: string };
   membersVersion: number;
   members: readonly WorkspaceMember[];
@@ -415,6 +427,16 @@ interface BaseTree {
   readonly revision: string;
   readonly paths: readonly string[];
   readonly ids: ReadonlyMap<string, string>;
+}
+
+// Snapshot dirty files on either the original or the proposed base.
+function withOverlay(base: BaseTree, state: State) {
+  const files = new Map(base.ids);
+  for (const [path, { now }] of state.overlay) {
+    if (now === null) files.delete(path);
+    else files.set(path, now);
+  }
+  return files;
 }
 
 // What a caller may do in one workspace, from its membership and the
@@ -639,6 +661,7 @@ export class Workspaces {
   readonly #bases = new Map<string, Promise<BaseTree>>();
   readonly #locks = new Map<string, Promise<void>>();
   readonly #analyzerSource: WorkspacesOptions['analyzer'];
+  readonly #integrationWrites: boolean;
   #analyzer: Promise<Analyzer> | undefined;
   readonly #graphLimits: Partial<ModelLimits>;
   readonly #maxGraphs: number;
@@ -666,6 +689,7 @@ export class Workspaces {
     this.#maxStates = Math.max(1, options.cachedWorkspaces ?? 1024);
     this.#inspect = Math.max(1, options.pageInspect ?? PAGE_INSPECT);
     this.#analyzerSource = options.analyzer;
+    this.#integrationWrites = options.integrationWrites ?? true;
     this.#graphLimits = options.graphLimits ?? {};
     this.#maxGraphs = Math.max(1, options.cachedGraphs ?? 8);
     this.#graphEntries = Math.max(1, options.graphEntries ?? 256);
@@ -2857,7 +2881,7 @@ export class Workspaces {
         entry !== undefined &&
         entry !== null &&
         typeof entry === 'object' &&
-        entry.v === 1 &&
+        entry.v === (entry.integration === undefined ? 1 : 2) &&
         entry.seq === seq &&
         (entry.kind === 'write' ||
           entry.kind === 'patch' ||
@@ -2888,9 +2912,16 @@ export class Workspaces {
     const update = entry.baseUpdate;
     if (update?.state !== 'advanced') return entry.changes;
     const clean = new Set(entry.unchanged?.map((c) => c.path));
+    const files = entry.integration?.files ?? [];
     return treeChanges(
       await this.#base(state.meta, update.from.revision),
-      await this.#base(state.meta, update.to.revision)
+      await this.#base(state.meta, update.to.revision),
+      files.map((f) => ({ path: f.path, before: f.base, after: f.ours })),
+      files.map((f) => ({
+        path: f.path,
+        before: f.theirs,
+        after: f.result?.contentId ?? null,
+      }))
     ).filter((c) => !clean.has(c.path));
   }
 
@@ -3232,19 +3263,165 @@ export class Workspaces {
     });
   }
 
+  // A full read is required even for one path. The file set and its
+  // semantic interactions can disclose other paths in either revision.
+  async conflicts(
+    authorization: Authorization,
+    id: string,
+    input: ConflictsInput = {}
+  ): Promise<ConflictInspection | null> {
+    const { seq, path, side } = parseConflicts(input);
+    const at = await this.#enter(authorization, 'read');
+    const state = await this.#open(at, id);
+    await this.#sync(state, true);
+    if (!this.#access(authorization, state).owner || !authorization.whole)
+      throw new WorkspaceError(
+        'scope_denied',
+        'inspection requires the workspace owner and read access to the whole repository'
+      );
+    const position = seq ?? state.boundary;
+    if (position === undefined) return null;
+    if (position < 1 || position > state.seq) throw stale();
+    const entry = await this.#journalRecord(state, position);
+    if (entry.baseUpdate?.state === 'paused' && entry.integration === undefined)
+      throw new WorkspaceError(
+        'stale_result',
+        'this pause predates inspection. Signal a new base update'
+      );
+    if (entry.integration === undefined || entry.baseUpdate === undefined)
+      return null;
+    const answer = {
+      ...entry.baseUpdate,
+      ...entry.integration,
+      seq: position,
+      entry: entry.id,
+      actor: entry.actor,
+      at: entry.at,
+    };
+    if (path === undefined) return answer;
+    const file = entry.integration.files.find((f) => f.path === path);
+    if (file === undefined)
+      throw new WorkspaceError('malformed', 'no conflict for this path');
+    let left = CALL_BYTES;
+    const read = async (hash: string | null) => {
+      if (hash === null) return null;
+      const bytes = await this.#openFile(
+        authorization,
+        at.tenant,
+        at.repo,
+        path,
+        hash,
+        left
+      );
+      left -= bytes.length;
+      return bytes;
+    };
+    const contents =
+      side === undefined
+        ? {
+            base: await read(file.base),
+            ours: await read(file.ours),
+            theirs: await read(file.theirs),
+          }
+        : { [side]: await read(file[side]) };
+    return { ...answer, contents };
+  }
+
+  // Snapshot all dirty paths before opening files. A later edit invalidates
+  // this attempt at append, even if another reader folds it while we await.
+  async #integrate(
+    state: State,
+    base: BaseTree,
+    incoming: BaseTree,
+    read: Authorization | undefined,
+    seal: Parameters<typeof integrate>[0]['seal']
+  ) {
+    const ours = withOverlay(base, state);
+    const load = async (path: string, hash: string, max: number) => {
+      if (read === undefined) return null;
+      try {
+        return await this.#openFile(
+          read,
+          read.tenant,
+          read.repo,
+          path,
+          hash,
+          max
+        );
+      } catch (error) {
+        if (error instanceof WorkspaceError && error.code === 'too_large')
+          return null;
+        throw error;
+      }
+    };
+    const analyzer =
+      read === undefined || this.#analyzerSource === undefined
+        ? null
+        : await this.#loadAnalyzer(this.#analyzerSource);
+    let remaining = CALL_BYTES;
+    return integrate({
+      from: base.revision,
+      to: incoming.revision,
+      base: base.ids,
+      ours,
+      theirs: incoming.ids,
+      seal,
+      model:
+        analyzer === null
+          ? null
+          : {
+              analyzer,
+              partition: state.meta.tenant,
+              limits: this.#graphLimits,
+              load,
+            },
+      open: async (path, hash) => {
+        const bytes = await load(path, hash, remaining);
+        remaining -= bytes?.length ?? 0;
+        return bytes;
+      },
+    });
+  }
+
   // The owner signals one safe sequence. A concurrent edit consumes that
   // slot, so a failed append may replay a retry but never move a later tip.
   async updateBase(
     authorization: Authorization,
     id: string,
     input: UpdateBaseInput,
-    options: StoringOptions = {}
+    options: StoringOptions = {},
+    read?: Authorization
   ): Promise<UpdateBaseResult> {
-    const { expect, retry } = parseUpdateBase(input);
+    const { expect, retry, resolve } = parseUpdateBase(input);
+    const request =
+      resolve === undefined ? undefined : prepareResolution(resolve);
     const at = await this.#enter(authorization, 'edit');
+    if (read !== undefined) {
+      await this.#enter(read, 'read');
+      if (
+        !read.whole ||
+        read.credential !== authorization.credential ||
+        read.repo !== at.repo ||
+        read.tenant !== at.tenant
+      )
+        denied();
+    }
     const mark = {
       id: retry,
-      digest: digest('thaddeus.workspace.update-base.v1', String(expect.seq)),
+      digest: digest(
+        'thaddeus.workspace.update-base.v1',
+        request === undefined
+          ? String(expect.seq)
+          : JSON.stringify([
+              expect.seq,
+              request.entry,
+              request.edits.map((e) => [
+                e.path,
+                e.expect === undefined ? 'any' : e.expect,
+                e.result,
+              ]),
+            ])
+      ),
     };
     return this.#locked(stateKey(at, id), async () => {
       const state = await this.#open(at, id);
@@ -3294,18 +3471,91 @@ export class Workspaces {
             'invalid_record',
             'the view no longer follows the workspace base'
           );
+        const compare = from.head !== to.head && state.overlay.size > 0;
+        if (!this.#integrationWrites && (compare || request !== undefined))
+          throw new WorkspaceError(
+            'wrong_state',
+            'base integration is disabled during the journal upgrade'
+          );
         const incoming = await this.#base(head);
         await options.storing?.();
-        await this.#authority.recheck(authorization);
         if (state.seq !== expect.seq) continue;
-        const { baseUpdate, unchanged } = compareBase(state, to, incoming);
+        const seal = (path: string, hash: string, bytes: Uint8Array) =>
+          this.#seal(authorization, at.tenant, at.repo, path, hash, bytes);
+        let integration: Integration | undefined;
+        if (request !== undefined) {
+          if (read === undefined)
+            throw new WorkspaceError(
+              'scope_denied',
+              'integration needs read access to the whole repository'
+            );
+          if (
+            state.head !== request.entry ||
+            state.baseUpdate?.state !== 'paused' ||
+            state.boundary !== state.seq
+          )
+            throw stale();
+          const pause = await this.#journalRecord(state, state.seq);
+          if (pause.id !== request.entry || pause.integration === undefined)
+            throw stale();
+          if (pause.baseUpdate?.to.head !== to.head)
+            throw new WorkspaceError(
+              'stale_base',
+              'the shared head changed since inspection'
+            );
+          integration = await resolved(
+            pause.integration,
+            request,
+            withOverlay(incoming, state),
+            seal
+          );
+        } else if (compare) {
+          const base = await this.#base(state.meta, from.revision);
+          if (state.seq !== expect.seq) continue;
+          integration = await this.#integrate(
+            state,
+            base,
+            incoming,
+            read,
+            seal
+          );
+        }
+        await Promise.all([
+          this.#authority.recheck(authorization),
+          read !== undefined && (compare || request !== undefined)
+            ? this.#authority.recheck(read)
+            : undefined,
+        ]);
+        if (state.seq !== expect.seq) continue;
+        const paused = integration?.files.some((f) => f.result === null);
+        const baseUpdate: BaseUpdate = {
+          from,
+          to,
+          state:
+            paused === true
+              ? 'paused'
+              : from.head === to.head
+                ? 'current'
+                : 'advanced',
+        };
+        const unchanged: { path: string; contentId: string | null }[] = [];
+        if (baseUpdate.state === 'advanced') {
+          // A decision can replace even identical local and incoming bytes,
+          // for example when a file must give way to a directory.
+          const decided = new Set(integration?.files.map((f) => f.path));
+          for (const [path, { now }] of state.overlay) {
+            if (!decided.has(path) && now === (incoming.ids.get(path) ?? null))
+              unchanged.push({ path, contentId: now });
+          }
+        }
         const body: Omit<JournalEntry, 'id'> = {
-          v: 1,
+          v: integration === undefined ? 1 : 2,
           workspace: id,
           seq: state.seq + 1,
           previous: state.head,
           kind: 'update-base',
           baseUpdate,
+          ...(integration === undefined ? {} : { integration }),
           changes: [],
           unchanged,
           retry: mark,
@@ -3624,6 +3874,11 @@ export class Workspaces {
         throw journalChanged('checkpoint journal changed');
       entry = record.previous;
       if (record.kind === 'update-base' && record.baseUpdate !== undefined) {
+        if (
+          record.integration !== undefined &&
+          record.baseUpdate.state === 'advanced'
+        )
+          denied();
         if (record.baseUpdate.state === 'advanced') {
           if (files === null || revision(files) !== expectedRevision) denied();
           rewind(files, await this.#entryChanges(state, record));
@@ -4739,10 +4994,11 @@ export class Workspaces {
     const { v, id, ...body } = entry;
     const { batch, baseUpdate } = entry;
     if (
-      v !== 1 ||
+      v !== (entry.integration === undefined ? 1 : 2) ||
       entry.workspace !== state.meta.id ||
       entry.seq !== state.seq + 1 ||
       (entry.kind === 'update-base') !== (baseUpdate !== undefined) ||
+      (entry.integration !== undefined && baseUpdate === undefined) ||
       !(entry.previous === null || typeof entry.previous === 'string') ||
       (entry.previous !== state.head && state.seq === 0) ||
       (batch !== undefined &&
@@ -4808,6 +5064,41 @@ export class Workspaces {
           'invalid_record',
           'base update does not follow the workspace'
         );
+      const files = entry.integration?.files ?? [];
+      if (
+        entry.integration !== undefined &&
+        ((result === 'paused') !== files.some((f) => f.result === null) ||
+          result === 'current' ||
+          (entry.integration.resolves !== undefined &&
+            (entry.integration.resolves !== entry.previous ||
+              state.baseUpdate?.state !== 'paused' ||
+              state.baseUpdate.to.head !== to.head)) ||
+          !changesFit(
+            files.map((f) => ({
+              path: f.path,
+              before: f.ours,
+              after: f.result?.contentId ?? null,
+            }))
+          ) ||
+          files.some((f) => {
+            const tracked = state.overlay.get(f.path);
+            return tracked === undefined
+              ? f.ours !== f.base
+              : tracked.now !== f.ours || tracked.base !== f.base;
+          }))
+      )
+        throw new WorkspaceError(
+          'invalid_record',
+          'integration does not follow the workspace'
+        );
+      if (result === 'advanced') {
+        for (const file of files) {
+          const now = file.result?.contentId ?? null;
+          if (now === file.theirs) state.overlay.delete(file.path);
+          else state.overlay.set(file.path, { base: file.theirs, now });
+        }
+      }
+      state.boundary = entry.seq;
       state.baseUpdate = baseUpdate;
       for (const { path } of entry.unchanged ?? []) state.overlay.delete(path);
       state.sorted = null;
@@ -5202,29 +5493,6 @@ function expectSequence(state: State, expected: number | undefined): void {
       `the workspace is at sequence ${state.seq}, not ${expected}`,
       { seq: state.seq, expected }
     );
-}
-
-// Only dirty paths can collide. If both sides arrived at the same bytes
-// (or both deleted a file), that path is clean on the new base.
-function compareBase(state: State, to: WorkspaceBase, incoming: BaseTree) {
-  const from = state.base;
-  const unchanged: { path: string; contentId: string | null }[] = [];
-  for (const [path, { base, now }] of state.overlay) {
-    const contentId = incoming.ids.get(path) ?? null;
-    if (contentId === base) continue;
-    if (contentId !== now)
-      return {
-        baseUpdate: { state: 'paused', from, to } satisfies BaseUpdate,
-        unchanged: [],
-      };
-    unchanged.push({ path, contentId });
-  }
-  const baseUpdate: BaseUpdate = {
-    state: from.head === to.head ? 'current' : 'advanced',
-    from,
-    to,
-  };
-  return { baseUpdate, unchanged };
 }
 
 function infoOf(state: State): WorkspaceInfo {

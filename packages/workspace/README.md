@@ -81,7 +81,8 @@ const found = await client.query(ws.id, { text: 'timeout' });
 | `query`        | `read`            | Lines that hold a text, a page at a time               |
 | `members`      | `read`            | Who the workspace is shared with                       |
 | `share`        | `edit`            | Replaces who it is shared with, for its owner          |
-| `update-base`  | `edit`            | Signals a safe boundary for one workspace sequence     |
+| `update-base`  | `edit`            | Signals a safe boundary or resolves a paused update    |
+| `conflicts`    | `read`            | Inspects three file versions and recorded decisions    |
 | `checkpoint`   | `edit`            | Names what the workspace holds now                     |
 | `checkpoints`  | `read`            | The checkpoints in order, with their proposals         |
 | `propose`      | `edit`            | Offers a checkpoint for landing on its base's view     |
@@ -350,12 +351,86 @@ previous base in `from` and the observed shared head in `to`.
 - `advanced` adopts the new base. Dirty edits and deletions remain. Paths that
   now match the shared version become clean.
 - `current` means the workspace already used that version.
-- `paused` leaves every file and the base unchanged. At least one dirty path
-  changed differently on the shared view. Decide how to handle the edit before
-  you signal again. The service never merges the two versions.
+- `paused` leaves every file and the base unchanged. The shared view has moved,
+  so proposals on this base cannot land.
+
+The client also signs for `read`. With whole-repository access the service
+merges independent UTF-8 line edits against the shared ancestor. Overlapping
+edits, competing additions, delete versus edit, competing moves and file versus
+directory collisions need a decision. The service recognizes moves by unchanged
+content. Binary and over-budget three-way diffs stay unresolved. Without read
+access a clean update can still advance, but the service cannot merge text or
+inspect code.
+
+When a language analyzer is configured, competing declarations and edits on
+opposite ends of a resolved import can also pause the update. The service checks
+the base and both sides. If the project exceeds the analyzer's limits, the
+service uses file changes alone. A clean merge still needs the project's tests
+and review.
 
 Reopen autosave handles with their existing stores to pick up the new sequence.
 Existing checkpoints keep their ids, journal positions, revisions and bases.
+
+### Upgrading a shared workspace backend
+
+Before a rolling upgrade, set `integrationWrites: false` on new `Workspaces`
+instances. This blocks resolutions and updates of dirty workspaces to another
+head with `wrong_state`. Reads and retries of committed updates still work. Once
+all readers support version 2 journal entries, enable integration writes (the
+default). Only entries with integration results use version 2. After the first
+such write, recovery requires a version 2 reader. Disabling writes does not
+convert existing entries back to version 1.
+
+## Inspect and resolve a pause
+
+The workspace owner needs whole-repository read access to inspect the latest
+update. Add a path to read all three versions. For an earlier decision, pass
+`--seq N` or `{ seq: N }` to the client.
+
+```sh
+thaddeus conflicts "$workspace" --credential agent.json
+thaddeus conflicts "$workspace" src/config.ts --credential agent.json --json
+```
+
+`client.conflicts` returns `null` if there is no integration record. Otherwise,
+`from.revision`, `ours` and `to.revision` name the base, workspace and incoming
+trees. Each file has an id derived from those revisions and its path. A null
+content id means absence. For a selected path, `contents` holds the bytes, up to
+the read budget. The CLI encodes them as `base64` in JSON. If the three files
+together exceed 8 MiB, use `--side base`, `--side ours` or `--side theirs` with
+the same path and sequence. The API takes `{ path, seq, side: 'ours' }`. Only
+the selected key appears in `contents`.
+
+Supply one write or deletion for every file whose `result` is null. A clean
+merge already has a result. The service applies it with the other decisions in
+one journal entry. For example, to keep the workspace copy of the only conflict
+at `src/config.ts`, including a deletion, use the following call.
+
+```ts
+const path = 'src/config.ts';
+const pause = await client.conflicts(ws.id, { path });
+if (pause?.state === 'paused' && pause.contents?.ours !== undefined) {
+  const bytes = pause.contents.ours;
+  const decision = {
+    expect: { seq: pause.seq },
+    retry: crypto.randomUUID(),
+    resolve: {
+      entry: pause.entry,
+      edits: [
+        bytes === null
+          ? { kind: 'delete' as const, path }
+          : { kind: 'write' as const, path, bytes },
+      ],
+    },
+  };
+  await client.updateBase(ws.id, decision);
+}
+```
+
+Keep the decision for retries. If a save or another landing wins, signal a fresh
+boundary and inspect it again. Create a new checkpoint after resolution. The
+journal retains the original authors. The new record names the resolving actor,
+the paused entry in `resolves`, and the outcome for each file.
 
 ## Checkpoints, proposals and landings
 
@@ -457,10 +532,9 @@ A host with its own transport calls `callWorkspace`. Every call carries the
 `digest` its caller signed, which the transport works out again from what it
 received, as `requestDigest` does for an HTTP request. It must cover the call,
 the workspace and the whole input. A call with no digest is refused, because its
-proof would pass for another workspace or other content at the same paths. A
-`patch` carries a second proof, for `read`, inside its input, so it needs a
-second digest, `readDigest`: the digest of the same request with an empty body,
-as the client signs it. A patch without one is refused too.
+proof would pass for another workspace or other content at the same paths. For
+`patch` and for `update-base` with a read proof, pass `readDigest` as well. It
+binds the read proof inside the input to the same request with an empty body.
 
 A host that limits storage passes `storing`, which runs when a `create`,
 `write`, `patch`, `share`, `update-base`, `checkpoint`, `propose`, `approve` or
