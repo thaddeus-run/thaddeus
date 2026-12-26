@@ -232,7 +232,15 @@ export interface PositionCursor {
  */
 export type PageCursor = string | PositionCursor;
 
+/** One reader's tree at a particular journal entry and membership version. */
+export interface Snapshot extends JournalPosition {
+  readonly membersVersion: number;
+  readonly revision: string;
+}
+
 export interface FilesInput extends Covered {
+  /** Omit revision only to discover it on the first listing. */
+  readonly at?: JournalPosition & { membersVersion: number; revision?: string };
   // Only paths that start with this.
   readonly prefix?: string;
   // The `next` of the page before.
@@ -253,7 +261,8 @@ export interface FileRequest {
   readonly length?: number;
 }
 
-export interface ReadInput {
+export interface ReadInput extends Covered {
+  readonly at?: Snapshot;
   readonly files: readonly FileRequest[];
 }
 
@@ -518,6 +527,7 @@ export interface FileEntry {
 }
 
 export interface FilesResult {
+  readonly at?: Snapshot;
   readonly seq: number;
   readonly entries: readonly FileEntry[];
   readonly next: PageCursor | null;
@@ -548,6 +558,7 @@ export interface FileContent {
 }
 
 export interface ReadResult {
+  readonly at?: Snapshot;
   readonly seq: number;
   readonly files: readonly FileContent[];
 }
@@ -913,9 +924,21 @@ function positionCursor(cursor: Record<string, unknown>): PositionCursor {
   };
 }
 
+function snapshot(value: unknown) {
+  const at = object('at', value);
+  return {
+    ...position(at),
+    membersVersion: whole('membersVersion', at.membersVersion),
+    ...(at.revision === undefined
+      ? {}
+      : { revision: contentId('revision', at.revision) }),
+  };
+}
+
 export function parseFiles(value: unknown): FilesInput {
   const input = object('the request', value);
   return {
+    ...(input.at === undefined ? {} : { at: snapshot(input.at) }),
     ...(input.prefix === undefined
       ? {}
       : { prefix: pathText('prefix', input.prefix) }),
@@ -968,7 +991,10 @@ export function parseRead(value: unknown): ReadInput {
     'a read',
     files.map((f) => f.path)
   );
-  return { files };
+  if (input.at === undefined) return { files };
+  const at = snapshot(input.at);
+  if (at.revision === undefined) malformed('a pinned read needs a revision');
+  return { files, ...covered(input), at: { ...at, revision: at.revision } };
 }
 
 export function parseWrite(value: unknown): WriteInput {
@@ -1594,6 +1620,7 @@ function structuredPatch(input: Record<string, unknown>): boolean {
 
 function hasPosition(op: WorkspaceOp, input: Record<string, unknown>): boolean {
   if (op === 'get') return input.after !== undefined;
+  if (op === 'files' || op === 'read') return input.at !== undefined;
   return (
     (op === 'write' ||
       op === 'checkpoint' ||
@@ -1670,7 +1697,8 @@ export function parseInput(op: WorkspaceOp, value: unknown): unknown {
 
 /**
  * The action a caller signs for one call: the scope the call needs over the
- * exact paths a read, write or patch names, and otherwise over the patterns
+ * exact paths a plain read, write or patch names. A pinned read signs the
+ * listing's coverage so both see the same revision. Other calls sign the patterns
  * the input says the caller's credential covers. `input` is the call's
  * parsed input, and `digest` binds the proof to one transport request.
  */
@@ -1686,7 +1714,8 @@ export function actionFor(
     edits?: readonly { path: string }[];
   };
   const named =
-    op === 'read' || (op === 'patch' && !('observed' in given))
+    (op === 'read' && !('at' in given)) ||
+    (op === 'patch' && !('observed' in given))
       ? (given.files ?? []).map((f) => f.path)
       : op === 'write'
         ? (given.edits ?? []).map((e) => e.path)

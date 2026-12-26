@@ -16,6 +16,7 @@ Working tree
   pull [--bootstrap-head]       fetch verified landed changes into this copy
   watch  [symbol]               stream remote semantic changes without pulling files
   branch [<name>]               list branches, or owner-create one here
+  folder pull|checkpoint         sync selected workspace files with a local folder
   workspace <branch> [dir]      open a branch as its own working copy (COW)
   status                        show working-tree changes
   show   [--view B] [path...]   inspect a committed view without touching files
@@ -83,6 +84,12 @@ Hosted server (optional)
 // Per-command detailed help, shown by `thaddeus <cmd> --help` or
 // `thaddeus help <cmd>`. Each entry is a self-contained usage block.
 export const HELP: Record<string, string> = {
+  folder: `thaddeus folder pull <workspace> <dir> [path...] --credential <file> [--revision <id>] [--json]
+thaddeus folder checkpoint <workspace> <dir> <name> --credential <file> [--json]
+  Start in an empty directory. Select exact files, 'src/**' or '**' for all readable files.
+  Pull again to resume, refresh or add paths. --revision requires that readable tree.
+  Checkpoint saves selected local changes only if the workspace has not moved.
+  Keep credentials outside the folder. Run one command at a time.`,
   portable: `thaddeus portable provision <tenant>/<repo> --host DIR --owner DID
   thaddeus portable export <tenant>/<repo> --host DIR --to SERVICE_DID --out FILE
   thaddeus portable import <tenant>/<repo> --host DIR --from SERVICE_DID --in FILE

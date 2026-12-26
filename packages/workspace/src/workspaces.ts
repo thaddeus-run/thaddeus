@@ -143,6 +143,7 @@ import {
   type RepositorySearchPage,
   type SearchCursor,
   type ShareInput,
+  type Snapshot,
   type SyncEntry,
   type SyncInput,
   type SyncResult,
@@ -1063,6 +1064,38 @@ export class Workspaces {
     };
   }
 
+  // Every page and object must come from the same readable tree. A path
+  // grant must never expose the revision hash of the hidden files.
+  #snapshot(
+    state: State,
+    base: BaseTree,
+    authorization: Authorization,
+    access: Access,
+    at: NonNullable<FilesInput['at']>
+  ): Snapshot {
+    const { seq, head: entry, membersVersion } = state;
+    if (
+      at.seq !== seq ||
+      at.entry !== entry ||
+      at.membersVersion !== membersVersion
+    )
+      throw stale();
+    const key = JSON.stringify([
+      authorization.paths,
+      authorization.except,
+      access.member,
+    ]);
+    if (state.revision?.key !== key || state.revision.entry !== entry) {
+      const files = [...this.#walk(state, base, {})].filter((f) =>
+        access.allows(f.path)
+      );
+      state.revision = { key, entry, id: revisionId(files) };
+    }
+    const revision = state.revision.id;
+    if (at.revision !== undefined && at.revision !== revision) throw stale();
+    return { seq, entry, membersVersion, revision };
+  }
+
   /**
    * The files of a workspace in path order, a page at a time: the base's
    * files with the workspace's own changes over them. Paths the caller may
@@ -1083,6 +1116,10 @@ export class Workspaces {
     this.#access(authorization, state);
     const base = await this.#base(state);
     const access = this.#access(authorization, state);
+    const snapshot =
+      request.at === undefined
+        ? undefined
+        : this.#snapshot(state, base, authorization, access, request.at);
     const limit = request.limit ?? PAGE_ENTRIES;
     const entries: FileEntry[] = [];
     let next: PageCursor | null = null;
@@ -1113,7 +1150,9 @@ export class Workspaces {
       if (walk.next().done !== true) next = end;
       break;
     }
-    return { seq: state.seq, entries, next };
+    if (snapshot === undefined) return { seq: state.seq, entries, next };
+    await this.#verifyBoundary(state, authorization, 'resume');
+    return { seq: snapshot.seq, at: snapshot, entries, next };
   }
 
   /**
@@ -1205,6 +1244,10 @@ export class Workspaces {
     this.#access(authorization, state);
     const base = await this.#base(state);
     const access = this.#access(authorization, state);
+    const snapshot =
+      request.at === undefined
+        ? undefined
+        : this.#snapshot(state, base, authorization, access, request.at);
     for (const file of request.files) this.#within(access, file.path, 'read');
     // Every content id is taken here, before the first file is opened, so a
     // write that commits meanwhile cannot make one answer mix two states.
@@ -1261,7 +1304,10 @@ export class Workspaces {
         deferred: false,
       });
     }
-    return { seq, files };
+    if (snapshot === undefined) return { seq, files };
+    await this.#verifyBoundary(state, authorization, 'resume');
+    if (snapshot.membersVersion !== state.membersVersion) throw stale();
+    return { seq, at: snapshot, files };
   }
 
   /**
