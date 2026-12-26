@@ -2,6 +2,9 @@ import type { LandPolicy, LandProposal } from '@thaddeus.run/platform';
 
 import type { AgentRegistry } from './registry';
 
+// Charge each contributing delegate once per successful land, even for a batch.
+export const SPEND_PER_LAND = 1;
+
 // Minimal path glob: `**` matches everything; `prefix/**` matches any path under
 // `prefix/`; otherwise the glob must equal the path exactly.
 function matchGlob(glob: string, path: string): boolean {
@@ -89,9 +92,8 @@ export function delegationPolicy(
           reason: `agent ${agent} is over its hourly rate window`,
         };
       }
-      // Spend is checked retrospectively (no projection) — a change's spend
-      // is not known until the caller `record`s it after a successful land.
-      if (u.spend >= d.maxSpend) {
+      // Signed grants can have fractional caps. A whole land must still fit.
+      if (u.spend + SPEND_PER_LAND > d.maxSpend) {
         return {
           allow: false,
           reason: `agent ${agent} is over its spend budget`,

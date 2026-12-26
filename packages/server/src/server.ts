@@ -2,6 +2,7 @@ import {
   AgentRegistry,
   type Delegation,
   delegationPolicy,
+  SPEND_PER_LAND,
   verifyDelegation,
 } from '@thaddeus.run/agent';
 import { SymbolOpLog } from '@thaddeus.run/graph';
@@ -931,7 +932,7 @@ export function createServer(config: ServerConfig): Server {
   async function recoverLandEffects(
     name: string,
     repo: Repo,
-    reg: AgentRegistry
+    openingRegistry?: AgentRegistry
   ): Promise<void> {
     const backend = metaBackend(name);
     const keys = [...(await backend.list('meta/land-effects/'))].sort();
@@ -975,7 +976,7 @@ export function createServer(config: ServerConfig): Server {
           head: effects.head,
           agent: meter.agent,
           changes: meter.changes,
-          spend: 0,
+          spend: SPEND_PER_LAND,
         });
         let created = false;
         if (backend.putIfAbsent !== undefined) {
@@ -984,8 +985,13 @@ export function createServer(config: ServerConfig): Server {
           await backend.put(meterKey, meterBytes);
           created = true;
         }
-        if (created && reg.delegationFor(meter.agent) !== undefined) {
-          reg.record(meter.agent, meter.changes, 0);
+        // On open, the registry has replayed every delta already in storage.
+        // During live retries it already charged the land at commit.
+        if (
+          created &&
+          openingRegistry?.delegationFor(meter.agent) !== undefined
+        ) {
+          openingRegistry.record(meter.agent, meter.changes, SPEND_PER_LAND);
         }
       }
       if (effects.contributions.length > 0) {
@@ -3591,7 +3597,6 @@ export function createServer(config: ServerConfig): Server {
     return withRepoLock(name, async () => {
       // Shared head signatures are owner-only even when every incoming operation
       // was validly authored and uploaded by a delegate.
-      const reg = await registryFor(name);
       if (signer !== meta.owner || decoded.owner !== meta.owner) {
         return json(403, {
           error: 'shared landing requires the repo owner',
@@ -3602,8 +3607,10 @@ export function createServer(config: ServerConfig): Server {
       if (repo === undefined) {
         return json(404, { error: `no repo ${name}` });
       }
+      // Reopening can replace the registry while recovering pending charges.
+      const reg = await registryFor(name);
       try {
-        await recoverLandEffects(name, repo, reg);
+        await recoverLandEffects(name, repo);
       } catch (error) {
         return json(500, {
           error: `pending land bookkeeping could not be recovered: ${
@@ -3847,17 +3854,28 @@ export function createServer(config: ServerConfig): Server {
             headRecord: decoded,
           });
         } catch (error) {
-          await effectsBackend.delete(effectsKey).catch(() => {});
-          await releaseAttestationReservations(prepared.reservations);
+          if (meters.length > 0) {
+            // The signed head may have committed before the write failed.
+            // Reopen against durable history to settle the pending charge,
+            // keeping the registry so its hourly window survives the retry.
+            repoCache.delete(name);
+            platform.forget(name);
+          } else {
+            await effectsBackend.delete(effectsKey).catch(() => {});
+            await releaseAttestationReservations(prepared.reservations);
+          }
           throw error;
         }
         if (!result.landed) {
           await effectsBackend.delete(effectsKey).catch(() => {});
           await releaseAttestationReservations(prepared.reservations);
         } else {
-          // Authority is already committed. A secondary write failure must not
-          // turn success into a retryable error; the durable outbox remains.
-          await recoverLandEffects(name, repo, reg).catch(() => {});
+          // Charge the committed head exactly once under the repo lock.
+          // A failed or unacknowledged write leaves the outbox for recovery.
+          for (const meter of meters) {
+            reg.record(meter.agent, meter.changes, SPEND_PER_LAND);
+          }
+          await recoverLandEffects(name, repo).catch(() => {});
           attestationSummary.issued = prepared.contributions.length;
           recordAttestationSummary(attestationSummary);
         }

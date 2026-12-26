@@ -3671,6 +3671,7 @@ async function dispatch(
           options: {
             paths: { type: 'string' },
             'max-changes': { type: 'string' },
+            'max-spend': { type: 'string' },
             'max-changes-per-hour': { type: 'string' },
           },
           allowPositionals: true,
@@ -3678,7 +3679,7 @@ async function dispatch(
         const did = positionals[0];
         if (did === undefined) {
           throw usageError(
-            'usage: thaddeus grant <did> [--paths a,b] [--max-changes N] [--max-changes-per-hour N]'
+            'usage: thaddeus grant <did> [--paths a,b] [--max-changes N] [--max-spend N] [--max-changes-per-hour N]'
           );
         }
         const root = requireRoot(env.cwd);
@@ -3692,7 +3693,7 @@ async function dispatch(
                 .map((p) => p.trim())
                 .filter(Boolean)
             : ['**'];
-        // Guard blank values on both budget flags: Number('') and Number(' ')
+        // Guard blank values on all budget flags: Number('') and Number(' ')
         // are 0, which would silently sign a zero-cap (fully blocking) grant
         // from a script's empty or whitespace-expanded variable.
         const rawMaxChanges = values['max-changes'];
@@ -3704,6 +3705,16 @@ async function dispatch(
           maxChanges < 0
         ) {
           throw usageError(`invalid --max-changes: ${rawMaxChanges}`);
+        }
+        const rawMaxSpend = values['max-spend'];
+        const maxSpend =
+          rawMaxSpend !== undefined ? Number(rawMaxSpend) : 1_000_000;
+        if (
+          rawMaxSpend?.trim() === '' ||
+          !Number.isSafeInteger(maxSpend) ||
+          maxSpend < 0
+        ) {
+          throw usageError(`invalid --max-spend: ${rawMaxSpend}`);
         }
         // P9 rate window: absent = no hourly cap (null); 0 is legal (zero
         // changes per hour).
@@ -3722,7 +3733,7 @@ async function dispatch(
             agent: did,
             paths,
             maxChanges,
-            maxSpend: 1_000_000,
+            maxSpend,
             maxChangesPerHour,
           },
           identity
@@ -3738,7 +3749,7 @@ async function dispatch(
             delegation.maxChangesPerHour == null
               ? ''
               : `, ${delegation.maxChangesPerHour}/h`
-          })`
+          }, land limit ${g.maxSpend})`
         );
         // A delegation conveys WRITE authority only. To actually collaborate the
         // delegate also needs the decryption capability, so re-wrap every object
@@ -3760,6 +3771,7 @@ async function dispatch(
             agent: g.agent,
             paths: [...g.paths],
             maxChanges: g.maxChanges,
+            maxSpend: g.maxSpend,
             maxChangesPerHour: delegation.maxChangesPerHour ?? null,
             shared,
           });
@@ -3872,7 +3884,7 @@ async function dispatch(
           out(
             `${g.agent} → ${g.paths.join(', ')} (max ${g.maxChanges} changes${
               g.maxChangesPerHour == null ? '' : `, ${g.maxChangesPerHour}/h`
-            })`
+            }, land limit ${g.maxSpend})`
           );
         }
         return 0;

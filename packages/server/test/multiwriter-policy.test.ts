@@ -10,10 +10,14 @@ import {
   commitLocal,
   createRepo,
   enc,
+  expectRejects,
   get,
   grantAgent,
+  json,
+  land,
   landBody,
   post,
+  push,
 } from './helpers';
 
 beforeAll(ready);
@@ -23,12 +27,15 @@ interface LandResult {
   reason?: string;
 }
 
-class FailFirstMeterDeltaWrite extends MemoryBackend {
+class FailFirstLandWrite extends MemoryBackend {
   #failed = false;
+  failure: 'meter-write' | 'meter-reply' | 'head-reply' = 'meter-write';
   override async putIfAbsent(key: string, bytes: Uint8Array): Promise<boolean> {
-    if (!this.#failed && key.includes('/meter-land/')) {
+    const target = this.failure === 'head-reply' ? '/head/' : '/meter-land/';
+    if (!this.#failed && key.includes(target)) {
       this.#failed = true;
-      throw new Error('injected meter delta write failure');
+      if (this.failure !== 'meter-write') await super.putIfAbsent(key, bytes);
+      throw new Error(`injected ${this.failure} failure`);
     }
     return super.putIfAbsent(key, bytes);
   }
@@ -132,10 +139,7 @@ describe('multi-writer enforcement and repo policy', () => {
   });
 
   test('durable maxChanges budget survives restart and recovers failed meter-delta writes', async () => {
-    for (const backend of [
-      new MemoryBackend(),
-      new FailFirstMeterDeltaWrite(),
-    ]) {
+    for (const backend of [new MemoryBackend(), new FailFirstLandWrite()]) {
       const owner = Identity.create();
       const agent = Identity.create();
       const srv = createServer({ backend });
@@ -164,6 +168,44 @@ describe('multi-writer enforcement and repo policy', () => {
       );
       expect(over.landed).toBe(false);
       expect(over.reason?.toLowerCase()).toContain('budget');
+    }
+  });
+
+  test('THA-25: maxSpend counts a batch once across retry and restart', async () => {
+    for (const failure of [
+      'meter-write',
+      'meter-reply',
+      'head-reply',
+    ] as const) {
+      const owner = Identity.create();
+      const agent = Identity.create();
+      const backend = new FailFirstLandWrite();
+      const srv = createServer({ backend });
+      await createRepo(srv, 'r', owner);
+      backend.failure = failure;
+      await grantAgent(srv, 'r', agent, owner, { maxSpend: 2 });
+      const upload = async (path: string) => {
+        const { bundle, heads } = await commitLocal(agent, path);
+        expect((await push(srv, 'r', bundle, agent)).status).toBe(200);
+        return heads;
+      };
+      const batch = [...(await upload('a')), ...(await upload('b'))];
+      const submit = (heads: string[]) => json(land(srv, 'r', heads, owner));
+      if (failure === 'head-reply') {
+        await expectRejects(submit(batch));
+      } else {
+        expect(await submit(batch)).toMatchObject({ landed: true });
+      }
+      expect(await submit(batch)).toMatchObject({ code: 'nothing_to_land' });
+      expect(await submit(await upload('c'))).toMatchObject({ landed: true });
+      const last = await upload('d');
+      for (const server of [srv, createServer({ backend })]) {
+        expect(await json(land(server, 'r', last, owner))).toMatchObject({
+          landed: false,
+          code: 'delegation_denied',
+          reason: `agent ${agent.did} is over its spend budget`,
+        });
+      }
     }
   });
 

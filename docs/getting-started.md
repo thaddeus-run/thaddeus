@@ -279,8 +279,15 @@ sharing _keys_, not just permissions — `grant` does both:
 thaddeus grant did:key:z6Mk…               # write access AND the read capability
 ```
 
-Add `--max-changes-per-hour N` to also bound how many ops the agent may land
-within any trailing hour; the lifetime `--max-changes` cap still applies.
+`--max-spend N` limits the number of successful lands that include new
+operations by this delegate in this repo. Each land costs one unit per
+contributing delegate, even for a batch. Uploads, refusals and retries cost
+nothing. The default is 1,000,000 lands. Zero blocks all lands by the delegate.
+Replacing the grant keeps the total. Upgrade the server before relying on this
+cap. Existing meter entries that recorded zero spend stay at zero.
+
+`--max-changes` limits the total number of operations. `--max-changes-per-hour`
+limits operations within any trailing hour. All three limits apply together.
 
 The collaborator can then clone, read, edit and publish; every `push` re-wraps
 its new objects for all members, so the owner can read their work too:

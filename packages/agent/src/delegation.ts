@@ -5,7 +5,7 @@ export interface DelegationFields {
   readonly agent: string; // did:key of the agent being authorized
   readonly paths: readonly string[]; // globs the agent may touch, e.g. ['src/**']
   readonly maxChanges: number; // cap on # of ops the agent may land (total)
-  readonly maxSpend: number; // cap on caller-reported spend (abstract units)
+  readonly maxSpend: number; // lifetime cap on lands with new ops by this agent
   // Per-hour rate window (P9): max ops the agent may land within any trailing
   // hour. `null`/absent = no rate limit. Optional so records signed before the
   // field existed — and their many constructor sites — stay valid.
