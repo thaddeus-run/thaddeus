@@ -32,6 +32,8 @@ History & meaning
   veto   <op> [-m "<reason>"] [--grant id]  veto an operation
   veto withdraw <veto-id>         withdraw a veto
   vetoes <op>                     list the standing vetoes on one op
+  bisect <workspace> --run NAME --credential FILE  investigate exact snapshots
+  revert <workspace> VERSION HEAD --retry ID --credential FILE  stage an inverse
   conflicts <workspace> [path] --credential <file>  inspect a base update
   edit-targets <workspace> <path> --credential <file>  save targets and revision as JSON
   rename <old> <new>             rename a workspace symbol with --at, or a legacy symbol
@@ -399,6 +401,23 @@ thaddeus query references <name> [--json]
 
   List veto IDs, signature validity, and lifecycle for an op resolved by prefix.
   Offline log and vetoes show last-synced review state; pull refreshes history.`,
+
+  bisect: `thaddeus bisect <workspace> --credential FILE --run NAME [--from VERSION]
+    [--at POINT] [--json] [-- COMMAND [ARG...]]
+
+  List signed heads and named checkpoints on a standalone trusted service.
+  Use your own workspace with full read and edit access. With a command, test
+  one point locally in a temporary directory. Only run code you trust.
+  The service records the arguments and output. Keep secrets out of both.
+  Exit 0 means good, 125 skips, and 1-124 mean bad. Repeat to test the next
+  point. A run keeps one result per point. Use a new name to retest.`,
+
+  revert: `thaddeus revert <workspace> VERSION HEAD --credential FILE --retry ID [--json]
+
+  Stage the inverse of an accepted version in your own trusted workspace.
+  Use its full signed head ID from bisect and full read and edit access.
+  A conflicting path refuses the whole edit. Retry with the same ID after
+  a lost reply. Checkpoint, propose and land the result under normal policy.`,
 
   conflicts: `thaddeus conflicts <workspace> [path] --credential <file> [--seq N] [--side base|ours|theirs] [--json]
 

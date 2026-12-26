@@ -232,7 +232,9 @@ function moves(
 
 // A file cannot also contain descendants. Check each path component so
 // that siblings such as "a-b" cannot hide a collision between "a" and "a/b".
-function* collisions(paths: ReadonlySet<string> | Tree) {
+export function* collisions(
+  paths: ReadonlySet<string> | Tree
+): Generator<string> {
   for (const path of paths.keys()) {
     for (let i = path.indexOf('/'); i >= 0; i = path.indexOf('/', i + 1)) {
       const parent = path.slice(0, i);

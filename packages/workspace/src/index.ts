@@ -1,4 +1,11 @@
 export type {
+  BisectPoint,
+  BisectResult,
+  Observation,
+  SnapshotCursor,
+  Trial,
+} from './bisect';
+export type {
   ConflictInspection,
   Integration,
   IntegrationFile,
@@ -105,6 +112,7 @@ export {
   WORKSPACE_OPS,
 } from './protocol';
 export type {
+  BisectInput,
   ChangesInput,
   ChangesResult,
   CheckpointInfo,
@@ -147,6 +155,8 @@ export type {
   ReadResult,
   RepositorySearch,
   RepositorySearchPage,
+  RevertInput,
+  RevertResult,
   SearchCursor,
   SessionInput,
   SessionResult,

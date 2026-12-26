@@ -5,6 +5,7 @@ import {
   type EvidenceRecord,
   type KeyCustody,
   patternCovers,
+  type SealedContent,
   type ServiceHeadRecord,
 } from '@thaddeus.run/authority';
 import {
@@ -16,6 +17,7 @@ import {
   SemanticModel,
 } from '@thaddeus.run/graph';
 import {
+  changedPaths,
   contentKey,
   factsKey,
   fileFacts,
@@ -29,6 +31,7 @@ import {
   type StoredFacts,
   type StoredRevision,
   type TrustedObjectCache,
+  trustedPrefix,
 } from '@thaddeus.run/migrate';
 import {
   address,
@@ -37,6 +40,12 @@ import {
   encodeRecord,
 } from '@thaddeus.run/store';
 
+import {
+  type BisectResult,
+  findings,
+  historyPoints,
+  type Observation,
+} from './bisect';
 import { WorkspaceError } from './errors';
 import {
   type GraphInput,
@@ -64,6 +73,7 @@ import {
   type SymbolQuery,
 } from './indexed';
 import {
+  collisions,
   type ConflictInspection,
   integrate,
   type Integration,
@@ -82,6 +92,7 @@ import {
   QUERY_MATCHES,
 } from './limits';
 import {
+  type BisectInput,
   type ChangesInput,
   type ChangesResult,
   type CheckpointInfo,
@@ -108,6 +119,7 @@ import {
   type MembersResult,
   type OverviewResult,
   type PageCursor,
+  parseBisect,
   parseChanges,
   parseCheckpoint,
   parseCheckpoints,
@@ -124,6 +136,7 @@ import {
   parseRead,
   parseRepositoryQuery,
   parseRepositorySearch,
+  parseRevert,
   parseShare,
   parseSync,
   parseTransaction,
@@ -141,6 +154,8 @@ import {
   type ReadResult,
   type RepositorySearch,
   type RepositorySearchPage,
+  type RevertInput,
+  type RevertResult,
   type SearchCursor,
   type ShareInput,
   type SyncEntry,
@@ -3455,6 +3470,282 @@ export class Workspaces {
     });
   }
 
+  // Even a single test result can disclose other paths. Use a dedicated
+  // workspace owned by the investigator, with both proofs from one session.
+  async #historyWorkspace(
+    edit: Authorization,
+    read: Authorization,
+    id: string
+  ) {
+    const at = await this.#enter(edit, 'edit');
+    await this.#enter(read, 'read');
+    if (
+      edit.tenant !== read.tenant ||
+      edit.repo !== read.repo ||
+      edit.credential !== read.credential ||
+      !edit.whole ||
+      !read.whole
+    )
+      throw new WorkspaceError(
+        'scope_denied',
+        'history recovery requires full read and edit access from the same credential'
+      );
+    const state = await this.#open(at, id);
+    await this.#sync(state, true);
+    if (!this.#access(read, state).owner)
+      throw new WorkspaceError(
+        'not_owner',
+        'use your own workspace for history recovery'
+      );
+    return { at, state };
+  }
+
+  // Follow signed links backwards from the workspace's pinned base. A
+  // version number alone must never select a tree from another history.
+  async #historyHeads(
+    state: State,
+    from: number
+  ): Promise<ServiceHeadRecord[]> {
+    const { tenant, repo } = state.meta;
+    const base = state.base;
+    if (from > base.version)
+      throw new WorkspaceError(
+        'unknown_base',
+        'version is after the workspace base'
+      );
+    if (base.version - from >= PAGE_WORKSPACES)
+      throw new WorkspaceError(
+        'too_large',
+        'choose a range of at most 100 heads'
+      );
+    const heads: ServiceHeadRecord[] = [];
+    let expected: string | null = base.head;
+    for (let n = base.version; n >= from; n--) {
+      const head = await this.#authority.headAt(tenant, repo, base.view, n);
+      if (
+        head === null ||
+        head.id !== expected ||
+        (n === base.version && head.revision !== base.revision)
+      )
+        throw new WorkspaceError(
+          'invalid_record',
+          'broken history at version ' + n
+        );
+      heads.push(head);
+      expected = head.previous;
+    }
+    return heads.reverse();
+  }
+
+  /** Open a historical tree or attach one local observation per run and point. */
+  async bisect(
+    edit: Authorization,
+    read: Authorization,
+    id: string,
+    input: BisectInput,
+    options: StoringOptions = {}
+  ): Promise<BisectResult> {
+    const { run, from = 0, snapshot, trial } = parseBisect(input);
+    const { at, state } = await this.#historyWorkspace(edit, read, id);
+    await this.#syncCheckpoints(state);
+    const checkpoints = state.checkpoints.slice();
+    const heads = await this.#historyHeads(state, from);
+    const graph = historyPoints(heads, checkpoints);
+    if (graph.length > PAGE_WORKSPACES)
+      throw new WorkspaceError(
+        'too_large',
+        'choose a range of at most 100 history points'
+      );
+    const cursor =
+      typeof snapshot === 'string'
+        ? { point: snapshot, index: 0, offset: 0 }
+        : snapshot;
+    const selected = cursor?.point ?? trial?.point;
+    const point = graph.find((p) => p.id === selected);
+    if (selected !== undefined && point === undefined)
+      throw new WorkspaceError(
+        'unknown_checkpoint',
+        'no such point in this history'
+      );
+
+    const prefix = trustedPrefix(at.tenant, at.repo) + 'bisect/';
+    // Seal commands and output too. Binding the ciphertext to the workspace,
+    // run and point prevents a result being copied to a different checkpoint.
+    const points = await pooled(graph, FILE_POOL, async (p) => {
+      const key =
+        prefix +
+        digest('thaddeus.bisect.trial.v1', JSON.stringify([id, run, p.id]));
+      let sealed = await this.#read<SealedContent>(key);
+      if (trial?.point === p.id && sealed === undefined) {
+        await options.storing?.();
+        const observation: Observation = {
+          ...trial,
+          actor: actorOf(edit),
+          at: this.#now(),
+        };
+        const value = await this.#custody.seal(
+          edit,
+          key,
+          encodeRecord(observation),
+          this.#backend
+        );
+        await this.#authority.recheck(read);
+        if (await this.#create(key, value)) return { ...p, trial: observation };
+        sealed = await this.#read<SealedContent>(key);
+        if (sealed === undefined)
+          throw new WorkspaceError('invalid_record', 'missing trial');
+      }
+      if (sealed === undefined) return p;
+      const saved = decodeRecord(
+        await this.#custody.open(read, key, sealed, this.#backend)
+      ) as Observation;
+      if (
+        trial?.point === p.id &&
+        (saved.command !== trial.command ||
+          saved.outcome !== trial.outcome ||
+          saved.result !== trial.result)
+      )
+        throw new WorkspaceError(
+          'retry_reused',
+          'this run already recorded another result for that point'
+        );
+      return { ...p, trial: saved };
+    });
+
+    const files = [];
+    let nextFile = null;
+    if (cursor !== undefined && point !== undefined) {
+      const checkpoint = checkpoints.find((cp) => cp.id === point.id);
+      const base = await this.#base(
+        state.meta,
+        checkpoint?.base.revision ?? point.revision
+      );
+      const entries = contentOf(base, checkpoint?.changes ?? []);
+      if (revisionId(entries) !== point.revision)
+        throw new WorkspaceError(
+          'invalid_record',
+          'snapshot differs from its checkpoint'
+        );
+      let { index, offset } = cursor;
+      if (index > entries.length || (index === entries.length && offset !== 0))
+        throw new WorkspaceError('malformed', 'invalid snapshot position');
+      let left = CALL_BYTES;
+      while (index < entries.length && files.length < CALL_FILES && left > 0) {
+        const { path, contentId } = entries[index];
+        const whole = await this.#openFile(
+          read,
+          at.tenant,
+          at.repo,
+          path,
+          contentId
+        );
+        if (offset > whole.length)
+          throw new WorkspaceError('malformed', 'invalid snapshot offset');
+        const bytes = whole.slice(offset, offset + left);
+        files.push({ path, contentId, offset, bytes });
+        left -= bytes.length;
+        offset += bytes.length;
+        if (offset === whole.length) {
+          index++;
+          offset = 0;
+        }
+      }
+      if (index < entries.length) nextFile = { point: point.id, index, offset };
+    }
+    await this.#verifyBoundary(state, edit, 'resume', read);
+    return {
+      run,
+      points,
+      ...findings(points),
+      ...(snapshot === undefined ? {} : { files, nextFile }),
+    };
+  }
+
+  // Apply the exact inverse of the accepted delta. The journal's normal
+  // compare-and-swap checks all postimages together, including absent files.
+  async revert(
+    edit: Authorization,
+    read: Authorization,
+    id: string,
+    input: RevertInput,
+    options: StoringOptions = {}
+  ): Promise<RevertResult> {
+    const { version, head, retry } = parseRevert(input);
+    const { at, state } = await this.#historyWorkspace(edit, read, id);
+    const [parent, target] = await this.#historyHeads(state, version - 1);
+    if (target?.id !== head)
+      throw new WorkspaceError(
+        'unknown_base',
+        'the requested head is not at this version'
+      );
+    const before = await this.#base(parent);
+    const after = await this.#base(target);
+    const paths = changedPaths(contentOf(before, []), contentOf(after, []));
+    if (paths.length === 0)
+      throw new WorkspaceError('no_changes', 'this head changed no files');
+    if (paths.length > CALL_FILES)
+      throw new WorkspaceError('too_large', 'inverse exceeds the file limit');
+    const result = await this.#commit(
+      edit,
+      at,
+      id,
+      'write',
+      { id: retry, digest: digest('thaddeus.workspace.revert.v1', head) },
+      undefined,
+      undefined,
+      paths.map((path) => ({ path, expect: after.ids.get(path) ?? null })),
+      async (current, base) => {
+        // A local edit can put back the target's bytes and mask a later
+        // accepted change. Check the shared tree as well as the workspace.
+        const latest = await this.#viewHead(
+          at.tenant,
+          at.repo,
+          current.base.view
+        );
+        if (latest.id !== current.base.head)
+          throw new WorkspaceError(
+            'stale_base',
+            'update the workspace before reverting'
+          );
+        const inverse = new Map<string, string | null>();
+        for (const path of paths) {
+          if (base.ids.get(path) !== after.ids.get(path))
+            throw new WorkspaceError(
+              'stale_write',
+              'accepted content changed at ' + path
+            );
+          inverse.set(path, before.ids.get(path) ?? null);
+        }
+        for (const candidate of [
+          new Map(base.ids),
+          withOverlay(base, current),
+        ]) {
+          for (const [path, restored] of inverse) {
+            if (restored === null) candidate.delete(path);
+            else candidate.set(path, restored);
+          }
+          if (collisions(candidate).next().done !== true)
+            throw new WorkspaceError(
+              'stale_write',
+              'inverse would collide with a file or directory'
+            );
+        }
+        return inverse;
+      },
+      options.storing,
+      read,
+      head
+    );
+    const entry = await this.#journalRecord(state, result.seq);
+    if (entry.id !== result.entry || entry.reverts !== head)
+      throw new WorkspaceError(
+        'invalid_record',
+        'the journal does not hold this inverse'
+      );
+    await this.#authority.recheck(read);
+    return { ...result, reverts: head, actor: entry.actor };
+  }
+
   // A full read is required even for one path. The file set and its
   // semantic interactions can disclose other paths in either revision.
   async conflicts(
@@ -4201,21 +4492,39 @@ export class Workspaces {
       );
     }
     await this.#checkJournal(authorization, state, checkpoint);
-    const answer = (record: ServiceHeadRecord): LandResult => ({
-      view: record.view,
-      version: record.version,
-      head: record.id,
-      revision: record.revision,
-      previous: record.previous,
-      attempt: proposal.id,
-      checkpoint: { seq: checkpoint.seq, name: checkpoint.name },
-    });
+    const answer = (record: ServiceHeadRecord): LandResult => {
+      // The authority may return a prior landing on retry. It cannot add
+      // signatures to that immutable record.
+      for (const claim of request.actorClaims ?? []) {
+        if (
+          !record.actorClaims.some(
+            (c) => c.did === claim.did && c.signature === claim.signature
+          )
+        )
+          throw new AuthorityError(
+            'attempt_reused',
+            'this proposal already landed without that signature'
+          );
+      }
+      return {
+        view: record.view,
+        version: record.version,
+        head: record.id,
+        revision: record.revision,
+        previous: record.previous,
+        attempt: proposal.id,
+        checkpoint: { seq: checkpoint.seq, name: checkpoint.name },
+      };
+    };
     const landing = {
       view: proposal.view,
       attempt: proposal.id,
       base: proposal.base,
       revision: proposal.revision,
       changedPaths: proposal.paths,
+      ...(request.actorClaims === undefined
+        ? {}
+        : { actorClaims: request.actorClaims }),
       ...(request.evidence === undefined ? {} : { evidence: request.evidence }),
     };
     // A landing that already happened stores nothing new. Sent again by the
@@ -4326,7 +4635,8 @@ export class Workspaces {
     // A host's check before the transaction stores anything new (see
     // StoringOptions).
     storing?: () => void | Promise<void>,
-    reader?: Authorization
+    reader?: Authorization,
+    reverts?: string
   ): Promise<WriteResult> {
     const { tenant, repo } = at;
     return this.#locked(stateKey(at, id), async () => {
@@ -4356,7 +4666,7 @@ export class Workspaces {
             earlier,
             retry,
             expects.map((e) => e.path),
-            reader !== undefined
+            reader !== undefined && reverts === undefined
               ? { edit: authorization, read: reader }
               : undefined
           );
@@ -4444,6 +4754,7 @@ export class Workspaces {
           previous: state.head,
           kind,
           ...(plan !== null ? { transaction: plan.transaction } : {}),
+          ...(reverts === undefined ? {} : { reverts }),
           changes,
           ...(unchanged.length === 0 ? {} : { unchanged }),
           retry,

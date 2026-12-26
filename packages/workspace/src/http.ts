@@ -228,7 +228,10 @@ export function createWorkspaceHandler(
         token,
         proof: decodeProof(proof),
         digest,
-        ...(op === 'patch' || op === 'update-base'
+        ...(op === 'patch' ||
+        op === 'update-base' ||
+        op === 'bisect' ||
+        op === 'revert'
           ? {
               readDigest: await requestDigest(
                 request.method,
