@@ -1,5 +1,7 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -44,9 +46,9 @@ function freePort(): number {
   return port as number;
 }
 
-async function serve(data: string, port: number) {
+async function serve(data: string, port: number, ...args: string[]) {
   const server = Bun.spawn({
-    cmd: [binary, 'serve', '--data', data, '--port', String(port)],
+    cmd: [binary, 'serve', '--data', data, '--port', String(port), ...args],
     stdout: 'pipe',
     stderr: 'pipe',
   });
@@ -335,3 +337,87 @@ test('the CLI user path, two killed migration processes and a second identity', 
   );
   await keyless.stop();
 }, 180_000);
+
+test('THA-32: Git branch tips survive a round trip and a native push extends the merge', async () => {
+  const home = join(root, 'git-home');
+  const source = join(root, 'source');
+  const dest = join(root, 'out.git');
+  const copy = join(root, 'copy');
+  mkdirSync(home);
+  mkdirSync(source);
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync('git', args, {
+      cwd,
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        GIT_AUTHOR_NAME: 'Ada',
+        GIT_AUTHOR_EMAIL: 'ada@example.org',
+        GIT_COMMITTER_NAME: 'Lin',
+        GIT_COMMITTER_EMAIL: 'lin@example.org',
+      },
+      encoding: 'utf8',
+    });
+  const src = (...args: string[]) => git(source, ...args);
+  src('init', '-q', '-b', 'main');
+  writeFileSync(join(source, 'old'), 'old');
+  src('add', '.');
+  src('commit', '-qm', 'start');
+  const topic = 'topic/files\u00a0';
+  src('checkout', '-qb', topic);
+  mkdirSync(join(source, 'new'));
+  writeFileSync(join(source, 'new/two words'), new Uint8Array([0, 255]), {
+    mode: 0o755,
+  });
+  src('add', 'new/two words');
+  src('commit', '-qm', 'binary', '--author=Bea <bea@example.org>');
+  src('checkout', '-q', 'main');
+  src('rm', 'old');
+  src('commit', '-qm', 'delete');
+  src('merge', '--no-ff', topic, '-m', 'join');
+  src('commit', '--allow-empty', '-qm', 'empty');
+  const refs = src('show-ref', '--heads');
+  const server = await serve(
+    join(root, 'git-server'),
+    freePort(),
+    '--max-objects',
+    '3'
+  );
+  const thad = (...args: string[]) => cli(home, root, ...args);
+  ok(thad('identity', 'init'));
+  ok(thad('use', server.url));
+  ok(thad('create', 'acme/git'));
+  const load = () => thad('git', 'import', 'acme/git', source, '--json');
+  // Two imported objects and one native edit fit exactly. Retrying with
+  // fresh ciphertext after a refused landing would exceed the quota.
+  ok(thad('clone', 'acme/git', 'policy'));
+  const policy = (...args: string[]) =>
+    cli(home, join(root, 'policy'), 'policy', ...args);
+  ok(policy('set', '--require-checks', 'ci'));
+  expect(JSON.parse(load().out).error.code).toBe('policy_denied');
+  ok(policy('clear'));
+  expect(JSON.parse(ok(load()))).toMatchObject({ commits: 5, branches: 2 });
+  ok(load());
+  rmSync(source, { recursive: true });
+  ok(thad('clone', 'acme/git', copy));
+  expect(readFileSync(join(copy, 'new/two words'))).toEqual(
+    Buffer.from([0, 255])
+  );
+  expect(existsSync(join(copy, 'old'))).toBe(false);
+  ok(thad('git', 'export', 'acme/git', dest));
+  expect(git(dest, 'show-ref', '--heads')).toBe(refs);
+  git(dest, 'fsck', '--strict');
+  rmSync(join(copy, 'new'), { recursive: true });
+  writeFileSync(join(copy, 'new'), 'native');
+  ok(cli(home, copy, 'push', '-m', 'continue'));
+  expect(thad('git', 'export', 'acme/git', dest).code).toBe(1);
+  expect(git(dest, 'show-ref', '--heads')).toBe(refs);
+  const next = join(root, 'next.git');
+  ok(thad('git', 'export', 'acme/git', next));
+  expect(git(next, 'show', 'main:new')).toBe('native');
+  expect(git(next, 'rev-parse', 'main^^')).toBe(git(dest, 'rev-parse', 'main'));
+  expect(git(next, 'log', '-1', '--format=%an %s')).toBe(
+    `${ok(thad('whoami')).trim()} continue\n`
+  );
+  await server.stop();
+}, 30_000);

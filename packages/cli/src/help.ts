@@ -24,6 +24,7 @@ Working tree
   land   [<branch>] [--dry-run] owner-land commits or a branch under policy
 
 History & meaning
+  git import|export <repo> DIR    move branch history between Git and Thaddeus
   log    [--path P] [--since D] [--until D]  local history with the why per change
   next   <tag>                    show the first changes after a release
   query  <kind> ...               query why, history, callers, and references
@@ -85,6 +86,15 @@ Hosted server (optional)
 // Per-command detailed help, shown by `thaddeus <cmd> --help` or
 // `thaddeus help <cmd>`. Each entry is a self-contained usage block.
 export const HELP: Record<string, string> = {
+  git: `thaddeus git import <repo> <git-dir> [--server URL] [--json]
+  thaddeus git export <repo> <new-dir> [--server URL] [--json]
+
+  Run as the owner. Use 'thaddeus create <repo>' first. Import reads local
+  branches of a complete SHA-1 repository. Commit metadata, including email
+  and messages, is visible to the server. File bytes stay encrypted.
+  Retry with the same branches after interruption. Export writes a new bare
+  Git repository from published history. See docs/git.md for limits.`,
+
   portable: `thaddeus portable provision <tenant>/<repo> --host DIR --owner DID
   thaddeus portable export <tenant>/<repo> --host DIR --to SERVICE_DID --out FILE
   thaddeus portable import <tenant>/<repo> --host DIR --from SERVICE_DID --in FILE
