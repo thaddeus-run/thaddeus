@@ -48,6 +48,7 @@ import {
   requestDigest,
   type SessionResult,
   TOKEN_HEADER,
+  type UpdateBaseResult,
   type WorkspaceOp,
   type WorkspaceStatus,
   type WriteInput,
@@ -513,6 +514,14 @@ export class WorkspaceClient {
       },
       true
     );
+  }
+
+  /** Signal that all editors and tests have stopped at this sequence. */
+  updateBase(
+    workspace: string,
+    options: { readonly expect: ExpectSeq; readonly retry: string }
+  ): Promise<UpdateBaseResult> {
+    return this.#call('update-base', workspace, { ...options }, true);
   }
 
   /** The workspace's checkpoints in order, each with its proposal. */

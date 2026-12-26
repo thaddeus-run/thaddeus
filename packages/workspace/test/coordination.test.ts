@@ -19,6 +19,7 @@ import {
   id,
   interceptBackend,
   migrated,
+  put,
   refused,
   type Service,
   service,
@@ -63,6 +64,56 @@ const thrown = (run: Promise<unknown>): Promise<Error> =>
   );
 
 describe('multi-process coordination over a shared backend', () => {
+  test('THA-11: a shared edit on another node invalidates the owner’s boundary', async () => {
+    const {
+      services: [one, two],
+      alice,
+      bob,
+    } = await fleet(2);
+    const owner = await holder(one, alice);
+    const member = await holder(two, bob);
+    const edit = await owner.can('edit');
+    const w = one.workspaces;
+    const ws = await w.create(edit, { retry: 'open', base: { version: 1 } });
+    await w.share(edit, ws.id, {
+      expectedVersion: 0,
+      members: [{ did: bob.did, scopes: ['edit'], paths: ['**'] }],
+    });
+    const signal = { expect: { seq: 0 }, retry: 'boundary' };
+    const other = await member.can('edit');
+    await refused(two.workspaces.updateBase(other, ws.id, signal), 'not_owner');
+    await refused(
+      w.updateBase(await owner.can('edit', ['src/**']), ws.id, signal),
+      'scope_denied'
+    );
+    await refused(
+      w.updateBase(edit, ws.id, signal, {
+        storing: async () => {
+          await two.workspaces.write(other, ws.id, {
+            retry: 'winning-edit',
+            expect: { seq: 0 },
+            edits: [put('draft', 'pending')],
+          });
+        },
+      }),
+      'stale_write'
+    );
+    const read = await owner.can('read');
+    expect(await w.get(read, ws.id)).toMatchObject({
+      seq: 1,
+      base: ws.base,
+      changed: 1,
+    });
+    const request = { retry: 'fresh', expect: { seq: 1 } };
+    const result = await w.updateBase(edit, ws.id, request);
+    expect(result).toMatchObject({ state: 'advanced', to: { version: 3 } });
+    await refused(
+      w.updateBase(edit, ws.id, { ...request, expect: { seq: 2 } }),
+      'retry_reused'
+    );
+    expect((await w.list(read)).workspaces[0].base).toEqual(result.to);
+  });
+
   test('visibility, conflicting writes, member removal and membership CAS hold over FileBackend', async () => {
     const { dir, cleanup } = tempDir();
     try {

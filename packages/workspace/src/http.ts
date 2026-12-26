@@ -15,8 +15,8 @@ import {
 import { CALL_BYTES } from './limits';
 import {
   actionFor,
+  CORE_OPS,
   decodeProof,
-  OPS,
   parseRepositoryQuery,
   PROOF_HEADER,
   requestDigest,
@@ -140,7 +140,7 @@ function segment(text: string | undefined): string | undefined {
 }
 
 const isOp = (name: string | undefined): name is WorkspaceOp =>
-  (OPS as readonly string[]).includes(name ?? '');
+  (CORE_OPS as readonly string[]).includes(name ?? '');
 
 /**
  * The workspace API as a `fetch` handler, for a host that serves the

@@ -13,7 +13,7 @@ export type WorkspaceErrorCode =
   | 'wrong_state'
   // A path lies outside what the caller's membership or credential reaches.
   | 'scope_denied'
-  // Only the workspace's owner changes who it is shared with.
+  // Only the workspace's owner changes its membership or updates its base.
   | 'not_owner'
   // A write named content or a sequence the workspace no longer holds.
   | 'stale_write'

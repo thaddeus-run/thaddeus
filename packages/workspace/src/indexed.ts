@@ -272,12 +272,12 @@ function insert(rows: HistoryRow[], row: HistoryRow): void {
   else rows.splice(lowerBound(rows, row.at + 1), 0, row);
 }
 
-/** One linear service-head chain through the pinned base, then the workspace journal. */
+/** A journal entry inherits its pinned shared history. A shared head never inherits private edits. */
 export class HistoryIndex {
   readonly #times: HistoryRow[] = [];
   readonly #paths = new Map<string, HistoryRow[]>();
   readonly #authors = new Map<string, HistoryRow[]>();
-  readonly #positions = new Map<string, number>();
+  readonly #positions = new Map<string, { version: number; seq: number }>();
   readonly #revisions = new Map<string, string>();
   heads = 0;
   head: string | null = null;
@@ -303,7 +303,13 @@ export class HistoryIndex {
       insert(bucket(this.#authors, author), row);
       insert(bucket(this.#paths, path), row);
     }
-    if (visible) this.#positions.set(id, this.heads + this.seq);
+    if (visible)
+      this.#positions.set(
+        id,
+        shared
+          ? { version: record.version, seq: 0 }
+          : { version: this.heads - 1, seq: record.seq }
+      );
     if (shared) {
       if (visible) this.#revisions.set(id, record.revision);
       this.heads++;
@@ -327,11 +333,16 @@ export class HistoryIndex {
       const from = this.#positions.get(query.ancestor);
       const to =
         query.descendant === undefined
-          ? this.heads + this.seq
+          ? { version: this.heads - 1, seq: this.seq }
           : this.#positions.get(query.descendant);
       return {
         kind: query.kind,
-        rows: [from !== undefined && to !== undefined && from <= to],
+        rows: [
+          from !== undefined &&
+            to !== undefined &&
+            from.version <= to.version &&
+            from.seq <= to.seq,
+        ],
         truncated: false,
       };
     }

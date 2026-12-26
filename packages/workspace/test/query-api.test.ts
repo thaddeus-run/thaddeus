@@ -79,6 +79,65 @@ async function fixture(pageInspect?: number) {
   };
 }
 
+test('THA-11: history, symbols and checkpoint comparisons follow an explicit base change', async () => {
+  const { full, restart, reader, shared } = await fixture(2);
+  const { id: w } = await full.create({ base: { version: 1 } });
+  const saved = await full.write(w, [
+    put(app, 'export const local = 1'),
+    del('src/z.ts'),
+  ]);
+  const before = await full.checkpoint(w, 'before');
+  await full.share(w, [{ ...shared, paths: [app] }], 0);
+  const cursor = (await reader.files(w)).next;
+  if (cursor === null || typeof cursor === 'string')
+    throw new Error('expected a hidden position');
+  const symbols = { kind: 'symbols', name: 'local' } as const;
+  const found = await full.indexed(w, symbols);
+  const old = await full.indexed(w, history);
+  const boundary = { expect: { seq: saved.seq }, retry: 'safe' };
+  const update = await full.updateBase(w, boundary);
+  const after = await full.checkpoint(w, 'after');
+  expect(after.base.version).toBe(2);
+  expect(after.changes.map((c) => c.path)).toEqual([app]);
+  expect((await full.indexed(w, symbols)).answer).toEqual(found.answer);
+  const changes = await full.indexed(w, { kind: 'changed-paths' });
+  expect(changes.answer.rows).toEqual(after.changes);
+  await refused(
+    full.indexed(w, history, { version: old.version }),
+    'stale_result'
+  );
+  const diff = { kind: 'semantic-diff', from: 'before', to: 'after' } as const;
+  const compared = await full.indexed(w, diff);
+  expect(compared.answer.rows).toContainEqual(
+    expect.objectContaining({ kind: 'file', path: api })
+  );
+  const heads = await full.indexed(w, history);
+  expect(heads.answer.rows).toContainEqual(
+    expect.objectContaining({ id: update.to.head })
+  );
+  const precedes = async (ancestor: string, descendant: string) =>
+    (await full.indexed(w, { kind: 'ancestor', ancestor, descendant })).answer
+      .rows[0];
+  expect(await precedes(saved.entry, update.to.head)).toBe(false);
+  expect(await precedes(update.to.head, saved.entry)).toBe(false);
+  expect(await precedes(saved.entry, update.entry)).toBe(true);
+  expect(await precedes(update.to.head, update.entry)).toBe(true);
+  await refused(reader.files(w, { after: cursor }), 'stale_result');
+  const next = (await reader.files(w)).next;
+  expect(next).toEqual({ position: 1, version: 2 });
+  expect(
+    (await reader.files(w, { after: next! })).entries.map((file) => file.path)
+  ).toEqual([app]);
+  await restart();
+  expect((await full.indexed(w, diff)).answer).toEqual(compared.answer);
+  expect((await full.indexed(w, history)).answer).toEqual(heads.answer);
+  expect((await full.indexed(w, symbols)).answer).toEqual(found.answer);
+  expect((await full.checkpoints(w)).checkpoints.map((c) => c.id)).toEqual([
+    before.id,
+    after.id,
+  ]);
+});
+
 test('repository searches page the published revision, separate from workspace edits and other read grants', async () => {
   const { s, owner, key, token } = await fixture();
   const full = await authorize(s, owner, 'read', { kind: 'human' });

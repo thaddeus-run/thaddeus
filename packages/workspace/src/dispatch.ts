@@ -12,13 +12,13 @@ import {
   type ChangesInput,
   type CheckpointInput,
   type CheckpointsInput,
+  CORE_OPS,
   type CreateInput,
   type FilesInput,
   type GetInput,
   type LandInput,
   type ListInput,
   type MembersInput,
-  OPS,
   parseInput,
   type PatchInput,
   type ProposeInput,
@@ -29,6 +29,7 @@ import {
   type SessionResult,
   type ShareInput,
   STORING_OPS,
+  type UpdateBaseInput,
   WORKSPACE_OPS,
   type WorkspaceOp,
   type WriteInput,
@@ -97,7 +98,7 @@ export async function callWorkspace(
 ): Promise<unknown> {
   const { authority, workspaces } = service;
   const { op } = call;
-  if (!(OPS as readonly string[]).includes(op)) {
+  if (!(CORE_OPS as readonly string[]).includes(op)) {
     throw new WorkspaceError('malformed', 'no such workspace call');
   }
   const input = parseInput(op, call.input);
@@ -188,6 +189,13 @@ export async function callWorkspace(
       return workspaces.members(authorization, id, input as MembersInput);
     case 'share':
       return workspaces.share(authorization, id, input as ShareInput, options);
+    case 'update-base':
+      return workspaces.updateBase(
+        authorization,
+        id,
+        input as UpdateBaseInput,
+        options
+      );
     case 'checkpoint':
       return workspaces.checkpoint(
         authorization,

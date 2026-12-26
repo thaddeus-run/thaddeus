@@ -115,6 +115,7 @@ import {
   parseRepositorySearch,
   parseShare,
   parseTransaction,
+  parseUpdateBase,
   parseWrite,
   type PatchInput,
   type ProposalInfo,
@@ -130,6 +131,8 @@ import {
   type RepositorySearchPage,
   type SearchCursor,
   type ShareInput,
+  type UpdateBaseInput,
+  type UpdateBaseResult,
   type WorkspaceAccess,
   type WorkspaceInfo,
   type WorkspaceStatus,
@@ -137,6 +140,7 @@ import {
   type WriteResult,
 } from './protocol';
 import {
+  type BaseUpdate,
   type BatchSequence,
   byCodeUnit,
   checkpointId,
@@ -157,6 +161,7 @@ import {
   type ProposalRecord,
   WORKSPACE_ID,
   type WorkspaceActor,
+  type WorkspaceBase,
   workspaceId,
   type WorkspaceMember,
   type WorkspaceMeta,
@@ -299,9 +304,8 @@ interface GraphSlot {
   // What the last call that did any work did, so a call that finds the
   // graph current still says how it got there.
   last: GraphUpdate | null;
-  // Why the model is not built or could not go on. A base over the bounds
-  // stays so: the base of a workspace never changes. An analyzer failure is
-  // tried again by the next call.
+  // Replay always starts on the opening revision. If it exceeds the model
+  // limits we cannot start. An analyzer failure is retried on the next call.
   stopped: {
     readonly state: Extract<GraphState, 'unavailable' | 'failed'>;
     readonly reason: string;
@@ -376,6 +380,9 @@ interface Tracked {
 // from the backend: the meta record, the membership log and the journal.
 interface State {
   readonly meta: WorkspaceMeta;
+  // Replay starts at meta.base. Live reads use the last accepted boundary.
+  readonly base: WorkspaceBase;
+  baseUpdate?: BaseUpdate;
   revision?: { key: string; entry: string | null; id: string };
   membersVersion: number;
   members: readonly WorkspaceMember[];
@@ -405,6 +412,7 @@ interface State {
 
 // A base revision as reads use it: every path in order, and its content id.
 interface BaseTree {
+  readonly revision: string;
   readonly paths: readonly string[];
   readonly ids: ReadonlyMap<string, string>;
 }
@@ -443,6 +451,40 @@ function* comparisonPaths(
   while (i < before.length) yield before[i++];
 }
 
+// Compare two snapshots. With a common base only the overlay paths can differ.
+function treeChanges(
+  a: BaseTree,
+  b: BaseTree,
+  editsA: readonly PathChange[] = [],
+  editsB: readonly PathChange[] = []
+): PathChange[] {
+  const left = new Map(editsA.map((c) => [c.path, c]));
+  const right = new Map(editsB.map((c) => [c.path, c]));
+  const own = comparisonPaths([...left.keys()], right.keys());
+  const paths =
+    a.revision === b.revision
+      ? own
+      : comparisonPaths(a.paths, comparisonPaths(b.paths, own));
+  const changes: PathChange[] = [];
+  for (const path of paths) {
+    const first = left.get(path);
+    const last = right.get(path);
+    const before =
+      first === undefined ? (a.ids.get(path) ?? null) : first.after;
+    const after = last === undefined ? (b.ids.get(path) ?? null) : last.after;
+    if (before !== after) changes.push({ path, before, after });
+  }
+  return changes;
+}
+
+// A position in the original base has no version. Later bases may have
+// different paths at the same position, so tag their cursors.
+function cursorVersion(state?: State): number | undefined {
+  return state === undefined || state.base.version === state.meta.base.version
+    ? undefined
+    : state.base.version;
+}
+
 // Where the page after one that ended at a path starts, without naming a
 // path the caller may not read: the path when the caller reads it, and its
 // number in the base when not. Null for a hidden path the base does not
@@ -451,10 +493,15 @@ function* comparisonPaths(
 function endsAt(
   path: string,
   allowed: boolean,
-  index: number | null
+  index: number | null,
+  state?: State
 ): PageCursor | null {
   if (allowed) return path;
-  return index === null ? null : { position: index };
+  if (index === null) return null;
+  const version = cursorVersion(state);
+  return version === undefined
+    ? { position: index }
+    : { position: index, version };
 }
 
 // A path's number among the base's paths, null when the base does not hold
@@ -465,8 +512,9 @@ function placeIn(base: BaseTree, path: string): number | null {
 }
 
 // The path a cursor stands for. A position is a path's number in the base.
-function pathAt(base: BaseTree, cursor: PageCursor): string {
+function pathAt(base: BaseTree, cursor: PageCursor, state?: State): string {
   if (typeof cursor === 'string') return cursor;
+  if (cursor.version !== cursorVersion(state)) throw stale();
   const path = base.paths[cursor.position];
   if (path === undefined) {
     throw new WorkspaceError(
@@ -739,8 +787,7 @@ export class Workspaces {
 
   /**
    * The workspaces of the repository the caller's key owns or is a member
-   * of, by id, a page at a time. It reads each one's meta record and
-   * membership, never its journal.
+   * of, by id, a page at a time, with their current bases.
    */
   async list(
     authorization: Authorization,
@@ -751,8 +798,7 @@ export class Workspaces {
     const { states, next } = await this.#listed(
       at,
       authorization.subject,
-      request,
-      false
+      request
     );
     return {
       workspaces: states
@@ -775,7 +821,7 @@ export class Workspaces {
   ): Promise<OverviewResult> {
     const request = parseList(input);
     const at = await this.#enter(authorization, 'read');
-    const { states, next } = await this.#listed(at, EVERY, request, true);
+    const { states, next } = await this.#listed(at, EVERY, request);
     return {
       workspaces: states.map((state) => ({
         ...infoOf(state),
@@ -820,7 +866,7 @@ export class Workspaces {
     // The caller's access is settled before the base is loaded, so a key
     // that cannot reach the workspace costs the service no revision.
     this.#access(authorization, state);
-    const base = await this.#base(state.meta);
+    const base = await this.#base(state);
     const access = this.#access(authorization, state);
     const limit = request.limit ?? PAGE_ENTRIES;
     const entries: FileEntry[] = [];
@@ -830,7 +876,7 @@ export class Workspaces {
       ...(request.prefix === undefined ? {} : { prefix: request.prefix }),
       ...(request.after === undefined
         ? {}
-        : { after: pathAt(base, request.after) }),
+        : { after: pathAt(base, request.after, state) }),
     });
     for (const file of walk) {
       inspected += 1;
@@ -845,7 +891,7 @@ export class Workspaces {
       if (entries.length < limit && inspected < this.#inspect) continue;
       // The page is full. It ends at the first path it can go on from
       // without naming one the caller may not read (see endsAt).
-      const end = endsAt(file.path, allowed, file.index);
+      const end = endsAt(file.path, allowed, file.index, state);
       if (end === null) continue;
       // Only when the walk has a file left: a page that ends with the last
       // file names no next page.
@@ -876,8 +922,9 @@ export class Workspaces {
     // base; a workspace with fewer changes than the bound never loads it.
     const base =
       typeof request.after === 'object' || state.overlay.size > this.#inspect
-        ? await this.#base(state.meta)
+        ? await this.#base(state)
         : null;
+    if (base !== null && base.revision !== state.base.revision) throw stale();
     // Read again after the load, which awaits, so everything below decides
     // on one state.
     const access = this.#access(authorization, state);
@@ -892,7 +939,7 @@ export class Workspaces {
         ? undefined
         : base === null
           ? (request.after as string)
-          : pathAt(base, request.after);
+          : pathAt(base, request.after, state);
     const start = after === undefined ? 0 : seek(paths, after, false);
     for (let i = start; i < paths.length; i += 1) {
       const path = paths[i];
@@ -912,13 +959,14 @@ export class Workspaces {
       const end = endsAt(
         path,
         allowed,
-        base === null ? null : placeIn(base, path)
+        base === null ? null : placeIn(base, path),
+        state
       );
       if (end === null) continue;
       next = end;
       break;
     }
-    return { seq: state.seq, base: state.meta.base, changes, hidden, next };
+    return { seq: state.seq, base: state.base, changes, hidden, next };
   }
 
   /**
@@ -940,7 +988,7 @@ export class Workspaces {
     // The caller's access is settled before the base is loaded, so a key
     // that cannot reach the workspace costs the service no revision.
     this.#access(authorization, state);
-    const base = await this.#base(state.meta);
+    const base = await this.#base(state);
     const access = this.#access(authorization, state);
     for (const file of request.files) this.#within(access, file.path, 'read');
     // Every content id is taken here, before the first file is opened, so a
@@ -1523,7 +1571,6 @@ export class Workspaces {
       JSON.stringify([key, authorization.subject, policy, members])
     );
     if (query.kind === 'semantic-diff' && scoped) denied();
-    const base = await this.#base(state.meta);
     // Analysis and replay may have waited on storage or another reader.
     // Recheck the grant and membership before returning any projection.
     const confirm = async () => {
@@ -1563,7 +1610,7 @@ export class Workspaces {
           at,
           state,
           access,
-          base,
+          await this.#base(state.meta),
           this.#slot(pair),
           { from, to, adapter, policy, visibility, expect, window }
         );
@@ -1589,6 +1636,8 @@ export class Workspaces {
       this.#access(authorization, state);
       if (state.membersVersion !== members) throw stale();
       const { seq, head } = state;
+      const base = await this.#base(state);
+      if (state.seq !== seq) throw stale();
       const nextKey = journalKey(at.tenant, at.repo, id, seq + 1);
       // The workspace fold and its indexes can be evicted separately. An
       // index ahead of a partial fold does not imply a shortened journal.
@@ -1613,7 +1662,7 @@ export class Workspaces {
         if (memo.revision?.key !== key || memo.revision.entry !== head) {
           const revision =
             seq === 0 && (!scoped || access.symbols !== undefined)
-              ? state.meta.base.revision
+              ? state.base.revision
               : revisionId(
                   [...this.#walk(state, base, {})].filter(
                     (f) => access.symbols !== undefined || access.allows(f.path)
@@ -1623,7 +1672,7 @@ export class Workspaces {
         }
         const position = {
           workspace: id,
-          base: state.meta.base.head,
+          base: state.base.head,
           seq,
           entry: head,
           revision: memo.revision.id,
@@ -1674,7 +1723,7 @@ export class Workspaces {
           if (expect !== undefined) checkedVersion();
           const from =
             query.fromHead === undefined
-              ? state.meta.base.revision
+              ? state.base.revision
               : (await history()).revision(query.fromHead);
           const before = await this.#base(state.meta, from);
           if (state.seq !== seq) throw stale();
@@ -1716,7 +1765,7 @@ export class Workspaces {
             authorization,
             at,
             source: state,
-            base,
+            base: await this.#base(state.meta),
             access,
             slot,
             scoped,
@@ -1846,19 +1895,20 @@ export class Workspaces {
         throw journalChanged('the checkpoint names a different journal entry');
       if (checkpoint !== null) {
         const { changes } = checkpoint;
+        const pinned = await this.#base(state);
         const paths = this.#changedPaths(state);
         if (
-          checkpoint.base.head !== meta.base.head ||
-          checkpoint.base.revision !== meta.base.revision ||
+          checkpoint.base.head !== state.base.head ||
+          checkpoint.base.revision !== state.base.revision ||
           changes.length !== paths.length ||
           changes.some(
             ({ path, before, after }, i) =>
               paths[i] !== path ||
-              (base.ids.get(path) ?? null) !== before ||
+              (pinned.ids.get(path) ?? null) !== before ||
               state.overlay.get(path)?.base !== before ||
               state.overlay.get(path)?.now !== after
           ) ||
-          revisionId(contentOf(base, changes)) !== target.revision
+          revisionId(contentOf(pinned, changes)) !== target.revision
         )
           throw new WorkspaceError(
             'invalid_record',
@@ -1878,17 +1928,12 @@ export class Workspaces {
       slot.model = null;
       slot.stopped = null;
     }
-    const left = new Map(from?.changes.map((c) => [c.path, c]));
-    const right = new Map(to.changes.map((c) => [c.path, c]));
-    const changes: PathChange[] = [];
-    for (const path of comparisonPaths([...left.keys()], right.keys())) {
-      const a = left.get(path);
-      const b = right.get(path);
-      const original = base.ids.get(path) ?? null;
-      const start = a === undefined ? original : a.after;
-      const end = b === undefined ? original : b.after;
-      if (start !== end) changes.push({ path, before: start, after: end });
-    }
+    const changes = treeChanges(
+      from === null ? base : await this.#base(meta, from.base.revision),
+      await this.#base(meta, to.base.revision),
+      from?.changes,
+      to.changes
+    );
     const beforeCoverage = before === null ? null : coverageOf(before);
     const coverage = after === null ? null : coverageOf(after);
     const { analysis, rows } = comparison(
@@ -1980,7 +2025,7 @@ export class Workspaces {
     if (scan === undefined) {
       const own = this.#changedPaths(state);
       const paths =
-        from === state.meta.base.revision
+        from === state.base.revision
           ? own.values()
           : comparisonPaths(before.paths, comparisonPaths(base.paths, own));
       scan = { entry: state.head, from, paths, rows: [] };
@@ -2058,40 +2103,51 @@ export class Workspaces {
     whole: boolean,
     signal?: AbortSignal
   ): Promise<number | null> {
-    const { tenant, repo, base } = state.meta;
+    const { tenant, repo } = state.meta;
     const target = state.seq;
     let count = 0;
-    while (index.heads <= base.version) {
-      checkCancelled(signal);
-      if (count++ >= this.#graphEntries) return null;
-      const head = await this.#authority.headAt(
-        tenant,
-        repo,
-        base.view,
-        index.heads
-      );
-      if (
-        head === null ||
-        head.previous !== index.head ||
-        (head.version === base.version &&
-          (head.id !== base.head || head.revision !== base.revision))
-      ) {
-        throw new WorkspaceError(
-          'invalid_record',
-          'the view history does not lead to the workspace base'
+    const through = async (base: WorkspaceBase) => {
+      while (index.heads <= base.version) {
+        checkCancelled(signal);
+        if (count++ >= this.#graphEntries) return false;
+        const head = await this.#authority.headAt(
+          tenant,
+          repo,
+          base.view,
+          index.heads
         );
+        if (
+          head === null ||
+          head.previous !== index.head ||
+          (head.version === base.version &&
+            (head.id !== base.head || head.revision !== base.revision))
+        ) {
+          throw new WorkspaceError(
+            'invalid_record',
+            'the view history does not lead to the workspace base'
+          );
+        }
+        // Readers know their own pinned base even when it has no paths.
+        index.append(head, access.allows, whole || head.id === base.head);
       }
-      // Readers know their own pinned base even when it has no paths.
-      index.append(head, access.allows, whole || head.id === base.head);
-    }
+      return true;
+    };
+    if (!(await through(state.meta.base))) return null;
     while (index.seq < target) {
       checkCancelled(signal);
-      if (count++ >= this.#graphEntries) return null;
+      if (count >= this.#graphEntries) return null;
       const entry = await this.#journalRecord(state, index.seq + 1);
       if (entry.previous !== index.entry)
         throw journalChanged(
           'the indexed journal no longer matches the workspace'
         );
+      // A landing enters this workspace's history at its boundary.
+      if (
+        entry.baseUpdate?.state === 'advanced' &&
+        !(await through(entry.baseUpdate.to))
+      )
+        return null;
+      if (count++ >= this.#graphEntries) return null;
       index.append(entry, access.allows, whole);
     }
     if (index.seq !== state.seq) throw stale();
@@ -2172,10 +2228,7 @@ export class Workspaces {
           if (record.id !== observedEntry)
             throw journalChanged('the observed journal changed');
           observedEntry = record.previous;
-          for (const c of record.changes) {
-            if (c.before === null) files.delete(c.path);
-            else files.set(c.path, c.before);
-          }
+          rewind(files, await this.#entryChanges(state, record));
         }
         observedRevision = revision(files);
       }
@@ -2300,7 +2353,7 @@ export class Workspaces {
     if (source === undefined) {
       return none('unavailable', 'this service runs no analyzer');
     }
-    const base = await this.#base(state.meta);
+    const base = await this.#base(state);
     const access = this.#access(authorization, state);
     let hidden = 0;
     for (const file of this.#walk(state, base, {})) {
@@ -2333,7 +2386,7 @@ export class Workspaces {
         authorization,
         at,
         state,
-        base,
+        await this.#base(state.meta),
         analyzer,
         access,
         slot,
@@ -2806,7 +2859,9 @@ export class Workspaces {
         typeof entry === 'object' &&
         entry.v === 1 &&
         entry.seq === seq &&
-        (entry.kind === 'write' || entry.kind === 'patch') &&
+        (entry.kind === 'write' ||
+          entry.kind === 'patch' ||
+          entry.kind === 'update-base') &&
         !('requestedBy' in entry) &&
         (entry.previous === null || typeof entry.previous === 'string')
       ) {
@@ -2822,6 +2877,21 @@ export class Workspaces {
         ? `the journal no longer holds entry ${seq}, which this service read before`
         : `the record stored as journal entry ${seq} is not the entry this service read before`
     );
+  }
+
+  // Expand shared changes only when replaying file history. A dirty path
+  // already equal to the incoming file did not change at this boundary.
+  async #entryChanges(
+    state: State,
+    entry: JournalEntry
+  ): Promise<readonly PathChange[]> {
+    const update = entry.baseUpdate;
+    if (update?.state !== 'advanced') return entry.changes;
+    const clean = new Set(entry.unchanged?.map((c) => c.path));
+    return treeChanges(
+      await this.#base(state.meta, update.from.revision),
+      await this.#base(state.meta, update.to.revision)
+    ).filter((c) => !clean.has(c.path));
   }
 
   // One journal entry, read for the graph, checked to be the entry its place
@@ -2855,10 +2925,9 @@ export class Workspaces {
     }
     // Every change is looked at before answering, so which of them comes
     // first never decides between the two.
+    const all = await this.#entryChanges(state, entry);
     const changes =
-      allows === undefined
-        ? entry.changes
-        : entry.changes.filter((c) => allows(c.path));
+      allows === undefined ? all : all.filter((c) => allows(c.path));
     const misfits = changes.filter(
       (c) => (files.get(c.path) ?? null) !== c.before
     );
@@ -2898,7 +2967,7 @@ export class Workspaces {
     // The caller's access is settled before the base is loaded, so a key
     // that cannot reach the workspace costs the service no revision.
     this.#access(authorization, state);
-    const base = await this.#base(state.meta);
+    const base = await this.#base(state);
     const access = this.#access(authorization, state);
     return this.#scan(authorization, base, access, request, state);
   }
@@ -2920,7 +2989,7 @@ export class Workspaces {
       request.after === undefined
         ? undefined
         : 'position' in request.after
-          ? { path: pathAt(base, request.after), line: undefined }
+          ? { path: pathAt(base, request.after, state), line: undefined }
           : { path: request.after.path, line: request.after.line };
     // The files this page may open, taken at one sequence before any is
     // opened. `stopped` is where the walk stopped at a bound with files
@@ -2942,7 +3011,7 @@ export class Workspaces {
       // The walk is at a bound. It stops at the first path the next page
       // can go on from without naming one the caller may not read (see
       // endsAt), and there is a next page only when it has a file left.
-      const end = endsAt(file.path, allowed, file.index);
+      const end = endsAt(file.path, allowed, file.index, state);
       if (end === null) continue;
       if (walk.next().done !== true) {
         stopped = typeof end === 'string' ? { path: end } : end;
@@ -3163,6 +3232,99 @@ export class Workspaces {
     });
   }
 
+  // The owner signals one safe sequence. A concurrent edit consumes that
+  // slot, so a failed append may replay a retry but never move a later tip.
+  async updateBase(
+    authorization: Authorization,
+    id: string,
+    input: UpdateBaseInput,
+    options: StoringOptions = {}
+  ): Promise<UpdateBaseResult> {
+    const { expect, retry } = parseUpdateBase(input);
+    const at = await this.#enter(authorization, 'edit');
+    const mark = {
+      id: retry,
+      digest: digest('thaddeus.workspace.update-base.v1', String(expect.seq)),
+    };
+    return this.#locked(stateKey(at, id), async () => {
+      const state = await this.#open(at, id);
+      for (let tries = 0; tries < APPEND_TRIES; tries++) {
+        await this.#sync(state, true);
+        if (!this.#access(authorization, state).owner)
+          throw new WorkspaceError(
+            'not_owner',
+            'only the workspace owner can signal a safe boundary'
+          );
+        if (!authorization.whole)
+          throw new WorkspaceError(
+            'scope_denied',
+            'updating the base requires edit access to the whole repository'
+          );
+        const earlier = state.retries.get(
+          writerKey(authorization.subject, retry)
+        );
+        if (earlier !== undefined) {
+          const entry = await this.#journalRecord(state, earlier);
+          if (
+            entry.retry.digest !== mark.digest ||
+            entry.baseUpdate === undefined
+          )
+            throw new WorkspaceError(
+              'retry_reused',
+              'this retry id already committed another request'
+            );
+          return {
+            ...entry.baseUpdate,
+            seq: earlier,
+            entry: entry.id,
+            retried: true,
+          };
+        }
+        expectSequence(state, expect.seq);
+        const from = state.base;
+        const head = await this.#viewHead(at.tenant, at.repo, from.view);
+        const to = {
+          view: from.view,
+          version: head.version,
+          revision: head.revision,
+          head: head.id,
+        };
+        if (to.version <= from.version && to.head !== from.head)
+          throw new WorkspaceError(
+            'invalid_record',
+            'the view no longer follows the workspace base'
+          );
+        const incoming = await this.#base(head);
+        await options.storing?.();
+        await this.#authority.recheck(authorization);
+        if (state.seq !== expect.seq) continue;
+        const { baseUpdate, unchanged } = compareBase(state, to, incoming);
+        const body: Omit<JournalEntry, 'id'> = {
+          v: 1,
+          workspace: id,
+          seq: state.seq + 1,
+          previous: state.head,
+          kind: 'update-base',
+          baseUpdate,
+          changes: [],
+          unchanged,
+          retry: mark,
+          actor: actorOf(authorization),
+          at: this.#now(),
+        };
+        const entry = { ...body, id: entryId(body) };
+        if (await this.#append(state, entry))
+          return {
+            ...baseUpdate,
+            seq: entry.seq,
+            entry: entry.id,
+            retried: false,
+          };
+      }
+      throw new WorkspaceError('conflict', 'retry the same base update');
+    });
+  }
+
   /**
    * Names the workspace's content as it stands, under an `edit`
    * authorization: a checkpoint binds the revision of every path to the
@@ -3199,8 +3361,9 @@ export class Workspaces {
         // Access is settled before the base is loaded, as in #commit, and
         // read again after, since the load awaits.
         this.#access(authorization, state);
-        const base = await this.#base(state.meta);
+        const base = await this.#base(state);
         await this.#syncCheckpoints(state);
+        if (base.revision !== state.base.revision) continue;
         const access = this.#access(authorization, state);
         const earlier = state.checkpoints.find(
           (c) =>
@@ -3225,13 +3388,7 @@ export class Workspaces {
             { checkpoint: taken.seq }
           );
         }
-        if (request.expect !== undefined && request.expect.seq !== state.seq) {
-          throw new WorkspaceError(
-            'stale_write',
-            `the workspace is at sequence ${state.seq}, not ${request.expect.seq}`,
-            { seq: state.seq, expected: request.expect.seq }
-          );
-        }
+        expectSequence(state, request.expect?.seq);
         if (!checked) {
           // The host's check awaits; decide again on what the workspace
           // holds after it.
@@ -3255,7 +3412,7 @@ export class Workspaces {
           seq: state.checkpoints.length + 1,
           name: request.name,
           journal: { seq: state.seq, entry: state.head },
-          base: state.meta.base,
+          base: state.base,
           revision: revisionId(contentOf(base, changes)),
           changes,
           retry,
@@ -3447,20 +3604,47 @@ export class Workspaces {
       (path) => member === undefined || within(member, path)
     );
     if (access === undefined || checkpoint.journal.entry === null) denied();
+    // Only a base advance needs the tree to reconstruct the revision
+    // before shared changes arrived. Check every private edit as usual.
+    const files =
+      checkpoint.base.head === state.meta.base.head
+        ? null
+        : new Map(
+            contentOf(
+              await this.#base(state.meta, checkpoint.base.revision),
+              checkpoint.changes
+            ).map(({ path, contentId }) => [path, contentId])
+          );
     let entry: string | null = checkpoint.journal.entry;
-    let revision = checkpoint.revision;
+    let expectedRevision = checkpoint.revision;
+    let edited = false;
     for (let seq = checkpoint.journal.seq; seq > 0; seq--) {
       const record = await this.#journalRecord(state, seq);
       if (record.id !== entry)
         throw journalChanged('checkpoint journal changed');
+      entry = record.previous;
+      if (record.kind === 'update-base' && record.baseUpdate !== undefined) {
+        if (record.baseUpdate.state === 'advanced') {
+          if (files === null || revision(files) !== expectedRevision) denied();
+          rewind(files, await this.#entryChanges(state, record));
+          expectedRevision = revision(files);
+        }
+        continue;
+      }
       const transaction = record.transaction;
-      if (transaction === undefined || transaction.result !== revision)
+      if (transaction === undefined || transaction.result !== expectedRevision)
         denied();
       checkRecord(access, transaction);
-      revision = transaction.base;
-      entry = record.previous;
+      edited = true;
+      expectedRevision = transaction.base;
+      if (files !== null) rewind(files, record.changes);
     }
-    if (entry !== null || revision !== state.meta.base.revision) denied();
+    if (
+      !edited ||
+      entry !== null ||
+      expectedRevision !== state.meta.base.revision
+    )
+      denied();
     await Promise.all([
       this.#syncMembers(state),
       this.#authority.recheck(authorization),
@@ -3613,7 +3797,7 @@ export class Workspaces {
       }
     }
     await options.storing?.();
-    const base = await this.#base(state.meta);
+    const base = await this.#base(state.meta, checkpoint.base.revision);
     const entries = contentOf(base, checkpoint.changes);
     if (revisionId(entries) !== proposal.revision) {
       throw new WorkspaceError(
@@ -3646,6 +3830,7 @@ export class Workspaces {
       // base. This process holds it already, so it keeps it parsed rather
       // than reading back the record it just wrote.
       this.#keepBase(key, {
+        revision: proposal.revision,
         paths: entries.map((e) => e.path),
         ids: new Map(entries.map((e) => [e.path, e.contentId])),
       });
@@ -3674,7 +3859,7 @@ export class Workspaces {
     authorization: Authorization,
     at: Served,
     id: string,
-    kind: JournalEntry['kind'],
+    kind: 'write' | 'patch',
     retry: JournalEntry['retry'],
     batch: BatchSequence | undefined,
     expectedSeq: number | undefined,
@@ -3694,7 +3879,6 @@ export class Workspaces {
     const { tenant, repo } = at;
     return this.#locked(stateKey(at, id), async () => {
       const state = await this.#open(at, id);
-      let loaded: BaseTree | undefined;
       let checked = storing === undefined;
       for (let tries = 0; tries < APPEND_TRIES; tries += 1) {
         await this.#sync(state, true);
@@ -3703,8 +3887,8 @@ export class Workspaces {
         // revision. It is read again after the load, which awaits, so
         // everything from here to the create decides on one state.
         this.#access(authorization, state);
-        loaded ??= await this.#base(state.meta);
-        const base = loaded;
+        const base = await this.#base(state);
+        if (base.revision !== state.base.revision) continue;
         const access = this.#access(authorization, state);
         for (const { path } of expects) this.#within(access, path, 'edit');
         const earlier = state.retries.get(
@@ -3815,17 +3999,7 @@ export class Workspaces {
           ...(batch === undefined ? {} : { batch }),
         };
         const entry: JournalEntry = { ...body, id: entryId(body) };
-        // A write that began before the graph saw the journal change does
-        // not append to it either.
-        this.#refuseDamaged(tenant, repo, id);
-        if (
-          !(await this.#create(journalKey(tenant, repo, id, entry.seq), entry))
-        ) {
-          continue;
-        }
-        // Another call may have read the new entry while the create
-        // returned; apply it only if this state has not got it yet.
-        if (state.seq === entry.seq - 1) this.#apply(state, entry);
+        if (!(await this.#append(state, entry))) continue;
         return {
           seq: entry.seq,
           entry: entry.id,
@@ -3851,6 +4025,17 @@ export class Workspaces {
         'the workspace kept moving under this write; send the same request again'
       );
     });
+  }
+
+  // Writes and base updates compete for the same journal position. A read
+  // may already have applied the winning entry while the create returned.
+  async #append(state: State, entry: JournalEntry): Promise<boolean> {
+    const { tenant, repo, id } = state.meta;
+    this.#refuseDamaged(tenant, repo, id);
+    if (!(await this.#create(journalKey(tenant, repo, id, entry.seq), entry)))
+      return false;
+    if (state.seq === entry.seq - 1) this.#apply(state, entry);
+    return true;
   }
 
   // Check each step, including intermediate images and every reference the
@@ -4011,13 +4196,7 @@ export class Workspaces {
         { seq: state.seq }
       );
     }
-    if (expectedSeq !== undefined && expectedSeq !== state.seq) {
-      throw new WorkspaceError(
-        'stale_write',
-        `the workspace is at sequence ${state.seq}, not ${expectedSeq}`,
-        { seq: state.seq, expected: expectedSeq }
-      );
-    }
+    expectSequence(state, expectedSeq);
     const conflicts = expects
       .filter((e) => e.expect !== undefined)
       .map((e) => ({
@@ -4116,6 +4295,9 @@ export class Workspaces {
     };
     return {
       ...infoOf(state),
+      ...(state.baseUpdate === undefined
+        ? {}
+        : { baseUpdate: state.baseUpdate }),
       seq: state.seq,
       head: state.head,
       changed: state.overlay.size,
@@ -4150,13 +4332,11 @@ export class Workspaces {
     };
   }
 
-  // One page of the workspaces indexed under `did`, each read as far as
-  // its membership, and as far as its journal too when `journal` is set.
+  // The journal determines the current base, including after a restart.
   async #listed(
     at: Served,
     did: string,
-    request: ListInput,
-    journal: boolean
+    request: ListInput
   ): Promise<{ states: State[]; next: string | null }> {
     const { tenant, repo } = at;
     const prefix = indexPrefix(tenant, repo, did);
@@ -4171,7 +4351,7 @@ export class Workspaces {
     const states = await pooled(page, FILE_POOL, async (id) => {
       try {
         const state = await this.#open(at, id);
-        await this.#sync(state, journal);
+        await this.#sync(state, true);
         return state;
       } catch (error) {
         // An index entry whose workspace was never written, or is gone, or
@@ -4557,11 +4737,12 @@ export class Workspaces {
   // service only ever commits one.
   #apply(state: State, entry: JournalEntry): void {
     const { v, id, ...body } = entry;
-    const { batch } = entry;
+    const { batch, baseUpdate } = entry;
     if (
       v !== 1 ||
       entry.workspace !== state.meta.id ||
       entry.seq !== state.seq + 1 ||
+      (entry.kind === 'update-base') !== (baseUpdate !== undefined) ||
       !(entry.previous === null || typeof entry.previous === 'string') ||
       (entry.previous !== state.head && state.seq === 0) ||
       (batch !== undefined &&
@@ -4605,6 +4786,32 @@ export class Workspaces {
         );
       }
     }
+    if (baseUpdate !== undefined) {
+      const { from, to, state: result } = baseUpdate;
+      if (
+        from.head !== state.base.head ||
+        from.revision !== state.base.revision ||
+        from.version !== state.base.version ||
+        from.view !== state.base.view ||
+        to.view !== from.view ||
+        entry.changes.length !== 0 ||
+        (result === 'current'
+          ? to.head !== from.head
+          : (result !== 'paused' && result !== 'advanced') ||
+            to.version <= from.version) ||
+        (entry.unchanged ?? []).some(
+          ({ path, contentId }) =>
+            result !== 'advanced' || state.overlay.get(path)?.now !== contentId
+        )
+      )
+        throw new WorkspaceError(
+          'invalid_record',
+          'base update does not follow the workspace'
+        );
+      state.baseUpdate = baseUpdate;
+      for (const { path } of entry.unchanged ?? []) state.overlay.delete(path);
+      state.sorted = null;
+    }
     for (const change of entry.changes) {
       const tracked = state.overlay.get(change.path);
       if (tracked === undefined) {
@@ -4640,6 +4847,7 @@ export class Workspaces {
 
   // The content id a path holds in a workspace, null when it holds no file.
   #current(state: State, base: BaseTree, path: string): string | null {
+    if (base.revision !== state.base.revision) throw stale();
     const tracked = state.overlay.get(path);
     return tracked === undefined ? (base.ids.get(path) ?? null) : tracked.now;
   }
@@ -4656,6 +4864,8 @@ export class Workspaces {
       readonly inclusive?: boolean;
     }
   ): Generator<Walked> {
+    if (state !== undefined && base.revision !== state.base.revision)
+      throw stale();
     const prefix = range.prefix ?? '';
     // Start at the later of the prefix and the cursor.
     const afterCursor = range.after !== undefined && range.after >= prefix;
@@ -4705,9 +4915,10 @@ export class Workspaces {
   // first call for a revision costs what the repository's size costs, and
   // every later one a map lookup.
   #base(
-    meta: WorkspaceMeta | ServiceHeadRecord,
-    revision = 'base' in meta ? meta.base.revision : meta.revision
+    source: State | WorkspaceMeta | ServiceHeadRecord,
+    revision = 'base' in source ? source.base.revision : source.revision
   ): Promise<BaseTree> {
+    const meta = 'meta' in source ? source.meta : source;
     const key = revisionKey(meta.tenant, meta.repo, revision);
     const cached = this.#bases.get(key);
     if (cached !== undefined) {
@@ -4770,6 +4981,7 @@ export class Workspaces {
     }
     const paths = entries.map((e) => e.path).sort(byCodeUnit);
     return {
+      revision,
       paths,
       ids: new Map(entries.map((e) => [e.path, e.contentId])),
     };
@@ -4983,13 +5195,45 @@ function unknown(id: unknown): WorkspaceError {
   );
 }
 
+function expectSequence(state: State, expected: number | undefined): void {
+  if (expected !== undefined && expected !== state.seq)
+    throw new WorkspaceError(
+      'stale_write',
+      `the workspace is at sequence ${state.seq}, not ${expected}`,
+      { seq: state.seq, expected }
+    );
+}
+
+// Only dirty paths can collide. If both sides arrived at the same bytes
+// (or both deleted a file), that path is clean on the new base.
+function compareBase(state: State, to: WorkspaceBase, incoming: BaseTree) {
+  const from = state.base;
+  const unchanged: { path: string; contentId: string | null }[] = [];
+  for (const [path, { base, now }] of state.overlay) {
+    const contentId = incoming.ids.get(path) ?? null;
+    if (contentId === base) continue;
+    if (contentId !== now)
+      return {
+        baseUpdate: { state: 'paused', from, to } satisfies BaseUpdate,
+        unchanged: [],
+      };
+    unchanged.push({ path, contentId });
+  }
+  const baseUpdate: BaseUpdate = {
+    state: from.head === to.head ? 'current' : 'advanced',
+    from,
+    to,
+  };
+  return { baseUpdate, unchanged };
+}
+
 function infoOf(state: State): WorkspaceInfo {
   const { meta } = state;
   return {
     id: meta.id,
     repo: meta.repo,
     name: meta.name,
-    base: meta.base,
+    base: state.base,
     owner: {
       principal: meta.owner.principal,
       subject: meta.owner.subject,
@@ -5089,6 +5333,17 @@ function tooLarge(path: string): WorkspaceError {
   );
 }
 
+// Restore the file ids that preceded one journal entry.
+function rewind(
+  files: Map<string, string>,
+  changes: readonly PathChange[]
+): void {
+  for (const c of changes) {
+    if (c.before === null) files.delete(c.path);
+    else files.set(c.path, c.before);
+  }
+}
+
 // What a workspace holds once `changes` apply to its base: every path with
 // content, in path order, as a revision lists them.
 function contentOf(
@@ -5112,6 +5367,11 @@ function contentOf(
 function newState(meta: WorkspaceMeta): State {
   return {
     meta,
+    get base() {
+      const update = this.baseUpdate;
+      if (update === undefined) return meta.base;
+      return update.state === 'advanced' ? update.to : update.from;
+    },
     membersVersion: 0,
     members: [],
     membersBy: null,
@@ -5173,9 +5433,7 @@ function changesFit(changes: unknown): changes is PathChange[] {
   return true;
 }
 
-// The refusal for a checkpoint whose view moved past its base: what it was
-// built on and where the view is now, so the caller can open a workspace on
-// the new head.
+// An earlier checkpoint keeps its base even if the workspace has advanced.
 function staleBase(
   checkpoint: CheckpointRecord,
   head: ServiceHeadRecord
@@ -5183,7 +5441,7 @@ function staleBase(
   const { base } = checkpoint;
   return new WorkspaceError(
     'stale_base',
-    `${base.view} is at version ${head.version}, past this workspace's base, version ${base.version}; open a workspace on version ${head.version} and make the change there`,
+    `${base.view} is at version ${head.version}, past this checkpoint's base, version ${base.version}. Create a new checkpoint on the updated base`,
     {
       view: base.view,
       base: { version: base.version, head: base.head },

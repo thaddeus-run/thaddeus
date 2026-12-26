@@ -680,7 +680,29 @@ test('THA-115: symbol grants follow declared edits, never sibling declarations, 
       reopened.workspaces.indexed(worker, id, { kind: 'references', symbol }),
       'scope_denied'
     );
-  await agent.checkpoint(id, 'ready');
+  const ownerSession = await openSession({
+    ...target,
+    principal,
+    subject: key.did,
+    grants: [{ repo, scopes, paths }],
+  });
+  const writer = new WorkspaceClient({ ...target, key, ...ownerSession });
+  const current = await writer.updateBase(id, {
+    expect: { seq: changed.seq },
+    retry: 'current',
+  });
+  expect(current.state).toBe('current');
+  await agent.checkpoint(id, 'before landing');
+  const shared = await writer.create();
+  await writer.write(shared.id, [put('shared.md', 'shared')]);
+  await writer.checkpoint(shared.id, 'shared');
+  await writer.propose(shared.id, 'shared');
+  const next = await writer.land(shared.id, 'shared');
+  await writer.updateBase(id, {
+    expect: { seq: current.seq },
+    retry: 'advance',
+  });
+  expect((await agent.checkpoint(id, 'ready')).base.head).toBe(next.head);
   await agent.propose(id, 'ready');
   const approval = await agent.approve(id, 'ready');
   verifyEvidenceRecord(approval, target.service);
@@ -692,15 +714,6 @@ test('THA-115: symbol grants follow declared edits, never sibling declarations, 
       target.service
     )
   ).toThrow();
-  // A checkpoint is pinned. An unrelated later write invalidates a new
-  // proposal for these grants but cannot change the approved candidate.
-  const ownerSession = await openSession({
-    ...target,
-    principal,
-    subject: key.did,
-    grants: [{ repo, scopes, paths }],
-  });
-  const writer = new WorkspaceClient({ ...target, key, ...ownerSession });
   // Identical content under a different proposal needs its own review.
   const fileApproval = await writer.approve(id, 'ready');
   await writer.checkpoint(id, 'copy');
@@ -709,6 +722,8 @@ test('THA-115: symbol grants follow declared edits, never sibling declarations, 
     agent.land(id, 'copy', { evidence: [fileApproval.id] }),
     'stale_evidence'
   );
+  // A checkpoint is pinned. An unrelated later write invalidates a new
+  // proposal for these grants but cannot change the approved candidate.
   await writer.write(id, [put('unsafe.ts', 'export const hidden = 1;')]);
   await writer.checkpoint(id, 'unsafe');
   await writer.propose(id, 'unsafe');
