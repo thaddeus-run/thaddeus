@@ -55,6 +55,10 @@ function sandbox(unit: string) {
       '--quiet',
       '--unit=' + unit,
       '-p',
+      'CPUQuota=100%',
+      '-p',
+      'CPUQuotaPeriodSec=100ms',
+      '-p',
       'MemoryMax=384M',
       '-p',
       'MemorySwapMax=0',
@@ -144,6 +148,7 @@ function qualifiedScope(pid: number, unit: string) {
   const scope = join('/sys/fs/cgroup', match[1]);
   const read = (file: string) => readFileSync(join(scope, file), 'utf8').trim();
   if (
+    read('cpu.max') !== '100000 100000' ||
     read('memory.max') !== String(384 * 1024 * 1024) ||
     read('memory.swap.max') !== '0' ||
     read('memory.oom.group') !== '1' ||
