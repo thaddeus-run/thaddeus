@@ -36,6 +36,7 @@ import {
   type FileRequest,
   type FilesInput,
   type FilesResult,
+  type JournalPosition,
   type LandResult,
   type ListInput,
   type ListResult,
@@ -49,9 +50,12 @@ import {
   type ReadResult,
   requestDigest,
   type SessionResult,
+  type SyncInput,
+  type SyncResult,
   TOKEN_HEADER,
   type UpdateBaseInput,
   type UpdateBaseResult,
+  wireInput,
   type WorkspaceOp,
   type WorkspaceStatus,
   type WriteInput,
@@ -275,7 +279,7 @@ export class WorkspaceClient {
       page === undefined ? op : `queries/${encodeURIComponent(page.kind)}`;
     const path = `${new URL(this.url).pathname}/${encodeURIComponent(this.repo)}/workspaces/${workspace === null ? '' : `${workspace}/`}${route}`;
     const target = { tenant: this.tenant, repo: this.repo };
-    let body = encodeRecord(full);
+    let payload = full;
     if (op === 'patch' || op === 'update-base') {
       // The read proof is bound to this request with an empty body, since
       // the body holds it.
@@ -284,11 +288,12 @@ export class WorkspaceClient {
         op === 'patch'
           ? readActionFor(target, full as unknown as PatchInput, digest)
           : actionFor('get', target, full, digest);
-      body = encodeRecord({
+      payload = {
         ...full,
         read: { proof: proveAction(this.#key, token, read) },
-      });
+      };
     }
+    const body = encodeRecord(wireInput(op, payload));
     const action = actionFor(
       op,
       target,
@@ -335,8 +340,21 @@ export class WorkspaceClient {
     return this.#call('list', null, { ...input }, true);
   }
 
-  get(workspace: string): Promise<WorkspaceStatus> {
-    return this.#call('get', workspace, {}, true);
+  get(workspace: string, after?: JournalPosition): Promise<WorkspaceStatus> {
+    return this.#call(
+      'get',
+      workspace,
+      after === undefined ? {} : { after },
+      true
+    );
+  }
+
+  /** Read the next page without advancing the workspace or acknowledging it for the caller. */
+  sync(
+    workspace: string,
+    input: Pick<SyncInput, 'after' | 'limit'>
+  ): Promise<SyncResult> {
+    return this.#call('sync', workspace, { ...input }, true);
   }
 
   files(

@@ -7,6 +7,7 @@ import {
   CALL_FILES,
   createWorkspaceHandler,
   type FetchLike,
+  journalKey,
   openSession,
   WorkspaceClient,
 } from '../src';
@@ -16,6 +17,7 @@ import {
   HEAD_FILES,
   id,
   migrated,
+  put,
   refused,
   type Service,
   service,
@@ -349,12 +351,100 @@ describe('what a change costs on the wire', () => {
   });
 });
 
+test('THA-85: resume from a shared acknowledgment without skipping hidden edits or repeating a write', async () => {
+  const { client } = await agent();
+  const peer = await agent();
+  const { id: ws } = await client.create();
+  const first = await client.write(ws, [put('a', 'one')]);
+  const after = { seq: first.seq, entry: first.entry };
+  await refused(peer.client.sync(ws, { after }), 'not_found');
+  await client.share(
+    ws,
+    [{ did: peer.key.did, paths: ['src/**'], scopes: ['read', 'edit'] }],
+    0
+  );
+  const edits = [put('src/a', 'two')];
+  const attempt = { expect: after, retry: 'second' };
+  const second = await peer.client.write(ws, edits, attempt);
+  const third = await client.write(ws, [put('private', 'secret')], {
+    expect: second,
+  });
+  const page = await peer.client.sync(ws, { after, limit: 1 });
+  expect(page).toEqual({
+    entries: [
+      {
+        seq: 2,
+        entry: second.entry,
+        changes: [{ path: 'src/a', before: null, after: id('two') }],
+      },
+    ],
+    through: { seq: 2, entry: second.entry },
+    more: true,
+  });
+  expect(await peer.client.sync(ws, { after, limit: 1 })).toEqual(page);
+  expect(await peer.client.write(ws, edits, attempt)).toMatchObject({
+    seq: 2,
+    retried: true,
+  });
+  await refused(
+    peer.client.write(ws, edits, { expect: page.through }),
+    'stale_write'
+  );
+  const last = await peer.client.sync(ws, { after: page.through });
+  expect(last).toEqual({
+    entries: [{ seq: 3, entry: third.entry, changes: [] }],
+    through: { seq: 3, entry: third.entry },
+    more: false,
+  });
+  expect((await peer.client.sync(ws, { after: last.through })).entries).toEqual(
+    []
+  );
+  await refused(
+    client.sync(ws, { after: { seq: 3, entry: first.entry } }),
+    'missing_state'
+  );
+  await refused(
+    client.write(ws, edits, { expect: { seq: 3, entry: first.entry } }),
+    'stale_write'
+  );
+  await client.share(ws, [], 1);
+  await refused(peer.client.sync(ws, { after }), 'not_found');
+});
+
+test.each(['write', 'reopen', 'sync'])(
+  'THA-85: %s refuses a missing cached head on first access',
+  async (first) => {
+    const { client } = await agent();
+    const { id: ws } = await client.create();
+    const options = { store: new MemoryBackend() };
+    const saves = await client.autosave(ws, options);
+    await saves.edit('a', bytes('saved'));
+    await saves.flush();
+    const next = await client.write(ws, [put('a', 'newer')]);
+    await s.backend.delete(journalKey('acme', 'web', ws, next.seq));
+    const write = () =>
+      client.write(ws, [put('a', 'lost')], { expect: { seq: next.seq } });
+    const calls = {
+      write,
+      reopen: () => client.autosave(ws, options),
+      sync: () => client.sync(ws, { after: saves.saved }),
+    };
+    await refused(calls[first](), 'invalid_record');
+    await refused(write(), 'invalid_record');
+  }
+);
+
 describe('durable autosave (THA-153)', () => {
   test('the timer coalesces edits and a checkpoint excludes later edits, even during a save', async () => {
     const started = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const { client } = await agent({
       fetch: async (request) => {
+        // Hosts route autosave calls by exactly the workspace ID and operation.
+        if (/\/(get|write|checkpoint)$/.test(request.url))
+          expect(new URL(request.url).pathname).toMatch(
+            /\/workspaces\/[^/]+\/(get|write|checkpoint)$/
+          );
         if (request.url.endsWith('/write')) {
           started.resolve();
           await release.promise;

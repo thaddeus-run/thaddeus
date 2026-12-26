@@ -93,6 +93,7 @@ import {
   type ConflictsInput,
   type CreateInput,
   exactPath,
+  type ExpectSeq,
   type FileContent,
   type FileEntry,
   type FilesInput,
@@ -114,6 +115,7 @@ import {
   parseCovered,
   parseCreate,
   parseFiles,
+  parseGet,
   parseLand,
   parseList,
   parsePatch,
@@ -123,6 +125,7 @@ import {
   parseRepositoryQuery,
   parseRepositorySearch,
   parseShare,
+  parseSync,
   parseTransaction,
   parseUpdateBase,
   parseWrite,
@@ -140,6 +143,9 @@ import {
   type RepositorySearchPage,
   type SearchCursor,
   type ShareInput,
+  type SyncEntry,
+  type SyncInput,
+  type SyncResult,
   type UpdateBaseInput,
   type UpdateBaseResult,
   type WorkspaceAccess,
@@ -174,6 +180,7 @@ import {
   workspaceId,
   type WorkspaceMember,
   type WorkspaceMeta,
+  workspacePrefix,
 } from './records';
 import {
   comparison,
@@ -667,7 +674,7 @@ export class Workspaces {
   readonly #maxGraphs: number;
   readonly #graphEntries: number;
   readonly #graphs = new Map<string, GraphSlot>();
-  // Workspaces whose journal the symbol graph saw change after this process
+  // Workspaces whose journal changed after this process
   // read it, by tenant, repository and id. This process refuses every call
   // to one, writes included, until it restarts and reads the store afresh:
   // it cannot tell which history is genuine, and what it folded may already
@@ -739,7 +746,7 @@ export class Workspaces {
       );
     }
     const fresh: WorkspaceMeta = {
-      v: 1,
+      v: 2,
       id,
       tenant,
       repo,
@@ -865,11 +872,195 @@ export class Workspaces {
     id: string,
     input: GetInput = {}
   ): Promise<WorkspaceStatus> {
-    parseCovered(input);
+    const { after } = parseGet(input);
     const at = await this.#enter(authorization, 'read');
     const state = await this.#open(at, id);
     await this.#sync(state, true);
-    return this.#status(state, this.#access(authorization, state));
+    const access = this.#access(authorization, state);
+    if (after === undefined) return this.#status(state, access);
+    await this.#acknowledged(state, after);
+    const status = this.#status(state, this.#access(authorization, state));
+    await this.#verifyBoundary(state, authorization, 'resume');
+    return status;
+  }
+
+  // Older processes can append to v1 workspaces without recording a parent.
+  // Only a scan can rule out a later key beyond an arbitrary gap there.
+  async #laterEntry(meta: WorkspaceMeta, next: number): Promise<boolean> {
+    const prefix =
+      workspacePrefix(meta.tenant, meta.repo, meta.id) + 'journal/';
+    const scan = await this.#backend.openScan(prefix);
+    try {
+      for (;;) {
+        const page = await scan.read(PAGE_ENTRIES);
+        if (page.keys.some((key) => Number(key.slice(prefix.length)) > next))
+          return true;
+        if (page.done) return false;
+      }
+    } finally {
+      await scan.close();
+    }
+  }
+
+  // A cached head can survive the loss of an earlier entry. Walk back from
+  // that exact head in bounded groups, reading only this workspace's keys.
+  async #verifyTail(state: State, append = false): Promise<void> {
+    const { seq, head, meta } = state;
+    const { tenant, repo, id } = meta;
+    let expected = head;
+    for (let end = seq; end > 0; end -= FOLD_WINDOW) {
+      const entries = await Promise.all(
+        Array.from({ length: Math.min(end, FOLD_WINDOW) }, (_, i) =>
+          this.#journalRecord(state, end - i)
+        )
+      );
+      for (const entry of entries) {
+        if (entry.id !== expected)
+          throw this.#changedJournal(
+            state,
+            'the stored workspace journal changed'
+          );
+        expected = entry.previous;
+      }
+    }
+
+    // Before publishing a successor, record that its parent exists. A crash
+    // between these creates only records an already existing fact. A lagging
+    // writer can detect even several missing entries with a single lookup.
+    const parent = workspacePrefix(tenant, repo, id) + 'journal-parent/';
+    const next = seq + 1;
+    const later =
+      meta.v === 1
+        ? await this.#laterEntry(meta, next)
+        : (await this.#backend.get(parent + next)) !== undefined;
+    if (
+      later &&
+      (await this.#journalRead(journalKey(tenant, repo, id, next))) ===
+        undefined
+    )
+      throw this.#changedJournal(
+        state,
+        `missing journal entry ${next} before a later entry`
+      );
+    if (
+      append &&
+      meta.v === 2 &&
+      seq > 0 &&
+      !(await this.#create(parent + seq, { head }))
+    ) {
+      const saved = await this.#read<{ head: string }>(parent + seq);
+      if (saved?.head !== head)
+        throw this.#changedJournal(state, 'the journal parent changed');
+    }
+  }
+
+  // A grant can change on another node while the journal is being checked.
+  // Finish with fresh authority and membership before using this position.
+  async #verifyBoundary(
+    state: State,
+    authorization: Authorization,
+    kind: 'resume' | 'append' | 'checkpoint',
+    read?: Authorization
+  ): Promise<void> {
+    const members = state.membersVersion;
+    await this.#verifyTail(state, kind === 'append');
+    await Promise.all([
+      this.#confirmMembership(state, members),
+      this.#authority.recheck(authorization),
+      read === undefined ? undefined : this.#authority.recheck(read),
+    ]);
+  }
+
+  // An acknowledgment names a particular history, even if a restored store
+  // has since reached the same sequence. Never accept a cached tail alone.
+  async #acknowledged(
+    state: State,
+    position: ExpectSeq,
+    code: 'missing_state' | 'stale_write' = 'missing_state'
+  ): Promise<void> {
+    const { seq, entry } = position;
+    if (entry === undefined || seq === 0) return;
+    if (seq <= state.seq) {
+      const record = await this.#journalRecord(state, seq);
+      if (seq === state.seq && record.id !== state.head)
+        throw this.#changedJournal(state, 'the stored workspace head changed');
+      if (record.id === entry) return;
+    }
+    throw new WorkspaceError(
+      code,
+      'the workspace does not contain the acknowledged entry',
+      {
+        seq: state.seq,
+        expected: seq,
+      }
+    );
+  }
+
+  /** Replay whole entries after the client's last durable acknowledgment. */
+  async sync(
+    authorization: Authorization,
+    id: string,
+    input: SyncInput
+  ): Promise<SyncResult> {
+    const { after, limit = PAGE_ENTRIES } = parseSync(input);
+    const at = await this.#enter(authorization, 'read');
+    const state = await this.#open(at, id);
+    await this.#syncMembers(state);
+    this.#access(authorization, state);
+    await this.#syncJournal(state);
+    await this.#acknowledged(state, after);
+    const { seq, head } = state;
+    await this.#verifyTail(state);
+    const entries: SyncEntry[] = [];
+    let through = after;
+    let remaining = PAGE_ENTRIES;
+    while (through.seq < seq && entries.length < limit) {
+      const record = await this.#journalRecord(state, through.seq + 1);
+      if (record.previous !== through.entry)
+        throw this.#changedJournal(
+          state,
+          'the replay no longer follows the acknowledged journal'
+        );
+      // An advance can replace the whole tree. Invalidate the listing instead
+      // of reporting its empty overlay delta as a no-op.
+      if (record.changes.length > remaining) break;
+      const changes =
+        record.baseUpdate?.state === 'advanced' ? null : record.changes;
+      const position = { seq: record.seq, entry: record.id };
+      entries.push({
+        ...position,
+        changes,
+        ...(record.baseUpdate === undefined
+          ? {}
+          : { baseUpdate: record.baseUpdate }),
+      });
+      through = position;
+      if (changes === null) break;
+      remaining -= changes.length;
+      if (remaining === 0) break;
+    }
+    const more = through.seq < seq;
+    const next = more
+      ? (await this.#journalRecord(state, through.seq + 1)).previous
+      : head;
+    if (next !== through.entry)
+      throw this.#changedJournal(
+        state,
+        'the replay does not match the workspace'
+      );
+    await Promise.all([
+      this.#syncMembers(state),
+      this.#authority.recheck(authorization),
+    ]);
+    const access = this.#access(authorization, state);
+    return {
+      entries: entries.map((entry) => ({
+        ...entry,
+        changes: entry.changes?.filter((c) => access.allows(c.path)) ?? null,
+      })),
+      through,
+      more,
+    };
   }
 
   /**
@@ -1143,7 +1334,7 @@ export class Workspaces {
       'write',
       { id: request.retry, digest: requestDigest },
       request.batch,
-      request.expect?.seq,
+      request.expect,
       request.edits.map((edit) => ({ path: edit.path, expect: edit.expect })),
       async (state, base) => {
         const fresh = planned.filter(
@@ -1220,7 +1411,7 @@ export class Workspaces {
       'patch',
       { id: request.retry, digest: requestDigest },
       undefined,
-      request.expect?.seq,
+      request.expect,
       request.files.map((file) => ({ path: file.path, expect: file.expect })),
       async (state, base) => {
         const reader = this.#access(read, state);
@@ -2896,7 +3087,8 @@ export class Workspaces {
       // A field of the wrong shape fails while the id is worked out.
       if (!(error instanceof TypeError)) throw error;
     }
-    throw journalChanged(
+    throw this.#changedJournal(
+      state,
       read === undefined
         ? `the journal no longer holds entry ${seq}, which this service read before`
         : `the record stored as journal entry ${seq} is not the entry this service read before`
@@ -3437,6 +3629,8 @@ export class Workspaces {
             'scope_denied',
             'updating the base requires edit access to the whole repository'
           );
+        if (expect.entry !== undefined)
+          await this.#acknowledged(state, expect, 'stale_write');
         const earlier = state.retries.get(
           writerKey(authorization.subject, retry)
         );
@@ -3520,12 +3714,12 @@ export class Workspaces {
             seal
           );
         }
-        await Promise.all([
-          this.#authority.recheck(authorization),
-          read !== undefined && (compare || request !== undefined)
-            ? this.#authority.recheck(read)
-            : undefined,
-        ]);
+        await this.#verifyBoundary(
+          state,
+          authorization,
+          'append',
+          compare || request !== undefined ? read : undefined
+        );
         if (state.seq !== expect.seq) continue;
         const paused = integration?.files.some((f) => f.result === null);
         const baseUpdate: BaseUpdate = {
@@ -3611,6 +3805,8 @@ export class Workspaces {
         // Access is settled before the base is loaded, as in #commit, and
         // read again after, since the load awaits.
         this.#access(authorization, state);
+        if (request.expect?.entry !== undefined)
+          await this.#acknowledged(state, request.expect, 'stale_write');
         const base = await this.#base(state);
         await this.#syncCheckpoints(state);
         if (base.revision !== state.base.revision) continue;
@@ -3670,10 +3866,11 @@ export class Workspaces {
           at: this.#now(),
         };
         const record: CheckpointRecord = { ...body, id: checkpointId(body) };
-        if (access.symbols !== undefined) {
+        await this.#verifyBoundary(state, authorization, 'checkpoint');
+        if (access.symbols !== undefined)
           await this.#checkJournal(authorization, state, record);
-          if (state.seq !== record.journal.seq) continue;
-        }
+        if (state.seq !== record.journal.seq) continue;
+        this.#refuseDamaged(tenant, repo, id);
         if (
           !(await this.#create(
             checkpointKey(tenant, repo, id, record.seq),
@@ -4117,7 +4314,7 @@ export class Workspaces {
     kind: 'write' | 'patch',
     retry: JournalEntry['retry'],
     batch: BatchSequence | undefined,
-    expectedSeq: number | undefined,
+    expected: ExpectSeq | undefined,
     expects: readonly {
       readonly path: string;
       readonly expect?: string | null | undefined;
@@ -4142,6 +4339,8 @@ export class Workspaces {
         // revision. It is read again after the load, which awaits, so
         // everything from here to the create decides on one state.
         this.#access(authorization, state);
+        if (expected?.entry !== undefined)
+          await this.#acknowledged(state, expected, 'stale_write');
         const base = await this.#base(state);
         if (base.revision !== state.base.revision) continue;
         const access = this.#access(authorization, state);
@@ -4167,7 +4366,8 @@ export class Workspaces {
         // refusal says, and it stores nothing either way. The order comes
         // first, since it is the client's own and no other writer moves it.
         this.#inOrder(state, authorization.subject, batch);
-        this.#fresh(state, base, expectedSeq, expects);
+        this.#fresh(state, base, expected?.seq, expects);
+        const members = state.membersVersion;
         if (!checked) {
           // No entry carries this retry id, so the request stores something
           // new, and the host's check comes before it does. The check
@@ -4210,13 +4410,11 @@ export class Workspaces {
               );
             }
           );
-          // Storage checks and sealing can outlive a grant. Recheck even
-          // when every object was already present and custody never ran.
-          await Promise.all([
-            this.#syncMembers(state),
-            this.#authority.recheck(authorization),
-            this.#authority.recheck(reader),
-          ]);
+        }
+        if (state.membersVersion !== members || state.seq !== checkedAt)
+          continue;
+        await this.#verifyBoundary(state, authorization, 'append', reader);
+        if (plan !== null && reader !== undefined) {
           this.#checkTransaction(
             plan.transaction,
             paths,
@@ -4630,7 +4828,15 @@ export class Workspaces {
     };
   }
 
-  // Refuses a workspace whose journal the graph saw change (see #damaged).
+  // Once replay proves a journal changed, even a sequence-only write must
+  // stop. A mismatched client cursor alone is not evidence of store damage.
+  #changedJournal(state: State, message: string): WorkspaceError {
+    const { tenant, repo, id } = state.meta;
+    this.#damaged.add(damagedKey(tenant, repo, id));
+    return journalChanged(message);
+  }
+
+  // Refuses a workspace whose journal changed (see #damaged).
   #refuseDamaged(tenant: string, repo: string, id: string): void {
     if (this.#damaged.has(damagedKey(tenant, repo, id))) {
       const error = new WorkspaceError(
@@ -4864,7 +5070,7 @@ export class Workspaces {
   // another workspace's key is refused.
   #checkMeta(meta: WorkspaceMeta, at: Served, id: string): void {
     if (
-      meta.v !== 1 ||
+      (meta.v !== 1 && meta.v !== 2) ||
       meta.id !== id ||
       meta.tenant !== at.tenant ||
       meta.repo !== at.repo

@@ -5,6 +5,9 @@ import { describe, expect, test } from 'bun:test';
 
 import {
   APPEND_TRIES,
+  checkpointKey,
+  closeSession,
+  createWorkspaceHandler,
   entryId,
   type JournalEntry,
   journalKey,
@@ -64,6 +67,112 @@ const thrown = (run: Promise<unknown>): Promise<Error> =>
   );
 
 describe('multi-process coordination over a shared backend', () => {
+  test('THA-85: cached and restarted services refuse a gap before a later write', async () => {
+    const {
+      services: [reader, writer, appender],
+      alice,
+      backend,
+    } = await fleet(3);
+    const open = await holder(reader, alice);
+    const other = await holder(writer, alice);
+    const lagging = await holder(appender, alice);
+    const { id } = await reader.workspaces.create(await open.can('edit'), {
+      retry: 'create',
+    });
+    const save = (retry: string) => ({ retry, edits: [put('a', retry)] });
+    const after = await reader.workspaces.write(
+      await open.can('edit'),
+      id,
+      save('first')
+    );
+    await appender.workspaces.get(await lagging.can('read'), id, { after });
+    const edit = await other.can('edit');
+    await writer.workspaces.write(edit, id, save('second'));
+    await writer.workspaces.write(edit, id, save('third'));
+    const last = await writer.workspaces.write(edit, id, save('fourth'));
+    const missing = journalKey('acme', 'web', id, 2);
+    await backend.delete(missing);
+    await backend.delete(journalKey('acme', 'web', id, 3));
+    await refused(
+      writer.workspaces.write(edit, id, { ...save('fifth'), expect: last }),
+      'invalid_record'
+    );
+    await refused(
+      reader.workspaces.sync(await open.can('read'), id, { after }),
+      'invalid_record'
+    );
+    await refused(
+      appender.workspaces.write(await lagging.can('edit'), id, {
+        ...save('replacement'),
+        expect: after,
+      }),
+      'invalid_record'
+    );
+    expect(await backend.get(missing)).toBeUndefined();
+    const cold = await reader.reopen();
+    const fresh = await holder(cold, alice);
+    await refused(
+      cold.workspaces.sync(await fresh.can('read'), id, { after }),
+      'invalid_record'
+    );
+    const restarted = await reader.reopen();
+    const agent = await holder(restarted, alice);
+    await refused(
+      restarted.workspaces.checkpoint(await agent.can('edit'), id, {
+        expect: after,
+        name: 'broken',
+        retry: 'broken',
+      }),
+      'invalid_record'
+    );
+    expect(
+      await backend.get(checkpointKey('acme', 'web', id, 1))
+    ).toBeUndefined();
+  });
+
+  test('THA-85: revoking the owner during the journal check stops a base update', async () => {
+    const {
+      services: [one, two],
+      alice,
+      backend,
+    } = await fleet(2);
+    let checking = false;
+    const service = await one.reopen(
+      interceptBackend(backend, {
+        async get(key, next) {
+          if (checking && key === journalKey('acme', 'web', id, 1)) {
+            checking = false;
+            await closeSession({
+              tenant: 'acme',
+              service: one.authority.did,
+              url: 'http://service.test/acme',
+              fetch: createWorkspaceHandler(two),
+              actor: alice,
+              target: { credential: owner.token },
+            });
+          }
+          return next();
+        },
+      })
+    );
+    const owner = await holder(service, alice);
+    const edit = await owner.can('edit');
+    const { id } = await service.workspaces.create(edit, { retry: 'open' });
+    await service.workspaces.write(edit, id, {
+      retry: 'first',
+      edits: [put('a', 'one')],
+    });
+    checking = true;
+    await refused(
+      service.workspaces.updateBase(edit, id, {
+        expect: { seq: 1 },
+        retry: 'signal',
+      }),
+      'revoked'
+    );
+    expect(await backend.get(journalKey('acme', 'web', id, 2))).toBeUndefined();
+  });
+
   test('THA-11: a shared edit on another node invalidates the owner’s boundary', async () => {
     const {
       services: [one, two],
