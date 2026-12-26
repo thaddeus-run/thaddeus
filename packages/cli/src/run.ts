@@ -117,6 +117,7 @@ import {
   saveCliConfig,
 } from './config';
 import { type FileDiff, fileDiff, isBinary } from './diff';
+import { runFolder } from './folder';
 import { HELP, USAGE } from './help';
 import { runHub } from './hub';
 import { IdentityMissingError, initIdentity, loadIdentity } from './identity';
@@ -1355,6 +1356,8 @@ async function dispatch(
         else out(`default server set to ${url}`);
         return 0;
       }
+      case 'folder':
+        return await runFolder(rest, env, io);
       case 'portable':
         return await runPortable(rest, env, io);
       case 'hub':
