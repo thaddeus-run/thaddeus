@@ -275,14 +275,16 @@ export class WorkspaceClient {
     workspace: string | null,
     input: Record<string, unknown>,
     covered = false,
-    page?: { kind: RepositoryQuery['kind']; signal?: AbortSignal }
+    options?: { kind?: RepositoryQuery['kind']; signal?: AbortSignal }
   ): Promise<T> {
     // One token for the whole call: `renew` may run while this awaits, and
     // a patch's two proofs and the header must name the same credential.
     const token = this.#token;
     const full = covered ? { ...this.#covered, ...input } : input;
     const route =
-      page === undefined ? op : `queries/${encodeURIComponent(page.kind)}`;
+      options?.kind === undefined
+        ? op
+        : `queries/${encodeURIComponent(options.kind)}`;
     const path = `${new URL(this.url).pathname}/${encodeURIComponent(this.repo)}/workspaces/${workspace === null ? '' : `${workspace}/`}${route}`;
     const target = { tenant: this.tenant, repo: this.repo };
     let payload = full;
@@ -319,7 +321,7 @@ export class WorkspaceClient {
         [TOKEN_HEADER]: token,
         [PROOF_HEADER]: encodeProof(proveAction(this.#key, token, action)),
       },
-      page?.signal
+      options?.signal
     )) as T;
   }
 
@@ -386,7 +388,8 @@ export class WorkspaceClient {
   read(
     workspace: string,
     files: readonly (string | FileRequest)[],
-    at?: Snapshot
+    at?: Snapshot,
+    signal?: AbortSignal
   ): Promise<ReadResult> {
     return this.#call(
       'read',
@@ -395,7 +398,8 @@ export class WorkspaceClient {
         files: files.map((f) => (typeof f === 'string' ? { path: f } : f)),
         ...(at === undefined ? {} : { at }),
       },
-      at !== undefined
+      at !== undefined,
+      { signal }
     );
   }
 

@@ -251,6 +251,20 @@ describe('HTTP transport and sessions', () => {
       { path: 'src/lib.rs', edits: [{ find: 'run', replace: 'run_two' }] },
     ]);
 
+    const lifetime = new AbortController();
+    const beforeRead = seen.length;
+    const pending = one.client.read(
+      first.id,
+      ['src/lib.rs'],
+      undefined,
+      lifetime.signal
+    );
+    lifetime.abort();
+    expect(await pending.catch((error: unknown) => error)).toBe(
+      lifetime.signal.reason
+    );
+    expect(seen).toHaveLength(beforeRead);
+
     expect(
       text((await one.client.readFile(first.id, 'src/lib.rs'))?.bytes)
     ).toBe('pub fn run() { one() }\n');

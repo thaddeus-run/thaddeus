@@ -134,6 +134,13 @@ jobs:
         working-directory: ee/hub
         run: node_modules/.bin/playwright install --with-deps chromium
 
+      - name: Provision isolated Hub workers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap libseccomp2
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+
       - name: Test ThadHub
         run: |
           export AGENT=1
