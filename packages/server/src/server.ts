@@ -2,6 +2,7 @@ import {
   AgentRegistry,
   type Delegation,
   delegationPolicy,
+  SPEND_PER_LAND,
   verifyDelegation,
 } from '@thaddeus.run/agent';
 import { SymbolOpLog } from '@thaddeus.run/graph';
@@ -975,7 +976,7 @@ export function createServer(config: ServerConfig): Server {
           head: effects.head,
           agent: meter.agent,
           changes: meter.changes,
-          spend: 0,
+          spend: SPEND_PER_LAND,
         });
         let created = false;
         if (backend.putIfAbsent !== undefined) {
@@ -985,7 +986,7 @@ export function createServer(config: ServerConfig): Server {
           created = true;
         }
         if (created && reg.delegationFor(meter.agent) !== undefined) {
-          reg.record(meter.agent, meter.changes, 0);
+          reg.record(meter.agent, meter.changes, SPEND_PER_LAND);
         }
       }
       if (effects.contributions.length > 0) {

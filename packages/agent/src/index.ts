@@ -6,4 +6,4 @@ export {
 export type { Delegation, DelegationFields } from './delegation';
 export { AgentRegistry } from './registry';
 export type { Usage } from './registry';
-export { delegationPolicy } from './policy';
+export { delegationPolicy, SPEND_PER_LAND } from './policy';

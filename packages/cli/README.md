@@ -31,7 +31,7 @@ server reputation attester is a separate host-security role described below.
 | `next <tag>`                                                             | Find the first changes after a release                 |
 | `push [--no-land]`                                                       | Commit/upload; owner-sign the landing                  |
 | `land`                                                                   | Owner-land uploaded commits                            |
-| `grant <did> [--paths a,b] [--max-changes N] [--max-changes-per-hour N]` | Grant push rights to a DID/agent                       |
+| `grant <did> [--paths a,b] [--max-changes N] [--max-changes-per-hour N]` | Grant push rights. Add `--max-spend N` to cap lands    |
 | `revoke <did>`                                                           | Revoke a previously granted delegation                 |
 | `grants`                                                                 | List active grants for this repo                       |
 | `policy [set\|clear]`                                                    | Show or select repo land policy                        |

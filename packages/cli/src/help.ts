@@ -40,7 +40,7 @@ History & meaning
   releases [tag]                  list releases or show one
 
 Access & trust
-  grant  <did> [--paths a,b] [--max-changes N]  grant push to a DID/agent
+  grant  <did> [--paths a,b] [--max-changes N] [--max-spend N]  grant push to a DID/agent
   revoke <did>                                  revoke a grant and rotate keys
   grants                                        list active grants
   policy [set|clear]                            show or select repo land policy
@@ -428,7 +428,7 @@ thaddeus query references <name> [--json]
   List immutable releases newest-first, or show one release with its signer,
   view snapshot, notes, and artifact metadata. JSON signatures are base64.`,
 
-  grant: `thaddeus grant <did> [--paths a,b] [--max-changes N] [--max-changes-per-hour N] [--json]
+  grant: `thaddeus grant <did> [--paths a,b] [--max-changes N] [--max-spend N] [--max-changes-per-hour N] [--json]
 
   Grant <did> push access to the repo, scoped to --paths (globs, default **)
   and capped at --max-changes ops (default 1,000,000). Also shares the
@@ -437,6 +437,9 @@ thaddeus query references <name> [--json]
   is stale, since you can only share what you can decrypt.
   Delegates upload signed operations but cannot create branches or sign shared
   landings; the owner reviews their uploaded head IDs and signs the landing.
+  --max-spend caps successful lands per delegate in this repo (default 1,000,000).
+  Each land with new operations by the delegate costs one unit, regardless of
+  batch size. Retries cost nothing. Replacing the grant keeps the total.
   --max-changes-per-hour caps how many delegate-authored ops the owner may land
   within any trailing hour (default: no hourly cap).`,
 

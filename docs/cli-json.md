@@ -361,8 +361,8 @@ Release[]
 { id: string; reviewer: string; paths: string[]; maxVetoesPerHour: number; maxActiveVetoes: number }[]
 // thaddeus reviewer revoke <grant-id>
 { revoked: string; warnings: string[] }
-// thaddeus grant <did> [--paths] [--max-changes N] [--max-changes-per-hour N]
-{ agent: string; paths: string[]; maxChanges: number; maxChangesPerHour: number | null; shared: number }
+// thaddeus grant <did> [--paths] [--max-changes N] [--max-spend N] [--max-changes-per-hour N]
+{ agent: string; paths: string[]; maxChanges: number; maxSpend: number; maxChangesPerHour: number | null; shared: number }
 // thaddeus grants (existing shape)
 { agent: string; paths: string[]; maxChanges: number; maxSpend: number; maxChangesPerHour: number | null }[]
 // thaddeus revoke <did>   (recall_incomplete carries the same object in details)
