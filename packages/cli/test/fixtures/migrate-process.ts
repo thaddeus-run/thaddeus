@@ -28,6 +28,7 @@ import {
 } from '@thaddeus.run/migrate';
 import { FileBackend } from '@thaddeus.run/persist';
 import { unwrapKey } from '@thaddeus.run/store';
+import { servedBy, whileServedBy, Workspaces } from '@thaddeus.run/workspace';
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -79,7 +80,11 @@ try {
         subject: owner.did,
         kind: 'human',
         grants: [
-          { repo: REPO, scopes: ['read', 'edit', 'integrate'], paths: ['**'] },
+          {
+            repo: REPO,
+            scopes: ['read', 'edit', 'integrate', 'review'],
+            paths: ['**'],
+          },
         ],
       },
       {
@@ -129,7 +134,11 @@ const source = await Source.read(
     server: url,
   }
 );
-const use = await session(owner, ['read', 'edit', 'integrate'], ['**']);
+const use = await session(
+  owner,
+  ['read', 'edit', 'integrate', 'review'],
+  ['**']
+);
 const edit = await use('edit');
 const consentFile = join(dir, 'consent.txt');
 
@@ -278,4 +287,42 @@ if (mode === 'finish') {
         .length,
     })
   );
+}
+
+if (mode === 'checkpoints') {
+  const ws = new Workspaces({
+    authority,
+    custody,
+    backend,
+    served: servedBy(migrator),
+    whileServed: whileServedBy(migrator),
+  });
+  const { id } = await ws.create(edit, { retry: 'open' });
+  for (const name of ['draft', 'ready']) {
+    await ws.write(edit, id, {
+      retry: name,
+      edits: [
+        {
+          kind: 'write',
+          path: 'README.md',
+          bytes: new TextEncoder().encode(name),
+        },
+      ],
+    });
+    await ws.checkpoint(edit, id, { name, retry: name });
+  }
+  await ws.propose(edit, id, { checkpoint: 'draft' });
+  await ws.approve(await use('review'), id, { checkpoint: 'draft' });
+  await ws.propose(edit, id, { checkpoint: 'ready' });
+  const integrate = await use('integrate');
+  const landed = await ws.land(integrate, id, { checkpoint: 'ready' });
+  await authority.land(integrate, {
+    view: 'release',
+    attempt: 'new-view',
+    base: null,
+    revision: landed.revision,
+    changedPaths: (await migrator.tree(await use('read'), 'main')).map(
+      (e) => e.path
+    ),
+  });
 }

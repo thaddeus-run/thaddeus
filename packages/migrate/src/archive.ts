@@ -27,6 +27,7 @@ import { buildReport, evidenceDigest, type Report } from './report';
 
 /** An archive that passed `verifyArchive`, decoded. */
 export interface VerifiedArchive {
+  readonly token: string;
   readonly consent: Consent;
   readonly evidence: Evidence;
   readonly verified: VerifiedEvidence;
@@ -61,7 +62,8 @@ export function verifyArchive(
       `archive format ${JSON.stringify(parsed.format)} is not ${ARCHIVE_FORMAT}`
     );
   }
-  const consent = decodeConsent(parsed.consent as string);
+  if (typeof parsed.consent !== 'string') malformed('missing archive consent');
+  const consent = decodeConsent(parsed.consent);
   if (options.service !== undefined && consent.service !== options.service) {
     throw new MigrationError(
       'wrong_service',
@@ -150,7 +152,7 @@ export function verifyArchive(
       'the archive report differs from the one its contents produce'
     );
   }
-  return { consent, evidence, verified, files, report };
+  return { token: parsed.consent, consent, evidence, verified, files, report };
 }
 
 /**

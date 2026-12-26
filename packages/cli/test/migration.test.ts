@@ -252,6 +252,76 @@ test('the CLI user path, two killed migration processes and a second identity', 
   expect(result.plaintextWrites).toBe(8);
   expect(result.plaintextReads).toBeGreaterThan(0);
 
+  // THA-74. One checkpoint exists only in the workspace. The other
+  // advanced the trusted host beyond the original keyless migration.
+  const portable = (
+    home: string,
+    host: string,
+    step: string,
+    ...args: string[]
+  ) => cli(home, root, 'portable', step, 'acme/web', '--host', host, ...args);
+  const ownerDid = ok(cli(ownerHome, root, 'whoami')).trim();
+  const dest = ok(
+    portable(guestHome, 'dest', 'provision', '--owner', ownerDid)
+  ).trim();
+  const snapshot = (file: string) =>
+    ok(
+      portable(
+        ownerHome,
+        service,
+        'export',
+        '--to',
+        dest,
+        '--out',
+        file,
+        '--json'
+      )
+    );
+  snapshot('before');
+  const saved = fixture(
+    'checkpoints',
+    service,
+    keyless.url,
+    ownerHome,
+    guestHome
+  );
+  expect(saved.exitCode, saved.stderr.toString()).toBe(0);
+  const exported = JSON.parse(snapshot('move'));
+  expect(exported).toMatchObject({
+    versions: 6,
+    files: 6,
+    checkpoints: 2,
+    approvalsAndChecks: 1,
+  });
+  const restore = (file: string, host = 'dest', home = ownerHome) =>
+    portable(
+      home,
+      host,
+      'import',
+      '--from',
+      exported.source,
+      '--in',
+      file,
+      '--json'
+    );
+  expect(restore('move', 'dest', guestHome).code).toBe(1);
+  ok(portable(guestHome, 'other', 'provision', '--owner', ownerDid));
+  expect(JSON.parse(restore('move', 'other').out).error.code).toBe(
+    'wrong_service'
+  );
+  const restored = JSON.parse(ok(restore('move')));
+  expect(restored).toMatchObject(exported);
+  const verify = () =>
+    portable(ownerHome, 'dest', 'verify', '--from', exported.source, '--json');
+  expect(JSON.parse(ok(verify()))).toEqual(exported);
+  ok(portable(ownerHome, 'dest', 'rollback', '--yes'));
+  expect(verify().code).toBe(1);
+
+  // A stale archive must leave the rolled-back destination available for a fresh one.
+  expect(JSON.parse(restore('before').out).error.code).toBe('diverged');
+  const fresh = JSON.parse(snapshot('fresh'));
+  expect(JSON.parse(ok(restore('fresh')))).toMatchObject(fresh);
+
   // The keyless source was never changed: the shipped CLI still pulls,
   // clones and publishes it, and the untouched repository too.
   ok(cli(ownerHome, web, 'pull'));
