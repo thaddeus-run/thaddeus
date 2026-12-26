@@ -1,13 +1,15 @@
 import { byCodeUnit } from './codec';
 import { AuthorityError } from './errors';
 
-// The five separate authorities a credential can carry. None implies another:
+// Each operation has its own scope. None implies another:
 // an `edit` credential cannot read, and an `integrate` credential cannot edit.
 export const SCOPES = [
   'read',
   'edit',
   'execute',
-  'review',
+  'approve',
+  'veto',
+  'review', // Existing credentials and workspace calls spell approval this way.
   'integrate',
 ] as const;
 export type Scope = (typeof SCOPES)[number];
@@ -214,7 +216,7 @@ export function reaches(
   );
 }
 
-/** Throws unless `scope` is one of the five scopes. */
+/** Throws unless `scope` is a recognized scope. */
 export function assertScope(scope: unknown): asserts scope is Scope {
   if (!SCOPES.includes(scope as Scope)) {
     throw new AuthorityError(
@@ -259,8 +261,14 @@ export function canonicalGrants(grants: unknown): Grant[] {
     }
     for (const scope of scopes) assertScope(scope);
     for (const pattern of paths) assertPattern(pattern);
-    if (symbols !== undefined && scopes.includes('execute')) {
-      throw new AuthorityError('malformed', 'execution needs file authority');
+    if (
+      symbols !== undefined &&
+      (scopes.includes('execute') || scopes.includes('veto'))
+    ) {
+      throw new AuthorityError(
+        'malformed',
+        'execution and veto need file authority'
+      );
     }
     const left = canonicalExcept((grant as Record<string, unknown>).except);
     return {
@@ -275,6 +283,16 @@ export function canonicalGrants(grants: unknown): Grant[] {
   });
   return canonical.sort((a, b) =>
     byCodeUnit(JSON.stringify(a), JSON.stringify(b))
+  );
+}
+
+// The workspace wire protocol still signs approve as review. Treat both
+// spellings as one permission, including when collecting exclusions.
+function grantsScope(grant: Grant, scope: Scope): boolean {
+  return (
+    grant.scopes.includes(scope) ||
+    (scope === 'approve' && grant.scopes.includes('review')) ||
+    (scope === 'review' && grant.scopes.includes('approve'))
   );
 }
 
@@ -294,7 +312,7 @@ export function grantsCover(
   symbols?: SymbolScope
 ): boolean {
   const mine = grants.filter(
-    (grant) => grant.repo === repo && grant.scopes.includes(scope)
+    (grant) => grant.repo === repo && grantsScope(grant, scope)
   );
   // Test each id against grants covering this very path and operation.
   // Never combine a path from one grant with an id from a different one.
@@ -332,7 +350,7 @@ export function grantsSubsume(
       // Exclusions win over every inner grant of the scope too, so each of
       // them narrows what this grant asks for.
       const except = inner
-        .filter((g) => g.repo === grant.repo && g.scopes.includes(scope))
+        .filter((g) => g.repo === grant.repo && grantsScope(g, scope))
         .flatMap((g) => g.except ?? []);
       return grant.paths.every((pattern) =>
         grantsCover(outer, grant.repo, scope, pattern, except, grant.symbols)

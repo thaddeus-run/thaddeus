@@ -3,6 +3,7 @@ import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { describe, expect, test } from 'bun:test';
 
 import {
+  type Candidate,
   describeAttribution,
   type EvidenceRecord,
   type ServiceHeadRecord,
@@ -11,18 +12,22 @@ import {
 } from '../src';
 import { evidenceId } from '../src/evidence';
 import {
+  act,
   candidate,
   changePolicy,
   FaultyBackend,
   grant,
   HOUR,
+  Identity,
   issue,
   type Landing,
   landingWorld,
+  MAIN_RULE,
   refused,
   rejectsWith,
   revoke,
   TENANT,
+  use,
 } from './helpers';
 
 const FORMAT_1_KEYS = [
@@ -53,7 +58,7 @@ const AUTH_LAND = {
 } as const;
 
 async function vetoAuth(l: Landing) {
-  const authorization = await l.authorize(l.alice, 'review', ['src/auth/**']);
+  const authorization = await l.authorize(l.alice, 'veto', ['src/auth/**']);
   return () =>
     l.w.authority.veto(authorization, {
       view: 'main',
@@ -62,6 +67,109 @@ async function vetoAuth(l: Landing) {
 }
 
 describe('landing policy and evidence', () => {
+  test('THA-97 only allowlisted paths land automatically and failed attempts survive restart', async () => {
+    const rule = {
+      ...MAIN_RULE,
+      approvals: 0,
+      automation: {
+        paths: ['src/**'],
+        except: ['src/auth/**'],
+        maxAttempts: 1,
+      },
+    };
+    const l = await landingWorld({ rules: [rule] });
+    const pass = async (c: Candidate) => [(await l.check(c)).id];
+    const c = candidate(null);
+    const first = await l.land({ attempt: 'first', evidence: await pass(c) });
+    const next = candidate(first.id, 'next');
+    const changed = candidate(first.id, 'changed');
+    const original = {
+      attempt: 'fix',
+      base: first.id,
+      revision: next.revision,
+    };
+    await refused(l.land(original), 'requirements_unmet');
+    const on = await l.w.reopen();
+    const retry = {
+      ...original,
+      revision: changed.revision,
+      evidence: await pass(changed),
+    };
+    await refused(l.landOn(on, retry), 'requirements_unmet');
+    await refused(
+      l.landOn(on, { ...retry, attempt: 'again' }, l.integrator2),
+      'requirements_unmet'
+    );
+    const second = await l.landOn(on, {
+      ...original,
+      evidence: await pass(next),
+    });
+    const mixed = candidate(second.id, 'mixed', ['src/a.ts', 'unknown.txt']);
+    await refused(
+      l.land({
+        attempt: 'mixed',
+        base: second.id,
+        revision: mixed.revision,
+        changedPaths: mixed.paths,
+        evidence: await pass(mixed),
+      }),
+      'requirements_unmet'
+    );
+    const sensitive = candidate(second.id, 'protected', ['src/auth/token.ts']);
+    const input = {
+      attempt: 'protected',
+      base: second.id,
+      revision: sensitive.revision,
+      changedPaths: sensitive.paths,
+    };
+    const checks = await pass(sensitive);
+    const delegate = Identity.create();
+    const token = await issue(l.w, l.alice, {
+      subject: delegate.did,
+      kind: 'agent',
+      grants: [grant(['approve'])],
+    });
+    const agent = await use(l.w, delegate, token, act('approve', ['**']));
+    const automated = await l.w.authority.approve(agent, sensitive);
+    await refused(
+      l.land({ ...input, evidence: [automated.id, ...checks] }),
+      'requirements_unmet'
+    );
+    const approval = await l.approve(l.alice, sensitive);
+    const accepted = await l.land({
+      ...input,
+      evidence: [approval.id, ...checks],
+    });
+    expect(accepted.version).toBe(2);
+  });
+
+  test('THA-97 approval and veto are separate, and advance cannot skip review', async () => {
+    const rule = {
+      ...MAIN_RULE,
+      approvals: 0,
+      checks: [],
+      automation: { paths: [], maxAttempts: 0 },
+    };
+    const l = await landingWorld({ rules: [rule] });
+    const approve = await l.authorize(l.alice, 'approve');
+    const veto = await l.authorize(l.bob, 'veto');
+    await refused(
+      () => l.w.authority.veto(approve, { view: 'main', reason: 'hold' }),
+      'scope_denied'
+    );
+    await refused(l.w.authority.approve(veto, candidate(null)), 'scope_denied');
+    const integrate = await l.authorize(l.integrator, 'integrate');
+    await refused(
+      l.w.authority.advance(integrate, {
+        view: 'main',
+        expectedVersion: null,
+        revision: 'revision',
+        changedPaths: ['src/a.ts'],
+      }),
+      'requirements_unmet'
+    );
+  });
+
   test('writes chained verified format 2 records with audit; ruleless views need no evidence', async () => {
     const l = await landingWorld();
     const evidence = await l.evidence(candidate(null));
@@ -415,7 +523,7 @@ describe('landing retries and recovery', () => {
   test('recovers from pre-write and post-write head failures under contention and policy change', async () => {
     const b1 = new FaultyBackend();
     const l1 = await landingWorld({ backend: b1, rules: [] });
-    b1.arm('authority/head/', 'before');
+    b1.arm('authority/publication/', 'before');
     await rejectsWith(l1.land({ attempt: 'r' }), 'connection lost');
     expect(await b1.list('authority/head/')).toEqual([]);
     expect(await b1.list('authority/attempt/')).toHaveLength(1);
@@ -423,7 +531,7 @@ describe('landing retries and recovery', () => {
 
     const b2 = new FaultyBackend();
     const l2 = await landingWorld({ backend: b2, rules: [] });
-    b2.arm('authority/head/', 'before');
+    b2.arm('authority/publication/', 'before');
     await rejectsWith(l2.land({ attempt: 'r' }), 'connection lost');
     const other = await l2.land(
       { attempt: 'o', revision: 'rev-o' },
@@ -469,7 +577,7 @@ describe('standing vetoes', () => {
     );
     await refused(
       async () =>
-        l.w.authority.veto(await l.authorize(l.alice, 'review'), {
+        l.w.authority.veto(await l.authorize(l.alice, 'veto'), {
           view: 'main',
           reason: '',
         }),
@@ -504,27 +612,40 @@ describe('standing vetoes', () => {
 
   test('veto withdrawal is restricted to its author and vetoes/withdrawals survive restart', async () => {
     const l = await landingWorld({ rules: [] });
-    const veto = await vetoAuth(l);
-    const kept = await veto();
-    const { id } = await veto();
+    const kept = await (await vetoAuth(l))();
+    const scoped = await use(
+      l.w,
+      l.alice,
+      l.tokens.get(l.alice.did) ?? '',
+      act('veto', ['src/**', 'docs/**'], 'app', TENANT, ['docs/**'])
+    );
+    const { id } = await l.w.authority.veto(scoped, {
+      view: 'main',
+      reason: 'hold',
+    });
+    const target = { view: 'main', veto: id };
     await refused(
-      l.w.authority.withdrawVeto(await l.authorize(l.bob, 'review'), {
-        view: 'main',
-        veto: id,
-      }),
+      l.w.authority.withdrawVeto(await l.authorize(l.bob, 'veto'), target),
       'policy_denied'
     );
-    await l.w.authority.withdrawVeto(await l.authorize(l.alice, 'review'), {
-      view: 'main',
-      veto: id,
-    });
+    await refused(
+      l.w.authority.withdrawVeto(
+        await l.authorize(l.alice, 'veto', ['docs/**']),
+        target
+      ),
+      'scope_denied'
+    );
+    await l.w.authority.withdrawVeto(
+      await l.authorize(l.alice, 'veto', ['src/**']),
+      target
+    );
     const reopened = await l.w.reopen();
     const states = await reopened.authority.vetoes(TENANT, 'app', 'main');
     expect(
       Object.fromEntries(states.map((s) => [s.veto.id, s.status]))
     ).toEqual({ [kept.id]: 'standing', [id]: 'withdrawn' });
 
-    await l.w.authority.withdrawVeto(await l.authorize(l.alice, 'review'), {
+    await l.w.authority.withdrawVeto(await l.authorize(l.alice, 'veto'), {
       view: 'main',
       veto: kept.id,
     });
@@ -575,7 +696,7 @@ describe('standing vetoes', () => {
       ...body3,
       members: body3.members.map((m) =>
         m.subject === l3.alice.did
-          ? { ...m, grants: [grant(['review'], ['docs/**'])] }
+          ? { ...m, grants: [grant(['veto'], ['docs/**'])] }
           : m
       ),
     });

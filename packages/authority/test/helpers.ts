@@ -434,13 +434,13 @@ export interface Landing {
   body: (rules?: readonly LandingRule[]) => PolicyBody;
   authorize: (
     who: Identity,
-    scope: 'integrate' | 'review' | 'execute',
+    scope: Scope,
     paths?: string[]
   ) => Promise<Authorization>;
   authOn: (
     on: World,
     who: Identity,
-    scope?: 'integrate' | 'review' | 'execute',
+    scope?: Scope,
     paths?: string[]
   ) => Promise<Authorization>;
   approve: (who: Identity, c: Candidate) => ReturnType<Authority['approve']>;
@@ -481,8 +481,8 @@ export async function landingWorld(
   const members = [
     member(integrator, 'worker', [grant(['integrate'])]),
     member(integrator2, 'worker', [grant(['integrate'])]),
-    member(alice, 'human', [grant(['review'])]),
-    member(bob, 'human', [grant(['review'])]),
+    member(alice, 'human', [grant(['approve', 'veto'])]),
+    member(bob, 'human', [grant(['approve', 'veto'])]),
     member(docs, 'human', [grant(['review'], ['docs/**'])]),
     member(lead, 'human', [grant(['integrate', 'review'])]),
     member(runner, 'worker', [grant(['execute'])]),
@@ -502,16 +502,13 @@ export async function landingWorld(
   const authOn = (
     on: World,
     who: Identity,
-    scope: 'integrate' | 'review' | 'execute' = 'integrate',
+    scope: Scope = 'integrate',
     paths: string[] = ['**']
   ) => use(on, who, tokens.get(who.did) ?? '', act(scope, paths));
-  const authorize = (
-    who: Identity,
-    scope: 'integrate' | 'review' | 'execute',
-    paths: string[] = ['**']
-  ) => authOn(w, who, scope, paths);
+  const authorize = (who: Identity, scope: Scope, paths: string[] = ['**']) =>
+    authOn(w, who, scope, paths);
   const approve = async (who: Identity, c: Candidate) =>
-    w.authority.approve(await authorize(who, 'review'), c);
+    w.authority.approve(await authorize(who, 'approve'), c);
   const check = async (
     c: Candidate,
     res: CheckResult = { name: 'test', outcome: 'pass' }
@@ -553,7 +550,7 @@ export const authorizeOn = (
   l: Landing,
   on: World,
   who: Identity,
-  scope: 'integrate' | 'review' | 'execute' = 'integrate',
+  scope: Scope = 'integrate',
   paths: string[] = ['**']
 ): Promise<Authorization> => l.authOn(on, who, scope, paths);
 

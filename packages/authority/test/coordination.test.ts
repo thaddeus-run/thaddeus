@@ -155,10 +155,10 @@ describe('cross-authority visibility', () => {
     const first = await l.land({ attempt: 'a' });
     expect((await b.authority.head(TENANT, 'app', 'main'))?.id).toBe(first.id);
 
-    const veto = await l.w.authority.veto(
-      await l.authorize(l.alice, 'review'),
-      { view: 'main', reason: 'not this week' }
-    );
+    const veto = await l.w.authority.veto(await l.authorize(l.alice, 'veto'), {
+      view: 'main',
+      reason: 'not this week',
+    });
     const blocked = await refused(
       b.authority.land(
         await authorizeOn(l, b, l.integrator),
@@ -168,7 +168,7 @@ describe('cross-authority visibility', () => {
     );
     expect(blocked.message).toContain(veto.id);
 
-    await l.w.authority.withdrawVeto(await l.authorize(l.alice, 'review'), {
+    await l.w.authority.withdrawVeto(await l.authorize(l.alice, 'veto'), {
       view: 'main',
       veto: veto.id,
     });
@@ -179,7 +179,7 @@ describe('cross-authority visibility', () => {
     expect(second.version).toBe(1);
 
     await revoke(l.w, TENANT, l.admin, { did: l.integrator.did });
-    await l.w.authority.veto(await l.authorize(l.alice, 'review'), {
+    await l.w.authority.veto(await l.authorize(l.alice, 'veto'), {
       view: 'main',
       reason: 'hold',
     });
@@ -196,6 +196,9 @@ describe('cross-authority visibility', () => {
 });
 
 describe('in-flight gate changes', () => {
+  const holdPublication = (w: World) =>
+    holdBackend(w.backend, 'putIfAbsent', 'authority/publication/');
+
   test('revocation, veto, policy change, or same-process refresh while in flight refuses landing', async () => {
     for (const kind of ['revoke', 'veto', 'policy'] as const) {
       const l = await landingWorld({
@@ -213,10 +216,10 @@ describe('in-flight gate changes', () => {
       if (kind === 'revoke') {
         await revoke(l.w, TENANT, l.admin, { did: l.integrator.did });
       } else if (kind === 'veto') {
-        await l.w.authority.veto(
-          await l.authorize(l.bob, 'review', ['src/**']),
-          { view: 'main', reason: 'wait' }
-        );
+        await l.w.authority.veto(await l.authorize(l.bob, 'veto', ['src/**']), {
+          view: 'main',
+          reason: 'wait',
+        });
       } else {
         await changePolicy(l.w, TENANT, l.admin, 0, l.body());
       }
@@ -248,30 +251,88 @@ describe('in-flight gate changes', () => {
     expect(await l.w.authority.head(TENANT, 'app', 'main')).toBeNull();
   });
 
-  test('gate change after last read commits with audited gate positions; churning gates conflict', async () => {
+  test('THA-97 a gate change between the last read and head publication wins across authorities', async () => {
+    for (const kind of ['revoke', 'veto', 'policy'] as const) {
+      const l = await landingWorld({ rules: [] });
+      const held = holdPublication(l.w);
+      const a = await another(l.w, { backend: held.backend });
+      const inFlight = l.landOn(a, { attempt: 'x' });
+      await held.entered;
+      if (kind === 'revoke')
+        await revoke(l.w, TENANT, l.admin, { did: l.integrator.did });
+      else if (kind === 'veto')
+        await l.w.authority.veto(await l.authorize(l.bob, 'veto'), {
+          view: 'main',
+          reason: 'hold',
+        });
+      else await changePolicy(l.w, TENANT, l.admin, 0, l.body([MAIN_RULE]));
+      held.release();
+      await refused(
+        inFlight,
+        kind === 'revoke'
+          ? 'revoked'
+          : kind === 'veto'
+            ? 'vetoed'
+            : 'requirements_unmet'
+      );
+      const restarted = await l.w.reopen();
+      expect(await restarted.authority.head(TENANT, 'app', 'main')).toBeNull();
+      expect(
+        (await restarted.authority.audit(TENANT)).find(
+          (r) => r.event === 'history.land'
+        )?.outcome
+      ).toBe('deny');
+    }
+  });
+
+  test('THA-97 a revoked session or removed admin cannot lift a veto in flight', async () => {
     const l = await landingWorld({ rules: [] });
-    const held = holdBackend(l.w.backend, 'putIf', 'authority/attempt/');
+    const veto = await l.w.authority.veto(await l.authorize(l.alice, 'veto'), {
+      view: 'main',
+      reason: 'hold',
+    });
+    const token = await issue(l.w, l.alice, {
+      kind: 'human',
+      grants: [grant(['veto'])],
+    });
+    const held = holdPublication(l.w);
     const a = await another(l.w, { backend: held.backend });
-    const auth = await authorizeOn(l, a, l.integrator);
-    const inFlight = a.authority.land(auth, landInput({ attempt: 'x' }));
+    const withdrawing = a.authority.withdrawVeto(
+      await use(a, l.alice, token, act('veto', ['**'])),
+      { view: 'main', veto: veto.id }
+    );
+    await held.entered;
+    await revoke(l.w, TENANT, l.admin, { credential: token });
+    held.release();
+    await refused(withdrawing, 'revoked');
+
+    const pending = holdPublication(l.w);
+    const b = await another(l.w, { backend: pending.backend });
+    const revoking = revoke(b, TENANT, l.admin, { did: l.alice.did });
+    await pending.entered;
+    await changePolicy(l.w, TENANT, l.admin, 0, {
+      ...l.body(),
+      admins: [l.bob.did],
+    });
+    pending.release();
+    await refused(revoking, 'not_an_admin');
+    await refused(l.land({ attempt: 'blocked' }), 'vetoed');
+  });
+
+  test('THA-97 a later revocation finishes a winning head before it returns', async () => {
+    const l = await landingWorld({ rules: [] });
+    const held = holdBackend(l.w.backend, 'putIfAbsent', 'authority/head/');
+    const a = await another(l.w, { backend: held.backend });
+    const inFlight = l.landOn(a, { attempt: 'winner' });
     await held.entered;
     await revoke(l.w, TENANT, l.admin, { did: l.integrator.did });
+    const head = await l.w.authority.head(TENANT, 'app', 'main');
     held.release();
-    const rec = await inFlight;
-    expect(rec.version).toBe(0);
-    const [entry] = (await a.authority.audit(TENANT)).filter(
-      (r) => r.event === 'history.land'
-    );
-    expect(entry?.outcome).toBe('allow');
-    expect(entry?.gates).toEqual({ policy: 0, revocations: 0, vetoes: 0 });
-    await refused(
-      a.authority.land(
-        auth,
-        landInput({ attempt: 'y', base: rec.id, revision: 'rev-2' })
-      ),
-      'revoked'
-    );
+    expect(head?.id).toBe((await inFlight).id);
+    await refused(l.land({ attempt: 'later', base: head?.id }), 'revoked');
+  });
 
+  test('churning gates conflict', async () => {
     const m = await landingWorld({ rules: [] });
     let signed = 0;
     const churn: ServiceSigner = {
@@ -345,6 +406,11 @@ describe('lost answers and storage integrity', () => {
       'not_a_member'
     );
 
+    backend.arm(`authority/policy/${TENANT}/000000000002`, 'before');
+    const update = () => changePolicy(b, TENANT, other, 1, handover);
+    await rejectsWith(update(), 'connection lost');
+    expect(await update()).toMatchObject({ version: 2 });
+
     backend.arm('authority/revocation/');
     await rejectsWith(
       revoke(l.w, TENANT, other, { did: l.integrator.did }),
@@ -366,7 +432,7 @@ describe('lost answers and storage integrity', () => {
 
     backend.arm('authority/vetolog/');
     await rejectsWith(
-      l.w.authority.veto(await l.authorize(l.alice, 'review'), {
+      l.w.authority.veto(await l.authorize(l.alice, 'veto'), {
         view: 'main',
         reason: 'hold',
         attempt: 'v-1',
@@ -374,7 +440,7 @@ describe('lost answers and storage integrity', () => {
       'connection lost'
     );
     const retried = await b.authority.veto(
-      await authorizeOn(l, b, l.alice, 'review'),
+      await authorizeOn(l, b, l.alice, 'veto'),
       { view: 'main', reason: 'hold', attempt: 'v-1' }
     );
     expect(await backend.list('authority/vetolog/')).toHaveLength(1);
@@ -384,7 +450,7 @@ describe('lost answers and storage integrity', () => {
       )
     ).toHaveLength(1);
     await refused(
-      b.authority.veto(await authorizeOn(l, b, l.alice, 'review'), {
+      b.authority.veto(await authorizeOn(l, b, l.alice, 'veto'), {
         view: 'main',
         reason: 'other',
         attempt: 'v-1',
@@ -392,14 +458,14 @@ describe('lost answers and storage integrity', () => {
       'attempt_reused'
     );
     const releaseVeto = await l.w.authority.veto(
-      await l.authorize(l.alice, 'review'),
+      await l.authorize(l.alice, 'veto'),
       { view: 'release', reason: 'hold', attempt: 'v-1' }
     );
     expect(releaseVeto.id).not.toBe(retried.id);
 
     backend.arm('authority/vetolog/');
     await rejectsWith(
-      l.w.authority.withdrawVeto(await l.authorize(l.alice, 'review'), {
+      l.w.authority.withdrawVeto(await l.authorize(l.alice, 'veto'), {
         view: 'main',
         veto: retried.id,
       }),
@@ -407,7 +473,7 @@ describe('lost answers and storage integrity', () => {
     );
     const at = l.w.clock.now();
     l.w.clock.advance(60_000);
-    await b.authority.withdrawVeto(await authorizeOn(l, b, l.alice, 'review'), {
+    await b.authority.withdrawVeto(await authorizeOn(l, b, l.alice, 'veto'), {
       view: 'main',
       veto: retried.id,
     });

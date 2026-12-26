@@ -6,10 +6,10 @@ The authorization contract for a trusted Thaddeus service, as decided in
 Browsers, external agents and integration workers all go through it.
 
 - `Authority` keeps each tenant's versioned policy, issues short-lived
-  credentials with separate `read`, `edit`, `execute`, `review` and `integrate`
-  scopes limited by repository and path, and revokes them. Every use is signed
-  by the credential's holder key with a single-use nonce and checked against the
-  policy current at that moment.
+  credentials with separate `read`, `edit`, `execute`, `approve`, `veto`, and
+  `integrate` scopes limited by repository and path, and revokes them. Every use
+  is signed by the credential's holder key with a single-use nonce and checked
+  against the policy current at that moment.
 - `KeyCustody` encrypts repository content with a data key per repository,
   stored only wrapped by a root key provider. Plaintext goes in under an `edit`
   authorization and out under a `read` authorization, and every access is
@@ -22,15 +22,15 @@ Browsers, external agents and integration workers all go through it.
   authorization, only if the view's head is still the candidate's base. A retry
   of the same attempt gets the landed record back instead of landing twice. The
   record (format 2) names the attempt and the evidence it cited.
-- `Authority.approve` and `recordCheck` record approvals (`review` scope) and
+- `Authority.approve` and `recordCheck` record approvals (`approve` scope) and
   check results (`execute` scope) for one exact candidate under the current
   policy version. A tenant policy's `landing` rules say how many approvals and
   which passing checks a view needs.
-- `Authority.veto` records a standing veto over a reviewer's paths on one view;
-  it refuses every landing that changes those paths until the reviewer withdraws
-  it. It also lapses when the credential that recorded it is revoked or the
-  policy stops granting the reviewer review over those paths. The credential
-  expiring does not lift it.
+- `Authority.veto` requires `veto` to block changes to a reviewer's paths on one
+  view. It refuses every landing that changes those paths until the reviewer
+  withdraws it. It also lapses when the credential that recorded it is revoked
+  or the policy removes veto authority over those paths. The credential expiring
+  does not lift it.
 - `Authority.queue` and `redeem` carry an authorization through a work queue and
   re-check it when the work starts.
 
@@ -143,14 +143,51 @@ again. After an unknown outcome, retry with the same attempt and the same input.
 An authorization belongs to the `Authority` that issued it, so after a restart,
 or once it has expired, authorize the same principal again first.
 
-The shipped `@thaddeus.run/server` does not use this package yet. Remote
-workspaces (THA-152), the query API (THA-148), the browser boundary (THA-89) and
-integration agents (THA-155) put it behind routes. The
-[authority design](../../docs/superpowers/specs/2026-11-06-tha-150-trusted-service-authority-design.md)
-and the
-[landing design](../../docs/superpowers/specs/2026-12-09-tha-67-shared-head-advancement-design.md)
-hold the full contract and its limits, and `LocalRootKey` is for development
-only.
+## Limit automated landings
+
+The trusted workspace service passes the proposal's full diff to
+`Authority.land`. The legacy server still uses owner-signed heads.
+
+A tenant admin can add an `automation` rule to one repository and view. This
+rule lets an integrator land changes under `src/` after the test passes. Changes
+under `src/auth/` or outside `src/` also need human approval.
+
+```ts
+const landing = [
+  {
+    repo: 'app',
+    view: 'main',
+    approvals: 0,
+    checks: ['test'],
+    automation: {
+      paths: ['src/**'],
+      except: ['src/auth/**'],
+      maxAttempts: 2,
+    },
+  },
+];
+```
+
+Every changed path must match. Exclusions win. The service uses the current
+policy and exact paths, so a stale or unknown semantic classification cannot
+reduce review. A human approval must come from another principal using their own
+human session. An agent acting for that person cannot supply it. The view's
+approval count, checks and standing vetoes still apply.
+
+The limit is 0 to 64 attempts per base across all integrators. A missing or
+failed check spends an attempt. A retry of the same attempt and candidate can
+add evidence without spending again. A new attempt ID, revision or path set
+costs another attempt. The count survives restarts and policy changes. After the
+limit, a new attempt needs human approval. A limit of zero requires human
+approval every time. `advance` cannot cite evidence or an attempt, so use `land`
+on these views. Without `automation`, the existing view rules apply.
+
+The workspace API signs approval requests as `review`. Existing `review` grants
+and credentials authorize approval only. Grant `veto` separately to record or
+withdraw vetoes. Withdrawal must cover every vetoed path. Existing vetoes retain
+their original grant check.
+
+## Concurrent policy changes
 
 Several service processes may open authorities over one backend whose
 conditional writes are `shared`, such as `S3Backend`. Each reads its tenant's
@@ -161,10 +198,14 @@ stay synchronous and answer from what the process last read; call
 `await authority.recheck(authorization)` or `await authority.refresh(tenant)`
 where another process's change must count. Pass `attempt` to `veto` to make a
 retry safe, and `clockSkewMs` to `Authority.open` when the processes' clocks may
-differ by more than a second. The
-[THA-68 design](../../docs/superpowers/specs/2026-12-10-tha-68-multi-node-coordination-design.md)
-has the boundaries, including the one a landing already past its last read can
-cross.
+differ by more than a second.
+
+The service orders head writes, policy changes, revocations and vetoes with
+atomic creates in one sequence per tenant. A landing checks the gates after it
+finds the next empty slot. If another writer takes that slot, the landing checks
+again. A competing writer or a restart can finish a winning write before the
+next one starts. Each completed write leaves a small marker. Run the same
+authority version on all writers to a store.
 
 ## Verify a portable checkpoint check
 

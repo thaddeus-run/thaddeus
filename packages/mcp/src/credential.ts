@@ -1,6 +1,7 @@
 import {
   canonicalSymbols,
   type Scope,
+  SCOPES,
   type SymbolScope,
 } from '@thaddeus.run/authority';
 import { Identity } from '@thaddeus.run/identity';
@@ -69,13 +70,7 @@ function fail(path: string, why: string): never {
   throw new CredentialError(`${path} is not an agent credential file: ${why}`);
 }
 
-const SCOPE_NAMES: readonly string[] = [
-  'read',
-  'edit',
-  'execute',
-  'review',
-  'integrate',
-];
+const SCOPE_NAMES: readonly string[] = SCOPES;
 
 function strings(path: string, what: string, value: unknown): string[] {
   if (!Array.isArray(value) || value.some((v) => typeof v !== 'string')) {

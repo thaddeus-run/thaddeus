@@ -4,7 +4,9 @@ import { type HolderKey, POLICY_DOMAIN, type Proof, proveBody } from './proof';
 import {
   assertKind,
   assertName,
+  assertPattern,
   assertTenant,
+  canonicalExcept,
   canonicalGrants,
   type Grant,
   type PrincipalKind,
@@ -28,6 +30,13 @@ export interface LandingRule {
   readonly view: string;
   readonly approvals: number;
   readonly checks: readonly string[];
+  // A candidate outside these paths or past the limit needs a separate
+  // human approval. The view's approvals and checks always apply.
+  readonly automation?: {
+    readonly paths: readonly string[];
+    readonly except?: readonly string[];
+    readonly maxAttempts: number;
+  };
 }
 
 // What a tenant admin edits: who administers the tenant and who holds what.
@@ -117,6 +126,38 @@ export function assertCheckName(name: unknown): asserts name is string {
   }
 }
 
+// Automation is an allowlist. Only exact paths from the trusted diff are
+// classified. A semantic hint, even a fresh one, cannot lower a requirement.
+function canonicalAutomation(
+  value: unknown
+): NonNullable<LandingRule['automation']> {
+  if (value === null || typeof value !== 'object')
+    throw new AuthorityError('malformed', 'automation must be an object');
+  const { paths, except, maxAttempts } = value as Record<string, unknown>;
+  if (!Array.isArray(paths) || paths.length > 10_000)
+    throw new AuthorityError(
+      'malformed',
+      'automation needs a list of at most 10000 path patterns'
+    );
+  for (const pattern of paths) assertPattern(pattern);
+  if (
+    typeof maxAttempts !== 'number' ||
+    !Number.isSafeInteger(maxAttempts) ||
+    maxAttempts < 0 ||
+    maxAttempts > 64
+  )
+    throw new AuthorityError(
+      'malformed',
+      'automation allows 0 to 64 attempts per base'
+    );
+  const excluded = canonicalExcept(except);
+  return {
+    paths: [...new Set(paths as string[])].sort(byCodeUnit),
+    ...(excluded.length > 0 ? { except: excluded } : {}),
+    maxAttempts,
+  };
+}
+
 // Validates landing rules and returns them sorted by repository and view,
 // one rule per view.
 function canonicalLandingRules(rules: unknown): LandingRule[] {
@@ -132,7 +173,10 @@ function canonicalLandingRules(rules: unknown): LandingRule[] {
     if (rule === null || typeof rule !== 'object') {
       throw new AuthorityError('malformed', 'each landing rule is an object');
     }
-    const { repo, view, approvals, checks } = rule as Record<string, unknown>;
+    const { repo, view, approvals, checks, automation } = rule as Record<
+      string,
+      unknown
+    >;
     assertName('landing rule repo', repo);
     assertName('landing rule view', view);
     const key = JSON.stringify([repo, view]);
@@ -163,13 +207,25 @@ function canonicalLandingRules(rules: unknown): LandingRule[] {
     const names = [...new Set(checks as string[])].sort(byCodeUnit);
     // Each approval and each check takes one cited id, so a rule that needs
     // more than a landing may cite could never be met.
-    if ((approvals as number) + names.length > MAX_EVIDENCE) {
+    const needed = Math.max(
+      approvals as number,
+      automation === undefined ? 0 : 1
+    );
+    if (needed + names.length > MAX_EVIDENCE) {
       throw new AuthorityError(
         'malformed',
         `a landing rule may need at most ${MAX_EVIDENCE} approvals and checks together`
       );
     }
-    return { repo, view, approvals: approvals as number, checks: names };
+    return {
+      repo,
+      view,
+      approvals: approvals as number,
+      checks: names,
+      ...(automation === undefined
+        ? {}
+        : { automation: canonicalAutomation(automation) }),
+    };
   });
   return canonical.sort((a, b) =>
     a.repo === b.repo ? byCodeUnit(a.view, b.view) : byCodeUnit(a.repo, b.repo)

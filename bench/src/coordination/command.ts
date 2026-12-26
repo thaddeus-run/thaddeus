@@ -118,7 +118,7 @@ export async function seedStore(
       {
         subject: identity(config.cast.reviewer).did,
         kind: 'human',
-        grants: [{ repo: REPO, scopes: ['review'], paths: ['**'] }],
+        grants: [{ repo: REPO, scopes: ['veto'], paths: ['**'] }],
       },
       {
         subject: identity(config.cast.churn).did,
@@ -169,18 +169,18 @@ export async function gatekeeper(
     };
     await authority.revoke(request, proveRevoke(admin, request));
   };
-  const issued = async (who: Identity, scope: 'execute' | 'review') => {
+  const issued = async (who: Identity, scope: 'execute' | 'veto') => {
     const request: IssueRequest = {
       service: authority.did,
       tenant,
       principal: who.did,
       subject: who.did,
-      kind: scope === 'review' ? 'human' : 'worker',
+      kind: scope === 'veto' ? 'human' : 'worker',
       grants: [{ repo: REPO, scopes: [scope], paths: ['**'] }],
     };
     return (await authority.issue(request, proveIssue(who, request))).token;
   };
-  const reviewToken = await issued(reviewer, 'review');
+  const reviewToken = await issued(reviewer, 'veto');
   let changes = 0;
   let victimRevokedAt: number | null = null;
   const victim = identity(config.agentSeeds[agentKey(0, 0)] ?? '');
@@ -201,7 +201,7 @@ export async function gatekeeper(
   while (!options.stop()) {
     await revoke({ credential: await issued(churn, 'execute') });
     const action = {
-      scope: 'review' as const,
+      scope: 'veto' as const,
       tenant,
       repo: REPO,
       paths: ['docs/**'],

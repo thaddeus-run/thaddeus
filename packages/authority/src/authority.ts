@@ -79,8 +79,10 @@ import {
   assertScope,
   assertTenant,
   canonicalGrants,
+  type Grant,
   grantsCover,
   grantsSubsume,
+  patternCovers,
   type PrincipalKind,
   reaches,
   type Scope,
@@ -383,6 +385,20 @@ function retried(
   return landed;
 }
 
+// A pattern excluded in full blocks nothing. A partial exclusion still
+// requires authority over the rest of the pattern.
+function coversVeto(
+  grants: readonly Grant[],
+  scope: Scope,
+  veto: VetoRecord
+): boolean {
+  return veto.paths.every(
+    (path) =>
+      veto.except.some((excluded) => patternCovers(excluded, path)) ||
+      grantsCover(grants, veto.repo, scope, path, veto.except)
+  );
+}
+
 // A retry of a veto whose id is already logged gets that veto back, but
 // only when it asks for the same veto: same principal, paths and reason.
 function sameVeto(
@@ -601,11 +617,9 @@ const evidenceKey = (tenant: string, id: string): string =>
  * records are sequential logs written with atomic creates; before deciding,
  * an authority reads its tenant's logs forward from what it has cached, so a
  * change another process acknowledged is seen by the next decision. Its
- * caches only save reads. Inside one process a tenant's revocations and
- * policy changes also wait for landings already running, and landings that
- * arrive after them wait for them; across processes a landing that had
- * finished its last read may still commit after one. The THA-68 design has
- * the boundaries.
+ * caches only save reads. Gate changes and heads compete for the same
+ * tenant's next publication slot. Any writer can finish a winning write
+ * after a crash, before it takes the next slot.
  */
 export class Authority {
   readonly did: string;
@@ -634,6 +648,7 @@ export class Authority {
   // Every veto of a view by its id, loaded on first use like the heads.
   readonly #vetoes = new Map<string, ViewVetoes>();
   readonly #locks = new Locks();
+  readonly #published = new Map<string, number>();
   #auditSeq = 0;
 
   private constructor(options: AuthorityOptions) {
@@ -713,6 +728,22 @@ export class Authority {
   }
 
   async #load(): Promise<void> {
+    // Only the last publication in a tenant can be unfinished.
+    for (const key of await this.#backend.list('authority/publication/')) {
+      const [, , tenant, seq] = key.split('/');
+      assertTenant(tenant);
+      if (!/^\d{12}$/.test(seq))
+        throw new AuthorityError(
+          'invalid_claim',
+          'invalid publication sequence'
+        );
+      this.#published.set(
+        tenant,
+        Math.max(this.#published.get(tenant) ?? 0, Number(seq))
+      );
+    }
+    for (const tenant of this.#published.keys())
+      await this.#nextPublication(tenant);
     const latest = new Map<string, string>();
     for (const key of await this.#backend.list(POLICY_PREFIX)) {
       const tenant = key.slice(POLICY_PREFIX.length).split('/')[0] ?? '';
@@ -920,21 +951,43 @@ export class Authority {
   // entry that won it and tries the next.
   async #appendRevocation(
     tenant: string,
-    fields: Omit<RevocationEntry, 'tenant' | 'seq'>
+    fields: Omit<RevocationEntry, 'tenant' | 'seq'>,
+    holdsCredential = false
   ): Promise<void> {
+    // A holder may always revoke its own credential. Every other
+    // revocation depends on the policy in force at publication.
+    const recheck = async () => {
+      if (holdsCredential) return;
+      await this.#syncTenant(tenant);
+      const policy = this.policy(tenant);
+      if (
+        !policy.admins.includes(fields.by) &&
+        !(fields.did === fields.by && memberOf(policy, fields.by) !== undefined)
+      )
+        throw new AuthorityError(
+          'not_an_admin',
+          `${fields.by} may not revoke ${fields.did ?? 'this credential'}`
+        );
+    };
     for (let tries = 0; tries < APPEND_TRIES; tries++) {
       const seq = this.#revocationNext.get(tenant) ?? 0;
       const entry: RevocationEntry = { tenant, seq, ...fields };
-      const won = await this.#create(revocationLogKey(tenant, seq), entry);
-      const stored = won
-        ? entry
-        : await this.#read<RevocationEntry>(revocationLogKey(tenant, seq));
+      const won = await this.#publish(
+        tenant,
+        revocationLogKey(tenant, seq),
+        entry,
+        recheck
+      );
+      const stored =
+        won === true
+          ? entry
+          : await this.#read<RevocationEntry>(revocationLogKey(tenant, seq));
       if (stored === undefined) continue;
       this.#applyRevocation(stored);
       if (seq + 1 > (this.#revocationNext.get(tenant) ?? 0)) {
         this.#revocationNext.set(tenant, seq + 1);
       }
-      if (won) return;
+      if (won === true) return;
     }
     throw new AuthorityError(
       'conflict',
@@ -1093,13 +1146,16 @@ export class Authority {
             changedAt: this.#now(),
           });
           if (
-            !(await this.#create(
+            (await this.#publish(
+              change.tenant,
               policyKey(change.tenant, next.version),
               storedPolicy(next)
-            ))
+            )) === false
           ) {
-            // Another process wrote that version after this one read.
+            // We may have finished this very change after a lost answer.
             await this.#syncTenant(change.tenant);
+            const recovered = await this.#sameChange(change, wanted);
+            if (recovered !== null) return recovered;
             throw new AuthorityError(
               'conflict',
               `another change already wrote policy version ${next.version}`
@@ -1281,9 +1337,6 @@ export class Authority {
             this.#consumeProof(request.actor, proof),
             this.#syncTenant(request.tenant),
           ]);
-          const isAdmin = this.policy(request.tenant).admins.includes(
-            request.actor
-          );
           const at = this.#now();
           if (claims !== undefined) {
             if (claims.tenant !== request.tenant) {
@@ -1292,27 +1345,19 @@ export class Authority {
                 'the credential belongs to another tenant'
               );
             }
-            if (!isAdmin && !holds) {
-              throw new AuthorityError(
-                'not_an_admin',
-                `${request.actor} may not revoke this credential`
-              );
-            }
-            await this.#appendRevocation(request.tenant, {
-              credential: claims.id,
-              at,
-              by: request.actor,
-            });
+            await this.#appendRevocation(
+              request.tenant,
+              {
+                credential: claims.id,
+                at,
+                by: request.actor,
+              },
+              holds
+            );
             return `credential ${claims.id}`;
           }
           const { did } = request.target as { readonly did: string };
           assertDid('revoked did', did);
-          if (!isAdmin && request.actor !== did) {
-            throw new AuthorityError(
-              'not_an_admin',
-              `${request.actor} may not revoke ${did}`
-            );
-          }
           // `through` reaches past this process's clock by the most another
           // process's clock may run ahead, and past every earlier DID
           // revocation in the tenant, since a credential issued after one of
@@ -1788,12 +1833,12 @@ export class Authority {
         'advancing shared history needs an integrate authorization'
       );
     }
-    assertName('view', input.view);
-    assertName('revision', input.revision);
+    const { view, revision, expectedVersion } = input;
+    assertName('view', view);
+    assertName('revision', revision);
     if (
-      input.expectedVersion !== null &&
-      (!Number.isSafeInteger(input.expectedVersion) ||
-        input.expectedVersion < 0)
+      expectedVersion !== null &&
+      (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0)
     ) {
       throw new AuthorityError(
         'malformed',
@@ -1810,7 +1855,7 @@ export class Authority {
     const changed = [...new Set(input.changedPaths)].sort(byCodeUnit);
     const { tenant } = claims;
     const { repo } = action;
-    return this.#shared(tenant, { repo, view: input.view }, () =>
+    return this.#shared(tenant, { repo, view }, () =>
       this.#audited(
         {
           tenant,
@@ -1833,12 +1878,12 @@ export class Authority {
             // The gates and the head are read at the same time.
             const [, vetoes, tip] = await Promise.all([
               this.#syncTenant(tenant),
-              this.#syncVetoes(tenant, repo, input.view),
+              this.#syncVetoes(tenant, repo, view),
               this.#currentHead(
                 tenant,
                 repo,
-                input.view,
-                (head) => (head?.version ?? null) === input.expectedVersion
+                view,
+                (head) => (head?.version ?? null) === expectedVersion
               ),
             ]);
             // What this round decides under, taken before anything awaits.
@@ -1846,23 +1891,23 @@ export class Authority {
             const gates = this.#gatePositions(tenant, vetoes);
             this.check(authorization);
             const current = tip?.version ?? null;
-            if (input.expectedVersion !== current) {
+            if (expectedVersion !== current) {
               throw new AuthorityError(
                 'stale_head',
-                `${input.view} is at version ${current ?? 'none'}, not ${input.expectedVersion ?? 'none'}`
+                `${view} is at version ${current ?? 'none'}, not ${expectedVersion ?? 'none'}`
               );
             }
             this.#assertNotVetoed(policy, vetoes, changed);
-            this.#assertRules(policy, repo, input.view, [], claims.principal);
             const content = {
               tenant,
               repo,
-              view: input.view,
+              view,
               version: current === null ? 0 : current + 1,
               previous: tip?.id ?? null,
-              revision: input.revision,
+              revision,
               paths: changed,
             };
+            await this.#assertRules(policy, content, [], claims);
             const actorClaims = checkedClaims(content, input.actorClaims);
             const unsigned = {
               v: 1 as const,
@@ -1881,18 +1926,15 @@ export class Authority {
               id: headId(unsigned),
               signature: base64url(signature),
             });
-            if (
-              await this.#gatesMoved(tenant, repo, input.view, gates, round)
-            ) {
-              continue;
-            }
-            const prefix = headPrefix(tenant, repo, input.view);
-            if (
-              !(await this.#create(
-                `${prefix}${pad(record.version, 12)}`,
-                record
-              ))
-            ) {
+            const prefix = headPrefix(tenant, repo, view);
+            const published = await this.#publish(
+              tenant,
+              `${prefix}${pad(record.version, 12)}`,
+              record,
+              () => this.#gatesMoved(tenant, repo, record.view, gates, round)
+            );
+            if (published === 'retry') continue;
+            if (!published) {
               this.#heads.delete(prefix);
               throw new AuthorityError(
                 'stale_head',
@@ -1992,10 +2034,8 @@ export class Authority {
               );
             }
           }
-          // Each round reads every gate, decides, signs, then reads the
-          // gates again. If another process changed one in between, the
-          // round starts over, so only the reservation and the record are
-          // written after the last read (THA-68 design, section 4).
+          // Recheck before reserving an attempt, then fence the final
+          // decision against every concurrent gate change in #publish.
           for (let round = 1; ; round++) {
             // The gates are read while the reservation and then the head
             // are; those two keep their order.
@@ -2080,7 +2120,7 @@ export class Authority {
               evidence,
               attempt
             );
-            this.#assertRules(policy, repo, view, records, claims.principal);
+            await this.#assertRules(policy, content, records, claims, attempt);
             const unsigned = {
               v: 2 as const,
               ...content,
@@ -2122,12 +2162,14 @@ export class Authority {
               );
             }
             const prefix = headPrefix(tenant, repo, view);
-            if (
-              !(await this.#create(
-                `${prefix}${pad(record.version, 12)}`,
-                record
-              ))
-            ) {
+            const published = await this.#publish(
+              tenant,
+              `${prefix}${pad(record.version, 12)}`,
+              record,
+              () => this.#gatesMoved(tenant, repo, record.view, gates, round)
+            );
+            if (published === 'retry') continue;
+            if (!published) {
               this.#heads.delete(prefix);
               // Another try of this same attempt may have won the version.
               const landed = await this.#landedAs(
@@ -2257,7 +2299,7 @@ export class Authority {
   }
 
   /**
-   * Records a reviewer's approval of one candidate under a `review`
+   * Records a reviewer's approval of one candidate under an `approve`
    * authorization that reaches every path the candidate changes. The record
    * is bound to the candidate's view, base, revision and paths and to the
    * current policy version; a landing counts it only while all of those
@@ -2280,7 +2322,7 @@ export class Authority {
       );
     return this.#recordEvidence(
       authorization,
-      'review',
+      authorization.scope === 'review' ? 'review' : 'approve',
       candidate,
       null,
       workspace?.proposal
@@ -2309,7 +2351,7 @@ export class Authority {
   // landing re-checks everything about the record when it cites it.
   async #recordEvidence(
     authorization: Authorization,
-    scope: 'review' | 'execute',
+    scope: 'approve' | 'review' | 'execute',
     candidate: Candidate,
     check: CheckResult | null,
     proposal?: string
@@ -2456,16 +2498,74 @@ export class Authority {
     return records;
   }
 
-  // Throws unless the cited evidence meets the view's landing rule: enough
-  // distinct approving principals besides the one landing, and a pass for
-  // every named check. A cited failing check always refuses.
-  #assertRules(
+  // One budget per base, shared by every agent. Each slot is immutable.
+  // A retry can add evidence without spending again, but changing content
+  // under the same attempt id cannot reuse a slot.
+  async #claimAttempt(
+    content: HeadContent,
+    attempt: string,
+    limit: number
+  ): Promise<boolean> {
+    const { tenant, repo, view, previous, revision, paths } = content;
+    const prefix = `authority/resolution/${viewPath(tenant, repo, view)}${previous ?? 'initial'}/`;
+    const id = digest(
+      'thaddeus.authority.resolution.v1',
+      JSON.stringify([attempt, revision, paths])
+    );
+    for (let slot = 0; slot < limit; slot++) {
+      const key = prefix + slot;
+      if (
+        (await this.#create(key, id)) ||
+        (await this.#read<string>(key)) === id
+      )
+        return true;
+    }
+    return false;
+  }
+
+  // Attempted candidates spend budget even if checks fail. Only a separate
+  // human session can clear an escalation, never its delegated agent key.
+  async #assertRules(
     policy: TenantPolicy,
-    repo: string,
-    view: string,
+    content: HeadContent,
     records: readonly EvidenceRecord[],
-    principal: string
-  ): void {
+    claims: CredentialClaims,
+    attempt?: string
+  ): Promise<void> {
+    const { repo, view, paths } = content;
+    const rule = landingRule(policy, repo, view);
+    const approvals = records.filter(
+      (record) =>
+        record.kind === 'approval' &&
+        record.requestedBy.principal !== claims.principal &&
+        record.requestedBy.subject !== claims.subject
+    );
+    const automation = rule?.automation;
+    if (
+      automation !== undefined &&
+      !approvals.some(
+        ({ requestedBy }) =>
+          requestedBy.kind === 'human' &&
+          requestedBy.subject === requestedBy.principal &&
+          memberOf(policy, requestedBy.principal)?.kind === 'human'
+      )
+    ) {
+      if (
+        attempt === undefined ||
+        !paths.every((path) =>
+          reaches(automation.paths, automation.except ?? [], path)
+        )
+      )
+        throw new AuthorityError(
+          'requirements_unmet',
+          `${view} needs human approval outside its automated paths or without a landing attempt`
+        );
+      if (!(await this.#claimAttempt(content, attempt, automation.maxAttempts)))
+        throw new AuthorityError(
+          'requirements_unmet',
+          `${view} needs human approval, automated attempt limit reached (${automation.maxAttempts} per base)`
+        );
+    }
     for (const record of records) {
       if (record.check?.outcome === 'fail') {
         throw new AuthorityError(
@@ -2474,16 +2574,9 @@ export class Authority {
         );
       }
     }
-    const rule = landingRule(policy, repo, view);
     if (rule === undefined) return;
     const approvers = new Set(
-      records
-        .filter(
-          (record) =>
-            record.kind === 'approval' &&
-            record.requestedBy.principal !== principal
-        )
-        .map((record) => record.requestedBy.principal)
+      approvals.map((record) => record.requestedBy.principal)
     );
     if (approvers.size < rule.approvals) {
       throw new AuthorityError(
@@ -2507,12 +2600,12 @@ export class Authority {
   }
 
   /**
-   * Records a standing veto on a view under a `review` authorization. It
+   * Records a standing veto on a view under a `veto` authorization. It
    * covers the authorization's paths, less its `except`, and refuses every
    * landing that changes a path it reaches until the reviewer withdraws it.
    * In one process it runs between landings on the view, so it either lands
    * before a landing and refuses it, or after one and leaves that landing in
-   * place. Across processes, see the THA-68 design, section 4.
+   * place. Across processes the publication slot decides the order.
    *
    * `attempt` makes a retry safe: the veto's id is derived from the
    * principal and the attempt, so a retry whose first answer was lost gets
@@ -2528,10 +2621,10 @@ export class Authority {
     }
   ): Promise<VetoRecord> {
     const { claims, action } = internalsOf(authorization);
-    if (action.scope !== 'review' || action.symbols !== undefined) {
+    if (action.scope !== 'veto' || action.symbols !== undefined) {
       throw new AuthorityError(
         'scope_denied',
-        'a veto needs a review authorization'
+        'a veto needs a veto authorization'
       );
     }
     assertName('view', input.view);
@@ -2561,7 +2654,7 @@ export class Authority {
           tenant,
           event: 'veto.record',
           ...this.#who(claims),
-          scope: 'review',
+          scope: 'veto',
           repo,
           paths: action.paths,
           ...restrictions(action),
@@ -2583,6 +2676,7 @@ export class Authority {
           }
           const veto: VetoRecord = deepFreeze({
             v: 1,
+            scope: 'veto',
             id,
             tenant,
             repo,
@@ -2595,7 +2689,7 @@ export class Authority {
             requestedBy: requestedBy(claims),
             credentialIssuedAt: claims.issuedAt,
           });
-          const stored = await this.#appendVeto(tenant, repo, input.view, {
+          const stored = await this.#appendVeto(authorization, input.view, {
             kind: 'veto',
             veto,
           });
@@ -2612,8 +2706,8 @@ export class Authority {
 
   /**
    * Withdraws a veto. Only the principal who recorded it may, under a live
-   * `review` authorization in the same repository. An admin lifts someone
-   * else's veto by revoking their credential or removing their review grant.
+   * `veto` authorization covering the whole veto. An admin lifts someone
+   * else's veto by revoking their credential or removing their veto grant.
    * Withdrawing a veto already withdrawn keeps the first time.
    */
   withdrawVeto(
@@ -2621,10 +2715,10 @@ export class Authority {
     input: { readonly view: string; readonly veto: string }
   ): Promise<void> {
     const { claims, action } = internalsOf(authorization);
-    if (action.scope !== 'review' || action.symbols !== undefined) {
+    if (action.scope !== 'veto' || action.symbols !== undefined) {
       throw new AuthorityError(
         'scope_denied',
-        'withdrawing a veto needs a review authorization'
+        'withdrawing a veto needs a veto authorization'
       );
     }
     assertName('view', input.view);
@@ -2639,7 +2733,7 @@ export class Authority {
           tenant,
           event: 'veto.withdraw',
           ...this.#who(claims),
-          scope: 'review',
+          scope: 'veto',
           repo,
           paths: action.paths,
           ...restrictions(action),
@@ -2660,9 +2754,15 @@ export class Authority {
               `only ${entry.veto.requestedBy.principal} may withdraw veto ${input.veto}`
             );
           }
+          const grants = [{ ...action, scopes: [action.scope] }];
+          if (!coversVeto(grants, 'veto', entry.veto))
+            throw new AuthorityError(
+              'scope_denied',
+              'withdrawal must cover every path of the veto'
+            );
           const at = this.#now();
           if (entry.withdrawnAt === null) {
-            await this.#appendVeto(tenant, repo, input.view, {
+            await this.#appendVeto(authorization, input.view, {
               kind: 'withdrawn',
               id: input.veto,
               at,
@@ -2803,8 +2903,7 @@ export class Authority {
   // it. A veto whose id another try already logged returns that entry
   // instead of logging it twice.
   async #appendVeto(
-    tenant: string,
-    repo: string,
+    authorization: Authorization,
     view: string,
     fields:
       | { readonly kind: 'veto'; readonly veto: VetoRecord }
@@ -2815,6 +2914,7 @@ export class Authority {
           readonly requestedBy: RequestedBy;
         }
   ): Promise<VetoLogEntry> {
+    const { tenant, repo } = authorization;
     const state = await this.#syncVetoes(tenant, repo, view);
     for (let tries = 0; tries < APPEND_TRIES; tries++) {
       if (fields.kind === 'veto') {
@@ -2838,7 +2938,11 @@ export class Authority {
       const seq = state.next;
       const entry: VetoLogEntry = { v: 1, seq, ...fields };
       const key = vetoLogKey(tenant, repo, view, seq);
-      if (await this.#create(key, entry)) {
+      if (
+        (await this.#publish(tenant, key, entry, () =>
+          this.recheck(authorization)
+        )) === true
+      ) {
         this.#applyVeto(state, entry, tenant, repo, view, seq);
         return entry;
       }
@@ -2854,7 +2958,7 @@ export class Authority {
   }
 
   // A veto stands until withdrawn, unless the credential that recorded it
-  // was revoked or the policy no longer grants its principal review over the
+  // was revoked or the policy no longer grants its principal veto over the
   // vetoed paths. The credential expiring does not lift it.
   #vetoState(policy: TenantPolicy, entry: VetoEntry): VetoState {
     const { veto, withdrawnAt } = entry;
@@ -2863,9 +2967,7 @@ export class Authority {
     const holds =
       !this.#isRevoked(recorderOf(veto)) &&
       member !== undefined &&
-      veto.paths.every((pattern) =>
-        grantsCover(member.grants, veto.repo, 'review', pattern, veto.except)
-      );
+      coversVeto(member.grants, veto.scope ?? 'review', veto);
     return { veto, status: holds ? 'standing' : 'lapsed', withdrawnAt: null };
   }
 
@@ -2959,6 +3061,72 @@ export class Authority {
       kind: claims.kind,
       credential: claims.id,
     };
+  }
+
+  // The slot stays occupied forever. Drop its recovery copy once the
+  // record is visible, so a later loss of history stays detectable.
+  async #finishPublication(
+    tenant: string,
+    seq: number,
+    slot: string,
+    entry: { key: string; value: unknown } | null
+  ): Promise<void> {
+    if (entry !== null) {
+      const [root, kind, owner] = entry.key.split('/');
+      if (
+        root !== 'authority' ||
+        owner !== tenant ||
+        !['head', 'policy', 'vetolog', 'revocation'].includes(kind)
+      ) {
+        throw new AuthorityError(
+          'invalid_claim',
+          'invalid authority publication'
+        );
+      }
+      await this.#create(entry.key, entry.value);
+      await this.#backend.put(slot, encodeRecord(null));
+    }
+    this.#published.set(
+      tenant,
+      Math.max(seq + 1, this.#published.get(tenant) ?? 0)
+    );
+  }
+
+  // No writer takes the next slot until the winning record is visible at
+  // its normal key. A peer can finish the write if the writer dies.
+  async #nextPublication(
+    tenant: string
+  ): Promise<{ slot: string; seq: number }> {
+    for (;;) {
+      const seq = this.#published.get(tenant) ?? 0;
+      const slot = `authority/publication/${tenant}/${pad(seq, 12)}`;
+      const entry = await this.#read<{ key: string; value: unknown } | null>(
+        slot
+      );
+      if (entry === undefined) return { slot, seq };
+      await this.#finishPublication(tenant, seq, slot, entry);
+    }
+  }
+
+  // Read the next empty slot BEFORE checking the gates. A gate writer
+  // racing that check must win this same slot, forcing a fresh decision.
+  // Signing and evidence reads stay independent across repositories.
+  async #publish(
+    tenant: string,
+    key: string,
+    value: unknown,
+    recheck?: () => Promise<boolean | void>
+  ): Promise<boolean | 'retry'> {
+    for (let tries = 0; tries < APPEND_TRIES; tries++) {
+      const { slot, seq } = await this.#nextPublication(tenant);
+      if ((await this.#backend.get(key)) !== undefined) return false;
+      if ((await recheck?.()) === true) return 'retry';
+      if (await this.#create(slot, { key, value })) {
+        await this.#finishPublication(tenant, seq, slot, { key, value });
+        return true;
+      }
+    }
+    throw new AuthorityError('conflict', 'concurrent authority changes, retry');
   }
 
   // Creates `key` only if it is absent, so concurrent writers of a versioned
