@@ -72,6 +72,8 @@ interface PageInput<T> {
   readonly createSource: () => Promise<PageSource<T>>;
   readonly render: (items: readonly T[], nextCursor: string | null) => unknown;
   readonly maxBytes?: number;
+  // Upper bound on the bytes an item adds to the empty rendered page.
+  readonly itemBytes?: (item: T) => number;
   readonly isWithinLimit?: (body: unknown) => boolean;
 }
 
@@ -186,16 +188,20 @@ export class CursorRegistry {
     }
 
     try {
-      const chunk = await source.read(input.request.limit);
+      const maxBytes = input.maxBytes ?? this.#config.maxPageResponseBytes;
+      const chunk = await source.readPage(input, maxBytes);
       if (chunk.items.length > input.request.limit) {
         throw new Error('page source exceeded its read budget');
       }
       let items = [...chunk.items];
       let done = chunk.done;
-      let body = input.render(items, done ? null : CURSOR_PLACEHOLDER);
-      const maxBytes = input.maxBytes ?? this.#config.maxPageResponseBytes;
+      const knownToFit = chunk.fits === true;
+      let body =
+        knownToFit && !done && input.isWithinLimit === undefined
+          ? undefined
+          : input.render(items, done ? null : CURSOR_PLACEHOLDER);
       while (
-        encodedBytes(body) > maxBytes ||
+        (!knownToFit && encodedBytes(body) > maxBytes) ||
         (input.isWithinLimit !== undefined && !input.isWithinLimit(body))
       ) {
         const item = items.pop();
@@ -349,6 +355,45 @@ class BufferedPageSource<T> implements PageSource<T> {
 
   prepend(item: T): void {
     this.#pending.unshift(item);
+  }
+
+  // When the route knows each record's wire size, stop encoding at the
+  // byte limit and keep just the first record that didn't fit.
+  async readPage(
+    input: PageInput<T>,
+    maxBytes: number
+  ): Promise<{ items: readonly T[]; done: boolean; fits?: boolean }> {
+    const { limit } = input.request;
+    if (input.itemBytes === undefined) return this.read(limit);
+    let remaining =
+      maxBytes - encodedBytes(input.render([], CURSOR_PLACEHOLDER));
+    const items: T[] = [];
+    let done = false;
+    while (!done && items.length < limit) {
+      const page = await this.read(1);
+      if (page.items.length > 1) {
+        throw new Error('page source exceeded its read budget');
+      }
+      done = page.done;
+      if (page.items.length === 0) break;
+      const item = page.items[0];
+      const bytes = input.itemBytes(item);
+      if (bytes > remaining) {
+        if (items.length > 0) {
+          this.prepend(item);
+          done = false;
+          break;
+        }
+        // A lone item may fit without a cursor. If even that fails,
+        // refuse it before asking the source to encode another record.
+        if (encodedBytes(input.render([item], null)) > maxBytes) {
+          throw new PaginationError('page_item_too_large');
+        }
+      }
+      remaining -= bytes;
+      items.push(item);
+    }
+    return { items, done, fits: remaining >= 0 };
   }
 
   async read(
