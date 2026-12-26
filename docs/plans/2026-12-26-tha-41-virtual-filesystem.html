@@ -1,0 +1,1465 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>The virtual filesystem API and implementation plan | Thaddeus</title>
+    <style>
+      :root {
+        /* Near-black editorial palette. Dark-only by design — do not add a light theme. */
+        --bg: #000000;
+        --surface: #0c0c0c; /* cards */
+        --rule: #232323; /* hairlines, card borders */
+        --fg: #ededed; /* body text */
+        --fg-strong: #ffffff; /* headings */
+        --muted: #8b8b8b; /* secondary text, table heads */
+        --code-bg: #242424; /* inline code chip */
+        --block-bg: #0e0e0e; /* pre blocks */
+        --accent: #6fdc8c; /* links, skill names, checked state */
+        --s: #5ee08a;
+        --a: #a8e05f;
+        --b: #e0c95e;
+        --c: #e0a35e;
+        --d: #e06f6f;
+        --x: #7a7a7a;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        -webkit-text-size-adjust: 100%;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font:
+          17px/1.7 system-ui,
+          -apple-system,
+          'Helvetica Neue',
+          'Segoe UI',
+          Arial,
+          sans-serif;
+        font-synthesis-weight: none;
+        -webkit-font-smoothing: antialiased;
+      }
+      .wrap {
+        max-width: 900px;
+        margin: 0 auto;
+        padding: 4rem 1.5rem 8rem;
+      }
+
+      /* ---------- Type ---------- */
+      h1,
+      h2,
+      h3 {
+        color: var(--fg-strong);
+        font-weight: 700;
+        letter-spacing: -0.021em;
+      }
+      h1 {
+        font-size: 2.25rem;
+        line-height: 1.15;
+        margin: 0 0 1rem;
+      }
+      h2 {
+        font-size: 1.4rem;
+        line-height: 1.25;
+        margin: 0 0 1.25rem;
+      }
+      h3 {
+        font-size: 1.05rem;
+        line-height: 1.4;
+        margin: 2rem 0 0.5rem;
+      }
+      p {
+        margin: 0 0 1.1rem;
+      }
+      a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      .lede {
+        color: var(--muted);
+        font-size: 1.05rem;
+        margin: 0;
+      }
+      .muted {
+        color: var(--muted);
+      }
+
+      /* Sections are separated by a hairline and a lot of air — no boxes around prose. */
+      section.block {
+        border-top: 1px solid var(--rule);
+        padding-top: 2.5rem;
+        margin-top: 2.5rem;
+      }
+      header {
+        padding-bottom: 1.75rem;
+      }
+
+      /* ---------- Code ---------- */
+      code {
+        font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, monospace;
+        font-size: 0.855em;
+        background: var(--code-bg);
+        color: #e8e8e8;
+        padding: 0.12em 0.42em;
+        border-radius: 4px;
+        white-space: nowrap;
+      }
+      pre {
+        background: var(--block-bg);
+        border: 1px solid var(--rule);
+        border-radius: 8px;
+        padding: 1rem 1.1rem;
+        overflow-x: auto;
+        font-size: 0.875rem;
+        line-height: 1.6;
+        margin: 0.9rem 0;
+      }
+      pre code {
+        background: none;
+        padding: 0;
+        font-size: inherit;
+        white-space: pre;
+        color: var(--fg);
+      }
+
+      /* ---------- Stat cards ---------- */
+      .stats {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+        gap: 0.9rem;
+        margin: 1.75rem 0;
+      }
+      .stat {
+        background: var(--surface);
+        border: 1px solid var(--rule);
+        border-radius: 10px;
+        padding: 1.2rem 1.3rem 1.35rem;
+      }
+      .stat b {
+        display: block;
+        color: var(--fg-strong);
+        font-size: 2rem;
+        font-weight: 500;
+        letter-spacing: -0.02em;
+        line-height: 1.1;
+        margin-bottom: 0.5rem;
+      }
+      .stat span {
+        color: var(--muted);
+        font-size: 0.95rem;
+        line-height: 1.45;
+      }
+
+      /* ---------- Tables: uppercase muted heads, hairline rows, no vertical rules ---------- */
+      .table-scroll {
+        overflow-x: auto;
+        margin: 1.5rem 0;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+      }
+      th {
+        text-align: left;
+        vertical-align: bottom;
+        color: var(--muted);
+        font-size: 0.74rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.1em;
+        padding: 0 1.5rem 0.8rem 0;
+        border-bottom: 1px solid var(--rule);
+        white-space: nowrap;
+      }
+      td {
+        text-align: left;
+        vertical-align: top;
+        padding: 0.95rem 1.5rem 0.95rem 0;
+        border-bottom: 1px solid var(--rule);
+      }
+      th:last-child,
+      td:last-child {
+        padding-right: 0;
+      }
+      tbody tr:last-child td {
+        border-bottom: 0;
+      }
+      td.num {
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* ---------- Tier / status legend ---------- */
+      .legend {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 1.25rem;
+        color: var(--muted);
+        font-size: 0.95rem;
+        margin: 0 0 0.75rem;
+      }
+      .tier {
+        font-weight: 700;
+      }
+      .tier-s {
+        color: var(--s);
+      }
+      .tier-a {
+        color: var(--a);
+      }
+      .tier-b {
+        color: var(--b);
+      }
+      .tier-c {
+        color: var(--c);
+      }
+      .tier-d {
+        color: var(--d);
+      }
+      .tier-x {
+        color: var(--x);
+      }
+      .name {
+        color: var(--accent);
+        font-weight: 600;
+      }
+
+      /* ---------- Callout ---------- */
+      .callout {
+        background: var(--surface);
+        border: 1px solid var(--rule);
+        border-radius: 10px;
+        padding: 1.15rem 1.35rem;
+        margin: 1.5rem 0;
+      }
+      .callout > :last-child {
+        margin-bottom: 0;
+      }
+      .callout strong {
+        color: var(--fg-strong);
+      }
+      .callout ul {
+        margin: 0.6rem 0 0;
+        padding-left: 1.15rem;
+      }
+      .callout li {
+        margin: 0.3rem 0;
+      }
+
+      /* ---------- Tasks ---------- */
+      section.task {
+        background: var(--surface);
+        border: 1px solid var(--rule);
+        border-radius: 10px;
+        padding: 1.4rem 1.6rem;
+        margin: 1.25rem 0;
+      }
+      .files {
+        font-size: 0.92rem;
+        color: var(--muted);
+        margin: 0 0 1rem;
+      }
+      .files code {
+        color: var(--fg);
+        white-space: normal;
+      }
+      .io {
+        margin: 0 0 1.25rem;
+        font-size: 0.95rem;
+      }
+      .io dt {
+        color: var(--muted);
+        font-size: 0.74rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.1em;
+      }
+      .io dd {
+        margin: 0.2rem 0 0.75rem;
+      }
+      ol.steps {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+      }
+      ol.steps > li {
+        display: flex;
+        gap: 0.7rem;
+        align-items: flex-start;
+        padding: 0.7rem 0;
+        border-top: 1px solid var(--rule);
+      }
+      ol.steps > li:first-child {
+        border-top: 0;
+        padding-top: 0;
+      }
+      ol.steps input {
+        margin: 0.42rem 0 0;
+        flex: none;
+        width: 1rem;
+        height: 1rem;
+        accent-color: var(--accent);
+      }
+      ol.steps input:checked + .label {
+        color: var(--muted);
+      }
+      ol.steps input:checked + .label strong {
+        color: var(--muted);
+        text-decoration: line-through;
+      }
+      .label {
+        flex: 1;
+        min-width: 0;
+      }
+      .label strong {
+        color: var(--fg-strong);
+        font-weight: 600;
+      }
+
+      .progress {
+        color: var(--muted);
+        font-size: 0.95rem;
+        margin-top: 3rem;
+        border-top: 1px solid var(--rule);
+        padding-top: 1.5rem;
+      }
+      .progress b {
+        color: var(--accent);
+      }
+
+      @media (max-width: 620px) {
+        body {
+          font-size: 16px;
+        }
+        h1 {
+          font-size: 1.8rem;
+        }
+        .wrap {
+          padding: 2.5rem 1.1rem 5rem;
+        }
+        section.task {
+          padding: 1.1rem 1.15rem;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <h1>The virtual filesystem API</h1>
+        <p class="lede">
+          An editor saves through a private workcopy. A reviewer or build tool
+          opens the exact checkpoint the editor submitted. Both read the same
+          stored files without copying the repository for each agent.
+        </p>
+        <p>
+          <a href="https://github.com/thaddeus-run/thaddeus/issues/95"
+            >THA-41</a
+          >
+          defines Pillar 05.
+          <a href="https://github.com/thaddeus-run/thaddeus/issues/170"
+            >THA-114</a
+          >
+          implements it in public core.
+        </p>
+      </header>
+
+      <section class="block">
+        <h2>Decision on FUSE</h2>
+        <p>
+          <strong>No-go for THA-114.</strong> Use the TypeScript API for editors
+          and agents. Give tools that require filenames a private directory with
+          just the requested files at one checkpoint.
+        </p>
+        <p>
+          A FUSE mount could fetch files on demand for a tool that discovers its
+          inputs through directory walks. It would also require a mount helper
+          and operating system support in every worker. Sandboxes can lack both.
+          Kernel caches can outlive a grant. Delayed writes, open handles and an
+          editor's temporary file rename give no clear boundary for an atomic,
+          versioned save.
+        </p>
+        <p>
+          Revisit a read-only mount if a named tool cannot declare its inputs
+          and tracing shows folder preparation dominates its run. Compare cold
+          and warm runs on the same checkpoint. Require lower end-to-end p95,
+          identical bytes and isolation, a working revocation test and support
+          in the target sandbox without extra privileges. Keep the folder path
+          for other hosts.
+        </p>
+        <p>
+          <strong>Checked:</strong> The declarations and example below
+          typechecked against the workspace SDK. The fixture ran through the
+          compiled CLI and a local trusted service. A fresh service returned
+          identical query and checkpoint comparison pages. The new API, folder
+          adapter and performance targets remain work for THA-114. No mount was
+          built or timed.
+        </p>
+      </section>
+
+      <section class="block">
+        <h2>What a view names</h2>
+        <p>
+          The
+          <a
+            href="https://github.com/thaddeus-run/thaddeus/blob/cb2be18/the-new-age-of-source-control.html#L2409-L2416"
+            >P05 example</a
+          >
+          calls <code>store.open</code>, <code>repo.checkout</code> and
+          <code>view.snapshot</code>. The
+          <a
+            href="https://github.com/thaddeus-run/thaddeus/blob/cb2be18/docs/agent-first-architecture.md"
+            >architecture contract</a
+          >
+          puts saves in the workspace journal and binds review to a named
+          checkpoint. Here is the proposed API for
+          <code>@thaddeus.run/workspace</code> on Bun.
+        </p>
+        <pre><code>import type {
+  CheckpointRef, CheckpointResult, FilePatchRequest, FileRequest,
+  FilesResult, JournalPosition, PageCursor, QueryCursor, QueryResult,
+  ReadResult, WorkspaceBase, WorkspaceClientOptions, WriteResult
+} from '@thaddeus.run/workspace'
+
+type Base = { view: string, version?: number }
+type Open = { copyOnWrite: true, retry: string }
+type Guard = { retry: string, expect: JournalPosition }
+type Page&lt;C&gt; = { prefix?: string, after?: C, limit?: number }
+
+declare function virtualStore(options: WorkspaceClientOptions): VfsStore
+interface VfsStore {
+  open(address: string): Promise&lt;Repository&gt;
+}
+interface Repository {
+  checkout(base: Base, options: Open): Promise&lt;Workcopy&gt;
+  workcopy(id: string): Promise&lt;Workcopy&gt;
+  snapshot(id: string, checkpoint: CheckpointRef): Promise&lt;Snapshot&gt;
+}
+interface View {
+  readonly workspace: string
+  readonly base: WorkspaceBase
+  readonly at: JournalPosition
+  read(file: FileRequest): Promise&lt;ReadResult&gt;
+  list(page?: Page&lt;PageCursor&gt;): Promise&lt;FilesResult&gt;
+  grep(text: string, page?: Page&lt;QueryCursor&gt;): Promise&lt;QueryResult&gt;
+}
+interface Workcopy extends View {
+  write(path: string, bytes: Uint8Array | null, guard: Guard): Promise&lt;WriteResult&gt;
+  patch(files: readonly FilePatchRequest[], guard: Guard): Promise&lt;WriteResult&gt;
+  snapshot(name: string, guard: Guard): Promise&lt;{ snapshot: Snapshot, retried: boolean }&gt;
+}
+interface Snapshot extends View {
+  readonly checkpoint: Pick&lt;CheckpointResult, 'id' | 'name' | 'revision'&gt;
+}
+interface FolderAdapter {
+  materialize(snapshot: Snapshot, paths: readonly string[]): Promise&lt;{
+    root: string, revision: string, dispose(): Promise&lt;void&gt;
+  }&gt;
+}</code></pre>
+        <p>
+          A <code>View</code> fixes a workspace ID, a base and a journal
+          position. The base records the shared view name, version, signed head
+          ID and revision. The position is <code>{seq, entry}</code>, initially
+          <code>{seq: 0, entry: null}</code>. A workcopy is a handle to an
+          editable workspace at that position. A snapshot can still read its
+          checkpoint after another save or base update.
+        </p>
+        <h3>Save and review a change</h3>
+        <p>
+          The host supplies <code>options</code> for one service, tenant,
+          repository and agent credential. Before sending a mutation, persist
+          the workspace ID, arguments and guard together. Retain them until the
+          service acknowledges the request. This example starts a fresh edit.
+        </p>
+        <pre><code>const store = virtualStore(options)
+const repo = await store.open('acme/web')
+const view = await repo.checkout({ view: 'main' }, { copyOnWrite: true, retry: 'open-1' })
+const { files: [file] } = await view.read({ path: 'src/api.ts' })
+if (!file.contentId) throw Error('missing api.ts')
+const pending = {
+  workspace: view.workspace,
+  guard: { retry: 'edit-1', expect: view.at },
+  files: [{
+    path: file.path, expect: file.contentId,
+    edits: [{ find: 'return 1', replace: 'return 2' }]
+  }]
+}
+const saved = await view.patch(pending.files, pending.guard)
+const next = await repo.workcopy(view.workspace)
+if (next.at.entry !== saved.entry) throw Error('review intervening saves')
+const { snapshot } = await next.snapshot('candidate', { retry: 'checkpoint-1', expect: next.at })
+const hits = await snapshot.grep('return 2', { prefix: 'src/' })</code></pre>
+        <p>
+          The editor checks the acknowledged entry again before naming the
+          checkpoint. A change between that check and the checkpoint request
+          still fails the service's atomic position check. The snapshot's
+          <code>at</code> comes from <code>checkpoint.journal</code>. The
+          checkpoint's own sequence counts checkpoints.
+        </p>
+        <h3>Open, resume and save</h3>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Call</th>
+                <th>Contract and SDK binding</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>store.open</code></td>
+                <td>
+                  Match the address exactly against the configured tenant and
+                  repository. Check <code>client.session('read')</code>. A
+                  different address fails with <code>scope_denied</code>.
+                  Opening never creates a repository. P05's
+                  <code>createRepo</code> belongs to provisioning.
+                </td>
+              </tr>
+              <tr>
+                <td><code>repo.checkout</code></td>
+                <td>
+                  Call <code>client.create({base, retry})</code> with edit
+                  scope. Select a published version, or resolve the latest once.
+                  An unknown base gives <code>unknown_base</code>. The service
+                  pins the chosen head and shares its sealed files. A new retry
+                  ID opens a distinct copy. Forking an unpublished checkpoint is
+                  outside v1.
+                </td>
+              </tr>
+              <tr>
+                <td><code>repo.workcopy</code></td>
+                <td>
+                  Resume with <code>client.get(id)</code>. Capture
+                  <code>base</code>, <code>seq</code>, <code>head</code> as the
+                  entry ID, access and membership version. Other workspaces and
+                  later landings cannot move this base. Only an explicit
+                  <code>updateBase</code> can advance it. Inspect a paused
+                  update via <code>conflicts</code>.
+                </td>
+              </tr>
+              <tr>
+                <td><code>write</code></td>
+                <td>
+                  Send one <code>client.write</code> edit with exact bytes. An
+                  empty array creates an empty file. Pass <code>null</code> to
+                  delete. A tombstone hides the base file. Only a later save can
+                  replace it.
+                </td>
+              </tr>
+              <tr>
+                <td><code>patch</code></td>
+                <td>
+                  Pass ordered UTF-8 edits to <code>client.patch</code>. An
+                  optional file <code>expect</code> binds a content ID. Each
+                  literal <code>find</code> must match once, or at least once
+                  with <code>all: true</code>, which replaces non-overlapping
+                  matches. Missing files, binary data and failed matches give
+                  <code>patch_failed</code>. No partial edit survives.
+                </td>
+              </tr>
+              <tr>
+                <td><code>view.snapshot</code></td>
+                <td>
+                  Flush pending autosaves first. Call
+                  <code>client.checkpoint</code> with a unique name. Return a
+                  snapshot with the immutable ID, name and revision, alongside
+                  the <code>retried</code> flag from
+                  <code>client.checkpoint</code>. A reused name on a new request
+                  gives <code>name_taken</code>. A checkpoint needs edit scope.
+                  The credential supplies the actor. Keep structured intent in
+                  the journal. V1 accepts no caller-supplied actor or free-form
+                  provenance in this call.
+                </td>
+              </tr>
+              <tr>
+                <td><code>repo.snapshot</code></td>
+                <td>
+                  Reopen a checkpoint by name or number within that workspace.
+                  Verify the record ID and signed base, then replay to the exact
+                  journal entry and compare the complete change list and
+                  revision before returning any files. Missing checkpoints give
+                  <code>unknown_checkpoint</code>. Historical reads need the new
+                  service operation in step 2.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          For a new save or checkpoint use
+          <code>{retry, expect: view.at}</code> from the handle that supplied
+          the inputs. The service compares the explicit position at commit time.
+          A save appends one entry and returns its position and content IDs. The
+          old handle stays pinned. Refresh with <code>repo.workcopy</code>. A
+          stale writer gets <code>stale_write</code> and must reconcile. Neither
+          saving nor checkpointing advances the published head.
+        </p>
+        <p>
+          After a lost reply, reopen the same workspace under the same key.
+          Repeat the original request, including its original
+          <code>expect</code>, even when the new handle has moved. For example,
+          call <code>resumed.patch(pending.files, pending.guard)</code> after
+          loading the saved request. The SDK forwards the guard unchanged.
+          Replay returns the original IDs and <code>retried: true</code>. A
+          different edit or a different expected sequence under the same save
+          retry ID gives <code>retry_reused</code>.
+        </p>
+      </section>
+
+      <section class="block">
+        <h2>Reads, bounds and access</h2>
+        <p>
+          Use case-sensitive repository paths with POSIX separators, up to 4,096
+          UTF-16 code units. Reject absolute paths, empty components, control
+          characters, backslashes, wildcards, <code>.</code> and
+          <code>..</code> as <code>malformed</code>. A prefix is literal, so use
+          <code>src/</code> to exclude <code>src2/</code>. Directories are
+          implicit.
+        </p>
+        <ul>
+          <li>
+            <code>read</code> takes one path and optional byte offset and
+            length. Its single result includes the content ID, full size, offset
+            and a fresh slice. At or past EOF the slice is empty. For a missing
+            path the ID, size and bytes are null. Continue at the next byte
+            until the full size is reached.
+          </li>
+          <li>
+            <code>list</code> merges base paths and the last change per path,
+            omits tombstones and returns up to 1,000 visible entries in UTF-16
+            code unit order. A page inspects up to 20,000 candidates by default,
+            continuing if needed to find a cursor that hides excluded paths.
+          </li>
+          <li>
+            <code>grep</code> uses <code>client.query</code> for case-sensitive
+            literal text on one line, 1 to 1,024 UTF-16 code units. P05's
+            <code>/TODO/</code> under <code>src/**</code> becomes
+            <code>grep('TODO', {prefix: 'src/'})</code>. Skip binary files.
+            Return one hit per matching line in path and line order with
+            one-based line and first column, a 400-character preview and at most
+            200 hits. Report oversized files in <code>skipped</code>.
+          </li>
+        </ul>
+        <p>
+          Pass <code>next</code> unchanged as <code>after</code> on the same
+          handle and search. Only <code>null</code> ends the scan. Use the same
+          access and membership checks on snapshot pages, tied to the checkpoint
+          instead of the live tip. Empty pages can continue. Live reads compare
+          the response sequence and a final <code>get</code> against the
+          handle's position, base, access and membership. Discard changed
+          results with <code>stale_result</code>. Start over after changing
+          credentials. Never combine pages across revisions.
+        </p>
+        <p>
+          Service refusals use <code>WorkspaceRefusal.code</code>. Each call
+          rechecks the credential and membership. Explicit reads outside the
+          grant fail with <code>scope_denied</code>. An inaccessible workspace
+          gives <code>not_found</code>. Listings and searches omit hidden names.
+          Writes need edit access. Patches require read and edit. Symbol-only
+          grants cannot read or materialize files. Read replies, writes and grep
+          scans have an 8 MiB byte budget per call. A patch opens at most 8 MiB
+          across up to 50 paths, with 200 edits per path and an 8 MiB limit on
+          each resulting file. Byte overflow on a mutation gives
+          <code>too_large</code>.
+        </p>
+        <p>
+          Keep the in-memory <code>@thaddeus.run/fs</code> workspace compatible.
+          Its <code>write</code> stages bytes until <code>commit</code>,
+          <code>list</code> can expose cleartext paths and
+          <code>grep</code> accepts a regular expression. It cannot enforce
+          trusted workspace grants. No shared wire format, implicit sync, regex
+          service or change to local checkout behavior is part of this contract.
+        </p>
+      </section>
+
+      <section class="block">
+        <h2>Symbols and review</h2>
+        <p>
+          Byte reads and writes work for any language and binary format. Only
+          text supports patch and grep. The trusted analyzer covers TypeScript
+          and JavaScript in <code>.ts</code>, <code>.tsx</code>,
+          <code>.mts</code>, <code>.cts</code>, <code>.js</code>,
+          <code>.jsx</code>, <code>.mjs</code> and <code>.cjs</code>. It reads
+          that revision and its compiler libraries. External packages, dynamic
+          calls and generated code can leave gaps. No other language has a
+          structured editing guarantee.
+        </p>
+        <p>
+          Keep semantic operations on <code>WorkspaceClient</code>. Use the
+          workspace ID on the view. For live queries, check the view position
+          before and after the call. For historical review, name checkpoints
+          explicitly.
+        </p>
+        <ol>
+          <li>
+            Use <code>indexed</code> with <code>kind: 'symbols'</code> to list
+            exact name and path matches. A locator has path, enclosing
+            declarations, kind and name. The birth record and locator determine
+            the stable ID. A body edit or declared rename preserves it. A hand
+            rename ends one identity and creates another.
+          </li>
+          <li>
+            Use the ID and returned opaque version for
+            <code>references</code> and <code>callers</code>. A reference is a
+            resolved use. A caller row identifies a call site and can have no
+            enclosing caller ID. Inspect coverage. A symbol grant limits
+            declarations and sites and hides caller IDs and coverage.
+          </li>
+          <li>
+            For a structured edit use a ready <code>editTargets</code> result. A
+            name must pick one verified target in its file. Use the full ID to
+            disambiguate. Overloads may share an ID. Function replacement
+            requires one implementation. Pass the observed position and revision
+            to <code>transaction</code>. Guard a rename with the locator, and a
+            body replacement with both locator and declaration hash.
+          </li>
+          <li>
+            The service checks structured steps against current code. A new
+            caller can join a rename. A changed declaration can refuse a body
+            edit with <code>stale_precondition</code>. Multiple targets give
+            <code>ambiguous_reference</code>. Syntax errors can leave an ID
+            visible as unverified. Never select that ID for an edit. Byte reads
+            still work when analysis fails.
+          </li>
+          <li>
+            Review <code>semantic-diff</code> between named checkpoints with
+            full read access. Inspect file changes, recorded steps, symbol
+            changes, direct callers, reference sites and coverage on both sides.
+            A heuristic or incomplete result cannot waive policy. Propose the
+            checkpoint, then require <code>review</code> for approval and
+            <code>integrate</code> for landing. A moved published head gives
+            <code>stale_base</code>.
+          </li>
+        </ol>
+        <p>
+          Keep query versions and cursors together. Each page rechecks access.
+          Retry <code>stale_result</code> with reason <code>behind</code> to
+          advance bounded replay. On <code>changed</code>, restart the lookup. A
+          missing analyzer can return <code>index_unavailable</code>. Files and
+          the journal stay readable under their own permissions.
+        </p>
+        <h3>What survives a rebuild</h3>
+        <p>
+          Verify service-signed heads and their links. Resolve sealed content by
+          path and content ID. Apply the workspace journal in sequence, checking
+          entry IDs, parents and prior content IDs. A checkpoint binds its base
+          and journal position to an exact revision. For snapshot reads, reuse
+          the journal checks in <code>Workspaces.#semanticDiff</code>. Starting
+          at the opening base, replay through the checkpoint's journal position,
+          including base updates. Require the exact entry ID, base head and base
+          revision. Compare every changed path in order and its before and after
+          content IDs to the replayed state. Then recompute the revision. A
+          consistent record hash and revision alone cannot prove that the
+          claimed entry produced that tree. Journal hashes check consistency.
+          They do not prove an actor signed a save. Verify the service signature
+          on review evidence and match its proposal, candidate and policy before
+          relying on it.
+        </p>
+        <p>
+          Discard the in-memory file map, graph and query caches at any time.
+          Rebuild them from those records with the same analyzer version.
+          Partition by service, tenant and repository. Bind answers to
+          workspace, base, journal position, revision, principal, effective
+          access and analyzer, plus both checkpoints and policy for review.
+          Invalidate affected files and their importers on each save. Global
+          declarations can force a full analysis. Refuse inconsistent records
+          with <code>invalid_record</code>. An index cannot repair history,
+          grant access or prove completeness.
+        </p>
+        <p>
+          The older <code>thaddeus query</code> reads a committed branch from
+          the local encrypted store. It projects Rust-style
+          <code>fn</code> declarations and call-shaped text heuristically. Dirty
+          files stay out. Verify signed operations and provenance there, and use
+          <code>vetoes</code> for last-synced review state. Never treat a legacy
+          name match as a trusted symbol ID.
+        </p>
+      </section>
+
+      <section class="block">
+        <h2>Tool directories and cost</h2>
+        <p>
+          The worker adapter accepts a nonempty list of exact paths. Validate
+          the whole request and reject missing or inaccessible inputs. Create a
+          fresh private directory per run. Stream only the requested files,
+          check the final byte counts and content IDs, then expose the
+          directory. Clean up after failure or <code>dispose()</code>. Reject
+          host path collisions and file versus directory conflicts. Never follow
+          links or share writable files between runs.
+        </p>
+        <p>
+          Before launching a tool, the worker checks execute authority and
+          current read access, and binds the run to the tenant, repository,
+          workspace, checkpoint ID, revision and input manifest. Do not mount
+          credentials in the directory. Cancel the run and discard the directory
+          on access loss. Already delivered plaintext cannot be recalled. Tool
+          output stays local until an explicit, guarded save. No automatic
+          writeback, device files, symlinks, permission tracking, locks or file
+          watching.
+        </p>
+        <p>
+          These are design targets. Measure warm p95 over loopback on a file
+          backend with a resident 10,000-path base and 4 KiB files. Report the
+          first request separately. Include signed HTTP calls and access checks.
+          Exclude CLI startup.
+        </p>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Operation</th>
+                <th>Expected cost</th>
+                <th>Warm p95 target</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Checkout</td>
+                <td>
+                  Constant new metadata per workspace, zero file copies. Share
+                  the base manifest.
+                </td>
+                <td>Under 50 ms</td>
+              </tr>
+              <tr>
+                <td>Read one file</td>
+                <td>
+                  One overlay lookup then a base lookup on a miss. Opening a
+                  slice can decrypt the whole file. Budget by file size.
+                </td>
+                <td>Under 50 ms</td>
+              </tr>
+              <tr>
+                <td>Save one file</td>
+                <td>
+                  Before each append, <code>#verifyTail</code> rereads the
+                  journal. This costs <code>O(j)</code> record reads for
+                  <code>j</code> prior entries, even when warm. Add the file
+                  bytes and a scan per literal patch edit. Checkpoint creation
+                  also verifies the tail and hashes the full manifest.
+                </td>
+                <td>
+                  Under 50 ms at 10 entries. Report deeper journals separately.
+                </td>
+              </tr>
+              <tr>
+                <td>List or grep</td>
+                <td>
+                  Seek to the prefix then scan candidate paths and, for grep,
+                  their bytes. Sorting a changed overlay of size
+                  <code>d</code> can add <code>O(d log d)</code>.
+                </td>
+                <td>
+                  Under 50 ms for 100 names, 500 ms for 100 matching files
+                </td>
+              </tr>
+              <tr>
+                <td>Query or review</td>
+                <td>
+                  A warm index lookup plus returned rows. Charge separately for
+                  journal catch-up, affected declarations and edges. Cold
+                  checkpoint reconstruction can scan the full manifest and
+                  replay the journal.
+                </td>
+                <td>Under 100 ms for a cached page of 100 rows</td>
+              </tr>
+              <tr>
+                <td>Materialize</td>
+                <td>
+                  Disk proportional to selected bytes and paths. Keep one
+                  bounded reply at a time. Measure setup and cleanup separately.
+                </td>
+                <td>Under 1 s for 100 files</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          Measure memory and disk as deltas after opening 1, 100 and 1,000
+          workspaces on the same base. Repeat after changing one distinct file
+          per workspace. Count stored objects as well as bytes. A new base copy
+          per workspace fails the design even if timings pass.
+        </p>
+      </section>
+
+      <section class="block">
+        <h2>Reproduce the existing behavior</h2>
+        <p>
+          Run from the repository root with the pinned Bun toolchain. The
+          fixture starts a local HTTP handler, creates a temporary repository
+          and calls the compiled CLI. The CLI's MCP tools issue signed text
+          queries, writes and approvals. The SDK supplies indexed queries and
+          the checkpoint comparison. Each run creates fresh keys. Compare IDs
+          within one run.
+        </p>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Fixture</th>
+                <th>Observed on the existing API</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Success</td>
+                <td>
+                  At entry 0, <code>run()</code> matched two files.
+                  <code>src/app.ts</code> contained the only call site.
+                </td>
+              </tr>
+              <tr>
+                <td>Ambiguity</td>
+                <td>
+                  Both classes declared <code>go</code>.
+                  <code>rename go move</code> exited 1 with
+                  <code>ambiguous_reference</code>.
+                </td>
+              </tr>
+              <tr>
+                <td>Incremental update</td>
+                <td>
+                  Changing <code>return 1</code> to
+                  <code>return 2</code> advanced to entry 1. The graph reported
+                  <code>rebuilt: false</code>, kept the ID and rejected the old
+                  query version.
+                </td>
+              </tr>
+              <tr>
+                <td>Conflict</td>
+                <td>
+                  Reusing the old declaration with a new retry ID gave
+                  <code>stale_precondition</code>. A write expecting sequence 0
+                  gave <code>stale_write</code>. Both left entry 1 intact.
+                </td>
+              </tr>
+              <tr>
+                <td>Malformed input</td>
+                <td>
+                  <code>../bad.ts</code> gave <code>malformed</code>. Saving
+                  <code>export function run(</code> as text succeeded at entry
+                  2. Analysis reported <code>syntax</code> and kept an
+                  unverified ID.
+                </td>
+              </tr>
+              <tr>
+                <td>Retry after reopening</td>
+                <td>
+                  A new client replayed a saved patch with its original guard.
+                  Using the new sequence gave <code>retry_reused</code>. The
+                  original guard returned entry 1. Both the patch and checkpoint
+                  replays reported <code>retried: true</code>.
+                </td>
+              </tr>
+              <tr>
+                <td>Base update</td>
+                <td>
+                  After <code>updateBase</code> advanced an empty workspace from
+                  version 0 to 1, a patch changed <code>return 1</code> to
+                  <code>return 2</code>. The semantic diff accepted the new
+                  checkpoint. The SDK's <code>bisect</code> snapshot returned
+                  the edited bytes.
+                </td>
+              </tr>
+              <tr>
+                <td>Inconsistent checkpoint</td>
+                <td>
+                  In a second temporary workspace, a checkpoint named entry 1
+                  but held the base tree and a matching record ID. A fresh
+                  service refused its semantic diff with
+                  <code>invalid_record</code>.
+                </td>
+              </tr>
+              <tr>
+                <td>Cold replay</td>
+                <td>
+                  A new service over the same files reported
+                  <code>rebuilt: true</code>. Symbols, callers, references,
+                  history and review pages matched. Head and approval signatures
+                  verified. The stored head, evidence and trusted repository
+                  records matched byte for byte.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <details>
+          <summary>Run the fixture with the compiled CLI</summary>
+          <pre><code>export AGENT=1 MOON_CONCURRENCY=1
+bun install --frozen-lockfile
+CI= moon run cli:compile</code></pre>
+          <pre id="fixture"><code>bun - &lt;&lt;'BUN'
+import assert from 'node:assert/strict'
+import { service, migrated, tempDir, WallClock } from './packages/workspace/test/helpers'
+import { encodeRecord, decodeRecord } from './packages/store/dist/index.js'
+import { checkpointKey, checkpointId, createWorkspaceHandler, WorkspaceClient } from './packages/workspace/src'
+import { TypeScriptAnalyzer } from './packages/graph/dist/typescript.js'
+import { FileBackend } from './packages/persist/dist/index.js'
+import { Identity } from './packages/identity/dist/index.js'
+import { verifyEvidenceRecord, verifyHeadRecord } from './packages/authority/dist/index.js'
+import { issueAgentCredential, writeCredential, credentialKey } from './packages/mcp/dist/index.js'
+
+const {dir, cleanup} = tempDir()
+const path = 'src/api.ts', app = 'src/app.ts'
+const tree = {
+  [path]: 'export function run() { return 1 }',
+  [app]: "import {run} from './api'; export function start() { return run() }",
+  'src/pair.ts': 'export class A { go() {} } export class B { go() {} }'
+}
+const backend = new FileBackend(dir+'/store')
+const s = await service({backend, clock:new WallClock(), analyzer:()=&gt;new TypeScriptAnalyzer()})
+const principal = Identity.create(), scopes = ['read','edit','review'], paths = ['**'], repo='web'
+await migrated(s, [{who:principal,kind:'human',grants:[{repo,scopes,paths}]}], [tree])
+let handler = createWorkspaceHandler(s)
+const server = Bun.serve({hostname:'127.0.0.1',port:0,fetch:req=&gt;handler(req)})
+try {
+  const target = {url:server.url+'acme',tenant:'acme',repo,service:s.authority.did}
+  const cred = await issueAgentCredential({...target,principal,scopes,paths})
+  const file = dir+'/agent.json', at = dir+'/at.json'
+  writeCredential(file,cred)
+  const client = new WorkspaceClient({...target,key:credentialKey(cred),token:cred.token})
+  const {id:workspace} = await client.create({retry:'open'})
+  async function cli(args, input='') {
+    const p=Bun.spawn(['packages/cli/release/thaddeus',...args,'--credential',file],{
+      env:{...process.env,HOME:dir}, stdin:new Blob([input]), stdout:'pipe', stderr:'pipe'
+    })
+    const [exit,out,err]=await Promise.all([p.exited,p.stdout.text(),p.stderr.text()])
+    const result=JSON.parse((out||err).trim().split('\n').at(-1))
+    if(exit) console.log(args[0],exit,result.error.code)
+    return result
+  }
+  async function tool(name,args) {
+    const rpc = (method,id,params)=&gt;JSON.stringify({jsonrpc:'2.0',method,id,params})+'\n'
+    const response=await cli(['mcp'],rpc('initialize',1,{})+rpc('notifications/initialized')+
+      rpc('tools/call',2,{name,arguments:{workspace,...args}}))
+    return response.result.structuredContent
+  }
+  const graph = p=&gt;cli(['edit-targets',workspace,p,'--json'])
+  const symbol = g=&gt;g.file.symbols.find(r=&gt;r.locator.name==='run')
+  const indexed = (kind,query={},opts={})=&gt;client.indexed(workspace,{kind,...query},opts)
+  const initial=await graph(path)
+  assert.equal(symbol(initial).callers,1)
+  console.log(initial.state,initial.at.seq,'callers',symbol(initial).callers)
+  const original=await indexed('symbols',{name:'run'})
+  const hits=(await tool('query',{text:'run()'})).matches.map(m=&gt;m.path)
+  console.log('query',hits)
+  assert.deepEqual(hits,[path,app])
+  await client.checkpoint(workspace,'before')
+  const pair=await graph('src/pair.ts')
+  await Bun.write(at,JSON.stringify(pair))
+  const rename=(name,to,retry)=&gt;cli(['rename',name,to,'--at',at,'--retry',retry,'--json'])
+  assert.equal((await rename('go','move','ambiguous')).error.code,'ambiguous_reference')
+  assert.equal((await graph('../bad.ts')).error.code,'malformed')
+  await Bun.write(at,JSON.stringify(initial))
+  const body=dir+'/body.txt'
+  await Bun.write(body,'{ return 2 }')
+  const edit=retry=&gt;cli(['edit-function','run',body,'--at',at,'--retry',retry,'--json'])
+  const saved=await edit('body')
+  assert.equal(saved.seq,1)
+  assert.equal((await edit('race')).error.code,'stale_precondition')
+  const conflict=await tool('write',{retry:'old',expect:{seq:0},edits:[{path,text:'no'}]})
+  console.log('write',conflict.error.code)
+  assert.equal(conflict.error.code,'stale_write')
+  const changed=await graph(path)
+  const updated=await client.readFile(workspace,path)
+  assert.equal(new TextDecoder().decode(updated.bytes),'export function run() { return 2 }')
+  console.log('after edit',changed.at.seq,'rebuilt',changed.update.rebuilt,'same ID',symbol(changed).id===symbol(initial).id)
+  assert.equal(changed.update.rebuilt,false)
+  assert.equal(changed.at.entry,saved.entry)
+  assert.equal(symbol(changed).id,symbol(initial).id)
+  await assert.rejects(indexed('symbols',{name:'run'},{version:original.version}),{code:'stale_result'})
+  await client.checkpoint(workspace,'candidate')
+  const proposal=await client.propose(workspace,'candidate')
+  async function inspect() {
+    const symbols=await indexed('symbols',{name:'run'})
+    const callers=await indexed('callers',{symbol:symbols.answer.rows[0].id},{version:symbols.version})
+    const references=await indexed('references',{symbol:symbols.answer.rows[0].id},{version:symbols.version})
+    const review=await indexed('semantic-diff',{from:'before',to:'candidate'})
+    const history=await indexed('history')
+    return {symbols,callers,references,review,history}
+  }
+  const warm=await inspect()
+  assert.deepEqual(warm.callers.answer.rows.map(r=&gt;r.path),[app])
+  assert(warm.review.answer.rows.some(r=&gt;r.kind==='file' &amp;&amp; r.path===path))
+  console.log('callers',warm.callers.answer.rows.map(r=&gt;r.path),'review',warm.review.answer.rows.map(r=&gt;r.kind),
+    'history',warm.history.answer.rows.map(r=&gt;r.verification))
+  const approval=await tool('approve',{checkpoint:'candidate'})
+  verifyEvidenceRecord(approval,target.service)
+  assert.equal(approval.proposal,proposal.proposal.id)
+  assert.equal(approval.revision,proposal.proposal.revision)
+  async function records() {
+    const rows = new Map()
+    for (const prefix of ['authority/head/', 'authority/evidence/', 'trusted/']) {
+      const keys = await backend.list(prefix)
+      assert(keys.length)
+      for (const key of keys) rows.set(key, await backend.get(key))
+    }
+    return rows
+  }
+  const bytes=await records()
+  const fresh=await s.reopen(new FileBackend(dir+'/store'))
+  handler=createWorkspaceHandler(fresh)
+  const cold=await graph(path)
+  assert.equal(cold.update.rebuilt,true)
+  console.log('reopened',cold.at.seq,'rebuilt',cold.update.rebuilt)
+  assert.deepEqual(cold.file,changed.file)
+  assert.deepEqual(cold.at,changed.at)
+  assert.deepEqual(await inspect(),warm)
+  const head=await fresh.authority.head('acme',repo,'main')
+  verifyHeadRecord(head,target.service)
+  assert.equal(head.id,approval.base)
+  assert.deepEqual(await records(),bytes)
+  console.log('rebuild equal, head and approval verified, unchanged records',bytes.size)
+  const broken=await tool('write',{retry:'broken',expect:{seq:1},edits:[{path,text:'export function run('}]})
+  const partial=await graph(path)
+  assert.equal(partial.file.reason,'syntax')
+  assert.equal(symbol(partial).unverified,true)
+  assert.equal(symbol(partial).id,symbol(initial).id)
+  assert.deepEqual((await indexed('semantic-diff',{from:'before',to:'candidate'})),warm.review)
+  console.log('syntax',broken.seq,partial.file.status,partial.file.reason,symbol(partial)?.unverified)
+
+  const other=await client.create({retry:'recovery'})
+  const pending={
+    workspace:other.id,
+    files:[{path,edits:[{find:'return 1',replace:'return 2'}]}],
+    guard:{retry:'patch-1',expect:{seq:other.seq,entry:other.head}}
+  }
+  await Bun.write(dir+'/pending.json',JSON.stringify(pending))
+  await client.patch(pending.workspace,pending.files,pending.guard)
+  const resumed=new WorkspaceClient({...target,key:credentialKey(cred),token:cred.token})
+  const request=await Bun.file(dir+'/pending.json').json()
+  const current=await resumed.get(request.workspace)
+  const latest={seq:current.seq,entry:current.head}
+  await assert.rejects(resumed.patch(request.workspace,request.files,
+    {...request.guard,expect:latest}),{code:'retry_reused'})
+  const replay=await resumed.patch(request.workspace,request.files,request.guard)
+  assert.equal(replay.retried,true)
+  assert.equal(replay.entry,current.head)
+  assert.equal(replay.seq,1)
+  const guard={retry:'name-1',expect:latest}
+  const named=await client.checkpoint(other.id,'saved',guard)
+  const again=await resumed.checkpoint(other.id,'saved',guard)
+  assert.equal(again.id,named.id)
+  assert.equal(again.retried,true)
+  console.log('replay',replay.seq,'same entry and checkpoint, both retried')
+
+  const {id:w}=await client.create({base:{version:0},retry:'empty'})
+  const update=await client.updateBase(w,{retry:'advance',expect:{seq:0,entry:null}})
+  assert.equal(update.state,'advanced')
+  await client.patch(w,pending.files,{retry:'after-update',expect:{seq:update.seq,entry:update.entry}})
+  const cp=await client.checkpoint(w,'advanced',{retry:'pin'})
+  assert.equal(cp.base.version,1)
+  const diff=await client.indexed(w,{kind:'semantic-diff',to:'advanced'})
+  assert.equal(diff.answer.binding.to.revision,cp.revision)
+  const page=await client.bisect(w,{run:'read',snapshot:cp.id})
+  const fileAtCheckpoint=page.files.find(f=&gt;f.path===path)
+  const reviewed=diff.answer.rows.find(r=&gt;r.kind==='file' &amp;&amp; r.path===path)
+  assert.equal(reviewed.after,fileAtCheckpoint.contentId)
+  assert.equal(new TextDecoder().decode(fileAtCheckpoint.bytes),'export function run() { return 2 }')
+  console.log('base 0 to 1, checkpoint review and file bytes agree')
+
+  const key=checkpointKey('acme',repo,other.id,named.seq)
+  const record=decodeRecord(await backend.get(key))
+  const mismatch={...record,changes:[],revision:other.base.revision}
+  await backend.put(key,encodeRecord({...mismatch,id:checkpointId(mismatch)}))
+  handler=createWorkspaceHandler(await s.reopen(new FileBackend(dir+'/store')))
+  await assert.rejects(resumed.indexed(other.id,{kind:'semantic-diff',to:'saved'}),
+    {code:'invalid_record',status:500})
+  console.log('checkpoint disagrees with journal: invalid_record')
+} finally { await server.stop(true); cleanup() }
+BUN</code></pre>
+        </details>
+      </section>
+
+      <section class="block">
+        <h2>Implementation plan for THA-114</h2>
+        <p>
+          These are future checks. Run them in order. The existing CLI fixture
+          above exercises the dependencies, without calling the proposed
+          methods.
+        </p>
+        <section class="task">
+          <h3>1. Pin live workcopies and guard saves</h3>
+          <p class="files">
+            Create <code>packages/workspace/src/vfs.ts</code> and
+            <code>packages/workspace/test/vfs.test.ts</code>. Export the live
+            API in <code>packages/workspace/src/index.ts</code>.
+          </p>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="a1" /><span class="label"
+                >Use the HTTP fixture above. Start two checkouts at the same
+                base with distinct retry IDs. Save the example patch in one.
+                Expect the other to read <code>return 1</code>. Try a second
+                save on the original handle and expect <code>stale_write</code>.
+                Drop the winning reply. Reopen with a fresh client and replay
+                the saved arguments and guard. Require the original entry and
+                <code>retried: true</code>.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="a2" /><span class="label"
+                >Run <code>moon run workspace:test -- ./test/vfs.test.ts</code>.
+                Expect a missing <code>virtualStore</code> export.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="a3" /><span class="label"
+                >Implement <code>open</code>, <code>checkout</code>,
+                <code>workcopy</code> and the live calls through
+                <code>WorkspaceClient</code>. Capture the position once per
+                handle. Forward the caller's saved guard for every mutation.
+                <pre><code>const patch = (files: readonly FilePatchRequest[], guard: Guard) =&gt;
+  client.patch(status.id, files, guard)</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="a4" /><span class="label"
+                >Repeat the focused test. Require independent bytes, one
+                successful append and a stale read on the old handle. Run
+                <code>moon run fs:test -- ./test/workspace.test.ts</code> to
+                check compatibility.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="a5" /><span class="label"
+                >Commit as
+                <code
+                  >feat(workspace): pin virtual file operations to a journal
+                  position</code
+                >.</span
+              >
+            </li>
+          </ol>
+        </section>
+        <section class="task">
+          <h3>2. Serve immutable checkpoints</h3>
+          <p class="files">
+            Modify <code>packages/workspace/src/</code> files
+            <code>vfs.ts</code>, <code>protocol.ts</code>,
+            <code>client.ts</code>, <code>dispatch.ts</code>,
+            <code>http.ts</code>, <code>workspaces.ts</code> and
+            <code>index.ts</code>. Extend
+            <code>packages/workspace/test/vfs.test.ts</code>.
+          </p>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="b1" /><span class="label"
+                >Checkpoint the edit, change the file again, reopen the service
+                and read the earlier snapshot with a second authorized identity.
+                Check the original bytes. Remove that identity's share before
+                page two. Expect refusal. Replay checkpoint creation and check
+                the returned retry flag. Advance a separate workspace from
+                version 0 to 1, patch <code>src/api.ts</code> and checkpoint it.
+                Require <code>repo.snapshot</code> to read
+                <code>return 2</code> at that checkpoint. Repeat the
+                inconsistent checkpoint case above through
+                <code>repo.snapshot</code> and expect
+                <code>invalid_record</code> before any bytes.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="b2" /><span class="label"
+                >Run <code>moon run workspace:test -- ./test/vfs.test.ts</code>.
+                Expect the snapshot method to be missing.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="b3" /><span class="label"
+                >Bind <code>view.snapshot</code> to <code>checkpoint</code>. Add
+                a signed <code>snapshot</code> read operation for lookup, read,
+                list and grep. Bind the checkpoint reference and operation
+                arguments to the request proof. Extract the journal and change
+                checks from <code>#semanticDiff</code> so both operations use
+                the same validation without requiring an analyzer. After replay
+                to the named entry, load the base from that replayed state. An
+                intervening base update can change the manifest. Compare the
+                pinned base and the complete overlay before deriving files.
+                Check current access before opening bytes and again before
+                returning the page.
+                <pre><code>const pinned = await this.#base(state)
+const paths = this.#changedPaths(state)
+const changes = checkpoint.changes
+if (state.seq !== checkpoint.journal.seq ||
+    state.head !== checkpoint.journal.entry ||
+    state.base.head !== checkpoint.base.head ||
+    state.base.revision !== checkpoint.base.revision ||
+    paths.length !== changes.length ||
+    changes.some(({path, before, after}, i) =&gt;
+      paths[i] !== path || (pinned.ids.get(path) ?? null) !== before ||
+      state.overlay.get(path)?.base !== before ||
+      state.overlay.get(path)?.now !== after) ||
+    revisionId(contentOf(pinned, changes)) !== checkpoint.revision)
+  throw new WorkspaceError('invalid_record', 'checkpoint revision mismatch')</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="b4" /><span class="label"
+                >Repeat the focused test. Require stable bytes and refusal after
+                access loss. Run
+                <code>moon run workspace:test -- ./test/query-api.test.ts</code>
+                and rerun the CLI fixture. Require identical review pages after
+                replay.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="b5" /><span class="label"
+                >Commit as
+                <code>feat(workspace): read files at a named checkpoint</code
+                >.</span
+              >
+            </li>
+          </ol>
+        </section>
+        <section class="task">
+          <h3>3. Give each tool its own directory</h3>
+          <p class="files">
+            Create <code>packages/workspace/src/folder.ts</code> and
+            <code>packages/workspace/test/folder.test.ts</code>. Add a separate
+            <code>./folder</code> entry in
+            <code>packages/workspace/package.json</code>. Document usage and
+            limits in <code>packages/workspace/README.md</code>.
+          </p>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="c1" /><span class="label"
+                >Start two tools on the same snapshot with different path lists.
+                Modify one tool's file. Confirm that the other tool and the
+                snapshot still see the original bytes. Include a denied path, a
+                path collision and a failed transfer. Require no partially
+                exposed directory.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="c2" /><span class="label"
+                >Run
+                <code>moon run workspace:test -- ./test/folder.test.ts</code>.
+                Expect the folder module to be missing.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="c3" /><span class="label"
+                >Implement <code>FolderAdapter</code> in the worker-only entry.
+                Validate the paths, stream into a private staging directory,
+                verify each file and expose the root only on success. Use a
+                separate directory for each invocation.
+                <pre><code>const folder = await adapter.materialize(snapshot, ['src/api.ts'])
+try {
+  await runTool(folder.root, snapshot.checkpoint.id, folder.revision)
+} finally {
+  await folder.dispose()
+}</code></pre>
+              </span>
+            </li>
+            <li>
+              <input type="checkbox" id="c4" /><span class="label"
+                >Repeat the test and require independent runs and cleanup. Run
+                <code>moon run workspace:typecheck</code> then
+                <code>moon run workspace:build</code>. Check the folder export
+                in Bun and confirm the default SDK entry still loads without
+                filesystem support.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="c5" /><span class="label"
+                >Commit as
+                <code
+                  >feat(workspace): materialize selected checkpoint files for
+                  tools</code
+                >.</span
+              >
+            </li>
+          </ol>
+        </section>
+        <section class="task">
+          <h3>4. Measure the cost per workspace</h3>
+          <p class="files">
+            Extend <code>bench/src/workspaces/command.ts</code> and
+            <code>bench/src/workspaces/measure.ts</code>. Add
+            <code>bench/test/workspace-vfs.test.ts</code>. Record the run under
+            <code>bench/results/</code> and link it from
+            <code>bench/README.md</code>.
+          </p>
+          <ol class="steps">
+            <li>
+              <input type="checkbox" id="d1" /><span class="label"
+                >Use a small base and two workcopies. Count content objects
+                before checkout, after checkout and after a single change.
+                Require zero new file objects on checkout and one for the
+                distinct edit.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="d2" /><span class="label"
+                >Run
+                <code
+                  >cd bench &amp;&amp; bun test
+                  ./test/workspace-vfs.test.ts</code
+                >
+                in a subshell. Expect missing storage counts.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="d3" /><span class="label"
+                >Add an opt-in <code>--vfs</code> mode for the workloads above.
+                Time one save on independent workspaces preloaded to 0, 10, 100
+                and 1,000 entries. Exclude setup. Report p50, p95 and backend
+                reads per depth. Count sealed content separately from metadata
+                and record resident memory and allocated disk bytes. Report cold
+                and warm samples separately.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="d4" /><span class="label"
+                >Repeat the small test. On the benchmark machine, run
+                <code
+                  >CI= moon run bench:workspaces -- --vfs --files 10000 --size
+                  4096 --repeats 100 --cold-repeats 5</code
+                >. Record the machine and commit. Report any missed target
+                before release.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" id="d5" /><span class="label"
+                >Commit as
+                <code>perf(bench): measure the cost of isolated workcopies</code
+                >.</span
+              >
+            </li>
+          </ol>
+        </section>
+      </section>
+
+      <p class="progress">
+        <b><span id="done">0</span></b> of <span id="total">0</span> steps
+        complete
+      </p>
+    </div>
+    <script>
+      // Progress counter. Inline only — external script src is rejected by postplan.
+      var boxes = document.querySelectorAll('ol.steps input[type=checkbox]');
+      var doneEl = document.getElementById('done');
+      document.getElementById('total').textContent = String(boxes.length);
+      function refresh() {
+        var n = 0;
+        boxes.forEach(function (b) {
+          if (b.checked) n++;
+        });
+        doneEl.textContent = String(n);
+      }
+      boxes.forEach(function (b) {
+        b.addEventListener('change', refresh);
+      });
+      refresh();
+    </script>
+  </body>
+</html>
