@@ -85,6 +85,7 @@ export {
 export {
   actionFor,
   canonicalMembers,
+  CORE_OPS,
   decodeProof,
   encodeProof,
   OPS,
@@ -144,6 +145,8 @@ export type {
   SessionResult,
   ShareInput,
   TextEdit,
+  UpdateBaseInput,
+  UpdateBaseResult,
   WorkspaceAccess,
   WorkspaceInfo,
   WorkspaceOp,
@@ -168,6 +171,7 @@ export {
   workspacePrefix,
 } from './records';
 export type {
+  BaseUpdate,
   BatchSequence,
   CheckpointRecord,
   JournalEntry,

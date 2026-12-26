@@ -81,6 +81,7 @@ const found = await client.query(ws.id, { text: 'timeout' });
 | `query`        | `read`            | Lines that hold a text, a page at a time               |
 | `members`      | `read`            | Who the workspace is shared with                       |
 | `share`        | `edit`            | Replaces who it is shared with, for its owner          |
+| `update-base`  | `edit`            | Signals a safe boundary for one workspace sequence     |
 | `checkpoint`   | `edit`            | Names what the workspace holds now                     |
 | `checkpoints`  | `read`            | The checkpoints in order, with their proposals         |
 | `propose`      | `edit`            | Offers a checkpoint for landing on its base's view     |
@@ -101,7 +102,9 @@ and `changes` it is a path, or a place in the base (`{ position }`) when the
 page ended at a path the caller may not read, so a cursor never names such a
 path. For `query` it is `{ path, line }`, `{ path }` or `{ position }`: the line
 says where in a file the page stopped, and a cursor passed back without it skips
-the rest of that file. A page can be empty and still name a next one.
+the rest of that file. A page can be empty and still name a next one. After a
+base advance, position cursors also carry the base version. An old position
+returns `stale_result`. Restart the listing from the first page.
 
 ## Version checks and sharing
 
@@ -317,6 +320,43 @@ gives HTTP 409 `batch_sequence` with `expected` and `received`. A refusal
 consumes no batch number. Use a service that supports batches before enabling
 autosave. Ordinary writes and patches keep their existing behavior.
 
+## Update the base between edits or tests
+
+The workspace stays on its current base until its owner signs `update-base`.
+Landing, saving, naming a checkpoint, reconnecting and time spent idle never
+give consent. The owner needs `edit` over the whole repository. An external
+agent or local tool can use the SDK or send the signed request to
+`POST /<tenant>/<repo>/workspaces/<id>/update-base`.
+
+Stop editors and tests that use the workspace, including those of other members.
+Flush pending saves. Hold off on new work until you know the outcome. The
+service cannot see an editor's unsent bytes or a local test process.
+
+```ts
+const { seq } = await client.get(ws.id);
+const signal = { expect: { seq }, retry: crypto.randomUUID() };
+const update = await client.updateBase(ws.id, signal);
+```
+
+Keep the signal until you receive the answer. If the connection drops, resend
+the same signal. A committed request returns its original result even after
+another landing. A concurrent edit that wins the journal position causes
+`stale_write`. Check the workspace again and wait for a fresh boundary.
+
+Each accepted signal takes one journal position. The result gives `seq`,
+`entry`, `retried` and the decision that `get` retains as `baseUpdate`, with the
+previous base in `from` and the observed shared head in `to`.
+
+- `advanced` adopts the new base. Dirty edits and deletions remain. Paths that
+  now match the shared version become clean.
+- `current` means the workspace already used that version.
+- `paused` leaves every file and the base unchanged. At least one dirty path
+  changed differently on the shared view. Decide how to handle the edit before
+  you signal again. The service never merges the two versions.
+
+Reopen autosave handles with their existing stores to pick up the new sequence.
+Existing checkpoints keep their ids, journal positions, revisions and bases.
+
 ## Checkpoints, proposals and landings
 
 A change ends on the service, with nothing to push:
@@ -333,13 +373,13 @@ const landed = await client.land(ws.id, 'raise timeout'); // needs integrate
 A checkpoint names the workspace's exact content, its revision, and stores only
 the changed paths. A name is used once in a workspace. `propose` fixes the
 candidate a landing puts on the view the workspace's base came from, and is
-refused as `stale_base` when that view has moved past the base: open a workspace
-on the newest version and make the change there. `land` writes the new version's
-revision record and lands through `Authority.land`, with the proposal's id as
-the landing attempt, so `land` sent again after a lost answer answers the
-version it wrote and never lands twice. The caller must reach the workspace and
-hold `integrate` over every path it changes; approvals and checks a landing rule
-asks for go in `evidence`.
+refused as `stale_base` when that view has moved past the checkpoint's base.
+After a base update, create a new checkpoint to propose. `land` writes the new
+version's revision record and lands through `Authority.land`, with the
+proposal's id as the landing attempt, so `land` sent again after a lost answer
+answers the version it wrote and never lands twice. The caller must reach the
+workspace and hold `integrate` over every path it changes; approvals and checks
+a landing rule asks for go in `evidence`.
 
 ## Errors and retries
 
@@ -423,12 +463,13 @@ second digest, `readDigest`: the digest of the same request with an empty body,
 as the client signs it. A patch without one is refused too.
 
 A host that limits storage passes `storing`, which runs when a `create`,
-`write`, `patch`, `share`, `checkpoint`, `propose`, `approve` or `land` is about
-to store something new. Each approval records fresh evidence. A write retried
-with the same id gets its original answer without another storage check.
+`write`, `patch`, `share`, `update-base`, `checkpoint`, `propose`, `approve` or
+`land` is about to store something new. Each approval records fresh evidence. A
+write retried with the same id gets its original answer without another storage
+check.
 
-Moving a workspace to a newer base (THA-11) and discarding one (THA-156) remain
-future work. `@thaddeus.run/mcp` serves these calls as MCP tools, and
+Discarding a workspace (THA-156) remains future work. `@thaddeus.run/mcp` serves
+a subset of the calls as MCP tools, and
 [the agent guide](../../docs/agent-guide.md) says how an agent uses them. The
 [design](../../docs/superpowers/specs/2026-12-10-tha-152-remote-workspace-api-design.md)
 has the full contract and its limits, and the
@@ -487,8 +528,8 @@ grants expose only permitted declarations and sites, with null coverage and
 caller ids. They cannot read history, changed paths or patches.
 
 For `semantic-diff`, use checkpoint names or numbers in journal order. Omit
-`from` to compare with the workspace base. Later saves do not change the
-comparison. Use its own version for every page.
+`from` to compare with the workspace's opening revision. Later saves and base
+updates do not change the comparison. Use its own version for every page.
 
 ```ts
 const review = await client.indexed(ws.id, {
@@ -578,7 +619,9 @@ if (found.answer.kind === 'symbols') {
   milliseconds. Ties follow record order. The author is the key the service
   recorded as requesting the head advance or making the edit.
 - `ancestor` tests whether a visible head or entry id precedes or equals
-  `descendant` on this chain. Omit `descendant` for the current position.
+  `descendant`. A base advance inherits both the previous journal entry and the
+  new shared head. Shared heads never inherit private workspace entries. Omit
+  `descendant` for the current position.
 - `symbols` filters declarations by optional exact `name` and `path`.
   `references` and `callers` take a stable `symbol` id and return individual
   sites. Check `coverage` for files and uses the analyzer could not resolve.

@@ -37,6 +37,7 @@ import {
   QUERY_TEXT,
 } from './limits';
 import {
+  type BaseUpdate,
   type BatchSequence,
   byCodeUnit,
   type PathChange,
@@ -59,7 +60,7 @@ import type {
 // read, write or patch names, or else the patterns the caller says its
 // credential covers.
 
-/** The workspace calls, by the name the HTTP path and the client use. */
+/** Calls shared by the public service, hosted router and MCP tools. */
 export const OPS = [
   'session',
   'create',
@@ -80,7 +81,12 @@ export const OPS = [
   'approve',
   'land',
 ] as const;
-export type WorkspaceOp = (typeof OPS)[number];
+/** The standalone handler also accepts explicit base updates. */
+export const CORE_OPS: readonly [...typeof OPS, 'update-base'] = [
+  ...OPS,
+  'update-base',
+];
+export type WorkspaceOp = (typeof CORE_OPS)[number];
 
 /** The calls that act on one workspace and name it in their path. */
 export const WORKSPACE_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
@@ -94,6 +100,7 @@ export const WORKSPACE_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
   'query',
   'members',
   'share',
+  'update-base',
   'checkpoint',
   'checkpoints',
   'propose',
@@ -107,6 +114,7 @@ export const STORING_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
   'write',
   'patch',
   'share',
+  'update-base',
   'checkpoint',
   'propose',
   'approve',
@@ -128,6 +136,7 @@ const OP_SCOPE: Readonly<Record<Exclude<WorkspaceOp, 'session'>, Scope>> = {
   query: 'read',
   members: 'read',
   share: 'edit',
+  'update-base': 'edit',
   checkpoint: 'edit',
   checkpoints: 'read',
   propose: 'edit',
@@ -181,6 +190,8 @@ export type GetInput = Covered;
  */
 export interface PositionCursor {
   readonly position: number;
+  // Absent for the opening base.
+  readonly version?: number;
 }
 
 /**
@@ -380,6 +391,17 @@ export interface LandInput extends Covered {
   readonly evidence?: readonly string[];
 }
 
+export interface UpdateBaseInput extends Covered {
+  readonly expect: ExpectSeq;
+  readonly retry: string;
+}
+
+export interface UpdateBaseResult extends BaseUpdate {
+  readonly seq: number;
+  readonly entry: string;
+  readonly retried: boolean;
+}
+
 /** A workspace as a listing names it. */
 export interface WorkspaceInfo {
   readonly id: string;
@@ -407,6 +429,8 @@ export interface WorkspaceAccess {
 
 /** A workspace with where its journal stands. */
 export interface WorkspaceStatus extends WorkspaceInfo {
+  /** Latest boundary, retained across edits and restarts. */
+  readonly baseUpdate?: BaseUpdate;
   // How many transactions the workspace has committed, and the id of the
   // last, null before the first.
   readonly seq: number;
@@ -802,7 +826,16 @@ function pathText(what: string, value: unknown): string {
 // A cursor of a listing: path text, or a place in the base.
 function pageCursor(value: unknown): PageCursor {
   if (typeof value === 'string') return pathText('after', value);
-  return { position: whole('after.position', object('after', value).position) };
+  return positionCursor(object('after', value));
+}
+
+function positionCursor(cursor: Record<string, unknown>): PositionCursor {
+  return {
+    position: whole('after.position', cursor.position),
+    ...(cursor.version === undefined
+      ? {}
+      : { version: whole('after.version', cursor.version) }),
+  };
 }
 
 export function parseFiles(value: unknown): FilesInput {
@@ -1298,7 +1331,7 @@ export function parseQuery(value: unknown): QueryInput {
               ? {}
               : { line: whole('after.line', cursor.line) }),
           }
-        : { position: whole('after.position', cursor.position) };
+        : positionCursor(cursor);
   }
   if (input.ignoreCase !== undefined && typeof input.ignoreCase !== 'boolean') {
     malformed('ignoreCase must be true or false');
@@ -1367,6 +1400,13 @@ export function parseShare(value: unknown): ShareInput {
     members: canonicalMembers(input.members),
     ...covered(input),
   };
+}
+
+export function parseUpdateBase(value: unknown): UpdateBaseInput {
+  const input = object('the request', value);
+  const expect = expectSeq(input.expect);
+  if (expect === undefined) malformed('update-base requires expect.seq');
+  return { expect, retry: label('retry', input.retry), ...covered(input) };
 }
 
 export function parseCheckpoint(value: unknown): CheckpointInput {
@@ -1461,6 +1501,8 @@ export function parseInput(op: WorkspaceOp, value: unknown): unknown {
       return parseQuery(value);
     case 'share':
       return parseShare(value);
+    case 'update-base':
+      return parseUpdateBase(value);
     case 'checkpoint':
       return parseCheckpoint(value);
     case 'checkpoints':

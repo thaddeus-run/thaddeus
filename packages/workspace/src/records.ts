@@ -39,14 +39,19 @@ export function byCodeUnit(a: string, b: string): number {
 
 const pad = (n: number): string => String(n).padStart(12, '0');
 
-/** The revision a workspace was opened on, which never changes under it. */
+/** One immutable version of the workspace's view. */
 export interface WorkspaceBase {
   readonly view: string;
-  // The view's version the workspace started from, and the revision and the
-  // service head record that version names.
   readonly version: number;
   readonly revision: string;
   readonly head: string;
+}
+
+/** One explicit boundary. A paused attempt leaves the workspace on `from`. */
+export interface BaseUpdate {
+  readonly state: 'current' | 'advanced' | 'paused';
+  readonly from: WorkspaceBase;
+  readonly to: WorkspaceBase;
 }
 
 /** Who a record was written for: the credential's member, key and kind. */
@@ -117,9 +122,10 @@ export interface JournalEntry {
   readonly seq: number;
   // The id of entry `seq - 1`, or null for the first.
   readonly previous: string | null;
-  // What the caller asked for: file edits it sent, or text edits the service
-  // applied to files it read.
-  readonly kind: 'write' | 'patch';
+  readonly kind: 'write' | 'patch' | 'update-base';
+  // The immutable revisions hold the shared changes. Only dirty paths that
+  // now match the new base need a record, under unchanged.
+  readonly baseUpdate?: BaseUpdate;
   readonly transaction?: TransactionRecord;
   // The paths whose content changed, sorted. A transaction that changed
   // nothing still commits, so its retry is answered from the journal.
@@ -322,6 +328,7 @@ export function entryId(entry: Omit<JournalEntry, 'id'>): string {
       ...(entry.batch === undefined
         ? []
         : [[entry.batch.client, entry.batch.seq]]),
+      ...(entry.baseUpdate === undefined ? [] : [entry.baseUpdate]),
     ])
   );
 }

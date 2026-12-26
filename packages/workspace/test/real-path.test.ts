@@ -3,8 +3,8 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { openSession } from '../src';
-import { editor, id, tempDir } from './helpers';
+import { openSession, WorkspaceClient } from '../src';
+import { editor, everything, id, put, refused, tempDir, text } from './helpers';
 
 const SERVICE = join(import.meta.dir, 'fixtures', 'service-process.ts');
 const AGENT = join(import.meta.dir, 'fixtures', 'agent-process.ts');
@@ -88,6 +88,112 @@ function act(
 }
 
 describe('separate service and agent processes over HTTP and FileBackend', () => {
+  test('THA-11: a landing waits for an explicit boundary, even across a lost reply and restart', async () => {
+    const { dir, cleanup } = tempDir();
+    try {
+      const service = Bun.spawnSync(['bun', SERVICE, 'setup', dir])
+        .stdout.toString()
+        .trim();
+      const principal = Identity.fromSeed(
+        new Uint8Array(readFileSync(join(dir, 'member.key')))
+      );
+      const port = freePort();
+      const target = {
+        url: `http://127.0.0.1:${port}/acme`,
+        tenant: 'acme',
+        repo: 'web',
+      };
+      let running = await serve(dir, port);
+      const connect = async () => {
+        const key = Identity.create();
+        const { token } = await openSession({
+          ...target,
+          service,
+          principal,
+          subject: key.did,
+          grants: everything(),
+        });
+        return new WorkspaceClient({ ...target, key, token });
+      };
+      const owner = await connect();
+      const other = await connect();
+      const ws = await owner.create();
+      const read = async (path: string) =>
+        text((await owner.readFile(ws.id, path))?.bytes);
+      const land = async (path: string, value: string) => {
+        const { id } = await other.create();
+        await other.write(id, [put(path, value), put('sibling', value)]);
+        await other.checkpoint(id, 'shared');
+        await other.propose(id, 'shared');
+        return other.land(id, 'shared');
+      };
+      await owner.write(ws.id, [put('draft', 'first')]);
+      await owner.checkpoint(ws.id, 'tested');
+      const original = await owner.checkpoints(ws.id);
+      const [edit, landed] = await Promise.all([
+        owner.write(ws.id, [put('draft', 'dirty')]),
+        land('incoming', 'one'),
+      ]);
+      expect(await owner.get(ws.id)).toMatchObject({
+        base: ws.base,
+        seq: edit.seq,
+      });
+      expect(await owner.readFile(ws.id, 'incoming')).toBeNull();
+      await refused(
+        owner.updateBase(ws.id, { expect: { seq: 1 }, retry: 'old' }),
+        'stale_write'
+      );
+      const signal = { expect: { seq: edit.seq }, retry: 'safe' };
+      await refused(other.updateBase(ws.id, signal), 'not_found');
+      await running.end();
+      running = await serve(dir, port, { DIE_AFTER_JOURNAL: '1' });
+      expect((await owner.get(ws.id)).base).toEqual(ws.base);
+      expect(
+        await owner.updateBase(ws.id, signal).catch((error: unknown) => error)
+      ).toBeInstanceOf(Error);
+      await running.child.exited;
+      expect(running.child.signalCode).toBe('SIGKILL');
+      running = await serve(dir, port);
+      const next = await land('draft', 'two');
+      const advanced = await owner.updateBase(ws.id, signal);
+      expect(advanced).toMatchObject({
+        state: 'advanced',
+        from: ws.base,
+        to: { head: landed.head },
+        retried: true,
+        seq: edit.seq + 1,
+      });
+      expect(await read('incoming')).toBe('one');
+      expect(await read('draft')).toBe('dirty');
+      expect(await owner.checkpoints(ws.id)).toEqual(original);
+      await refused(owner.propose(ws.id, 'tested'), 'stale_base');
+      const paused = await owner.updateBase(ws.id, {
+        expect: { seq: advanced.seq },
+        retry: 'next',
+      });
+      expect(paused).toMatchObject({
+        state: 'paused',
+        from: advanced.to,
+        to: { head: next.head },
+      });
+      await running.end();
+      await serve(dir, port);
+      expect(await owner.get(ws.id)).toMatchObject({
+        base: advanced.to,
+        baseUpdate: { state: 'paused', from: advanced.to, to: paused.to },
+      });
+      expect(await read('sibling')).toBe('one');
+      expect(await read('draft')).toBe('dirty');
+      expect((await owner.changes(ws.id)).changes.map((c) => c.path)).toEqual([
+        'draft',
+      ]);
+    } finally {
+      for (const one of stop) await one();
+      stop = [];
+      cleanup();
+    }
+  }, 30_000);
+
   test('agents isolate, share, recover from SIGKILL restart and deduplicate mid-write crash retries', async () => {
     const { dir, cleanup } = tempDir();
     try {
