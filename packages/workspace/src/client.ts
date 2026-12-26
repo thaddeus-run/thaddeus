@@ -13,6 +13,7 @@ import {
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 
 import { type Autosave, type AutosaveOptions, openAutosave } from './autosave';
+import type { BisectResult } from './bisect';
 import type { SessionToken } from './dispatch';
 import type { WorkspaceErrorDetails } from './errors';
 import type { GraphResult } from './graph';
@@ -20,6 +21,7 @@ import type { QueryOptions, QueryPage, RepositoryQuery } from './indexed';
 import type { ConflictInspection } from './integration';
 import {
   actionFor,
+  type BisectInput,
   type ChangesInput,
   type ChangesResult,
   type CheckpointRef,
@@ -37,6 +39,7 @@ import {
   type FilesInput,
   type FilesResult,
   type JournalPosition,
+  type LandInput,
   type LandResult,
   type ListInput,
   type ListResult,
@@ -49,6 +52,8 @@ import {
   readActionFor,
   type ReadResult,
   requestDigest,
+  type RevertInput,
+  type RevertResult,
   type SessionResult,
   type SyncInput,
   type SyncResult,
@@ -280,7 +285,12 @@ export class WorkspaceClient {
     const path = `${new URL(this.url).pathname}/${encodeURIComponent(this.repo)}/workspaces/${workspace === null ? '' : `${workspace}/`}${route}`;
     const target = { tenant: this.tenant, repo: this.repo };
     let payload = full;
-    if (op === 'patch' || op === 'update-base') {
+    if (
+      op === 'patch' ||
+      op === 'update-base' ||
+      op === 'bisect' ||
+      op === 'revert'
+    ) {
       // The read proof is bound to this request with an empty body, since
       // the body holds it.
       const digest = await requestDigest('POST', path, new Uint8Array());
@@ -553,6 +563,22 @@ export class WorkspaceClient {
     return this.#call('conflicts', workspace, { ...options }, true);
   }
 
+  /** Inspect exact snapshots or record a local test against an immutable point. */
+  bisect(
+    workspace: string,
+    input: Omit<BisectInput, 'read'>
+  ): Promise<BisectResult> {
+    return this.#call('bisect', workspace, { ...input }, true);
+  }
+
+  /** Stage an inverse. Checkpoint, propose and land it like any other edit. */
+  revert(
+    workspace: string,
+    input: Omit<RevertInput, 'read'>
+  ): Promise<RevertResult> {
+    return this.#call('revert', workspace, { ...input }, true);
+  }
+
   /** The workspace's checkpoints in order, each with its proposal. */
   checkpoints(
     workspace: string,
@@ -589,13 +615,16 @@ export class WorkspaceClient {
   land(
     workspace: string,
     checkpoint: CheckpointRef,
-    options: { readonly evidence?: readonly string[] } = {}
+    options: Pick<LandInput, 'evidence' | 'actorClaims'> = {}
   ): Promise<LandResult> {
     return this.#call(
       'land',
       workspace,
       {
         checkpoint,
+        ...(options.actorClaims === undefined
+          ? {}
+          : { actorClaims: options.actorClaims }),
         ...(options.evidence === undefined
           ? {}
           : { evidence: options.evidence }),

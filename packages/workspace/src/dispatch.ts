@@ -10,6 +10,7 @@ import {
 import { WorkspaceError } from './errors';
 import {
   actionFor,
+  type BisectInput,
   type ChangesInput,
   type CheckpointInput,
   type CheckpointsInput,
@@ -27,6 +28,7 @@ import {
   type QueryInput,
   readActionFor,
   type ReadInput,
+  type RevertInput,
   type SessionInput,
   type SessionResult,
   type ShareInput,
@@ -194,6 +196,31 @@ export async function callWorkspace(
       return workspaces.members(authorization, id, input as MembersInput);
     case 'share':
       return workspaces.share(authorization, id, input as ShareInput, options);
+    case 'bisect':
+    case 'revert': {
+      if (!bound(call.readDigest))
+        throw new WorkspaceError('malformed', 'missing read digest');
+      const reader = await authority.authorize(
+        call.token,
+        actionFor('get', target, input, call.readDigest),
+        (input as BisectInput | RevertInput).read.proof
+      );
+      return op === 'bisect'
+        ? workspaces.bisect(
+            authorization,
+            reader,
+            id,
+            input as BisectInput,
+            options
+          )
+        : workspaces.revert(
+            authorization,
+            reader,
+            id,
+            input as RevertInput,
+            options
+          );
+    }
     case 'conflicts':
       return workspaces.conflicts(authorization, id, input as ConflictsInput);
     case 'update-base': {

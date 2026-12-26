@@ -1,5 +1,6 @@
 import {
   type Action,
+  type ActorClaim,
   assertPath,
   assertPattern,
   AuthorityError,
@@ -17,6 +18,7 @@ import {
 } from '@thaddeus.run/graph';
 import { PublicIdentity } from '@thaddeus.run/identity';
 
+import type { SnapshotCursor, Trial } from './bisect';
 import { WorkspaceError } from './errors';
 import type {
   QueryCoverage,
@@ -41,6 +43,7 @@ import {
   type BatchSequence,
   byCodeUnit,
   type PathChange,
+  type WorkspaceActor,
   type WorkspaceBase,
   type WorkspaceMember,
 } from './records';
@@ -87,11 +90,15 @@ export const CORE_OPS: readonly [
   'update-base',
   'conflicts',
   'sync',
-] = [...OPS, 'update-base', 'conflicts', 'sync'];
+  'bisect',
+  'revert',
+] = [...OPS, 'update-base', 'conflicts', 'sync', 'bisect', 'revert'];
 export type WorkspaceOp = (typeof CORE_OPS)[number];
 
 /** The calls that act on one workspace and name it in their path. */
 export const WORKSPACE_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
+  'bisect',
+  'revert',
   'get',
   'sync',
   'files',
@@ -114,6 +121,8 @@ export const WORKSPACE_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
 
 /** The calls that store something, which a host at a storage limit refuses. */
 export const STORING_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
+  'bisect',
+  'revert',
   'create',
   'write',
   'patch',
@@ -143,6 +152,8 @@ const OP_SCOPE: Readonly<Record<Exclude<WorkspaceOp, 'session'>, Scope>> = {
   share: 'edit',
   'update-base': 'edit',
   conflicts: 'read',
+  bisect: 'edit',
+  revert: 'edit',
   checkpoint: 'edit',
   checkpoints: 'read',
   propose: 'edit',
@@ -423,6 +434,27 @@ export interface ProposeInput extends Covered {
 export interface LandInput extends Covered {
   readonly checkpoint: CheckpointRef;
   readonly evidence?: readonly string[];
+  readonly actorClaims?: readonly ActorClaim[];
+}
+
+export interface BisectInput extends Covered {
+  readonly read: { readonly proof: Proof };
+  readonly run: string;
+  readonly from?: number;
+  readonly trial?: Trial;
+  readonly snapshot?: string | SnapshotCursor;
+}
+
+export interface RevertInput extends Covered {
+  readonly read: { readonly proof: Proof };
+  readonly version: number;
+  readonly head: string;
+  readonly retry: string;
+}
+
+export interface RevertResult extends WriteResult {
+  readonly actor: WorkspaceActor;
+  readonly reverts: string;
 }
 
 export interface ConflictsInput extends Covered {
@@ -1560,8 +1592,80 @@ export function parsePropose(value: unknown): ProposeInput {
   return { checkpoint: checkpointRef(input.checkpoint), ...covered(input) };
 }
 
+function historyRead(input: Record<string, unknown>) {
+  const proof = object('read.proof', object('read', input.read).proof);
+  return { read: { proof: proof as unknown as Proof }, ...covered(input) };
+}
+
+export function parseRevert(value: unknown): RevertInput {
+  const input = object('the request', value);
+  return {
+    ...historyRead(input),
+    head: contentId('head', input.head),
+    version: count('version', input.version, Number.MAX_SAFE_INTEGER),
+    retry: label('retry', input.retry),
+  };
+}
+
+export function parseBisect(value: unknown): BisectInput {
+  const input = object('the request', value);
+  const request = {
+    ...historyRead(input),
+    run: label('run', input.run),
+    ...(input.from === undefined ? {} : { from: whole('from', input.from) }),
+  };
+  if (input.snapshot !== undefined) {
+    if (input.trial !== undefined)
+      malformed('request a snapshot or record a trial separately');
+    if (typeof input.snapshot === 'string')
+      return { ...request, snapshot: contentId('snapshot', input.snapshot) };
+    const cursor = object('snapshot', input.snapshot);
+    return {
+      ...request,
+      snapshot: {
+        point: contentId('point', cursor.point),
+        index: whole('index', cursor.index),
+        offset: whole('offset', cursor.offset),
+      },
+    };
+  }
+  if (input.trial === undefined) return request;
+  const { point, outcome, command, result } = object('trial', input.trial);
+  if (outcome !== 'good' && outcome !== 'bad' && outcome !== 'skip')
+    malformed('expected good, bad or skip');
+  if (
+    typeof command !== 'string' ||
+    command.trim() === '' ||
+    command.length > QUERY_TEXT ||
+    typeof result !== 'string' ||
+    result.trim() === '' ||
+    result.length > 4096
+  )
+    malformed(
+      'a trial requires a command and result of at most 1024 and 4096 characters'
+    );
+  return {
+    ...request,
+    trial: { point: contentId('point', point), outcome, command, result },
+  };
+}
+
 export function parseLand(value: unknown): LandInput {
   const input = object('the request', value);
+  let actorClaims: ActorClaim[] | undefined;
+  if (input.actorClaims !== undefined) {
+    if (
+      !Array.isArray(input.actorClaims) ||
+      input.actorClaims.length > MAX_EVIDENCE
+    )
+      malformed('invalid actor claims');
+    actorClaims = input.actorClaims.map((value: unknown) => {
+      const { did, signature } = object('actor claim', value);
+      if (typeof did !== 'string' || typeof signature !== 'string')
+        malformed('expected a DID and signature');
+      return { did, signature };
+    });
+  }
   let evidence: string[] | undefined;
   if (input.evidence !== undefined) {
     if (
@@ -1580,6 +1684,7 @@ export function parseLand(value: unknown): LandInput {
   return {
     checkpoint: checkpointRef(input.checkpoint),
     ...(evidence === undefined ? {} : { evidence }),
+    ...(actorClaims === undefined ? {} : { actorClaims }),
     ...covered(input),
   };
 }
@@ -1608,11 +1713,22 @@ export function wireInput(
   op: WorkspaceOp,
   input: Record<string, unknown>
 ): unknown {
+  // Older services ignore extra object fields. Refuse there instead of
+  // silently landing without the caller's signatures.
+  if (op === 'land' && input.actorClaims !== undefined)
+    return ['signed-land-v1', input];
   return hasPosition(op, input) ? [GUARDED, input] : input;
 }
 
 /** The parsed input of `op`, or a `malformed` refusal. */
 export function parseInput(op: WorkspaceOp, value: unknown): unknown {
+  if (
+    op === 'land' &&
+    Array.isArray(value) &&
+    value.length === 2 &&
+    value[0] === 'signed-land-v1'
+  )
+    return parseLand(value[1]);
   if (Array.isArray(value) && value.length === 2 && value[0] === GUARDED) {
     const input = object('guarded request', value[1]);
     if (!hasPosition(op, input))
@@ -1654,6 +1770,10 @@ export function parseInput(op: WorkspaceOp, value: unknown): unknown {
       return parseShare(value);
     case 'conflicts':
       return parseConflicts(value);
+    case 'bisect':
+      return parseBisect(value);
+    case 'revert':
+      return parseRevert(value);
     case 'update-base':
       return parseUpdateBase(value);
     case 'checkpoint':

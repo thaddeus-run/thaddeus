@@ -132,6 +132,7 @@ import {
 } from './json';
 import { runPortable } from './portable';
 import { outputNext, RemoteHistory, runQuery } from './query';
+import { runRecovery } from './recovery';
 import { InitConflictError, initRepository } from './repo-init';
 import {
   checkS3Store,
@@ -1217,8 +1218,12 @@ async function dispatch(
     return 0;
   }
   // `thaddeus <cmd> --help/-h` prints that command's detailed help.
+  const flags =
+    command === 'bisect' && rest.includes('--')
+      ? rest.slice(0, rest.indexOf('--'))
+      : rest;
   if (
-    (rest.includes('--help') || rest.includes('-h')) &&
+    (flags.includes('--help') || flags.includes('-h')) &&
     Object.hasOwn(HELP, command)
   ) {
     if (json) emit({ topic: command, text: HELP[command] });
@@ -2559,6 +2564,9 @@ async function dispatch(
         }
         return 0;
       }
+      case 'bisect':
+      case 'revert':
+        return await runRecovery(command, rest, env, io);
       case 'conflicts': {
         const { values, positionals } = parseArgs({
           args: rest,

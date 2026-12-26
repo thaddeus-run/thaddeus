@@ -803,3 +803,78 @@ Run `bun packages/workspace/test/fixtures/measure-indexed.ts` after
 backend. The timer includes permission checks and excludes writes. `work` counts
 index replay, parsing, resolution and file index updates. Computing the revision
 after a change still visits visible file metadata.
+
+## Investigate a regression and stage a revert
+
+Use a workspace you own on the standalone trusted service. Both calls require
+read and edit access to the whole repository. An investigation uses signed heads
+through the workspace's pinned base and named checkpoints in that workspace. A
+checkpoint after a base advance can have two parents. Use the point ID, since
+two different points can hold the same revision.
+
+```ts
+const { id } = await client.create();
+const run = 'flags-17';
+let report = await client.bisect(id, { run, from: 12 });
+while (report.next !== null) {
+  const point = report.next;
+  let page = await client.bisect(id, { run, from: 12, snapshot: point });
+  // Write each piece at its byte offset in a fresh directory on a trusted worker.
+  const dir = await freshDirectory();
+  while (page.files) {
+    for (const file of page.files) await writePiece(dir, file);
+    if (!page.nextFile) break;
+    page = await client.bisect(id, { run, from: 12, snapshot: page.nextFile });
+  }
+  const { outcome, result } = await testFlags(dir);
+  report = await client.bisect(id, {
+    run,
+    from: 12,
+    trial: { point, command: 'test-flags', outcome, result },
+  });
+}
+```
+
+The service opens files through audited key custody. It never runs the command.
+It seals the command, result, actor, and time together. One run keeps one
+observation per point. Send the same observation after a lost reply. Use a new
+run name for a different test. Outcomes are `good`, `bad`, and `skip`. `next`
+bisects untested intervals until every point has an observation. `introductions`
+lists failures whose direct parents all passed the same command. A skipped or
+missing parent leaves the cause open. A passing point never rules out a failure
+elsewhere.
+
+The compiled CLI runs one test in a fresh temporary directory. Only run code you
+trust. Exit 0 passes, 125 skips, and 1 through 124 fail. Omit the command to
+read the report. Keep secrets out of the command and its output.
+
+```sh
+thaddeus bisect "$ws" --credential agent.json --run flags-17 --from 12 --json -- sh test-flags
+thaddeus revert "$ws" 14 "$head" --credential agent.json --retry undo-14
+```
+
+To undo an accepted version, use its signed head ID and version. Start from the
+latest base. Both the accepted tree and the workspace must still hold what that
+version left at each changed path. A conflict refuses the whole edit. The
+inverse records who requested it and the original head in a new journal entry.
+Checkpoint and propose it as usual.
+
+```ts
+const saved = await client.revert(id, { version: 14, head, retry: 'undo-14' });
+const cp = await client.checkpoint(id, 'inverse', {
+  expect: { seq: saved.seq, entry: saved.entry },
+});
+await client.propose(id, cp.name);
+await client.land(id, cp.name, { evidence, actorClaims });
+```
+
+Use a clean workspace for the inverse alone. A checkpoint includes every
+outstanding edit. Landing still enforces the current approval, check, and veto
+rules. Trial results confer no authority. Optional `actorClaims` come from
+`signActorClaim` in `@thaddeus.run/authority` over the proposed head content.
+
+A report covers up to 100 points. Choose the first version with `from` or open a
+workspace at an earlier version. Revert reads at most 100 signed heads,
+including the parent. Each snapshot page holds up to 200 files and 8 MiB. A
+revert changes up to 200 paths. Commands and results hold up to 1,024 and 4,096
+characters respectively.

@@ -133,6 +133,8 @@ export interface JournalEntry {
   readonly baseUpdate?: BaseUpdate;
   readonly integration?: Integration;
   readonly transaction?: TransactionRecord;
+  // The accepted head whose changed paths this write inverted.
+  readonly reverts?: string;
   // The paths whose content changed, sorted. A transaction that changed
   // nothing still commits, so its retry is answered from the journal.
   readonly changes: readonly PathChange[];
@@ -336,6 +338,7 @@ export function entryId(entry: Omit<JournalEntry, 'id'>): string {
         : [[entry.batch.client, entry.batch.seq]]),
       ...(entry.baseUpdate === undefined ? [] : [entry.baseUpdate]),
       ...(entry.integration === undefined ? [] : [entry.integration]),
+      ...(entry.reverts === undefined ? [] : [{ reverts: entry.reverts }]),
     ])
   );
 }
