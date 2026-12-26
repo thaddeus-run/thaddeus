@@ -293,7 +293,12 @@ export class HistoryIndex {
     const shared = 'requestedBy' in record;
     const author = shared ? record.requestedBy.subject : record.actor.subject;
     const kind = shared ? 'head' : record.kind;
-    const paths = shared ? record.paths : record.changes.map((c) => c.path);
+    const paths = shared
+      ? record.paths
+      : record.baseUpdate?.state === 'advanced' &&
+          record.integration !== undefined
+        ? record.integration.files.map((f) => f.path)
+        : record.changes.map((c) => c.path);
     let visible = includePathless && paths.length === 0;
     for (const path of paths) {
       if (!allows(path)) continue;

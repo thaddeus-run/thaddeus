@@ -17,6 +17,7 @@ import type { SessionToken } from './dispatch';
 import type { WorkspaceErrorDetails } from './errors';
 import type { GraphResult } from './graph';
 import type { QueryOptions, QueryPage, RepositoryQuery } from './indexed';
+import type { ConflictInspection } from './integration';
 import {
   actionFor,
   type ChangesInput,
@@ -25,6 +26,7 @@ import {
   type CheckpointResult,
   type CheckpointsInput,
   type CheckpointsResult,
+  type ConflictsInput,
   type Covered,
   type CreateInput,
   encodeProof,
@@ -48,6 +50,7 @@ import {
   requestDigest,
   type SessionResult,
   TOKEN_HEADER,
+  type UpdateBaseInput,
   type UpdateBaseResult,
   type WorkspaceOp,
   type WorkspaceStatus,
@@ -273,14 +276,14 @@ export class WorkspaceClient {
     const path = `${new URL(this.url).pathname}/${encodeURIComponent(this.repo)}/workspaces/${workspace === null ? '' : `${workspace}/`}${route}`;
     const target = { tenant: this.tenant, repo: this.repo };
     let body = encodeRecord(full);
-    if (op === 'patch') {
+    if (op === 'patch' || op === 'update-base') {
       // The read proof is bound to this request with an empty body, since
       // the body holds it.
-      const read = readActionFor(
-        target,
-        full as unknown as PatchInput,
-        await requestDigest('POST', path, new Uint8Array())
-      );
+      const digest = await requestDigest('POST', path, new Uint8Array());
+      const read =
+        op === 'patch'
+          ? readActionFor(target, full as unknown as PatchInput, digest)
+          : actionFor('get', target, full, digest);
       body = encodeRecord({
         ...full,
         read: { proof: proveAction(this.#key, token, read) },
@@ -519,9 +522,17 @@ export class WorkspaceClient {
   /** Signal that all editors and tests have stopped at this sequence. */
   updateBase(
     workspace: string,
-    options: { readonly expect: ExpectSeq; readonly retry: string }
+    options: Pick<UpdateBaseInput, 'expect' | 'retry' | 'resolve'>
   ): Promise<UpdateBaseResult> {
     return this.#call('update-base', workspace, { ...options }, true);
+  }
+
+  /** Inspect the last base decision or a specific journal position. */
+  conflicts(
+    workspace: string,
+    options: Pick<ConflictsInput, 'seq' | 'path'> = {}
+  ): Promise<ConflictInspection | null> {
+    return this.#call('conflicts', workspace, { ...options }, true);
   }
 
   /** The workspace's checkpoints in order, each with its proposal. */

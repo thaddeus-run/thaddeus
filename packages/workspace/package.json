@@ -47,7 +47,8 @@
     "@thaddeus.run/graph": "workspace:*",
     "@thaddeus.run/identity": "workspace:*",
     "@thaddeus.run/migrate": "workspace:*",
-    "@thaddeus.run/store": "workspace:*"
+    "@thaddeus.run/store": "workspace:*",
+    "diff": "catalog:"
   },
   "devDependencies": {
     "@thaddeus.run/client": "workspace:*",

@@ -32,6 +32,7 @@ History & meaning
   veto   <op> [-m "<reason>"] [--grant id]  veto an operation
   veto withdraw <veto-id>         withdraw a veto
   vetoes <op>                     list the standing vetoes on one op
+  conflicts <workspace> [path] --credential <file>  inspect a base update
   edit-targets <workspace> <path> --credential <file>  save targets and revision as JSON
   rename <old> <new>             rename a workspace symbol with --at, or a legacy symbol
   edit-function <symbol> <file>  replace a workspace function body or declaration
@@ -381,6 +382,13 @@ thaddeus query references <name> [--json]
 
   List veto IDs, signature validity, and lifecycle for an op resolved by prefix.
   Offline log and vetoes show last-synced review state; pull refreshes history.`,
+
+  conflicts: `thaddeus conflicts <workspace> [path] --credential <file> [--seq N] [--json]
+
+  Inspect the latest workspace base update, or the update at journal sequence N.
+  Lists base, ours and theirs by content id. Give a path to include its text
+  or, with --json, its exact bytes in base64. Requires the workspace owner's
+  credential with read access to the whole repository.`,
 
   'edit-targets': `thaddeus edit-targets <workspace> <path> --credential <file> [--json]
 

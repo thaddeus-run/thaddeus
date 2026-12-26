@@ -3,6 +3,7 @@ import { bytesToHex } from '@noble/hashes/utils';
 import type { PrincipalKind } from '@thaddeus.run/authority';
 import { trustedPrefix } from '@thaddeus.run/migrate';
 
+import type { Integration } from './integration';
 import type { TransactionRecord } from './transaction';
 
 // What a workspace stores, and where. Everything lives under the
@@ -126,6 +127,7 @@ export interface JournalEntry {
   // The immutable revisions hold the shared changes. Only dirty paths that
   // now match the new base need a record, under unchanged.
   readonly baseUpdate?: BaseUpdate;
+  readonly integration?: Integration;
   readonly transaction?: TransactionRecord;
   // The paths whose content changed, sorted. A transaction that changed
   // nothing still commits, so its retry is answered from the journal.
@@ -329,6 +331,7 @@ export function entryId(entry: Omit<JournalEntry, 'id'>): string {
         ? []
         : [[entry.batch.client, entry.batch.seq]]),
       ...(entry.baseUpdate === undefined ? [] : [entry.baseUpdate]),
+      ...(entry.integration === undefined ? [] : [entry.integration]),
     ])
   );
 }
