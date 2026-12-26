@@ -665,3 +665,40 @@ describe('durable autosave (THA-153)', () => {
     ]);
   });
 });
+
+test('THA-13: signed reads pin the visible revision, journal and membership', async () => {
+  const { client } = await agent();
+  const peer = await agent();
+  const { id: ws } = await client.create();
+  const { seq, entry } = await client.write(ws, [put('src/a', 'first')]);
+  const { revision } = await client.checkpoint(ws, 'first');
+  const at = { seq, entry, revision, membersVersion: 0 };
+  const page = await client.files(ws, { at, prefix: 'src/a' });
+  expect(page.at).toEqual(at);
+  expect(page.entries[0]?.contentId).toBe(id('first'));
+  const read = await client.read(ws, [{ path: 'src/a', offset: 2 }], at);
+  expect(text(read.files[0]?.bytes)).toBe('rst');
+  await refused(peer.client.read(ws, ['src/a'], at), 'not_found');
+  for (const wrong of [{ revision: id('other') }, { entry: id('fork') }]) {
+    await refused(
+      client.read(ws, ['src/a'], { ...at, ...wrong }),
+      'stale_result'
+    );
+  }
+  await client.share(
+    ws,
+    [{ did: peer.key.did, paths: ['src/**'], scopes: ['read'] }],
+    0
+  );
+  await refused(client.files(ws, { at }), 'stale_result');
+  const scoped = await peer.client.files(ws, {
+    at: { seq, entry, membersVersion: 1 },
+  });
+  expect(scoped.at?.revision).not.toBe(revision);
+  await refused(
+    peer.client.read(ws, ['docs/guide.md'], scoped.at),
+    'scope_denied'
+  );
+  await client.write(ws, [put('src/a', 'second')], { expect: at });
+  await refused(peer.client.read(ws, ['src/a'], scoped.at), 'stale_result');
+});

@@ -187,6 +187,54 @@ service cannot match your position. A damaged journal returns HTTP 500
 again. Autosave checks its stored position on a clean reopen and keeps pending
 requests bound to the position they started from.
 
+## Work in a sparse local folder
+
+Use a credential for the standalone trusted service. Keep it outside the folder.
+Start in an empty directory and quote the path patterns so the shell leaves them
+alone.
+
+```sh
+thaddeus folder pull "$workspace" work 'src/**' README.md --credential agent.json
+# Edit, remove or rename files in work/src.
+thaddeus folder pull "$workspace" work 'docs/**' --credential agent.json
+thaddeus folder checkpoint "$workspace" work ready --credential agent.json
+```
+
+Select exact paths, a directory with `/**`, or `'**'` for every readable file.
+Each pull adds to the selection. Omit paths to refresh it. For a known tree,
+pass `--revision <id>`. The service refuses a different current revision. It
+does not reconstruct an older tree. With whole-repository access this ID matches
+a checkpoint at the same position. With restricted access the ID covers only
+readable files, including those outside the selection.
+
+A pull checks the saved journal position, lists the selected paths, and
+downloads missing objects. After a disconnect, repeat the same command. The CLI
+checks each complete object in `.thaddeus` against its BLAKE3 ID before reuse. A
+partial object starts over. The cache and working files contain plaintext.
+Revoking access prevents new requests and cannot recall old copies. Keep the
+folder private and run one command at a time.
+
+A pull preserves local edits and deletions. If both sides changed a file
+differently, save a copy of your edit elsewhere. Restore the file to its last
+pulled contents or to the remote contents, pull again, then reconcile your edit.
+The cache keeps downloaded objects under their content IDs.
+
+A checkpoint saves selected edits as one write, up to 200 paths and 8 MiB. New
+files follow the root ignore rules. Include both ends of a rename in the
+selection. Unselected paths stay on the service. The checkpoint names the
+**whole workspace**. If the journal moved, pull and review the changes first. A
+save can succeed before naming fails. The CLI guards the name with the exact
+entry it saved. After a lost reply, pull again and repeat the checkpoint with
+the same name if the workspace is still at that entry.
+
+For the signed API, pass `at: { seq, entry: head, membersVersion }` from `get`
+to `client.files`. Add `revision` to require a known tree on the first page. Use
+the returned `page.at` for every later page and as the third argument to
+`client.read` or `client.readFile`. These calls sign the same path coverage and
+check membership and the journal. A pinned `readFile` verifies the assembled
+bytes. Older services reject the guarded request. Legacy clone, pull, and
+history verification remain separate.
+
 ## Structured edits
 
 The workspace service must load an analyzer. Local ThadHub enables the

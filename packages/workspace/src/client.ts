@@ -10,7 +10,7 @@ import {
   type RevokeTarget,
   type Scope,
 } from '@thaddeus.run/authority';
-import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
+import { address, decodeRecord, encodeRecord } from '@thaddeus.run/store';
 
 import { type Autosave, type AutosaveOptions, openAutosave } from './autosave';
 import type { BisectResult } from './bisect';
@@ -55,6 +55,7 @@ import {
   type RevertInput,
   type RevertResult,
   type SessionResult,
+  type Snapshot,
   type SyncInput,
   type SyncResult,
   TOKEN_HEADER,
@@ -384,11 +385,18 @@ export class WorkspaceClient {
   /** Reads files, whole or in slices, within one call's byte budget. */
   read(
     workspace: string,
-    files: readonly (string | FileRequest)[]
+    files: readonly (string | FileRequest)[],
+    at?: Snapshot
   ): Promise<ReadResult> {
-    return this.#call('read', workspace, {
-      files: files.map((f) => (typeof f === 'string' ? { path: f } : f)),
-    });
+    return this.#call(
+      'read',
+      workspace,
+      {
+        files: files.map((f) => (typeof f === 'string' ? { path: f } : f)),
+        ...(at === undefined ? {} : { at }),
+      },
+      at !== undefined
+    );
   }
 
   /**
@@ -398,14 +406,34 @@ export class WorkspaceClient {
    */
   async readFile(
     workspace: string,
-    path: string
+    path: string,
+    snapshot?: Snapshot
   ): Promise<{ contentId: string; bytes: Uint8Array } | null> {
     const chunks: Uint8Array[] = [];
     let contentId: string | null = null;
     let offset = 0;
     for (;;) {
-      const { files } = await this.read(workspace, [{ path, offset }]);
+      const { files, at: delivered } = await this.read(
+        workspace,
+        [{ path, offset }],
+        snapshot
+      );
       const file = files[0];
+      if (
+        snapshot !== undefined &&
+        (delivered?.revision !== snapshot.revision ||
+          delivered.seq !== snapshot.seq ||
+          delivered.entry !== snapshot.entry ||
+          delivered.membersVersion !== snapshot.membersVersion ||
+          file.path !== path ||
+          file.offset !== offset)
+      )
+        throw new WorkspaceRefusal(
+          409,
+          'stale_result',
+          'the service did not return the requested snapshot',
+          {}
+        );
       // No file at the first read is an answer. Another content id, or no
       // file after part of one was read, means it changed meanwhile.
       if (file.contentId === null && contentId === null) return null;
@@ -434,6 +462,13 @@ export class WorkspaceClient {
       whole.set(chunk, at);
       at += chunk.length;
     }
+    if (snapshot !== undefined && address(whole) !== contentId)
+      throw new WorkspaceRefusal(
+        500,
+        'invalid_record',
+        `content verification failed for ${path}`,
+        { path }
+      );
     return { contentId, bytes: whole };
   }
 
