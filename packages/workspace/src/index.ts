@@ -161,6 +161,7 @@ export type {
   SessionInput,
   SessionResult,
   ShareInput,
+  Snapshot,
   SyncEntry,
   SyncInput,
   SyncResult,

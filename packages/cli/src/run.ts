@@ -117,6 +117,7 @@ import {
   saveCliConfig,
 } from './config';
 import { type FileDiff, fileDiff, isBinary } from './diff';
+import { runFolder } from './folder';
 import { runGit } from './git';
 import { HELP, USAGE } from './help';
 import { runHub } from './hub';
@@ -1361,6 +1362,8 @@ async function dispatch(
         else out(`default server set to ${url}`);
         return 0;
       }
+      case 'folder':
+        return await runFolder(rest, env, io);
       case 'git':
         return await runGit(
           rest,
