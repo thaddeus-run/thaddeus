@@ -932,7 +932,7 @@ export function createServer(config: ServerConfig): Server {
   async function recoverLandEffects(
     name: string,
     repo: Repo,
-    reg: AgentRegistry
+    openingRegistry?: AgentRegistry
   ): Promise<void> {
     const backend = metaBackend(name);
     const keys = [...(await backend.list('meta/land-effects/'))].sort();
@@ -985,8 +985,13 @@ export function createServer(config: ServerConfig): Server {
           await backend.put(meterKey, meterBytes);
           created = true;
         }
-        if (created && reg.delegationFor(meter.agent) !== undefined) {
-          reg.record(meter.agent, meter.changes, SPEND_PER_LAND);
+        // On open, the registry has replayed every delta already in storage.
+        // During live retries it already charged the land at commit.
+        if (
+          created &&
+          openingRegistry?.delegationFor(meter.agent) !== undefined
+        ) {
+          openingRegistry.record(meter.agent, meter.changes, SPEND_PER_LAND);
         }
       }
       if (effects.contributions.length > 0) {
@@ -3604,7 +3609,7 @@ export function createServer(config: ServerConfig): Server {
         return json(404, { error: `no repo ${name}` });
       }
       try {
-        await recoverLandEffects(name, repo, reg);
+        await recoverLandEffects(name, repo);
       } catch (error) {
         return json(500, {
           error: `pending land bookkeeping could not be recovered: ${
@@ -3856,9 +3861,12 @@ export function createServer(config: ServerConfig): Server {
           await effectsBackend.delete(effectsKey).catch(() => {});
           await releaseAttestationReservations(prepared.reservations);
         } else {
-          // Authority is already committed. A secondary write failure must not
-          // turn success into a retryable error; the durable outbox remains.
-          await recoverLandEffects(name, repo, reg).catch(() => {});
+          // Charge the committed head exactly once under the repo lock.
+          // A failed or unacknowledged write leaves the outbox for recovery.
+          for (const meter of meters) {
+            reg.record(meter.agent, meter.changes, SPEND_PER_LAND);
+          }
+          await recoverLandEffects(name, repo).catch(() => {});
           attestationSummary.issued = prepared.contributions.length;
           recordAttestationSummary(attestationSummary);
         }

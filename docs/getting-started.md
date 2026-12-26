@@ -284,8 +284,7 @@ operations by this delegate in this repo. Each land costs one unit per
 contributing delegate, even for a batch. Uploads, refusals and retries cost
 nothing. The default is 1,000,000 lands. Zero blocks all lands by the delegate.
 Replacing the grant keeps the total. Upgrade the server before relying on this
-cap. Older servers recorded zero spend, so past lands on those servers do not
-count.
+cap. Existing meter entries that recorded zero spend stay at zero.
 
 `--max-changes` limits the total number of operations. `--max-changes-per-hour`
 limits operations within any trailing hour. All three limits apply together.
