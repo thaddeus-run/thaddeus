@@ -1,5 +1,4 @@
 /// <reference types="vite/client" />
 
-// True when the build includes the symbol graph analyzer: every build but
-// a deploy (vite.config.ts).
-declare const __HUB_ANALYZER__: boolean;
+// Local stages also allow the analyzer for workspace graphs and public search.
+declare const __HUB_LOCAL__: boolean;

@@ -75,15 +75,18 @@ a version changed, and the web API is `/api/tree`, `/api/raw`, `/api/versions`,
   lead to the open file. A file too large to travel with the page is sized from
   the facts stored at upload and downloaded from `/api/raw` at the page's
   version.
-- **Search.** On local stages, `/:org/:repo/search` finds literal text or an
-  exact symbol name in the published files the viewer can read. A file page
-  pinned with `?at=<version>` keeps that version when opening Search. Each
-  result links to its file at the revision searched. The page shows the scan
-  count or the symbol index's coverage for that revision.
-  `POST /api/search/:org/:repo` takes `kind` (`code` or `symbols`), `text`, and
-  optional `at`, `limit` (1 to 200) and `after`. Pass `next` back as `after`
-  even on an empty page until it is null. A changed revision or permission can
-  invalidate the cursor (409). Each request checks access again.
+- **Search.** In a private repository, `/:org/:repo/search` finds literal text
+  or an exact symbol name in the published files your session can read. Local
+  stages also allow public search. The tenant object scans text and builds the
+  symbol index. It counts only files in your grant and keys each cached index by
+  repository, cutover, revision, paths and exclusions. A file page pinned with
+  `?at=<version>` keeps that version when opening Search. Each result links to
+  its file at the revision searched. The page shows the scan count or the symbol
+  index's coverage for that revision. `POST /api/search/:org/:repo` takes `kind`
+  (`code` or `symbols`), `text`, and optional `at`, `limit` (1 to 200) and
+  `after`. Pass `next` back as `after` even on an empty page until it is null. A
+  changed revision or permission can invalidate the cursor (409). Each request
+  checks access again.
 - **Changes.** `/api/changes/:org/:repo/:version` answers the changed paths the
   viewer may read, how many are hidden and the parts their patches come in;
   `?part=n` streams one part as NDJSON, signed for exactly its own paths.
@@ -377,9 +380,9 @@ read every file of the workspace sees it; a narrower share sees how many files
 it leaves out. A graph analyzes at most 200 supported files and 1 MiB, against
 TypeScript's ES5 library so it fits in one tenant object's memory. Past that it
 analyzes nothing, keeps no file text and holds every id until the workspace is
-back within the bound. `moonx hub:deploy` builds without the analyzer
-(`__HUB_ANALYZER__` in `vite.config.ts`), so a deployed hub shows no graph. No
-structured-edit intent is recorded yet (THA-145).
+back within the bound. A deployed hub loads the analyzer only for private
+repository search, so the workspace inspector shows no graph. No structured-edit
+intent is recorded yet (THA-145).
 
 The original admin endpoint, `GET /api/workspaces/:org/:repo`, answers an
 organization's admins every workspace of a repository as JSON: its id and name,

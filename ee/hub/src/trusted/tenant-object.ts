@@ -163,6 +163,7 @@ interface Service {
   readonly custody: KeyCustody;
   readonly migrator: Migrator;
   readonly workspaces: Workspaces;
+  readonly published: Pick<Workspaces, 'searchRepository'>;
 }
 
 // The scope each migration step needs, over the whole repository. The
@@ -218,7 +219,7 @@ export interface MissingPage {
  */
 export const READ_AT_BUDGET = 8 * 1024 * 1024;
 
-// What one workspace's symbol graph may read in a tenant object.
+// What one workspace or published revision's symbol graph may read.
 const GRAPH_LIMITS = {
   files: 200,
   bytes: 1024 * 1024,
@@ -274,27 +275,32 @@ export class TenantObject extends DurableObject<HubEnv> {
       });
       // Remote workspaces over the same backend: a workspace is served only
       // while its repository is cut over, as every other read is.
-      const workspaces = new Workspaces({
+      const options = {
         authority,
         custody,
         backend,
         served: servedBy(migrator),
         whileServed: whileServedBy(migrator),
         now: () => Date.now() + this.#clockOffset,
-        // Symbol graphs for the workspace inspector (THA-36), on local
-        // stages only: a deploy builds without the analyzer. The bounds keep
-        // one graph within what one tenant object can hold.
-        ...(__HUB_ANALYZER__
-          ? {
-              analyzer: () =>
-                import('./semantic').then((m) => m.loadAnalyzer()),
-              graphLimits: GRAPH_LIMITS,
-              cachedGraphs: 2,
-              graphEntries: 64,
-            }
-          : {}),
+      };
+      // Keep published indexes in this tenant. Local stages share the cache
+      // with the inspector. On deploy only search may load the analyzer.
+      const published = new Workspaces({
+        ...options,
+        analyzer: () => import('./semantic').then((m) => m.loadAnalyzer()),
+        graphLimits: GRAPH_LIMITS,
+        cachedGraphs: 2,
+        graphEntries: 64,
       });
-      this.#service = { backend, authority, custody, migrator, workspaces };
+      const workspaces = __HUB_LOCAL__ ? published : new Workspaces(options);
+      this.#service = {
+        backend,
+        authority,
+        custody,
+        migrator,
+        workspaces,
+        published,
+      };
       // An organization from before the storage count sizes its rows in the
       // alarm, a slice at a time (see alarm). Otherwise the alarm copies the
       // day's counts to Postgres; it is armed here, where the object has its
@@ -665,7 +671,7 @@ export class TenantObject extends DurableObject<HubEnv> {
     request: RepositorySearch
   ): Promise<Outcome<RepositorySearchPage>> {
     return this.#read(signed, async (_, auth) =>
-      this.#svc().workspaces.searchRepository(auth, view, request)
+      this.#svc().published.searchRepository(auth, view, request)
     );
   }
 
