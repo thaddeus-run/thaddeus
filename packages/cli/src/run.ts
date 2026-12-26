@@ -117,6 +117,7 @@ import {
   saveCliConfig,
 } from './config';
 import { type FileDiff, fileDiff, isBinary } from './diff';
+import { runGit } from './git';
 import { HELP, USAGE } from './help';
 import { runHub } from './hub';
 import { IdentityMissingError, initIdentity, loadIdentity } from './identity';
@@ -1360,6 +1361,13 @@ async function dispatch(
         else out(`default server set to ${url}`);
         return 0;
       }
+      case 'git':
+        return await runGit(
+          rest,
+          env,
+          io,
+          (url) => requireServer(url, [], env.home, 'git').server
+        );
       case 'portable':
         return await runPortable(rest, env, io);
       case 'hub':
