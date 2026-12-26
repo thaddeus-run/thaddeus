@@ -209,7 +209,8 @@ export async function callWorkspace(
           // An edit-only owner can still advance a clean base. Never
           // open plaintext or attempt a text merge without read access.
           if (
-            !(error instanceof AuthorityError && error.code === 'scope_denied')
+            !(error instanceof AuthorityError) ||
+            (error.code !== 'scope_denied' && error.code !== 'policy_denied')
           )
             throw error;
         }

@@ -383,11 +383,12 @@ thaddeus query references <name> [--json]
   List veto IDs, signature validity, and lifecycle for an op resolved by prefix.
   Offline log and vetoes show last-synced review state; pull refreshes history.`,
 
-  conflicts: `thaddeus conflicts <workspace> [path] --credential <file> [--seq N] [--json]
+  conflicts: `thaddeus conflicts <workspace> [path] --credential <file> [--seq N] [--side base|ours|theirs] [--json]
 
   Inspect the latest workspace base update, or the update at journal sequence N.
   Lists base, ours and theirs by content id. Give a path to include its text
-  or, with --json, its exact bytes in base64. Requires the workspace owner's
+  or, with --json, its exact bytes in base64. Use --side to read one version
+  when the three together exceed 8 MiB. Requires the workspace owner's
   credential with read access to the whole repository.`,
 
   'edit-targets': `thaddeus edit-targets <workspace> <path> --credential <file> [--json]

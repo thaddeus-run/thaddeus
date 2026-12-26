@@ -62,9 +62,9 @@ export interface ConflictInspection extends BaseUpdate, Integration {
   readonly actor: WorkspaceActor;
   readonly at: number;
   readonly contents?: {
-    readonly base: Uint8Array | null;
-    readonly ours: Uint8Array | null;
-    readonly theirs: Uint8Array | null;
+    readonly base?: Uint8Array | null;
+    readonly ours?: Uint8Array | null;
+    readonly theirs?: Uint8Array | null;
   };
 }
 

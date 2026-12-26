@@ -272,6 +272,9 @@ export interface WorkspacesOptions {
    * `graph` answers `unavailable` and integration uses file contents alone.
    */
   readonly analyzer?: Analyzer | (() => Promise<Analyzer>);
+  // Disable while any process sharing the journal still needs a v1 reader.
+  // Inspection and retries of committed decisions remain available.
+  readonly integrationWrites?: boolean;
   // Bounds on what `graph` reads for one workspace (see ModelLimits).
   readonly graphLimits?: Partial<ModelLimits>;
   // Maximum cached projections across workspaces and scopes.
@@ -658,6 +661,7 @@ export class Workspaces {
   readonly #bases = new Map<string, Promise<BaseTree>>();
   readonly #locks = new Map<string, Promise<void>>();
   readonly #analyzerSource: WorkspacesOptions['analyzer'];
+  readonly #integrationWrites: boolean;
   #analyzer: Promise<Analyzer> | undefined;
   readonly #graphLimits: Partial<ModelLimits>;
   readonly #maxGraphs: number;
@@ -685,6 +689,7 @@ export class Workspaces {
     this.#maxStates = Math.max(1, options.cachedWorkspaces ?? 1024);
     this.#inspect = Math.max(1, options.pageInspect ?? PAGE_INSPECT);
     this.#analyzerSource = options.analyzer;
+    this.#integrationWrites = options.integrationWrites ?? true;
     this.#graphLimits = options.graphLimits ?? {};
     this.#maxGraphs = Math.max(1, options.cachedGraphs ?? 8);
     this.#graphEntries = Math.max(1, options.graphEntries ?? 256);
@@ -2876,7 +2881,7 @@ export class Workspaces {
         entry !== undefined &&
         entry !== null &&
         typeof entry === 'object' &&
-        entry.v === 1 &&
+        entry.v === (entry.integration === undefined ? 1 : 2) &&
         entry.seq === seq &&
         (entry.kind === 'write' ||
           entry.kind === 'patch' ||
@@ -3265,7 +3270,7 @@ export class Workspaces {
     id: string,
     input: ConflictsInput = {}
   ): Promise<ConflictInspection | null> {
-    const { seq, path } = parseConflicts(input);
+    const { seq, path, side } = parseConflicts(input);
     const at = await this.#enter(authorization, 'read');
     const state = await this.#open(at, id);
     await this.#sync(state, true);
@@ -3311,14 +3316,15 @@ export class Workspaces {
       left -= bytes.length;
       return bytes;
     };
-    return {
-      ...answer,
-      contents: {
-        base: await read(file.base),
-        ours: await read(file.ours),
-        theirs: await read(file.theirs),
-      },
-    };
+    const contents =
+      side === undefined
+        ? {
+            base: await read(file.base),
+            ours: await read(file.ours),
+            theirs: await read(file.theirs),
+          }
+        : { [side]: await read(file[side]) };
+    return { ...answer, contents };
   }
 
   // Snapshot all dirty paths before opening files. A later edit invalidates
@@ -3465,6 +3471,12 @@ export class Workspaces {
             'invalid_record',
             'the view no longer follows the workspace base'
           );
+        const compare = from.head !== to.head && state.overlay.size > 0;
+        if (!this.#integrationWrites && (compare || request !== undefined))
+          throw new WorkspaceError(
+            'wrong_state',
+            'base integration is disabled during the journal upgrade'
+          );
         const incoming = await this.#base(head);
         await options.storing?.();
         if (state.seq !== expect.seq) continue;
@@ -3497,7 +3509,7 @@ export class Workspaces {
             withOverlay(incoming, state),
             seal
           );
-        } else if (from.head !== to.head && state.overlay.size > 0) {
+        } else if (compare) {
           const base = await this.#base(state.meta, from.revision);
           if (state.seq !== expect.seq) continue;
           integration = await this.#integrate(
@@ -3508,7 +3520,12 @@ export class Workspaces {
             seal
           );
         }
-        await this.#authority.recheck(authorization);
+        await Promise.all([
+          this.#authority.recheck(authorization),
+          read !== undefined && (compare || request !== undefined)
+            ? this.#authority.recheck(read)
+            : undefined,
+        ]);
         if (state.seq !== expect.seq) continue;
         const paused = integration?.files.some((f) => f.result === null);
         const baseUpdate: BaseUpdate = {
@@ -3523,13 +3540,16 @@ export class Workspaces {
         };
         const unchanged: { path: string; contentId: string | null }[] = [];
         if (baseUpdate.state === 'advanced') {
+          // A decision can replace even identical local and incoming bytes,
+          // for example when a file must give way to a directory.
+          const decided = new Set(integration?.files.map((f) => f.path));
           for (const [path, { now }] of state.overlay) {
-            if (now === (incoming.ids.get(path) ?? null))
+            if (!decided.has(path) && now === (incoming.ids.get(path) ?? null))
               unchanged.push({ path, contentId: now });
           }
         }
         const body: Omit<JournalEntry, 'id'> = {
-          v: 1,
+          v: integration === undefined ? 1 : 2,
           workspace: id,
           seq: state.seq + 1,
           previous: state.head,
@@ -4974,7 +4994,7 @@ export class Workspaces {
     const { v, id, ...body } = entry;
     const { batch, baseUpdate } = entry;
     if (
-      v !== 1 ||
+      v !== (entry.integration === undefined ? 1 : 2) ||
       entry.workspace !== state.meta.id ||
       entry.seq !== state.seq + 1 ||
       (entry.kind === 'update-base') !== (baseUpdate !== undefined) ||

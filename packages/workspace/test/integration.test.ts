@@ -4,6 +4,7 @@ import { expect, test } from 'bun:test';
 
 import { createWorkspaceHandler, WorkspaceClient } from '../src';
 import {
+  bytes,
   del,
   everything,
   id,
@@ -111,6 +112,9 @@ test('THA-12: a pause pins three versions, keeps clean hunks and resolves exactl
   });
   await restart();
   expect(await a.conflicts(w)).toEqual(inspection);
+  expect((await a.conflicts(w, { path: 'f', side: 'ours' }))?.contents).toEqual(
+    { ours: bytes('ours') }
+  );
   const resolve = {
     entry: paused.entry,
     edits: [put('f', 'both'), del('gone')],
@@ -254,9 +258,9 @@ test('THA-12: independent edits on one path advance and replay without losing li
 });
 
 test('THA-12: a file and directory at one path cannot advance together', async () => {
-  const { a, b, w, v, publish } = await pair({ untouched: 'keep' });
-  await a.write(w, [put('node', 'file')]);
-  await b.write(v, [put('node/child', 'child')]);
+  const { a, b, w, v, publish, restart } = await pair({ node: 'old' });
+  await a.write(w, [put('node', 'same'), put('node/child', 'child')]);
+  await b.write(v, [put('node', 'same')]);
   await publish();
   const pause = await a.updateBase(w, signal);
   expect(pause.state).toBe('paused');
@@ -277,6 +281,7 @@ test('THA-12: a file and directory at one path cannot advance together', async (
   expect((await resolve([del('node'), put('node/child', 'child')])).state).toBe(
     'advanced'
   );
+  await restart();
   expect(await a.readFile(w, 'node')).toBeNull();
   expect(text((await a.readFile(w, 'node/child'))?.bytes)).toBe('child');
 });

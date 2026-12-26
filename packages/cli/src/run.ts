@@ -2560,15 +2560,23 @@ async function dispatch(
         const { values, positionals } = parseArgs({
           args: rest,
           allowPositionals: true,
-          options: { credential: { type: 'string' }, seq: { type: 'string' } },
+          options: {
+            credential: { type: 'string' },
+            seq: { type: 'string' },
+            side: { type: 'string' },
+          },
         });
         const [workspace, path] = positionals;
+        const { side } = values;
         const seq = values.seq === undefined ? undefined : Number(values.seq);
         if (
           !values.credential ||
           workspace === undefined ||
           !WORKSPACE_ID.test(workspace) ||
           positionals.length > 2 ||
+          (side !== undefined &&
+            (path === undefined ||
+              (side !== 'base' && side !== 'ours' && side !== 'theirs'))) ||
           (seq !== undefined && (!Number.isSafeInteger(seq) || seq < 1))
         )
           throw usageError(HELP.conflicts);
@@ -2584,6 +2592,7 @@ async function dispatch(
           ...(env.fetchImpl !== undefined ? { fetch: env.fetchImpl } : {}),
         });
         const result = await client.conflicts(workspace, {
+          ...(side === undefined ? {} : { side }),
           ...(seq === undefined ? {} : { seq }),
           ...(path === undefined ? {} : { path }),
         });
@@ -2594,8 +2603,8 @@ async function dispatch(
         }
         const { contents, ...record } = result;
         if (json) {
-          const base64 = (bytes: Uint8Array | null) =>
-            bytes === null ? null : Buffer.from(bytes).toString('base64');
+          const base64 = (bytes: Uint8Array | null | undefined) =>
+            bytes == null ? bytes : Buffer.from(bytes).toString('base64');
           emit(
             contents !== undefined
               ? {

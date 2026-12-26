@@ -118,7 +118,8 @@ export interface PathChange {
  * changes applied in order.
  */
 export interface JournalEntry {
-  readonly v: 1;
+  // Version 2 requires replaying the recorded integration results.
+  readonly v: 1 | 2;
   readonly workspace: string;
   readonly seq: number;
   // The id of entry `seq - 1`, or null for the first.

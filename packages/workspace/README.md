@@ -371,6 +371,16 @@ and review.
 Reopen autosave handles with their existing stores to pick up the new sequence.
 Existing checkpoints keep their ids, journal positions, revisions and bases.
 
+### Upgrading a shared workspace backend
+
+Before a rolling upgrade, set `integrationWrites: false` on new `Workspaces`
+instances. This blocks resolutions and updates of dirty workspaces to another
+head with `wrong_state`. Reads and retries of committed updates still work. Once
+all readers support version 2 journal entries, enable integration writes (the
+default). Only entries with integration results use version 2. After the first
+such write, recovery requires a version 2 reader. Disabling writes does not
+convert existing entries back to version 1.
+
 ## Inspect and resolve a pause
 
 The workspace owner needs whole-repository read access to inspect the latest
@@ -386,7 +396,10 @@ thaddeus conflicts "$workspace" src/config.ts --credential agent.json --json
 `from.revision`, `ours` and `to.revision` name the base, workspace and incoming
 trees. Each file has an id derived from those revisions and its path. A null
 content id means absence. For a selected path, `contents` holds the bytes, up to
-the read budget. The CLI encodes them as `base64` in JSON.
+the read budget. The CLI encodes them as `base64` in JSON. If the three files
+together exceed 8 MiB, use `--side base`, `--side ours` or `--side theirs` with
+the same path and sequence. The API takes `{ path, seq, side: 'ours' }`. Only
+the selected key appears in `contents`.
 
 Supply one write or deletion for every file whose `result` is null. A clean
 merge already has a result. The service applies it with the other decisions in
@@ -396,7 +409,7 @@ at `src/config.ts`, including a deletion, use the following call.
 ```ts
 const path = 'src/config.ts';
 const pause = await client.conflicts(ws.id, { path });
-if (pause?.state === 'paused' && pause.contents) {
+if (pause?.state === 'paused' && pause.contents?.ours !== undefined) {
   const bytes = pause.contents.ours;
   const decision = {
     expect: { seq: pause.seq },

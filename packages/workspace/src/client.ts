@@ -530,7 +530,7 @@ export class WorkspaceClient {
   /** Inspect the last base decision or a specific journal position. */
   conflicts(
     workspace: string,
-    options: Pick<ConflictsInput, 'seq' | 'path'> = {}
+    options: Pick<ConflictsInput, 'seq' | 'path' | 'side'> = {}
   ): Promise<ConflictInspection | null> {
     return this.#call('conflicts', workspace, { ...options }, true);
   }

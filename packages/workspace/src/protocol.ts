@@ -397,6 +397,7 @@ export interface LandInput extends Covered {
 export interface ConflictsInput extends Covered {
   readonly seq?: number;
   readonly path?: string;
+  readonly side?: 'base' | 'ours' | 'theirs';
 }
 
 export interface UpdateBaseInput extends Covered {
@@ -1446,8 +1447,16 @@ export function parseUpdateBase(value: unknown): UpdateBaseInput {
 
 export function parseConflicts(value: unknown): ConflictsInput {
   const input = object('the request', value);
+  const { side } = input;
+  if (
+    side !== undefined &&
+    (input.path === undefined ||
+      (side !== 'base' && side !== 'ours' && side !== 'theirs'))
+  )
+    malformed('a side requires a path and must be base, ours or theirs');
   return {
     ...covered(input),
+    ...(side === undefined ? {} : { side }),
     ...(input.seq === undefined ? {} : { seq: whole('seq', input.seq) }),
     ...(input.path === undefined
       ? {}
