@@ -72,6 +72,7 @@ const found = await client.query(ws.id, { text: 'timeout' });
 | `create`       | `edit`            | Opens a workspace on a view's version                  |
 | `list`         | `read`            | The workspaces the caller's key owns or is a member of |
 | `get`          | `read`            | Base, sequence, changed-path count and access          |
+| `sync`         | `read`            | Journal entries after an acknowledged position         |
 | `files`        | `read`            | The files in path order, a page at a time              |
 | `changes`      | `read`            | The paths that differ from the base                    |
 | `read`         | `read`            | Files, whole or in slices, at most 8 MiB a call        |
@@ -132,6 +133,48 @@ try {
   }
 }
 ```
+
+## Resume after a disconnect
+
+The standalone trusted service accepts signed requests to
+`POST /<tenant>/<repo>/workspaces/<id>/sync`. Keep the last position you applied
+for each workspace. A write returns `seq` and `entry`. For a snapshot from
+`get`, use `{ seq: status.seq, entry: status.head }`. Start with
+`{ seq: 0, entry: null }` only if you have the opening base.
+
+```ts
+const page = await client.sync(ws.id, { after: saved, limit: 50 });
+for (const { seq, changes, baseUpdate } of page.entries) {
+  console.log(seq, changes, baseUpdate?.state);
+}
+```
+
+A page holds up to 1,000 entries and 1,000 path changes. Replay updates content
+IDs, not file bytes. Apply each visible path's change in order, checking its
+`before` ID against your copy. An empty list still advances the sequence. Save
+the new IDs and `page.through` together. Pass that position as `after` while
+`page.more` is true. After a lost reply, resume from the last position you
+saved. Retry a lost write with its original inputs and retry ID.
+
+Only `updateBase` can move the base. For a pause, the owner can inspect
+`client.conflicts(ws.id, { seq })`. A base advance ends the page with
+`changes: null`. Refresh the snapshot then, or when access changes.
+
+1. Call `const status = await client.get(ws.id, page.through)`.
+2. Collect the live `files` pages and any `read` results you need. If any
+   response has a different `seq` than `status.seq`, discard the partial
+   snapshot and restart at step 1.
+3. Save the snapshot with `{ seq: status.seq, entry: status.head }` and resume
+   from that position. For example, a base advance at 2 followed by a save at 3
+   gives you a snapshot and cursor at 3, even if replay stopped at 2.
+
+Pass the position as `expect: { seq, entry }` to guard the next write, patch,
+checkpoint, or base update. A stale writer gets HTTP 409 `stale_write`.
+`client.get(ws.id, saved)` and `sync` return HTTP 409 `missing_state` if the
+service cannot match your position. A damaged journal returns HTTP 500
+`invalid_record`. Keep local edits and reconcile the histories before writing
+again. Autosave checks its stored position on a clean reopen and keeps pending
+requests bound to the position they started from.
 
 ## Structured edits
 

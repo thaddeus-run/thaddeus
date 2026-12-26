@@ -36,6 +36,7 @@ import {
   type FileRequest,
   type FilesInput,
   type FilesResult,
+  type JournalPosition,
   type LandResult,
   type ListInput,
   type ListResult,
@@ -49,6 +50,8 @@ import {
   type ReadResult,
   requestDigest,
   type SessionResult,
+  type SyncInput,
+  type SyncResult,
   TOKEN_HEADER,
   type UpdateBaseInput,
   type UpdateBaseResult,
@@ -335,8 +338,21 @@ export class WorkspaceClient {
     return this.#call('list', null, { ...input }, true);
   }
 
-  get(workspace: string): Promise<WorkspaceStatus> {
-    return this.#call('get', workspace, {}, true);
+  get(workspace: string, after?: JournalPosition): Promise<WorkspaceStatus> {
+    return this.#call(
+      'get',
+      workspace,
+      after === undefined ? {} : { after },
+      true
+    );
+  }
+
+  /** Read the next page without advancing the workspace or acknowledging it for the caller. */
+  sync(
+    workspace: string,
+    input: Pick<SyncInput, 'after' | 'limit'>
+  ): Promise<SyncResult> {
+    return this.#call('sync', workspace, { ...input }, true);
   }
 
   files(

@@ -31,6 +31,7 @@ import {
   type SessionResult,
   type ShareInput,
   STORING_OPS,
+  type SyncInput,
   type UpdateBaseInput,
   WORKSPACE_OPS,
   type WorkspaceOp,
@@ -162,6 +163,8 @@ export async function callWorkspace(
       return workspaces.list(authorization, input as ListInput);
     case 'get':
       return workspaces.get(authorization, id, input as GetInput);
+    case 'sync':
+      return workspaces.sync(authorization, id, input as SyncInput);
     case 'files':
       return workspaces.files(authorization, id, input as FilesInput);
     case 'changes':

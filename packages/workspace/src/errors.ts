@@ -17,6 +17,8 @@ export type WorkspaceErrorCode =
   | 'not_owner'
   // A write named content or a sequence the workspace no longer holds.
   | 'stale_write'
+  // The client's acknowledged position is not in this workspace's journal.
+  | 'missing_state'
   // The selected version changed or the index needs another catch-up step.
   | 'stale_result'
   | 'cancelled'
@@ -88,6 +90,7 @@ const STATUS: Readonly<Record<string, number>> = {
   unknown_tenant: 404,
   wrong_state: 409,
   stale_write: 409,
+  missing_state: 409,
   stale_result: 409,
   cancelled: 499,
   index_unavailable: 503,

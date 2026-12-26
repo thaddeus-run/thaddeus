@@ -145,7 +145,10 @@ export async function openAutosave(
   // A clean reopen starts at the current workspace position. Pending work
   // must still name its original position, even after another writer saved.
   if (!pending()) {
-    const { seq, head } = await client.get(workspace);
+    const { seq, head } = await client.get(workspace, {
+      seq: box.saved.seq,
+      entry: box.saved.entry,
+    });
     if (seq !== box.saved.seq || head !== box.saved.entry) {
       box = {
         ...box,
@@ -198,7 +201,7 @@ export async function openAutosave(
     skipTaken: boolean
   ): Promise<CheckpointResult | undefined> {
     const { saved } = box;
-    const expect = { seq: saved.seq };
+    const expect = { seq: saved.seq, entry: saved.entry };
     let next: SavedPosition;
     let checkpoint: CheckpointResult | undefined;
     if ('edits' in request) {

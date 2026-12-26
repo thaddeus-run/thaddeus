@@ -178,6 +178,20 @@ describe('separate service and agent processes over HTTP and FileBackend', () =>
       });
       await running.end();
       await serve(dir, port);
+      const replay = await owner.sync(ws.id, { after: edit });
+      expect(replay.entries).toMatchObject([
+        {
+          seq: advanced.seq,
+          changes: null,
+          baseUpdate: { state: 'advanced', to: advanced.to },
+        },
+      ]);
+      expect(replay.more).toBe(true);
+      const rest = await owner.sync(ws.id, { after: replay.through });
+      expect(rest.entries).toMatchObject([
+        { seq: paused.seq, changes: [], baseUpdate: { state: 'paused' } },
+      ]);
+      expect(rest.more).toBe(false);
       expect(await owner.get(ws.id)).toMatchObject({
         base: advanced.to,
         baseUpdate: { state: 'paused', from: advanced.to, to: paused.to },

@@ -81,17 +81,19 @@ export const OPS = [
   'approve',
   'land',
 ] as const;
-/** The standalone handler also accepts base updates and conflict inspection. */
-export const CORE_OPS: readonly [...typeof OPS, 'update-base', 'conflicts'] = [
-  ...OPS,
+/** Extra calls served by the standalone trusted service. */
+export const CORE_OPS: readonly [
+  ...typeof OPS,
   'update-base',
   'conflicts',
-];
+  'sync',
+] = [...OPS, 'update-base', 'conflicts', 'sync'];
 export type WorkspaceOp = (typeof CORE_OPS)[number];
 
 /** The calls that act on one workspace and name it in their path. */
 export const WORKSPACE_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
   'get',
+  'sync',
   'files',
   'changes',
   'read',
@@ -129,6 +131,7 @@ const OP_SCOPE: Readonly<Record<Exclude<WorkspaceOp, 'session'>, Scope>> = {
   create: 'edit',
   list: 'read',
   get: 'read',
+  sync: 'read',
   files: 'read',
   changes: 'read',
   read: 'read',
@@ -183,7 +186,33 @@ export interface ListInput extends Covered {
   readonly limit?: number;
 }
 
-export type GetInput = Covered;
+/** The last journal entry the caller applied. Sequence zero names the opening base. */
+export interface JournalPosition {
+  readonly seq: number;
+  readonly entry: string | null;
+}
+
+export interface GetInput extends Covered {
+  readonly after?: JournalPosition;
+}
+
+export interface SyncInput extends Covered {
+  readonly after: JournalPosition;
+  readonly limit?: number;
+}
+
+export interface SyncEntry extends JournalPosition {
+  readonly entry: string;
+  /** Null means refresh the file listing after a base advance. */
+  readonly changes: readonly PathChange[] | null;
+  readonly baseUpdate?: BaseUpdate;
+}
+
+export interface SyncResult {
+  readonly entries: readonly SyncEntry[];
+  readonly through: JournalPosition;
+  readonly more: boolean;
+}
 
 /**
  * A place in the base, as a cursor names it when a page ended at a path the
@@ -249,6 +278,8 @@ export type FileEdit =
 /** The sequence a caller believes the workspace is at. */
 export interface ExpectSeq {
   readonly seq: number;
+  /** Also require the acknowledged entry at this sequence. */
+  readonly entry?: string | null;
 }
 
 /**
@@ -764,9 +795,39 @@ function whole(what: string, value: unknown): number {
   return value;
 }
 
+function position(value: unknown): JournalPosition {
+  const input = object('journal position', value);
+  const seq = whole('seq', input.seq);
+  if (seq === 0 && input.entry !== null)
+    malformed('sequence zero has no entry');
+  return { seq, entry: seq === 0 ? null : contentId('entry', input.entry) };
+}
+
 function expectSeq(value: unknown): ExpectSeq | undefined {
   if (value === undefined) return undefined;
-  return { seq: whole('expect.seq', object('expect', value).seq) };
+  const input = object('expect', value);
+  return input.entry === undefined
+    ? { seq: whole('expect.seq', input.seq) }
+    : position(input);
+}
+
+export function parseGet(value: unknown): GetInput {
+  const input = object('the request', value);
+  return {
+    ...covered(input),
+    ...(input.after === undefined ? {} : { after: position(input.after) }),
+  };
+}
+
+export function parseSync(value: unknown): SyncInput {
+  const input = object('the request', value);
+  return {
+    ...covered(input),
+    after: position(input.after),
+    ...(input.limit === undefined
+      ? {}
+      : { limit: count('limit', input.limit, PAGE_ENTRIES) }),
+  };
 }
 
 // An autosave batch: a client label and its number in that client's run,
@@ -1533,6 +1594,9 @@ export function parseInput(op: WorkspaceOp, value: unknown): unknown {
     case 'list':
       return parseList(value);
     case 'get':
+      return parseGet(value);
+    case 'sync':
+      return parseSync(value);
     case 'members':
       return parseCovered(value);
     case 'files':
