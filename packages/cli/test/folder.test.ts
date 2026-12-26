@@ -4,12 +4,14 @@ import {
   issueAgentCredential,
   writeCredential,
 } from '@thaddeus.run/mcp';
+import { address } from '@thaddeus.run/store';
 import { WorkspaceClient } from '@thaddeus.run/workspace';
 import { expect, test } from 'bun:test';
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -58,14 +60,22 @@ test('THA-13: resume a sparse folder, expand around local edits and checkpoint o
     const file = (path: string) => join(cwd, 'copy', path);
     let reads = 0;
     let duringRead: (() => void) | undefined;
-    async function folder(step: string, ...args: string[]) {
+    let intercept:
+      | ((request: Request, next: typeof fetch) => Promise<Response>)
+      | undefined;
+    async function folderAt(
+      ws: string,
+      dir: string,
+      step: string,
+      ...args: string[]
+    ) {
       const out: string[] = [];
       const exit = await run(
         [
           'folder',
           step,
-          id,
-          'copy',
+          ws,
+          dir,
           ...args,
           '--credential',
           'agent.json',
@@ -76,8 +86,9 @@ test('THA-13: resume a sparse folder, expand around local edits and checkpoint o
           cwd,
           out: (line) => out.push(line),
           fetchImpl: async (request) => {
+            if (intercept !== undefined) return intercept(request, fetch);
             if (request.url.endsWith('/read')) {
-              if (++reads === 2) throw new Error('disconnected');
+              if (++reads === 3) throw new Error('disconnected');
               duringRead?.();
             }
             return fetch(request);
@@ -86,13 +97,24 @@ test('THA-13: resume a sparse folder, expand around local edits and checkpoint o
       );
       return { exit, ...(JSON.parse(out.join('')) as Record<string, unknown>) };
     }
+    const folder = (step: string, ...args: string[]) =>
+      folderAt(id, 'copy', step, ...args);
     expect(await folder('pull', 'src/**')).toMatchObject({ exit: 1 });
     expect(existsSync(file('src/lib.rs'))).toBe(false);
+    const cached = readdirSync(join(cwd, 'copy/.thaddeus')).filter((name) =>
+      /^[0-9a-f]{64}$/.test(name)
+    );
+    expect(cached).toHaveLength(2);
+    writeFileSync(join(cwd, 'copy/.thaddeus', cached[0]), 'damaged');
     expect(await folder('pull', 'src/**')).toMatchObject({
       exit: 0,
       downloaded: 2,
       files: 3,
     });
+    expect(readFileSync(file('src/lib.rs'), 'utf8')).toBe('pub fn run() {}\n');
+    expect(readFileSync(file('src/main.rs'), 'utf8')).toBe(
+      'fn main() { run(); }\n'
+    );
     expect(existsSync(file('docs/guide.md'))).toBe(false);
     mkdirSync(file('src/private'));
     writeFileSync(file('src/private/excluded'), 'keep local');
@@ -168,6 +190,106 @@ test('THA-13: resume a sparse folder, expand around local edits and checkpoint o
       error: { code: 'conflict' },
     });
     expect(readFileSync(file('src/main.rs'), 'utf8')).toBe('keep');
+
+    const { id: ws2 } = await client.create();
+    const rec = (path: string) => join(cwd, 'recovery', path);
+    const enc = (s: string) => new TextEncoder().encode(s);
+    const run2 = (step: string, ...args: string[]) =>
+      folderAt(ws2, 'recovery', step, ...args);
+    expect(await run2('pull', 'src/**')).toMatchObject({ exit: 0, files: 3 });
+
+    const mainB = enc('main B\n');
+    await client.write(ws2, [
+      { kind: 'write', path: 'src/lib.rs', bytes: enc('lib B\n') },
+      { kind: 'write', path: 'src/main.rs', bytes: mainB },
+    ]);
+    let gets = 0;
+    intercept = async (req, next) => {
+      if (req.url.endsWith('/get') && ++gets === 2)
+        writeFileSync(rec(`.thaddeus/${address(mainB)}`), 'damaged');
+      return next(req);
+    };
+    expect(await run2('pull')).toMatchObject({
+      exit: 1,
+      error: { code: 'invalid_record' },
+    });
+    intercept = undefined;
+    expect(readFileSync(rec('src/lib.rs'), 'utf8')).toBe('lib B\n');
+    expect(await run2('checkpoint', 'blocked')).toMatchObject({
+      exit: 1,
+      error: { code: 'stale_write' },
+    });
+    await client.write(ws2, [
+      { kind: 'write', path: 'src/lib.rs', bytes: enc('lib C\n') },
+    ]);
+    expect(await run2('pull')).toMatchObject({ exit: 0 });
+    expect(readFileSync(rec('src/lib.rs'), 'utf8')).toBe('lib C\n');
+    expect(readFileSync(rec('src/main.rs'), 'utf8')).toBe('main B\n');
+
+    const mainC = enc('main C\n');
+    await client.write(ws2, [
+      { kind: 'delete', path: 'src/lib.rs' },
+      { kind: 'write', path: 'src/main.rs', bytes: mainC },
+    ]);
+    gets = 0;
+    intercept = async (req, next) => {
+      if (req.url.endsWith('/get') && ++gets === 2)
+        writeFileSync(rec(`.thaddeus/${address(mainC)}`), 'damaged');
+      return next(req);
+    };
+    expect(await run2('pull')).toMatchObject({
+      exit: 1,
+      error: { code: 'invalid_record' },
+    });
+    intercept = undefined;
+    expect(existsSync(rec('src/lib.rs'))).toBe(false);
+    await client.write(ws2, [
+      { kind: 'write', path: 'src/lib.rs', bytes: enc('lib C\n') },
+    ]);
+    expect(await run2('pull')).toMatchObject({ exit: 0 });
+    expect(readFileSync(rec('src/lib.rs'), 'utf8')).toBe('lib C\n');
+    expect(await run2('checkpoint', 'clean')).toMatchObject({
+      exit: 0,
+      edits: 0,
+    });
+
+    writeFileSync(rec('src/main.rs'), 'shared\n');
+    intercept = async (req, next) => {
+      const res = await next(req);
+      if (req.url.endsWith('/checkpoint')) throw new Error('lost reply');
+      return res;
+    };
+    expect(await run2('checkpoint', 'after-share')).toMatchObject({ exit: 1 });
+    intercept = undefined;
+    await client.share(
+      ws2,
+      [{ did: Identity.create().did, paths: ['src/**'], scopes: ['read'] }],
+      0
+    );
+    expect(await run2('pull')).toMatchObject({ exit: 0, membersVersion: 1 });
+    expect(await run2('checkpoint', 'after-share')).toMatchObject({
+      exit: 0,
+      edits: 0,
+    });
+
+    await client.write(ws2, [
+      {
+        kind: 'write',
+        path: 'src/Case.rs',
+        bytes: enc('same\n'),
+        expect: null,
+      },
+      {
+        kind: 'write',
+        path: 'src/case.rs',
+        bytes: enc('same\n'),
+        expect: null,
+      },
+    ]);
+    expect(await run2('pull')).toMatchObject({
+      exit: 1,
+      error: { code: 'unsafe_path' },
+    });
   } finally {
     server.kill();
     await server.exited;

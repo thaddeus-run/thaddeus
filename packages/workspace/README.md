@@ -214,10 +214,12 @@ partial object starts over. The cache and working files contain plaintext.
 Revoking access prevents new requests and cannot recall old copies. Keep the
 folder private and run one command at a time.
 
-A pull preserves local edits and deletions. If both sides changed a file
-differently, save a copy of your edit elsewhere. Restore the file to its last
-pulled contents or to the remote contents, pull again, then reconcile your edit.
-The cache keeps downloaded objects under their content IDs.
+A pull preserves local edits and deletions. Paths that collide when folded to
+lowercase or NFC are refused so folders behave the same across filesystems. If
+both sides changed a file differently, save a copy of your edit elsewhere.
+Restore the file to its last pulled contents or to the remote contents, pull
+again, then reconcile your edit. The cache keeps downloaded objects under their
+content IDs.
 
 A checkpoint saves selected edits as one write, up to 200 paths and 8 MiB. New
 files follow the root ignore rules. Include both ends of a rename in the

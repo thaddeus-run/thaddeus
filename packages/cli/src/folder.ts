@@ -23,12 +23,13 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmdirSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { HELP } from './help';
@@ -42,6 +43,35 @@ interface Folder {
   patterns: string[];
   files: [string, string][];
   position?: JournalPosition & { membersVersion: number };
+  pending?: [string, string | null][];
+}
+
+// Refuse distinct workspace paths that fold to the same local file or
+// directory name, so case-insensitive or normalizing filesystems cannot
+// alias two tracked paths onto one entry.
+function assertDistinctLocalPaths(paths: Iterable<string>) {
+  const seen = new Map<string, { exact: string; kind: 'dir' | 'file' }>();
+  for (const path of paths) {
+    const parts = path.split('/');
+    let folded = '';
+    let exact = '';
+    for (const [i, part] of parts.entries()) {
+      const norm = part.normalize('NFC').toLowerCase();
+      folded = folded === '' ? norm : `${folded}/${norm}`;
+      exact = exact === '' ? part : `${exact}/${part}`;
+      const kind = i === parts.length - 1 ? 'file' : 'dir';
+      const prev = seen.get(folded);
+      if (prev === undefined) {
+        seen.set(folded, { exact, kind });
+        continue;
+      }
+      if (prev.exact !== exact || prev.kind !== kind)
+        throw new CliError(
+          'unsafe_path',
+          `local path collision between ${prev.exact} and ${exact}`
+        );
+    }
+  }
 }
 
 const stat = (path: string) => lstatSync(path, { throwIfNoEntry: false });
@@ -73,7 +103,8 @@ function retireDirectory(dir: string, plan: Replacements) {
 }
 
 // A regular file where a parent used to be (or the reverse) means the
-// tracked file is gone. Never follow a symlink while checking either shape.
+// tracked file is gone. Never follow a symlink while checking either shape,
+// and never mistake a case-aliased entry on disk for this path.
 function workingFile(root: string, path: string, plan?: Replacements) {
   assertPath(path);
   const parts = path.split('/');
@@ -83,18 +114,39 @@ function workingFile(root: string, path: string, plan?: Replacements) {
     )
   )
     throw new CliError('unsafe_path', `unsafe folder path ${path}`);
+  const realRoot = realpathSync.native(root);
   let file = root;
   for (const [i, part] of parts.entries()) {
     file = join(file, part);
     const item = stat(file);
     if (item === undefined) return;
+    if (!item.isDirectory() && !item.isFile())
+      throw new CliError('unsafe_path', `unsafe folder path ${path}`);
+    const actual = relative(realRoot, realpathSync.native(file))
+      .split(sep)
+      .join('/');
+    const expected = parts.slice(0, i + 1).join('/');
     if (item.isDirectory()) {
+      if (actual.normalize('NFC') !== expected.normalize('NFC')) {
+        if (plan !== undefined)
+          throw new CliError(
+            'conflict',
+            `local path collision between ${actual} and ${expected}`
+          );
+        return;
+      }
       if (i === parts.length - 1 && plan !== undefined)
         retireDirectory(file, plan);
       continue;
     }
-    if (!item.isFile())
-      throw new CliError('unsafe_path', `unsafe folder path ${path}`);
+    if (actual.normalize('NFC') !== expected.normalize('NFC')) {
+      if (plan !== undefined && plan.removed.get(join(root, actual)) !== 'file')
+        throw new CliError(
+          'conflict',
+          `local path collision between ${actual} and ${expected}`
+        );
+      return;
+    }
     if (i === parts.length - 1) return readFileSync(file);
     if (plan !== undefined && plan.removed.get(file) !== 'file')
       throw new CliError('conflict', `a local file blocks ${path}`);
@@ -212,7 +264,22 @@ async function pull(
     saved.patterns,
     revision
   );
+  assertDistinctLocalPaths(files.keys());
   const previous = new Map(saved.files);
+  const retired = new Set<string>();
+  // An interrupted pull may have applied some files before saving folder.json.
+  // Advance the baseline for pending paths whose disk state matches the planned
+  // result, leaving untouched paths and user edits at their prior baseline.
+  for (const [path, after] of saved.pending ?? []) {
+    const disk = local(root, path);
+    if (disk !== (after ?? undefined)) continue;
+    if (after === null) {
+      previous.delete(path);
+      retired.add(path);
+    } else {
+      previous.set(path, after);
+    }
+  }
   const updates = new Map<string, string>();
   const deletions = new Set<string>();
   let downloaded = 0;
@@ -251,7 +318,7 @@ async function pull(
   // An editor can add a file during a download. Inspect whole directories
   // after the last network call, before removing any tracked children.
   const plan: Replacements = { removed: new Map(), directories: [] };
-  for (const path of previous.keys()) {
+  for (const path of new Set([...previous.keys(), ...retired])) {
     if (files.has(path)) continue;
     const file = join(root, path);
     if (deletions.has(path)) plan.removed.set(file, 'file');
@@ -263,11 +330,25 @@ async function pull(
     if (disk !== previous.get(path))
       throw new CliError('conflict', `${path} changed during download`);
   }
+  const pending: [string, string | null][] = [
+    ...[...deletions].map((path): [string, null] => [path, null]),
+    ...[...updates],
+  ];
+  for (const path of retired) {
+    if (plan.directories.some((dir) => join(root, path).startsWith(dir + sep)))
+      pending.push([path, null]);
+  }
+  if (pending.length > 0) {
+    saved.files = [...previous];
+    saved.pending = pending;
+    replace(meta, join(meta, 'folder.json'), JSON.stringify(saved));
+  }
   for (const path of deletions) unlinkSync(join(root, path));
   for (const dir of plan.directories) rmdirSync(dir);
+  const emptyPlan: Replacements = { removed: new Map(), directories: [] };
   for (const [path, next] of updates) {
     const file = join(root, path);
-    if (local(root, path) !== previous.get(path))
+    if (local(root, path, emptyPlan) !== previous.get(path))
       throw new CliError('conflict', `${path} changed during download`);
     const content = verified(join(meta, next), next);
     if (content === undefined)
@@ -277,6 +358,7 @@ async function pull(
   }
   saved.files = [...files];
   saved.position = position(status);
+  delete saved.pending;
   replace(meta, join(meta, 'folder.json'), JSON.stringify(saved));
   return { files: files.size, downloaded, bytes, ...snapshot };
 }
@@ -292,6 +374,7 @@ function editsFor(
   const paths = new Set(previous.keys());
   for (const path of listWorkingFiles(root, prepareIgnore(root).ignore))
     if (selected(path)) paths.add(path);
+  const surviving: string[] = [];
   const edits: FileEdit[] = [];
   let size = 0;
   for (const path of paths) {
@@ -301,6 +384,7 @@ function editsFor(
       if (before !== undefined)
         edits.push({ kind: 'delete', path, expect: before });
     } else {
+      surviving.push(path);
       if (address(bytes) === before) continue;
       size += bytes.length;
       edits.push({
@@ -316,6 +400,7 @@ function editsFor(
         `a folder save is limited to ${CALL_FILES} edits and ${CALL_BYTES} bytes`
       );
   }
+  assertDistinctLocalPaths(surviving);
   return edits;
 }
 
@@ -334,10 +419,17 @@ async function checkpoint(
       'missing_state',
       'finish the first pull before checkpointing'
     );
+  if (saved.pending !== undefined && saved.pending.length > 0)
+    throw new CliError(
+      'stale_write',
+      'previous pull did not finish. Pull the folder again before checkpointing'
+    );
   current(saved.position, status);
   const edits = editsFor(root, saved, selected);
   if (edits.length > 0) {
-    const result = await client.write(ws, edits, { expect: saved.position });
+    const result = await client.write(ws, edits, {
+      expect: { seq: saved.position.seq, entry: saved.position.entry },
+    });
     const files = new Map(saved.files);
     for (const { path, contentId } of result.files) {
       if (contentId === null) files.delete(path);
@@ -352,11 +444,15 @@ async function checkpoint(
     replace(meta, join(meta, 'folder.json'), JSON.stringify(saved));
   }
   // Another writer may land between saving and naming. Never name their tip.
+  // Keep retry material independent of membership so sharing changes do not
+  // break recovery of a lost checkpoint reply at the same journal entry.
   const retry = address(
-    new TextEncoder().encode(JSON.stringify([name, saved.position]))
+    new TextEncoder().encode(
+      JSON.stringify([name, saved.position.seq, saved.position.entry])
+    )
   );
   const point = await client.checkpoint(ws, name, {
-    expect: saved.position,
+    expect: { seq: saved.position.seq, entry: saved.position.entry },
     retry,
   });
   return {
@@ -464,7 +560,10 @@ export async function runFolder(
   const selected = (path: string) =>
     reaches(saved.patterns, [], path) &&
     access.every((grant) => reaches(grant.paths, grant.except ?? [], path));
-  for (const [path] of saved.files) {
+  for (const path of new Set([
+    ...saved.files.map(([p]) => p),
+    ...(saved.pending ?? []).map(([p]) => p),
+  ])) {
     if (!selected(path))
       throw new CliError('scope_denied', `no longer allowed to sync ${path}`);
   }
