@@ -165,3 +165,67 @@ differ by more than a second. The
 [THA-68 design](../../docs/superpowers/specs/2026-12-10-tha-68-multi-node-coordination-design.md)
 has the boundaries, including the one a landing already past its last read can
 cross.
+
+## Verify a portable checkpoint check
+
+A version 1 `CheckEvidence` record describes one observed build or test. It does
+not run code or change what `Authority.land` accepts. Call `await ready()` from
+`@thaddeus.run/identity` first.
+
+Build the expected target from the trusted checkpoint and job request. Never
+take the expected key, attempt or target from the record you are checking.
+
+```ts
+const target = checkTarget({
+  checkpoint,
+  command: { cwd: '.', argv: ['bun', 'test'] },
+  environment: manifestDigest,
+  runner: runnerDid,
+  attempt: 1,
+});
+const record = await signCheckEvidence(
+  {
+    ...target,
+    status: 'pass',
+    artifacts: [artifactDigest],
+    startedAt,
+    finishedAt,
+    expiresAt,
+  },
+  { kind: 'attestation', signer: runner }
+);
+const result = verifyCheckEvidence(record, {
+  ...target,
+  kind: 'attestation',
+  now: Date.now(),
+});
+```
+
+Pass the workspace checkpoint directly. Its ID binds the workspace, base,
+revision and complete set of changes, even when the response hides some paths.
+An unchanged checkpoint works too. To check a candidate against today's head,
+set `base` in the expected target to the current head record ID. A different
+head makes the record stale.
+
+The command digest covers the working directory and ordered arguments. For the
+environment, use the BLAKE3 digest of the immutable execution manifest,
+including the image, platform, toolchain and nonsecret inputs. Artifact IDs are
+BLAKE3 digests of public outputs. Encode digests as 64 lowercase hex digits.
+Keep secrets out of arguments and manifests. The signed record contains no
+arguments, paths, environment values, artifact URLs or logs.
+
+For a service observation, sign with `{ kind: 'service', signer: service }` and
+verify with `{ ...target, kind: 'service', service: trustedServiceDid, now }`.
+This authenticates the service's attribution to the runner. Only an
+`attestation` proves that the runner signed.
+
+A completed check reports `pass` or `fail`. A `retry` ends the current attempt.
+Increment the attempt for the next run and never reuse it for that target.
+`cancelled` means the run stopped on request, `partial` means it produced
+incomplete results, and `expired` means it missed its execution deadline. None
+counts as a pass. Independently, the verifier rejects any record before
+`finishedAt` or at or after `expiresAt`. Times are Unix milliseconds.
+
+The [v1 fixture](test/fixtures/check-v1.json) pairs a signed record with an
+independent expectation. Apply each outcome, retry or service override to the
+original record to verify that case.
