@@ -1,6 +1,6 @@
 {
   "name": "@thaddeus.run/cache",
-  "version": "0.1.14-alpha",
+  "version": "0.1.15-alpha",
   "description": "Bounded node-local caches for immutable repository objects and versioned derived results: one fill per name, verified bytes only, encrypted disk entries and recovery from torn writes.",
   "keywords": [
     "cache",

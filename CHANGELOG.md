@@ -5,7 +5,69 @@ All notable changes to Thaddeus. Format follows
 
 ## [Unreleased]
 
+## [0.1.15-alpha] - 2026-12-26
+
 ### Added
+
+- `thaddeus git import` brings local Git branches and their history into a new
+  repository. `thaddeus git export` writes published history to a bare Git
+  repository and checks the original commit and tree IDs (#332).
+
+- `thaddeus log` filters history by path and date. `thaddeus diff` compares
+  branches or signed release tags, and `thaddeus next <tag>` shows the first
+  changes after a release (#318).
+
+- `thaddeus portable` moves a repository between stopped local trusted hosts.
+  The owner can verify the imported history and named checkpoints on the
+  destination. Permissions stay on the source (#327).
+
+- The `thaddeus` skill guides agents through the CLI and ThadHub. Install it
+  with `bunx skills add thaddeus-run/thaddeus --skill thaddeus` (#296).
+
+- ThadHub groups repositories by organization and removes links when a member
+  loses access (#320). Members can search private repositories for text or an
+  exact symbol name within their read grants. Results link to the revision
+  searched. Local stages also support public search (#321, #334).
+
+- ThadHub's Workspaces page shows saves, checkpoints and file changes since the
+  base or the last save. Inspecting files requires read access to both the
+  repository and the workspace (#310).
+
+- A standalone Linux x64 runner module in ThadHub isolates the build, test and
+  development workers it launches from the network. CPU and memory limits cover
+  each worker and its children (#333).
+
+- On the standalone trusted service, `thaddeus folder pull` downloads selected
+  paths and preserves local edits. `thaddeus folder checkpoint` saves edits to
+  those paths and names the whole workspace (#329).
+
+- `WorkspaceClient.autosave` keeps pending edits locally, sends them in order
+  and flushes them before a checkpoint (#306). After a disconnect, clients of
+  the standalone service can resume synchronization from the last journal entry
+  they acknowledged (#328).
+
+- On the standalone trusted service, a workspace stays on its base until the
+  owner requests an update (#324). The service merges compatible edits. If it
+  pauses, `thaddeus conflicts` shows the base, workspace and incoming versions
+  so the owner can resolve the remaining conflicts (#326).
+
+- With the standalone trusted service, `thaddeus bisect` runs a local test
+  against one checkpoint or accepted version at a time. `thaddeus revert` stages
+  the inverse of an accepted change in the workspace for review (#330).
+
+- The workspace service indexes history and symbols and lets hosts subscribe to
+  query results (#313). Clients can query history, patches, declarations,
+  callers and references without a checkout (#316). `semantic-diff` shows which
+  symbols changed between checkpoints and which calls or references they affect
+  directly (#317).
+
+- On a service with the workspace analyzer, agents can rename symbols and edit
+  functions in the same transaction as file changes (#314).
+  `thaddeus hub agent --symbols` restricts access to selected declarations by
+  stable ID within the allowed paths (#315).
+
+- `@thaddeus.run/authority` can verify a signed build or test result against the
+  exact checkpoint, command, environment, runner and attempt (#322).
 
 - The trusted service builds a symbol graph for each remote workspace from its
   journal (build order 029, THA-36). `@thaddeus.run/graph/typescript` analyzes
@@ -18,8 +80,8 @@ All notable changes to Thaddeus. Format follows
   starts another, and a half-typed save keeps its file's ids, marked unverified.
   Files that do not parse, generated and excluded files, and code that cannot be
   resolved statically are reported, never guessed. ThadHub's workspace inspector
-  shows the graph and how fresh it is on local stages; a deploy leaves the
-  analyzer out. The
+  shows the graph and how fresh it is on local stages. A deployed hub loads the
+  analyzer only for private repository search. The
   [design note](docs/superpowers/specs/2026-12-13-tha-36-incremental-semantic-model-design.md)
   has the decisions, and
   [docs/tha-36-verification.md](docs/tha-36-verification.md) what was observed.
@@ -79,9 +141,7 @@ All notable changes to Thaddeus. Format follows
   [design](docs/superpowers/specs/2026-12-10-tha-152-remote-workspace-api-design.md)
   has the contract and its limits, and
   [docs/tha-152-verification.md](docs/tha-152-verification.md) what was
-  observed. Not built: checkpoints and autosave (THA-153), moving a workspace to
-  a newer base (THA-11), landing a workspace, discarding one (THA-156) and the
-  CLI, MCP and agent guide over this API (THA-169).
+  observed.
 
 - ThadHub serves remote workspaces to external agents. The workspace calls are
   under `POST /api/trusted/:org/:repo/workspaces/…`, signed as the migration
@@ -95,7 +155,7 @@ All notable changes to Thaddeus. Format follows
   repository to the organization's admins as JSON: its name, base version, owner
   key and the member key behind it, when it was made and last written, its
   sequence, changed-path count and how many keys it is shared with, and no path
-  or content. ThadHub has no workspace page yet.
+  or content.
 
 - Several trusted-service processes can share one backend whose conditional
   writes are `shared`, such as an S3 prefix (THA-68). Before, an `Authority`
@@ -223,8 +283,18 @@ All notable changes to Thaddeus. Format follows
   checking what users see after each step. `docs/backend-recovery.md` has the
   contract, the runbooks and the recorded drills.
 
+### Changed
+
+- Landings and reads reuse previously computed history. Symbol queries use one
+  graph snapshot for all callers (#311).
+
 ### Fixed
 
+- The server enforces `thaddeus grant --max-spend` on successful lands. Each
+  contributing delegate spends one unit per land, even for a batch. Retries cost
+  nothing (#325).
+- The server encodes at most one page and one extra record at a time during a
+  pull, reducing memory use on large repositories (#323).
 - A server's memory no longer grows with everything it stores. Before, the
   timed-reveal scan opened every repository at startup and every second after,
   and an open repository holds all its encrypted objects in memory, so a store
