@@ -10,6 +10,7 @@ import {
   listVersions,
   loadChange,
   openRepo,
+  openSearchRepo,
   pinnedVersion,
   readFacts,
   readFile,
@@ -208,9 +209,8 @@ export const getSearchScope = createServerFn({ method: 'GET' })
     asReader(
       data.org,
       async (viewer) => {
-        if (!__HUB_ANALYZER__) throw notFound();
         pinnedVersion(data.at);
-        return searchScope(await openRepo(viewer, data.org, data.repo));
+        return searchScope(await openSearchRepo(viewer, data.org, data.repo));
       },
       (handle) =>
         redirect({

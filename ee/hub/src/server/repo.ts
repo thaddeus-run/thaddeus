@@ -232,6 +232,19 @@ function overAll(open: OpenRepo): Promise<Signed> {
   return open.sign(open.paths, open.except);
 }
 
+// Only local stages allow public search. The page and every POST, including
+// continuations, must agree on which reader can open the repository.
+export async function openSearchRepo(
+  viewer: Viewer,
+  handle: string,
+  repo: string
+): Promise<OpenRepo> {
+  if (__HUB_LOCAL__) return openRepo(viewer, handle, repo);
+  const open = await openRepo(viewer, handle, repo, 'read', 'member');
+  if (open.public) throw notFound();
+  return open;
+}
+
 // Name the scope without sending grant patterns or excluded paths to the browser.
 export function searchScope(
   open: OpenRepo

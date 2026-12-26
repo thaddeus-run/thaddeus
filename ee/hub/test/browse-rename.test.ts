@@ -108,8 +108,8 @@ const raw = (
   r = 'app'
 ) => get(jar, `/api/raw/${o}/${r}/${path}${query}`);
 
-const search = (jar: CookieJar, body: unknown) =>
-  jar.json(`/api/search/${browseOrg}/app`, body, { keepalive: false });
+const search = (jar: CookieJar, body: unknown, org = browseOrg) =>
+  jar.json(`/api/search/${org}/app`, body, { keepalive: false });
 const symbols = { kind: 'symbols', text: 'a' };
 
 const visibility = (
@@ -268,7 +268,7 @@ test('THA-59: repository discovery follows read grants per tenant and survives a
   expect(await directory(dave)).toEqual([beta, browse]);
 });
 
-test('THA-60: search uses the current read grant for rows, coverage and continuations', async () => {
+test('THA-60, THA-76: private search follows the current grant in each tenant', async () => {
   const email = 'dave@hub.test';
   const grant = { repo: 'app', scopes: ['read'], paths: ['**'] };
   expect((await setMember(alice, browseOrg, email, [grant])).status).toBe(204);
@@ -290,6 +290,21 @@ test('THA-60: search uses the current read grant for rows, coverage and continua
     coverage: { supported: 2 },
     rows: [{ path: 'src/a.ts', locator: { name: 'a' } }],
   });
+  // The same session can read app/src/a.ts in both tenants.
+  expect(await (await search(dave, symbols, betaOrg)).json()).toMatchObject({
+    coverage: { supported: 1 },
+    rows: [],
+  });
+  const betaCode = { kind: 'code', text: 'a' };
+  expect(await (await search(dave, betaCode, betaOrg)).json()).toMatchObject({
+    rows: [{ path: 'src/a.ts', text: 'beta' }],
+    scanned: { files: 1, bytes: 5 },
+    skipped: [],
+    next: null,
+  });
+  expect(
+    (await search(dave, { ...code, after: page.next }, betaOrg)).status
+  ).toBe(409);
   const narrower = { ...grant, except: ['src/a.ts'] };
   expect((await setMember(alice, browseOrg, email, [narrower])).status).toBe(
     204
@@ -310,8 +325,11 @@ test('THA-60: search uses the current read grant for rows, coverage and continua
     expect((await search(dave, { ...code, ...bad })).status).toBe(400);
   }
   expect((await setMember(alice, browseOrg, email, [edit])).status).toBe(204);
-  for (const jar of [dave, carol]) {
-    const refusal = await search(jar, symbols);
+  for (const refusal of [
+    await search(dave, symbols),
+    await search(dave, code),
+    await search(carol, symbols),
+  ]) {
     expect([refusal.status, await refusal.text()]).toEqual([404, NOT_FOUND]);
   }
 });
@@ -813,6 +831,8 @@ describe('organization handle rename', () => {
     );
     expect((await visibility(alice, false)).status).toBe(204);
     expect((await raw(bob, '.env')).status).toBe(404);
+    const revoked = await search(dave, symbols);
+    expect([revoked.status, await revoked.text()]).toEqual([404, NOT_FOUND]);
 
     const moved = await alice.fetch(`/api/raw/${renFirst}/web/src/a.ts`);
     expect([moved.status, moved.headers.get('location')]).toEqual([

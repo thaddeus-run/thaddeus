@@ -118,7 +118,7 @@ export function RepoHeader(props: {
           {current === 'changes' && <SegHere id={track} />}
           Changes
         </Link>
-        {__HUB_ANALYZER__ && (
+        {(__HUB_LOCAL__ || (canInspect && props.public === false)) && (
           <Link
             to="/$org/$repo/search"
             params={{ org: props.org, repo: props.repo }}

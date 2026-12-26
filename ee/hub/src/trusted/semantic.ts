@@ -1,11 +1,10 @@
 import type { Analyzer } from '@thaddeus.run/graph';
 
-// The analyzer behind the workspace inspector's symbol graph (THA-36). A
+// The analyzer behind repository search and the workspace inspector. A
 // Worker has no file system, so the TypeScript library declarations the
 // analyzer checks against are bundled as text, one chunk per file, and the
 // compiler itself is a chunk of its own. Both load on the first graph a
-// tenant object builds. Only local stages build this module in: a deploy
-// leaves it out (see __HUB_ANALYZER__ in vite.config.ts).
+// tenant object builds. Each tenant keeps its own parsed files.
 
 // The ES5 library and the files it references. The full ES-next and DOM
 // library the analyzer defaults to does not fit beside the hub in one

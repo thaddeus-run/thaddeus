@@ -483,8 +483,8 @@ function Inspection({ data }: { data: WorkspaceInspection }): ReactNode {
         )}
       </section>
       {data.graph === null
-        ? // A deploy builds without the analyzer: nothing to offer there.
-          __HUB_ANALYZER__ && (
+        ? // Only local stages offer workspace graphs.
+          __HUB_LOCAL__ && (
             <section className="panel flex flex-wrap items-center gap-3 p-4">
               <h2 className="font-semibold">Symbol graph</h2>
               <Link
@@ -845,8 +845,7 @@ function FileChange({
           )}
         {graph?.file?.path === file.path && <FileGraph file={graph.file} />}
         <p className="text-muted text-[13px]">
-          {/* A deploy has no analyzer and says what it said before graphs. */}
-          {__HUB_ANALYZER__
+          {__HUB_LOCAL__
             ? 'No structured-edit intent is recorded yet.'
             : 'This workspace has no indexed symbol graph or recorded structured-edit intent.'}
         </p>

@@ -10,11 +10,10 @@ import { defineConfig } from 'vite';
 // unlike the landing there is no Nitro plugin here.
 export default defineConfig({
   plugins: [tailwindcss(), tanstackStart(), react()],
-  // The workspace inspector's symbol graph (THA-36) is development surface:
-  // `moonx hub:deploy`, the only build with HUB_STATE=cloudflare, leaves the
-  // analyzer and the TypeScript compiler out of the Worker entirely.
+  // Deploys restrict the analyzer to private repository search. Local
+  // stages also enable workspace graphs and public search.
   define: {
-    __HUB_ANALYZER__: JSON.stringify(process.env.HUB_STATE !== 'cloudflare'),
+    __HUB_LOCAL__: JSON.stringify(process.env.HUB_STATE !== 'cloudflare'),
   },
   resolve: {
     alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) },
