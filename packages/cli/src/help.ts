@@ -62,6 +62,7 @@ Support
 
 Server
   serve  [--port N] [--data DIR | --s3 s3://BUCKET/PREFIX] [--attestation-aws-kms-key-arn ARN]  run a server
+  portable provision|export|import|verify|rollback  move a repository between local trusted hosts
   store-copy --from DIR|s3://... --to DIR|s3://...  move a stopped server's store
   store-inventory --store DIR|s3://... [--out FILE]  list every record with its checksum
   store-verify --store DIR|s3://... --against DIR|s3://...|FILE  compare a store with another or an inventory
@@ -82,6 +83,22 @@ Hosted server (optional)
 // Per-command detailed help, shown by `thaddeus <cmd> --help` or
 // `thaddeus help <cmd>`. Each entry is a self-contained usage block.
 export const HELP: Record<string, string> = {
+  portable: `thaddeus portable provision <tenant>/<repo> --host DIR --owner DID
+  thaddeus portable export <tenant>/<repo> --host DIR --to SERVICE_DID --out FILE
+  thaddeus portable import <tenant>/<repo> --host DIR --from SERVICE_DID --in FILE
+  thaddeus portable verify <tenant>/<repo> --host DIR --from SERVICE_DID
+  thaddeus portable rollback <tenant>/<repo> --host DIR --yes
+
+  Stop both local trusted hosts first. DIR holds service.key, root.key and
+  the FileBackend under state/. Use only on a trusted local machine.
+  Provision creates keys in an empty directory and grants the owner read,
+  edit and integrate. It prints the service DID. Check both DIDs independently.
+  Run export and import as the original owner. Only the named destination
+  can open the archive. Resume an interrupted import with the same command.
+  Verify checks the stored copy. Rollback withdraws it and keeps audit evidence.
+  Recreate memberships, agent credentials, workspace shares and landing rules
+  separately. Original signatures and checkpoint records stay historical.`,
+
   identity: `thaddeus identity init [--force] [--json]
 
   Create a self-owned identity (a did:key) under the config home. No server or

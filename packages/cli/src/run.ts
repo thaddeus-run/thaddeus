@@ -130,6 +130,7 @@ import {
   wantsJson,
   withoutJsonFlag,
 } from './json';
+import { runPortable } from './portable';
 import { outputNext, RemoteHistory, runQuery } from './query';
 import { InitConflictError, initRepository } from './repo-init';
 import {
@@ -1354,6 +1355,8 @@ async function dispatch(
         else out(`default server set to ${url}`);
         return 0;
       }
+      case 'portable':
+        return await runPortable(rest, env, io);
       case 'hub':
         return await runHub(rest, {
           home: env.home,

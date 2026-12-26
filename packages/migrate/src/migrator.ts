@@ -41,7 +41,7 @@ import {
   type VerifiedEvidence,
   verifyEvidence,
 } from './evidence';
-import { changedPaths, type Entry } from './history';
+import { changedPaths, type Entry, revisionId } from './history';
 import type { TrustedObjectCache } from './objects';
 import {
   type FileFacts,
@@ -55,6 +55,14 @@ import {
   storedPatchFor,
   wholePatchBytes,
 } from './patch';
+import {
+  checkLocalHistory,
+  checkReceipt,
+  fingerprint,
+  readReceipt,
+  type Receipt,
+  receiptKey,
+} from './receipt';
 import {
   buildReport,
   evidenceDigest,
@@ -131,6 +139,8 @@ export interface MigrationState {
   readonly credential: string;
   // The report digest a verification established.
   readonly report?: string;
+  // The signed transfer this migration must reproduce, if it came from a trusted host.
+  readonly portable?: string;
 }
 
 /** A file one migrated version holds. */
@@ -799,12 +809,14 @@ export class Migrator {
   async begin(
     authorization: Authorization,
     token: string,
-    evidence: Evidence
+    evidence: Evidence,
+    receipt?: Receipt
   ): Promise<Progress> {
     const { tenant, repo } = await this.#target(authorization, 'edit', true);
     const consent = decodeConsent(token);
     this.#accept(consent, tenant, repo, authorization);
     verifyEvidence(evidence, consent);
+    if (receipt !== undefined) checkReceipt(receipt, consent);
     return this.#lock(tenant, repo, async () => {
       const { state, fresh } = await this.#start(tenant, repo, consent, token);
       if (fresh || state?.state === 'receiving') {
@@ -813,7 +825,16 @@ export class Migrator {
           consent.id,
           evidenceRecords(evidence)
         );
-        return this.#finish(tenant, repo, authorization, state, consent);
+        if (receipt !== undefined)
+          await this.#create(receiptKey(consent), encodeRecord(receipt));
+        return this.#finish(
+          tenant,
+          repo,
+          authorization,
+          state,
+          consent,
+          receipt
+        );
       }
       return this.#progress(tenant, repo, consent.id);
     });
@@ -1280,41 +1301,50 @@ export class Migrator {
         }
       }
       const views: { view: string; head: ServiceHeadRecord }[] = [];
-      for (const pinned of consent.views) {
-        const revisions = pinned.revisions;
-        let tip = await this.#tip(tenant, repo, pinned.view, revisions);
+      const receipt = await readReceipt(this.#backend, consent, state.portable);
+      const histories =
+        receipt?.manifest.heads.map((chain) => ({
+          view: chain[0].view,
+          revisions: chain.map((h) => h.revision),
+        })) ?? consent.views;
+      for (const { view, revisions } of histories) {
+        // A trusted host may have landed checkpoints since the original
+        // migration. Replay those trees under this host's own authority.
+        const entriesAt = async (
+          version: number
+        ): Promise<readonly Entry[]> => {
+          if (receipt === null)
+            return (await readHistory(this.#backend, prefix, view, version))
+              .entries;
+          const revision = revisions[version];
+          if (revision === undefined)
+            throw new MigrationError('incomplete', 'missing portable version');
+          const entries = await this.#entries(tenant, repo, { revision });
+          if (revisionId(entries) !== revision)
+            throw new MigrationError('mismatch', 'portable revision changed');
+          return entries;
+        };
+        let tip = await this.#tip(tenant, repo, view, revisions);
         let before: readonly Entry[] | undefined;
         for (
           let i = tip === null ? 0 : tip.version + 1;
           i < revisions.length;
           i++
         ) {
-          const current = await readHistory(
-            this.#backend,
-            prefix,
-            pinned.view,
-            i
-          );
-          before ??=
-            i === 0
-              ? []
-              : (await readHistory(this.#backend, prefix, pinned.view, i - 1))
-                  .entries;
+          const current = await entriesAt(i);
+          before ??= i === 0 ? [] : await entriesAt(i - 1);
           tip = await this.#authority.advance(authorization, {
-            view: pinned.view,
+            view,
             expectedVersion: i === 0 ? null : i - 1,
-            revision: current.revision,
-            changedPaths: changedPaths(before, current.entries),
+            revision: revisions[i],
+            changedPaths: changedPaths(before, current),
           });
-          before = current.entries;
+          before = current;
         }
         if (tip === null) {
-          throw new MigrationError(
-            'wrong_state',
-            `${pinned.view} has no versions`
-          );
+          throw new MigrationError('wrong_state', `${view} has no versions`);
         }
-        views.push({ view: pinned.view, head: tip });
+        views.push({ view, head: tip });
       }
       if (state.state === 'verified') {
         await this.#transition(
@@ -1352,8 +1382,27 @@ export class Migrator {
         authorization,
         [...PENDING, 'cutover']
       );
-      for (const pinned of consent.views) {
-        await this.#tip(tenant, repo, pinned.view, pinned.revisions);
+      const receipt = await readReceipt(this.#backend, consent, state.portable);
+      if (receipt !== null) {
+        await checkLocalHistory(
+          this.#backend,
+          this.#authority.did,
+          tenant,
+          repo,
+          receipt,
+          false
+        );
+        if (
+          (await this.#backend.list(`${trustedPrefix(tenant, repo)}workspace/`))
+            .length > 0
+        )
+          throw new MigrationError(
+            'diverged',
+            'rollback would discard local workspaces'
+          );
+      } else {
+        for (const pinned of consent.views)
+          await this.#tip(tenant, repo, pinned.view, pinned.revisions);
       }
       // Withdraw cached reads first. A retry can delete the marker again.
       const prefix = trustedPrefix(tenant, repo);
@@ -2570,7 +2619,8 @@ export class Migrator {
     repo: string,
     authorization: Authorization,
     prior: MigrationState | null,
-    consent: Consent
+    consent: Consent,
+    receipt?: Receipt
   ): Promise<Progress> {
     const base = migratePrefix(tenant, repo);
     const names = await this.#names(base, consent.id);
@@ -2607,7 +2657,9 @@ export class Migrator {
       prior,
       'importing',
       consent.id,
-      authorization
+      authorization,
+      undefined,
+      receipt === undefined ? undefined : fingerprint(receipt.manifest)
     );
     const sealed = await this.#sealed(tenant, repo);
     return {
@@ -3445,7 +3497,7 @@ export class Migrator {
   async #entries(
     tenant: string,
     repo: string,
-    record: ServiceHeadRecord | undefined,
+    record: Pick<ServiceHeadRecord, 'revision'> | undefined,
     served = false
   ): Promise<Entry[]> {
     if (record === undefined) {
@@ -3569,7 +3621,8 @@ export class Migrator {
     next: MigrationPhase,
     consent: string,
     authorization: Authorization,
-    report?: string
+    report?: string,
+    portable = prior?.consent === consent ? prior.portable : undefined
   ): Promise<MigrationState> {
     const seq = prior === null ? 0 : prior.seq + 1;
     const state: MigrationState = {
@@ -3582,6 +3635,7 @@ export class Migrator {
       subject: authorization.subject,
       credential: authorization.credential,
       ...(report === undefined ? {} : { report }),
+      ...(portable === undefined ? {} : { portable }),
     };
     const created = await this.#backend.putIfAbsent?.(
       `${migratePrefix(tenant, repo)}state/${pad(seq)}`,

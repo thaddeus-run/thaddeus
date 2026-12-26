@@ -94,3 +94,59 @@ rollback leaves the service head records in place as part of the audit trail.
 The
 [design](../../docs/superpowers/specs/2026-11-06-tha-151-repository-migration-design.md)
 holds the full contract and its limits.
+
+## Move a repository between local trusted hosts
+
+Use `thaddeus portable` for a repository already cut over with `Migrator`. Stop
+both hosts first. Run the commands on a trusted machine with local access to
+each host's directory. It contains a `FileBackend` under `state/`, a 32-byte
+signing seed in `service.key`, and a separate 32-byte local root key in
+`root.key`. This layout uses the development key provider. It does not connect
+to ThadHub or to a keyless `thaddeus serve` data directory.
+
+1. As the destination administrator, grant the original owner's DID access to
+   the same tenant and repository on B. Provisioning an empty directory creates
+   fresh service and root keys. The first caller for a new tenant becomes its
+   administrator. Later grants require the administrator's signature. The
+   command prints B's service DID.
+
+   ```sh
+   thaddeus portable provision acme/web --host B --owner "$OWNER"
+   ```
+
+2. Check both service DIDs with the operators. As the original owner, export to
+   B's DID, then import with A's DID. Move only the archive. Use the owner's
+   existing CLI identity for both commands. The destination checks the owner's
+   read, edit and integrate grants over the whole repository.
+
+   ```sh
+   thaddeus portable export acme/web --host A --to "$B_DID" --out web.move
+   thaddeus portable import acme/web --host B --from "$A_DID" --in web.move
+   thaddeus portable verify acme/web --host B --from "$A_DID"
+   ```
+
+3. Compare the fingerprints printed by all three commands. Verification reads
+   B's stored files, signed records and revisions again without the archive. If
+   a transfer stops, repeat the import with the same archive. The owner's
+   consent lasts 24 hours. To abandon a partial import or withdraw a completed
+   one, run `thaddeus portable rollback acme/web --host B --yes`. Rollback
+   refuses if B has new workspaces or later history. It removes the served
+   content and retains the signed records and audit trail. A stays intact. After
+   rollback, export a fresh archive. It must include B's retained history in
+   every view.
+
+Export and import load the entire archive into memory. Only the named service
+can open the archive. It includes the original migration, all trusted views and
+their history, repository approvals and checks, and named checkpoints, including
+their unlanded file versions. Export requires full read access to each
+checkpoint's workspace. It omits live workspace sessions and autosaves without a
+checkpoint.
+
+The signed transfer receipt keeps the source service's heads, checkpoint
+records, current repository grants and landing rules, and audit events tagged
+with this repository. It travels with later exports. Checkpoints remain
+historical snapshots. Recreate workspaces, member and agent grants, shares,
+landing rules and vetoes on B. Tenant administrators, credentials, private keys
+and permissions do not transfer. B signs its own head chain. The source's actor
+signatures still cover only the original records. An actor named in a service
+record did not necessarily sign it.
