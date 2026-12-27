@@ -13,15 +13,6 @@ const summary =
 const docs = `${site.links.github}/blob/${release.tag}/docs`;
 const artwork = '/parallel-workspaces.webp';
 
-// Each line follows a branch of the original 1792 × 768 print.
-const branches = [
-  'M 210 374 C 396 374 486 296 638 221 C 784 150 972 184 1150 217 S 1365 280 1460 331 Q 1545 381 1656 379',
-  'M 210 374 C 408 385 504 293 643 284 C 834 257 909 299 1110 299 S 1327 304 1445 352 Q 1539 385 1656 379',
-  'M 210 374 C 434 403 478 340 651 347 C 850 351 934 402 1136 373 S 1362 372 1461 382 Q 1543 387 1656 379',
-  'M 210 374 C 454 379 570 397 708 424 S 1003 477 1136 447 C 1374 390 1497 413 1656 379',
-  'M 210 374 C 396 371 493 424 650 488 C 803 552 1018 565 1170 522 C 1344 476 1470 390 1656 379',
-] as const;
-
 export const Route = createFileRoute('/blog/thaddeus-0-15')({
   head: () => ({
     meta: [
@@ -36,60 +27,65 @@ export const Route = createFileRoute('/blog/thaddeus-0-15')({
   component: ReleasePost,
 });
 
-function ReleasePost(): ReactNode {
-  const article = useRef<HTMLElement>(null);
+function RenameCover(): ReactNode {
+  const scene = useRef<HTMLDivElement>(null);
   const cover = useRef<HTMLDivElement>(null);
 
   useLayoutEffect(() => {
+    const track = scene.current;
     const frame = cover.current;
-    if (frame === null) return;
-    const motion = gsap.matchMedia(article);
+    if (track === null || frame === null) return;
+
+    const motion = gsap.matchMedia(scene);
     motion.add('(prefers-reduced-motion: no-preference)', () => {
       const scroll = new Lenis({
         autoRaf: true,
         smoothKeyboard: true,
-        lerp: 0.075,
-      });
-      gsap.from('header', { y: 24, duration: 0.85, ease: 'power2.out' });
-      gsap.from('header', { opacity: 0.55, duration: 0.65 });
-      gsap.from('img', { opacity: 0.36, delay: 0.08, duration: 1 });
-      // Animate the SVG attribute so fractional path lengths aren't rounded to pixels.
-      const light = gsap.to(frame.querySelectorAll('path'), {
-        attr: { 'stroke-dashoffset': -1 },
-        ease: 'none',
-        duration: 2.166,
-        delay: 0.26,
-        stagger: { from: 'center', amount: 0.16 },
+        syncTouch: true,
+        lerp: 0.065,
+        syncTouchLerp: 0.065,
+        touchInertiaExponent: 1.8,
+        // A two-finger pinch belongs to the browser.
+        virtualScroll: ({ event }) =>
+          !('touches' in event) || event.touches.length < 2,
       });
 
-      // Drive both tweens from the same scroll position, including native touch
-      // scrolling. Only replay the light when the reader returns to the cover.
-      const crop = gsap.to(frame.children, {
-        scale: 1.24,
-        yPercent: 10,
-        ease: 'none',
-        paused: true,
-      });
-      const reading = gsap.to('[data-reading-progress]', {
-        xPercent: 100,
-        ease: 'none',
-        paused: true,
-      });
-      let wasVisible = true;
-      const update = () => {
-        const { top, bottom, height } = frame.getBoundingClientRect();
-        const visible = bottom > 0 && top < window.innerHeight;
-        if (visible && !wasVisible) light.restart();
-        wasVisible = visible;
-        crop.progress(Math.min(1, scroll.scroll / height));
-        reading.progress(scroll.progress);
+      const print = gsap
+        .timeline({ paused: true, defaults: { ease: 'power1.inOut' } })
+        .to('[data-upper]', { yPercent: -100, duration: 0.37 }, 0)
+        .to('[data-lower]', { yPercent: 100, duration: 0.37 }, 0);
+
+      // Finish the patch even when the reader stops scrolling mid-word.
+      const patch = gsap
+        .timeline({ paused: true, defaults: { ease: 'power1.inOut' } })
+        .to('[data-name]', { yPercent: -50, duration: 0.28 })
+        .to('[data-version]', { yPercent: -50, duration: 0.2 }, 0.31);
+
+      // Open as the print comes fully into view. The extra space in the track
+      // keeps the code in view while the first paragraph scrolls up below it.
+      const progress = () => {
+        const bounds = track.getBoundingClientRect();
+        const height = frame.getBoundingClientRect().height;
+        const start = gsap.utils.clamp(
+          0,
+          320,
+          window.innerHeight - height - 24
+        );
+        const distance = start + bounds.height - height;
+        return distance > 0 ? Math.max(0, (start - bounds.top) / distance) : 0;
       };
-      const resize = () => scroll.resize();
-      window.addEventListener('resize', resize);
+      const update = () => {
+        const position = progress();
+        print.time(position);
+        if (position >= 0.6) patch.play();
+        else patch.reverse();
+      };
+      patch.progress(progress() >= 0.6 ? 1 : 0);
+      window.addEventListener('resize', update);
       scroll.on('scroll', update);
       update();
       return () => {
-        window.removeEventListener('resize', resize);
+        window.removeEventListener('resize', update);
         scroll.destroy();
       };
     });
@@ -97,15 +93,87 @@ function ReleasePost(): ReactNode {
   }, []);
 
   return (
+    <div
+      ref={scene}
+      aria-hidden="true"
+      className="release-demo mx-auto select-none"
+    >
+      <div
+        ref={cover}
+        className="release-print overflow-clip bg-[#041d56] font-mono whitespace-pre text-[#d6e8ff]"
+      >
+        <div className="absolute inset-x-[5.64%] top-[6%] flex justify-between sm:inset-x-[6%] sm:top-[7.68%]">
+          web / main
+          <div className="h-[1lh] overflow-clip">
+            <div data-version>
+              <div>version 3</div>
+              <div>version 4</div>
+            </div>
+          </div>
+        </div>
+        <div className="absolute inset-x-[5.64%] top-[18.9%] h-px bg-[#345387] sm:inset-x-[6%]" />
+        {[
+          { file: 'src/lib.rs', prefix: 'pub fn ', suffix: '() {}' },
+          { file: 'src/main.rs', prefix: 'fn main() { ', suffix: '(); }' },
+        ].map(({ file, prefix, suffix }) => (
+          <div key={file} className="release-file">
+            <div className="text-[#a7c9ff]">{file}</div>
+            <div className="flex">
+              {prefix}
+              <div className="h-[1lh] overflow-clip">
+                <div data-name>
+                  <div>
+                    <span className="inline-block bg-[#164ca6] text-white">
+                      run
+                    </span>
+                    {suffix}
+                  </div>
+                  <div>
+                    <span className="inline-block bg-[#aadaff] text-[#041d56]">
+                      start
+                    </span>
+                    {suffix}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        ))}
+        <div
+          data-upper
+          className="absolute inset-x-0 top-0 h-1/2 overflow-clip"
+        >
+          <img
+            src={artwork}
+            alt=""
+            width={1792}
+            height={768}
+            className="h-[200%] w-full object-cover"
+          />
+        </div>
+        <div
+          data-lower
+          className="absolute inset-x-0 bottom-0 h-1/2 overflow-clip"
+        >
+          <img
+            src={artwork}
+            alt=""
+            width={1792}
+            height={768}
+            className="absolute bottom-0 h-[200%] w-full object-cover"
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ReleasePost(): ReactNode {
+  return (
     <div className="mx-auto max-w-[1120px]">
       <Nav />
       <main>
-        <article ref={article} className="font-sans">
-          <div
-            aria-hidden="true"
-            data-reading-progress
-            className="bg-accent pointer-events-none fixed top-0 right-full z-50 h-[3px] w-full"
-          />
+        <article className="font-sans">
           <header className="flex flex-col items-center gap-4 px-6 pt-12 pb-9 text-center sm:gap-5 sm:pt-[76px] sm:pb-[52px]">
             <time
               dateTime="2026-12-26"
@@ -120,31 +188,7 @@ function ReleasePost(): ReactNode {
               {summary}
             </p>
           </header>
-          <div ref={cover} className="overflow-clip sm:mx-7">
-            <div className="relative">
-              <img
-                src={artwork}
-                alt=""
-                width={1792}
-                height={768}
-                className="aspect-[390/232] h-auto w-full object-cover sm:aspect-[7/3]"
-              />
-              <svg
-                aria-hidden="true"
-                viewBox="0 0 1792 768"
-                preserveAspectRatio="xMidYMid slice"
-                className="pointer-events-none absolute inset-0 size-full drop-shadow-[0_0_6px_#68d6ff]"
-                fill="none"
-                stroke="#e6f7ff"
-                strokeWidth="4"
-                strokeDasharray="0.14 1.2"
-              >
-                {branches.map((d) => (
-                  <path key={d} d={d} pathLength={1} strokeDashoffset="0.14" />
-                ))}
-              </svg>
-            </div>
-          </div>
+          <RenameCover />
           <div className="release-story mx-auto max-w-[704px] space-y-10 px-6 pt-10 text-[17px] leading-7 tracking-[-0.008em] sm:space-y-12 sm:pt-16 sm:pb-6 sm:text-[19px] sm:leading-[31px]">
             <section>
               <p>
