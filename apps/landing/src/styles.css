@@ -86,6 +86,70 @@ html.theme-ready * {
 }
 
 @layer components {
+  .release-demo {
+    container-type: inline-size;
+  }
+
+  /* Only reserve scroll distance while the interactive example is running. */
+  .lenis .release-demo::after {
+    content: '';
+    display: block;
+    height: clamp(210px, 32svh, 360px);
+  }
+
+  .release-print {
+    position: sticky;
+    top: clamp(0px, 50svh - 29.74cqw, 15svh);
+    aspect-ratio: 390 / 232;
+    font-size: 2.82cqw;
+    line-height: 4.36cqw;
+  }
+
+  .release-file {
+    position: absolute;
+    left: 5.64%;
+    top: 25.43%;
+  }
+
+  .release-file + .release-file {
+    top: 57.76%;
+  }
+
+  .release-file > :last-child {
+    margin-top: 1.03cqw;
+    font-size: 5.9cqw;
+    line-height: 8.21cqw;
+  }
+
+  @media (width >= 40rem) {
+    /* Fit both files on screen while the 7:3 print is pinned. */
+    .release-demo {
+      width: min(100% - 3.5rem, 100svh * 7 / 3);
+    }
+
+    .release-print {
+      top: clamp(0px, 50svh - 21.43cqw, 15svh);
+      aspect-ratio: 7 / 3;
+      font-size: max(11px, 1.5cqw);
+      line-height: 2.26cqw;
+    }
+
+    .release-file {
+      left: 6%;
+      top: 26.32%;
+    }
+
+    .release-file + .release-file {
+      top: 58.33%;
+    }
+
+    .release-file > :last-child {
+      margin-top: 0.94cqw;
+      font-size: 5.45cqw;
+      line-height: 7.14cqw;
+    }
+  }
+
   .release-story section {
     @apply flex flex-col gap-5;
   }
