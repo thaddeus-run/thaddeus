@@ -4,6 +4,7 @@ import { type FormEvent, type ReactNode, useEffect, useState } from 'react';
 import { IconEmail, IconGithub } from '@/components/icons';
 import { Spinner } from '@/components/loading';
 import { AnimatePresence, m } from '@/components/motion';
+import { ReleaseLink } from '@/components/release-link';
 import { authClient } from '@/lib/auth-client';
 
 export const Route = createFileRoute('/sign-in')({
@@ -80,7 +81,10 @@ function SignIn(): ReactNode {
     <main className="grid min-h-dvh place-items-center p-4">
       <div className="w-full max-w-[24.5rem]">
         <div className="panel p-7">
-          <p className="mb-5 text-base font-semibold tracking-tight">ThadHub</p>
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
+            <p className="text-base font-semibold tracking-tight">ThadHub</p>
+            <ReleaseLink />
+          </div>
           <h1 className="text-xl font-semibold tracking-tight">
             Sign in to ThadHub
           </h1>

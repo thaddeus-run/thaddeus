@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 
 import { Cursor } from './cursor';
 import { ThemeToggle } from './theme-toggle';
-import { site } from '@/content/site';
+import { release, site } from '@/content/site';
 
 export function Nav(): ReactNode {
   return (
@@ -23,7 +23,9 @@ export function Nav(): ReactNode {
         >
           [changelog]
         </a>
-        <span>{site.version}</span>
+        <span title={site.version}>
+          {site.version === release.tag ? release.label : site.version}
+        </span>
         <ThemeToggle />
       </nav>
     </header>

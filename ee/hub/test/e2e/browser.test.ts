@@ -258,12 +258,16 @@ describe('in a browser', () => {
     try {
       const before = await visitor.goto(`${dev.base}/${org}/app/tree/src/a.ts`);
       expect(new URL(before?.url() ?? dev.base).pathname).toBe('/sign-in');
+      const announcement = visitor.getByRole('link', { name: /What's new/ });
+      const post = await announcement.getAttribute('href');
+      expect(post).toBe('https://thaddeus.run/blog/thaddeus-0-15');
 
       await open(alice, `/${org}/app/settings`);
       await alice.getByRole('button', { name: 'Make public' }).click();
       await alice.getByTestId('public').waitFor();
 
       await open(visitor, `/${org}/app/tree/src/a.ts`);
+      expect(await announcement.getAttribute('href')).toBe(post);
       await visitor
         .getByText('export const a = 2;')
         .first()
