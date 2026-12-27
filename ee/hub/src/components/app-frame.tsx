@@ -27,6 +27,7 @@ import {
   IconX,
 } from './icons';
 import { GLIDE, m } from './motion';
+import { ReleaseLink } from './release-link';
 import { setTheme, useTheme } from '@/lib/theme';
 import type { getNavigation } from '@/server/fns';
 
@@ -187,7 +188,7 @@ export function AppFrame(props: {
       {/* Not an <aside>: the pages' own trees are the asides, and the rail
           is navigation, which its <nav>s say. */}
       <div ref={rail} className="rail" data-open={drawer ? '' : undefined}>
-        <div className="flex items-center justify-between pr-1 pb-3 pl-2.5">
+        <div className="flex items-center justify-between pr-1 pl-2.5">
           <Link
             to={me === null ? '/sign-in' : '/'}
             className="text-base font-semibold tracking-tight"
@@ -204,6 +205,9 @@ export function AppFrame(props: {
           >
             <IconX />
           </button>
+        </div>
+        <div className="pt-1.5 pb-3 pl-2.5">
+          <ReleaseLink />
         </div>
         {me === null ? (
           <>
