@@ -13,6 +13,15 @@ const summary =
 const docs = `${site.links.github}/blob/${release.tag}/docs`;
 const artwork = '/parallel-workspaces.webp';
 
+// Each line follows a branch of the original 1792 × 768 print.
+const branches = [
+  'M 210 374 C 396 374 486 296 638 221 C 784 150 972 184 1150 217 S 1365 280 1460 331 Q 1545 381 1656 379',
+  'M 210 374 C 408 385 504 293 643 284 C 834 257 909 299 1110 299 S 1327 304 1445 352 Q 1539 385 1656 379',
+  'M 210 374 C 434 403 478 340 651 347 C 850 351 934 402 1136 373 S 1362 372 1461 382 Q 1543 387 1656 379',
+  'M 210 374 C 454 379 570 397 708 424 S 1003 477 1136 447 C 1374 390 1497 413 1656 379',
+  'M 210 374 C 396 371 493 424 650 488 C 803 552 1018 565 1170 522 C 1344 476 1470 390 1656 379',
+] as const;
+
 export const Route = createFileRoute('/blog/thaddeus-0-15')({
   head: () => ({
     meta: [
@@ -29,18 +38,60 @@ export const Route = createFileRoute('/blog/thaddeus-0-15')({
 
 function ReleasePost(): ReactNode {
   const article = useRef<HTMLElement>(null);
+  const cover = useRef<HTMLDivElement>(null);
 
-  // Keep the intro and smooth scrolling local to the post. Changing the OS
-  // motion preference also restores native scrolling while the post is open.
   useLayoutEffect(() => {
+    const frame = cover.current;
+    if (frame === null) return;
     const motion = gsap.matchMedia(article);
     motion.add('(prefers-reduced-motion: no-preference)', () => {
-      const scroll = new Lenis({ autoRaf: true, smoothKeyboard: true });
-      gsap
-        .timeline({ defaults: { ease: 'power2.out' } })
-        .from('header', { opacity: 0.55, y: 12, duration: 0.65 })
-        .from('img', { opacity: 0.36, scale: 0.96, duration: 1 }, 0.08);
-      return () => scroll.destroy();
+      const scroll = new Lenis({
+        autoRaf: true,
+        smoothKeyboard: true,
+        lerp: 0.075,
+      });
+      gsap.from('header', { y: 24, duration: 0.85, ease: 'power2.out' });
+      gsap.from('header', { opacity: 0.55, duration: 0.65 });
+      gsap.from('img', { opacity: 0.36, delay: 0.08, duration: 1 });
+      // Animate the SVG attribute so fractional path lengths aren't rounded to pixels.
+      const light = gsap.to(frame.querySelectorAll('path'), {
+        attr: { 'stroke-dashoffset': -1 },
+        ease: 'none',
+        duration: 2.166,
+        delay: 0.26,
+        stagger: { from: 'center', amount: 0.16 },
+      });
+
+      // Drive both tweens from the same scroll position, including native touch
+      // scrolling. Only replay the light when the reader returns to the cover.
+      const crop = gsap.to(frame.children, {
+        scale: 1.24,
+        yPercent: 10,
+        ease: 'none',
+        paused: true,
+      });
+      const reading = gsap.to('[data-reading-progress]', {
+        xPercent: 100,
+        ease: 'none',
+        paused: true,
+      });
+      let wasVisible = true;
+      const update = () => {
+        const { top, bottom, height } = frame.getBoundingClientRect();
+        const visible = bottom > 0 && top < window.innerHeight;
+        if (visible && !wasVisible) light.restart();
+        wasVisible = visible;
+        crop.progress(Math.min(1, scroll.scroll / height));
+        reading.progress(scroll.progress);
+      };
+      const resize = () => scroll.resize();
+      window.addEventListener('resize', resize);
+      scroll.on('scroll', update);
+      update();
+      return () => {
+        window.removeEventListener('resize', resize);
+        scroll.destroy();
+      };
     });
     return () => motion.revert();
   }, []);
@@ -50,6 +101,11 @@ function ReleasePost(): ReactNode {
       <Nav />
       <main>
         <article ref={article} className="font-sans">
+          <div
+            aria-hidden="true"
+            data-reading-progress
+            className="bg-accent pointer-events-none fixed top-0 right-full z-50 h-[3px] w-full"
+          />
           <header className="flex flex-col items-center gap-4 px-6 pt-12 pb-9 text-center sm:gap-5 sm:pt-[76px] sm:pb-[52px]">
             <time
               dateTime="2026-12-26"
@@ -64,14 +120,30 @@ function ReleasePost(): ReactNode {
               {summary}
             </p>
           </header>
-          <div className="sm:px-7">
-            <img
-              src={artwork}
-              alt=""
-              width={1792}
-              height={768}
-              className="aspect-[390/232] h-auto w-full object-cover sm:aspect-[7/3]"
-            />
+          <div ref={cover} className="overflow-clip sm:mx-7">
+            <div className="relative">
+              <img
+                src={artwork}
+                alt=""
+                width={1792}
+                height={768}
+                className="aspect-[390/232] h-auto w-full object-cover sm:aspect-[7/3]"
+              />
+              <svg
+                aria-hidden="true"
+                viewBox="0 0 1792 768"
+                preserveAspectRatio="xMidYMid slice"
+                className="pointer-events-none absolute inset-0 size-full drop-shadow-[0_0_6px_#68d6ff]"
+                fill="none"
+                stroke="#e6f7ff"
+                strokeWidth="4"
+                strokeDasharray="0.14 1.2"
+              >
+                {branches.map((d) => (
+                  <path key={d} d={d} pathLength={1} strokeDashoffset="0.14" />
+                ))}
+              </svg>
+            </div>
           </div>
           <div className="release-story mx-auto max-w-[704px] space-y-10 px-6 pt-10 text-[17px] leading-7 tracking-[-0.008em] sm:space-y-12 sm:pt-16 sm:pb-6 sm:text-[19px] sm:leading-[31px]">
             <section>
