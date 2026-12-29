@@ -49,6 +49,7 @@ import {
   type Observation,
 } from './bisect';
 import {
+  type CheckClaim,
   landed,
   MAX_RESOLUTIONS,
   prepareOnce,
@@ -3903,12 +3904,14 @@ export class Workspaces {
     incoming: BaseTree,
     read: Authorization | undefined,
     seal: Parameters<typeof integrate>[0]['seal'],
-    sources?: ReadonlyMap<string, number>
+    sources?: ReadonlyMap<string, number>,
+    checkClaim?: CheckClaim
   ) {
     const bounded = sources !== undefined;
     let remaining = CALL_BYTES;
     const load = async (path: string, hash: string, max: number) => {
       if (read === undefined) return null;
+      await checkClaim?.();
       if (!read.allows(path))
         throw new WorkspaceError(
           'incomplete_graph',
@@ -3923,6 +3926,7 @@ export class Workspaces {
           hash,
           bounded ? Math.min(max, remaining) : max
         );
+        await checkClaim?.();
         if (bounded) remaining -= bytes.length;
         return bytes;
       } catch (error) {
@@ -3950,6 +3954,7 @@ export class Workspaces {
       read === undefined || this.#analyzerSource === undefined
         ? null
         : await this.#loadAnalyzer(this.#analyzerSource);
+    await checkClaim?.();
     return integrate({
       sources,
       from: base.revision,
@@ -4683,13 +4688,14 @@ export class Workspaces {
                 proposals,
                 automation.maxAttempts,
                 mode,
-                (id) =>
+                (id, checkClaim) =>
                   this.#prepareResolution({
                     at,
                     read,
                     edit,
                     head,
                     id,
+                    checkClaim,
                     checkpoints: sources.map((s) => s.checkpoint),
                   }),
                 storing,
@@ -4816,12 +4822,15 @@ export class Workspaces {
     edit: Authorization;
     head: ServiceHeadRecord;
     id: string;
+    checkClaim: CheckClaim;
     checkpoints: readonly CheckpointRecord[];
   }): Promise<Resolution> {
-    const { at, read, edit, head, id, checkpoints } = input;
+    const { at, read, edit, head, id, checkpoints, checkClaim } = input;
     const { tenant, repo } = at;
     const base = await this.#base(head, checkpoints[0].base.revision);
+    await checkClaim();
     const incoming = await this.#base(head);
+    await checkClaim();
     if (
       base.paths.length > PAGE_INSPECT ||
       incoming.paths.length > PAGE_INSPECT
@@ -4853,9 +4862,12 @@ export class Workspaces {
           ours,
           incoming,
           read,
-          (path, hash, bytes) =>
-            this.#seal(edit, tenant, repo, path, hash, bytes),
-          sources
+          async (path, hash, bytes) => {
+            await checkClaim();
+            await this.#seal(edit, tenant, repo, path, hash, bytes);
+          },
+          sources,
+          checkClaim
         );
         for (const file of merge?.files ?? []) {
           if (file.result === null || !after.has(file.path))
@@ -4876,6 +4888,7 @@ export class Workspaces {
     for (const [path, value] of after)
       if ((incoming.ids.get(path) ?? null) === value) after.delete(path);
     if (after.size === 0) return { kind: 'conflict' };
+    await checkClaim();
     const { id: workspace } = await this.#createWorkspace(
       edit,
       {
@@ -4886,6 +4899,7 @@ export class Workspaces {
       {},
       id
     );
+    await checkClaim();
     const saved = await this.#commit(
       edit,
       at,
@@ -4897,6 +4911,7 @@ export class Workspaces {
       [...after.keys()].map((path) => ({ path })),
       () => Promise.resolve(after)
     );
+    await checkClaim();
     const checkpoint = await this.checkpoint(edit, workspace, {
       name: 'integration',
       retry: id,

@@ -173,11 +173,56 @@ async function claimAttempt(
   );
 }
 
-// An abandoned build can be reclaimed after 30 seconds. Only the worker
-// holding the current store version can publish a result for the job.
 const PREPARATION_MS = 30_000;
+const RENEW_MS = PREPARATION_MS / 3;
 
 type Preparation = Resolution | { kind: 'preparing'; until: number };
+export type CheckClaim = () => Promise<void> | undefined;
+class LostClaim extends Error {}
+
+// Renew during slow I/O and between steps in case analysis delayed the timer.
+// Both paths share the same write. A failed renewal stays visible to the
+// builder and to the final write, even if the timer saw it first.
+function maintainClaim(
+  backend: ConditionalBackend,
+  key: string,
+  version: string,
+  claimedAt: number,
+  now: () => number
+) {
+  const held = { version };
+  let stopped = false;
+  let pending: Promise<void> | undefined;
+  const renew = async () => {
+    const start = now();
+    const result = await backend.putIf(
+      key,
+      encodeRecord({ kind: 'preparing', until: start + PREPARATION_MS }),
+      held
+    );
+    if (result.status === 'conflict') throw new LostClaim();
+    held.version = result.version;
+    claimedAt = start;
+    pending = undefined;
+  };
+  const check = () => {
+    if (stopped) throw new LostClaim();
+    if (now() >= claimedAt + RENEW_MS) pending ??= renew();
+    return pending;
+  };
+  const timer = setInterval(() => {
+    void check()?.catch(() => clearInterval(timer));
+  }, RENEW_MS);
+  return {
+    held,
+    check,
+    stop() {
+      clearInterval(timer);
+      stopped = true;
+      return pending;
+    },
+  };
+}
 
 // Prepare a given batch at most once in the durable log. A different head
 // or key gets its own workspace and can never inherit a check from this one.
@@ -188,7 +233,7 @@ export async function prepareOnce(
   sources: readonly ProposalRecord[],
   limit: number,
   mode: Mode,
-  build: (id: string) => Promise<Resolution>,
+  build: (id: string, check: CheckClaim) => Promise<Resolution>,
   storing: () => Promise<void>,
   now: () => number
 ): Promise<
@@ -221,26 +266,44 @@ export async function prepareOnce(
     }
     if (mode === 'resume') return { kind: 'attempt_limit' };
     await storing();
+    const start = now();
     const owner = await backend.putIf(
       key,
-      encodeRecord({ kind: 'preparing', until: now() + PREPARATION_MS }),
+      encodeRecord({ kind: 'preparing', until: start + PREPARATION_MS }),
       current === undefined ? { absent: true } : { version: current.version }
     );
     if (owner.status === 'conflict') continue;
-    const held = { version: owner.version };
+    const lease = maintainClaim(backend, key, owner.version, start, now);
     let result: Resolution;
     try {
-      result = await build(id);
+      try {
+        await lease.check();
+        result = await build(id, lease.check);
+      } finally {
+        await lease.stop();
+      }
     } catch (error) {
+      if (error instanceof LostClaim) break;
       await backend.putIf(
         key,
         encodeRecord({ kind: 'preparing', until: 0 }),
-        held
+        lease.held
       );
       throw error;
     }
-    const published = await backend.putIf(key, encodeRecord(result), held);
+    const published = await backend.putIf(
+      key,
+      encodeRecord(result),
+      lease.held
+    );
     if (published.status === 'written') return result;
+    break;
+  }
+  // A paused owner that lost its claim may replay the winner, never rebuild.
+  const winner = await backend.get(key);
+  if (winner !== undefined) {
+    const result = decodeRecord(winner) as Preparation;
+    if (result.kind !== 'preparing') return result;
   }
   return { kind: 'preparing' };
 }

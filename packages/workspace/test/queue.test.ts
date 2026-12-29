@@ -794,7 +794,7 @@ test('THA-155 a human can approve a ready original with no automatic attempts le
   });
 });
 
-test('THA-155 takeover waits for an expired preparation and checks storage permission on append', async () => {
+test('THA-155 active work renews its claim and takeover checks storage permission on append', async () => {
   const s = await service();
   const writer = Identity.create();
   const agent = Identity.create();
@@ -827,6 +827,7 @@ test('THA-155 takeover waits for an expired preparation and checks storage permi
   const slow = await s.reopen(
     interceptBackend(s.backend, {
       async putIfAbsent(key, _value, next) {
+        if (key.includes('/journal/')) s.clock.advance(20_000);
         if (key.includes('/checkpoint/')) {
           started.resolve();
           await release.promise;
@@ -838,8 +839,10 @@ test('THA-155 takeover waits for an expired preparation and checks storage permi
   const original = (await connect(slow)).coordinate([job]);
   await started.promise;
   const replacement = await connect(interrupted);
+  // The initial claim would have expired, but the worker made progress.
+  s.clock.advance(11_000);
   expect(await replacement.coordinate([job])).toEqual({ kind: 'preparing' });
-  s.clock.advance(30_001);
+  s.clock.advance(20_000);
   await refused(replacement.coordinate([job]), 'internal');
   const host = {
     ...(await s.reopen()),

@@ -679,11 +679,12 @@ access to the source files involved in the merge. Missing access returns
 
 Call `coordinate` again with the original sources after a check, review,
 disconnect or restart. If another worker is building the candidate, `preparing`
-means retry the same request. A worker can take over an abandoned preparation
-after 30 seconds. A moved head requires a fresh candidate. A ready candidate
-lands through the same policy, veto, evidence and head checks as `land`. A
-committed batch returns one signed head in every source queue. After a lost
-reply, retrying any source returns that landing. A batch that mixes landed and
+means retry the same request. An active worker renews its claim every 10
+seconds. If it stops renewing, another worker can take over 30 seconds after the
+last renewal. A moved head requires a fresh candidate. A ready candidate lands
+through the same policy, veto, evidence and head checks as `land`. A committed
+batch returns one signed head in every source queue. After a lost reply,
+retrying any source returns that landing. A batch that mixes landed and
 outstanding work returns `conflict`.
 
 `escalated` names the reason to stop. A failed check needs a new signed run. For
