@@ -1,6 +1,11 @@
 import { proveAction, proveRevoke } from '@thaddeus.run/authority';
 import { Identity } from '@thaddeus.run/identity';
-import { revisionKey } from '@thaddeus.run/migrate';
+import {
+  contentKey,
+  revisionKey,
+  type StoredContent,
+} from '@thaddeus.run/migrate';
+import { address, decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { expect, test } from 'bun:test';
 
 import {
@@ -313,6 +318,38 @@ test('THA-120: projection pagination and warm reads respect current membership a
     }),
     'revoked'
   );
+});
+
+test('THA-120: a damaged seal is refused and a repair is visible without restarting', async () => {
+  const s = await service(),
+    key = Identity.create(),
+    grants = everything();
+  await migrated(s, [{ who: key, grants }], [{ a: 'one' }]);
+  const client = new WorkspaceClient({
+    url: 'https://test/acme',
+    tenant: 'acme',
+    repo: 'web',
+    key,
+    token: await session(s, key, { grants }),
+    fetch: createWorkspaceHandler(s),
+  });
+  const options = {
+    service: s.identity.did,
+    at: ['view', 'main', 1],
+    paths: ['a'],
+  } as const;
+  const path = contentKey('acme', 'web', {
+    path: 'a',
+    contentId: address(bytes('one')),
+  });
+  const original = await s.backend.get(path);
+  if (original === undefined) throw new Error('missing migrated object');
+  const damaged = decodeRecord(original) as StoredContent;
+  damaged.sealed.ciphertext[0] ^= 1;
+  await s.backend.put(path, encodeRecord(damaged));
+  await refused(client.deliver(options), 'invalid_record');
+  await s.backend.put(path, original);
+  expect(text((await client.deliver(options)).read('a'))).toBe('one');
 });
 
 test('THA-120: a torn or substituted reply cannot install data or reuse a receipt', async () => {

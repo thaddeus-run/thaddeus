@@ -514,7 +514,7 @@ export async function deliver(
   const chunks = [];
   for (let i = 0; i < paths.length; i += CALL_FILES) {
     const chunk = paths.slice(i, i + CALL_FILES);
-    const stage = keyOf([...reader, options.at.slice(0, 2), chunk]);
+    const stage = keyOf([...reader, options.at, chunk]);
     chunks.push({ paths: chunk, stage });
   }
   const fetched = new Set<string>(),

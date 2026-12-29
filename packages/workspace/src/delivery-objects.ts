@@ -92,6 +92,17 @@ export class DeliveryObjects {
       const [path, id, size] = rows[row];
       if (id === null) malformed();
       const record = await this.#record(store, read, generation, path, id);
+      // A repair must be visible on retry. Another read may already have
+      // replaced the rejected record while custody was opening it.
+      const rejectRecord = (): never => {
+        const key = contentKey(read.tenant, read.repo, { path, contentId: id });
+        const partition = generation + '/' + key;
+        if (this.#sealed.get(partition) === record) {
+          this.#sealed.delete(partition);
+          this.#bytes -= record.sealed.ciphertext.byteLength;
+        }
+        return invalid();
+      };
       const bytes = await custody
         .open(read, path, record.sealed, store)
         .catch((error: unknown) => {
@@ -99,7 +110,7 @@ export class DeliveryObjects {
             error instanceof AuthorityError &&
             (error.code === 'decrypt_failed' || error.code === 'malformed')
           )
-            invalid();
+            rejectRecord();
           throw error;
         });
       if (
@@ -107,7 +118,7 @@ export class DeliveryObjects {
         record.size !== size ||
         address(bytes) !== id
       )
-        invalid();
+        rejectRecord();
       parts.push([
         row,
         offset,

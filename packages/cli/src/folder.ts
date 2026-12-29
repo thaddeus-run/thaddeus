@@ -244,6 +244,18 @@ function folderCache(meta: string): DeliveryCache {
   };
 }
 
+// A folder has one active pull. Completing a different pin or selection
+// abandons any partials that the new transfer did not consume.
+function clearStaging(meta: string) {
+  if (stat(meta)?.isDirectory() !== true) return;
+  for (const name of readdirSync(meta))
+    if (
+      name === 'folder-resume.json' ||
+      /^[0-9a-f]{64}\.(part|progress)$/.test(name)
+    )
+      unlinkSync(join(meta, name));
+}
+
 function current(
   saved: NonNullable<Folder['position']>,
   status: WorkspaceStatus
@@ -723,21 +735,15 @@ export async function runFolder(
             'wrong_state',
             'invalid_record',
             'missing_state',
-          ].includes(error.code) &&
-          stat(meta)?.isDirectory() === true
+          ].includes(error.code)
         )
-          for (const name of readdirSync(meta))
-            if (
-              name === 'folder-resume.json' ||
-              /^[0-9a-f]{64}\.(part|progress)$/.test(name)
-            )
-              unlinkSync(join(meta, name));
+          clearStaging(meta);
         if (error instanceof WorkspaceError)
           throw new CliError(error.code, error.message);
       }
       throw error;
     });
-    if (regular(resume)) unlinkSync(resume);
+    clearStaging(meta);
     if (io.json) io.emit(result);
     else
       io.out(
