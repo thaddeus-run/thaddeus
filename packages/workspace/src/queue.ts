@@ -18,8 +18,13 @@ import { digest, type ProposalRecord, workspacePrefix } from './records';
 
 interface Approval {
   readonly by: string;
-  readonly signer: string;
   readonly id: string;
+}
+
+interface Reviewer {
+  readonly principal: string;
+  readonly human?: Approval;
+  readonly delegated?: Approval;
 }
 
 export function reviewPrefix(
@@ -29,8 +34,8 @@ export function reviewPrefix(
   return `${workspacePrefix(auth.tenant, auth.repo, proposal.workspace)}review/${proposal.id}/`;
 }
 
-function approvals(bytes?: Uint8Array): readonly Approval[] {
-  return bytes === undefined ? [] : (decodeRecord(bytes) as Approval[]);
+function reviewers(bytes?: Uint8Array): readonly Reviewer[] {
+  return bytes === undefined ? [] : (decodeRecord(bytes) as Reviewer[]);
 }
 
 // The index only discovers evidence. The authority verifies every signature,
@@ -42,13 +47,15 @@ export async function reviewState(
   proposal: ProposalRecord
 ): Promise<QueueItem['state']> {
   const policy = authority.policy(auth.tenant);
-  const rows = approvals(
+  const rows = reviewers(
     await backend.get(reviewPrefix(auth, proposal) + policy.version)
   );
   const status = await authority.landingStatus(
     auth,
     proposal,
-    rows.map((row) => row.id)
+    rows
+      .flatMap(({ human, delegated }) => [human?.id, delegated?.id])
+      .filter((id) => id !== undefined)
   );
   if (status.policyVersion !== policy.version)
     throw new WorkspaceError(
@@ -95,12 +102,10 @@ export async function publishReview(
   if (!hasConditionalWrites(backend)) return approve();
   const policy = authority.policy(tenant);
   const key = reviewPrefix(auth, proposal) + policy.version;
-  // Credential rotation must not let one principal crowd out other reviewers.
-  // Keep the principal's own approval separate from any delegated agent's.
-  const signer = digest(
-    'thaddeus.workspace.approver.v1',
-    JSON.stringify([auth.principal, auth.kind === 'human'])
-  );
+  // Bound the index by principal. A delegated approval must neither
+  // displace another reviewer nor replace its own human's approval.
+  const { principal } = auth;
+  const slot = auth.kind === 'human' ? 'human' : 'delegated';
   const by = digest(
     'thaddeus.workspace.reviewer.v1',
     JSON.stringify([auth.credential, auth.symbols])
@@ -108,9 +113,10 @@ export async function publishReview(
   let record: EvidenceRecord | undefined;
   for (let tries = 0; tries < APPEND_TRIES; tries++) {
     const current = await backend.getVersioned(key);
-    const rows = approvals(current?.bytes);
-    const prior = rows.find((a) => a.by === by);
-    if (prior !== undefined) {
+    const rows = reviewers(current?.bytes);
+    const reviewer = rows.find((row) => row.principal === principal);
+    const prior = reviewer?.[slot];
+    if (prior?.by === by) {
       const found = await authority.evidence(tenant, prior.id);
       if (
         found === null ||
@@ -132,8 +138,8 @@ export async function publishReview(
         'policy changed while recording evidence'
       );
     const next = [
-      ...rows.filter((a) => a.signer !== signer),
-      { by, signer, id: record.id },
+      ...rows.filter((row) => row.principal !== principal),
+      { ...reviewer, principal, [slot]: { by, id: record.id } },
     ].slice(-(MAX_EVIDENCE + 1));
     const written = await backend.putIf(
       key,

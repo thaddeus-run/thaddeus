@@ -1,4 +1,8 @@
-import { proveChangePolicy } from '@thaddeus.run/authority';
+import {
+  type LandingRule,
+  MAX_EVIDENCE,
+  proveChangePolicy,
+} from '@thaddeus.run/authority';
 import { Identity } from '@thaddeus.run/identity';
 import { MemoryBackend } from '@thaddeus.run/persist';
 import { expect, test } from 'bun:test';
@@ -9,7 +13,14 @@ import {
   openSession,
   WorkspaceClient,
 } from '../src';
-import { migrated, put, refused, type Service, service } from './helpers';
+import {
+  authorize,
+  migrated,
+  put,
+  refused,
+  type Service,
+  service,
+} from './helpers';
 
 const grants = [
   {
@@ -18,6 +29,24 @@ const grants = [
     scopes: ['read', 'edit', 'review', 'execute', 'integrate'] as const,
   },
 ];
+
+async function withPolicy(s: Service, people: Identity[], rule: LandingRule) {
+  const { owner } = await migrated(
+    s,
+    people.map((who) => ({ who, kind: 'human', grants }))
+  );
+  const policy = s.authority.policy('acme');
+  const change = {
+    tenant: 'acme',
+    admin: owner.did,
+    service: s.authority.did,
+    expectedVersion: policy.version,
+    policy: { ...policy, landing: [rule] },
+  };
+  await s.authority.changePolicy(change, proveChangePolicy(owner, change));
+  return s.authority.policy('acme').version;
+}
+
 // Use a fresh credential after a service restart and for each delegated key.
 async function client(
   s: Service,
@@ -58,34 +87,13 @@ test('THA-98 signed queue pages follow proposals, evidence, retries and the winn
   let s = await service();
   const writer = Identity.create();
   const reviewer = Identity.create();
-  const { owner } = await migrated(
-    s,
-    [writer, reviewer].map((who) => ({
-      who,
-      kind: 'human',
-      grants,
-    }))
-  );
-  const policy = s.authority.policy('acme');
-  const change = {
-    tenant: 'acme',
-    admin: owner.did,
-    service: s.authority.did,
-    expectedVersion: policy.version,
-    policy: {
-      ...policy,
-      landing: [
-        {
-          repo: 'web',
-          view: 'main',
-          checks: ['test'],
-          approvals: 1,
-          automation: { paths: ['src/**'], maxAttempts: 1 },
-        },
-      ],
-    },
-  };
-  await s.authority.changePolicy(change, proveChangePolicy(owner, change));
+  const policyVersion = await withPolicy(s, [writer, reviewer], {
+    repo: 'web',
+    view: 'main',
+    checks: ['test'],
+    approvals: 1,
+    automation: { paths: ['src/**'], maxAttempts: 1 },
+  });
   let agent = (await client(s, writer)).sdk;
   const { sdk: human, close } = await client(s, reviewer);
   const { id } = await agent.create();
@@ -121,7 +129,7 @@ test('THA-98 signed queue pages follow proposals, evidence, retries and the winn
   const result = {
     checkpoint: 'first',
     proposal: first.proposal.id,
-    policyVersion: change.expectedVersion + 1,
+    policyVersion,
     name: 'test',
     run: 1,
     outcome: 'fail' as const,
@@ -178,6 +186,17 @@ test('THA-98 signed queue pages follow proposals, evidence, retries and the winn
     [passed.id, approved.id].sort()
   );
   await agent.recordCheck(id, { ...result, run: 3 });
+  const status = await s.authority.landingStatus(
+    await authorize(s, writer, 'read', { kind: 'human' }),
+    {
+      ...approved,
+      id: first.proposal.id,
+      baseVersion: first.proposal.base.version,
+    },
+    previous.evidence
+  );
+  expect(status.checks).toEqual([{ name: 'test', run: 3, outcome: 'fail' }]);
+  expect(status.evidence).toEqual([approved.id]);
   await refused(
     agent.land(id, 'first', { evidence: previous.evidence }),
     'stale_evidence'
@@ -227,4 +246,38 @@ test('approve still records evidence when only atomic creates are available', as
   Reflect.deleteProperty(backend, 'conditionalWrites');
   const { id, human } = await delegated(backend);
   expect((await human.approve(id, 'one')).id).toMatch(/^[a-f0-9]{64}$/);
+});
+
+test('delegated approvals preserve a full set of distinct reviewers', async () => {
+  const s = await service();
+  const people = Array.from({ length: MAX_EVIDENCE }, () => Identity.create());
+  const author = Identity.create();
+  await withPolicy(s, [author, ...people], {
+    repo: 'web',
+    view: 'main',
+    checks: [],
+    approvals: people.length,
+  });
+  const { sdk: writer } = await client(s, author);
+  const { id } = await writer.create();
+  await writer.write(id, [put('src/a.ts', 'edit')]);
+  await writer.checkpoint(id, 'one');
+  await writer.propose(id, 'one');
+  const share = (keys: Identity[], version: number) =>
+    writer.share(
+      id,
+      keys.map(({ did }) => ({ did, scopes: ['read'], paths: ['**'] })),
+      version
+    );
+  await share(people, 0);
+  for (const person of people)
+    await (await client(s, person)).sdk.approve(id, 1);
+  const agents = [Identity.create(), Identity.create()];
+  await share(agents, 1);
+  for (const [i, key] of agents.entries())
+    await (await client(s, people[i + 1], ['**'], key)).sdk.approve(id, 1);
+  expect((await writer.queue(id)).items![0].state).toMatchObject({
+    approvals: people.length,
+    kind: 'ready',
+  });
 });

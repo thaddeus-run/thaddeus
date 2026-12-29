@@ -629,9 +629,12 @@ no longer counts. Run the check again with the next number. A policy change
 starts a fresh set of checks and reviews. A new run supersedes every earlier
 result for that check. Landing with an older pass returns `stale_evidence`.
 
-Only workspace calls populate the queue. Approval indexing needs conditional
-writes, as landing does. On an atomic-create-only store, `approve` still returns
-signed evidence by ID. The authority checks evidence cited directly at landing.
+Only workspace calls populate the queue. Approvals recorded before the upgrade
+remain usable by ID at landing, subject to the current policy and revocations.
+To include them in the queue, approve again after upgrading. The approval index
+requires conditional writes, as landing does. On a store with only atomic
+creation, `approve` returns signed evidence by ID and leaves the queue
+unchanged.
 
 ## Errors and retries
 

@@ -2718,8 +2718,9 @@ export class Authority {
         'scope_denied',
         'review needs read access to every changed path'
       );
-    // A reviewer can be the integrator, so keep room for one self-approval.
-    if (ids.length > MAX_EVIDENCE + 1)
+    // Each principal can have a human and a delegated approval. Leave
+    // room for the integrator, whose own approvals do not count.
+    if (ids.length > 2 * (MAX_EVIDENCE + 1))
       throw new AuthorityError('malformed', 'too many review records');
     await this.recheck(authorization);
     const vetoes = await this.#syncVetoes(tenant, repo, view);
@@ -2770,7 +2771,7 @@ export class Authority {
     actor: Pick<CredentialClaims, 'principal' | 'subject'>,
     attempt: string | undefined,
     spend: boolean,
-    runs?: readonly { run: number }[]
+    runs?: readonly { run: number; id: string | undefined }[]
   ): Promise<LandingStatus> {
     const { repo, view, paths } = content;
     const rule = landingRule(policy, repo, view);
@@ -2823,7 +2824,13 @@ export class Authority {
       )
     );
     const checks = (rule?.checks ?? []).map((name, i) => {
-      const match = records.find((record) => record.check?.name === name);
+      // A caller can include an older check among the supplied evidence.
+      // Only the latest receipt can answer for the run shown in a preview.
+      const match = records.find(
+        (record) =>
+          record.check?.name === name &&
+          (runs === undefined || record.id === runs[i].id)
+      );
       if (match?.check?.outcome === 'pass') evidence.push(match.id);
       return {
         name,
