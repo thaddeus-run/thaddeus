@@ -28,6 +28,7 @@ import { type WorkspaceErrorDetails, WorkspaceRefusal } from './errors';
 import type { GraphResult } from './graph';
 import type { QueryOptions, QueryPage, RepositoryQuery } from './indexed';
 import type { ConflictInspection } from './integration';
+import type { LifecycleResult } from './lifecycle';
 import {
   actionFor,
   type BisectInput,
@@ -314,6 +315,8 @@ export class WorkspaceClient {
       op === 'patch' ||
       op === 'propose' ||
       op === 'update-base' ||
+      op === 'suspend' ||
+      op === 'resume' ||
       op === 'coordinate' ||
       op === 'bisect' ||
       op === 'revert'
@@ -327,6 +330,15 @@ export class WorkspaceClient {
           : actionFor('get', target, full, digest);
       payload = {
         ...full,
+        ...(op === 'resume' && full.worker === true
+          ? {
+              execute: proveAction(
+                this.#key,
+                token,
+                actionFor('record-check', target, full, digest)
+              ),
+            }
+          : {}),
         ...(op === 'coordinate'
           ? {
               edit: {
@@ -543,6 +555,41 @@ export class WorkspaceClient {
         { path }
       );
     return { contentId, bytes: whole };
+  }
+
+  /** Editors with pending edits should use Autosave.close to drain them first. */
+  suspend(
+    workspace: string,
+    { seq, entry }: JournalPosition,
+    environment?: string | null
+  ): Promise<LifecycleResult<'suspended'>> {
+    return this.#call(
+      'suspend',
+      workspace,
+      { expect: { seq, entry }, environment },
+      true
+    );
+  }
+
+  /** Reopen for editing. Only an explicit worker request starts development processes. */
+  resume(
+    workspace: string,
+    { seq, entry }: JournalPosition,
+    options: { worker?: boolean } = {}
+  ): Promise<LifecycleResult<'active'>> {
+    return this.#call(
+      'resume',
+      workspace,
+      { expect: { seq, entry }, worker: options.worker },
+      true
+    );
+  }
+
+  discard(
+    workspace: string,
+    { seq, entry }: JournalPosition
+  ): Promise<LifecycleResult<'discarded'>> {
+    return this.#call('discard', workspace, { expect: { seq, entry } }, true);
   }
 
   /** Opens this key's pending edits, scheduling any unfinished save again. */

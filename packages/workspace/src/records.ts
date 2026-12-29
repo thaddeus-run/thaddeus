@@ -117,6 +117,25 @@ export interface PathChange {
   readonly after: string | null;
 }
 
+/** A suspend point uses the journal itself, without consuming a checkpoint name.
+ * The definition's bytes are sealed with the other files in this revision. */
+export interface SuspendPoint {
+  readonly journal: { readonly seq: number; readonly entry: string | null };
+  readonly revision: string;
+  readonly base: WorkspaceBase;
+  readonly environment: {
+    readonly path: string;
+    readonly contentId: string;
+  } | null;
+}
+
+export type Lifecycle =
+  | {
+      readonly state: 'suspended' | 'active';
+      readonly checkpoint: SuspendPoint;
+    }
+  | { readonly state: 'discarded' };
+
 /**
  * One committed transaction. Entries are numbered from 1 with no gaps, and
  * each names the one before it, so an entry's id fixes the workspace's
@@ -124,13 +143,14 @@ export interface PathChange {
  * changes applied in order.
  */
 export interface JournalEntry {
-  // Version 2 requires replaying the recorded integration results.
-  readonly v: 1 | 2;
+  // Older processes must refuse a lifecycle boundary they cannot enforce.
+  readonly v: 1 | 2 | 3;
+  readonly lifecycle?: Lifecycle;
   readonly workspace: string;
   readonly seq: number;
   // The id of entry `seq - 1`, or null for the first.
   readonly previous: string | null;
-  readonly kind: 'write' | 'patch' | 'update-base';
+  readonly kind: 'write' | 'patch' | 'update-base' | 'lifecycle';
   // The immutable revisions hold the shared changes. Only dirty paths that
   // now match the new base need a record, under unchanged.
   readonly baseUpdate?: BaseUpdate;
@@ -345,6 +365,7 @@ export function entryId(entry: Omit<JournalEntry, 'id'>): string {
         : [[entry.batch.client, entry.batch.seq]]),
       ...(entry.baseUpdate === undefined ? [] : [entry.baseUpdate]),
       ...(entry.integration === undefined ? [] : [entry.integration]),
+      ...(entry.lifecycle === undefined ? [] : [entry.lifecycle]),
       ...(entry.reverts === undefined ? [] : [{ reverts: entry.reverts }]),
     ])
   );

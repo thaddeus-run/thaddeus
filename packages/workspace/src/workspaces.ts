@@ -107,6 +107,14 @@ import {
   resolved,
 } from './integration';
 import {
+  follows,
+  journalVersion,
+  type LifecycleResult,
+  nextLifecycle,
+  requireActive,
+  type WorkspaceWorkers,
+} from './lifecycle';
+import {
   APPEND_TRIES,
   CALL_BYTES,
   CALL_FILES,
@@ -143,6 +151,7 @@ import {
   isBatchSequence,
   type LandInput,
   type LandResult,
+  type LifecycleInput,
   type ListInput,
   type ListResult,
   type MembersInput,
@@ -160,6 +169,7 @@ import {
   parseFiles,
   parseGet,
   parseLand,
+  parseLifecycle,
   parseList,
   parsePatch,
   parseProjection,
@@ -224,6 +234,7 @@ import {
   indexPrefix,
   type JournalEntry,
   journalKey,
+  type Lifecycle,
   membersKey,
   type MembersRecord,
   metaKey,
@@ -285,6 +296,8 @@ function receipt(
 }
 
 export interface WorkspacesOptions {
+  /** Share one supervisor across all handlers for this execution host. */
+  readonly workers?: WorkspaceWorkers;
   readonly authority: Authority;
   readonly custody: KeyCustody;
   // The service's durable state, the backend the authority and the migrator
@@ -458,6 +471,13 @@ interface Served {
 // process sees the durable claim and can retry after the worker stops.
 const preparations = new WeakMap<object, Map<string, Promise<void>>>();
 
+// Only services attached to the same worker supervisor need to order
+// worker startup and cleanup. The journal orders edits on every backend.
+const lifecycleLocks = new WeakMap<
+  WorkspaceWorkers,
+  Map<string, Promise<void>>
+>();
+
 // The name a workspace's state and lock are kept under in one process. It
 // holds the cutover, so nothing cached for a repository outlives a rollback.
 const stateKey = (at: Served, id: string): string =>
@@ -481,6 +501,7 @@ interface State {
   readonly meta: WorkspaceMeta;
   // Replay starts at meta.base. Live reads use the last accepted boundary.
   readonly base: WorkspaceBase;
+  lifecycle?: Lifecycle;
   baseUpdate?: BaseUpdate;
   boundary?: number;
   revision?: { key: string; entry: string | null; id: string };
@@ -756,6 +777,8 @@ export class Workspaces {
   readonly #liveFolds = new WeakMap<State, State>();
   readonly #checkpointFolds = new WeakMap<State, State>();
   readonly #locks = new Map<string, Promise<void>>();
+  readonly #workers: WorkspaceWorkers | undefined;
+  readonly #lifecycleLocks: Map<string, Promise<void>>;
   readonly #preparations: Map<string, Promise<void>>;
   readonly #analyzerSource: WorkspacesOptions['analyzer'];
   readonly #integrationWrites: boolean;
@@ -779,6 +802,12 @@ export class Workspaces {
     this.#custody = options.custody;
     this.#backend = options.backend;
     const domain = options.backend.coordinationDomain ?? options.backend;
+    this.#workers = options.workers;
+    this.#lifecycleLocks = this.#locks;
+    if (options.workers !== undefined) {
+      this.#lifecycleLocks = lifecycleLocks.get(options.workers) ?? new Map();
+      lifecycleLocks.set(options.workers, this.#lifecycleLocks);
+    }
     this.#preparations = preparations.get(domain) ?? new Map();
     preparations.set(domain, this.#preparations);
     this.#served = options.served;
@@ -988,6 +1017,200 @@ export class Workspaces {
     return status;
   }
 
+  // Lifecycle calls compete with edits for the same journal slot, including
+  // on different service nodes. Only the winning position may start compute.
+  async transition(
+    edit: Authorization,
+    id: string,
+    input: LifecycleInput,
+    options: StoringOptions = {},
+    read?: Authorization,
+    execute?: Authorization
+  ): Promise<LifecycleResult> {
+    const request = parseLifecycle(input.op, input);
+    const at = await this.#enter(edit, 'edit');
+    const { tenant, repo } = at;
+    const key = stateKey(at, id);
+    if (!edit.whole || (request.op !== 'discard' && read === undefined))
+      denied();
+    if (read !== undefined) {
+      await this.#enter(read, 'read');
+      if (
+        !read.whole ||
+        read.credential !== edit.credential ||
+        read.tenant !== tenant ||
+        read.repo !== repo
+      )
+        denied();
+    }
+    const workers = this.#workers;
+    if (execute !== undefined) {
+      await this.#enter(execute, 'execute');
+      if (
+        request.op !== 'resume' ||
+        !execute.whole ||
+        execute.credential !== edit.credential ||
+        execute.tenant !== tenant ||
+        execute.repo !== repo
+      )
+        denied();
+      if (workers === undefined)
+        throw new WorkspaceError(
+          'wrong_state',
+          'this service has no development workers'
+        );
+    }
+    return this.#locked(
+      key,
+      async () => {
+        const state = await this.#open(at, id);
+        for (let tries = 0; tries < APPEND_TRIES; tries++) {
+          await Promise.all([
+            this.#syncMembers(state),
+            this.#syncJournal(state),
+          ]);
+          if (!this.#access(edit, state).owner)
+            throw new WorkspaceError(
+              'not_owner',
+              'only the workspace owner may suspend, resume or discard it'
+            );
+          await this.#acknowledged(state, request.expect, 'stale_write');
+          const { seq, head: previous, lifecycle } = state;
+          // An editor can save before the resume reply arrives. File access
+          // can replay that reply, but a worker must still start at the tip.
+          if (
+            request.op === 'resume' &&
+            lifecycle?.state === 'active' &&
+            execute === undefined
+          ) {
+            const resumed = lifecycle.checkpoint.journal.seq + 2;
+            if (
+              request.expect.seq === resumed - 1 ||
+              request.expect.seq === resumed
+            ) {
+              const record = await this.#journalRecord(state, resumed);
+              await this.#verifyBoundary(state, edit, 'resume', read);
+              if (state.lifecycle !== lifecycle) continue;
+              return structuredClone({
+                ...lifecycle,
+                seq: resumed,
+                entry: record.id,
+              });
+            }
+          }
+          const files =
+            request.op === 'discard'
+              ? new Map<string, string>()
+              : withOverlay(await this.#base(state), state);
+          if (seq !== state.seq) continue;
+          const next = nextLifecycle(state, request, files);
+          const retry = next === lifecycle;
+          if (next.state === 'active') {
+            const { environment, revision: expected } = next.checkpoint;
+            if (
+              revision(files) !== expected ||
+              (environment !== null &&
+                files.get(environment.path) !== environment.contentId)
+            )
+              throw new WorkspaceError(
+                'invalid_record',
+                'the workspace no longer matches the suspended revision'
+              );
+            // A previous suspend may have committed just before cleanup failed.
+            if (!retry) await workers?.release(key);
+          }
+          if (!retry) await options.storing?.();
+          await this.#verifyBoundary(
+            state,
+            edit,
+            retry ? 'resume' : 'append',
+            read
+          );
+          if (execute !== undefined) await this.#authority.recheck(execute);
+          if (seq !== state.seq) continue;
+          let entry = previous;
+          if (!retry) {
+            const body: Omit<JournalEntry, 'id'> = {
+              v: 3,
+              workspace: id,
+              seq: seq + 1,
+              previous,
+              kind: 'lifecycle',
+              lifecycle: next,
+              changes: [],
+              retry: {
+                id: '\0lifecycle/' + seq,
+                digest: digest(
+                  'thaddeus.workspace.lifecycle.v1',
+                  JSON.stringify(next)
+                ),
+              },
+              actor: actorOf(edit),
+              at: this.#now(),
+            };
+            entry = entryId(body);
+            if (!(await this.#append(state, { ...body, id: entry }))) continue;
+          }
+          if (entry === null) throw stale();
+          const result = { ...next, seq: retry ? seq : seq + 1, entry };
+          if (next.state === 'active' && execute === undefined)
+            return structuredClone(result);
+          if (state.head !== entry) throw stale();
+          if (next.state !== 'active') {
+            await workers?.release(key);
+          } else if (
+            workers !== undefined &&
+            execute !== undefined &&
+            read !== undefined
+          ) {
+            const check = async () => {
+              await this.#syncJournal(state);
+              if (
+                state.head !== entry ||
+                (await this.#served(tenant, repo)) !== at.generation
+              )
+                throw stale();
+              await Promise.all(
+                [edit, read, execute].map((auth) =>
+                  this.#authority.recheck(auth)
+                )
+              );
+            };
+            await check();
+            await workers.restore(
+              key,
+              {
+                tenant,
+                repo,
+                workspace: id,
+                entry,
+                expiresAt: execute.expiresAt,
+              },
+              async (worker) => {
+                for (const [path, contentId] of files)
+                  await worker.write(
+                    path,
+                    await this.#openFile(read, tenant, repo, path, contentId)
+                  );
+                await check();
+                await worker.start(
+                  structuredClone(next.checkpoint.environment)
+                );
+                await check();
+              }
+            );
+          }
+          return structuredClone(result);
+        }
+        throw new WorkspaceError(
+          'conflict',
+          'the workspace moved during the transition'
+        );
+      },
+      this.#lifecycleLocks
+    );
+  }
+
   // Older processes can append to v1 workspaces without recording a parent.
   // Only a scan can rule out a later key beyond an arbitrary gap there.
   async #laterEntry(meta: WorkspaceMeta, next: number): Promise<boolean> {
@@ -1118,7 +1341,7 @@ export class Workspaces {
     const state = await this.#open(at, id);
     await this.#syncMembers(state);
     this.#access(authorization, state);
-    await this.#syncJournal(state);
+    await this.#syncLive(state);
     await this.#acknowledged(state, after);
     const { seq, head } = state;
     await this.#verifyTail(state);
@@ -1342,10 +1565,10 @@ export class Workspaces {
       );
       if (pin[4] !== members) throw stale();
       if (pin[0] === 'workspace') {
-        await this.#syncJournal(state);
+        await this.#syncLive(state);
         if (state.seq !== pin[2] || state.head !== pin[3]) throw stale();
         await this.#verifyTail(state, 'delivery');
-        await this.#syncJournal(state);
+        await this.#syncLive(state);
         if (state.seq !== pin[2] || state.head !== pin[3]) throw stale();
       } else if (
         (await this.#readCheckpoint(state.meta, pin[2]))?.id !== pin[3]
@@ -1384,7 +1607,7 @@ export class Workspaces {
       id,
       false
     );
-    await this.#syncJournal(state);
+    await this.#syncLive(state);
     if (acknowledged !== undefined)
       await this.#acknowledged(state, acknowledged);
     const { fold, base } = await this.#deliveryTree(at, state);
@@ -1449,7 +1672,7 @@ export class Workspaces {
     let point: CheckpointRecord | undefined;
     let pin: DeliveryPin;
     if (kind === 'workspace') {
-      await this.#syncJournal(state);
+      await this.#syncLive(state);
       if (seq !== state.seq || entry !== state.head) throw stale();
       pin = [kind, id, seq, entry, members];
     } else {
@@ -3590,11 +3813,12 @@ export class Workspaces {
         entry !== undefined &&
         entry !== null &&
         typeof entry === 'object' &&
-        entry.v === (entry.integration === undefined ? 1 : 2) &&
+        entry.v === journalVersion(entry) &&
         entry.seq === seq &&
         (entry.kind === 'write' ||
           entry.kind === 'patch' ||
-          entry.kind === 'update-base') &&
+          entry.kind === 'update-base' ||
+          entry.kind === 'lifecycle') &&
         !('requestedBy' in entry) &&
         (entry.previous === null || typeof entry.previous === 'string')
       ) {
@@ -4466,6 +4690,7 @@ export class Workspaces {
             retried: true,
           };
         }
+        requireActive(state);
         expectSequence(state, expect.seq);
         const from = state.base;
         const head = await this.#viewHead(at.tenant, at.repo, from.view);
@@ -4614,24 +4839,29 @@ export class Workspaces {
       const state = await this.#open(at, id);
       let checked = options.storing === undefined;
       for (let tries = 0; tries < APPEND_TRIES; tries += 1) {
+        const lifecycle = state.lifecycle;
         await Promise.all([
-          this.#sync(state, true),
+          this.#syncMembers(state),
+          this.#syncJournal(state),
           this.#syncCheckpoints(state),
         ]);
-        // Access is settled before the base is loaded, as in #commit, and
-        // read again after, since the load awaits.
+        // The parallel checkpoint read can predate a discard observed in
+        // the journal. Read again before ruling out a committed retry.
+        if (state.lifecycle !== lifecycle) continue;
+        // After discard only an existing retry can read this history. A
+        // fresh request must not be able to probe the retired journal.
         this.#access(authorization, state);
-        if (request.expect?.entry !== undefined)
-          await this.#acknowledged(state, request.expect, 'stale_write');
-        const base = await this.#base(state);
-        await this.#syncCheckpoints(state);
-        if (base.revision !== state.base.revision) continue;
-        const access = this.#access(authorization, state);
+        const count = state.checkpoints.length;
         const earlier = state.checkpoints.find(
           (c) =>
             c.actor.subject === authorization.subject && c.retry.id === retry.id
         );
+        if (earlier === undefined && state.lifecycle?.state === 'discarded')
+          throw unknown(id);
+        if (request.expect?.entry !== undefined)
+          await this.#acknowledged(state, request.expect, 'stale_write');
         if (earlier !== undefined) {
+          const access = this.#access(authorization, state);
           if (earlier.retry.digest !== retry.digest) {
             throw new WorkspaceError(
               'retry_reused',
@@ -4642,6 +4872,15 @@ export class Workspaces {
           await this.#checkJournal(authorization, state, earlier);
           return this.#checkpointResult(state, earlier, access, true);
         }
+        const base = await this.#base(state);
+        await this.#syncCheckpoints(state);
+        if (
+          state.lifecycle !== lifecycle ||
+          base.revision !== state.base.revision ||
+          count !== state.checkpoints.length
+        )
+          continue;
+        const access = this.#access(authorization, state);
         const taken = state.checkpoints.find((c) => c.name === request.name);
         if (taken !== undefined) {
           throw new WorkspaceError(
@@ -4988,6 +5227,7 @@ export class Workspaces {
       if (record.id !== entry)
         throw journalChanged('checkpoint journal changed');
       entry = record.previous;
+      if (record.kind === 'lifecycle') continue;
       if (record.kind === 'update-base' && record.baseUpdate !== undefined) {
         if (
           record.integration !== undefined &&
@@ -5929,6 +6169,7 @@ export class Workspaces {
         // the host is asked about storage: the caller can act on what the
         // refusal says, and it stores nothing either way. The order comes
         // first, since it is the client's own and no other writer moves it.
+        requireActive(state);
         this.#inOrder(state, authorization.subject, batch);
         this.#fresh(state, base, expected?.seq, expects);
         const members = state.membersVersion;
@@ -6689,7 +6930,7 @@ export class Workspaces {
   async #sync(state: State, journal: boolean, until?: number): Promise<void> {
     await Promise.all([
       this.#syncMembers(state),
-      journal ? this.#syncJournal(state, until) : Promise.resolve(),
+      journal ? this.#syncLive(state, until) : Promise.resolve(),
     ]);
   }
 
@@ -6717,6 +6958,13 @@ export class Workspaces {
         state.membersBy = record.changedBy.subject;
       }
     }
+  }
+
+  // Discard retires the live tree. Named checkpoint delivery and historical
+  // review still read their own immutable records by workspace id.
+  async #syncLive(state: State, until?: number): Promise<void> {
+    await this.#syncJournal(state, until);
+    if (state.lifecycle?.state === 'discarded') throw unknown(state.meta.id);
   }
 
   async #syncJournal(
@@ -6797,7 +7045,8 @@ export class Workspaces {
     const { v, id, ...body } = entry;
     const { batch, baseUpdate } = entry;
     if (
-      v !== (entry.integration === undefined ? 1 : 2) ||
+      v !== journalVersion(entry) ||
+      !follows(state, entry) ||
       entry.workspace !== state.meta.id ||
       entry.seq !== state.seq + 1 ||
       (entry.kind === 'update-base') !== (baseUpdate !== undefined) ||
@@ -6928,10 +7177,21 @@ export class Workspaces {
         state.sorted = null;
       }
     }
-    state.retries.set(
-      writerKey(entry.actor.subject, entry.retry.id),
-      entry.seq
-    );
+    if (entry.lifecycle !== undefined) {
+      state.lifecycle = entry.lifecycle;
+      if (entry.lifecycle.state === 'discarded') {
+        state.overlay.clear();
+        state.sorted = null;
+        state.batches.clear();
+        state.retries.clear();
+        this.#liveFolds.delete(state);
+      }
+    } else {
+      state.retries.set(
+        writerKey(entry.actor.subject, entry.retry.id),
+        entry.seq
+      );
+    }
     if (batch !== undefined) {
       state.batches.set(
         writerKey(entry.actor.subject, batch.client),
@@ -7320,6 +7580,9 @@ function infoOf(state: State): WorkspaceInfo {
     },
     createdAt: meta.createdAt,
     shared: state.members.length > 0,
+    ...(state.lifecycle === undefined
+      ? {}
+      : { lifecycle: state.lifecycle.state }),
   };
 }
 
@@ -7448,6 +7711,7 @@ function extendDeliveryFold(prefix: State): State {
   const fold = newState(prefix.meta);
   fold.seq = prefix.seq;
   fold.head = prefix.head;
+  fold.lifecycle = prefix.lifecycle;
   fold.baseUpdate = prefix.baseUpdate;
   fold.authors = new Set(prefix.authors);
   fold.overlay = structuredClone(prefix.overlay);

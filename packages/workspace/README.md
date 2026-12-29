@@ -72,6 +72,9 @@ const found = await client.query(ws.id, { text: 'timeout' });
 | `create`       | `edit`            | Opens a workspace on a view's version                  |
 | `list`         | `read`            | The workspaces the caller's key owns or is a member of |
 | `get`          | `read`            | Base, sequence, changed-path count and access          |
+| `suspend`      | `read` and `edit` | Pause at a saved position and release the worker       |
+| `resume`       | see below         | Reopen that revision, optionally on a fresh worker     |
+| `discard`      | `edit`            | Retire the live workspace and release its worker       |
 | `sync`         | `read`            | Journal entries after an acknowledged position         |
 | `files`        | `read`            | The files in path order, a page at a time              |
 | `changes`      | `read`            | The paths that differ from the base                    |
@@ -470,6 +473,59 @@ gives HTTP 409 `batch_sequence` with `expected` and `received`. A refusal
 consumes no batch number. Use a service that supports batches before enabling
 autosave. Ordinary writes and patches keep their existing behavior.
 
+## Suspend, resume and discard
+
+On the standalone service, closing an editor suspends its workspace. Use the
+owner key with full repository read and edit access. The optional environment
+definition is a file in the workspace. Its bytes stay sealed like any other
+file. Keep secrets out of it.
+
+```ts
+const paused = await saves.close({ environment: 'dev/setup.json' });
+const active = await client.resume(ws.id, paused);
+const editor = await client.autosave(ws.id, { store });
+```
+
+`close()` stops accepting edits and drains this handle's in-flight saves and
+local drafts. The service appends one journal entry with the saved position,
+base, file revision and definition's path and content id. A later close uses the
+same path with its latest bytes. Pass `environment: null` to clear it. The
+suspend point takes no checkpoint name. While suspended, files remain readable
+and edits and base changes are refused.
+
+If you have no pending edits, call `client.suspend(id, { seq, entry })` with the
+position you observed. The service cannot drain another editor's private store.
+If a competing save wins, the lifecycle call fails with `stale_write`. Reconcile
+the edits before trying again. After a lost reply repeat the same call at the
+same position. After a restart, `client.get(id)` reports `lifecycle`, `seq` and
+`head`. Use `head` as `entry`.
+
+Resuming for file access allocates no compute. To run development processes, use
+`await client.resume(ws.id, active, { worker: true })` or request a worker on
+the first resume. This also requires full `execute` access. Retries reuse a live
+worker at that position. If the process died, the service restores files to a
+fresh worker and starts the setup again. After further edits suspend again to
+select a new revision. Process memory is never snapshotted.
+
+For a disposable workspace, use `await editor.discard()` instead of closing. It
+waits for outstanding requests and drops unsent local drafts only after the
+service acknowledges disposal. Without an editor, call
+`client.discard(id, { seq, entry })`. Discard requires the owner's full edit
+access. It removes the workspace from live listings and refuses further edits,
+live reads and resumes. Keep the id to list named checkpoints, deliver their
+files and inspect proposals. The journal retains the actor, time and history.
+Discard does not collect shared objects.
+
+A standalone host can pass `workers: new WorkspaceWorkers(allocate)` to
+`Workspaces`. Route lifecycle requests for a workspace to one supervisor. The
+host supplies an empty isolated filesystem and implements `write`, `start`,
+`alive` and retryable `release`. It must confine repository paths, isolate
+processes from service credentials, and reap workers and their files on
+supervisor loss or by `expiresAt`. The service verifies each file through key
+custody before calling `write`. Only after restoring the tree and checking
+access again does it pass the pinned definition to `start`. A failed startup or
+release can be retried at the same position.
+
 ## Update the base between edits or tests
 
 The workspace stays on its current base until its owner signs `update-base`.
@@ -841,17 +897,17 @@ A host with its own transport calls `callWorkspace`. Every call carries the
 received, as `requestDigest` does for an HTTP request. It must cover the call,
 the workspace and the whole input. A call with no digest is refused, because its
 proof would pass for another workspace or other content at the same paths. For
-`patch`, `propose` and `update-base` with a read proof, pass `readDigest` as
-well. It binds the read proof inside the input to the same request with an empty
-body.
+`patch`, `propose`, `suspend`, `resume` and `update-base` with a read proof,
+pass `readDigest` as well. It binds the read proof inside the input to the same
+request with an empty body.
 
 A host that limits storage passes `storing`, which runs when a `create`,
 `write`, `patch`, `share`, `update-base`, `checkpoint`, `propose`, `approve`,
-`record-check` or `land` is about to store something new. A write retried with
-the same id gets its original answer without another storage check.
+`suspend`, `resume`, `discard`, `record-check` or `land` is about to store
+something new. A write retried with the same id gets its original answer without
+another storage check.
 
-Discarding a workspace (THA-156) remains future work. `@thaddeus.run/mcp` serves
-a subset of the calls as MCP tools, and
+`@thaddeus.run/mcp` serves a subset of the calls as MCP tools, and
 [the agent guide](../../docs/agent-guide.md) says how an agent uses them. The
 [design](../../docs/superpowers/specs/2026-12-10-tha-152-remote-workspace-api-design.md)
 has the full contract and its limits, and the
