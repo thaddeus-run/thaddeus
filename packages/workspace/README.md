@@ -672,23 +672,32 @@ reviews must name the new candidate. A check worker can use
 `folder pull --revision` with full read access to verify the exact tree. The
 service never runs commands supplied by the proposal.
 
+Analysis skips unrelated files outside the key's read scope. It needs the root
+`.gitattributes` when present to classify generated and excluded files, and
+access to the source files involved in the merge. Missing access returns
+`analysis_unavailable`. Retry with the required grants on the same key.
+
 Call `coordinate` again with the original sources after a check, review,
-disconnect or restart. A moved head requires a fresh candidate. A ready
-candidate lands through the same policy, veto, evidence and head checks as
-`land`. A committed batch returns one signed head in every source queue. After a
-lost reply, retrying any source returns that landing. A batch that mixes landed
-and outstanding work returns `conflict`.
+disconnect or restart. If another worker is building the candidate, `preparing`
+means retry the same request. A worker can take over an abandoned preparation
+after 30 seconds. A moved head requires a fresh candidate. A ready candidate
+lands through the same policy, veto, evidence and head checks as `land`. A
+committed batch returns one signed head in every source queue. After a lost
+reply, retrying any source returns that landing. A batch that mixes landed and
+outstanding work returns `conflict`.
 
 `escalated` names the reason to stop. A failed check needs a new signed run. For
 a sensitive path, complete human review and checks on the original proposal. The
 coordinator only lands it while its base is current and spends no automation
-slot on it. A veto remains in force until withdrawn. The coordinator spends the
-rule's `maxAttempts` per head, including unsuccessful resolutions. Each source
-allows four distinct resolution jobs across head changes. Repeating the same
-batch on the same head with the same key reuses its job. A call tries at most
-four rounds and accepts at most 200 changed paths. Resolution compares trees of
-at most 20,000 files each and opens at most 8 MiB of plaintext per job,
-including analysis. Exhaustion returns `attempt_limit` or `compute_limit`.
+slot on it. A veto ends when withdrawn, when its recording credential is revoked
+or when the principal loses the required grant. Credential expiration alone
+leaves it in force. The coordinator spends the rule's `maxAttempts` per head,
+including unsuccessful resolutions. Each source allows four distinct resolution
+jobs across head changes. Repeating the same batch on the same head with the
+same key reuses its job. A call tries at most four rounds and accepts at most
+200 changed paths. Resolution compares trees of at most 20,000 files each and
+opens at most 8 MiB of plaintext per job, including analysis. Exhaustion returns
+`attempt_limit` or `compute_limit`.
 
 ## Errors and retries
 

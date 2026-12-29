@@ -414,6 +414,10 @@ interface Served {
   readonly subject: string;
 }
 
+// Workers sharing a local store wait for the same preparation. A different
+// process sees the durable claim and can retry after the worker stops.
+const preparations = new WeakMap<object, Map<string, Promise<void>>>();
+
 // The name a workspace's state and lock are kept under in one process. It
 // holds the cutover, so nothing cached for a repository outlives a rollback.
 const stateKey = (at: Served, id: string): string =>
@@ -704,6 +708,7 @@ export class Workspaces {
   readonly #states = new Map<string, State>();
   readonly #bases = new Map<string, Promise<BaseTree>>();
   readonly #locks = new Map<string, Promise<void>>();
+  readonly #preparations: Map<string, Promise<void>>;
   readonly #analyzerSource: WorkspacesOptions['analyzer'];
   readonly #integrationWrites: boolean;
   #analyzer: Promise<Analyzer> | undefined;
@@ -725,6 +730,9 @@ export class Workspaces {
     this.#authority = options.authority;
     this.#custody = options.custody;
     this.#backend = options.backend;
+    const domain = options.backend.coordinationDomain ?? options.backend;
+    this.#preparations = preparations.get(domain) ?? new Map();
+    preparations.set(domain, this.#preparations);
     this.#served = options.served;
     this.#hold = options.whileServed;
     this.#cache = options.contentCache;
@@ -3903,7 +3911,7 @@ export class Workspaces {
       if (read === undefined) return null;
       if (!read.allows(path))
         throw new WorkspaceError(
-          'conflict',
+          'incomplete_graph',
           'analysis needs broader read access'
         );
       try {
@@ -3958,6 +3966,9 @@ export class Workspaces {
               partition: tenant,
               limits: this.#graphLimits,
               load: bounded ? budgetedLoad : load,
+              ...(bounded && read !== undefined && !read.whole
+                ? { readable: (path: string) => read.allows(path) }
+                : {}),
             },
       open: async (path, hash) => {
         const bytes = await load(path, hash, remaining);
@@ -4662,26 +4673,31 @@ export class Workspaces {
             at,
             'resolve/' + head.id + '/' + at.subject + '/' + batch
           );
-          const result = await this.#locked(key, () =>
-            prepareOnce(
-              this.#backend,
-              read,
-              head,
-              proposals,
-              automation.maxAttempts,
-              mode,
-              (id) =>
-                this.#prepareResolution({
-                  at,
-                  read,
-                  edit,
-                  head,
-                  id,
-                  checkpoints: sources.map((s) => s.checkpoint),
-                }),
-              storing
-            )
+          const result = await this.#locked(
+            key,
+            () =>
+              prepareOnce(
+                this.#backend,
+                read,
+                head,
+                proposals,
+                automation.maxAttempts,
+                mode,
+                (id) =>
+                  this.#prepareResolution({
+                    at,
+                    read,
+                    edit,
+                    head,
+                    id,
+                    checkpoints: sources.map((s) => s.checkpoint),
+                  }),
+                storing,
+                this.#now
+              ),
+            this.#preparations
           );
+          if (result.kind === 'preparing') return result;
           if (result.kind === 'prepared') {
             await confirm();
             const prepared = await this.propose(
@@ -4763,6 +4779,11 @@ export class Workspaces {
           throw new WorkspaceError('invalid_record', 'missing signed landing');
         return landed(record);
       } catch (error) {
+        if (
+          error instanceof WorkspaceError &&
+          error.code === 'incomplete_graph'
+        )
+          return { kind: 'escalated', reason: 'analysis_unavailable' };
         if (error instanceof WorkspaceError && error.code === 'too_large')
           return { kind: 'escalated', reason: 'compute_limit' };
         if (error instanceof WorkspaceError && error.code === 'conflict')
@@ -6648,16 +6669,20 @@ export class Workspaces {
   // Runs `work` after every earlier call that holds the same workspace in
   // this process, so one process appends a workspace's entries one at a
   // time. Other processes are ordered by the journal's atomic create.
-  #locked<T>(key: string, work: () => Promise<T>): Promise<T> {
-    const previous = this.#locks.get(key) ?? Promise.resolve();
+  #locked<T>(
+    key: string,
+    work: () => Promise<T>,
+    locks = this.#locks
+  ): Promise<T> {
+    const previous = locks.get(key) ?? Promise.resolve();
     const result = previous.then(work, work);
     const settled = result.then(
       () => undefined,
       () => undefined
     );
-    this.#locks.set(key, settled);
+    locks.set(key, settled);
     void settled.then(() => {
-      if (this.#locks.get(key) === settled) this.#locks.delete(key);
+      if (locks.get(key) === settled) locks.delete(key);
     });
     return result;
   }

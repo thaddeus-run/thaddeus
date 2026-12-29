@@ -477,6 +477,7 @@ export interface IntegrationCandidate {
 }
 
 export type CoordinationResult =
+  | { readonly kind: 'preparing' }
   | {
       readonly kind: 'landed';
       readonly version: number;
@@ -494,6 +495,7 @@ export type CoordinationResult =
       readonly kind: 'escalated';
       readonly reason:
         | 'failed_check'
+        | 'analysis_unavailable'
         | 'conflict'
         | 'compute_limit'
         | NonNullable<LandingStatus['escalation']>;

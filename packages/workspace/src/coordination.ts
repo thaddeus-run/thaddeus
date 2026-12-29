@@ -7,6 +7,7 @@ import type {
 import { trustedPrefix } from '@thaddeus.run/migrate';
 import {
   type Backend,
+  type ConditionalBackend,
   decodeRecord,
   encodeRecord,
   hasConditionalWrites,
@@ -65,7 +66,7 @@ export async function resolvedHead(
       trustedPrefix(tenant, repo) + 'resolution/' + id
     );
     if (bytes === undefined) continue;
-    const result = decodeRecord(bytes) as Resolution;
+    const result = decodeRecord(bytes) as Preparation;
     if (result.kind !== 'prepared') continue;
     const record = await authority.headAt(
       tenant,
@@ -96,7 +97,7 @@ interface Budget {
 // Every writer finishes indexing the last reservation before replacing it,
 // so a crash cannot charge a partial batch or lose a source's retry history.
 async function claimAttempt(
-  backend: Backend,
+  backend: Backend & ConditionalBackend,
   head: ServiceHeadRecord,
   id: string,
   limit: number,
@@ -104,8 +105,6 @@ async function claimAttempt(
   sources: readonly ProposalRecord[],
   mode: Mode
 ): Promise<'prepare' | 'direct' | 'attempt_limit'> {
-  if (!hasConditionalWrites(backend))
-    throw new TypeError('coordination needs a backend with conditional writes');
   const prefix = trustedPrefix(head.tenant, head.repo) + 'resolution/';
   const key =
     prefix + 'budget/' + digest('thaddeus.workspace.view.v1', head.view);
@@ -174,6 +173,12 @@ async function claimAttempt(
   );
 }
 
+// An abandoned build can be reclaimed after 30 seconds. Only the worker
+// holding the current store version can publish a result for the job.
+const PREPARATION_MS = 30_000;
+
+type Preparation = Resolution | { kind: 'preparing'; until: number };
+
 // Prepare a given batch at most once in the durable log. A different head
 // or key gets its own workspace and can never inherit a check from this one.
 export async function prepareOnce(
@@ -184,14 +189,19 @@ export async function prepareOnce(
   limit: number,
   mode: Mode,
   build: (id: string) => Promise<Resolution>,
-  storing: () => Promise<void>
-): Promise<Resolution | { kind: 'attempt_limit' | 'direct' }> {
+  storing: () => Promise<void>,
+  now: () => number
+): Promise<
+  Resolution | { kind: 'attempt_limit' | 'direct' } | { kind: 'preparing' }
+> {
   const id = digest(
     'thaddeus.workspace.resolution.v1',
     JSON.stringify([auth.subject, head.id, sources.map((s) => s.id)])
   );
   const prefix = trustedPrefix(auth.tenant, auth.repo) + 'resolution/';
   const key = prefix + id;
+  if (!hasConditionalWrites(backend))
+    throw new TypeError('coordination needs a backend with conditional writes');
   const claim = await claimAttempt(
     backend,
     head,
@@ -202,15 +212,35 @@ export async function prepareOnce(
     mode
   );
   if (claim !== 'prepare') return { kind: claim };
-  const existing = await backend.get(key);
-  if (existing !== undefined) return decodeRecord(existing) as Resolution;
-  if (mode === 'resume') return { kind: 'attempt_limit' };
-  await storing();
-  const result = await build(id);
-  if ((await backend.putIfAbsent?.(key, encodeRecord(result))) === true)
-    return result;
-  const won = await backend.get(key);
-  if (won === undefined)
-    throw new WorkspaceError('invalid_record', 'missing resolution');
-  return decodeRecord(won) as Resolution;
+  for (let tries = 0; tries < APPEND_TRIES; tries++) {
+    const current = await backend.getVersioned(key);
+    if (current !== undefined) {
+      const known = decodeRecord(current.bytes) as Preparation;
+      if (known.kind !== 'preparing') return known;
+      if (known.until > now()) return { kind: 'preparing' };
+    }
+    if (mode === 'resume') return { kind: 'attempt_limit' };
+    await storing();
+    const owner = await backend.putIf(
+      key,
+      encodeRecord({ kind: 'preparing', until: now() + PREPARATION_MS }),
+      current === undefined ? { absent: true } : { version: current.version }
+    );
+    if (owner.status === 'conflict') continue;
+    const held = { version: owner.version };
+    let result: Resolution;
+    try {
+      result = await build(id);
+    } catch (error) {
+      await backend.putIf(
+        key,
+        encodeRecord({ kind: 'preparing', until: 0 }),
+        held
+      );
+      throw error;
+    }
+    const published = await backend.putIf(key, encodeRecord(result), held);
+    if (published.status === 'written') return result;
+  }
+  return { kind: 'preparing' };
 }

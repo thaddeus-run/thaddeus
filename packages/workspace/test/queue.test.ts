@@ -794,7 +794,7 @@ test('THA-155 a human can approve a ready original with no automatic attempts le
   });
 });
 
-test('THA-155 a recovered proposal needs storage permission only until its first append', async () => {
+test('THA-155 takeover waits for an expired preparation and checks storage permission on append', async () => {
   const s = await service();
   const writer = Identity.create();
   const agent = Identity.create();
@@ -822,7 +822,25 @@ test('THA-155 a recovered proposal needs storage permission only until its first
   );
   const connect = async (host: Service) =>
     (await client(host, writer, ['src/**'], agent, true)).sdk;
-  await refused((await connect(interrupted)).coordinate([job]), 'internal');
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const slow = await s.reopen(
+    interceptBackend(s.backend, {
+      async putIfAbsent(key, _value, next) {
+        if (key.includes('/checkpoint/')) {
+          started.resolve();
+          await release.promise;
+        }
+        return next();
+      },
+    })
+  );
+  const original = (await connect(slow)).coordinate([job]);
+  await started.promise;
+  const replacement = await connect(interrupted);
+  expect(await replacement.coordinate([job])).toEqual({ kind: 'preparing' });
+  s.clock.advance(30_001);
+  await refused(replacement.coordinate([job]), 'internal');
   const host = {
     ...(await s.reopen()),
     storing: () => {
@@ -833,5 +851,49 @@ test('THA-155 a recovered proposal needs storage permission only until its first
   await refused(limited.coordinate([job]), 'scope_denied');
   const pending = await (await connect(s)).coordinate([job]);
   expect(pending.kind).toBe('pending');
+  release.resolve();
+  expect(await original).toEqual(pending);
   expect(await limited.coordinate([job])).toEqual(pending);
+});
+
+test('THA-155 scoped batches ignore unrelated private sources and require access to analysis rules', async () => {
+  const s = await service({ analyzer: () => new TypeScriptAnalyzer() });
+  const writer = Identity.create();
+  const agent = Identity.create();
+  const { owner } = await migrated(
+    s,
+    [{ who: writer, kind: 'human', grants }],
+    [{ 'private/secret.ts': 'export const secret=42;' }]
+  );
+  await changeRules(s, owner, [
+    {
+      repo: 'web',
+      view: 'main',
+      checks: [],
+      approvals: 0,
+      automation: { paths: ['**'], maxAttempts: 1 },
+    },
+  ]);
+  const author = (await client(s, writer)).sdk;
+  const bot = (await client(s, writer, ['src/**'], agent, true)).sdk;
+  const file = (name: string) =>
+    offer(author, agent, 'src/' + name + '.ts', 'export const ' + name + '=1;');
+  const first = [await file('a'), await file('b')];
+  expect((await bot.coordinate(first)).kind).toBe('landed');
+  const rules = await offer(
+    author,
+    agent,
+    '.gitattributes',
+    'src/*.ts linguist-generated\n'
+  );
+  await author.land(rules.workspace, 1);
+  const next = [await file('c'), await file('d')];
+  expect(await bot.coordinate(next)).toMatchObject({
+    kind: 'escalated',
+    reason: 'analysis_unavailable',
+  });
+  const allowed = (
+    await client(s, writer, ['src/**', '.gitattributes'], agent, true)
+  ).sdk;
+  expect((await allowed.coordinate(next)).kind).toBe('landed');
 });

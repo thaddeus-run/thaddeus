@@ -3,6 +3,7 @@ import {
   locatorKey,
   ModelLimitError,
   type ModelOptions,
+  RULES_PATH,
   SemanticModel,
 } from '@thaddeus.run/graph';
 import {
@@ -27,6 +28,10 @@ import {
 import { revision } from './transaction';
 
 type Tree = ReadonlyMap<string, string>;
+
+interface AnalysisOptions extends ModelOptions {
+  readonly readable?: (path: string) => boolean;
+}
 
 export interface IntegrationFile {
   readonly id: string;
@@ -173,7 +178,7 @@ function* analysisTrees(
 // Compare resolved imports on each side as well as the original. A
 // renamed export or deleted module may have already lost its incoming edges.
 async function interactions(
-  options: ModelOptions,
+  options: AnalysisOptions,
   trees: readonly Tree[],
   local: Set<string>,
   remote: Set<string>,
@@ -185,9 +190,19 @@ async function interactions(
   const affected = new Set<string>();
   let base: SemanticModel | undefined;
   for (const files of analysisTrees(trees, sources)) {
+    // Unrelated private files need no plaintext. Rules and the changed
+    // endpoints still have to be readable to classify edits safely.
+    const { readable } = options;
+    const visible =
+      readable === undefined
+        ? files
+        : [...files].filter(
+            ([path]) =>
+              path === RULES_PATH || changed.has(path) || readable(path)
+          );
     const model = await SemanticModel.open(options, {
       head: revision(files),
-      files,
+      files: visible,
     });
     for (const path of changed) {
       const file = model.structure.files.get(path);
@@ -291,7 +306,7 @@ export async function integrate(input: {
   base: Tree;
   ours: Tree;
   theirs: Tree;
-  model: ModelOptions | null;
+  model: AnalysisOptions | null;
   // Paths changed by different proposals in a batch can interact even
   // when the shared head hasn't moved.
   sources?: ReadonlyMap<string, number>;
