@@ -574,7 +574,7 @@ thaddeus policy clear [--json]
   code. With --json it never asks which agent to use, sends the agent's own
   output to stderr, and prints the file paths and the agent's exit code.`,
 
-  serve: `thaddeus serve [--port N] [--data DIR | --s3 s3://<bucket>/<prefix> [--s3-endpoint URL] [--s3-region R] [--s3-path-style]] [--attestation-aws-kms-key-arn <exact-key-arn>] [--attestation-rate-limit <0..20>] [--host] [--min-merges N] [--trust-host <did> ...] [--max-request-body-bytes N] [--replay-nonce-capacity N] [--request-skew-ms N] [--repo-cache-bytes N] [--json]
+  serve: `thaddeus serve [--port N] [--data DIR | --s3 s3://<bucket>/<prefix> [--s3-endpoint URL] [--s3-region R] [--s3-path-style]] [--attestation-aws-kms-key-arn <exact-key-arn>] [--attestation-rate-limit <0..20>] [--host] [--sign-served-heads] [--min-merges N] [--trust-host <did> ...] [--max-request-body-bytes N] [--replay-nonce-capacity N] [--request-skew-ms N] [--repo-cache-bytes N] [--json]
 
   Run a durable Thaddeus server over a FileBackend at --data (default
   ./thaddeus-data) on --port (default 4000). --s3 keeps the store in an
@@ -593,6 +593,8 @@ thaddeus policy clear [--json]
   is mutually exclusive and development-only because it loads the operator's
   local private signing seed. --attestation-rate-limit sets the subject-wide
   rolling-hour issuance cap (default/max 20; 0 disables issuance).
+  --sign-served-heads uses the configured KMS or development signer to record
+  each distinct head on first read. See @thaddeus.run/log for verification.
   --min-merges gates land on unique trusted merge events per op author.
   --trust-host is repeatable and forms an exact foreign-host DID allowlist;
   the active attester DID is trusted automatically and trust is not transitive.

@@ -21,3 +21,16 @@ export type {
   HeadVerification,
 } from './head';
 export { HeadStore, HeadVerificationError } from './headstore';
+export {
+  canonicalServedHead,
+  isServedHead,
+  signServedHead,
+  verifyServedHead,
+  verifyServedHeadLog,
+} from './served-head';
+export type {
+  ServedHead,
+  ServedHeadScope,
+  ServedHeadSigner,
+  ServedHeadVerification,
+} from './served-head';

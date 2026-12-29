@@ -15,6 +15,7 @@ import {
   type HeadVerification,
   MissingReachableOperationError,
   type Op,
+  type ServedHeadSigner,
   verifyHeadChain,
   verifyHeadSnapshot,
 } from '@thaddeus.run/log';
@@ -102,6 +103,7 @@ import {
   PaginationError,
   paginationErrorBody,
   parsePagination,
+  type PreparePage,
 } from './pagination';
 import {
   QUOTA_OF_CODE,
@@ -115,6 +117,13 @@ import {
   repoPolicyGates,
   type RepoPolicyRecord,
 } from './repo-policy';
+import {
+  type Receipt,
+  receiptBackend,
+  ServedHeads,
+  ServedHeadUnavailable,
+  signingSignal,
+} from './served-heads';
 import {
   replayNonceKey,
   REQUEST_SKEW_MS,
@@ -261,6 +270,8 @@ export interface ServerConfig extends LimitConfig {
   // Preferred production attester. Managed implementations keep private key
   // bytes outside this process, though authorization to sign remains sensitive.
   attester?: AttestationSigner;
+  // Opt in to durable service receipts on view, list and pull reads.
+  servedHeadSigner?: ServedHeadSigner;
   /** @deprecated Development-only local signer; use attester in production. */
   host?: Identity;
   // Per-subject rolling-hour security ceiling. Operators may tighten but never
@@ -649,6 +660,16 @@ export function createServer(config: ServerConfig): Server {
   const platform = new Platform();
   const policy = config.policy ?? blockOnConflict;
   const now = config.now ?? ((): string => new Date().toISOString());
+  const servedHeads =
+    config.servedHeadSigner === undefined
+      ? undefined
+      : new ServedHeads(config.servedHeadSigner, now);
+  if (
+    servedHeads !== undefined &&
+    typeof rawBackend.putIfAbsent !== 'function'
+  ) {
+    throw new TypeError('served heads require atomic create');
+  }
   const trustedReputationHosts = new Set<string>();
   for (const did of config.trustedReputationHosts ?? []) {
     try {
@@ -1456,6 +1477,7 @@ export function createServer(config: ServerConfig): Server {
     readonly repo?: string;
     readonly revisionNow: () => number;
     readonly createSource: () => Promise<import('./pagination').PageSource<T>>;
+    readonly prepare?: PreparePage<T>;
     readonly render: (
       items: readonly T[],
       nextCursor: string | null
@@ -1478,6 +1500,7 @@ export function createServer(config: ServerConfig): Server {
         revisionNow: input.revisionNow,
         createSource: input.createSource,
         render: input.render,
+        prepare: input.prepare,
         maxBytes: input.maxBytes,
         itemBytes: input.itemBytes,
         isWithinLimit: input.isWithinLimit,
@@ -2268,6 +2291,21 @@ export function createServer(config: ServerConfig): Server {
           } finally {
             await scan.close();
           }
+          // Include receipts in the same journal even if signing has since
+          // been turned off. A later repository with this name starts fresh.
+          const receipts = receiptBackend(config.backend, name);
+          const history = await receipts.openScan('');
+          try {
+            for (let scanned = 0; ; scanned += 256) {
+              if (scanned >= 1_000_000)
+                throw new QuotaError('quota_batch_too_large');
+              const page = await history.read(256);
+              for (const key of page.keys) await receipts.delete(key);
+              if (page.done) break;
+            }
+          } finally {
+            await history.close();
+          }
           evictRepo(name);
           revealSchedule.delete(name);
           registries.delete(name);
@@ -2286,6 +2324,15 @@ export function createServer(config: ServerConfig): Server {
     });
   }
 
+  // The head and its observation must belong to one revision, even if a
+  // managed signer takes time to answer. Unsigned hosts keep concurrent reads.
+  function readHeads(
+    name: string,
+    read: () => Promise<Response>
+  ): Promise<Response> {
+    return servedHeads === undefined ? read() : withRepoLock(name, read);
+  }
+
   /**
    * Returns one signed-history page for a shared view; unsigned legacy views
    * fail closed until their owner bootstraps authority.
@@ -2293,7 +2340,8 @@ export function createServer(config: ServerConfig): Server {
   async function getView(
     name: string,
     view: string,
-    url: URL
+    url: URL,
+    signal: AbortSignal
   ): Promise<Response> {
     const repo = await getRepo(name);
     if (repo === undefined) {
@@ -2308,8 +2356,21 @@ export function createServer(config: ServerConfig): Server {
           })
         : json(404, { error: `no view ${view}` });
     }
+    let receipt: Receipt | undefined;
     return paged({
       url,
+      prepare:
+        servedHeads === undefined
+          ? undefined
+          : async (_, pending) => {
+              receipt = await servedHeads.prepare(
+                receiptBackend(config.backend, name),
+                repo.headRecords,
+                head,
+                signingSignal(signal, pending)
+              );
+              return receipt.commit;
+            },
       binding: `view:${name}\n${view}`,
       repo: name,
       revisionNow: repoRevisionNow(name),
@@ -2325,20 +2386,37 @@ export function createServer(config: ServerConfig): Server {
         view,
         head: encodeHeadRecord(head),
         chain: items,
+        ...(receipt === undefined
+          ? {}
+          : {
+              servedHead: receipt.current,
+              servedHeads: items.flatMap(
+                (record) => receipt?.at(record.version) ?? []
+              ),
+            }),
         nextCursor,
       }),
     });
   }
 
   /** Returns one bounded page of a repository's public signed view heads. */
-  async function listViews(name: string, url: URL): Promise<Response> {
+  async function listViews(
+    name: string,
+    url: URL,
+    signal: AbortSignal
+  ): Promise<Response> {
     const repo = await getRepo(name);
     if (repo === undefined) {
       return json(404, { error: `no repo ${name}` });
     }
+    const receipts = new Map<string, Receipt>();
     return paged({
       url,
       binding: `views:${name}`,
+      itemBytes:
+        servedHeads === undefined
+          ? undefined
+          : ({ wire }) => servedHeads.listItemBytes(wire),
       repo: name,
       revisionNow: repoRevisionNow(name),
       createSource: async () =>
@@ -2347,15 +2425,43 @@ export function createServer(config: ServerConfig): Server {
             for (const view of repo.headRecords.iterateViews()) {
               const head = repo.headRecords.current(view);
               if (head !== undefined) {
-                yield { view, head: encodeHeadRecord(head) };
+                yield { view, head, wire: encodeHeadRecord(head) };
               }
             }
           })()
         ),
+      prepare:
+        servedHeads === undefined
+          ? undefined
+          : async (items, pending) => {
+              const signing = signingSignal(signal, pending);
+              for (const { view, head } of items) {
+                receipts.set(
+                  view,
+                  await servedHeads.prepare(
+                    receiptBackend(config.backend, name),
+                    repo.headRecords,
+                    head,
+                    signing
+                  )
+                );
+              }
+              return async (selected) => {
+                for (const { view } of selected)
+                  await receipts.get(view)?.commit();
+              };
+            },
       render: (items, nextCursor) => ({
         views: Object.fromEntries(
-          items.map((item) => [item.view, item.head] as const)
+          items.map((item) => [item.view, item.wire] as const)
         ),
+        ...(servedHeads === undefined
+          ? {}
+          : {
+              servedHeads: Object.fromEntries(
+                items.map(({ view }) => [view, receipts.get(view)?.current])
+              ),
+            }),
         nextCursor,
       }),
     });
@@ -2812,7 +2918,12 @@ export function createServer(config: ServerConfig): Server {
    * Returns one lazy page of a view's reachable chain and bundle records while
    * retaining the captured signed head for complete client verification.
    */
-  async function pull(name: string, view: string, url: URL): Promise<Response> {
+  async function pull(
+    name: string,
+    view: string,
+    url: URL,
+    signal: AbortSignal
+  ): Promise<Response> {
     const repo = await getRepo(name);
     if (repo === undefined) {
       return json(404, { error: `no repo ${name}` });
@@ -2833,6 +2944,7 @@ export function createServer(config: ServerConfig): Server {
         new PaginationError('pagination_snapshot_changed')
       );
     }
+    let receipt: Receipt | undefined;
     const capturedRepo = repo;
     const capturedHead = head;
 
@@ -2914,6 +3026,18 @@ export function createServer(config: ServerConfig): Server {
     try {
       return await paged({
         url,
+        prepare:
+          servedHeads === undefined
+            ? undefined
+            : async (_, pending) => {
+                receipt = await servedHeads.prepare(
+                  receiptBackend(config.backend, name),
+                  repo.headRecords,
+                  head,
+                  signingSignal(signal, pending)
+                );
+                return receipt.commit;
+              },
         binding: `pull:${name}\n${view}`,
         repo: name,
         revisionNow,
@@ -2930,6 +3054,7 @@ export function createServer(config: ServerConfig): Server {
           return {
             view,
             head: encodeHeadRecord(head),
+            ...(receipt === undefined ? {} : { servedHead: receipt.current }),
             chain: values('chain').map(
               (wire) => JSON.parse(wire) as HeadRecordWire
             ),
@@ -4387,7 +4512,9 @@ export function createServer(config: ServerConfig): Server {
           if (repoName === undefined) {
             return malformedPath();
           }
-          return listViews(repoName, url);
+          return readHeads(repoName, () =>
+            listViews(repoName, url, req.signal)
+          );
         }
         if (viewsMatch !== null && req.method === 'POST') {
           const repoName = safeDecode(viewsMatch[1], limits.maxFieldBytes);
@@ -4405,7 +4532,9 @@ export function createServer(config: ServerConfig): Server {
           if (repoName === undefined || viewName === undefined) {
             return malformedPath();
           }
-          return getView(repoName, viewName, url);
+          return readHeads(repoName, () =>
+            getView(repoName, viewName, url, req.signal)
+          );
         }
         const pullMatch = path.match(/^\/repos\/(.+)\/pull$/);
         if (pullMatch !== null && req.method === 'GET') {
@@ -4419,7 +4548,9 @@ export function createServer(config: ServerConfig): Server {
               new PaginationError('invalid_pagination')
             );
           }
-          return pull(repoName, views[0] ?? 'main', url);
+          return readHeads(repoName, () =>
+            pull(repoName, views[0] ?? 'main', url, req.signal)
+          );
         }
         const bootstrapHeadMatch = path.match(
           /^\/repos\/(.+)\/heads\/bootstrap$/
@@ -4557,6 +4688,9 @@ export function createServer(config: ServerConfig): Server {
     try {
       return await server.fetch(req);
     } catch (error) {
+      if (error instanceof ServedHeadUnavailable) {
+        return json(503, { error: 'served head unavailable' });
+      }
       if (!(error instanceof QuotaError)) throw error;
       quotas.outcomes[error.code]++;
       const status =
