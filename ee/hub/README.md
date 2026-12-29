@@ -362,10 +362,25 @@ CI= moon run hub:dev
 ```
 
 Keep the same key with Hub and its loopback runner across restarts. Neither
-agents nor their commands need it. The runner accepts two jobs at once. If both
-slots are busy, dispatch leaves the check queued. The profile pins the launcher,
-bootstrap, Bun executable and mounted libraries. A different profile cannot run
-a queued check. Deployed stages do not bind the runner.
+agents nor their commands need it. Before upgrading a local store that predates
+the queue limit, finish or cancel its outstanding runs. The new index counts
+runs admitted after the upgrade. The profile pins the launcher, bootstrap, Bun
+executable and mounted libraries. A different profile cannot run a queued check.
+Deployed stages do not bind the runner.
+
+Set capacity on the Linux runner independently of the number of workspaces.
+`HUB_CHECK_WORKERS` defaults to two slots. Each reserves one CPU and 384 MiB.
+`HUB_CHECK_PER_TENANT` defaults to one slot and `HUB_CHECK_MEMORY_MIB` to 384
+MiB per tenant. Both limits apply across repositories. To allow two concurrent
+jobs from one tenant, set them to 2 and 768 respectively.
+
+Each tenant can have eight outstanding runs, including active and lost runs. A
+new queue or retry at the bound returns HTTP 429 with `queue_full` and
+`Retry-After`. Finish or cancel a run to make room. Repeating an accepted queue
+request returns the same run. Dispatch rotates between eligible tenants and
+serves each one's waiting jobs in order. Up to 32 dispatches can wait for slots
+without sending source to the runner. If the waiting list is full, dispatch
+returns the original state. Try dispatch again later.
 
 The workspace owner calls `checkpointCheck` with its `WorkspaceClient` options.
 Its session needs whole-repository `read`, `edit` and `execute`. Each call signs
@@ -399,6 +414,18 @@ during execution. To cancel or retry, send `action: 'cancel'` or
 `action: 'retry'` and the current `attempt`. Retry queues the same job. Dispatch
 again to run it. After a disconnect, check status first. A lost lease allows
 another dispatch, with a new attempt and execution ID.
+
+`queueMs` measures time from admission to the first running update, including
+the wait for dispatch and preparation. On automatic reclamation it starts at
+loss or lease expiry. `losses` counts lost attempts across redeliveries.
+`serveChecks(...).stats()` and `RunnerPool.stats()` report current and peak slot
+and wait counts, refusals and reserved slot time in `workerMs` since startup.
+This includes staging and teardown. The standalone runner prints these aggregate
+counters as JSON every ten seconds.
+
+For local persistent development sessions, use a pool with at least two slots to
+share it with builds and tests. The pool keeps one slot for finite jobs. A
+single-slot pool running a session refuses dispatch until that session ends.
 
 Open **Workspaces**, select the workspace and choose **Build** or **Test**
 beside the checkpoint. Full repository and workspace access is required. Select

@@ -35,6 +35,7 @@ import {
   type RunRecord,
   type RunState,
 } from '../src/trusted/run-state';
+import { enqueue } from './admission';
 import { Capture, type receiveArtifacts, validateArtifacts } from './output';
 import { type CheckpointSource, type Execution, workerInputs } from './start';
 import type { WorkerEnvironment } from './workload';
@@ -266,7 +267,7 @@ export class RunQueue {
       leaseUntil: null,
       definition: await custody.seal(this.#edit, key, encodeRecord(definition)),
     };
-    const result = await backend.putIf(key, encodeRecord(record), {
+    const result = await enqueue(backend, tenant, key, record, {
       absent: true,
     });
     if (result.status === 'written') return state;
@@ -309,6 +310,14 @@ export class RunQueue {
     )
       throw new WorkspaceError('invalid_record', 'Run definition changed');
     return def;
+  }
+
+  get tenant() {
+    return this.#read.tenant;
+  }
+
+  attemptKey(state: RunState) {
+    return runKey(this.#read, this.#workspace, state.id) + '/' + state.attempt;
   }
 
   async status(id: string): Promise<RunState> {
@@ -361,7 +370,12 @@ export class RunQueue {
         encodeRecord({ state: prior, output: record.output }),
         { absent: true }
       );
-    const { evidence: _evidence, exitCode: _exit, ...target } = prior;
+    const {
+      evidence: _evidence,
+      exitCode: _exit,
+      queueMs: _delay,
+      ...target
+    } = prior;
     // Reserve the next attempt now so a late cancel cannot stop this retry.
     const state: RunState = {
       ...target,
@@ -369,9 +383,11 @@ export class RunQueue {
       execution: null,
       status: 'queued',
     };
-    const result = await this.#service.backend.putIf(
+    const result = await enqueue(
+      this.#service.backend,
+      this.#read.tenant,
       key,
-      encodeRecord({ state, definition, leaseUntil: null }),
+      { state, definition, leaseUntil: null },
       { version }
     );
     if (result.status === 'conflict')
@@ -473,9 +489,20 @@ export class RunQueue {
 
   // A single CAS wins the attempt. Every later write must extend exactly
   // its preceding version, including across cancellation and reclamation.
-  async claim(id: string, environment: WorkerEnvironment, leaseMs: number) {
+  async claim(
+    id: string,
+    environment: WorkerEnvironment,
+    leaseMs: number,
+    expectedState?: RunState
+  ) {
     const { key, record, version } = await this.#load(id);
     const { state } = record;
+    if (
+      expectedState !== undefined &&
+      (expectedState.attempt !== state.attempt ||
+        expectedState.status !== state.status)
+    )
+      return null;
     if (state.status !== 'queued' && state.status !== 'lost') return null;
     const definition = await this.#open(key, record);
     if (
@@ -499,7 +526,12 @@ export class RunQueue {
     const expiresAt = renewable ? Date.now() + 2_147_483_647 : originalEnd;
     const grant = environment.grant({ ...definition, expiresAt });
     const startedAt = Date.now();
-    const { evidence: _evidence, exitCode: _exit, ...target } = state;
+    const {
+      evidence: _evidence,
+      exitCode: _exit,
+      queueMs: _delay,
+      ...target
+    } = state;
     const attempt = {
       ...target,
       attempt:
@@ -520,6 +552,7 @@ export class RunQueue {
         attempt,
         files
       );
+    let runningAt: number | undefined;
     let expected = version;
     let until = expiresAt;
     const update = async (
@@ -536,7 +569,17 @@ export class RunQueue {
             ? staged
             : await stage();
       const active = status === 'starting' || status === 'running';
-      const current: RunState = { ...attempt, status };
+      if (status === 'running') runningAt ??= Date.now();
+      const current: RunState = {
+        ...attempt,
+        status,
+        ...(status === 'lost' ? { losses: (state.losses ?? 0) + 1 } : {}),
+        ...(runningAt === undefined
+          ? {}
+          : {
+              queueMs: Math.max(0, runningAt - (record.queuedAt ?? startedAt)),
+            }),
+      };
       const nextState =
         active || status === 'lost' || status === 'finished'
           ? current
@@ -558,6 +601,7 @@ export class RunQueue {
       if (now >= until || (output !== undefined && output.expiresAt <= now))
         return false;
       const next: RunRecord = {
+        queuedAt: status === 'lost' ? now : record.queuedAt,
         startedAt,
         definition: record.definition,
         ...(output !== undefined ? { output } : {}),

@@ -4,22 +4,26 @@ import {
   verifyCheckEvidence,
 } from '@thaddeus.run/authority';
 import { Identity } from '@thaddeus.run/identity';
-import { FileBackend } from '@thaddeus.run/persist';
+import { FileBackend, MemoryBackend } from '@thaddeus.run/persist';
 import { address } from '@thaddeus.run/store';
 import { expect, test } from 'bun:test';
 
 import { guardNode } from '../../../packages/server/src/node-guard';
 import {
+  authorize,
   bytes,
   holder,
+  interceptBackend,
   migrated,
   put,
   service,
+  session,
   tempDir,
   WallClock,
 } from '../../../packages/workspace/test/helpers';
 import { RunnerPool } from '../runner/dispatch';
 import { RunQueue } from '../runner/queue';
+import { WorkerSlots } from '../runner/slots';
 import { DependencyCache, WorkerEnvironment } from '../runner/workload';
 import { runOutput } from '../src/trusted/run-output';
 import { inspectWorkspace } from '../src/trusted/workspace-inspection';
@@ -200,6 +204,8 @@ test('THA-137: duplicate and recovered jobs use only their own checkpoint, envir
       status: 'passed',
       checkpoint: checkpoint.id,
       attempt: 2,
+      losses: 1,
+      queueMs: expect.any(Number),
     });
     const repeat = await restart.schedule(
       { ...job, retry: 'again', inputs: { MODE: 'recorded' } },
@@ -551,3 +557,151 @@ test('THA-139: resume one execution and publish only complete, authorized output
     cleanup();
   }
 }, 30_000);
+
+test('THA-142: a burst and a persistent session leave capacity for another tenant', async () => {
+  if (
+    process.platform !== 'linux' ||
+    process.arch !== 'x64' ||
+    process.getuid?.() === 0
+  )
+    return;
+  // Hold the first admission while the rest of the burst and the replay arrive.
+  const backend = interceptBackend(new MemoryBackend(), {
+    async get(key, read) {
+      if (key.endsWith('/outstanding')) await Bun.sleep(50);
+      return read();
+    },
+  });
+  const hub = await service({ backend, clock: new WallClock() });
+  const guard = await guardNode(hub.backend);
+  try {
+    async function tenantQueue(tenant: string) {
+      const who = Identity.create();
+      await migrated(
+        hub,
+        [{ who, grants }],
+        [{ 'job.ts': 'await Bun.sleep(200)' }],
+        undefined,
+        tenant
+      );
+      const token = await session(hub, who, { tenant, grants });
+      const can = (scope: 'read' | 'edit' | 'execute') =>
+        authorize(hub, who, scope, { tenant, token });
+      const edit = await can('edit');
+      const { id } = await hub.workspaces.create(edit, { retry: 'create' });
+      const checkpoint = await hub.workspaces.checkpoint(edit, id, {
+        name: 'hot',
+        retry: 'save',
+      });
+      const queue = new RunQueue(
+        hub,
+        id,
+        await can('read'),
+        edit,
+        await can('execute'),
+        guard
+      );
+      const env = new WorkerEnvironment({
+        tenant,
+        repo: 'web',
+        name: 'ci',
+        approval: 'automatic',
+        secrets: new Map(),
+      });
+      return {
+        queue,
+        schedule: (retry: string, development = false) =>
+          queue.schedule(
+            {
+              kind: development ? 'development' : 'test',
+              retry,
+              checkpoint,
+              paths: ['job.ts'],
+              args: development
+                ? ['-e', 'setInterval(() => {}, 1000)']
+                : ['job.ts'],
+            },
+            env
+          ),
+        dispatch: (id: string) => pool.dispatch(queue, id, env),
+      };
+    }
+    const pool = new RunnerPool({
+      limit: 2,
+      perTenant: 2,
+      tenantMemoryMiB: 384,
+      leaseMs: 900,
+    });
+    const hot = await tenantQueue('hot');
+    const quiet = await tenantQueue('quiet');
+    const dev = await hot.schedule('session', true);
+    const burst = await Promise.allSettled([
+      ...Array.from({ length: 8 }, (_, i) => hot.schedule(String(i))),
+      hot.schedule('session', true),
+    ]);
+    expect(burst.filter((r) => r.status === 'rejected')).toMatchObject([
+      { reason: { code: 'queue_full' } },
+    ]);
+    expect(burst.pop()).toEqual({ status: 'fulfilled', value: dev });
+    const waiting = burst.flatMap((r) =>
+      r.status === 'fulfilled' ? [r.value] : []
+    );
+    const other = await quiet.schedule('first');
+    const live = hot.dispatch(dev.id);
+    try {
+      const until = Date.now() + 5000;
+      while (
+        (await hot.queue.status(dev.id)).status !== 'running' &&
+        Date.now() < until
+      )
+        await Bun.sleep(10);
+      expect(await hot.dispatch(waiting[0].id)).toBe(false);
+      expect(await quiet.dispatch(other.id)).toBe(true);
+      expect((await quiet.queue.status(other.id)).status).toBe('passed');
+      expect(pool.stats()).toMatchObject({
+        active: 1,
+        peakActive: 2,
+        refused: 1,
+      });
+    } finally {
+      await hot.queue.cancel(dev.id);
+      await live;
+    }
+    await hot.schedule('after-cancel');
+    expect(hot.queue.retry(dev.id, 1)).rejects.toMatchObject({
+      code: 'queue_full',
+    });
+    expect(
+      await Promise.all(
+        [waiting[0], waiting[1], waiting[1], waiting[2]].map((run) =>
+          hot.dispatch(run.id)
+        )
+      )
+    ).toEqual([true, true, false, true]);
+    expect(pool.stats().peakWaiting).toBe(2);
+    expect(pool.stats().workerMs).toBeGreaterThan(600);
+  } finally {
+    await guard.release();
+  }
+}, 20_000);
+
+test('THA-142: the next free slot rotates between tenants before draining a burst', () => {
+  const slots = new WorkerSlots({ limit: 2, maxWaiting: 3 });
+  const session = slots.request('session', true);
+  expect(slots.request('another', true)).toBeNull();
+  const first = slots.request('hot');
+  const second = slots.request('hot');
+  const third = slots.request('hot');
+  const neighbor = slots.request('quiet');
+  expect(slots.request('overflow')).toBeNull();
+  first?.release();
+  expect(neighbor?.granted()).toBe(true);
+  expect(second?.granted()).toBe(false);
+  neighbor?.release();
+  expect(second?.granted()).toBe(true);
+  expect(third?.granted()).toBe(false);
+  third?.release();
+  second?.release();
+  session?.release();
+  expect(slots.stats()).toMatchObject({ active: 0, waiting: 0, refused: 2 });
+});

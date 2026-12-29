@@ -28,6 +28,8 @@ export interface RunState {
   readonly attempt: number;
   readonly execution: string | null;
   readonly exitCode?: number;
+  readonly queueMs?: number;
+  readonly losses?: number;
   readonly evidence?: CheckEvidence;
   readonly status:
     | 'queued'
@@ -46,6 +48,7 @@ export interface RunRecord {
   readonly definition: SealedContent;
   readonly leaseUntil: number | null;
   readonly startedAt?: number;
+  readonly queuedAt?: number;
   readonly output?: {
     readonly expiresAt: number;
     readonly sealed: SealedContent;
@@ -92,7 +95,12 @@ export function readRun(bytes: Uint8Array, id: string): RunRecord {
   if (state.id !== id)
     throw new WorkspaceError('invalid_record', 'Misplaced run');
   if (leaseUntil !== null && leaseUntil <= Date.now()) {
-    return { ...record, state: { ...state, status: 'lost' }, leaseUntil: null };
+    return {
+      ...record,
+      queuedAt: leaseUntil,
+      state: { ...state, status: 'lost', losses: (state.losses ?? 0) + 1 },
+      leaseUntil: null,
+    };
   }
   return record;
 }
@@ -162,6 +170,8 @@ export async function inspectRun(
     execution,
     status,
     ...(artifacts === undefined ? {} : { artifacts }),
+    ...(state.losses === undefined ? {} : { losses: state.losses }),
+    ...(state.queueMs === undefined ? {} : { queueMs: state.queueMs }),
     ...(state.runner === undefined ? {} : { runner: state.runner }),
     ...(state.exitCode === undefined ? {} : { exitCode: state.exitCode }),
     ...(state.evidence === undefined ? {} : { evidence: state.evidence }),
