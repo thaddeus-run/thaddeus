@@ -46,16 +46,21 @@ repository in or change its settings.
 
 ## Link this machine
 
-```sh
-thaddeus hub login                 # https://hub.thaddeus.run unless you pass a URL
-```
+Only the user runs `thaddeus hub login`, in their own terminal. Login reads the
+identity and saves the hub link under `$HOME/.config/thaddeus/`. The user must
+use the same `HOME` you'll use for later `hub` commands.
 
-The user runs this in their own terminal, not you. It prints
-`Open <url> and enter <code>`, and the code links this machine's key to the
-user's account, so it must not pass through your context. Ask the user to run
-it, approve the code at `/link` in a signed-in browser, and tell you when it
-prints `linked <did> to <email> on <hub>`. Then go on with the next `hub`
-command. A hub URL must use https, except on localhost.
+If you use a [separate key](collaboration.md#run-with-your-own-key), give the
+user the exact directory to set as `AGENT_HOME` in their terminal. Ask them to
+run `HOME="$AGENT_HOME" thaddeus hub login`. Keep using `HOME="$AGENT_HOME"` for
+every later `thaddeus` command with that key.
+
+Login defaults to https://hub.thaddeus.run. Other hubs require HTTPS except on
+`localhost` or `127.0.0.1`. When the terminal prints
+`Open <url> and enter <code>`, the user enters the code at `/link` in a
+signed-in browser. The code links that key to their account. Never ask them to
+share it. Wait for them to confirm that the terminal printed
+`linked <did> to <email> on <hub>` before you run the next `hub` command.
 
 `thaddeus hub logout` deletes the saved link and keeps the identity. The hub
 keeps the key linked until the user removes it at `/settings/keys`.
@@ -92,11 +97,11 @@ A second `migrate` to the same repository is refused with
 move, roll back and migrate again. Between the two commands the repository is
 gone from the hub, and a rollback makes it private, so a public repository has
 to be made public again on its settings page. Tell the user this. The user runs
-the rollback in their own terminal and answers its y/N question; you may run the
+the rollback in their own terminal and answers its y/N question. You may run
 `migrate` after they confirm it finished.
 
 ```sh
-thaddeus hub rollback <org>/<repo>       # the user runs this; it asks y/N
+thaddeus hub rollback <org>/<repo>       # only the user runs this
 thaddeus hub migrate <server-url> <owner>/<repo> --to <org>/<repo>
 ```
 
