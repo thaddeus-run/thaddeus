@@ -1,0 +1,906 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>
+      Selective delivery of immutable objects and revision manifests | Thaddeus
+    </title>
+    <style>
+      :root {
+        /* Near-black editorial palette. Dark-only by design — do not add a light theme. */
+        --bg: #000000;
+        --surface: #0c0c0c; /* cards */
+        --rule: #232323; /* hairlines, card borders */
+        --fg: #ededed; /* body text */
+        --fg-strong: #ffffff; /* headings */
+        --muted: #8b8b8b; /* secondary text, table heads */
+        --code-bg: #242424; /* inline code chip */
+        --block-bg: #0e0e0e; /* pre blocks */
+        --accent: #6fdc8c; /* links, skill names, checked state */
+        --s: #5ee08a;
+        --a: #a8e05f;
+        --b: #e0c95e;
+        --c: #e0a35e;
+        --d: #e06f6f;
+        --x: #7a7a7a;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        -webkit-text-size-adjust: 100%;
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font:
+          17px/1.7 system-ui,
+          -apple-system,
+          'Helvetica Neue',
+          'Segoe UI',
+          Arial,
+          sans-serif;
+        font-synthesis-weight: none;
+        -webkit-font-smoothing: antialiased;
+      }
+      .wrap {
+        max-width: 900px;
+        margin: 0 auto;
+        padding: 4rem 1.5rem 8rem;
+      }
+
+      /* ---------- Type ---------- */
+      h1,
+      h2,
+      h3 {
+        color: var(--fg-strong);
+        font-weight: 700;
+        letter-spacing: -0.021em;
+      }
+      h1 {
+        font-size: 2.25rem;
+        line-height: 1.15;
+        margin: 0 0 1rem;
+      }
+      h2 {
+        font-size: 1.4rem;
+        line-height: 1.25;
+        margin: 0 0 1.25rem;
+      }
+      h3 {
+        font-size: 1.05rem;
+        line-height: 1.4;
+        margin: 2rem 0 0.5rem;
+      }
+      p {
+        margin: 0 0 1.1rem;
+      }
+      a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      .lede {
+        color: var(--muted);
+        font-size: 1.05rem;
+        margin: 0;
+      }
+      .muted {
+        color: var(--muted);
+      }
+
+      /* Sections are separated by a hairline and a lot of air — no boxes around prose. */
+      section.block {
+        border-top: 1px solid var(--rule);
+        padding-top: 2.5rem;
+        margin-top: 2.5rem;
+      }
+      header {
+        padding-bottom: 1.75rem;
+      }
+
+      /* ---------- Code ---------- */
+      code {
+        font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, monospace;
+        font-size: 0.855em;
+        background: var(--code-bg);
+        color: #e8e8e8;
+        padding: 0.12em 0.42em;
+        border-radius: 4px;
+        white-space: nowrap;
+      }
+      pre {
+        background: var(--block-bg);
+        border: 1px solid var(--rule);
+        border-radius: 8px;
+        padding: 1rem 1.1rem;
+        overflow-x: auto;
+        font-size: 0.875rem;
+        line-height: 1.6;
+        margin: 0.9rem 0;
+      }
+      pre code {
+        background: none;
+        padding: 0;
+        font-size: inherit;
+        white-space: pre;
+        color: var(--fg);
+      }
+
+      /* ---------- Tables: uppercase muted heads, hairline rows, no vertical rules ---------- */
+      .table-scroll {
+        overflow-x: auto;
+        margin: 1.5rem 0;
+      }
+      table {
+        border-collapse: collapse;
+        width: 100%;
+      }
+      th {
+        text-align: left;
+        vertical-align: bottom;
+        color: var(--muted);
+        font-size: 0.74rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.1em;
+        padding: 0 1.5rem 0.8rem 0;
+        border-bottom: 1px solid var(--rule);
+        white-space: nowrap;
+      }
+      td {
+        text-align: left;
+        vertical-align: top;
+        padding: 0.95rem 1.5rem 0.95rem 0;
+        border-bottom: 1px solid var(--rule);
+      }
+      th:last-child,
+      td:last-child {
+        padding-right: 0;
+      }
+      tbody tr:last-child td {
+        border-bottom: 0;
+      }
+      td.num {
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      @media (max-width: 620px) {
+        body {
+          font-size: 16px;
+        }
+        h1 {
+          font-size: 1.8rem;
+        }
+        .wrap {
+          padding: 2.5rem 1.1rem 5rem;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <p class="muted">
+          Thaddeus public core · THA-119 · 060 · 29 December 2026
+        </p>
+        <h1>Selective delivery of immutable objects and revision manifests</h1>
+        <p class="lede">
+          A workspace or local client can ask for three paths at one revision
+          and download just the bytes it lacks. The service must still check all
+          three paths, even when the client has every byte.
+        </p>
+      </header>
+      <section class="block" id="scope">
+        <h2>1. What the service promises</h2>
+        <p>
+          This is the wire contract for
+          <a href="https://github.com/thaddeus-run/thaddeus/issues/175">#175</a
+          >. Implementation belongs to THA-120. The two proposed calls change no
+          repository format, publish no history and grant no write access.
+          Hosted routing, edge infrastructure and key providers stay separate.
+        </p>
+        <p>
+          The trusted service can read plaintext. It keeps storage encrypted
+          under service-managed keys and audits plaintext access. Clients
+          authenticate with their own signing keys. They need no wrapped content
+          keys, browser key store or host-blind encryption. The existing keyless
+          server keeps its trust model.
+        </p>
+        <p>
+          Use the public TypeScript packages <code>authority</code>,
+          <code>workspace</code>, <code>store</code> and
+          <code>migrate</code> under <code>@thaddeus.run</code> over HTTPS.
+          Other implementations can reproduce the encodings below. Use the same
+          resolver for a remote workspace and a local folder.
+        </p>
+        <p>
+          <strong>Checked:</strong> At <code>1d9b3bf1</code> the compiled CLI
+          exercised signed bundles with two readers and a server restart. The
+          existing libraries produced the
+          <a href="#example">example hashes and signature</a>. No delivery
+          endpoint or performance benchmark ran.
+        </p>
+        <p>
+          <a href="#manifest">Manifest</a> · <a href="#access">Access</a> ·
+          <a href="#objects">Transfer</a> · <a href="#errors">Recovery</a> ·
+          <a href="#cache">Cache and privacy</a> ·
+          <a href="#migration">Migration</a> ·
+          <a href="#proof">Observed checks</a>
+        </p>
+      </section>
+      <section class="block" id="manifest">
+        <h2>2. Ask for one snapshot</h2>
+        <p>
+          Pin the HTTPS origin, service Ed25519 <code>did:key</code>, tenant and
+          repository from trusted configuration. Under the configured prefix,
+          send <code>POST /delivery/v1/manifest</code> with this JSON shape. The
+          example asks for version 2 even if the head has advanced.
+        </p>
+        <pre><code>{"tenant":"demo","repo":"web","at":["view","main",2],"paths":["a","b","c"]}</code></pre>
+        <p>
+          Both calls use UTF-8 <code>application/json</code> with no query,
+          redirects or content coding. Limit each request body to 4 MiB and each
+          response body to 16 MiB while reading. Reject duplicate or unknown
+          fields, wrong tuple lengths, ill-formed Unicode and numbers outside
+          the nonnegative safe integer range. Reject unknown versions and tags.
+        </p>
+        <p>
+          Tenant must match <code>^[a-z0-9][a-z0-9-]{0,62}$</code>. Repository
+          and view names contain 1 to 256 UTF-16 code units without ASCII
+          controls or DEL. Require 1 to 200 unique paths in ascending UTF-16
+          code unit order. Compare exact strings, without case folding, Unicode
+          normalization or URL decoding. A path is relative POSIX text of 1 to
+          4096 UTF-16 units. Reject empty, dot and parent segments, backslashes,
+          stars, ASCII controls and DEL.
+        </p>
+        <h3>Choose <code>at</code></h3>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Tuple</th>
+                <th>What must match on every call</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>["view",view,version]</code></td>
+                <td>
+                  That retained version of the service-signed view. A later
+                  landing leaves it valid.
+                </td>
+              </tr>
+              <tr>
+                <td><code>["latest",view,version]</code></td>
+                <td>
+                  Only the first manifest may send <code>null</code> for
+                  version. Return the numeric head version. Repeat that tuple,
+                  including the <code>latest</code> tag. Any head movement makes
+                  it stale.
+                </td>
+              </tr>
+              <tr>
+                <td><code>["workspace",ws,seq,entry,membersVersion]</code></td>
+                <td>
+                  The live workspace's journal position and current membership
+                  version from the readable snapshot below. Use the journal head
+                  ID for entry, or null exactly at sequence zero. A save or base
+                  update invalidates this pin.
+                </td>
+              </tr>
+              <tr>
+                <td><code>["checkpoint",ws,seq,id,membersVersion]</code></td>
+                <td>
+                  The checkpoint number from 1 and its record ID in that
+                  workspace, with current membership. For discovery the first
+                  manifest may send <code>["checkpoint",ws,seq]</code>. Return
+                  the full tuple after authorization. Resolve its recorded base
+                  and journal position. Later saves do not move it.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          For live discovery, extend the signed workspace
+          <code>files</code> call with <code>projection: "delivery-v1"</code>.
+          Require that field in every request and response for this flow,
+          including final validation. Send <code>at: "current"</code> on the
+          first page only. Apply the caller's read patterns, exclusions and
+          current workspace membership. Return
+          <code>{projection, at, entries, next}</code> with
+          <code>at</code> containing only <code>seq</code>, <code>entry</code>,
+          <code>membersVersion</code> and <code>revision</code>. Compute that
+          revision over all readable files before filtering by prefix or page.
+          Use this response even for a single path. Do not fetch
+          <code>get</code> or checkpoint listings for discovery. They include
+          full-tree metadata. An older service that cannot return the snapshot
+          cannot support this flow.
+        </p>
+        <p>
+          Page the readable projection in path order. Apply the prefix and
+          return up to <code>limit</code> matching
+          <code>[path, contentId]</code> pairs, default 200, range 1 to 200.
+          Only if another readable match exists, set <code>next</code> to the
+          last returned path. Otherwise return null. Hidden files never affect
+          page boundaries. Continue with the same snapshot, coverage and prefix
+          and pass that path as <code>after</code> to resume strictly beyond it.
+          Accept only paths in the filtered projection. Reject other cursors
+          uniformly as <code>malformed</code> without resolving a base position
+          or version. Omit <code>after</code> when starting another prefix.
+        </p>
+        <p>
+          <code>ws</code> is 32 lowercase hex digits. Record IDs, content IDs,
+          revision IDs and manifest IDs are 64 lowercase hex digits. Versions
+          and sequences can start at zero unless stated otherwise. The service
+          resolves the source in the authorized tenant, repository and current
+          cutover generation from <code>Migrator.served</code>. A raw hash never
+          selects a source.
+        </p>
+        <p>
+          Verify the service head signature and history links, then check its
+          full revision against the stored path and content pairs. For a
+          workspace, replay the journal from its opening base through the pinned
+          entry. Check parents, entry IDs, prior content and base updates. For a
+          checkpoint also match its ID, base, ordered changes and recomputed
+          revision against that replay. Resolve all requested paths from that
+          one tree. Reuse verified immutable records as described in
+          <a href="#cache">section 6</a>.
+        </p>
+        <h3>Read the signed answer</h3>
+        <pre><code>200  { "manifest": M, "id": manifestId, "signature": signature }
+M = [1, service, tenant, repo, generation, principal, subject,
+     policyVersion, at, revision, rows]
+rows = [[path, contentId, size], [path, null, null], ...]</code></pre>
+        <p>
+          The service, principal and subject are DIDs. Use the principal and
+          holder subject from the credential and the policy version that
+          authorized this request. Return one row for every requested path, in
+          request order. An authorized absent path has two nulls. A present file
+          has a byte count and <code>contentId = address(bytes)</code>, the
+          32-byte BLAKE3 of its exact plaintext in lowercase hex. No text
+          conversion. Take size from the matching stored content record and
+          reject inconsistent sizes for equal IDs. The empty file has a hash and
+          size zero. Re-encryption leaves the ID unchanged. A ciphertext object
+          ID cannot substitute for it.
+        </p>
+        <p>
+          Let <code>J</code> mean compact ECMAScript
+          <code>JSON.stringify</code> of the indicated arrays, encoded as UTF-8.
+          Let <code>H</code> return lowercase hex BLAKE3 of the concatenated
+          bytes. Tags are ASCII. <code>00</code> below is one NUL byte and
+          <code>0a</code> one LF byte.
+        </p>
+        <pre><code>pairs    = [[path, contentId], ...] for present rows in order
+revision = H("thaddeus.migrate.revision.v1" || 00 || J(pairs))
+id       = H("thaddeus.delivery.manifest.v1" || 00 || J(M))
+message  = "thaddeus.delivery.receipt.v1" || 0a || J([id, digest, nonce])
+signature = base64url(Ed25519.sign(serviceKey, message))</code></pre>
+        <p>
+          This uses <code>revisionId</code> on the selection. Only a complete
+          tree reproduces the full revision by construction. The service attests
+          to the selection at the pin. A subset cannot prove the whole tree or
+          replace an owner signature, an actor claim or an independent
+          checkpoint. Keep the existing folder <code>--revision</code> check
+          against the entire readable <code>Snapshot.revision</code> during
+          discovery. Never compare it to a subset hash.
+        </p>
+        <p>
+          Take digest and nonce from this request as defined below. Base64url
+          always means canonical unpadded RFC 4648 URL encoding. The client must
+          match every context field to its request, credential and prior pin,
+          verify exact row coverage, recompute both hashes and verify the
+          64-byte signature with the configured service key. On the first
+          response retain the resolved tuple, generation and policy version.
+          Reject a replay from a different request even when its manifest ID
+          matches.
+        </p>
+      </section>
+      <section class="block" id="access">
+        <h2>3. Authorize the read independently of storage</h2>
+        <p>
+          Both routes use the workspace headers
+          <code>x-thaddeus-token</code> and <code>x-thaddeus-proof</code>. Send
+          a service-issued holder-bound credential. Pass the result of
+          <code>proveAction</code> through <code>encodeProof</code>. The proof
+          is base64url of UTF-8 JSON with timestamp in Unix milliseconds, a
+          fresh random nonce and holder signature. Follow the authority v1
+          action signing format in <code>packages/authority/src/proof.ts</code>.
+        </p>
+        <pre><code>digest = requestDigest("POST", pathnameIncludingPrefix, exactBodyBytes)
+       = base64url(SHA-256(UTF8("thaddeus.hub.request.v1" + "\0POST\0"
+           + pathnameIncludingPrefix + "\0" + lowerHex(SHA-256(exactBodyBytes)))))
+action = { scope: "read", tenant, repo, paths, digest }</code></pre>
+        <ol>
+          <li>
+            Derive the action from the body, including every manifest path, even
+            for one range. Call <code>Authority.authorize</code>. Validate
+            issuer, tenant, holder proof, clock window and durable single-use
+            nonce, credential lifetime and revocation. Require file read access
+            in both the credential and current principal policy. Exclusions win.
+            Symbol-only, edit and integrate grants alone do not allow this read.
+          </li>
+          <li>
+            For workspace and checkpoint pins also check current access for the
+            subject, including membership scope and exclusions, before
+            consulting content or returning metadata. Reject a whole mixed
+            request without identifying the failing path. Check authorization
+            before reporting absence, staleness, size or a cache hit.
+          </li>
+          <li>
+            Resolve the pin and projection. For bytes, match the supplied
+            manifest ID against the recomputed ID before opening any object. Use
+            the row's path and content ID under this tenant and repository. Open
+            sealed bytes through audited key custody, check size and content
+            hash, then slice. Fail closed if access or its required audit cannot
+            be recorded.
+          </li>
+          <li>
+            Buffer the bounded reply. Before release, refresh the pin,
+            generation and membership and call
+            <code>Authority.recheck</code> against durable policy and
+            revocations. Require the same policy version. Discard the whole
+            reply on change. A revocation acknowledged before this final check
+            must win on every node. A later revocation stops subsequent calls.
+            It cannot recall bytes already released.
+          </li>
+        </ol>
+      </section>
+      <section class="block" id="objects">
+        <h2>4. Fetch missing bytes and resume</h2>
+        <p>
+          Expand patterns through an authorized listing first. For live folders
+          use <code>files</code> at one readable snapshot across every selector
+          and page. Follow <code>next</code> until null. Deduplicate and sort
+          the requested paths. Split larger selections into disjoint manifests
+          of at most 200 paths each. Reuse the resolved <code>at</code> and
+          require identical context through <code>at</code> across all batches.
+          Include previously tracked paths still in the selection. Only an
+          explicit authorized null row permits retiring an unchanged tracked
+          file. An empty selection needs no delivery call and changes nothing.
+        </p>
+        <p>
+          After verifying each manifest, rehash matching private cache entries.
+          Group present rows by content ID and size. Fetch one copy of each
+          missing object from one authorized row, then reuse it only for other
+          authorized matches. Verify empty files locally. Skip absent rows. If
+          nothing is missing, omit the objects call.
+        </p>
+        <pre><code>POST /delivery/v1/objects
+{ tenant, repo, at, paths, id, want: [[row, offset, length], ...] }
+200  { id, parts: [[row, offset, data], ...] }</code></pre>
+        <p>
+          Repeat the exact resolved pin and entire path list for that manifest.
+          <code>id</code> is its manifest ID. Each request names 1 to 200
+          distinct present rows by zero-based index in ascending order. Offsets
+          and lengths count plaintext bytes. Require
+          <code>offset &lt; size</code> and
+          <code>1 ≤ length ≤ size − offset</code>. Sum lengths without overflow,
+          up to 8 MiB per call. Split larger files across calls. No multipart
+          HTTP ranges or implicit truncation.
+        </p>
+        <p>
+          Answer every requested slice in order with base64url data. Require the
+          exact ID, row, offset and decoded length, with no extra or missing
+          part. Refuse an invalid batch as a unit. The transfer cap bounds the
+          reply. Opening an existing whole-file seal can cost more than the
+          returned slice.
+        </p>
+        <h3>Restart at the last durable offset</h3>
+        <ol>
+          <li>
+            For each missing object keep a private temporary file and a progress
+            record with the cache partition, manifest ID, row, path, content ID,
+            size and next offset. Start at zero. Accept only the next contiguous
+            slice. After validating the complete response, flush bytes before
+            atomically advancing the durable offset. Never append a duplicate
+            reply.
+          </li>
+          <li>
+            After a disconnect or process restart, first obtain a fresh manifest
+            for the same pin and paths. Require the same ID and reader. Truncate
+            an uncommitted tail. If the file is short, the offset is invalid or
+            the binding differs, discard that partial. Request the remaining
+            suffix with a new proof. A file already at its expected length still
+            needs verification.
+          </li>
+          <li>
+            Hash the complete file and check its exact length before atomic
+            promotion into the private cache. A partial has no independent
+            integrity guarantee. On mismatch evict it, report
+            <code>invalid_record</code> and start at zero on an explicit retry.
+            Never expose a partial file.
+          </li>
+          <li>
+            Before applying changes, repeat each manifest call with fresh
+            proofs, including all-hit selections. Require identical IDs and pins
+            across the corresponding replies. If one fails, abandon the plan.
+            For a live folder, make a final signed <code>files</code> call with
+            the original read patterns, exclusions and full discovery snapshot
+            as <code>at</code>, with <code>limit: 1</code>. Require the same
+            snapshot and, if supplied, the exact <code>--revision</code>
+            under current permissions. On denial or mismatch apply nothing, even
+            if every selected file still matches.
+          </li>
+          <li>
+            Refuse unsafe paths, symlinks, local aliases and conflicting edits.
+            Record pending replacements durably, install verified files by
+            atomic rename and advance the folder baseline last. On restart
+            reconcile pending paths by hash before applying a fresh plan,
+            preserving local edits. This gives per-file atomicity. A later
+            remote change requires another pull.
+          </li>
+        </ol>
+      </section>
+      <section class="block" id="errors">
+        <h2>5. Decide when to retry</h2>
+        <p>
+          Errors carry <code>{"error":code,"message":text}</code> and no result.
+          Branch on the code. These are delivery mappings. Existing workspace
+          and bundle routes keep their own responses. Verify the credential and
+          its tenant before looking up a target. Map a tenant mismatch to
+          <code>not_found</code> without checking whether the other tenant
+          exists. For an authenticated target, deny out-of-scope paths before
+          looking up those paths.
+        </p>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Result</th>
+                <th>Client action</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>401 <code>unsigned</code> or 403 <code>expired</code></td>
+                <td>
+                  Stop at expiry, including equality with
+                  <code>expiresAt</code> in Unix milliseconds. Obtain a fresh
+                  credential through normal issuance, then repeat manifest
+                  authorization before resume. Never store a token in progress
+                  or extend its lifetime with a manifest.
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  403 <code>revoked</code>, <code>scope_denied</code> or
+                  <code>policy_denied</code>
+                </td>
+                <td>
+                  Stop. Drop the affected plan and partials. Do not retry with
+                  broader credentials. A new authorized selection starts a new
+                  plan. For an invalid credential or proof fail with 403
+                  <code>bad_credential</code> or <code>bad_proof</code>. Never
+                  reuse a proof.
+                </td>
+              </tr>
+              <tr>
+                <td>404 <code>not_found</code></td>
+                <td>
+                  Use the same response for missing or inaccessible tenants,
+                  repositories, workspaces and unknown pins. Disclose no path or
+                  object existence. Stop.
+                </td>
+              </tr>
+              <tr>
+                <td>409 <code>stale_result</code></td>
+                <td>
+                  The live pin, membership, policy version, generation or
+                  recomputed manifest ID changed. A fresh, valid manifest
+                  differing from a saved plan is stale locally too. Drop
+                  partials and rediscover the selection under current authority.
+                  Never silently advance an explicit version, checkpoint or
+                  requested revision. Reuse only full verified matches.
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  409 <code>wrong_state</code> or 426
+                  <code>unsupported_version</code>
+                </td>
+                <td>
+                  Delivery is unavailable for this cutover or protocol. Stop and
+                  report the incompatibility. No automatic fallback.
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  400 <code>malformed</code> or 413 <code>too_large</code>
+                </td>
+                <td>
+                  Correct the request, including bad indices or ranges. Split
+                  oversized selections or batches within the same pin.
+                </td>
+              </tr>
+              <tr>
+                <td>500 <code>invalid_record</code></td>
+                <td>
+                  Missing referenced data, a bad seal or inconsistent history is
+                  a store fault. Discard the response. Treat a client-side hash,
+                  signature, context or framing mismatch as a local integrity
+                  failure too. Never reinterpret it as an absent path.
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  Transport loss, 429 <code>replay_capacity</code> or 503
+                  <code>unavailable</code>
+                </td>
+                <td>
+                  Back off with a finite retry budget, honor
+                  <code>Retry-After</code> when present and resume as above. No
+                  progress from a torn reply. Stop on unknown errors.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section class="block" id="cache">
+        <h2>6. Reuse content without sharing authority</h2>
+        <p>
+          The trusted cache keys sealed files by service, tenant, repository,
+          generation, path and content ID. Use <code>contentKey</code> inside
+          that partition. Verify the record binding on fill and recheck the
+          seal, size and plaintext hash on use. A corrupt hit may be evicted and
+          read once from authoritative storage under the same checks. Keep
+          policy, revocations, heads, membership, migration state and access
+          decisions out of immutable storage caches.
+        </p>
+        <p>
+          Partition private client storage by origin, service DID, tenant,
+          repository, generation, principal and subject. Key complete bytes
+          within it by content ID and size. Reuse across revisions or workspaces
+          only after a fresh authorized manifest names the destination path and
+          those same bytes. Never probe another partition. Protect staging,
+          manifests and progress like source. Isolate users, encrypt persistent
+          shared storage, and remove temporary state on abandonment or sign-out.
+          Local copies already given to a reader cannot be revoked remotely.
+        </p>
+        <p>
+          Paths, hashes, sizes, existence, selections, proof headers and even
+          hit signals can reveal private code. Keep them out of URLs, redirects,
+          shared HTTP caches, ordinary logs, traces and metric labels. Return
+          <code>Cache-Control: private, no-store</code> on successes and errors.
+          Keep necessary audit records tenant-scoped and access-controlled.
+          Never echo secrets or raw internal errors. Send no hidden entries,
+          total tree counts, unfiltered history or full-tree digest to a
+          restricted reader. An intermediary may cache encrypted immutable bytes
+          only behind the same authorization boundary. No public hash lookup or
+          bearer download link.
+        </p>
+      </section>
+      <section class="block" id="migration">
+        <h2>7. Move from signed bundles without changing their meaning</h2>
+        <ol>
+          <li>
+            Keep wire protocol 1 and
+            <code>GET /repos/{encodedName}/pull</code> for keyless repositories.
+            Existing clients collect pages, verify the owner-signed head chain
+            and exact operation closure, and ingest encrypted objects,
+            capabilities and signed records. Preserve owner pins and served-head
+            receipts. An unmigrated repository continues on that path.
+          </li>
+          <li>
+            Use <code>@thaddeus.run/migrate</code> under explicit owner-signed
+            consent naming the service, destination and pinned history. Verify
+            and retain the original evidence unchanged. The owner client
+            decrypts and transfers consented plaintext over a protected channel.
+            No source keys move. Seal under service custody as
+            <code>thaddeus.trusted-repo.v1</code>.
+          </li>
+          <li>
+            Rebuild every retained view version, compare revisions with the
+            consent and reopen the stored files. Require a verified export and a
+            rollback path before production migration. Refuse cutover on
+            divergence or a moved source. Retry interrupted migration from its
+            durable progress. Only serve after verified cutover. Service head
+            records retain their own attribution.
+          </li>
+          <li>
+            Opt into <code>/delivery/v1</code> only for the configured trusted
+            target. A client supporting both modes chooses by explicit
+            repository configuration. A missing route, refused request or bad
+            signature never triggers a legacy read. Keep bundle protocol,
+            storage format and delivery version independent. Incompatible
+            delivery changes require a new route version and signing domains.
+          </li>
+          <li>
+            On withdrawal stop serving as soon as the format marker disappears.
+            Invalidate old pins and cache partitions, including after a new
+            cutover. Use migration rollback only while service history still
+            matches the migrated source and local work is preserved. If history
+            diverged, preserve it for export and reconciliation. Never silently
+            send users to an older source.
+          </li>
+        </ol>
+      </section>
+      <section class="block" id="example">
+        <h2>8. Reproduce a manifest</h2>
+        <p>
+          Use the exact one-line request in section 2, without a trailing
+          newline or route prefix. File <code>a</code> holds the three ASCII
+          bytes <code>abc</code>, <code>b</code> is empty and <code>c</code> is
+          absent. The following test identities use 32-byte seeds filled with
+          byte 1 for the service and byte 2 for the reader. Both are synthetic.
+          The proof nonce is <code>0123456789abcdef0123456789abcdef</code>.
+        </p>
+        <pre><code>digest = qXqnfok2UqJ-wVohz_lkcrQ7rJyf7xpqLxTKPfnvtys</code></pre>
+        <pre><code>{
+  "manifest": [
+    1, "did:key:z6Mkon3Necd6NkkyfoGoHxid2znGc59LU3K7mubaRcFbLfLX",
+    "demo", "web", 4,
+    "did:key:z6Mko9hTggMwjSTEaJaPUfE6tqcy2xvU6BnNq3e3o8qVBiyH",
+    "did:key:z6Mko9hTggMwjSTEaJaPUfE6tqcy2xvU6BnNq3e3o8qVBiyH",
+    1, ["view","main",2],
+    "6a5e886f0c0d18b6f4ff22504228461d426d330a4431cefafccd241e6a795e1d",
+    [
+      ["a","6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",3],
+      ["b","af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",0],
+      ["c",null,null]
+    ]
+  ],
+  "id": "09bbf5c2d1a452246331cf06e457c508c5ac22686551263f34a628a016f3b115",
+  "signature": "vcJI2M8pHK-V63AxKhn7akXYrR1S65jdxzZWRMsk5riVfeSLLwst8vkJSPAblUM8oz1_n1_DHUzfvbDQsR2HAw"
+}</code></pre>
+        <p>
+          If only byte <code>a</code> of row zero reached durable storage,
+          repeat the manifest with a fresh proof. For the same ID request the
+          remaining two bytes using <code>"want":[[0,1,2]]</code>. Expect
+          <code>"parts":[[0,1,"YmM"]]</code>. Append <code>bc</code> and check
+          the hash of <code>abc</code>. An offset of 3 with length 1 must fail.
+          A second pull with a verified copy needs no object bytes.
+        </p>
+      </section>
+      <section class="block" id="proof">
+        <h2>9. What ran against signed bundles</h2>
+        <p>
+          On <code>1d9b3bf1</code>,
+          <code>CI= moon run cli:compile</code> completed 22 tasks. I ran
+          <code>thaddeus 0.1.15-alpha</code> with separate throwaway homes for
+          the owner, guest and development signer. The local
+          <code>serve --host --sign-served-heads</code> process used an isolated
+          file store. All records below are synthetic.
+        </p>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Action</th>
+                <th>Observed result</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Query <code>/version</code> and send protocol 999.</td>
+                <td>
+                  The server reported protocol 1 and returned HTTP 426
+                  <code>protocol_mismatch</code> for 999.
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  Run <code>init acme/web</code>, push two files, then change
+                  one and push again.
+                </td>
+                <td>
+                  Both pushes published to <code>main</code>. The version 2 pull
+                  response contained three operations, three objects and three
+                  capabilities. <code>query why 4393073291</code> verified the
+                  greeting change.
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  Clone with the guest and the pinned owner before and after
+                  <code>grant</code>.
+                </td>
+                <td>
+                  The first clone succeeded but skipped two unreadable files.
+                  Neither plaintext file existed. After the grant,
+                  <code>cmp</code> matched both files to the owner copy.
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  Push <code>src/auth.rs</code> as guest, then run
+                  <code>land</code> as owner and pull.
+                </td>
+                <td>
+                  Guest upload exited 1 with
+                  <code>owner signature required to publish</code>. The owner
+                  landed it, read <code>fn login() {}</code> and verified the
+                  guest's explanation for <code>cfa4f0b0b5</code>.
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  Stop the server, pull as guest, restart on the same data and
+                  clone again.
+                </td>
+                <td>
+                  Offline pull exited 1 with <code>Unable to connect</code>.
+                  Status stayed clean. The offline log and fresh clone log each
+                  matched the saved log byte for byte. The original guest then
+                  pulled <code>f06ea5a934</code> and its file matched the
+                  owner's.
+                </td>
+              </tr>
+              <tr>
+                <td>
+                  Compare <code>verify acme/web</code> with
+                  <code>verify acme/web --checkpoint</code>.
+                </td>
+                <td>
+                  Without a checkpoint it exited 1 with
+                  <code>unverifiable_host</code>. I checked the saved version 2
+                  receipt against the synthetic owner and host DIDs. With it,
+                  verification matched <code>main</code> before and after
+                  restart and reported five operations after the last push. A
+                  saved receipt cannot exclude unknown withheld commits.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <h3>Acceptance checks for THA-120</h3>
+        <p>
+          These are expected outcomes for the implementation. Run them with both
+          a local folder and a remote workspace on a populated synthetic
+          repository.
+        </p>
+        <ul>
+          <li>
+            Compare selected bytes with the pinned source. Repeat warm, then
+            change one selected file. Fetch only missing bytes. Exercise 200 and
+            201 paths, the 8 MiB boundary, a larger migrated file and an empty
+            file.
+          </li>
+          <li>
+            Interrupt mid-reply and after a flush. Restart client and service.
+            Check the first resumed offset, detect damaged staged bytes and
+            preserve conflicting local edits. Reject a changed row, invalid
+            signature, swapped range and bad seal without installing them.
+          </li>
+          <li>
+            Move the live head between batches, then read an older explicit pin.
+            Verify stale refusal for the former and stable bytes for the latter.
+            Repeat across workspace saves, membership change and withdrawal of a
+            cutover.
+          </li>
+          <li>
+            Discover a workspace with a path-limited reader. Check that the
+            response omits the base revision. Add hidden files between and after
+            readable paths. Page boundaries and cursors must stay the same.
+            Reject numeric position cursors regardless of base size. Narrow
+            access to an unselected file between discovery and the first
+            manifest. A pull pinned by
+            <code>--revision</code> must leave the folder untouched.
+          </li>
+          <li>
+            Expire and renew a token mid-transfer. Revoke it on another node and
+            repeat with a warm cache. Try excluded paths, a symbol grant,
+            another workspace and a second tenant with identical bytes. Require
+            fresh authorization and no private metadata on denial.
+          </li>
+          <li>
+            Report cold and warm runs separately. Record fixture, machine,
+            commit, repetitions, manifest and object wire bytes including
+            retries, verified local hits divided by distinct requested present
+            objects, and elapsed time from selection through durable
+            materialization. Report an empty denominator separately. No
+            performance target is a measured result here.
+          </li>
+        </ul>
+      </section>
+    </div>
+  </body>
+</html>
