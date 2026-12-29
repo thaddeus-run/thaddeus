@@ -345,7 +345,8 @@ export class TenantObject extends DurableObject<HubEnv> {
       .exec<{ k: string }>(
         `SELECT k FROM kv WHERE k > ? AND
        (k GLOB 'trusted/*/workspace/*/runs/*' OR
-        k GLOB 'trusted/*/workspace/*/artifacts/*')
+        k GLOB 'trusted/*/workspace/*/artifacts/*' OR
+        k GLOB 'trusted/*/workspace/*/stale-output/*')
        ORDER BY k LIMIT 32`,
         cursor ?? 'trusted/'
       )

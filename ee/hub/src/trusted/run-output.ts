@@ -162,13 +162,14 @@ export async function collectRunOutput(
   for (const key of keys) {
     if (!key.startsWith(prefix)) continue;
     const match =
-      /^[0-9a-f]{64}\/workspace\/[0-9a-f]{32}\/(?:artifacts\/(\d+)\/[0-9a-f]{64}|runs\/([0-9a-f]{64}))$/.exec(
+      /^[0-9a-f]{64}\/workspace\/[0-9a-f]{32}\/(?:artifacts\/(\d+)\/[0-9a-f]{64}|runs\/([0-9a-f]{64})|stale-output\/[0-9a-f-]{36})$/.exec(
         key.slice(prefix.length)
       );
     if (match === null) continue;
     const [, expiry, id] = match;
-    if (expiry !== undefined) {
-      if (Number(expiry) <= now) await backend.deleteExpiredArtifact(key);
+    if (id === undefined) {
+      if (expiry === undefined || Number(expiry) <= now)
+        await backend.deleteExpiredOutput(key);
       continue;
     }
     const stored = await backend.getVersioned(key);
