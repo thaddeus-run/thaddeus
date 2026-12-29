@@ -98,6 +98,7 @@ export const CORE_OPS: readonly [
   'bisect',
   'revert',
   'record-check',
+  'coordinate',
 ] = [
   ...OPS,
   'update-base',
@@ -106,6 +107,7 @@ export const CORE_OPS: readonly [
   'bisect',
   'revert',
   'record-check',
+  'coordinate',
 ];
 export type WorkspaceOp = (typeof CORE_OPS)[number];
 
@@ -140,6 +142,7 @@ export const STORING_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
   'bisect',
   'revert',
   'record-check',
+  'coordinate',
   'create',
   'write',
   'patch',
@@ -175,6 +178,7 @@ const OP_SCOPE: Readonly<Record<Exclude<WorkspaceOp, 'session'>, Scope>> = {
   checkpoints: 'read',
   queue: 'read',
   'record-check': 'execute',
+  coordinate: 'integrate',
   propose: 'edit',
   approve: 'review',
   land: 'integrate',
@@ -454,6 +458,51 @@ export interface QueueInput extends Covered {
   readonly known?: string;
 }
 
+/** An exact queue entry. The workspace may have moved on since this proposal. */
+export interface IntegrationSource {
+  readonly workspace: string;
+  readonly proposal: Pick<ProposalInfo, 'id' | 'position'>;
+}
+
+export interface CoordinateInput extends Covered {
+  readonly read: { readonly proof: Proof };
+  readonly edit: { readonly proof: Proof };
+  readonly sources: readonly IntegrationSource[];
+}
+
+export interface IntegrationCandidate {
+  readonly workspace: string;
+  readonly checkpoint: number;
+  readonly proposal: ProposalInfo;
+}
+
+export type CoordinationResult =
+  | { readonly kind: 'preparing' }
+  | {
+      readonly kind: 'landed';
+      readonly version: number;
+      readonly head: string;
+      readonly revision: string;
+      readonly attempt: string;
+      readonly evidence: readonly string[];
+    }
+  | {
+      readonly kind: 'pending';
+      readonly candidate: IntegrationCandidate;
+      readonly status: LandingStatus;
+    }
+  | {
+      readonly kind: 'escalated';
+      readonly reason:
+        | 'failed_check'
+        | 'analysis_unavailable'
+        | 'conflict'
+        | 'compute_limit'
+        | NonNullable<LandingStatus['escalation']>;
+      readonly candidate?: IntegrationCandidate;
+      readonly status?: LandingStatus;
+    };
+
 export interface RecordCheckInput extends ProposeInput, CheckResult {
   readonly proposal: string;
   readonly policyVersion: number;
@@ -709,6 +758,8 @@ export interface MembersResult {
 
 /** A proposal as a checkpoint listing names it. */
 export interface ProposalInfo {
+  /** One-based position in this workspace's proposal log. */
+  readonly position: number;
   // The landing attempt a landing of it names.
   readonly id: string;
   readonly view: string;
@@ -1685,6 +1736,43 @@ export function parseQueue(value: unknown): QueueInput {
   };
 }
 
+export function parseCoordinate(value: unknown): CoordinateInput {
+  const input = object('the request', value);
+  if (
+    !Array.isArray(input.sources) ||
+    input.sources.length < 1 ||
+    input.sources.length > QUEUE_PAGE
+  )
+    malformed(`coordinate needs 1 to ${QUEUE_PAGE} proposals`);
+  const seen = new Set<string>();
+  const sources = input.sources.map((row: unknown) => {
+    const { workspace, proposal } = object('source', row);
+    const { id, position } = object('proposal', proposal);
+    if (
+      typeof workspace !== 'string' ||
+      !/^[0-9a-f]{32}$/.test(workspace) ||
+      typeof id !== 'string' ||
+      !/^[0-9a-f]{32}$/.test(id) ||
+      seen.has(id)
+    )
+      malformed('expected distinct workspace proposals');
+    seen.add(id);
+    return {
+      workspace,
+      proposal: {
+        id,
+        position: count('position', position, Number.MAX_SAFE_INTEGER),
+      },
+    };
+  });
+  const edit = object('edit.proof', object('edit', input.edit).proof);
+  return {
+    ...historyRead(input),
+    edit: { proof: edit as unknown as Proof },
+    sources: sources.sort((a, b) => byCodeUnit(a.proposal.id, b.proposal.id)),
+  };
+}
+
 export function parseRecordCheck(value: unknown): RecordCheckInput {
   const input = object('the request', value);
   const check = checked(() => {
@@ -1907,6 +1995,8 @@ export function parseInput(op: WorkspaceOp, value: unknown): unknown {
       return parseCheckpoints(value);
     case 'queue':
       return parseQueue(value);
+    case 'coordinate':
+      return parseCoordinate(value);
     case 'record-check':
       return parseRecordCheck(value);
     case 'approve':

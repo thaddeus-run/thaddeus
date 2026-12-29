@@ -3,6 +3,7 @@ import {
   locatorKey,
   ModelLimitError,
   type ModelOptions,
+  RULES_PATH,
   SemanticModel,
 } from '@thaddeus.run/graph';
 import {
@@ -27,6 +28,10 @@ import {
 import { revision } from './transaction';
 
 type Tree = ReadonlyMap<string, string>;
+
+interface AnalysisOptions extends ModelOptions {
+  readonly readable?: (path: string) => boolean;
+}
 
 export interface IntegrationFile {
   readonly id: string;
@@ -146,23 +151,58 @@ function merge(
   return new TextEncoder().encode(out.join(''));
 }
 
+// An import introduced by one proposal can disappear from the combined
+// graph when another deletes its target. Inspect the sources one at a time
+// under the same read budget as the merged tree.
+function* analysisTrees(
+  trees: readonly Tree[],
+  sources?: ReadonlyMap<string, number>
+) {
+  yield* trees;
+  if (sources === undefined || trees.length === 1) return;
+  const groups = new Set(sources.values());
+  if (groups.size < 2) return;
+  const [base, ours] = trees;
+  for (const group of groups) {
+    const files = new Map(base);
+    for (const [path, source] of sources) {
+      if (group !== source) continue;
+      const hash = ours.get(path);
+      if (hash === undefined) files.delete(path);
+      else files.set(path, hash);
+    }
+    yield files;
+  }
+}
+
 // Compare resolved imports on each side as well as the original. A
 // renamed export or deleted module may have already lost its incoming edges.
 async function interactions(
-  options: ModelOptions,
+  options: AnalysisOptions,
   trees: readonly Tree[],
   local: Set<string>,
   remote: Set<string>,
-  reasons: Map<string, IntegrationFile['reason']>
+  reasons: Map<string, IntegrationFile['reason']>,
+  sources?: ReadonlyMap<string, number>
 ) {
   const changed = new Set([...local, ...remote]);
   const touched = new Set<string>();
   const affected = new Set<string>();
   let base: SemanticModel | undefined;
-  for (const files of trees) {
+  for (const files of analysisTrees(trees, sources)) {
+    // Unrelated private files need no plaintext. Rules and the changed
+    // endpoints still have to be readable to classify edits safely.
+    const { readable } = options;
+    const visible =
+      readable === undefined
+        ? files
+        : [...files].filter(
+            ([path]) =>
+              path === RULES_PATH || changed.has(path) || readable(path)
+          );
     const model = await SemanticModel.open(options, {
       head: revision(files),
-      files,
+      files: visible,
     });
     for (const path of changed) {
       const file = model.structure.files.get(path);
@@ -171,13 +211,20 @@ async function interactions(
         if (
           resolved !== null &&
           ((local.has(path) && remote.has(resolved)) ||
-            (remote.has(path) && local.has(resolved)))
+            (remote.has(path) && local.has(resolved)) ||
+            (sources?.has(path) === true &&
+              sources.has(resolved) &&
+              sources.get(path) !== sources.get(resolved)))
         ) {
           affected.add(path);
           affected.add(resolved);
         }
       }
-      if (base !== undefined && reasons.get(path) === 'content') {
+      if (
+        base !== undefined &&
+        trees.includes(files) &&
+        reasons.get(path) === 'content'
+      ) {
         const diff = options.analyzer.classify?.(
           base.structure,
           model.structure,
@@ -202,6 +249,11 @@ async function interactions(
     }
     base ??= model;
   }
+  if (sources !== undefined && affected.size > 0)
+    throw new WorkspaceError(
+      'conflict',
+      'resolution contains interacting edits'
+    );
   for (const path of affected) reasons.set(path, 'semantic');
 }
 
@@ -254,7 +306,10 @@ export async function integrate(input: {
   base: Tree;
   ours: Tree;
   theirs: Tree;
-  model: ModelOptions | null;
+  model: AnalysisOptions | null;
+  // Paths changed by different proposals in a batch can interact even
+  // when the shared head hasn't moved.
+  sources?: ReadonlyMap<string, number>;
   open: (path: string, id: string) => Promise<Uint8Array | null>;
   seal: Seal;
 }): Promise<Integration | undefined> {
@@ -284,16 +339,28 @@ export async function integrate(input: {
   moves(base, ours, local, theirs, reasons);
   moves(base, theirs, remote, ours, reasons);
   let analyzer: AnalyzerVersion | null = null;
+  const { sources } = input;
+  // An incoming change may already match a source (e.g. both delete
+  // a module). Its import edges still matter to the other proposals.
+  const proposed = sources === undefined ? local : new Set(sources.keys());
+  const supported =
+    model === null
+      ? []
+      : [...proposed].filter((p) => model.analyzer.supports(p));
   if (
     model !== null &&
-    [...local].some((p) => model.analyzer.supports(p)) &&
-    [...remote].some((p) => model.analyzer.supports(p))
+    supported.length > 0 &&
+    ([...remote].some((p) => model.analyzer.supports(p)) ||
+      supported.some((p) => sources?.get(p) !== sources?.get(supported[0])))
   ) {
     try {
-      await interactions(model, [base, ours, theirs], local, remote, reasons);
+      const trees =
+        input.from === input.to ? [base, ours] : [base, ours, theirs];
+      await interactions(model, trees, proposed, remote, reasons, sources);
       analyzer = model.analyzer.version;
     } catch (error) {
-      if (!(error instanceof ModelLimitError)) throw error;
+      if (sources !== undefined || !(error instanceof ModelLimitError))
+        throw error;
     }
   }
   const paths = new Set(theirs.keys());
@@ -304,7 +371,9 @@ export async function integrate(input: {
   // An unresolved deletion can still be kept by the owner.
   for (const path of reasons.keys()) paths.add(path);
   for (const path of collisions(paths)) reasons.set(path, 'file-directory');
-  if (reasons.size === 0) return undefined;
+  const analyzeResult =
+    sources !== undefined && analyzer !== null && remote.size > 0;
+  if (reasons.size === 0 && !analyzeResult) return undefined;
   if (reasons.size > CALL_FILES)
     throw new WorkspaceError(
       'too_large',
@@ -343,6 +412,27 @@ export async function integrate(input: {
     }
     files.push({ ...row, result });
   }
+  // An incoming file can shadow a module imported only by our change.
+  // Analyze the actual candidate, including any clean line merges, using
+  // the same bounded loader as the source trees.
+  if (
+    analyzeResult &&
+    model !== null &&
+    files.every((file) => file.result !== null)
+  ) {
+    const composed = new Map(theirs);
+    for (const path of local) {
+      const hash = ours.get(path);
+      if (hash === undefined) composed.delete(path);
+      else composed.set(path, hash);
+    }
+    for (const file of files) {
+      if (file.result?.contentId != null)
+        composed.set(file.path, file.result.contentId);
+    }
+    await interactions(model, [composed], proposed, remote, reasons, sources);
+  }
+  if (files.length === 0) return undefined;
   return {
     ours: oursRevision,
     analyzer,
