@@ -100,6 +100,9 @@ export const CORE_OPS: readonly [
   'revert',
   'record-check',
   'coordinate',
+  'suspend',
+  'resume',
+  'discard',
 ] = [
   ...OPS,
   'update-base',
@@ -109,6 +112,9 @@ export const CORE_OPS: readonly [
   'revert',
   'record-check',
   'coordinate',
+  'suspend',
+  'resume',
+  'discard',
 ];
 export type WorkspaceOp = (typeof CORE_OPS)[number];
 
@@ -118,6 +124,9 @@ export const WORKSPACE_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
   'revert',
   'record-check',
   'get',
+  'suspend',
+  'resume',
+  'discard',
   'sync',
   'files',
   'changes',
@@ -144,6 +153,9 @@ export const STORING_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
   'revert',
   'record-check',
   'coordinate',
+  'suspend',
+  'resume',
+  'discard',
   'create',
   'write',
   'patch',
@@ -159,6 +171,9 @@ export const STORING_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
 // a second proof for read access.
 const OP_SCOPE: Readonly<Record<Exclude<WorkspaceOp, 'session'>, Scope>> = {
   create: 'edit',
+  suspend: 'edit',
+  resume: 'edit',
+  discard: 'edit',
   list: 'read',
   get: 'read',
   sync: 'read',
@@ -226,6 +241,12 @@ export interface JournalPosition {
   readonly seq: number;
   readonly entry: string | null;
 }
+
+export type LifecycleInput = Covered & { readonly expect: JournalPosition } & (
+    | { readonly op: 'discard' }
+    | { readonly op: 'suspend'; readonly environment?: string | null }
+    | { readonly op: 'resume'; readonly execute?: Proof }
+  );
 
 export interface GetInput extends Covered {
   readonly after?: JournalPosition;
@@ -623,6 +644,8 @@ export interface UpdateBaseResult extends BaseUpdate {
 
 /** A workspace as a listing names it. */
 export interface WorkspaceInfo {
+  /** Absent on workspaces that have never been suspended. */
+  readonly lifecycle?: 'suspended' | 'active' | 'discarded';
   readonly id: string;
   readonly repo: string;
   readonly name: string | null;
@@ -987,6 +1010,39 @@ function expectSeq(value: unknown): ExpectSeq | undefined {
   return input.entry === undefined
     ? { seq: whole('expect.seq', input.seq) }
     : position(input);
+}
+
+export function parseLifecycle(
+  op: LifecycleInput['op'],
+  value: unknown
+): LifecycleInput {
+  const input = object('the request', value);
+  const target = { expect: position(input.expect), ...covered(input) };
+  switch (op) {
+    case 'discard':
+      return { op, ...target };
+    case 'suspend':
+      return {
+        op,
+        ...target,
+        ...(input.environment === undefined
+          ? {}
+          : {
+              environment:
+                input.environment === null
+                  ? null
+                  : exactPath('environment', input.environment),
+            }),
+      };
+    case 'resume':
+      return {
+        op,
+        ...target,
+        ...(input.execute === undefined
+          ? {}
+          : { execute: object('execute', input.execute) as unknown as Proof }),
+      };
+  }
 }
 
 export function parseGet(value: unknown): GetInput {
@@ -2016,6 +2072,14 @@ export function parseInput(op: WorkspaceOp, value: unknown): unknown {
       return parseGet(value);
     case 'sync':
       return parseSync(value);
+    case 'discard':
+      return parseLifecycle(op, value);
+    case 'suspend':
+    case 'resume':
+      return {
+        ...parseLifecycle(op, value),
+        ...historyRead(object('request', value)),
+      };
     case 'members':
       return parseCovered(value);
     case 'files':

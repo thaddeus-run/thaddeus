@@ -141,6 +141,7 @@ export type {
   JournalPosition,
   LandInput,
   LandResult,
+  LifecycleInput,
   ListInput,
   ListResult,
   MembersInput,
@@ -205,6 +206,8 @@ export type {
   BatchSequence,
   CheckpointRecord,
   JournalEntry,
+  Lifecycle,
+  SuspendPoint,
   MembersRecord,
   PathChange,
   ProposalRecord,
@@ -229,3 +232,9 @@ export type {
   DeliveryOptions,
 } from './delivery-client';
 export type { Projection, ProjectionInput } from './protocol';
+export { WorkspaceWorkers } from './lifecycle';
+export type {
+  DevelopmentWorker,
+  LifecycleResult,
+  WorkerTarget,
+} from './lifecycle';

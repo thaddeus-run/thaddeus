@@ -158,6 +158,7 @@ export interface Service {
 
 export async function service(
   opts: {
+    workers?: WorkspacesOptions['workers'];
     backend?: TestBackend;
     clock?: Clock;
     identity?: Identity;
@@ -198,6 +199,7 @@ export async function service(
     custody,
     backend,
     served: servedBy(migrator),
+    workers: opts.workers,
     whileServed: whileServedBy(migrator),
     now: clock.now,
     ...(opts.pageInspect === undefined

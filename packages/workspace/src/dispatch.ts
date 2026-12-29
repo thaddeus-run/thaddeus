@@ -21,6 +21,7 @@ import {
   type FilesInput,
   type GetInput,
   type LandInput,
+  type LifecycleInput,
   type ListInput,
   type MembersInput,
   parseInput,
@@ -204,6 +205,40 @@ export async function callWorkspace(
       return workspaces.members(authorization, id, input as MembersInput);
     case 'share':
       return workspaces.share(authorization, id, input as ShareInput, options);
+    case 'discard':
+      return workspaces.transition(
+        authorization,
+        id,
+        input as LifecycleInput,
+        options
+      );
+    case 'suspend':
+    case 'resume': {
+      if (!bound(call.readDigest))
+        throw new WorkspaceError('malformed', 'missing read digest');
+      const request = input as LifecycleInput & { read: { proof: Proof } };
+      const read = await authority.authorize(
+        call.token,
+        actionFor('get', target, request, call.readDigest),
+        request.read.proof
+      );
+      const execute =
+        request.op === 'resume' && request.execute !== undefined
+          ? await authority.authorize(
+              call.token,
+              actionFor('record-check', target, request, call.readDigest),
+              request.execute
+            )
+          : undefined;
+      return workspaces.transition(
+        authorization,
+        id,
+        request,
+        options,
+        read,
+        execute
+      );
+    }
     case 'coordinate': {
       if (!bound(call.readDigest))
         throw new WorkspaceError('malformed', 'missing coordinate digest');

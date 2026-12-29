@@ -219,6 +219,8 @@ export function createWorkspaceHandler(
       ...(op === 'patch' ||
       op === 'propose' ||
       op === 'update-base' ||
+      op === 'suspend' ||
+      op === 'resume' ||
       op === 'coordinate' ||
       op === 'bisect' ||
       op === 'revert'

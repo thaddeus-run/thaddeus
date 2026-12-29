@@ -9,6 +9,7 @@ import {
 
 import { type WorkspaceClient, WorkspaceRefusal } from './client';
 import { WorkspaceError } from './errors';
+import type { LifecycleResult } from './lifecycle';
 import { CALL_BYTES, CALL_FILES } from './limits';
 import {
   type CheckpointResult,
@@ -48,6 +49,12 @@ export interface Autosave {
   edit(path: string, bytes: Uint8Array | null): Promise<void>;
   /** Wait for the service to commit every change made so far. */
   flush(): Promise<void>;
+  /** Stop editing, drain this outbox and suspend at the acknowledged position. */
+  close(options?: {
+    environment?: string | null;
+  }): Promise<LifecycleResult<'suspended'>>;
+  /** Retire this disposable workspace and clear its local drafts after acknowledgment. */
+  discard(): Promise<LifecycleResult<'discarded'>>;
   /** Flush, then name exactly that journal position. */
   checkpoint(name: string): Promise<CheckpointResult>;
 }
@@ -160,6 +167,14 @@ export async function openAutosave(
     record === undefined ? { absent: true } : { version: record.version };
   let timer: ReturnType<typeof setTimeout> | undefined;
   let error: unknown;
+  let closing = false;
+  function editable(): void {
+    if (closing)
+      throw new WorkspaceError(
+        'wrong_state',
+        'reopen autosave to edit the workspace'
+      );
+  }
   let saving = false;
   let localFailed = false;
   let staging = 0;
@@ -313,6 +328,7 @@ export async function openAutosave(
   }
 
   function schedule(): void {
+    if (closing) return;
     timer ??= setTimeout(() => {
       // The error stays visible and the next flush retries the queue.
       void flushThrough(undefined, true).catch(() => {});
@@ -339,6 +355,7 @@ export async function openAutosave(
       ]);
     },
     async edit(path, bytes) {
+      editable();
       exactPath('an edit path', path);
       if (bytes !== null && !(bytes instanceof Uint8Array)) {
         throw new WorkspaceError(
@@ -368,9 +385,38 @@ export async function openAutosave(
       }
     },
     async flush() {
+      editable();
       await flushThrough();
     },
+    async close({ environment } = {}) {
+      editable();
+      closing = true;
+      try {
+        await flushThrough();
+        return await client.suspend(workspace, box.saved, environment);
+      } catch (failure) {
+        closing = false;
+        throw failure;
+      }
+    },
+    async discard() {
+      editable();
+      closing = true;
+      clearTimeout(timer);
+      timer = undefined;
+      try {
+        await remote;
+        await local;
+        const result = await client.discard(workspace, box.saved);
+        await update((current) => ({ ...current, queue: [], draft: [] }));
+        return result;
+      } catch (failure) {
+        closing = false;
+        throw failure;
+      }
+    },
     async checkpoint(name) {
+      editable();
       parseCheckpoint({ name, retry: name });
       const result = await flushThrough(name);
       if (result === undefined)
