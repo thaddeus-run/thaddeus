@@ -426,6 +426,7 @@ async function transfer(
     cache.promote(part, item.key);
     cache.remove(progress);
   };
+  let resumed: Missing | undefined;
   const saved = cache.get(progress);
   if (saved !== undefined) {
     let record: unknown;
@@ -449,6 +450,7 @@ async function transfer(
         cache.append(part, offset, new Uint8Array());
         item.offset = offset;
         if (offset === item.size) finish(item);
+        else if (item !== missing[0]) resumed = item;
       } else {
         cache.remove(part);
         cache.remove(progress);
@@ -462,7 +464,9 @@ async function transfer(
     const want: RangeRequest[] = [];
     const pending: Missing[] = [];
     let remaining = CALL_BYTES;
-    for (const item of missing) {
+    // An earlier cache hit may now be missing. Finish the saved row alone
+    // before another row can take over the shared partial file.
+    for (const item of resumed === undefined ? missing : [resumed]) {
       if (item.offset === item.size) continue;
       const length = Math.min(remaining, item.size - item.offset);
       want.push([item.row, item.offset, length]);
@@ -483,7 +487,10 @@ async function transfer(
         cache.append(part, item.offset, bytes);
         item.offset += bytes.length;
         cache.put(progress, encode([...binding(item), item.offset]));
-        if (item.offset === item.size) finish(item);
+        if (item.offset === item.size) {
+          finish(item);
+          resumed = undefined;
+        }
       }
     }
   }

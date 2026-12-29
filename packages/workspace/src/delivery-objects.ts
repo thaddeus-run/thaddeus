@@ -18,6 +18,8 @@ import {
   RESPONSE_LIMIT,
 } from './delivery';
 
+const EMPTY_ID = address(new Uint8Array());
+
 // This cache belongs to one service. Only immutable seals enter it. A hit
 // still goes through audited custody and plaintext verification on every read.
 export class DeliveryObjects {
@@ -38,7 +40,12 @@ export class DeliveryObjects {
     const bytes = await store.get(key);
     if (bytes === undefined || !verifyTrustedObject(key, bytes)) invalid();
     const record = decodeRecord(bytes) as StoredContent;
-    if (record.path !== path) invalid();
+    // Empty files never reach parts(), so a false zero would mask a repair.
+    if (
+      record.path !== path ||
+      (record.size === 0) !== (contentId === EMPTY_ID)
+    )
+      invalid();
     const size = record.sealed.ciphertext.byteLength;
     if (size <= RESPONSE_LIMIT && !this.#sealed.has(partition)) {
       for (const [old, item] of this.#sealed) {

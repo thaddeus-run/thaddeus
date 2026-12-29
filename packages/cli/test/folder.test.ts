@@ -7,6 +7,7 @@ import {
 import { WorkspaceClient } from '@thaddeus.run/workspace';
 import { expect, test } from 'bun:test';
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -305,15 +306,19 @@ test('THA-13: resume a sparse folder, expand around local edits and checkpoint o
       exit: 1,
       error: { code: 'unsafe_path' },
     });
-    // One byte in the first batch belongs to the second file. Tear the
-    // suffix reply, then restart with an uncommitted tail on disk.
+    // Prime b, then interrupt the larger selection one byte into z.
     const { id: large } = await client.create();
     await client.write(large, [
       { kind: 'write', path: 'a', bytes: new Uint8Array(8 * 1024 * 1024 - 1) },
     ]);
     await client.write(large, [
+      { kind: 'write', path: 'b', bytes: enc('bb') },
       { kind: 'write', path: 'z', bytes: enc('abc') },
     ]);
+    reads = 0;
+    expect(await folderAt(large, 'resume', 'pull', 'b')).toMatchObject({
+      exit: 1,
+    });
     const offsets: number[] = [];
     intercept = async (req, next) => {
       if (!req.url.endsWith('/objects')) return next(req);
@@ -324,7 +329,9 @@ test('THA-13: resume a sparse folder, expand around local edits and checkpoint o
       await response.body?.cancel();
       throw new Error('lost suffix');
     };
-    expect(await folderAt(large, 'resume', 'pull', 'a', 'z')).toMatchObject({
+    expect(
+      await folderAt(large, 'resume', 'pull', 'a', 'b', 'z')
+    ).toMatchObject({
       exit: 1,
       error: { code: 'unavailable' },
     });
@@ -349,12 +356,24 @@ test('THA-13: resume a sparse folder, expand around local edits and checkpoint o
     expect(readFileSync(join(meta, partial), 'utf8')).toBe('a');
     writeFileSync(join(meta, partial), 'a extra');
     intercept = undefined;
+    const damaged = join(cwd, 'damaged/.thaddeus');
+    cpSync(meta, damaged, { recursive: true });
     expect(await folderAt(large, 'resume', 'pull')).toMatchObject({
       exit: 0,
       bytes: 2,
-      hits: 1,
+      hits: 2,
     });
     expect(readFileSync(join(cwd, 'resume/z'), 'utf8')).toBe('abc');
+    // Fetching a and b again requires staging a second partial. The
+    // already flushed byte of z must still count toward the result.
+    for (const name of readdirSync(damaged))
+      if (name.endsWith('.object')) writeFileSync(join(damaged, name), 'bad');
+    expect(await folderAt(large, 'damaged', 'pull')).toMatchObject({
+      exit: 0,
+      bytes: 8 * 1024 * 1024 + 3,
+      hits: 0,
+    });
+    expect(readFileSync(join(cwd, 'damaged/z'), 'utf8')).toBe('abc');
   } finally {
     server.kill();
     await server.exited;

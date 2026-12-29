@@ -17,6 +17,7 @@ import {
   TOKEN_HEADER,
   WorkspaceClient,
 } from '../src';
+import { journalKey } from '../src/records';
 import {
   bytes,
   everything,
@@ -103,6 +104,16 @@ test('THA-120: live delivery follows readable paths, retained pins survive later
     at: ['checkpoint', id, point.seq],
   });
   expect(text(saved.read('src/lib.rs'))).toBe('new');
+  reads.clear();
+  const { at } = await client.files(id, discovery);
+  const live = await client.deliver({
+    ...options,
+    at: ['workspace', id, at.seq, at.entry, at.membersVersion],
+  });
+  expect(text(live.read('src/lib.rs'))).toBe('later');
+  expect(reads.has(journalKey('acme', 'web', id, 1))).toBe(false);
+  await s.backend.delete(journalKey('acme', 'web', id, at.seq));
+  await refused(client.files(id, discovery), 'invalid_record');
 });
 
 test('THA-120: signed wire requests bind the whole selection and each fresh nonce', async () => {
@@ -360,6 +371,8 @@ test('THA-120: a damaged seal is refused and a repair is visible without restart
   const original = await s.backend.get(path);
   if (original === undefined) throw new Error('missing migrated object');
   const damaged = decodeRecord(original) as StoredContent;
+  await s.backend.put(path, encodeRecord({ ...damaged, size: 0 }));
+  await refused(client.deliver(options), 'invalid_record');
   damaged.sealed.ciphertext[0] ^= 1;
   await s.backend.put(path, encodeRecord(damaged));
   await refused(client.deliver(options), 'invalid_record');

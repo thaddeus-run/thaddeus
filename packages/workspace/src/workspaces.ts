@@ -725,6 +725,9 @@ export class Workspaces {
   readonly #states = new Map<string, State>();
   readonly #bases = new Map<string, Promise<BaseTree>>();
   readonly #deliveryAncestry = new Map<string, string[]>();
+  // One live and one retained fold per cached workspace and cutover.
+  readonly #liveFolds = new WeakMap<State, State>();
+  readonly #checkpointFolds = new WeakMap<State, State>();
   readonly #locks = new Map<string, Promise<void>>();
   readonly #preparations: Map<string, Promise<void>>;
   readonly #analyzerSource: WorkspacesOptions['analyzer'];
@@ -976,13 +979,20 @@ export class Workspaces {
 
   // A cached head can survive the loss of an earlier entry. Walk back from
   // that exact head in bounded groups, reading only this workspace's keys.
-  async #verifyTail(state: State, append = false): Promise<void> {
+  async #verifyTail(
+    state: State,
+    kind: 'resume' | 'append' | 'checkpoint' | 'delivery' = 'resume'
+  ): Promise<void> {
     const { seq, head, meta } = state;
     const { tenant, repo, id } = meta;
     let expected = head;
-    for (let end = seq; end > 0; end -= FOLD_WINDOW) {
+    // Delivery already verified the prefix for this exact pin. Recheck
+    // its stored tip and the gap after it. Durable writes and resume still
+    // require the entire journal to be present in authoritative storage.
+    const through = kind === 'delivery' ? Math.max(0, seq - 1) : 0;
+    for (let end = seq; end > through; end -= FOLD_WINDOW) {
       const entries = await Promise.all(
-        Array.from({ length: Math.min(end, FOLD_WINDOW) }, (_, i) =>
+        Array.from({ length: Math.min(end - through, FOLD_WINDOW) }, (_, i) =>
           this.#journalRecord(state, end - i)
         )
       );
@@ -1015,7 +1025,7 @@ export class Workspaces {
         `missing journal entry ${next} before a later entry`
       );
     if (
-      append &&
+      kind === 'append' &&
       meta.v === 2 &&
       seq > 0 &&
       !(await this.#create(parent + seq, { head }))
@@ -1035,7 +1045,7 @@ export class Workspaces {
     read?: Authorization
   ): Promise<void> {
     const members = state.membersVersion;
-    await this.#verifyTail(state, kind === 'append');
+    await this.#verifyTail(state, kind);
     await Promise.all([
       this.#confirmMembership(state, members),
       this.#authority.recheck(authorization),
@@ -1203,12 +1213,27 @@ export class Workspaces {
         invalid();
       return this.#base(head);
     };
-    const fold = newState(meta);
     const seq = point?.journal.seq ?? state.seq;
     const end = point === undefined ? state.head : point.journal.entry;
-    let base = await load(meta.base);
     if (!integer(seq)) invalid();
-    for (let i = 1; i <= seq; i++) {
+    const cache = point === undefined ? this.#liveFolds : this.#checkpointFolds;
+    const cached = cache.get(state);
+    let fold: State;
+    if (cached === undefined || cached.seq > seq) {
+      fold = newState(meta);
+    } else {
+      // Live reads recheck the selected tip at release. Check a retained
+      // tip or the parent of a new suffix here before reusing its prefix.
+      if (
+        cached.seq > 0 &&
+        (point !== undefined || cached.seq < seq) &&
+        (await this.#journalRecord(state, cached.seq)).id !== cached.head
+      )
+        invalid();
+      fold = cached.seq === seq ? cached : extendDeliveryFold(cached);
+    }
+    let base = await load(fold.base);
+    for (let i = fold.seq + 1; i <= seq; i++) {
       const entry = await this.#journalRecord(state, i);
       for (const change of entry.changes)
         if (this.#current(fold, base, change.path) !== change.before) invalid();
@@ -1253,6 +1278,11 @@ export class Workspaces {
       )
         invalid();
     }
+    if (fold !== cached) {
+      // Only writers consult the retry index. Keep no per-write history.
+      fold.retries.clear();
+      cache.set(state, fold);
+    }
     return { fold, base };
   }
 
@@ -1285,7 +1315,7 @@ export class Workspaces {
       if (pin[0] === 'workspace') {
         await this.#syncJournal(state);
         if (state.seq !== pin[2] || state.head !== pin[3]) throw stale();
-        await this.#verifyTail(state);
+        await this.#verifyTail(state, 'delivery');
         await this.#syncJournal(state);
         if (state.seq !== pin[2] || state.head !== pin[3]) throw stale();
       } else if (
@@ -1329,9 +1359,8 @@ export class Workspaces {
     if (acknowledged !== undefined)
       await this.#acknowledged(state, acknowledged);
     const { fold, base } = await this.#deliveryTree(at, state);
-    fold.membersVersion = members;
     const snapshot = this.#snapshot(
-      fold,
+      { ...fold, membersVersion: members },
       base,
       read,
       access,
@@ -7219,6 +7248,18 @@ function contentOf(
     if (contentId !== null) entries.push({ path, contentId });
   }
   return entries.sort((a, b) => byCodeUnit(a.path, b.path));
+}
+
+// #apply mutates tracked paths and batch counters. Extend a private copy
+// so concurrent readers keep the verified tree at their original pin.
+function extendDeliveryFold(prefix: State): State {
+  const fold = newState(prefix.meta);
+  fold.seq = prefix.seq;
+  fold.head = prefix.head;
+  fold.baseUpdate = prefix.baseUpdate;
+  fold.overlay = structuredClone(prefix.overlay);
+  fold.batches = new Map(prefix.batches);
+  return fold;
 }
 
 // A workspace's state before any of its membership or journal is read.
