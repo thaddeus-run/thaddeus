@@ -170,10 +170,21 @@ export class WorkerEnvironment {
         resolve,
         finish,
       });
-      const exited = worker.exited.then((code) => {
-        this.#outcomes.set(run, code === 0);
-      });
-      return { identity, stdout: worker.stdout, exited, stop: worker.stop };
+      const exited = worker.exited.then(
+        (code) => {
+          this.#outcomes.set(run, code === 0);
+        },
+        () => {
+          throw new Error('Worker teardown failed');
+        }
+      );
+      // Revocation stops the sandbox. Share one promise so a caller that
+      // awaits only stop() also handles any failure to drain the scope.
+      const stop = () => {
+        finish();
+        return exited;
+      };
+      return { identity, stdout: worker.stdout, exited, stop };
     } catch {
       finish();
       // Provider errors and OS diagnostics may contain credentials.
