@@ -415,6 +415,24 @@ export class DurableBackend
     if (row?.r2 != null) await this.#bucket.delete(row.r2);
   }
 
+  // An expired artifact is immutable and already unreadable. Keep its
+  // row and usage until R2 confirms deletion so a failed alarm can retry.
+  // A concurrent rollback can remove the row while the request is in flight.
+  async deleteExpiredArtifact(key: string): Promise<void> {
+    const row = this.#row(key);
+    if (row?.r2 == null) return this.delete(key);
+    const object = row.r2;
+    await this.#bucket.delete(object);
+    this.#storage.transactionSync(() => {
+      const removed = this.#sql.exec(
+        'DELETE FROM kv WHERE k = ? AND r2 = ?',
+        key,
+        object
+      );
+      if (removed.rowsWritten > 0) this.#add(key, -(row.n ?? 0), -1);
+    });
+  }
+
   /**
    * Sizes one slice of the rows written before the storage count existed,
    * in key order from where the last slice ended, and adds them to the

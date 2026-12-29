@@ -4,6 +4,7 @@ import {
   type PutIfResult,
   type VersionedValue,
 } from '@thaddeus.run/store';
+import { workspacePrefix } from '@thaddeus.run/workspace';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 
@@ -14,7 +15,7 @@ import {
 } from '../../../packages/persist/test/conformance';
 import { type Dev, startDev } from './support/dev';
 import { b64, call, evict, probe as probeIn } from './support/trusted';
-import { hook } from './support/usage';
+import { alarm, hook, usage } from './support/usage';
 
 let dev: Dev;
 const tenant = `t${crypto.randomUUID().slice(0, 8)}`;
@@ -38,6 +39,30 @@ const fillHash = (size: number, seed: number): string => {
 const nonceKey = (n: number): string => n.toString(16).padStart(64, '0');
 
 describe('DurableBackend DO SQLite + R2', () => {
+  test('tenant maintenance removes expired artifacts and keeps live ones', async () => {
+    const id = `t${crypto.randomUUID().slice(0, 8)}`;
+    const prefix = workspacePrefix(id, 'web', 'a'.repeat(32)) + 'artifacts/';
+    const digest = 'b'.repeat(64);
+    const expired = prefix + (Date.now() - 1) + '/' + digest;
+    const live = prefix + (Date.now() + 86_400_000) + '/' + digest;
+    for (const key of [expired, live])
+      await probeIn(dev, id, {
+        op: 'putIf',
+        key,
+        absent: true,
+        fill: { size: 65_536, seed: 1 },
+      });
+    await alarm(dev, `tenant/${id}/alarm`);
+    expect(await probeIn(dev, id, { op: 'inspect', key: expired })).toEqual({
+      r2: null,
+      r2Objects: 1,
+    });
+    expect(await probeIn(dev, id, { op: 'get', key: live })).toMatchObject({
+      sha256: fillHash(65_536, 1),
+    });
+    expect(await usage(dev, id)).toMatchObject({ bytes: 65_536, records: 1 });
+  });
+
   test('R2 large-object lifecycle, 50-way putIfAbsent race cleanup, replay nonces, lazy kv_r2 index, legacy version backfill, and restart', async () => {
     // 50-way concurrent putIfAbsent on inline + R2-spilled keys cleans up losing R2 objects.
     expect(

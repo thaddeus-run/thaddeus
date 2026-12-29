@@ -8,6 +8,7 @@ import {
 import { readFileSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { ARTIFACT_BYTES, validateArtifacts } from './output';
 import type { Lease } from './workload';
 
 export interface Execution {
@@ -16,6 +17,7 @@ export interface Execution {
   readonly paths: readonly string[];
   readonly kind: 'build' | 'test' | 'development';
   readonly args: readonly string[];
+  readonly artifacts?: readonly string[];
 }
 
 export interface CheckpointSource {
@@ -33,11 +35,12 @@ export type WorkerInput =
       inputs: Record<string, string>;
       credentials?: { expiresAt: number; secrets: Record<string, string> };
       scheduled?: boolean;
+      output?: { names: readonly string[]; limit: number };
     };
 
 // A fixed Bun toolchain is the only host code mounted in the worker. In
 // particular, no directory from the host, checkout or package cache is shared.
-function sandbox(unit: string) {
+function sandbox(unit: string, upload: boolean) {
   if (
     process.platform !== 'linux' ||
     process.arch !== 'x64' ||
@@ -86,6 +89,9 @@ function sandbox(unit: string) {
       '/usr/bin/bwrap',
       '--unshare-user',
       '--unshare-pid',
+      // With an artifact pipe, leave no same-uid reaper holding a copy
+      // of the writer in the command's /proc.
+      ...(upload ? ['--as-pid-1'] : []),
       '--unshare-net',
       '--unshare-ipc',
       '--unshare-uts',
@@ -143,7 +149,7 @@ function sandbox(unit: string) {
       env: { XDG_RUNTIME_DIR: '/run/user/' + process.getuid?.() },
       stdin: 'pipe',
       stdout: 'pipe',
-      stderr: 'ignore',
+      stderr: upload ? 'pipe' : 'ignore',
     }
   );
 }
@@ -293,7 +299,7 @@ export function workerInputs(inputs: Readonly<Record<string, string>>) {
 // The command gets neither the reader's key nor a channel back to the service.
 export async function startWorker(
   reader: WorkspaceClient | CheckpointSource,
-  { workspace, seq, paths, kind, args }: Execution,
+  { workspace, seq, paths, kind, args, artifacts = [] }: Execution,
   inputs: Readonly<Record<string, string>> = {},
   lease?: Lease
 ) {
@@ -312,7 +318,11 @@ export async function startWorker(
     kind,
   };
   const unit = 'thad-worker-' + identity.id;
-  const child = sandbox(unit);
+  const scheduled = lease?.identity.checkpoint !== undefined;
+  const capture = scheduled && lease.capture;
+  const names = [...artifacts];
+  validateArtifacts(names, []);
+  const child = sandbox(unit, capture && names.length > 0);
   const lifetime = new AbortController();
   let scope: string | undefined;
   const cancel = () => {
@@ -372,13 +382,14 @@ export async function startWorker(
       }),
     ]);
     // Never expose the qualification pipe to a credentialed command.
-    if (lease !== undefined) await child.stdout.cancel();
+    if (lease !== undefined && !capture) await child.stdout.cancel();
     const input: WorkerInput = {
       id: identity.id,
       args,
       inputs: env,
       credentials,
-      scheduled: lease?.identity.checkpoint !== undefined,
+      scheduled,
+      ...(capture ? { output: { names, limit: ARTIFACT_BYTES } } : {}),
     };
     const line = JSON.stringify(input) + '\n';
     lifetime.signal.throwIfAborted();
@@ -391,6 +402,7 @@ export async function startWorker(
     return {
       identity,
       stdout,
+      upload: child.stderr,
       exited,
       stop,
       interrupted: () =>

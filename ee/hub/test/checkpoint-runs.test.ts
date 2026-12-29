@@ -15,7 +15,8 @@ import {
 } from '../../../packages/workspace/test/helpers';
 import { RunnerPool } from '../runner/dispatch';
 import { RunQueue } from '../runner/queue';
-import { WorkerEnvironment } from '../runner/workload';
+import { DependencyCache, WorkerEnvironment } from '../runner/workload';
+import { runOutput } from '../src/trusted/run-output';
 import { inspectWorkspace } from '../src/trusted/workspace-inspection';
 
 test('THA-137: duplicate and recovered jobs use only their own checkpoint, environment and attempt', async () => {
@@ -62,12 +63,19 @@ test('THA-137: duplicate and recovered jobs use only their own checkpoint, envir
       approval: 'automatic' as const,
       secrets: new Map(),
     };
-    const env = new WorkerEnvironment({
-      ...settings,
-      dependencies: new Map([
-        ['fixture/index.js', bytes("export default 'cached'")],
-      ]),
-    });
+    const modules = new Map([
+      ['fixture/index.js', bytes("export default 'cached'")],
+    ]);
+    const dependencies = new DependencyCache(settings, modules);
+    const env = new WorkerEnvironment({ ...settings, dependencies });
+    for (const change of [
+      { tenant: 'other' },
+      { repo: 'other' },
+      { approval: 'required' },
+    ] as const)
+      expect(
+        () => new WorkerEnvironment({ ...settings, ...change, dependencies })
+      ).toThrow();
     const job = {
       retry: 'import',
       checkpoint,
@@ -172,8 +180,20 @@ test('THA-137: duplicate and recovered jobs use only their own checkpoint, envir
       { ...job, retry: 'again', inputs: { MODE: 'recorded' } },
       env
     );
-    await pool.dispatch(restart, repeat.id, env);
+    const pinned = new WorkerEnvironment({
+      ...settings,
+      dependencies: modules,
+    });
+    const original = modules.get('fixture/index.js');
+    modules.set('fixture/index.js', bytes('throw 1'));
+    expect(pool.dispatch(restart, repeat.id, env)).rejects.toThrow(
+      'Worker credentials unavailable'
+    );
+    expect((await restart.status(repeat.id)).status).toBe('lost');
+    await pool.dispatch(restart, repeat.id, pinned);
     expect((await restart.status(repeat.id)).status).toBe('passed');
+    if (original === undefined) throw new Error('Missing fixture');
+    modules.set('fixture/index.js', original);
 
     for (const [command, status] of [
       ['process.exit(137)', 'failed'],
@@ -233,6 +253,197 @@ test('THA-137: duplicate and recovered jobs use only their own checkpoint, envir
     }
     expect((await queue.status(dev.id)).status).toBe('cancelled');
     expect(await pool.dispatch(queue, dev.id, env)).toBe(false);
+  } finally {
+    await guard.release();
+    cleanup();
+  }
+}, 30_000);
+
+test('THA-139: resume one execution and publish only complete, authorized output', async () => {
+  if (
+    process.platform !== 'linux' ||
+    process.arch !== 'x64' ||
+    process.getuid?.() === 0
+  )
+    return;
+  const { dir, cleanup } = tempDir();
+  const backend = new FileBackend(dir);
+  const guard = await guardNode(backend);
+  try {
+    const hub = await service({ backend, clock: new WallClock() });
+    const owner = Identity.create();
+    const guest = Identity.create();
+    await migrated(
+      hub,
+      [owner, guest].map((who) => ({ who, grants: editor() })),
+      [{ 'src/value': 'checkpoint' }]
+    );
+    const key = await holder(hub, owner);
+    const read = await key.can('read');
+    const edit = await key.can('edit');
+    const workspace = (await hub.workspaces.create(edit, { retry: 'create' }))
+      .id;
+    const checkpoint = await hub.workspaces.checkpoint(edit, workspace, {
+      name: 'output',
+      retry: 'save',
+    });
+    const queue = new RunQueue(hub, workspace, read, edit, guard);
+    const env = new WorkerEnvironment({
+      tenant: 'acme',
+      repo: 'web',
+      name: 'ci',
+      approval: 'automatic',
+      secrets: new Map([['TOKEN', () => Promise.resolve('synthetic-only')]]),
+    });
+    const pool = new RunnerPool({ limit: 1, leaseMs: 900 });
+    const job = {
+      retry: 'publish',
+      checkpoint,
+      kind: 'build' as const,
+      paths: ['src/value'],
+      artifacts: ['result.bin'],
+      args: [
+        '-e',
+        `
+        console.log('first');
+        await Bun.sleep(1250);
+        console.error('last\\x1b[2J\\r<script>\\u202e');
+        await Bun.write('result.bin', Bun.file('src/value'));
+        console.log('x'.repeat(1_000_000));
+      `,
+      ],
+    };
+    for (const change of [{ secrets: ['TOKEN'] }, { artifacts: ['../file'] }])
+      expect(queue.schedule({ ...job, ...change }, env)).rejects.toMatchObject({
+        code: 'malformed',
+      });
+    const { id } = await queue.schedule(job, env);
+    const running = pool.dispatch(queue, id, env);
+    try {
+      const deadline = Date.now() + 5000;
+      while (
+        (await queue.status(id)).status !== 'running' &&
+        Date.now() < deadline
+      )
+        await Bun.sleep(10);
+      const { execution } = await queue.status(id);
+      if (execution === null) throw new Error('No live execution');
+      const target = { workspace, id, execution };
+      const first = runOutput(hub, read, { ...target, after: 0 });
+      let line;
+      for await (const chunk of first) {
+        line = JSON.parse(new TextDecoder().decode(chunk));
+        if (line.log !== '') break;
+      }
+      expect(line).toMatchObject({
+        status: 'running',
+        log: 'first\n',
+        next: 6,
+        artifacts: [],
+      });
+      await running;
+      const fresh = await hub.reopen(new FileBackend(dir));
+      const auth = await (await holder(fresh, owner)).can('read');
+      const page = await runOutput(fresh, auth, { ...target, after: 6 }).next();
+      const last = JSON.parse(new TextDecoder().decode(page.value));
+      expect(last).toMatchObject({
+        revision: checkpoint.revision,
+        status: 'passed',
+        truncated: true,
+        artifacts: [{ name: 'result.bin', size: 10 }],
+      });
+      expect(last.log).toStartWith('last');
+      for (const control of ['\x1b', '\r', '<', '>', '\u202e'])
+        expect(last.log).not.toContain(control);
+      expect(last.log.length).toBeLessThan(20_000);
+      const artifact = { ...target, artifact: 'result.bin' };
+      const other = await (await holder(hub, guest)).can('read');
+      for (const [version, paths] of [
+        ['src/**'],
+        ['**'],
+        ['src/**'],
+      ].entries()) {
+        await hub.workspaces.share(edit, workspace, {
+          members: [{ did: guest.did, scopes: ['read'], paths }],
+          expectedVersion: version,
+        });
+        const data = runOutput(hub, other, artifact).next();
+        if (version === 1)
+          expect((await data).value).toEqual(bytes('checkpoint'));
+        else expect(data).rejects.toMatchObject({ code: 'not_found' });
+      }
+      for (const change of [
+        { execution: 'another' },
+        { artifact: 'other' },
+        { id: 'a'.repeat(64) },
+      ])
+        expect(
+          runOutput(hub, read, { ...artifact, ...change }).next()
+        ).rejects.toMatchObject({ code: 'not_found' });
+    } finally {
+      await running;
+    }
+    for (const request of [
+      {
+        ...job,
+        retry: 'partial',
+        artifacts: ['result.bin', 'missing'],
+        args: ['-e', "await Bun.write('result.bin','partial')"],
+      },
+      {
+        ...job,
+        retry: 'secret',
+        artifacts: [],
+        secrets: ['TOKEN'],
+        args: ['-e', 'console.log(process.env.THAD_SECRET_TOKEN)'],
+      },
+    ]) {
+      const scheduled = await queue.schedule(request, env);
+      await pool.dispatch(queue, scheduled.id, env);
+      const { execution, status } = await queue.status(scheduled.id);
+      if (execution === null) throw new Error('Missing execution');
+      expect(status).toBe(request.retry === 'secret' ? 'finished' : 'failed');
+      const target = { workspace, id: scheduled.id, execution };
+      expect(
+        runOutput(hub, read, { ...target, artifact: 'result.bin' }).next()
+      ).rejects.toMatchObject({ code: 'not_found' });
+      if (status === 'finished')
+        expect(
+          runOutput(hub, read, { ...target, after: 0 }).next()
+        ).rejects.toMatchObject({ code: 'not_found' });
+    }
+    const brief = new RunQueue(
+      { ...hub, retentionMs: 350 },
+      workspace,
+      read,
+      edit,
+      guard
+    );
+    const short = await brief.schedule(
+      {
+        ...job,
+        retry: 'expire',
+        args: ['-e', "await Bun.write('result.bin','temporary')"],
+      },
+      env
+    );
+    await pool.dispatch(brief, short.id, env);
+    const { execution } = await brief.status(short.id);
+    if (execution === null) throw new Error('Missing execution');
+    const target = {
+      workspace,
+      id: short.id,
+      execution,
+      artifact: 'result.bin',
+    };
+    expect((await runOutput(hub, read, target).next()).value).toEqual(
+      bytes('temporary')
+    );
+    await Bun.sleep(710);
+    expect(runOutput(hub, read, target).next()).rejects.toMatchObject({
+      code: 'not_found',
+    });
+    expect((await queue.status(short.id)).status).toBe('passed');
   } finally {
     await guard.release();
     cleanup();

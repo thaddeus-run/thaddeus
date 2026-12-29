@@ -29,6 +29,7 @@ import {
   type RunRecord,
   type RunState,
 } from '../src/trusted/run-state';
+import { Capture, type receiveArtifacts, validateArtifacts } from './output';
 import { type CheckpointSource, type Execution, workerInputs } from './start';
 import type { WorkerEnvironment } from './workload';
 
@@ -38,9 +39,10 @@ interface Service {
   readonly custody: KeyCustody;
   readonly workspaces: Pick<Workspaces, 'get' | 'checkpoints'>;
   readonly migrator: Migrator;
+  readonly retentionMs?: number;
 }
 
-type Request = Pick<Execution, 'paths' | 'args'> &
+type Request = Pick<Execution, 'paths' | 'args' | 'artifacts'> &
   (
     | { readonly kind: 'development' }
     | { readonly kind: 'build' | 'test'; readonly timeoutMs?: number }
@@ -81,7 +83,14 @@ export class RunQueue {
   ) {
     // Hub's DurableBackend has shared CAS. FileBackend needs the same
     // single-writer guard as the server, including on each subsequent write.
-    const { backend } = service;
+    const { backend, retentionMs } = service;
+    if (
+      retentionMs !== undefined &&
+      (!Number.isSafeInteger(retentionMs) ||
+        retentionMs < 1 ||
+        retentionMs > 365 * 86_400_000)
+    )
+      throw new RangeError('Invalid output retention');
     if (backend.conditionalWrites !== 'shared') {
       if (
         guard === undefined ||
@@ -139,7 +148,7 @@ export class RunQueue {
   ): Promise<RunState> {
     const { tenant, repo } = this.#read;
     const workspace = this.#workspace;
-    const { retry, kind, paths, args, inputs, secrets } =
+    const { retry, kind, paths, args, inputs, secrets, artifacts } =
       structuredClone(request);
     const checkpoint = {
       seq: request.checkpoint.seq,
@@ -169,6 +178,7 @@ export class RunQueue {
     await this.#authorize();
     workerInputs(inputs ?? {});
     environment.validateSecrets(secrets ?? []);
+    validateArtifacts(artifacts ?? [], secrets ?? []);
     const { backend, workspaces, custody } = this.#service;
     const page = await workspaces.checkpoints(this.#read, workspace, {
       after: checkpoint.seq - 1,
@@ -187,6 +197,7 @@ export class RunQueue {
       kind,
       paths,
       args,
+      ...((artifacts?.length ?? 0) > 0 ? { artifacts } : {}),
       inputs: inputs ?? {},
       secrets: secrets ?? [],
       environment: profile,
@@ -327,17 +338,39 @@ export class RunQueue {
       attempt: state.attempt + 1,
       execution: grant.identity.id,
     };
+    const capture = definition.secrets.length === 0 ? new Capture() : undefined;
+    const stage = (
+      files?: NonNullable<Awaited<ReturnType<typeof receiveArtifacts>>>
+    ) =>
+      capture?.save(
+        this.#service,
+        this.#edit,
+        this.#workspace,
+        key,
+        attempt,
+        files
+      );
     let expected = version;
     let until = expiresAt;
     const update = async (
-      status: Exclude<RunState['status'], 'queued' | 'cancelled'>
+      status: Exclude<RunState['status'], 'queued' | 'cancelled'>,
+      staged?: RunRecord['output']
     ) => {
       await this.#authorize();
+      if (Date.now() >= until) return false;
+      const output =
+        status === 'starting'
+          ? undefined
+          : (status === 'passed' || status === 'failed') && staged !== undefined
+            ? staged
+            : await stage();
       const now = Date.now();
-      if (now >= until) return false;
+      if (now >= until || (output !== undefined && output.expiresAt <= now))
+        return false;
       const active = status === 'starting' || status === 'running';
       const next: RunRecord = {
         definition: record.definition,
+        ...(output !== undefined ? { output } : {}),
         state: { ...attempt, status },
         leaseUntil: active
           ? Math.min(now + leaseMs, expiresAt, sessionEnd())
@@ -359,6 +392,8 @@ export class RunQueue {
     }
     return {
       grant,
+      capture,
+      stage,
       definition,
       update,
       onRenew: (refresh: () => Promise<void>) => {

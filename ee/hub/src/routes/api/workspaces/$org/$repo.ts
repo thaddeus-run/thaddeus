@@ -7,16 +7,15 @@ export const Route = createFileRoute('/api/workspaces/$org/$repo')({
   server: {
     handlers: {
       GET: ({ params, request }) =>
-        withViewer(async (viewer) =>
-          Response.json(
-            await workspacePage(
-              viewer,
-              params.org,
-              params.repo,
-              new URL(request.url).searchParams
-            )
-          )
-        ),
+        withViewer(async (viewer) => {
+          const page = await workspacePage(
+            viewer,
+            params.org,
+            params.repo,
+            new URL(request.url).searchParams
+          );
+          return page instanceof Response ? page : Response.json(page);
+        }),
     },
   },
 });
