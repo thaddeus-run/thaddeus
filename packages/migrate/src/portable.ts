@@ -1,4 +1,8 @@
-import type { Authorization, EvidenceRecord } from '@thaddeus.run/authority';
+import {
+  type Authorization,
+  effectiveMembers,
+  type EvidenceRecord,
+} from '@thaddeus.run/authority';
 import { type Identity, PublicIdentity } from '@thaddeus.run/identity';
 import { address, encodeRecord } from '@thaddeus.run/store';
 
@@ -212,7 +216,7 @@ export async function exportPortable(
     evidence,
     policy: {
       version: policy.version,
-      members: policy.members
+      members: effectiveMembers(policy)
         .map((m) => ({ ...m, grants: m.grants.filter((g) => g.repo === repo) }))
         .filter((m) => m.grants.length > 0),
       landing: (policy.landing ?? []).filter((l) => l.repo === repo),

@@ -118,11 +118,13 @@ async function provision(
     admin: admin.did,
     expectedVersion: policy.version,
     policy: {
-      admins: policy.admins,
-      landing: policy.landing,
+      ...policy,
       members: [
         ...policy.members.filter((m) => m.subject !== owner),
-        { ...member, grants: [...(existing?.grants ?? []), grant] },
+        {
+          ...(existing ?? member),
+          grants: [...(existing?.grants ?? []), grant],
+        },
       ],
     },
   };

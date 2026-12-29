@@ -2,6 +2,14 @@ import { assertDid, byCodeUnit } from './codec';
 import { AuthorityError } from './errors';
 import { type HolderKey, POLICY_DOMAIN, type Proof, proveBody } from './proof';
 import {
+  canonicalRoles,
+  canonicalTeams,
+  effectiveMembers,
+  type GrantLimit,
+  type RoleGrant,
+  type Team,
+} from './roles';
+import {
   assertKind,
   assertName,
   assertPattern,
@@ -18,6 +26,7 @@ export interface PolicyMember {
   readonly subject: string;
   readonly kind: PrincipalKind;
   readonly grants: readonly Grant[];
+  readonly roles?: readonly RoleGrant[];
 }
 
 // What a landing on one view needs besides an integrate authorization:
@@ -43,6 +52,7 @@ export interface LandingRule {
 export interface PolicyBody {
   readonly admins: readonly string[];
   readonly members: readonly PolicyMember[];
+  readonly teams?: readonly Team[];
   // The rules for landing on particular views. Absent when there are none,
   // so a policy without rules signs and encodes as it did before rules
   // existed.
@@ -63,6 +73,8 @@ export interface TenantPolicy extends PolicyBody {
   readonly version: number;
   readonly changedBy: string | null;
   readonly changedAt: number;
+  // Computed at publication, never supplied by the administrator.
+  readonly limits?: readonly GrantLimit[];
 }
 
 // `service` is the DID of the service asked, as in an issue request.
@@ -100,16 +112,22 @@ export function canonicalPolicyBody(body: PolicyBody): PolicyBody {
       );
     }
     seen.add(member.subject);
+    const roles =
+      member.roles === undefined ? [] : canonicalRoles(member.roles);
     return {
       subject: member.subject,
       kind: member.kind,
       grants: canonicalGrants(member.grants),
+      ...(roles.length === 0 ? {} : { roles }),
     };
   });
+  const teams =
+    body.teams === undefined ? [] : canonicalTeams(body.teams, seen);
   const landing = canonicalLandingRules(body.landing);
   return {
     admins: [...new Set(body.admins)].sort(byCodeUnit),
     members: members.sort((a, b) => byCodeUnit(a.subject, b.subject)),
+    ...(teams.length === 0 ? {} : { teams }),
     ...(landing.length === 0 ? {} : { landing }),
   };
 }
@@ -263,10 +281,19 @@ export function proveChangePolicy(
   return proveBody(admin, POLICY_DOMAIN, policyChangeBody(change), options);
 }
 
+// Authority only calls this with immutable policy versions. Resolve team
+// membership once per version, including when a peer loads it from storage.
+const resolved = new WeakMap<TenantPolicy, Map<string, PolicyMember>>();
+
 /** The member entry for `subject`, or undefined when it holds nothing. */
 export function memberOf(
   policy: TenantPolicy,
   subject: string
 ): PolicyMember | undefined {
-  return policy.members.find((member) => member.subject === subject);
+  let members = resolved.get(policy);
+  if (members === undefined) {
+    members = new Map(effectiveMembers(policy).map((m) => [m.subject, m]));
+    resolved.set(policy, members);
+  }
+  return members.get(subject);
 }

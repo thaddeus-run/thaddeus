@@ -30,7 +30,7 @@ Browsers, external agents and integration workers all go through it.
   view. It refuses every landing that changes those paths until the reviewer
   withdraws it. It also lapses when the credential that recorded it is revoked
   or the policy removes veto authority over those paths. The credential expiring
-  does not lift it.
+  does not lift it. Restoring veto authority does not revive a lapsed veto.
 - `Authority.queue` and `redeem` carry an authorization through a work queue and
   re-check it when the work starts.
 
@@ -142,6 +142,63 @@ On `stale_head` the base moved: rebuild on the new head and record the evidence
 again. After an unknown outcome, retry with the same attempt and the same input.
 An authorization belongs to the `Authority` that issued it, so after a restart,
 or once it has expired, authorize the same principal again first.
+
+## Grant access through a team
+
+Each organization is one tenant. List each member DID once in `members`. A
+member can have explicit grants, named roles, or both. A team has a unique name
+within the tenant, a list of member DIDs and the roles they inherit.
+
+| Repository role | Scopes                                                    |
+| --------------- | --------------------------------------------------------- |
+| `read`          | `read`                                                    |
+| `write`         | `read`, `edit`                                            |
+| `maintain`      | `read`, `edit`, `approve`, `integrate`                    |
+| `admin`         | `read`, `edit`, `approve`, `integrate`, `execute`, `veto` |
+
+Only the tenant's `admins` can sign policy changes. Even a repository `admin`
+stays within its paths. Because execution and veto require file authority, use
+`read`, `write` or `maintain` for symbol assignments.
+
+```ts
+const policy = await authority.createTenant('acme', {
+  admins: [admin.did],
+  members: [
+    {
+      subject: alice.did,
+      kind: 'human',
+      grants: [{ repo: 'app', paths: ['docs/**'], scopes: ['edit'] }],
+    },
+  ],
+  teams: [
+    {
+      name: 'dev',
+      members: [alice.did],
+      roles: [{ repo: 'app', paths: ['src/**'], role: 'write' }],
+    },
+  ],
+});
+```
+
+Use `effectiveMembers(policy)` to see the grants members can request with
+`issue`. Edit the original assignments in `policy` and sign the replacement with
+`proveChangePolicy`. Remove a departing member from the roster and every team in
+that same change. The usual exclusions, delegation bounds and landing rules
+apply to the combined grants.
+
+Changing the team's role to `read` stops Alice's next edit under `src/`,
+including edits delegated to an agent or waiting in a queue. Her session can
+still read there and edit under `docs/`. Restoring `write` requires a fresh
+credential for that edit. A policy change cannot recall plaintext already
+delivered.
+
+`authority.audit('acme')` returns the actor, time and policy version. The
+`policy` field identifies provisioning or tenant admin authority and lists the
+changed entries before and after the edit in `removed` and `added`. Successful
+changes share their durable record with the policy version, so a retry produces
+one entry. Use the same authority version on all processes before enabling
+roles. Older readers cannot use a policy with roles or outstanding limits on
+earlier credentials.
 
 ## Limit automated landings
 
