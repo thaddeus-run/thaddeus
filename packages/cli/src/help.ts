@@ -45,6 +45,7 @@ History & meaning
   releases [tag]                  list releases or show one
 
 Access & trust
+  verify <repo> [--checkpoint FILE]  check signed history against independent receipts
   grant  <did> [--paths a,b] [--max-changes N] [--max-spend N]  grant push to a DID/agent
   revoke <did>                                  revoke a grant and rotate keys
   grants                                        list active grants
@@ -234,6 +235,18 @@ thaddeus hub agent --renew <file> [--ttl 15m] [--json]
   leading https:// argument (create <url> <repo>), else your default
   ('thaddeus use'). You become its owner and sign the empty 'main' head.
   Delegates may upload signed operations, but only you can sign shared heads.`,
+
+  verify: `thaddeus verify <repo> [--server URL] [--checkpoint FILE]... [--trust-host DID]... [--json]
+
+  Fetch all published views into memory and check signed records without
+  changing a checkout. Supply one trusted served-head receipt (JSON) per view,
+  obtained independently or saved earlier with its owner and service keys
+  authenticated. Each receipt also trusts its signer for attestations.
+  Use --trust-host for additional trusted attesters.
+
+  Without a checkpoint the command checks internal consistency and exits 1
+  with unverifiable_host. The JSON report includes current receipts. Two
+  clones from the same host cannot rule out unknown withheld commits.`,
 
   clone: `thaddeus clone <repo> [dir] [--server <url>] [--owner <did>] [--json]
 

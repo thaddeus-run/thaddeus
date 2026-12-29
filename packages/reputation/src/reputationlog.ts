@@ -37,6 +37,7 @@ export interface Profile {
 export class ReputationLog {
   readonly #backend: Backend | undefined;
   readonly #records: Map<string, Contribution> = new Map();
+  readonly #issuedByRepo = new Map<string, Map<string, Contribution>>();
   readonly #recordsBySubject = new Map<string, Map<string, Contribution>>();
   readonly #portableBySubject = new Map<string, Set<string>>();
 
@@ -69,7 +70,7 @@ export class ReputationLog {
           decodeRecord(bytes) as ReputationArchive
         );
         for (const c of archive.contributions) {
-          log.#index(c);
+          log.#index(c, 'import');
         }
       } catch {
         continue; // corrupt or old import archive — skip the whole batch
@@ -108,6 +109,14 @@ export class ReputationLog {
     return [...(this.#recordsBySubject.get(subject)?.values() ?? [])].sort(
       compareContributions
     );
+  }
+
+  // An audit cannot discover all contributors from the authors in a clone.
+  // Include untrusted records so the reader checks both signatures itself.
+  *iterateRepositoryContributions(
+    repo: string
+  ): IterableIterator<Contribution> {
+    yield* this.#issuedByRepo.get(repo)?.values() ?? [];
   }
 
   // Export every genuine dual-signed proof for the subject. Host trust is a
@@ -163,7 +172,7 @@ export class ReputationLog {
       await this.#backend.put(key, encodeRecord(delta));
     }
     for (const c of missing) {
-      this.#index(c);
+      this.#index(c, 'import');
     }
     return {
       imported: missing.length,
@@ -173,8 +182,20 @@ export class ReputationLog {
   }
 
   /** Indexes one immutable content record for bounded subject-wide traversal. */
-  #index(contribution: Contribution): void {
+  #index(
+    contribution: Contribution,
+    source: 'local' | 'import' = 'local'
+  ): void {
     const key = contributionContentKey(contribution);
+    // Portable archives may refer to another host's repository of the same name.
+    // A local issuance still counts if the same proof was imported first.
+    if (source === 'local') {
+      const records =
+        this.#issuedByRepo.get(contribution.repo) ??
+        new Map<string, Contribution>();
+      records.set(key, contribution);
+      this.#issuedByRepo.set(contribution.repo, records);
+    }
     if (this.#records.has(key)) return;
     this.#records.set(key, contribution);
     const subjectRecords =

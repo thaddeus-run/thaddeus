@@ -69,6 +69,11 @@ import {
 } from '@thaddeus.run/store';
 
 import { bundleFor, encodeUnits, pushUnits } from './bundle';
+import {
+  type VerificationOptions,
+  type VerificationReport,
+  verifyRepository,
+} from './verify';
 
 // The most bytes one push request carries. Half the server's 16 MiB default
 // body cap, so a batch fits with room to spare and the server never holds
@@ -491,6 +496,28 @@ export class Client {
     });
     const body = (await this.#ok(res)) as { name: string; owner: string };
     return { name: body.name, owner: body.owner };
+  }
+
+  /** Read every served page afresh, without filtering records or changing local pins. */
+  async verifyRepository(
+    name: string,
+    options: VerificationOptions = {}
+  ): Promise<VerificationReport> {
+    return verifyRepository(name, options, async (path) => {
+      const pages = await this.#collectPages(async (cursor) => {
+        const url = this.#pageUrl(
+          `/repos/${encodeURIComponent(name)}/${path}`,
+          { cursor }
+        );
+        const body = await this.#ok(await this.#fetch(new Request(url)));
+        const next =
+          body !== null && typeof body === 'object' && 'nextCursor' in body
+            ? body.nextCursor
+            : undefined;
+        return { body, nextCursor: this.#nextCursor(next) };
+      });
+      return pages.map((page) => page.body);
+    });
   }
 
   // Pull a view's reachable bundle by draining revision-bound pages from one
