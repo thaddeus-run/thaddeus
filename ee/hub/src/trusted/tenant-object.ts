@@ -352,7 +352,17 @@ export class TenantObject extends DurableObject<HubEnv> {
       )
       .toArray()
       .map((row) => row.k);
-    await collectRunOutput(backend, this.#tenant, keys);
+    // A bad record or unavailable object must not block other workspaces,
+    // the daily usage copy or the next alarm. Retry on the next full pass.
+    let failed = 0;
+    for (const key of keys) {
+      try {
+        await collectRunOutput(backend, this.#tenant, key);
+      } catch {
+        failed++;
+      }
+    }
+    if (failed > 0) console.error('Run output cleanup failed', { failed });
     if (keys.length === 32) {
       await storage.put('output-cursor', keys[31]);
       await storage.setAlarm(Date.now() + 1000);

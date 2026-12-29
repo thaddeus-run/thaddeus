@@ -155,33 +155,31 @@ export async function* runOutput(
 export async function collectRunOutput(
   backend: DurableBackend,
   tenant: string,
-  keys: readonly string[]
+  key: string
 ) {
   const now = Date.now();
   const prefix = 'trusted/' + tenant + '/';
-  for (const key of keys) {
-    if (!key.startsWith(prefix)) continue;
-    const match =
-      /^[0-9a-f]{64}\/workspace\/[0-9a-f]{32}\/(?:artifacts\/(\d+)\/[0-9a-f]{64}|runs\/([0-9a-f]{64})|stale-output\/[0-9a-f-]{36})$/.exec(
-        key.slice(prefix.length)
-      );
-    if (match === null) continue;
-    const [, expiry, id] = match;
-    if (id === undefined) {
-      if (expiry === undefined || Number(expiry) <= now)
-        await backend.deleteExpiredOutput(key);
-      continue;
-    }
-    const stored = await backend.getVersioned(key);
-    if (stored === undefined) continue;
-    const { output, ...record } = readRun(stored.bytes, id);
-    if (
-      record.leaseUntil === null &&
-      output !== undefined &&
-      output.expiresAt <= now
-    )
-      await backend.putIf(key, encodeRecord(record), {
-        version: stored.version,
-      });
+  if (!key.startsWith(prefix)) return;
+  const match =
+    /^[0-9a-f]{64}\/workspace\/[0-9a-f]{32}\/(?:artifacts\/(\d+)\/[0-9a-f]{64}|runs\/([0-9a-f]{64})|stale-output\/[0-9a-f-]{36})$/.exec(
+      key.slice(prefix.length)
+    );
+  if (match === null) return;
+  const [, expiry, id] = match;
+  if (id === undefined) {
+    if (expiry === undefined || Number(expiry) <= now)
+      await backend.deleteExpiredOutput(key);
+    return;
   }
+  const stored = await backend.getVersioned(key);
+  if (stored === undefined) return;
+  const { output, ...record } = readRun(stored.bytes, id);
+  if (
+    record.leaseUntil === null &&
+    output !== undefined &&
+    output.expiresAt <= now
+  )
+    await backend.putIf(key, encodeRecord(record), {
+      version: stored.version,
+    });
 }

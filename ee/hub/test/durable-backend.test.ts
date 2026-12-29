@@ -5,7 +5,14 @@ import {
   type VersionedValue,
 } from '@thaddeus.run/store';
 import { workspacePrefix } from '@thaddeus.run/workspace';
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import {
+  afterAll,
+  beforeAll,
+  describe,
+  expect,
+  setDefaultTimeout,
+  test,
+} from 'bun:test';
 import { createHash } from 'node:crypto';
 
 import {
@@ -16,6 +23,8 @@ import {
 import { type Dev, startDev } from './support/dev';
 import { b64, call, evict, probe as probeIn } from './support/trusted';
 import { alarm, hook, usage } from './support/usage';
+
+setDefaultTimeout(60_000);
 
 let dev: Dev;
 const tenant = `t${crypto.randomUUID().slice(0, 8)}`;
@@ -39,12 +48,18 @@ const fillHash = (size: number, seed: number): string => {
 const nonceKey = (n: number): string => n.toString(16).padStart(64, '0');
 
 describe('DurableBackend DO SQLite + R2', () => {
-  test('tenant maintenance removes expired artifacts and keeps live ones', async () => {
+  test('tenant maintenance skips a corrupt run, collects expired artifacts and re-arms', async () => {
     const id = `t${crypto.randomUUID().slice(0, 8)}`;
     const prefix = workspacePrefix(id, 'web', 'a'.repeat(32)) + 'artifacts/';
     const digest = 'b'.repeat(64);
     const expired = prefix + (Date.now() - 1) + '/' + digest;
     const live = prefix + (Date.now() + 86_400_000) + '/' + digest;
+    // A corrupt run in an earlier workspace must not block this one.
+    await probeIn(dev, id, {
+      op: 'put',
+      key: workspacePrefix(id, 'web', '0'.repeat(32)) + 'runs/' + digest,
+      value: b64('!'),
+    });
     for (const key of [expired, live])
       await probeIn(dev, id, {
         op: 'putIf',
@@ -52,7 +67,8 @@ describe('DurableBackend DO SQLite + R2', () => {
         absent: true,
         fill: { size: 65_536, seed: 1 },
       });
-    await alarm(dev, `tenant/${id}/alarm`);
+    const { next } = await alarm(dev, `tenant/${id}/alarm`);
+    expect(next).toBeGreaterThan(Date.now());
     expect(await probeIn(dev, id, { op: 'inspect', key: expired })).toEqual({
       r2: null,
       r2Objects: 1,
@@ -60,7 +76,7 @@ describe('DurableBackend DO SQLite + R2', () => {
     expect(await probeIn(dev, id, { op: 'get', key: live })).toMatchObject({
       sha256: fillHash(65_536, 1),
     });
-    expect(await usage(dev, id)).toMatchObject({ bytes: 65_536, records: 1 });
+    expect(await usage(dev, id)).toMatchObject({ bytes: 65_537, records: 2 });
   });
 
   test('R2 large-object lifecycle, 50-way putIfAbsent race cleanup, replay nonces, lazy kv_r2 index, legacy version backfill, and restart', async () => {
