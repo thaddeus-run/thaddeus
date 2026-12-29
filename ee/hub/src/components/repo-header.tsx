@@ -67,7 +67,13 @@ export function VersionViews(props: {
 export function RepoHeader(props: {
   readonly org: string;
   readonly repo: string;
-  readonly current: 'files' | 'changes' | 'search' | 'workspaces' | 'settings';
+  readonly current:
+    | 'files'
+    | 'changes'
+    | 'releases'
+    | 'search'
+    | 'workspaces'
+    | 'settings';
   readonly at?: number;
   readonly public?: boolean;
   readonly visitor?: boolean;
@@ -117,6 +123,15 @@ export function RepoHeader(props: {
         >
           {current === 'changes' && <SegHere id={track} />}
           Changes
+        </Link>
+        <Link
+          to="/$org/$repo/releases"
+          params={{ org: props.org, repo: props.repo }}
+          search={{}}
+          {...open(current === 'releases')}
+        >
+          {current === 'releases' && <SegHere id={track} />}
+          Releases
         </Link>
         {(__HUB_LOCAL__ || (canInspect && props.public === false)) && (
           <Link

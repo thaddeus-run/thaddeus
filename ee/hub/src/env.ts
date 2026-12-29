@@ -24,6 +24,8 @@ export interface HubEnv extends KeyEnv {
   HUB_ORIGIN?: string;
   // Comma-separated emails that may sign in.
   HUB_ALLOWED_EMAILS?: string;
+  // Keyless origins an operator allows the Worker to read releases from.
+  HUB_RELEASE_ORIGINS?: string;
   // Better Auth's secret for signing cookies and tokens.
   HUB_AUTH_SECRET?: string;
   HUB_GITHUB_CLIENT_ID?: string;

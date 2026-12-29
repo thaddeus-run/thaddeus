@@ -1,4 +1,6 @@
 import { Identity, ready } from '@thaddeus.run/identity';
+import { MemoryBackend } from '@thaddeus.run/persist';
+import { signRelease } from '@thaddeus.run/platform';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import { openSession, WorkspaceClient } from '@thaddeus.run/workspace';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
@@ -6,6 +8,8 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { type Browser, chromium, type Page } from 'playwright';
 
+import { Author } from '../../../packages/migrate/test/helpers';
+import { createServer } from '../../../packages/server/src';
 import type { WhyPage } from '../src/server/why';
 import {
   CookieJar,
@@ -13,7 +17,7 @@ import {
   signInByMagicLink,
 } from './support/browser';
 import { codeViewIds, lineOnScreen } from './support/code-lines';
-import type { Dev } from './support/dev';
+import { type Dev, freePort } from './support/dev';
 import { createOrg, linkKeyByHook, setMember, tenantIdOf } from './support/hub';
 import { migrateFrom, migrateRepo } from './support/migrate';
 import { clientDir, startProd } from './support/prod';
@@ -24,6 +28,7 @@ import { evict } from './support/trusted';
 // provenance, and browser worker/streaming behavior on a shared startProd()
 // instance and Chromium browser.
 let dev: Dev;
+let releasePort: number;
 let alice: CookieJar;
 let bob: CookieJar;
 let carol: CookieJar;
@@ -41,7 +46,10 @@ const MANY = 205;
 
 beforeAll(async () => {
   await ready();
-  dev = await startProd();
+  releasePort = await freePort();
+  dev = await startProd({
+    env: { HUB_RELEASE_ORIGINS: `http://127.0.0.1:${releasePort}` },
+  });
   alice = await signInByMagicLink(dev.base, 'alice@hub.test');
   expect((await createOrg(alice, org)).status).toBe(201);
   aliceKey = Identity.create();
@@ -640,6 +648,144 @@ test('/api/why: provenance, agent & foreign keys, grant filtering, pagination, i
   }
   expect((await why(new CookieJar(dev.base), 1)).status).toBe(401);
 });
+
+test('THA-52: only whole-repository readers see live signed releases and damaged tags never pass', async () => {
+  const backend = new MemoryBackend();
+  const api = createServer({
+    backend,
+    defaultPageSize: 1,
+    maxPageSize: 50,
+    paginationCursorCapacity: 2,
+    maxFieldBytes: 512 * 1024,
+  });
+  const listener = Bun.serve({
+    hostname: '127.0.0.1',
+    port: releasePort,
+    fetch: api.fetch.bind(api),
+  });
+  const source = { url: listener.url.origin, fetch: api.fetch.bind(api) };
+  const repo = 'src/shipping';
+  const path = `/${org}/shipping/releases`;
+  const detail = `${path}?tag=v1`;
+  try {
+    const author = await Author.create(source, aliceKey, repo);
+    const heads = await author.publish({ 'app.ts': 'ship me' });
+    await migrateFrom(dev, aliceKey, org, 'shipping', source, repo);
+    expect(await (await alice.fetch(path)).text()).toContain('No releases yet');
+    const signed = signRelease(
+      {
+        repo,
+        tag: 'v1',
+        view: 'main',
+        at: new Date().toISOString(),
+        heads,
+        commits: heads,
+        notes: 'Private shipping notes',
+        artifacts: [
+          {
+            name: 'linux.tar',
+            uri: 'https://downloads.example/linux.tar',
+            sha256: 'a'.repeat(64),
+            size: 42,
+            mediaType: 'application/x-tar',
+          },
+        ],
+      },
+      aliceKey
+    );
+    await author.client.createRelease(repo, signed);
+    for (const tag of ['preview/2', '1', '1.0'])
+      await author.client.createRelease(
+        repo,
+        signRelease(
+          { ...signed, tag, notes: 'Version ' + tag, artifacts: [] },
+          aliceKey
+        )
+      );
+    expect(await (await alice.fetch(`${path}?tag=1.0`)).text()).toContain(
+      'Version 1.0'
+    );
+    const list = await (await alice.fetch(path)).text();
+    expect(list).toContain('preview/2');
+    expect(list).toContain('v1');
+    const html = await (await alice.fetch(detail)).text();
+    for (const text of [
+      '[verified]',
+      signed.id,
+      signed.signed_by,
+      'Private shipping notes',
+      'linux.tar',
+      'a'.repeat(64),
+    ])
+      expect(html).toContain(text);
+    for (const grant of [
+      { paths: ['**'] },
+      { paths: ['**'], except: ['secret/**'] },
+      { paths: ['app.ts'] },
+    ]) {
+      expect(
+        (
+          await setMember(alice, org, 'dave@hub.test', [
+            { repo: 'shipping', scopes: ['read'], ...grant },
+          ])
+        ).status
+      ).toBe(204);
+      const read = await dave.fetch(detail);
+      const allowed = grant.paths[0] === '**' && grant.except === undefined;
+      expect(read.status).toBe(allowed ? 200 : 404);
+      expect((await read.text()).includes('Private shipping notes')).toBe(
+        allowed
+      );
+    }
+    expect((await setMember(alice, org, 'dave@hub.test', [])).status).toBe(204);
+    for (const reader of [dave, carol]) {
+      for (const url of [path, detail]) {
+        const denied = await reader.fetch(url);
+        expect(denied.status).toBe(404);
+        expect(await denied.text()).not.toMatch(
+          /linux\.tar|preview\/2|Private shipping notes/
+        );
+      }
+    }
+    // One full page alone exceeds 4 MiB. The source also defaults to
+    // one history entry per request and has only two cursor slots.
+    for (let i = 0; i < 20; i++)
+      await author.client.createRelease(
+        repo,
+        signRelease(
+          { ...signed, tag: `build-${i}`, notes: 'x'.repeat(210_000) },
+          aliceKey
+        )
+      );
+    for (let i = 0; i < 32; i++)
+      await author.land(await author.commit({ [`part-${i}.ts`]: String(i) }));
+    expect(await (await alice.fetch(path)).text()).toContain('More tags');
+    expect(await (await alice.fetch(detail)).text()).toContain(signed.id);
+    await backend.put(
+      `repo/${repo}/meta/releases/v1`,
+      encodeRecord({
+        ...signed,
+        notes: 'Altered release notes',
+      })
+    );
+    const damaged = await (await alice.fetch(detail)).text();
+    expect(damaged).toContain('[unverified]');
+    expect(damaged).not.toContain('Altered release notes');
+    expect((await alice.fetch(`${path}?tag=missing`)).status).toBe(404);
+    await author.client.deleteRepo(repo);
+    const replacement = await Author.create(source, aliceKey, repo);
+    await replacement.publish({ 'app.ts': 'unrelated' });
+    expect(await (await alice.fetch(path)).text()).toContain(
+      'Could not load releases'
+    );
+  } finally {
+    await listener.stop(true);
+    await api.close();
+  }
+  expect(await (await alice.fetch(path)).text()).toContain(
+    'Could not load releases'
+  );
+}, 60_000);
 
 describe('browser pages', () => {
   let browser: Browser;

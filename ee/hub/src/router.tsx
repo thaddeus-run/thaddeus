@@ -1,4 +1,8 @@
-import { createRouter as createTanStackRouter } from '@tanstack/react-router';
+import {
+  createRouter as createTanStackRouter,
+  defaultParseSearch,
+  defaultStringifySearch,
+} from '@tanstack/react-router';
 
 import { routeTree } from './routeTree.gen';
 
@@ -8,6 +12,20 @@ export function getRouter() {
   return createTanStackRouter({
     routeTree,
     scrollRestoration: true,
+    // Release tags are opaque. The default JSON codec collapses 1.0 and 1
+    // before the route can validate them, and quotes numeric strings on write.
+    parseSearch(raw) {
+      const search = defaultParseSearch(raw);
+      if ('tag' in search) search.tag = new URLSearchParams(raw).get('tag');
+      return search;
+    },
+    stringifySearch(search) {
+      const raw = defaultStringifySearch(search);
+      if (typeof search.tag !== 'string') return raw;
+      const params = new URLSearchParams(raw);
+      params.set('tag', search.tag);
+      return '?' + params.toString();
+    },
     // Every page loader reads permission-sensitive data. A click can reuse
     // even an unfinished hover request authorized before a revocation.
     // Start the read on navigation and wait for it before showing cached data.

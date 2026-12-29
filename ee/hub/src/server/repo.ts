@@ -232,6 +232,13 @@ function overAll(open: OpenRepo): Promise<Signed> {
   return open.sign(open.paths, open.except);
 }
 
+export async function releaseSource(open: OpenRepo) {
+  return value(
+    open,
+    await tenantOf(hubEnv(), open.orgId).releaseSource(await overAll(open))
+  );
+}
+
 // Only local stages allow public search. The page and every POST, including
 // continuations, must agree on which reader can open the repository.
 export async function openSearchRepo(
