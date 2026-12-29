@@ -10,6 +10,7 @@ import {
   type LandingStatus,
   MAX_EVIDENCE,
   type Proof,
+  type ReviewRequirement,
   type Scope,
   SCOPES,
   type SymbolScope,
@@ -537,12 +538,14 @@ export interface QueueItem {
   readonly state:
     | {
         readonly kind: 'landed';
+        readonly review?: ReviewRequirement;
         readonly head: string;
         readonly version: number;
         readonly evidence: readonly string[];
       }
     | {
         readonly kind: 'conflict';
+        readonly review?: ReviewRequirement;
         readonly head: string;
         readonly version: number;
       }
@@ -562,6 +565,7 @@ export type CheckpointRef = string | number;
 /** Offers a checkpoint for landing on the view the workspace's base is from. */
 export interface ProposeInput extends Covered {
   readonly checkpoint: CheckpointRef;
+  readonly read?: { readonly proof: Proof };
 }
 
 /**
@@ -1851,7 +1855,10 @@ function checkpointRef(value: unknown): CheckpointRef {
 
 export function parsePropose(value: unknown): ProposeInput {
   const input = object('the request', value);
-  return { checkpoint: checkpointRef(input.checkpoint), ...covered(input) };
+  return {
+    checkpoint: checkpointRef(input.checkpoint),
+    ...(input.read === undefined ? covered(input) : historyRead(input)),
+  };
 }
 
 function historyRead(input: Record<string, unknown>) {

@@ -246,6 +246,38 @@ and credentials authorize approval only. Grant `veto` separately to record or
 withdraw vetoes. Withdrawal must cover every vetoed path. Existing vetoes retain
 their original grant check.
 
+## Require review by change risk
+
+Add `semanticReview` to a landing rule to name sensitive paths, declaration
+names and the humans who can approve changes to them. For example, with
+`approvals: 0` and `checks: ['test']`, this rule lets a comment in the login
+code land after the test passes. Changing what login accepts also requires
+approval from the security reviewer.
+
+```ts
+const semanticReview = {
+  paths: ['src/auth/**'],
+  symbols: ['verifySession'],
+  reviewers: [securityReviewer.did],
+};
+```
+
+Symbols match exact declaration names on either side of the change. A separate
+assignment can change a binding, so the rule covers logical changes anywhere in
+a file that declares it. Uncertain or missing analysis requires a listed human
+too. Other logical changes need at least one independent approval.
+
+List at least one reviewer with review authority over the whole proposal. They
+must use their own human session. The integrator and anyone who created or
+proposed the checkpoint cannot supply the independent approval. The service also
+excludes everyone who wrote changes in the workspace up to that checkpoint,
+including writers on batch sources and files that later moved or disappeared. A
+qualifying approval also counts toward the view's minimum. Existing checks,
+automation restrictions and vetoes always apply.
+
+Upgrade every authority process before enabling this rule. Older versions cannot
+use member grants under a policy that requires semantic review.
+
 ## Concurrent policy changes
 
 Several service processes may open authorities over one backend whose

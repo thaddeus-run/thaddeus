@@ -2380,6 +2380,27 @@ test('THA-37 classifies parsed syntax, including significant newlines and commen
   ).toEqual(cases.map((pair) => pair[2]));
 });
 
+test('THA-160 compiler directives in comments can change emit or disable checking', async () => {
+  const code = '/** @JSX a */\nexport const x = <div />;';
+  const check = '// @TS-CHECK\n';
+  const skip = '// @TS-NOCHECK\n';
+  const model = await open({
+    'view.tsx': code,
+    'lib.js': check + skip + check + 'export const x = 1;',
+  });
+  const before = model.structure;
+  await model.apply(
+    entry(model, {
+      'view.tsx': code.replace('JSX a', 'JSX b'),
+      'lib.js': check + check + skip + 'export const x = 1;',
+    })
+  );
+  for (const path of ['view.tsx', 'lib.js'])
+    expect(
+      analyzer.classify(before, model.structure, path)?.classification
+    ).toBe('logical');
+});
+
 test('THA-37 a named CommonJS export changes with its assigned value', async () => {
   const path = 'api.js';
   const source = 'exports.run = function () { return 1; };';

@@ -266,6 +266,8 @@ export class SemanticModel {
     base: {
       readonly head: string;
       readonly files: Iterable<readonly [string, string]>;
+      // A partial model may follow imports through this revision's path index.
+      readonly dependency?: (path: string) => string | undefined;
     }
   ): Promise<SemanticModel> {
     const limits = { ...DEFAULT_LIMITS, ...options.limits };
@@ -290,14 +292,37 @@ export class SemanticModel {
     // A base over the byte bound is final, so reading stops at the first
     // file that takes the running total past it.
     let total = 0;
-    const loaded = await pooled(wanted, async ([path, contentId]) => {
+    const read = async ([path, contentId]: [string, string]) => {
       const input = await loadSource(options.load, limits, path, contentId);
       total += input.bytes;
       if (total > limits.bytes) {
         throw new ModelLimitError('bytes', total, limits.bytes, true);
       }
       return input;
-    });
+    };
+    const loaded = await pooled(wanted, read);
+    const { dependency } = base;
+    if (
+      dependency !== undefined &&
+      options.analyzer.dependencies !== undefined
+    ) {
+      // Iterate the growing list once. Cycles stop at the first visit.
+      for (const input of loaded) {
+        if (input.text === null || rules.excluded(input.path)) continue;
+        for (const path of options.analyzer.dependencies(
+          options.partition,
+          input,
+          (name) => files.has(name) || dependency(name) !== undefined
+        )) {
+          if (files.has(path)) continue;
+          const id = dependency(path);
+          if (id === undefined) continue;
+          checkCount(loaded.length + 1, limits);
+          files.set(path, id);
+          loaded.push(await read([path, id]));
+        }
+      }
+    }
     const markers = markersOf(loaded);
     const sources = new Map<string, SourceInput>();
     for (const input of loaded) sources.set(input.path, input);

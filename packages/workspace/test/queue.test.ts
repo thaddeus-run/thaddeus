@@ -900,3 +900,223 @@ test('THA-155 scoped batches ignore unrelated private sources and require access
   ).sdk;
   expect((await allowed.coordinate(next)).kind).toBe('landed');
 });
+
+test('THA-160 only mechanical edits clear semantic review of the proposed revision', async () => {
+  const s = await service({ analyzer: () => new TypeScriptAnalyzer() });
+  const [writer, lead, other] = Array.from({ length: 3 }, () =>
+    Identity.create()
+  );
+  const path = 'src/auth.ts';
+  const code = 'export function allow() { return false; }';
+  const consumer = "import { pay } from './api'; export const submit = pay;";
+  const reference = '/// <reference path="globals.d.ts" />\nexport {};';
+  const { owner } = await migrated(
+    s,
+    [writer, lead, other].map((who) => ({ who, kind: 'human', grants })),
+    [
+      {
+        [path]: code,
+        'src/api.ts': 'export function pay() {}',
+        'src/use.ts': consumer,
+        'src/types.ts': reference,
+        'src/ledger.ts': 'export let pay = false; pay = false;',
+        'src/private.ts': 'export const x = 1;',
+        'src/out.ts': 'export const value = 1;',
+        '.gitattributes': 'src/out.ts linguist-generated\n',
+      },
+    ]
+  );
+  const rule = {
+    repo: 'web',
+    view: 'main',
+    checks: [],
+    approvals: 0,
+    automation: {
+      paths: ['src/**'],
+      except: ['src/private.ts'],
+      maxAttempts: 3,
+    },
+    semanticReview: {
+      paths: [path],
+      symbols: ['pay'],
+      reviewers: [lead.did, writer.did],
+    },
+  };
+  const logical = code.replace('false', 'true');
+  const legacy = await offer(
+    (await client(s, other)).sdk,
+    writer,
+    path,
+    logical
+  );
+  const policyVersion = await changeRules(s, owner, [rule]);
+  const author = (await client(s, writer)).sdk;
+  const integrator = (await client(s, other)).sdk;
+  const propose = async (...edits: Parameters<WorkspaceClient['write']>[1]) => {
+    const { id } = await author.create();
+    await author.write(id, edits);
+    await author.checkpoint(id, 'review');
+    const { proposal } = await author.propose(id, 1);
+    return { workspace: id, proposal };
+  };
+  const state = async (id: string, sdk = author) =>
+    (await sdk.queue(id)).items![0].state;
+  const old = await author.approve(legacy.workspace, 1);
+  expect(await state(legacy.workspace, integrator)).toMatchObject({
+    kind: 'escalated',
+    approvals: 0,
+    review: { reason: 'authorship', reviewers: [] },
+  });
+  await refused(
+    integrator.land(legacy.workspace, 1, { evidence: [old.id] }),
+    'requirements_unmet'
+  );
+  const { id: moved } = await integrator.create();
+  await integrator.share(
+    moved,
+    [{ did: writer.did, scopes: ['read', 'edit'], paths: ['**'] }],
+    0
+  );
+  await author.write(moved, [put('src/draft.ts', logical)], {
+    expect: { seq: 0 },
+  });
+  await integrator.write(moved, [del('src/draft.ts'), put(path, logical)], {
+    expect: { seq: 1 },
+  });
+  await integrator.checkpoint(moved, 'moved');
+  await integrator.propose(moved, 1);
+  const original = await author.approve(moved, 1);
+  expect(await state(moved, integrator)).toMatchObject({
+    kind: 'escalated',
+    approvals: 0,
+    review: { reviewers: [lead.did] },
+  });
+  await refused(
+    integrator.land(moved, 1, { evidence: [original.id] }),
+    'requirements_unmet'
+  );
+  const cases = [
+    ['comment-only', 'ready', put(path, '// clarify\n' + code)],
+    ['comment-only', 'ready', put('src/use.ts', '// note\n' + consumer)],
+    ['uncertain', 'escalated', put('src/types.ts', reference + ' // note')],
+    [
+      'uncertain',
+      'escalated',
+      put('src/use.ts', consumer.replace('./api', './missing')),
+    ],
+    ['formatting', 'ready', put(path, '  ' + code)],
+    ['generated', 'ready', put('src/out.ts', 'export const value = 2;')],
+    ['formatting', 'escalated', put('src/private.ts', 'export const x=1;')],
+    ['logical', 'escalated', put('src/api.ts', 'export function buy() {}')],
+    [
+      'logical',
+      'escalated',
+      put('src/ledger.ts', 'export let pay = false; pay = true;'),
+    ],
+    [
+      'uncertain',
+      'escalated',
+      put('src/new.ts', 'export function f(x: any) { return x.missing(); }'),
+    ],
+    ['unavailable', 'escalated', put(path, 'function broken(')],
+    ['unavailable', 'escalated', put('src/data.bin', 'unsupported')],
+    [
+      'logical',
+      'escalated',
+      put(path, logical),
+      put('src/out.ts', '// note\nexport const value = 1;'),
+    ],
+    ['logical', 'escalated', del(path), put('src/new.ts', code)],
+    ['logical', 'pending', put('src/new.ts', logical)],
+  ] as const;
+  for (const [classification, kind, ...edits] of cases) {
+    const { workspace } = await propose(...edits);
+    expect(await state(workspace)).toMatchObject({
+      kind,
+      review: { classification, policyVersion },
+    });
+    if (kind !== 'ready')
+      await refused(author.land(workspace, 1), 'requirements_unmet');
+  }
+  const disguised = await propose(put(path, '// @generated\n' + logical));
+  const id = disguised.workspace;
+  await author.write(id, [put(path, '// harmless\n' + code)]);
+  const review = {
+    classification: 'logical',
+    reason: 'sensitive_path',
+    path,
+    policyVersion,
+    reviewers: [lead.did],
+  };
+  expect(await author.coordinate([disguised])).toMatchObject({
+    kind: 'escalated',
+    reason: 'human_review',
+    status: { review, requiredApprovals: 1 },
+  });
+  const agent = Identity.create();
+  await author.share(
+    id,
+    [other, agent, lead].map(({ did }) => ({
+      did,
+      scopes: ['read'],
+      paths: ['**'],
+    })),
+    0
+  );
+  const self = await author.approve(id, 1);
+  expect(await state(id, integrator)).toMatchObject({
+    kind: 'escalated',
+    review,
+  });
+  await refused(
+    integrator.land(id, 1, { evidence: [self.id] }),
+    'requirements_unmet'
+  );
+  const generated = await offer(
+    author,
+    other,
+    'src/out.ts',
+    'export const value = 2;'
+  );
+  const batch = await integrator.coordinate([disguised, generated]);
+  if (batch.kind !== 'escalated' || batch.candidate === undefined)
+    throw new Error(JSON.stringify(batch));
+  const merged = batch.candidate.workspace;
+  await integrator.share(
+    merged,
+    [{ did: writer.did, scopes: ['read'], paths: ['**'] }],
+    0
+  );
+  const signed = await author.approve(merged, 1);
+  expect(await state(merged, integrator)).toMatchObject({
+    kind: 'escalated',
+    review,
+  });
+  await refused(
+    integrator.land(merged, 1, { evidence: [signed.id] }),
+    'requirements_unmet'
+  );
+  const evidence = [];
+  for (const sdk of [integrator, (await client(s, lead, ['**'], agent)).sdk])
+    evidence.push((await sdk.approve(id, 1)).id);
+  await refused(author.land(id, 1, { evidence }), 'requirements_unmet');
+  const approval = await (await client(s, lead)).sdk.approve(id, 1);
+  expect(await state(id)).toMatchObject({
+    kind: 'ready',
+    evidence: [approval.id],
+    review,
+  });
+  await author.land(id, 1, { evidence: [approval.id] });
+  const fresh = await propose(put(path, '// clarify\n' + logical));
+  const reopened = await s.reopen();
+  const next = (await client(reopened, writer)).sdk;
+  expect(await state(fresh.workspace, next)).toMatchObject({ kind: 'ready' });
+  await changeRules(reopened, owner, [{ ...rule, approvals: 2 }]);
+  expect(await state(fresh.workspace, next)).toMatchObject({
+    kind: 'escalated',
+    requiredApprovals: 2,
+    review: { classification: 'unavailable', reason: 'policy_changed' },
+  });
+  await refused(next.land(fresh.workspace, 1), 'requirements_unmet');
+  expect(await state(id, next)).toMatchObject({ kind: 'landed', review });
+});

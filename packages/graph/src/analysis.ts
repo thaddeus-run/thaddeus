@@ -242,6 +242,12 @@ export interface Analyzer {
   readonly version: AnalyzerVersion;
   supports(path: string): boolean;
   analyze(request: AnalysisRequest): Structure;
+  // Find local imports when opening a model rooted at selected paths.
+  dependencies?(
+    partition: string,
+    input: SourceInput,
+    exists: (path: string) => boolean
+  ): Iterable<string>;
   // Compare parsed files from two positions without guessing at comment
   // boundaries in string literals, templates or regular expressions.
   classify?(
