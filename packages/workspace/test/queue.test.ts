@@ -13,6 +13,7 @@ import {
   createWorkspaceHandler,
   openSession,
   WorkspaceClient,
+  WorkspaceError,
 } from '../src';
 import {
   authorize,
@@ -591,6 +592,30 @@ test('THA-155 a single path collision and a cross-proposal import each stop auto
     reason: 'conflict',
   });
   expect((await author.create()).base.head).toBe(deleted.head);
+  const index = await offer(
+    author,
+    agent,
+    'src/api/index.ts',
+    'export const run=1;'
+  );
+  await author.land(index.workspace, 1);
+  const importer = await offer(
+    author,
+    agent,
+    'src/app.ts',
+    "import {run} from './api'; console.log(run);"
+  );
+  const shadow = await offer(
+    author,
+    agent,
+    'src/api.ts',
+    'export const other=1;'
+  );
+  const moved = await author.land(shadow.workspace, 1);
+  expect(await bot.coordinate([importer])).toMatchObject({
+    reason: 'conflict',
+  });
+  expect((await author.create()).base.head).toBe(moved.head);
 });
 
 test('THA-155 a lower limit excludes an existing preparation, an exhausted source cannot spend a new head', async () => {
@@ -730,4 +755,83 @@ test('THA-155 a failed check and its pending sibling can rerun on the original b
     kind: 'landed',
     attempt: proposal.id,
   });
+});
+
+test('THA-155 a human can approve a ready original with no automatic attempts left', async () => {
+  const s = await service();
+  const writer = Identity.create();
+  const agent = Identity.create();
+  const reviewer = Identity.create();
+  await withPolicy(s, [writer, reviewer], {
+    repo: 'web',
+    view: 'main',
+    checks: [],
+    approvals: 0,
+    automation: { paths: ['src/**'], maxAttempts: 0 },
+  });
+  const { sdk: author } = await client(s, writer);
+  const { sdk: bot } = await client(s, writer, ['src/**'], agent, true);
+  const job = await offer(author, agent, 'src/a', 'first');
+  expect(await bot.coordinate([job])).toMatchObject({
+    reason: 'attempt_limit',
+  });
+  await author.share(
+    job.workspace,
+    [agent, reviewer].map(({ did }) => ({
+      did,
+      scopes: ['read'],
+      paths: ['src/**'],
+    })),
+    1
+  );
+  const approval = await (
+    await client(s, reviewer)
+  ).sdk.approve(job.workspace, 1);
+  expect(await bot.coordinate([job])).toMatchObject({
+    kind: 'landed',
+    attempt: job.proposal.id,
+    evidence: [approval.id],
+  });
+});
+
+test('THA-155 a recovered proposal needs storage permission only until its first append', async () => {
+  const s = await service();
+  const writer = Identity.create();
+  const agent = Identity.create();
+  await withPolicy(s, [writer], {
+    repo: 'web',
+    view: 'main',
+    checks: ['test'],
+    approvals: 0,
+    automation: { paths: ['src/**'], maxAttempts: 1 },
+  });
+  const job = await offer(
+    (await client(s, writer)).sdk,
+    agent,
+    'src/a',
+    'first'
+  );
+  const interrupted = await s.reopen(
+    interceptBackend(s.backend, {
+      putIfAbsent(key, _value, next) {
+        if (key.includes('/proposal/'))
+          throw new Error('interrupted before proposal');
+        return next();
+      },
+    })
+  );
+  const connect = async (host: Service) =>
+    (await client(host, writer, ['src/**'], agent, true)).sdk;
+  await refused((await connect(interrupted)).coordinate([job]), 'internal');
+  const host = {
+    ...(await s.reopen()),
+    storing: () => {
+      throw new WorkspaceError('scope_denied', 'storage refused');
+    },
+  };
+  const limited = await connect(host);
+  await refused(limited.coordinate([job]), 'scope_denied');
+  const pending = await (await connect(s)).coordinate([job]);
+  expect(pending.kind).toBe('pending');
+  expect(await limited.coordinate([job])).toEqual(pending);
 });

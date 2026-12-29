@@ -215,6 +215,8 @@ export interface LandingStatus {
   readonly policyVersion: number;
   readonly requiredApprovals: number;
   readonly approvals: number;
+  /** A qualifying independent human approved this exact candidate. */
+  readonly humanApproved: boolean;
   readonly checks: readonly {
     readonly name: string;
     readonly outcome: 'pending' | 'pass' | 'fail';
@@ -2852,6 +2854,7 @@ export class Authority {
       policyVersion: policy.version,
       requiredApprovals,
       approvals: eligible.length,
+      humanApproved: human !== undefined,
       checks,
       escalation,
       evidence,

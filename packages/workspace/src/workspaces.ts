@@ -4643,6 +4643,7 @@ export class Workspaces {
           };
         if (
           automated &&
+          !(original?.kind === 'ready' && original.humanApproved) &&
           (original === undefined ||
             original.escalation === null ||
             original.escalation === 'attempt_limit')
@@ -4683,9 +4684,12 @@ export class Workspaces {
           );
           if (result.kind === 'prepared') {
             await confirm();
-            const prepared = await this.propose(edit, result.workspace, {
-              checkpoint: result.checkpoint,
-            });
+            const prepared = await this.propose(
+              edit,
+              result.workspace,
+              { checkpoint: result.checkpoint },
+              { storing }
+            );
             const state = await this.#open(at, result.workspace);
             const found = await this.#readProposal(
               state.meta,
@@ -4838,7 +4842,10 @@ export class Workspaces {
           after.set(file.path, file.result.contentId);
         }
       } catch (error) {
-        if (error instanceof WorkspaceError && error.code === 'too_large')
+        if (
+          error instanceof ModelLimitError ||
+          (error instanceof WorkspaceError && error.code === 'too_large')
+        )
           return { kind: 'compute_limit' };
         if (error instanceof WorkspaceError && error.code === 'conflict')
           return { kind: 'conflict' };

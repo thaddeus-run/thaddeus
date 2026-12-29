@@ -154,7 +154,7 @@ function* analysisTrees(
   sources?: ReadonlyMap<string, number>
 ) {
   yield* trees;
-  if (sources === undefined) return;
+  if (sources === undefined || trees.length === 1) return;
   const groups = new Set(sources.values());
   if (groups.size < 2) return;
   const [base, ours] = trees;
@@ -234,6 +234,11 @@ async function interactions(
     }
     base ??= model;
   }
+  if (sources !== undefined && affected.size > 0)
+    throw new WorkspaceError(
+      'conflict',
+      'resolution contains interacting edits'
+    );
   for (const path of affected) reasons.set(path, 'semantic');
 }
 
@@ -339,12 +344,8 @@ export async function integrate(input: {
       await interactions(model, trees, proposed, remote, reasons, sources);
       analyzer = model.analyzer.version;
     } catch (error) {
-      if (!(error instanceof ModelLimitError)) throw error;
-      if (sources !== undefined)
-        throw new WorkspaceError(
-          'too_large',
-          'resolution exceeded the analyzer budget'
-        );
+      if (sources !== undefined || !(error instanceof ModelLimitError))
+        throw error;
     }
   }
   const paths = new Set(theirs.keys());
@@ -355,7 +356,9 @@ export async function integrate(input: {
   // An unresolved deletion can still be kept by the owner.
   for (const path of reasons.keys()) paths.add(path);
   for (const path of collisions(paths)) reasons.set(path, 'file-directory');
-  if (reasons.size === 0) return undefined;
+  const analyzeResult =
+    sources !== undefined && analyzer !== null && remote.size > 0;
+  if (reasons.size === 0 && !analyzeResult) return undefined;
   if (reasons.size > CALL_FILES)
     throw new WorkspaceError(
       'too_large',
@@ -394,6 +397,27 @@ export async function integrate(input: {
     }
     files.push({ ...row, result });
   }
+  // An incoming file can shadow a module imported only by our change.
+  // Analyze the actual candidate, including any clean line merges, using
+  // the same bounded loader as the source trees.
+  if (
+    analyzeResult &&
+    model !== null &&
+    files.every((file) => file.result !== null)
+  ) {
+    const composed = new Map(theirs);
+    for (const path of local) {
+      const hash = ours.get(path);
+      if (hash === undefined) composed.delete(path);
+      else composed.set(path, hash);
+    }
+    for (const file of files) {
+      if (file.result?.contentId != null)
+        composed.set(file.path, file.result.contentId);
+    }
+    await interactions(model, [composed], proposed, remote, reasons, sources);
+  }
+  if (files.length === 0) return undefined;
   return {
     ours: oursRevision,
     analyzer,
