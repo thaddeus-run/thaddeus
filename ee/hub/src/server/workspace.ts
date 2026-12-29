@@ -427,6 +427,7 @@ export async function workspacePage(
   if (!WORKSPACE_ID.test(id)) throw notFound();
   const position = query.get('position');
   const checkpoint = query.get('checkpointAfter');
+  const run = query.get('run');
   const pending = query.get('pending');
   const fileHead = query.get('fileHead');
   const request: InspectionRequest = {
@@ -441,6 +442,7 @@ export async function workspacePage(
       : after === null
         ? {}
         : { after }),
+    ...(run === null ? {} : { run }),
     ...(checkpoint === null ? {} : { checkpointAfter: cursor(checkpoint) }),
   };
   return workspaceValue(

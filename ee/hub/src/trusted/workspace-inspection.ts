@@ -19,6 +19,7 @@ import {
   type WorkspaceStatus,
 } from '@thaddeus.run/workspace';
 
+import { inspectRun, type RunState } from './run-state';
 import { inspectWorkspaceFile, type WorkspaceFile } from './workspace-file';
 
 // How long an inspection waits for the symbol graph before it answers
@@ -29,6 +30,7 @@ export interface InspectionRequest {
   readonly id: string;
   readonly path: string | null;
   readonly after?: PageCursor;
+  readonly run?: string;
   readonly checkpointAfter?: number;
   readonly from: 'base' | 'previous';
   readonly pending?: boolean;
@@ -49,6 +51,7 @@ interface Save {
 export interface WorkspaceInspection {
   readonly workspace: Omit<WorkspaceStatus, 'access'>;
   readonly pending: boolean;
+  readonly run: RunState | null;
   readonly lastSave: Save | null;
   readonly changes: ChangesResult;
   readonly checkpoints: CheckpointsResult;
@@ -106,7 +109,7 @@ async function lastSave(
 // On a cold tenant get() decodes the journal as it folds it. On a warm
 // tenant only lastSave needs to decode the latest entry again.
 async function readJournal(
-  workspaces: Workspaces,
+  workspaces: Pick<Workspaces, 'get'>,
   backend: Backend,
   auth: Authorization,
   id: string
@@ -128,7 +131,10 @@ async function readJournal(
 // the URL. A concurrent save or share must not splice two snapshots together.
 export async function inspectWorkspace(
   service: {
-    workspaces: Workspaces;
+    workspaces: Pick<
+      Workspaces,
+      'get' | 'members' | 'changes' | 'checkpoints' | 'graph'
+    >;
     authority: Authority;
     migrator: Migrator;
     backend: Backend;
@@ -198,6 +204,7 @@ export async function inspectWorkspace(
       ({ proposal }) =>
         proposal?.id === next.attempt && proposal.revision === next.revision
     );
+  const run = await inspectRun(service.backend, auth, status, request.run);
   const { access: _access, ...workspace } = await workspaces.get(auth, id);
   if (
     status.head !== workspace.head ||
@@ -223,6 +230,7 @@ export async function inspectWorkspace(
     return {
       workspace,
       pending: saving(),
+      run,
       lastSave: save,
       changes,
       checkpoints,
@@ -262,6 +270,7 @@ export async function inspectWorkspace(
   return {
     workspace,
     pending: saving(),
+    run,
     lastSave: save,
     changes,
     checkpoints,
