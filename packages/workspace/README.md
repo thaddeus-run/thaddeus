@@ -473,6 +473,70 @@ gives HTTP 409 `batch_sequence` with `expected` and `received`. A refusal
 consumes no batch number. Use a service that supports batches before enabling
 autosave. Ordinary writes and patches keep their existing behavior.
 
+## Compact autosaves
+
+Standalone hosts opt in with `Workspaces.managed`. Route the entire request
+through `run`, including authorization. Schedule `compact` on the host. A client
+credential cannot trigger repository maintenance.
+
+```ts
+const host = Workspaces.managed({
+  authority,
+  backend,
+  custody,
+  served: servedBy(migrator),
+  whileServed: whileServedBy(migrator),
+});
+const fetch = (request: Request) =>
+  host.run((workspaces) =>
+    createWorkspaceHandler({ authority, workspaces })(request)
+  );
+
+const report = await host.compact({
+  tenant: 'acme',
+  repo: 'web',
+  keepAutosaves: 8,
+});
+await host.exclusive(() => copyBackend(backend, emptyBackup));
+```
+
+| Class               | What survives a pass                                                                                                                                                    |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Autosaves           | The live or suspended tree and the last `keepAutosaves` batch revisions per live workspace. Zero keeps just the current tree and other roots. Discard drops the window. |
+| Checkpoints         | Every named checkpoint, even after discard. Use signed checkpoint delivery to restore its files.                                                                        |
+| Integration history | All stored revisions, including imports and every landed view version, proposals, conflict inputs and resolutions, and structured edit steps needed for undo.           |
+| Execution artifacts | Workers release scratch files with the worker. Artifact bytes live with the runner under its retention policy. The core retains check results and artifact digests.     |
+| Audit evidence      | The complete journal, retry and batch records, signed decisions, grants, revocations and custody audit. Expired evidence loses authority but stays recorded.            |
+
+Only superseded batch payloads, disposable drafts and unreferenced uploads
+qualify for collection. Explicit writes and patches keep their history until
+discard. Rebuilding symbol identities reads previous analyzer inputs. When an
+analyzer is configured, the collector keeps `.gitattributes` and paths supported
+by that analyzer through the live tip or the last checkpoint after discard. Use
+the same analyzer support on every host and during maintenance. The window
+bounds disposable payloads between passes. It cannot cap journal, audit, graph
+replay or named history growth. Raising it cannot recover bytes that expired.
+
+The pass checks the cutover, signed histories, stored revisions and workspace
+logs before deleting unreferenced seals and their file facts. It scans one
+repository and holds its object names in memory. The report counts workspaces,
+checkpoints, retained and removed seals, and encoded bytes deleted including
+facts. Retry after interruption with the same call. It traces again so a save
+can reuse a previous candidate. A repeat with nothing to collect removes zero
+bytes.
+
+Normal requests can run together. Compaction and `exclusive` wait for earlier
+requests to finish and hold later requests until they finish. Include backups,
+imports and restores in this ordering. Restore to a fresh backend and reopen the
+service on it to avoid stale caches. Never replace a running store in place. Do
+not retain the service outside a `run` callback or nest a gate call.
+
+MemoryBackend and FileBackend share a gate per store in one process. Use one
+process per file store. For multiple processes, pass a `WorkspaceGate` whose
+shared and exclusive holds cover all users of the store across nodes, including
+maintenance and backup jobs. Shared backends require this explicitly. Stop
+unmanaged writers before enabling collection.
+
 ## Suspend, resume and discard
 
 On the standalone service, closing an editor suspends its workspace. Use the

@@ -112,5 +112,5 @@ export type {
 } from './source';
 export { exportPortable, importPortable, verifyPortable } from './portable';
 export type { PortableHost, PortableReport } from './portable';
-export { PORTABLE_FORMAT } from './receipt';
+export { PORTABLE_FORMAT, repositoryHistory } from './receipt';
 export type { PortableCheckpoint } from './receipt';

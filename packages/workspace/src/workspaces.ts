@@ -251,6 +251,15 @@ import {
   workspacePrefix,
 } from './records';
 import {
+  type CompactionReport,
+  damaged,
+  localGate,
+  type ManagedWorkspaces,
+  Retention,
+  type RetentionPolicy,
+  type WorkspaceGate,
+} from './retention';
+import {
   assessReview,
   comparison,
   type DiffBinding,
@@ -693,6 +702,18 @@ function within(member: WorkspaceMember, path: string): boolean {
   );
 }
 
+// Waits for every task to settle before rethrowing the first failure, so no
+// concurrent backend write outlives the request gate.
+async function settleAll<T>(tasks: readonly Promise<T>[]): Promise<T[]> {
+  const results = await Promise.allSettled(tasks);
+  const out: T[] = [];
+  for (const result of results) {
+    if (result.status === 'rejected') throw result.reason;
+    out.push(result.value);
+  }
+  return out;
+}
+
 // Runs `work` over `items`, at most `width` at a time, keeping their order.
 async function pooled<T, R>(
   items: readonly T[],
@@ -701,14 +722,20 @@ async function pooled<T, R>(
 ): Promise<R[]> {
   const out: R[] = [];
   let next = 0;
+  let failed = false;
   const run = async (): Promise<void> => {
-    for (;;) {
+    while (!failed) {
       const index = next++;
       if (index >= items.length) return;
-      out[index] = await work(items[index], index);
+      try {
+        out[index] = await work(items[index], index);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
     }
   };
-  await Promise.all(
+  await settleAll(
     Array.from({ length: Math.min(width, items.length) }, () => run())
   );
   return out;
@@ -825,6 +852,140 @@ export class Workspaces {
   }
 
   /**
+   * Opt in at the host boundary. Pass each complete request to run, so even
+   * objects staged before a journal append are protected until it finishes.
+   * For a multi-process store the host must supply a shared/exclusive gate.
+   */
+  static managed(
+    options: WorkspacesOptions & {
+      readonly whileServed: NonNullable<WorkspacesOptions['whileServed']>;
+      readonly gate?: WorkspaceGate;
+    }
+  ): ManagedWorkspaces {
+    const gate = options.gate ?? localGate(options.backend);
+    const service = new Workspaces(options);
+    return {
+      run: (work) => gate.shared(() => work(service)),
+      exclusive: (work) => gate.exclusive(work),
+      compact: ({ tenant, repo, keepAutosaves }) =>
+        gate.exclusive(() => service.#compact({ tenant, repo, keepAutosaves })),
+    };
+  }
+
+  // Read authoritative records under the cutover hold. Cached folds can
+  // predate a checkpoint, discard, backup restore or interrupted collection.
+  async #compact(policy: RetentionPolicy): Promise<CompactionReport> {
+    const { tenant, repo, keepAutosaves } = policy;
+    if (
+      typeof tenant !== 'string' ||
+      !/^[a-z0-9][a-z0-9-]{0,62}$/.test(tenant) ||
+      typeof repo !== 'string' ||
+      repo.length === 0 ||
+      !Number.isSafeInteger(keepAutosaves) ||
+      keepAutosaves < 0
+    )
+      throw new WorkspaceError('malformed', 'invalid retention policy');
+    const generation = await this.#served(tenant, repo);
+    if (generation === null || this.#hold === undefined)
+      throw new WorkspaceError(
+        'wrong_state',
+        'compaction needs a served repository'
+      );
+    const report = await this.#hold(tenant, repo, generation, async () => {
+      const trace = new Retention(this.#backend, policy);
+      await trace.scan(this.#authority.did);
+      const analyzer =
+        this.#analyzerSource === undefined
+          ? undefined
+          : await this.#loadAnalyzer(this.#analyzerSource);
+      for (const [id, logs] of trace.logs) {
+        this.#refuseDamaged(tenant, repo, id);
+        const meta = await this.#read<WorkspaceMeta>(metaKey(tenant, repo, id));
+        if (meta === undefined || !trace.revisions.has(meta.base.revision))
+          damaged();
+        this.#checkMeta(
+          meta,
+          { tenant, repo, generation, subject: meta.owner.subject },
+          id
+        );
+        const state = newState(meta);
+        const checkpoints: CheckpointRecord[] = [];
+        const journalRefs = new Map<number, string>();
+        let through = 0;
+        for (let seq = 1; seq <= logs.checkpoint; seq++) {
+          const point = await this.#readCheckpoint(meta, seq);
+          if (point === undefined || !trace.revisions.has(point.base.revision))
+            damaged();
+          if (
+            point.journal.seq === 0
+              ? point.journal.entry !== null
+              : point.journal.entry === null ||
+                (journalRefs.has(point.journal.seq) &&
+                  journalRefs.get(point.journal.seq) !== point.journal.entry)
+          )
+            damaged();
+          if (point.journal.seq > 0 && point.journal.entry !== null)
+            journalRefs.set(point.journal.seq, point.journal.entry);
+          checkpoints.push(point);
+          through = Math.max(through, point.journal.seq);
+          for (const { path, after } of point.changes) trace.keep(path, after);
+        }
+        const proposed = new Set<string>();
+        for (let seq = 1; seq <= logs.proposal; seq++) {
+          const proposal = await this.#readProposal(meta, seq);
+          const point =
+            proposal === undefined
+              ? undefined
+              : checkpoints[proposal.checkpoint.seq - 1];
+          if (proposal === undefined || point === undefined) damaged();
+          this.#matchProposal(proposal, point);
+          proposed.add(proposal.id);
+        }
+        for (const reviewProposal of logs.reviews)
+          if (!proposed.has(reviewProposal)) damaged();
+        const discarded =
+          logs.journal > 0 &&
+          (await this.#journalRecord(state, logs.journal)).lifecycle?.state ===
+            'discarded';
+        await this.#syncJournal(state, Infinity, (entry) => {
+          if (
+            entry.baseUpdate !== undefined &&
+            !trace.revisions.has(entry.baseUpdate.to.revision)
+          )
+            damaged();
+          if (
+            journalRefs.has(entry.seq) &&
+            journalRefs.get(entry.seq) !== entry.id
+          )
+            damaged();
+          trace.history(entry, { analyzer, discarded, through });
+        });
+        if (
+          state.seq !== logs.journal ||
+          logs.parent > state.seq ||
+          through > state.seq
+        )
+          damaged();
+        if (discarded) continue;
+        for (const [path, file] of state.overlay) trace.keep(path, file.now);
+        // Rewind the tip to each retained batch. Every intervening edit may
+        // have overwritten a file last saved before the retention window.
+        let remaining = keepAutosaves;
+        for (let seq = state.seq; seq > 0 && remaining > 0; seq--) {
+          const entry = await this.#journalRecord(state, seq);
+          if (entry.batch !== undefined && --remaining === 0) break;
+          for (const { path, before } of entry.changes)
+            trace.keep(path, before);
+        }
+      }
+      return trace.sweep();
+    });
+    if (report === null)
+      throw new WorkspaceError('wrong_state', 'the repository was withdrawn');
+    return report;
+  }
+
+  /**
    * Opens a workspace on one version of a view, under an `edit`
    * authorization. It reads that version's head record and writes the
    * workspace's meta record and two index entries, whatever the repository
@@ -932,7 +1093,7 @@ export class Workspaces {
     // The index entries are written after the workspace exists, and again by
     // a retry, so a create that stopped between the two writes is healed by
     // sending it again.
-    await Promise.all([
+    await settleAll([
       this.#backend.put(
         indexKey(tenant, repo, meta.owner.subject, id),
         encodeRecord({ v: 1, id })
@@ -4117,7 +4278,7 @@ export class Workspaces {
       // again by every retry of it, so a change whose index writes failed is
       // repaired by sending it again.
       const index = (): Promise<unknown> =>
-        Promise.all(
+        settleAll(
           request.members.map((m) =>
             this.#backend.put(
               indexKey(tenant, repo, m.did, id),
@@ -4168,7 +4329,7 @@ export class Workspaces {
       // a member that was left out shows nothing even if its delete fails.
       const now = new Set(request.members.map((m) => m.did));
       const left = before.filter((m) => !now.has(m.did));
-      await Promise.all([
+      await settleAll([
         index(),
         ...left.map((m) =>
           this.#backend.delete(indexKey(tenant, repo, m.did, id))
@@ -4182,7 +4343,7 @@ export class Workspaces {
         // someone removed again meanwhile is one a listing filters out.
         await this.#sync(state, false);
         const members = new Set(state.members.map((m) => m.did));
-        await Promise.all(
+        await settleAll(
           left
             .filter((m) => members.has(m.did))
             .map((m) =>
