@@ -41,3 +41,4 @@ export {
 } from './share';
 
 export type { ReviewHistoryEntry } from './client';
+export type { VerificationOptions, VerificationReport } from './verify';

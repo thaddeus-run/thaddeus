@@ -265,7 +265,9 @@ export function decodeHeadRecord(wire: unknown): HeadRecord {
   } as HeadRecord;
   const verification = verifyHead(record);
   if (!verification.ok) {
-    throw new TypeError(verification.message);
+    throw Object.assign(new TypeError(verification.message), {
+      code: verification.code,
+    });
   }
   return immutableHeadRecord(record, record.id, record.owner, record.sig);
 }

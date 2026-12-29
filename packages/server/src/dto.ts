@@ -3,7 +3,7 @@ import type { SymbolOp } from '@thaddeus.run/graph';
 import type { Op } from '@thaddeus.run/log';
 import type { Release } from '@thaddeus.run/platform';
 import type { Provenance } from '@thaddeus.run/provenance';
-import type { ContributionClaim } from '@thaddeus.run/reputation';
+import type { Contribution, ContributionClaim } from '@thaddeus.run/reputation';
 import type {
   ReviewerCapability,
   ReviewEvent,
@@ -139,4 +139,13 @@ export function encodeReviewRecord(
 }
 export function decodeReviewRecord<T = ReviewEvent>(wire: string): T {
   return fromWire(wire) as T;
+}
+
+// Keep both signatures on the wire, including any that fail verification.
+export function encodeContribution(record: Contribution): string {
+  return toWire(record);
+}
+
+export function decodeContribution(wire: string): Contribution {
+  return fromWire(wire) as Contribution;
 }

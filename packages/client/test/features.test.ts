@@ -1,10 +1,12 @@
 import { signDelegation } from '@thaddeus.run/agent';
 import { Workspace } from '@thaddeus.run/fs';
 import { Identity, PublicIdentity, ready } from '@thaddeus.run/identity';
+import { signHead, signServedHead } from '@thaddeus.run/log';
 import { MemoryBackend } from '@thaddeus.run/persist';
 import { type Repo, signRelease } from '@thaddeus.run/platform';
 import {
   REPUTATION_ARCHIVE_FORMAT,
+  signClaim,
   signContribution,
 } from '@thaddeus.run/reputation';
 import {
@@ -18,8 +20,10 @@ import {
 import {
   createServer,
   encodeCapability,
+  encodeContribution,
   encodeDelegation,
   encodeRelease,
+  encodeReviewRecord,
 } from '@thaddeus.run/server';
 import {
   issueCapability,
@@ -447,6 +451,11 @@ describe('Client releases, portable reputation, and HTTP review', () => {
         )
       ).toBe(true);
 
+      expect(await outside.verifyRepository('r')).toMatchObject({
+        code: 'unverifiable_host',
+        unresolvedVetoTargets: [op1.id],
+      });
+
       const wd = signVetoWithdrawal(
         {
           repo: 'r',
@@ -496,6 +505,17 @@ describe('Client releases, portable reputation, and HTTP review', () => {
       expect(await outside.listReviewers('r', owner.did)).toHaveLength(0);
       expect((await writer.land('r', repo, [op2.id])).landed).toBe(true);
 
+      await writer.revokeReviewer(
+        'r',
+        signReviewRevocation(
+          { repo: 'r', grant: 'a'.repeat(64), reason: 'preemptive', at: AT },
+          owner
+        )
+      );
+      expect(await outside.verifyRepository('r')).toMatchObject({
+        code: 'unverifiable_host',
+        unresolvedVetoTargets: [],
+      });
       const pulled = await outside.pull('r', mirror.repo, mb);
       expect(pulled.reviews.status(v2, op2)).toBe('revoked');
       expect(pulled.reviews.status(v1, op1)).toBe('withdrawn');
@@ -508,4 +528,239 @@ describe('Client releases, portable reputation, and HTTP review', () => {
       await server.close();
     }
   });
+});
+
+test('THA-58: verify fresh paged history and distinguish a trusted rollback from omission', async () => {
+  const owner = Identity.create();
+  const host = Identity.create();
+  const guest = Identity.create();
+  const srv = createServer({
+    backend: new MemoryBackend(),
+    host,
+    servedHeadSigner: host,
+    defaultPageSize: 1,
+  });
+  const { client, heads, repo } = await seedFile(owner, srv.fetch.bind(srv));
+  const release = signRelease(
+    {
+      repo: 'r',
+      view: 'main',
+      at: AT,
+      tag: 'v1',
+      heads,
+      commits: heads,
+      artifacts: [],
+      notes: null,
+    },
+    owner
+  );
+  await client.createRelease(
+    'r',
+    release,
+    signClaim({ repo: 'r', kind: 'release', ref: release.id, at: AT }, owner)
+  );
+  const delegation = signDelegation(
+    { agent: guest.did, paths: ['**'], maxChanges: 2, maxSpend: 1 },
+    owner
+  );
+  await client.grant('r', delegation);
+  const veto = signScopedVeto(
+    { repo: 'r', grant: 'owner', op: heads[0], reason: 'pause', at: AT },
+    owner
+  );
+  await client.pushVetoes('r', [veto]);
+  // A portable proof can name a different server's repository with the same name.
+  await client.importReputation({
+    format: REPUTATION_ARCHIVE_FORMAT,
+    subject: owner.did,
+    contributions: [
+      signContribution(
+        { repo: 'r', kind: 'release', ref: 'foreign-release', at: AT },
+        owner,
+        guest
+      ),
+    ],
+  });
+  const first = await client.verifyRepository('r');
+  expect(first).toMatchObject({
+    code: 'unverifiable_host',
+    counts: {
+      ops: 1,
+      capabilities: 1,
+      delegations: 1,
+      releases: 1,
+      vetoes: 1,
+      contributions: 1,
+      attestations: 1,
+    },
+  });
+  const [pin] = first.checkpoints;
+  const verify = (checkpoint: unknown) =>
+    client.verifyRepository('r', { checkpoints: [checkpoint] });
+  expect(await verify(pin)).toMatchObject({
+    code: 'verified',
+    compared: ['main'],
+  });
+  const tip = (await client.clone('r', new MemoryBackend())).head;
+  const next = signHead(
+    {
+      repo: 'r',
+      view: 'main',
+      version: tip.version + 1,
+      previous: tip.id,
+      heads: tip.heads,
+    },
+    owner
+  );
+  const later = await signServedHead(next, host, { previous: pin, at: pin.at });
+  expect((await verify(later)).code).toBe('rollback');
+  const fork = await signServedHead(tip, host, { at: AT });
+  expect((await verify(fork)).code).toBe('known_checkpoint_omission');
+  expect((await verify({ ...pin, sig: '0'.repeat(128) })).code).toBe(
+    'bad_signature'
+  );
+
+  // Change one record in an otherwise genuine response. Ordinary list/clone
+  // calls can silently skip invalid records, which an audit must never do.
+  const forged = new Uint8Array(64);
+  const other = signDelegation(delegation, guest);
+  const proof = signContribution(
+    { repo: 'r', ref: release.id, kind: 'release', at: AT },
+    owner,
+    host
+  );
+  const cases: [string, string, string, typeof first.code][] = [
+    ['grants', 'records', encodeDelegation(other), 'inconsistent_binding'],
+    [
+      'grants',
+      'records',
+      encodeDelegation({ ...delegation, sig: forged }),
+      'bad_signature',
+    ],
+    [
+      'releases',
+      'records',
+      encodeRelease({ ...release, sig: forged }),
+      'bad_signature',
+    ],
+    [
+      'releases',
+      'records',
+      encodeRelease(signRelease({ ...release, commits: [] }, owner)),
+      'inconsistent_binding',
+    ],
+    [
+      'contributions',
+      'contributions',
+      encodeContribution({ ...proof, host_sig: forged }),
+      'bad_signature',
+    ],
+    [
+      'contributions',
+      'contributions',
+      encodeContribution({ ...proof, subj_sig: forged }),
+      'bad_signature',
+    ],
+    [
+      'contributions',
+      'contributions',
+      encodeContribution(signContribution(proof, guest, host)),
+      'inconsistent_binding',
+    ],
+    [
+      'contributions',
+      'contributions',
+      encodeContribution(signContribution(proof, owner, guest)),
+      'unverifiable_host',
+    ],
+    [
+      'pull',
+      'caps',
+      encodeCapability({
+        ...issueCapability({
+          object: 'other',
+          contentKey: newContentKey(),
+          grantee: owner.toPublic(),
+          grantedBy: owner,
+        }),
+        sig: forged,
+      }),
+      'bad_signature',
+    ],
+    [
+      'pull',
+      'review',
+      encodeReviewRecord({
+        kind: 'veto',
+        veto: { ...veto, sig: forged },
+        receivedAt: 1,
+      }),
+      'bad_signature',
+    ],
+  ];
+  for (const [path, field, wire, code] of cases) {
+    const reader = new Client('http://t', guest, async (req) => {
+      const response = await srv.fetch(req);
+      if (!new URL(req.url).pathname.endsWith('/' + path)) return response;
+      const body = (await response.json()) as Record<
+        string,
+        (string | { record: string })[]
+      >;
+      const first = body[field]?.[0];
+      if (typeof first === 'string') body[field][0] = wire;
+      else if (first !== undefined) first.record = wire;
+      return Response.json(body);
+    });
+    expect(
+      (await reader.verifyRepository('r', { checkpoints: [pin] })).code,
+      field
+    ).toBe(code);
+  }
+  // The new view shares main's operation, but needs its own independent evidence.
+  await client.createView('r', repo, 'feature', heads);
+  const partial = await verify(pin);
+  expect(partial).toMatchObject({
+    code: 'unverifiable_host',
+    counts: { views: 2, ops: 1 },
+  });
+  await client.revoke('r', guest.did);
+  expect(await client.listGrants('r')).toEqual([]);
+  expect(
+    await client.verifyRepository('r', { checkpoints: partial.checkpoints })
+  ).toMatchObject({
+    code: 'verified',
+    counts: { delegations: 1, ops: 1 },
+  });
+  await srv.close();
+});
+
+test('verification reports missing signed operations and an offline receipt signer', async () => {
+  const backend = new MemoryBackend();
+  const owner = Identity.create();
+  const server = createServer({ backend });
+  const { heads } = await seedFile(owner, server.fetch.bind(server));
+  await server.close();
+  const offline = createServer({
+    backend,
+    servedHeadSigner: {
+      did: Identity.create().did,
+      sign() {
+        throw new Error('offline');
+      },
+    },
+  });
+  const audit = (srv: typeof server) =>
+    new Client('http://t', owner, srv.fetch.bind(srv)).verifyRepository('r');
+  expect(await audit(offline)).toMatchObject({
+    code: 'unverifiable_host',
+    message: 'served head unavailable',
+  });
+  await offline.close();
+  await backend.delete(`repo/r/op/${heads[0]}`);
+  const incomplete = createServer({ backend });
+  expect(await audit(incomplete)).toMatchObject({
+    code: 'inconsistent_binding',
+    message: 'snapshot omits a signed head or ancestor',
+  });
+  await incomplete.close();
 });

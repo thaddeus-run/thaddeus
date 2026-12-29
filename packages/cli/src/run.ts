@@ -84,7 +84,7 @@ import {
   resolveLimits,
   resolveQuotas,
 } from '@thaddeus.run/server';
-import { type Backend, scoped } from '@thaddeus.run/store';
+import { type Backend, publicIdentity, scoped } from '@thaddeus.run/store';
 import { checked, trustMark } from '@thaddeus.run/trust';
 import type { EventKind } from '@thaddeus.run/watch';
 import { WORKSPACE_ID, WorkspaceClient } from '@thaddeus.run/workspace';
@@ -1558,6 +1558,58 @@ async function dispatch(
         const created = await client.createRepo(repo);
         if (json) emit({ ...created, server });
         else out(`created ${created.name} (owner ${created.owner})`);
+        return 0;
+      }
+      case 'verify': {
+        const { values, positionals } = parseArgs({
+          args: [...rest],
+          options: {
+            server: { type: 'string' },
+            checkpoint: { type: 'string', multiple: true },
+            'trust-host': { type: 'string', multiple: true },
+          },
+          allowPositionals: true,
+        });
+        const { server, rest: args } = requireServer(
+          values.server,
+          positionals,
+          env.home,
+          'verify'
+        );
+        if (args.length !== 1 || args[0].trim() === '')
+          throw usageError(HELP.verify);
+        const checkpoints = (values.checkpoint ?? []).map((file): unknown => {
+          const content = readFileSync(resolve(env.cwd, file), 'utf8');
+          try {
+            return JSON.parse(content);
+          } catch {
+            throw usageError(`Invalid checkpoint JSON in ${file}`);
+          }
+        });
+        // All reads are public. Never load a private signing key for an audit.
+        const client = new Client(server, publicIdentity(), env.fetchImpl);
+        const report = await client.verifyRepository(args[0], {
+          checkpoints,
+          trustedHosts: values['trust-host'],
+        });
+        const counts = Object.entries(report.counts)
+          .map(([name, n]) => `${name}=${n}`)
+          .join(' ');
+        const text = [
+          `${report.code}  ${report.message}`,
+          counts,
+          ...report.unresolvedVetoTargets.map(
+            (id) => `Unpublished veto target ${id}. Path scope unchecked.`
+          ),
+          report.limitation,
+        ];
+        if (report.code !== 'verified')
+          throw new CliError(report.code, report.message, {
+            details: { ...report },
+            text,
+          });
+        if (json) emit(report);
+        else for (const line of text) out(line);
         return 0;
       }
       case 'clone': {

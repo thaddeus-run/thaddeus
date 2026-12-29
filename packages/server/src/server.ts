@@ -82,6 +82,7 @@ import {
   decodeRelease as decodeReleaseWire,
   decodeReviewRecord,
   encodeCapability,
+  encodeContribution,
   encodeDelegation,
   encodeRelease,
   encodeReviewRecord,
@@ -2467,6 +2468,36 @@ export function createServer(config: ServerConfig): Server {
     });
   }
 
+  // Normal lists hide revoked grants and damaged releases. Auditors need
+  // the stored signatures and the keys they were filed under, even on failure.
+  async function storedRecords(
+    name: string,
+    url: URL,
+    prefix: 'grant/' | 'meta/releases/'
+  ): Promise<Response> {
+    const backend = metaBackend(name);
+    return paged({
+      url,
+      repo: name,
+      binding: `verify:${prefix}:${name}`,
+      revisionNow: repoRevisionNow(name),
+      createSource: async () =>
+        backendPageSource(await backend.openScan(prefix), async (key) => {
+          // A nested repository can share this prefix. Tags are encoded and
+          // agent DIDs occupy a single component.
+          if (key.slice(prefix.length).includes('/')) return undefined;
+          const bytes = await backend.get(key);
+          if (bytes === undefined)
+            throw new Error('missing record during verification');
+          return {
+            key: key.slice(prefix.length),
+            record: Buffer.from(bytes).toString('base64'),
+          };
+        }),
+      render: (records, nextCursor) => ({ records, nextCursor }),
+    });
+  }
+
   /**
    * Returns one bounded page of immutable releases, defensively skipping
    * corrupt list records while direct lookups report stored corruption.
@@ -2475,6 +2506,8 @@ export function createServer(config: ServerConfig): Server {
     if ((await readMeta(name)) === undefined) {
       return json(404, { error: `no repo ${name}` });
     }
+    if (url.searchParams.get('verify') === '1')
+      return storedRecords(name, url, 'meta/releases/');
     const backend = metaBackend(name);
     return paged({
       url,
@@ -4163,6 +4196,8 @@ export function createServer(config: ServerConfig): Server {
     if ((await readMeta(name)) === undefined) {
       return json(404, { error: `no repo ${name}` });
     }
+    if (url.searchParams.get('verify') === '1')
+      return storedRecords(name, url, 'grant/');
     const reg = await registryFor(name);
     const b = metaBackend(name);
     return paged({
@@ -4186,6 +4221,27 @@ export function createServer(config: ServerConfig): Server {
         });
       },
       render: (grants, nextCursor) => ({ grants, nextCursor }),
+    });
+  }
+
+  /** Return the stored proofs for this repository across all subjects and hosts. */
+  async function listContributions(name: string, url: URL): Promise<Response> {
+    if ((await readMeta(name)) === undefined)
+      return json(404, { error: `no repo ${name}` });
+    const log = await reputationLog();
+    return paged({
+      url,
+      binding: `contributions:${name}`,
+      repo: name,
+      revisionNow: () => revisionValue(reputationRevision),
+      createSource: async () =>
+        asyncIteratorPageSource(
+          (async function* () {
+            for (const proof of log.iterateRepositoryContributions(name))
+              yield encodeContribution(proof);
+          })()
+        ),
+      render: (contributions, nextCursor) => ({ contributions, nextCursor }),
     });
   }
 
@@ -4630,6 +4686,13 @@ export function createServer(config: ServerConfig): Server {
             return malformedPath();
           }
           return withBody((body) => land(repoName, req, body));
+        }
+        const contributions = path.match(/^\/repos\/(.+)\/contributions$/);
+        if (contributions !== null && req.method === 'GET') {
+          const name = safeDecode(contributions[1], limits.maxFieldBytes);
+          return name === undefined
+            ? malformedPath()
+            : listContributions(name, url);
         }
         // grants / revoke: GET+POST /repos/:name/grants and POST /repos/:name/revoke
         const grantsMatch = path.match(/^\/repos\/(.+)\/grants$/);

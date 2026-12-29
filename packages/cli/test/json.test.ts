@@ -324,6 +324,16 @@ describe('--json on every command', () => {
       heads: [],
     });
 
+    const inspection = failure(
+      await cli(['verify', 'proj', '--json'], at(a)),
+      'unverifiable_host',
+      1
+    );
+    expect(inspection.details).toMatchObject({
+      repo: 'proj',
+      counts: { views: 1, ops: 0 },
+    });
+
     // Working tree.
     expect(ok(await cli(['status', '--json'], at(a)))).toMatchObject({
       branch: 'main',
