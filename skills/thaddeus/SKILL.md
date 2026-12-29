@@ -185,8 +185,12 @@ directory, config paths, working-copy details and public DID. If an identity
 exists, triage reads the private key locally to derive the DID. It never writes
 the key to either file.
 
-While collecting these details, triage only sends `GET /version` requests to the
-configured servers. It records the URLs and results in `context.md`. It masks
+To check server versions, triage trims trailing slashes from each configured
+server URL and appends `/version` to the full URL. If the URL ends in a query
+string, the suffix becomes part of that query. The GET request follows
+redirects, which can reach another host.
+
+Triage records the configured URLs and probe results in `context.md`. It masks
 usernames and passwords before the `@` in each URL. Credentials in query strings
 remain visible to the support agent.
 

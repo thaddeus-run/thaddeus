@@ -94,20 +94,25 @@ thaddeus hub status <org>/<repo>
 
 A second `migrate` to the same repository is refused with
 `<org>/<repo> is already in ThadHub (exists)`. To show versions pushed since the
-move, roll back and migrate again. Between the two commands the repository is
-gone from the hub, and a rollback makes it private, so a public repository has
-to be made public again on its settings page. Tell the user this. The user runs
-the rollback in their own terminal and answers its y/N question. You may run
-`migrate` after they confirm it finished.
+move, roll back and migrate again. Warn the user that the repository disappears
+from the hub between the two commands. Rollback makes it private, so the user
+must restore public access on the settings page if they want it public again.
 
-```sh
-thaddeus hub rollback <org>/<repo>       # only the user runs this
-thaddeus hub migrate <server-url> <owner>/<repo> --to <org>/<repo>
-```
+Only the user runs rollback and answers its y/N question. They must use the same
+`HOME` as login and your later hub commands. Give them the command for the
+linked key.
+
+- For the default home, use `thaddeus hub rollback <org>/<repo>`.
+- For a separate key, have them set `AGENT_HOME` as they did at
+  [login](#link-this-machine) and run
+  `HOME="$AGENT_HOME" thaddeus hub rollback <org>/<repo>`.
+
+Wait for the user to confirm the withdrawal. Then you may repeat
+[`hub migrate`](#move-a-repository-in) with that same `HOME`.
 
 ## Withdraw a repository
 
-`thaddeus hub rollback <org>/<repo>` takes the repository off the hub. The
+[Rollback](#bring-newer-versions-in) takes the repository off the hub. The
 source on the keyless server was never changed. The hub deletes its readable
 copy of the files and patches but keeps the migration's evidence: the
 owner-signed records it read from the source, which hold every path and every
