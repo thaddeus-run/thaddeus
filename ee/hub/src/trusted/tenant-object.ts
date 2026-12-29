@@ -84,6 +84,16 @@ import {
   type StorageUsage,
 } from './durable-backend';
 import { rootKey, serviceSigner } from './keys';
+import {
+  createServiceRelease,
+  getServiceRelease,
+  inspectReleaseCandidate,
+  listServiceReleases,
+  type ReleaseCandidate,
+  type ServiceReleaseRecord,
+  type StoredReleaseDetail,
+  type StoredReleaseSummary,
+} from './releases';
 import { type Decision, type ReviewPage, reviewPage } from './review';
 import { collectRunOutput, type OutputRequest, runOutput } from './run-output';
 import { SEED_SIDE_LINES, seededSides, seedFiles } from './seeded';
@@ -788,6 +798,83 @@ export class TenantObject extends DurableObject<HubEnv> {
       const { view, head, version } =
         consent.views.find((v) => v.view === 'main') ?? consent.views[0];
       return { ...consent.source, view, head, version };
+    });
+  }
+
+  /**
+   * Release eligibility and bound target for one view, under a full-repository
+   * integrate authorization.
+   */
+  async releaseCandidate(
+    signed: Signed,
+    view: string
+  ): Promise<Outcome<ReleaseCandidate | null>> {
+    return this.#run(async () => {
+      if (signed.action.scope !== 'integrate' || !isWhole(signed.action)) {
+        throw new AuthorityError(
+          'scope_denied',
+          'Creating a release requires full integrate access'
+        );
+      }
+      const auth = await this.#authorize(signed);
+      return inspectReleaseCandidate(this.#svc(), auth, view);
+    });
+  }
+
+  /** Service-authorized releases stored for a repository, verified on read. */
+  async listReleases(signed: Signed): Promise<Outcome<StoredReleaseSummary[]>> {
+    return this.#read(signed, (_, auth) =>
+      listServiceReleases(this.#svc(), auth)
+    );
+  }
+
+  /** One service-authorized release and its verified auditable evidence. */
+  async getRelease(
+    signed: Signed,
+    tag: string
+  ): Promise<Outcome<StoredReleaseDetail | null>> {
+    return this.#read(signed, (_, auth) =>
+      getServiceRelease(this.#svc(), auth, tag)
+    );
+  }
+
+  /**
+   * Creates a policy-authorized, service-signed release bound to an exact
+   * tested revision and policy version. Storage is checked only after auth and
+   * idempotency checks so retries of already-committed attempts still succeed.
+   */
+  async createRelease(
+    signed: Signed,
+    input: unknown,
+    storageLimit: number | null
+  ): Promise<
+    Outcome<{
+      readonly release: ServiceReleaseRecord;
+      readonly created: boolean;
+    }>
+  > {
+    this.#maybeFail('createRelease');
+    return this.#run(async () => {
+      if (signed.action.scope !== 'integrate' || !isWhole(signed.action)) {
+        throw new AuthorityError(
+          'scope_denied',
+          'Creating a release requires full integrate access'
+        );
+      }
+      const auth = await this.#authorize(signed);
+      const svc = this.#svc();
+      return createServiceRelease(
+        {
+          authority: svc.authority,
+          backend: svc.backend,
+          migrator: svc.migrator,
+          signer: await serviceSigner(this.env),
+          now: () => Date.now() + this.#clockOffset,
+        },
+        auth,
+        input,
+        storageLimit === null ? undefined : () => this.#gate(storageLimit)
+      );
     });
   }
 

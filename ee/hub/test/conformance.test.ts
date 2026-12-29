@@ -612,6 +612,14 @@ describe('THA-91 trusted-host boundary', () => {
           status: 401,
         },
       ],
+      'releases/$org/$repo.ts': [
+        { method: 'GET', path: () => `/api/releases/${acme}/web`, status: 401 },
+        {
+          method: 'POST',
+          path: () => `/api/releases/${acme}/web`,
+          status: 401,
+        },
+      ],
       'search/$org/$repo.ts': [
         { method: 'POST', path: () => `/api/search/${acme}/web`, status: 401 },
       ],
@@ -634,6 +642,13 @@ describe('THA-91 trusted-host boundary', () => {
           method: 'POST',
           path: () => `/api/trusted/${acme}/web/migrate/prepare`,
           status: 400,
+        },
+      ],
+      'trusted/$org/$repo/releases.ts': [
+        {
+          method: 'POST',
+          path: () => `/api/trusted/${acme}/web/releases`,
+          status: 401,
         },
       ],
       'trusted/$org/$repo/workspaces/$.ts': [

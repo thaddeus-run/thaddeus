@@ -120,13 +120,17 @@ function answer(outcome: Outcome<Uint8Array>, org: Org): Response {
   });
 }
 
+// Hub workspace routes include `record-check` so authorized execute workers can
+// publish auditable check evidence for proposed checkpoints.
+const HUB_OPS: ReadonlySet<string> = new Set([...OPS, 'record-check']);
+
 // Which call a path under …/workspaces/ names, and on which workspace.
 function routeOf(
   splat: string
 ): { op: WorkspaceOp; workspace?: string } | null {
   const parts = splat.split('/');
   const op = parts.at(-1);
-  if (!(OPS as readonly string[]).includes(op ?? '')) return null;
+  if (op === undefined || !HUB_OPS.has(op)) return null;
   const call = op as WorkspaceOp;
   if (parts.length === 1) {
     return WORKSPACE_OPS.has(call) ? null : { op: call };

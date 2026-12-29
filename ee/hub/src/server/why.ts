@@ -158,7 +158,7 @@ type Names = (did: string) => KeyName;
  * organization, and only for users who are members of it too; emails only
  * for an admin.
  */
-async function nameKeys(
+export async function nameKeys(
   dids: readonly string[],
   orgId: string,
   viewer: { readonly member: boolean; readonly admin: boolean }

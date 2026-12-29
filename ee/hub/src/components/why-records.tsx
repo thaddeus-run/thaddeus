@@ -56,7 +56,7 @@ export function Key(props: { readonly k: KeyName }): ReactNode {
 }
 
 // ThadHub's own service key, which signs its records.
-function ServiceKey(props: { readonly did: string }): ReactNode {
+export function ServiceKey(props: { readonly did: string }): ReactNode {
   return (
     <span title={props.did} data-did={props.did}>
       ThadHub’s service key{' '}

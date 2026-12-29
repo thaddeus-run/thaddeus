@@ -2724,6 +2724,13 @@ export class Authority {
     return deepFreeze(record);
   }
 
+  /** True while the credential and keys that recorded `record` are not revoked. */
+  async evidenceActive(record: EvidenceRecord): Promise<boolean> {
+    assertTenant(record.tenant);
+    await this.#syncTenant(record.tenant);
+    return !this.#isRevoked(recorderOf(record));
+  }
+
   // The cited evidence, each checked against the candidate about to land.
   // A record for another view, base, revision, set of paths or policy
   // version, or by a since-revoked credential, refuses the landing, so a

@@ -46,6 +46,13 @@ import {
   regionOf,
 } from '../src/trusted/kms';
 import {
+  createServiceRelease,
+  parseCreateRelease,
+  signReleaseActorClaim,
+  verifyReleaseActorClaim,
+  verifyServiceRelease,
+} from '../src/trusted/releases';
+import {
   applyMigrations,
   startPostgres,
   type TestPostgres,
@@ -1026,6 +1033,222 @@ describe('tenant-id SQL migration', () => {
       await busy.stop();
     }
   }, 120_000);
+});
+
+describe('service release records', () => {
+  test('parseCreateRelease validates boundaries and rejects malformed fields', () => {
+    const hex = 'a'.repeat(64);
+    const base = {
+      tag: 'v1.0.0',
+      head: hex,
+      revision: 'rev-1',
+      policyVersion: 2,
+      attempt: 'att-1',
+      notes: 'Release notes',
+      artifacts: [
+        {
+          name: 'app.tar.gz',
+          uri: 'https://downloads.example/app.tar.gz',
+          sha256: hex,
+          size: 128,
+          mediaType: 'application/gzip',
+        },
+      ],
+    };
+    expect(parseCreateRelease(base)).toMatchObject({
+      tag: 'v1.0.0',
+      view: 'main',
+      policyVersion: 2,
+    });
+    for (const bad of [
+      { ...base, tag: '' },
+      { ...base, tag: '..' },
+      { ...base, tag: ' v1 ' },
+      { ...base, tag: 'v1\n2' },
+      { ...base, head: 'short' },
+      { ...base, policyVersion: -1 },
+      { ...base, attempt: '' },
+      { ...base, notes: '' },
+      { ...base, artifacts: [{ ...base.artifacts[0], sha256: 'bad' }] },
+      { ...base, artifacts: [{ ...base.artifacts[0], size: -1 }] },
+      {
+        ...base,
+        actorClaims: [{ did: 'not-a-did', signature: 'a'.repeat(86) }],
+      },
+    ]) {
+      expect(() => parseCreateRelease(bad)).toThrow();
+    }
+  });
+
+  test('verifyServiceRelease checks signatures, >4096-byte prehash payloads, and optional actor claims', async () => {
+    await ready();
+    const service = Identity.create();
+    const actor = Identity.create();
+    const backend = new MemoryBackend();
+    const authority = await Authority.open({ backend, signer: service });
+    const grants = [
+      { repo: 'app', scopes: ['execute', 'integrate'] as const, paths: ['**'] },
+    ];
+    await authority.createTenant('acme', {
+      admins: [actor.did],
+      members: [{ subject: actor.did, kind: 'human', grants: [...grants] }],
+    });
+    const req = {
+      service: service.did,
+      tenant: 'acme',
+      principal: actor.did,
+      subject: actor.did,
+      kind: 'human' as const,
+      grants: [...grants],
+    };
+    const { token } = await authority.issue(req, proveIssue(actor, req));
+    const authOf = (scope: 'execute' | 'integrate') => {
+      const action = { scope, tenant: 'acme', repo: 'app', paths: ['**'] };
+      return authority.authorize(
+        token,
+        action,
+        proveAction(actor, token, action)
+      );
+    };
+    const head0 = await authority.advance(await authOf('integrate'), {
+      view: 'main',
+      expectedVersion: null,
+      revision: 'rev-0',
+      changedPaths: ['a.ts'],
+    });
+    const check = await authority.recordCheck(
+      await authOf('execute'),
+      { view: 'main', base: head0.id, revision: 'rev-1', paths: ['a.ts'] },
+      { name: 'test', outcome: 'pass' }
+    );
+    const head1 = await authority.land(await authOf('integrate'), {
+      view: 'main',
+      attempt: 'land-1',
+      base: head0.id,
+      revision: 'rev-1',
+      changedPaths: ['a.ts'],
+      evidence: [check.id],
+    });
+    const longNotes = 'N'.repeat(5000);
+    const content = {
+      tenant: 'acme',
+      repo: 'app',
+      tag: 'v1.0.0',
+      view: 'main',
+      version: head1.version,
+      head: head1.id,
+      revision: head1.revision,
+      policyVersion: 0,
+      evidence: [check.id],
+      notes: longNotes,
+      artifacts: [],
+    };
+    const claim = signReleaseActorClaim(actor, content);
+    expect(verifyReleaseActorClaim(content, claim)).toBe(true);
+    expect(verifyReleaseActorClaim({ ...content, tag: 'v2' }, claim)).toBe(
+      false
+    );
+
+    const migrator = {
+      served: () => Promise.resolve(1),
+      whileServed: <T>(
+        _t: string,
+        _r: string,
+        _seq: number,
+        work: () => Promise<T>
+      ) => work(),
+    } as never;
+    const { release, created } = await createServiceRelease(
+      {
+        authority,
+        backend,
+        migrator,
+        signer: service,
+        now: () => 1_700_000_000_000,
+      },
+      await authOf('integrate'),
+      {
+        tag: 'v1.0.0',
+        head: head1.id,
+        revision: head1.revision,
+        policyVersion: 0,
+        notes: longNotes,
+        artifacts: [],
+        attempt: 'rel-1',
+        actorClaims: [claim],
+      }
+    );
+    expect(created).toBe(true);
+    expect(
+      verifyServiceRelease(release, service.did, {
+        tenant: 'acme',
+        repo: 'app',
+        tag: 'v1.0.0',
+      })
+    ).toBe(true);
+    expect(
+      verifyServiceRelease({ ...release, notes: 'tampered' }, service.did)
+    ).toBe(false);
+    expect(
+      verifyServiceRelease(release, service.did, {
+        tenant: 'acme',
+        repo: 'app',
+        tag: 'other',
+      })
+    ).toBe(false);
+    expect(verifyServiceRelease(release, actor.did)).toBe(false);
+
+    // Concurrent calls reusing one attempt for two different tags write at most one tag.
+    const [a1, a2] = await Promise.all([
+      authOf('integrate'),
+      authOf('integrate'),
+    ]);
+    const raced = await Promise.allSettled([
+      createServiceRelease(
+        {
+          authority,
+          backend,
+          migrator,
+          signer: service,
+          now: () => 1_700_000_000_001,
+        },
+        a1,
+        {
+          tag: 'v-race-a',
+          head: head1.id,
+          revision: head1.revision,
+          policyVersion: 0,
+          notes: null,
+          artifacts: [],
+          attempt: 'rel-race',
+        }
+      ),
+      createServiceRelease(
+        {
+          authority,
+          backend,
+          migrator,
+          signer: service,
+          now: () => 1_700_000_000_001,
+        },
+        a2,
+        {
+          tag: 'v-race-b',
+          head: head1.id,
+          revision: head1.revision,
+          policyVersion: 0,
+          notes: null,
+          artifacts: [],
+          attempt: 'rel-race',
+        }
+      ),
+    ]);
+    expect(raced.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const rejected = raced.find((r) => r.status === 'rejected');
+    expect((rejected as PromiseRejectedResult).reason).toMatchObject({
+      code: 'attempt_reused',
+    });
+  });
 });
 
 // Real AWS KMS check, run manually with HUB_KMS_LIVE=1 and deploy env loaded.
