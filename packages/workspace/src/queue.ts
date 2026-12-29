@@ -45,7 +45,7 @@ export async function reviewState(
   authority: Authority,
   auth: Authorization,
   proposal: ProposalRecord
-): Promise<QueueItem['state']> {
+): Promise<Exclude<QueueItem['state'], { kind: 'landed' | 'conflict' }>> {
   const policy = authority.policy(auth.tenant);
   const rows = reviewers(
     await backend.get(reviewPrefix(auth, proposal) + policy.version)

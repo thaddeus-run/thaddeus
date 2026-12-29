@@ -230,6 +230,7 @@ export function createWorkspaceHandler(
         digest,
         ...(op === 'patch' ||
         op === 'update-base' ||
+        op === 'coordinate' ||
         op === 'bisect' ||
         op === 'revert'
           ? {

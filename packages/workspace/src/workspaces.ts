@@ -5,6 +5,7 @@ import {
   type EvidenceRecord,
   type KeyCustody,
   patternCovers,
+  reaches,
   type SealedContent,
   type ServiceHeadRecord,
   type ServiceHeadRecordV2,
@@ -47,6 +48,13 @@ import {
   historyPoints,
   type Observation,
 } from './bisect';
+import {
+  landed,
+  MAX_RESOLUTIONS,
+  prepareOnce,
+  type Resolution,
+  resolvedHead,
+} from './coordination';
 import { WorkspaceError } from './errors';
 import {
   type GraphInput,
@@ -104,6 +112,8 @@ import {
   type CheckpointsInput,
   type CheckpointsResult,
   type ConflictsInput,
+  type CoordinateInput,
+  type CoordinationResult,
   type CreateInput,
   exactPath,
   type ExpectSeq,
@@ -112,6 +122,7 @@ import {
   type FilesInput,
   type FilesResult,
   type GetInput,
+  type IntegrationSource,
   isBatchSequence,
   type LandInput,
   type LandResult,
@@ -126,6 +137,7 @@ import {
   parseCheckpoint,
   parseCheckpoints,
   parseConflicts,
+  parseCoordinate,
   parseCovered,
   parseCreate,
   parseFiles,
@@ -739,7 +751,15 @@ export class Workspaces {
     input: CreateInput,
     options: StoringOptions = {}
   ): Promise<WorkspaceStatus> {
-    const request = parseCreate(input);
+    return this.#createWorkspace(authorization, parseCreate(input), options);
+  }
+
+  async #createWorkspace(
+    authorization: Authorization,
+    request: CreateInput,
+    options: StoringOptions,
+    resolution?: string
+  ): Promise<WorkspaceStatus> {
     const at = await this.#enter(authorization, 'edit', 'symbols');
     const { tenant, repo } = at;
     const view = request.base?.view ?? 'main';
@@ -749,7 +769,7 @@ export class Workspaces {
       repo,
       at.generation,
       authorization.subject,
-      request.retry
+      resolution === undefined ? request.retry : '\0' + resolution
     );
     const retry = {
       id: request.retry,
@@ -771,6 +791,7 @@ export class Workspaces {
       );
     }
     const fresh: WorkspaceMeta = {
+      ...(resolution === undefined ? {} : { resolution }),
       v: 2,
       id,
       tenant,
@@ -3865,39 +3886,64 @@ export class Workspaces {
     return { ...answer, contents };
   }
 
-  // Snapshot all dirty paths before opening files. A later edit invalidates
-  // this attempt at append, even if another reader folds it while we await.
+  // A base update can pause for a human. Automatic resolution must stop
+  // if analysis or a merge exceeds its shared plaintext budget.
   async #integrate(
-    state: State,
+    tenant: string,
     base: BaseTree,
+    ours: Map<string, string>,
     incoming: BaseTree,
     read: Authorization | undefined,
-    seal: Parameters<typeof integrate>[0]['seal']
+    seal: Parameters<typeof integrate>[0]['seal'],
+    sources?: ReadonlyMap<string, number>
   ) {
-    const ours = withOverlay(base, state);
+    const bounded = sources !== undefined;
+    let remaining = CALL_BYTES;
     const load = async (path: string, hash: string, max: number) => {
       if (read === undefined) return null;
+      if (!read.allows(path))
+        throw new WorkspaceError(
+          'conflict',
+          'analysis needs broader read access'
+        );
       try {
-        return await this.#openFile(
+        const bytes = await this.#openFile(
           read,
           read.tenant,
           read.repo,
           path,
           hash,
-          max
+          bounded ? Math.min(max, remaining) : max
         );
+        if (bounded) remaining -= bytes.length;
+        return bytes;
       } catch (error) {
-        if (error instanceof WorkspaceError && error.code === 'too_large')
+        if (
+          !bounded &&
+          error instanceof WorkspaceError &&
+          error.code === 'too_large'
+        )
           return null;
         throw error;
       }
+    };
+    // Analyzer loads are normally parallel. Serialize this attempt's reads so
+    // concurrent files cannot each spend the same remaining bytes.
+    let pending = Promise.resolve();
+    const budgetedLoad: typeof load = (...args) => {
+      const current = pending.then(() => load(...args));
+      pending = current.then(
+        () => undefined,
+        () => undefined
+      );
+      return current;
     };
     const analyzer =
       read === undefined || this.#analyzerSource === undefined
         ? null
         : await this.#loadAnalyzer(this.#analyzerSource);
-    let remaining = CALL_BYTES;
     return integrate({
+      sources,
       from: base.revision,
       to: incoming.revision,
       base: base.ids,
@@ -3909,13 +3955,13 @@ export class Workspaces {
           ? null
           : {
               analyzer,
-              partition: state.meta.tenant,
+              partition: tenant,
               limits: this.#graphLimits,
-              load,
+              load: bounded ? budgetedLoad : load,
             },
       open: async (path, hash) => {
         const bytes = await load(path, hash, remaining);
-        remaining -= bytes?.length ?? 0;
+        if (!bounded) remaining -= bytes?.length ?? 0;
         return bytes;
       },
     });
@@ -4053,8 +4099,9 @@ export class Workspaces {
           const base = await this.#base(state.meta, from.revision);
           if (state.seq !== expect.seq) continue;
           integration = await this.#integrate(
-            state,
+            at.tenant,
             base,
+            withOverlay(base, state),
             incoming,
             read,
             seal
@@ -4457,6 +4504,406 @@ export class Workspaces {
     if (state.membersVersion !== version) denied();
   }
 
+  // Load the immutable proposal directly by log position. A workspace's
+  // current overlay, later checkpoints and unshared paths are never inputs.
+  async #source(at: Served, read: Authorization, ref: IntegrationSource) {
+    const state = await this.#open(at, ref.workspace);
+    await this.#syncMembers(state);
+    const access = this.#access(read, state);
+    const members = state.membersVersion;
+    if (state.meta.resolution !== undefined)
+      throw new WorkspaceError(
+        'malformed',
+        'coordinate the original proposals'
+      );
+    const proposal = await this.#readProposal(
+      state.meta,
+      ref.proposal.position
+    );
+    if (proposal?.id !== ref.proposal.id)
+      throw new WorkspaceError(
+        'not_proposed',
+        'no such proposal at this position'
+      );
+    if (!proposal.paths.every((path) => access.allows(path))) denied();
+    const checkpoint = await this.#readCheckpoint(
+      state.meta,
+      proposal.checkpoint.seq
+    );
+    if (checkpoint === undefined)
+      throw new WorkspaceError('invalid_record', 'missing proposed checkpoint');
+    this.#matchProposal(proposal, checkpoint);
+    return {
+      proposal,
+      checkpoint,
+      confirm: () => this.#confirmMembership(state, members),
+    };
+  }
+
+  /** Resolve one queue batch, pause for signed evidence, or land it through the normal gates. */
+  async coordinate(
+    integrator: Authorization,
+    read: Authorization,
+    edit: Authorization,
+    input: CoordinateInput,
+    options: StoringOptions = {}
+  ): Promise<CoordinationResult> {
+    const request = parseCoordinate(input);
+    const at = await this.#enter(integrator, 'integrate');
+    const { tenant, repo } = at;
+    await this.#enter(read, 'read');
+    await this.#enter(edit, 'edit');
+    for (const auth of [read, edit]) {
+      if (
+        auth.credential !== integrator.credential ||
+        auth.repo !== repo ||
+        auth.tenant !== tenant
+      )
+        denied();
+    }
+    const sources = await Promise.all(
+      request.sources.map((ref) => this.#source(at, read, ref))
+    );
+    const proposals = sources.map((s) => s.proposal);
+    const [first] = proposals;
+    for (const proposal of proposals) {
+      if (proposal.base !== first.base || proposal.view !== first.view)
+        return { kind: 'escalated', reason: 'conflict' };
+      if (
+        !proposal.paths.every(
+          (path) => edit.allows(path) && integrator.allows(path)
+        )
+      )
+        denied();
+    }
+    const changes = sources.flatMap((s) => s.checkpoint.changes);
+    if (changes.length > CALL_FILES)
+      return { kind: 'escalated', reason: 'compute_limit' };
+    if (new Set(changes.map((c) => c.path)).size !== changes.length)
+      return { kind: 'escalated', reason: 'conflict' };
+    const confirm = async () => {
+      await Promise.all([
+        ...sources.map((s) => s.confirm()),
+        ...[integrator, read, edit].map((auth) =>
+          this.#authority.recheck(auth)
+        ),
+      ]);
+    };
+    let checked = false;
+    // Read the head before looking for a prior commit. A winner after this
+    // point either appears in that lookup or defeats our compare-and-swap.
+    for (let round = 0; round < MAX_RESOLUTIONS; round++) {
+      const head = await this.#viewHead(tenant, repo, first.view);
+      await confirm();
+      if (head.id !== first.base) {
+        const previous = await Promise.all(
+          proposals.map(
+            async (p) =>
+              (await this.#landedAs(tenant, repo, p)) ??
+              (await resolvedHead(this.#backend, this.#authority, read, p))
+          )
+        );
+        const winner = previous.find((record) => record !== null);
+        if (winner !== undefined)
+          return previous.every((record) => record?.id === winner.id)
+            ? landed(winner)
+            : { kind: 'escalated', reason: 'conflict' };
+      }
+      const policy = this.#authority.policy(tenant);
+      const storing = async () => {
+        if (!checked) await options.storing?.();
+        checked = true;
+        await confirm();
+        if (this.#authority.policy(tenant).version !== policy.version)
+          throw new WorkspaceError(
+            'stale_result',
+            'policy changed before storage'
+          );
+      };
+      const automation = policy.landing?.find(
+        (r) => r.repo === repo && r.view === first.view
+      )?.automation;
+      if (automation === undefined)
+        return { kind: 'escalated', reason: 'human_review' };
+      const automated = changes.every((c) =>
+        reaches(automation.paths, automation.except ?? [], c.path)
+      );
+      let proposal = first;
+      try {
+        const current = head.id === first.base && proposals.length === 1;
+        const original = current
+          ? await reviewState(this.#backend, this.#authority, read, first)
+          : undefined;
+        // Excluded paths need review and checks on the original proposal.
+        // Never spend an automatic attempt preparing them.
+        if (!automated && original?.kind !== 'ready')
+          return {
+            kind: 'escalated',
+            reason: original?.escalation ?? 'human_review',
+          };
+        if (
+          automated &&
+          (original === undefined ||
+            original.escalation === null ||
+            original.escalation === 'attempt_limit')
+        ) {
+          // A crash before publication can leave the last authority slot
+          // held by the isolated proposal, not the original. Only that
+          // existing job may resume when the original has no slot left.
+          const mode =
+            original?.escalation === 'attempt_limit'
+              ? 'resume'
+              : original?.checks.every((c) => c.outcome === 'pass') === true
+                ? 'direct'
+                : 'prepare';
+          const batch = proposals.map((p) => p.id).join('/');
+          const key = stateKey(
+            at,
+            'resolve/' + head.id + '/' + at.subject + '/' + batch
+          );
+          const result = await this.#locked(key, () =>
+            prepareOnce(
+              this.#backend,
+              read,
+              head,
+              proposals,
+              automation.maxAttempts,
+              mode,
+              (id) =>
+                this.#prepareResolution({
+                  at,
+                  read,
+                  edit,
+                  head,
+                  id,
+                  checkpoints: sources.map((s) => s.checkpoint),
+                }),
+              storing
+            )
+          );
+          if (result.kind === 'prepared') {
+            await confirm();
+            const prepared = await this.propose(edit, result.workspace, {
+              checkpoint: result.checkpoint,
+            });
+            const state = await this.#open(at, result.workspace);
+            const found = await this.#readProposal(
+              state.meta,
+              prepared.proposal.position
+            );
+            if (
+              found === undefined ||
+              found.id !== result.attempt ||
+              prepared.proposal.id !== found.id
+            )
+              throw new WorkspaceError(
+                'invalid_record',
+                'resolution proposal changed'
+              );
+            proposal = found;
+          } else if (result.kind !== 'direct')
+            return { kind: 'escalated', reason: result.kind };
+        }
+        const candidate = {
+          workspace: proposal.workspace,
+          checkpoint: proposal.checkpoint.seq,
+          proposal: proposalInfo(proposal),
+        };
+        const status =
+          proposal === first && original !== undefined
+            ? original
+            : await reviewState(this.#backend, this.#authority, read, proposal);
+        await confirm();
+        if (
+          status.policyVersion !== policy.version ||
+          (await this.#viewHead(tenant, repo, first.view)).id !== head.id
+        )
+          continue;
+        if (status.escalation !== null)
+          return {
+            kind: 'escalated',
+            reason: status.escalation,
+            candidate,
+            status,
+          };
+        // A new proposal starts with no receipts. Keep a failure visible
+        // until that particular check passes on the isolated revision.
+        if (
+          status.checks.some(
+            (c, i) =>
+              c.outcome === 'fail' ||
+              (c.outcome === 'pending' &&
+                original?.checks[i]?.outcome === 'fail')
+          )
+        )
+          return {
+            kind: 'escalated',
+            reason: 'failed_check',
+            candidate,
+            status,
+          };
+        if (status.kind === 'pending') {
+          if ((await this.#viewHead(tenant, repo, first.view)).id !== head.id)
+            continue;
+          return { kind: 'pending', candidate, status };
+        }
+        await this.#land(
+          integrator,
+          candidate.workspace,
+          { checkpoint: candidate.checkpoint, evidence: status.evidence },
+          { storing },
+          policy.version
+        );
+        const record = await this.#landedAs(tenant, repo, proposal);
+        if (record === null)
+          throw new WorkspaceError('invalid_record', 'missing signed landing');
+        return landed(record);
+      } catch (error) {
+        if (error instanceof WorkspaceError && error.code === 'too_large')
+          return { kind: 'escalated', reason: 'compute_limit' };
+        if (error instanceof WorkspaceError && error.code === 'conflict')
+          return { kind: 'escalated', reason: 'conflict' };
+        if (
+          (error instanceof WorkspaceError &&
+            ['stale_base', 'stale_result'].includes(error.code)) ||
+          (error instanceof AuthorityError &&
+            [
+              'conflict',
+              'stale_result',
+              'stale_evidence',
+              'requirements_unmet',
+              'vetoed',
+              'attempt_reused',
+            ].includes(error.code))
+        )
+          continue;
+        throw error;
+      }
+    }
+    return { kind: 'escalated', reason: 'attempt_limit' };
+  }
+
+  // Rebase disjoint checkpoint deltas as one change. Only unambiguous text
+  // merges can synthesize new bytes. The source workspaces stay untouched.
+  async #prepareResolution(input: {
+    at: Served;
+    read: Authorization;
+    edit: Authorization;
+    head: ServiceHeadRecord;
+    id: string;
+    checkpoints: readonly CheckpointRecord[];
+  }): Promise<Resolution> {
+    const { at, read, edit, head, id, checkpoints } = input;
+    const { tenant, repo } = at;
+    const base = await this.#base(head, checkpoints[0].base.revision);
+    const incoming = await this.#base(head);
+    if (
+      base.paths.length > PAGE_INSPECT ||
+      incoming.paths.length > PAGE_INSPECT
+    )
+      return { kind: 'compute_limit' };
+    const after = new Map<string, string | null>();
+    const ours = new Map(base.ids);
+    const sources = new Map<string, number>();
+    for (const [index, cp] of checkpoints.entries()) {
+      if (
+        cp.base.revision !== base.revision ||
+        revisionId(contentOf(base, cp.changes)) !== cp.revision
+      )
+        throw new WorkspaceError('invalid_record', 'incorrect source revision');
+      for (const { path, after: value } of cp.changes) {
+        after.set(path, value);
+        sources.set(path, index);
+        if (value === null) ours.delete(path);
+        else ours.set(path, value);
+      }
+    }
+    if (ours.size > PAGE_INSPECT) return { kind: 'compute_limit' };
+    if (collisions(ours).next().done !== true) return { kind: 'conflict' };
+    if (incoming.revision !== base.revision || checkpoints.length > 1) {
+      try {
+        const merge = await this.#integrate(
+          tenant,
+          base,
+          ours,
+          incoming,
+          read,
+          (path, hash, bytes) =>
+            this.#seal(edit, tenant, repo, path, hash, bytes),
+          sources
+        );
+        for (const file of merge?.files ?? []) {
+          if (file.result === null || !after.has(file.path))
+            return { kind: 'conflict' };
+          after.set(file.path, file.result.contentId);
+        }
+      } catch (error) {
+        if (error instanceof WorkspaceError && error.code === 'too_large')
+          return { kind: 'compute_limit' };
+        if (error instanceof WorkspaceError && error.code === 'conflict')
+          return { kind: 'conflict' };
+        throw error;
+      }
+    }
+    for (const [path, value] of after)
+      if ((incoming.ids.get(path) ?? null) === value) after.delete(path);
+    if (after.size === 0) return { kind: 'conflict' };
+    const { id: workspace } = await this.#createWorkspace(
+      edit,
+      {
+        retry: id,
+        name: 'integration',
+        base: { view: head.view, version: head.version },
+      },
+      {},
+      id
+    );
+    const saved = await this.#commit(
+      edit,
+      at,
+      workspace,
+      'write',
+      { id, digest: id },
+      undefined,
+      { seq: 0 },
+      [...after.keys()].map((path) => ({ path })),
+      () => Promise.resolve(after)
+    );
+    const checkpoint = await this.checkpoint(edit, workspace, {
+      name: 'integration',
+      retry: id,
+      expect: { seq: saved.seq, entry: saved.entry },
+    });
+    if (
+      checkpoint.base.head !== head.id ||
+      checkpoint.journal.entry !== saved.entry ||
+      checkpoint.changes.length !== after.size ||
+      checkpoint.changes.some((c) => after.get(c.path) !== c.after)
+    )
+      throw new WorkspaceError(
+        'invalid_record',
+        'the workspace changed during resolution'
+      );
+    const attempt = proposalId({
+      workspace,
+      checkpoint: { seq: checkpoint.seq, id: checkpoint.id },
+      view: head.view,
+      base: head.id,
+      baseVersion: head.version,
+      revision: checkpoint.revision,
+      paths: checkpoint.changes.map((c) => c.path),
+    });
+    return {
+      kind: 'prepared',
+      workspace,
+      checkpoint: checkpoint.seq,
+      attempt,
+      base: head.id,
+      version: head.version + 1,
+      revision: checkpoint.revision,
+    };
+  }
+
   /** Each poll reads a bounded range of the proposal log, even on a cold service. */
   async queue(
     authorization: Authorization,
@@ -4513,7 +4960,14 @@ export class Workspaces {
           proposal
         );
       } else {
-        const landed = await this.#landedAs(tenant, repo, proposal);
+        const landed =
+          (await this.#landedAs(tenant, repo, proposal)) ??
+          (await resolvedHead(
+            this.#backend,
+            this.#authority,
+            authorization,
+            proposal
+          ));
         status =
           landed === null
             ? { kind: 'conflict', head: head.id, version: head.version }
@@ -4645,6 +5099,16 @@ export class Workspaces {
     input: LandInput,
     options: StoringOptions = {}
   ): Promise<LandResult> {
+    return this.#land(authorization, id, input, options);
+  }
+
+  async #land(
+    authorization: Authorization,
+    id: string,
+    input: LandInput,
+    options: StoringOptions,
+    expectedPolicyVersion?: number
+  ): Promise<LandResult> {
     const request = parseLand(input);
     const at = await this.#enter(authorization, 'integrate', 'symbols');
     const { tenant, repo } = at;
@@ -4695,6 +5159,7 @@ export class Workspaces {
       };
     };
     const landing = {
+      ...(expectedPolicyVersion === undefined ? {} : { expectedPolicyVersion }),
       view: proposal.view,
       attempt: proposal.id,
       base: proposal.base,
@@ -4738,6 +5203,18 @@ export class Workspaces {
     await options.storing?.();
     const base = await this.#base(state.meta, checkpoint.base.revision);
     const entries = contentOf(base, checkpoint.changes);
+    if (expectedPolicyVersion !== undefined) {
+      if (base.paths.length > PAGE_INSPECT || entries.length > PAGE_INSPECT)
+        throw new WorkspaceError(
+          'too_large',
+          'candidate exceeds the tree limit'
+        );
+      if (collisions(new Set(entries.map((e) => e.path))).next().done !== true)
+        throw new WorkspaceError(
+          'conflict',
+          'a file cannot also be a directory'
+        );
+    }
     if (revisionId(entries) !== proposal.revision) {
       throw new WorkspaceError(
         'invalid_record',
@@ -6441,6 +6918,7 @@ function staleBase(
 
 function proposalInfo(record: ProposalRecord): ProposalInfo {
   return {
+    position: record.seq,
     id: record.id,
     view: record.view,
     base: { version: record.baseVersion, head: record.base },

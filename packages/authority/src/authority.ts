@@ -225,6 +225,8 @@ export interface LandingStatus {
 }
 
 export interface LandInput {
+  // A coordinator acts only under the policy that opted into automation.
+  readonly expectedPolicyVersion?: number;
   readonly view: string;
   // The caller's identifier for this landing, unique per principal and view.
   // A retry with the same attempt never lands twice: once the attempt has
@@ -2037,7 +2039,7 @@ export class Authority {
     for (const id of cited) assertRecordId('an evidence id', id);
     const changed = [...new Set(input.changedPaths)].sort(byCodeUnit);
     const evidence = [...new Set(cited)].sort(byCodeUnit);
-    const { view, attempt, base, revision } = input;
+    const { view, attempt, base, revision, expectedPolicyVersion } = input;
     const request = landingRequest(view, base, revision, changed, evidence);
     const { tenant } = claims;
     const { repo } = action;
@@ -2132,6 +2134,14 @@ export class Authority {
                 `${view} is at ${tip === null ? 'no version' : `version ${tip.version} (${tip.id})`}, not ${base ?? 'empty'}`
               );
             }
+            if (
+              expectedPolicyVersion !== undefined &&
+              policy.version !== expectedPolicyVersion
+            )
+              throw new AuthorityError(
+                'stale_result',
+                'the landing policy changed'
+              );
             this.#assertNotVetoed(policy, vetoes, changed);
             const content: HeadContent = {
               tenant,

@@ -15,6 +15,7 @@ import {
   type CheckpointInput,
   type CheckpointsInput,
   type ConflictsInput,
+  type CoordinateInput,
   CORE_OPS,
   type CreateInput,
   type FilesInput,
@@ -198,6 +199,22 @@ export async function callWorkspace(
       return workspaces.members(authorization, id, input as MembersInput);
     case 'share':
       return workspaces.share(authorization, id, input as ShareInput, options);
+    case 'coordinate': {
+      if (!bound(call.readDigest))
+        throw new WorkspaceError('malformed', 'missing coordinate digest');
+      const request = input as CoordinateInput;
+      const read = await authority.authorize(
+        call.token,
+        actionFor('get', target, request, call.readDigest),
+        request.read.proof
+      );
+      const edit = await authority.authorize(
+        call.token,
+        actionFor('create', target, request, call.readDigest),
+        request.edit.proof
+      );
+      return workspaces.coordinate(authorization, read, edit, request, options);
+    }
     case 'bisect':
     case 'revert': {
       if (!bound(call.readDigest))

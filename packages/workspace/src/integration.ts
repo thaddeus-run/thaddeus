@@ -146,6 +146,30 @@ function merge(
   return new TextEncoder().encode(out.join(''));
 }
 
+// An import introduced by one proposal can disappear from the combined
+// graph when another deletes its target. Inspect the sources one at a time
+// under the same read budget as the merged tree.
+function* analysisTrees(
+  trees: readonly Tree[],
+  sources?: ReadonlyMap<string, number>
+) {
+  yield* trees;
+  if (sources === undefined) return;
+  const groups = new Set(sources.values());
+  if (groups.size < 2) return;
+  const [base, ours] = trees;
+  for (const group of groups) {
+    const files = new Map(base);
+    for (const [path, source] of sources) {
+      if (group !== source) continue;
+      const hash = ours.get(path);
+      if (hash === undefined) files.delete(path);
+      else files.set(path, hash);
+    }
+    yield files;
+  }
+}
+
 // Compare resolved imports on each side as well as the original. A
 // renamed export or deleted module may have already lost its incoming edges.
 async function interactions(
@@ -153,13 +177,14 @@ async function interactions(
   trees: readonly Tree[],
   local: Set<string>,
   remote: Set<string>,
-  reasons: Map<string, IntegrationFile['reason']>
+  reasons: Map<string, IntegrationFile['reason']>,
+  sources?: ReadonlyMap<string, number>
 ) {
   const changed = new Set([...local, ...remote]);
   const touched = new Set<string>();
   const affected = new Set<string>();
   let base: SemanticModel | undefined;
-  for (const files of trees) {
+  for (const files of analysisTrees(trees, sources)) {
     const model = await SemanticModel.open(options, {
       head: revision(files),
       files,
@@ -171,13 +196,20 @@ async function interactions(
         if (
           resolved !== null &&
           ((local.has(path) && remote.has(resolved)) ||
-            (remote.has(path) && local.has(resolved)))
+            (remote.has(path) && local.has(resolved)) ||
+            (sources?.has(path) === true &&
+              sources.has(resolved) &&
+              sources.get(path) !== sources.get(resolved)))
         ) {
           affected.add(path);
           affected.add(resolved);
         }
       }
-      if (base !== undefined && reasons.get(path) === 'content') {
+      if (
+        base !== undefined &&
+        trees.includes(files) &&
+        reasons.get(path) === 'content'
+      ) {
         const diff = options.analyzer.classify?.(
           base.structure,
           model.structure,
@@ -255,6 +287,9 @@ export async function integrate(input: {
   ours: Tree;
   theirs: Tree;
   model: ModelOptions | null;
+  // Paths changed by different proposals in a batch can interact even
+  // when the shared head hasn't moved.
+  sources?: ReadonlyMap<string, number>;
   open: (path: string, id: string) => Promise<Uint8Array | null>;
   seal: Seal;
 }): Promise<Integration | undefined> {
@@ -284,16 +319,32 @@ export async function integrate(input: {
   moves(base, ours, local, theirs, reasons);
   moves(base, theirs, remote, ours, reasons);
   let analyzer: AnalyzerVersion | null = null;
+  const { sources } = input;
+  // An incoming change may already match a source (e.g. both delete
+  // a module). Its import edges still matter to the other proposals.
+  const proposed = sources === undefined ? local : new Set(sources.keys());
+  const supported =
+    model === null
+      ? []
+      : [...proposed].filter((p) => model.analyzer.supports(p));
   if (
     model !== null &&
-    [...local].some((p) => model.analyzer.supports(p)) &&
-    [...remote].some((p) => model.analyzer.supports(p))
+    supported.length > 0 &&
+    ([...remote].some((p) => model.analyzer.supports(p)) ||
+      supported.some((p) => sources?.get(p) !== sources?.get(supported[0])))
   ) {
     try {
-      await interactions(model, [base, ours, theirs], local, remote, reasons);
+      const trees =
+        input.from === input.to ? [base, ours] : [base, ours, theirs];
+      await interactions(model, trees, proposed, remote, reasons, sources);
       analyzer = model.analyzer.version;
     } catch (error) {
       if (!(error instanceof ModelLimitError)) throw error;
+      if (sources !== undefined)
+        throw new WorkspaceError(
+          'too_large',
+          'resolution exceeded the analyzer budget'
+        );
     }
   }
   const paths = new Set(theirs.keys());

@@ -68,6 +68,8 @@ export interface WorkspaceActor {
 
 /** A workspace's fixed facts, written once when it is created. */
 export interface WorkspaceMeta {
+  /** A resolution is retried through its original proposals, never as a new source. */
+  readonly resolution?: string;
   // A v2 writer records each journal parent before publishing its successor.
   // A v1 service refuses this metadata, so it cannot bypass that index.
   readonly v: 1 | 2;

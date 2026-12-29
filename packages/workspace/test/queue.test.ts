@@ -3,6 +3,7 @@ import {
   MAX_EVIDENCE,
   proveChangePolicy,
 } from '@thaddeus.run/authority';
+import { TypeScriptAnalyzer } from '@thaddeus.run/graph/typescript';
 import { Identity } from '@thaddeus.run/identity';
 import { MemoryBackend } from '@thaddeus.run/persist';
 import { expect, test } from 'bun:test';
@@ -15,11 +16,14 @@ import {
 } from '../src';
 import {
   authorize,
+  del,
+  interceptBackend,
   migrated,
   put,
   refused,
   type Service,
   service,
+  text,
 } from './helpers';
 
 const grants = [
@@ -35,13 +39,21 @@ async function withPolicy(s: Service, people: Identity[], rule: LandingRule) {
     s,
     people.map((who) => ({ who, kind: 'human', grants }))
   );
+  return changeRules(s, owner, [rule]);
+}
+
+async function changeRules(
+  s: Service,
+  owner: Identity,
+  landing: LandingRule[]
+) {
   const policy = s.authority.policy('acme');
   const change = {
     tenant: 'acme',
     admin: owner.did,
     service: s.authority.did,
     expectedVersion: policy.version,
-    policy: { ...policy, landing: [rule] },
+    policy: { ...policy, landing },
   };
   await s.authority.changePolicy(change, proveChangePolicy(owner, change));
   return s.authority.policy('acme').version;
@@ -52,7 +64,8 @@ async function client(
   s: Service,
   principal: Identity,
   paths = ['**'],
-  key = principal
+  key = principal,
+  restricted = false
 ) {
   const target = {
     url: 'http://service.test/acme',
@@ -65,7 +78,9 @@ async function client(
     ...target,
     principal,
     subject: key.did,
-    grants,
+    grants: restricted
+      ? [{ repo: 'web', paths, scopes: ['read', 'edit', 'integrate'] }]
+      : grants,
   });
   return {
     sdk: new WorkspaceClient({
@@ -279,5 +294,440 @@ test('delegated approvals preserve a full set of distinct reviewers', async () =
   expect((await writer.queue(id)).items![0].state).toMatchObject({
     approvals: people.length,
     kind: 'ready',
+  });
+});
+
+async function offer(
+  writer: WorkspaceClient,
+  agent: Identity,
+  path: string,
+  value: string | null
+) {
+  const { id: workspace } = await writer.create();
+  await writer.write(workspace, [
+    value === null ? del(path) : put(path, value),
+  ]);
+  await writer.checkpoint(workspace, 'ready');
+  const { proposal } = await writer.propose(workspace, 'ready');
+  await writer.share(
+    workspace,
+    [{ did: agent.did, scopes: ['read'], paths: ['src/**'] }],
+    0
+  );
+  return { workspace, proposal };
+}
+
+test('THA-155 rechecks an isolated batch after head movement and recovers one landing across workers', async () => {
+  const s = await service();
+  const writer = Identity.create();
+  const agent = Identity.create();
+  const policyVersion = await withPolicy(s, [writer], {
+    repo: 'web',
+    view: 'main',
+    checks: ['test'],
+    approvals: 0,
+    automation: {
+      paths: ['src/**'],
+      except: ['src/private/**'],
+      maxAttempts: 3,
+    },
+  });
+  const { sdk: author } = await client(s, writer);
+  const connect = async (on: Service) =>
+    (await client(on, writer, ['src/**'], agent, true)).sdk;
+  const bot = await connect(s);
+  const a = await offer(author, agent, 'src/a', 'first');
+  const b = await offer(author, agent, 'src/b', 'second');
+  await author.write(a.workspace, [put('src/a', 'later')], {
+    expect: { seq: 1 },
+  });
+  const privateFile = await offer(author, agent, 'src/private/key', 'review');
+  expect(await bot.coordinate([a, privateFile])).toMatchObject({
+    kind: 'escalated',
+    reason: 'human_review',
+  });
+  expect(await bot.coordinate([privateFile])).toMatchObject({
+    kind: 'escalated',
+    reason: 'human_review',
+  });
+  const narrow = (await client(s, writer, ['src/a'], agent, true)).sdk;
+  await refused(narrow.coordinate([a, b]), 'scope_denied');
+  const isolated = await bot.coordinate([a]);
+  if (isolated.kind !== 'pending') throw new Error(JSON.stringify(isolated));
+  expect(
+    text((await bot.readFile(isolated.candidate.workspace, 'src/a'))?.bytes)
+  ).toBe('first');
+  await bot.share(
+    isolated.candidate.workspace,
+    [{ did: writer.did, scopes: ['read'], paths: ['src/**'] }],
+    0
+  );
+  const pending = await bot.coordinate([a, b]);
+  if (pending.kind !== 'pending') throw new Error(JSON.stringify(pending));
+  const check = (
+    candidate: typeof pending.candidate,
+    outcome: 'pass' | 'fail',
+    run = 1
+  ) =>
+    author.recordCheck(candidate.workspace, {
+      checkpoint: candidate.checkpoint,
+      proposal: candidate.proposal.id,
+      policyVersion,
+      name: 'test',
+      outcome,
+      run,
+    });
+  const old = pending.candidate;
+  expect(old.workspace).not.toBe(a.workspace);
+  expect(text((await bot.readFile(old.workspace, 'src/a'))?.bytes)).toBe(
+    'first'
+  );
+  expect(text((await author.readFile(a.workspace, 'src/a'))?.bytes)).toBe(
+    'later'
+  );
+  await refused(author.readFile(old.workspace, 'src/a'), 'not_found');
+  await check(old, 'pass');
+  const third = await offer(author, agent, 'src/c', 'elsewhere');
+  await check({ ...third, checkpoint: 1 }, 'pass');
+  const moved = await bot.coordinate([third]);
+  if (moved.kind !== 'landed') throw new Error(JSON.stringify(moved));
+  const rebuilt = await bot.coordinate([b, a]);
+  if (rebuilt.kind !== 'pending') throw new Error(JSON.stringify(rebuilt));
+  const { candidate } = rebuilt;
+  expect(candidate.proposal.base.head).toBe(moved.head);
+  expect(candidate.proposal.revision).not.toBe(old.proposal.revision);
+  await refused(check(old, 'pass', 2), 'stale_base');
+  await check(candidate, 'fail');
+  expect(await bot.coordinate([a, b])).toMatchObject({
+    kind: 'escalated',
+    reason: 'failed_check',
+  });
+  const pass = await check(candidate, 'pass', 2);
+  const other = await connect(await s.reopen());
+  const [left, right] = await Promise.all([
+    bot.coordinate([a, b]),
+    other.coordinate([b, a]),
+  ]);
+  expect(left).toMatchObject({
+    kind: 'landed',
+    version: moved.version + 1,
+    revision: candidate.proposal.revision,
+    evidence: [pass.id],
+  });
+  expect(right).toEqual(left);
+  const again = await connect(await s.reopen());
+  expect(await again.coordinate([a, b])).toEqual(left);
+  expect(await again.coordinate([a])).toEqual(left);
+  expect((await again.queue(b.workspace)).items?.[0].state).toMatchObject({
+    kind: 'landed',
+    version: moved.version + 1,
+  });
+  const fresh = await author.create();
+  expect(fresh.base.version).toBe(moved.version + 1);
+  for (const [file, value] of [
+    ['a', 'first'],
+    ['b', 'second'],
+    ['c', 'elsewhere'],
+  ])
+    expect(text((await author.readFile(fresh.id, 'src/' + file))?.bytes)).toBe(
+      value
+    );
+});
+
+test('THA-155 merges independent lines, escalates collisions and keeps spent resolution budget on restart', async () => {
+  const s = await service();
+  const writer = Identity.create();
+  const agent = Identity.create();
+  await withPolicy(s, [writer], {
+    repo: 'web',
+    view: 'main',
+    checks: [],
+    approvals: 0,
+    automation: { paths: ['src/**'], maxAttempts: 1 },
+  });
+  const { sdk: author } = await client(s, writer);
+  const connect = async (on: Service) =>
+    (await client(on, writer, ['src/**'], agent, true)).sdk;
+  const bot = await connect(s);
+  const offerText = (body: string) => offer(author, agent, 'src/text', body);
+  await bot.coordinate([await offerText('a\nb\nc\n')]);
+  const first = await offerText('A\nb\nc\n');
+  const last = await offerText('a\nb\nC\n');
+  const conflict = await offerText('X\nb\nc\n');
+  const more = await offerText('Y\nb\nc\n');
+  await bot.coordinate([first]);
+  expect(await bot.coordinate([last])).toMatchObject({ kind: 'landed' });
+  expect(
+    text((await author.readFile((await author.create()).id, 'src/text'))?.bytes)
+  ).toBe('A\nb\nC\n');
+  expect(await bot.coordinate([conflict])).toMatchObject({
+    kind: 'escalated',
+    reason: 'conflict',
+  });
+  const again = await connect(await s.reopen());
+  expect(await again.coordinate([await offerText('fresh')])).toMatchObject({
+    kind: 'escalated',
+    reason: 'attempt_limit',
+  });
+  expect(await again.coordinate([more])).toMatchObject({
+    kind: 'escalated',
+    reason: 'attempt_limit',
+  });
+});
+
+test('THA-155 an exhausted analyzer budget cannot silently turn into a text-only landing', async () => {
+  const s = await service({
+    analyzer: () => new TypeScriptAnalyzer(),
+    graph: { graphLimits: { files: 1 } },
+  });
+  const writer = Identity.create();
+  const agent = Identity.create();
+  await withPolicy(s, [writer], {
+    repo: 'web',
+    view: 'main',
+    checks: [],
+    approvals: 0,
+    automation: { paths: ['src/**'], maxAttempts: 2 },
+  });
+  const { sdk: author } = await client(s, writer);
+  const { sdk: bot } = await client(s, writer, ['src/**'], agent, true);
+  const a = await offer(author, agent, 'src/a.ts', 'export const a=1;');
+  const b = await offer(author, agent, 'src/b.ts', 'export const b=2;');
+  const c = await offer(author, agent, 'src/c.ts', 'export const c=3;');
+  const accepted = await bot.coordinate([a]);
+  if (accepted.kind !== 'landed') throw new Error(JSON.stringify(accepted));
+  expect(await bot.coordinate([b, c])).toMatchObject({
+    kind: 'escalated',
+    reason: 'compute_limit',
+  });
+  expect((await author.create()).base.head).toBe(accepted.head);
+});
+
+test('THA-155 narrowing automation while storage waits stops the landing without spending the slot', async () => {
+  const s = await service();
+  const writer = Identity.create();
+  const agent = Identity.create();
+  const { owner } = await migrated(s, [{ who: writer, kind: 'human', grants }]);
+  const rule = (paths: string[]) => ({
+    repo: 'web',
+    view: 'main',
+    checks: [],
+    approvals: 0,
+    automation: { paths, maxAttempts: 1 },
+  });
+  await changeRules(s, owner, [rule(['src/**'])]);
+  const { sdk: author } = await client(s, writer);
+  const a = await offer(author, agent, 'src/a', 'first');
+  const host = {
+    ...s,
+    storing: async () => {
+      await changeRules(s, owner, [rule(['src/b'])]);
+    },
+  };
+  const { sdk: bot } = await client(host, writer, ['src/**'], agent, true);
+  expect(await bot.coordinate([a])).toMatchObject({
+    kind: 'escalated',
+    reason: 'human_review',
+  });
+  expect((await author.create()).base.head).toBe(a.proposal.base.head);
+  const b = await offer(author, agent, 'src/b', 'second');
+  const other = (await client(s, writer, ['src/**'], agent, true)).sdk;
+  expect((await other.coordinate([b])).kind).toBe('landed');
+});
+
+test('THA-155 a single path collision and a cross-proposal import each stop automatic landing', async () => {
+  const s = await service({ analyzer: () => new TypeScriptAnalyzer() });
+  const writer = Identity.create();
+  const agent = Identity.create();
+  await withPolicy(s, [writer], {
+    repo: 'web',
+    view: 'main',
+    checks: [],
+    approvals: 0,
+    automation: { paths: ['src/**'], maxAttempts: 4 },
+  });
+  const { sdk: author } = await client(s, writer);
+  const { sdk: bot } = await client(s, writer, ['src/**'], agent, true);
+  const { id: workspace } = await author.create();
+  await author.write(workspace, [put('src/a', 'x'), put('src/a/b', 'y')]);
+  await author.checkpoint(workspace, 'collision');
+  const { proposal } = await author.propose(workspace, 1);
+  await author.share(
+    workspace,
+    [{ did: agent.did, scopes: ['read'], paths: ['src/**'] }],
+    0
+  );
+  const api = await offer(author, agent, 'src/api.ts', 'export const run=1;');
+  const app = await offer(
+    author,
+    agent,
+    'src/app.ts',
+    "import {run} from './api'; console.log(run);"
+  );
+  const results = await Promise.all([
+    bot.coordinate([{ workspace, proposal }]),
+    bot.coordinate([api, app]),
+  ]);
+  expect(results).toMatchObject([
+    { reason: 'conflict' },
+    { reason: 'conflict' },
+  ]);
+  expect((await author.create()).base.head).toBe(proposal.base.head);
+  const added = await author.land(api.workspace, 1);
+  const remove = await offer(author, agent, 'src/api.ts', null);
+  const caller = await offer(
+    author,
+    agent,
+    'src/app.ts',
+    "import {run} from './api'; console.log(run);"
+  );
+  expect(await bot.coordinate([remove, caller])).toMatchObject({
+    reason: 'conflict',
+  });
+  expect((await author.create()).base.head).toBe(added.head);
+  const independent = await offer(author, agent, 'src/api.ts', null);
+  const deleted = await author.land(independent.workspace, 1);
+  expect(await bot.coordinate([remove, caller])).toMatchObject({
+    reason: 'conflict',
+  });
+  expect((await author.create()).base.head).toBe(deleted.head);
+});
+
+test('THA-155 a lower limit excludes an existing preparation, an exhausted source cannot spend a new head', async () => {
+  const s = await service();
+  const writer = Identity.create();
+  const agent = Identity.create();
+  const { owner } = await migrated(s, [{ who: writer, kind: 'human', grants }]);
+  const setLimit = (maxAttempts: number) =>
+    changeRules(s, owner, [
+      {
+        repo: 'web',
+        view: 'main',
+        checks: ['test'],
+        approvals: 0,
+        automation: { paths: ['src/**'], maxAttempts },
+      },
+    ]);
+  await setLimit(2);
+  const { sdk: author } = await client(s, writer);
+  const { sdk: bot } = await client(s, writer, ['src/**'], agent, true);
+  const offerFile = (path: string) => offer(author, agent, 'src/' + path, path);
+  const a = await offerFile('a');
+  const b = await offerFile('b');
+  const fresh = await offerFile('fresh');
+  const first = await offerFile('slot1');
+  expect((await bot.coordinate([first])).kind).toBe('pending');
+  expect((await bot.coordinate([a, b])).kind).toBe('pending');
+  await setLimit(1);
+  expect(await bot.coordinate([a, b])).toMatchObject({
+    reason: 'attempt_limit',
+  });
+  for (let i = 0; i < 4; i++) {
+    const step = await offerFile('move' + i);
+    const pass = await author.recordCheck(step.workspace, {
+      checkpoint: 1,
+      proposal: step.proposal.id,
+      policyVersion: s.authority.policy('acme').version,
+      name: 'test',
+      run: 1,
+      outcome: 'pass',
+    });
+    await author.land(step.workspace, 1, { evidence: [pass.id] });
+    if (i < 3) {
+      const other = (
+        await client(await s.reopen(), writer, ['src/**'], agent, true)
+      ).sdk;
+      const [one, two] = await Promise.all([
+        bot.coordinate([a]),
+        other.coordinate([a]),
+      ]);
+      expect(one.kind).toBe('pending');
+      expect(two).toEqual(one);
+    }
+  }
+  expect(await bot.coordinate([a, fresh])).toMatchObject({
+    reason: 'attempt_limit',
+  });
+  expect((await bot.coordinate([fresh])).kind).toBe('pending');
+});
+
+test('THA-155 a failed check and its pending sibling can rerun on the original bytes', async () => {
+  const s = await service();
+  const writer = Identity.create();
+  const agent = Identity.create();
+  const policyVersion = await withPolicy(s, [writer], {
+    repo: 'web',
+    view: 'main',
+    checks: ['test', 'lint'],
+    approvals: 0,
+    automation: { paths: ['src/**'], maxAttempts: 1 },
+  });
+  const { sdk: author } = await client(s, writer);
+  const { sdk: bot } = await client(s, writer, ['src/**'], agent, true);
+  const a = await offer(author, agent, 'src/a', 'first');
+  await author.recordCheck(a.workspace, {
+    checkpoint: 1,
+    proposal: a.proposal.id,
+    name: 'test',
+    run: 1,
+    outcome: 'fail',
+    policyVersion,
+  });
+  await author.write(a.workspace, [put('src/a', 'later')], {
+    expect: { seq: 1 },
+  });
+  const failed = await bot.coordinate([a]);
+  if (failed.kind !== 'escalated' || failed.candidate === undefined)
+    throw new Error(JSON.stringify(failed));
+  expect(failed.reason).toBe('failed_check');
+  const { workspace, checkpoint, proposal } = failed.candidate;
+  expect(text((await bot.readFile(workspace, 'src/a'))?.bytes)).toBe('first');
+  for (const name of ['lint', 'test']) {
+    await author.recordCheck(workspace, {
+      checkpoint,
+      proposal: proposal.id,
+      name,
+      run: 1,
+      outcome: 'pass',
+      policyVersion,
+    });
+    if (name === 'lint')
+      expect(await bot.coordinate([a])).toMatchObject({
+        reason: 'failed_check',
+      });
+    // The original checks finish while the isolated rerun is in flight.
+    await author.recordCheck(a.workspace, {
+      checkpoint: 1,
+      proposal: a.proposal.id,
+      name,
+      run: name === 'lint' ? 1 : 2,
+      outcome: 'pass',
+      policyVersion,
+    });
+  }
+  // Lose the response after the authority spends the only slot but
+  // before it publishes a head. The retry must find the isolated attempt.
+  const interrupted = await s.reopen(
+    interceptBackend(s.backend, {
+      async putIfAbsent(key, _value, next) {
+        const created = await next();
+        if (created && key.startsWith('authority/resolution/'))
+          throw new Error('lost write acknowledgement');
+        return created;
+      },
+    })
+  );
+  const first = (await client(interrupted, writer, ['src/**'], agent, true))
+    .sdk;
+  await refused(first.coordinate([a]), 'internal');
+  const again = (
+    await client(await s.reopen(), writer, ['src/**'], agent, true)
+  ).sdk;
+  expect((await again.queue(a.workspace)).items?.[0].state).toMatchObject({
+    escalation: 'attempt_limit',
+  });
+  expect(await again.coordinate([a])).toMatchObject({
+    kind: 'landed',
+    attempt: proposal.id,
   });
 });

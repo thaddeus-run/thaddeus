@@ -90,6 +90,7 @@ const found = await client.query(ws.id, { text: 'timeout' });
 | `queue`        | `read`            | Current gates and outcomes for proposed checkpoints    |
 | `record-check` | `execute`         | Report a required check on the standalone service      |
 | `approve`      | `review`          | Records signed evidence for the proposed checkpoint    |
+| `coordinate`   | see below         | Resolve and land a batch on the standalone service     |
 | `land`         | `integrate`       | Makes a proposed checkpoint the view's next version    |
 
 `openSession` and `closeSession` issue and revoke the credential a session is.
@@ -635,6 +636,59 @@ To include them in the queue, approve again after upgrading. The approval index
 requires conditional writes, as landing does. On a store with only atomic
 creation, `approve` returns signed evidence by ID and leaves the queue
 unchanged.
+
+## Coordinate integration on the standalone service
+
+Give the integration key a short-lived session with `read`, `edit` and
+`integrate` on the same repository and paths. Keep `execute` and `review` on
+separate keys. Each author shares read access to the proposed paths with the
+integration key. Enable `automation` on the repository's landing rule for this
+view. Without that rule the coordinator asks for human review.
+
+Pass one to eight proposals from `queue` or `propose`. A batch must share one
+base head and change disjoint paths. The service uses the proposal ID and its
+log position to load each checkpoint, even if the author kept editing.
+
+```ts
+const sources = [
+  { workspace: firstId, proposal: first.proposal },
+  { workspace: secondId, proposal: second.proposal },
+];
+const result = await integrator.coordinate(sources);
+if (result.kind === 'pending') {
+  const { workspace, checkpoint, proposal } = result.candidate;
+  // Share read access with the check worker and any required reviewers.
+  // Run the pending checks against proposal.revision, then record each
+  // result with workspace, checkpoint, proposal.id and result.status.policyVersion.
+}
+```
+
+The service can land a current proposal with passing checks directly. For new
+checks, reruns, a batch or a moved head on eligible paths, it opens a separate
+workspace owned by the integration key. It merges independent line edits, seals
+the result and proposes a new checkpoint. With an analyzer configured, edits to
+a module and its importer in separate proposals require resolution. Checks and
+reviews must name the new candidate. A check worker can use
+`folder pull --revision` with full read access to verify the exact tree. The
+service never runs commands supplied by the proposal.
+
+Call `coordinate` again with the original sources after a check, review,
+disconnect or restart. A moved head requires a fresh candidate. A ready
+candidate lands through the same policy, veto, evidence and head checks as
+`land`. A committed batch returns one signed head in every source queue. After a
+lost reply, retrying any source returns that landing. A batch that mixes landed
+and outstanding work returns `conflict`.
+
+`escalated` names the reason to stop. A failed check needs a new signed run. For
+a sensitive path, complete human review and checks on the original proposal. The
+coordinator only lands it while its base is current and spends no automation
+slot on it. A veto remains in force until withdrawn. The coordinator spends the
+rule's `maxAttempts` per head, including unsuccessful resolutions. Each source
+allows four distinct resolution jobs across head changes. Repeating the same
+batch on the same head with the same key reuses its job. A call tries at most
+four rounds and accepts at most 200 changed paths. Resolution compares trees of
+at most 20,000 files each and opens at most 8 MiB of plaintext per job,
+including analysis. Exhaustion returns `attempt_limit` or `compute_limit`.
 
 ## Errors and retries
 

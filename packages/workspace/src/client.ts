@@ -29,6 +29,7 @@ import {
   type CheckpointsInput,
   type CheckpointsResult,
   type ConflictsInput,
+  type CoordinationResult,
   type Covered,
   type CreateInput,
   encodeProof,
@@ -38,6 +39,7 @@ import {
   type FileRequest,
   type FilesInput,
   type FilesResult,
+  type IntegrationSource,
   type JournalPosition,
   type LandInput,
   type LandResult,
@@ -294,6 +296,7 @@ export class WorkspaceClient {
     if (
       op === 'patch' ||
       op === 'update-base' ||
+      op === 'coordinate' ||
       op === 'bisect' ||
       op === 'revert'
     ) {
@@ -306,6 +309,17 @@ export class WorkspaceClient {
           : actionFor('get', target, full, digest);
       payload = {
         ...full,
+        ...(op === 'coordinate'
+          ? {
+              edit: {
+                proof: proveAction(
+                  this.#key,
+                  token,
+                  actionFor('create', target, full, digest)
+                ),
+              },
+            }
+          : {}),
         read: { proof: proveAction(this.#key, token, read) },
       };
     }
@@ -635,6 +649,13 @@ export class WorkspaceClient {
     input: Omit<QueueInput, keyof Covered> = {}
   ): Promise<QueuePage> {
     return this.#call('queue', workspace, { ...input }, true);
+  }
+
+  /** Advance a batch, or return the exact candidate waiting for checks and review. */
+  coordinate(
+    sources: readonly IntegrationSource[]
+  ): Promise<CoordinationResult> {
+    return this.#call('coordinate', null, { sources }, true);
   }
 
   /** Publish one completed run. Retry with the same run number and outcome. */
