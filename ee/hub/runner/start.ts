@@ -7,7 +7,9 @@ import {
 import { readFileSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
-interface Execution {
+import type { Lease } from './workload';
+
+export interface Execution {
   readonly workspace: string;
   readonly seq: number;
   readonly paths: readonly string[];
@@ -21,6 +23,7 @@ export type WorkerInput =
       id: string;
       args: readonly string[];
       inputs: Record<string, string>;
+      secrets?: Record<string, string>;
     };
 
 // A fixed Bun toolchain is the only host code mounted in the worker. In
@@ -243,7 +246,8 @@ async function stageSource(
 export async function startWorker(
   reader: WorkspaceClient,
   { workspace, seq, paths, kind, args }: Execution,
-  inputs: Readonly<Record<string, string>> = {}
+  inputs: Readonly<Record<string, string>> = {},
+  lease?: Lease
 ) {
   if (!WORKSPACE_ID.test(workspace) || paths.length === 0) {
     throw new Error('Expected a workspace and source paths');
@@ -261,7 +265,7 @@ export async function startWorker(
     }
     env['THAD_INPUT_' + name] = value;
   }
-  const identity = {
+  const identity = lease?.identity ?? {
     id: crypto.randomUUID(),
     tenant: reader.tenant,
     repo: reader.repo,
@@ -273,7 +277,14 @@ export async function startWorker(
   const child = sandbox(unit);
   const lifetime = new AbortController();
   let scope: string | undefined;
+  const cancel = () => {
+    lifetime.abort();
+    child.kill('SIGKILL');
+  };
+  lease?.signal.addEventListener('abort', cancel, { once: true });
   const exited = child.exited.then(async (code) => {
+    lease?.signal.removeEventListener('abort', cancel);
+    lease?.finish();
     lifetime.abort();
     if (scope !== undefined) await waitForTeardown(scope);
     return code;
@@ -282,10 +293,7 @@ export async function startWorker(
     child.kill('SIGKILL');
     await exited;
   };
-  const timer = setTimeout(() => {
-    lifetime.abort();
-    child.kill('SIGKILL');
-  }, 30_000);
+  const timer = setTimeout(cancel, 30_000);
   try {
     // Only the trusted bootstrap runs before this byte. Qualify this very
     // namespace before asking Hub for any source, even on a retry.
@@ -296,19 +304,28 @@ export async function startWorker(
       throw new Error('Worker isolation qualification failed');
     }
     scope = qualifiedScope(child.pid, unit);
-    await Promise.race([
-      stageSource(
+    const prepare = async () => {
+      await stageSource(
         reader,
         { workspace, seq, paths: selected },
         child.stdin,
         lifetime.signal
-      ),
+      );
+      return lease?.resolve();
+    };
+    const secrets = await Promise.race([
+      prepare(),
       child.exited.then(() => {
         throw new Error('Worker exited before receiving source');
       }),
     ]);
-    const input: WorkerInput = { id: identity.id, args, inputs: env };
-    await child.stdin.write(JSON.stringify(input) + '\n');
+    // Never expose the qualification pipe to a credentialed command.
+    if (lease !== undefined) await child.stdout.cancel();
+    const input: WorkerInput = { id: identity.id, args, inputs: env, secrets };
+    const line = JSON.stringify(input) + '\n';
+    lifetime.signal.throwIfAborted();
+    lease?.check();
+    await child.stdin.write(line);
     await child.stdin.end();
     const stdout = child.stdout.pipeThrough(
       new TransformStream<Uint8Array, Uint8Array>()

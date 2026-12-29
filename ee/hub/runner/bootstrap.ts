@@ -98,6 +98,17 @@ for await (const line of console) {
     });
     continue;
   }
+  if (input.secrets !== undefined) {
+    // A command can encode a credential or split it across writes. Send
+    // stdout to the same /dev/null as stderr before starting tenant code.
+    const { symbols } = dlopen('libc.so.6', {
+      dup2: { args: ['int', 'int'], returns: 'int' },
+    });
+    if (symbols.dup2(2, 1) !== 1) process.exit(1);
+    for (const [name, value] of Object.entries(input.secrets)) {
+      input.inputs['THAD_SECRET_' + name] = value;
+    }
+  }
   process.execve('/bin/bun', ['/bin/bun', ...input.args], {
     PATH: '/bin',
     HOME: '/tmp',
