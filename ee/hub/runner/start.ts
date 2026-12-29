@@ -1,5 +1,6 @@
 import { assertPath } from '@thaddeus.run/authority';
 import {
+  CALL_BYTES,
   CALL_FILES,
   WORKSPACE_ID,
   type WorkspaceClient,
@@ -17,6 +18,13 @@ export interface Execution {
   readonly args: readonly string[];
 }
 
+export interface CheckpointSource {
+  readonly tenant: string;
+  readonly repo: string;
+  readonly checkpointId: string;
+  file(path: string): Promise<Uint8Array>;
+}
+
 export type WorkerInput =
   | { path: string; offset: number; base64: string }
   | {
@@ -24,6 +32,7 @@ export type WorkerInput =
       args: readonly string[];
       inputs: Record<string, string>;
       credentials?: { expiresAt: number; secrets: Record<string, string> };
+      scheduled?: boolean;
     };
 
 // A fixed Bun toolchain is the only host code mounted in the worker. In
@@ -188,6 +197,29 @@ async function waitForTeardown(scope: string) {
   throw new Error('Worker teardown did not finish');
 }
 
+// Checkpoint files and cached modules pass through the same private pipe
+// as live reads. Bound each line, including for large migrated files.
+async function stageFile(
+  stdin: Bun.FileSink,
+  path: string,
+  bytes: Uint8Array,
+  signal: AbortSignal
+) {
+  let offset = 0;
+  do {
+    signal.throwIfAborted();
+    const part = bytes.subarray(offset, offset + CALL_BYTES);
+    const chunk: WorkerInput = {
+      path,
+      offset,
+      base64: Buffer.from(part).toString('base64'),
+    };
+    await stdin.write(JSON.stringify(chunk) + '\n');
+    await stdin.flush();
+    offset += part.length;
+  } while (offset < bytes.length);
+}
+
 // Each signed call can return a partial file and defer the rest. Stage
 // one page at a time and withhold the command until every page matches.
 async function stageSource(
@@ -241,19 +273,8 @@ async function stageSource(
   }
 }
 
-// The trusted caller supplies the reader and any explicit inputs separately.
-// The command gets neither the reader's key nor a channel back to the service.
-export async function startWorker(
-  reader: WorkspaceClient,
-  { workspace, seq, paths, kind, args }: Execution,
-  inputs: Readonly<Record<string, string>> = {},
-  lease?: Lease
-) {
-  if (!WORKSPACE_ID.test(workspace) || paths.length === 0) {
-    throw new Error('Expected a workspace and source paths');
-  }
-  const selected = [...paths];
-  for (const path of selected) assertPath(path);
+// Reject invalid names or values before persisting a job or starting a worker.
+export function workerInputs(inputs: Readonly<Record<string, string>>) {
   const env: Record<string, string> = {};
   for (const [name, value] of Object.entries(inputs)) {
     if (
@@ -265,6 +286,23 @@ export async function startWorker(
     }
     env['THAD_INPUT_' + name] = value;
   }
+  return env;
+}
+
+// The trusted caller supplies the reader and any explicit inputs separately.
+// The command gets neither the reader's key nor a channel back to the service.
+export async function startWorker(
+  reader: WorkspaceClient | CheckpointSource,
+  { workspace, seq, paths, kind, args }: Execution,
+  inputs: Readonly<Record<string, string>> = {},
+  lease?: Lease
+) {
+  if (!WORKSPACE_ID.test(workspace) || paths.length === 0) {
+    throw new Error('Expected a workspace and source paths');
+  }
+  const selected = [...paths];
+  for (const path of selected) assertPath(path);
+  const env = workerInputs(inputs);
   const identity = lease?.identity ?? {
     id: crypto.randomUUID(),
     tenant: reader.tenant,
@@ -305,16 +343,26 @@ export async function startWorker(
     }
     scope = qualifiedScope(child.pid, unit);
     const prepare = async () => {
-      await stageSource(
-        reader,
-        { workspace, seq, paths: selected },
-        child.stdin,
-        lifetime.signal
-      );
+      const { signal } = lifetime;
+      if ('checkpointId' in reader) {
+        for (const path of selected) {
+          signal.throwIfAborted();
+          await stageFile(child.stdin, path, await reader.file(path), signal);
+        }
+      } else {
+        await stageSource(
+          reader,
+          { workspace, seq, paths: selected },
+          child.stdin,
+          signal
+        );
+      }
       if (lease === undefined) return undefined;
+      for (const [path, bytes] of lease.dependencies)
+        await stageFile(child.stdin, path, bytes, signal);
       return {
-        expiresAt: lease.identity.expiresAt,
         secrets: await lease.resolve(),
+        expiresAt: lease.execDeadline(),
       };
     };
     const credentials = await Promise.race([
@@ -330,6 +378,7 @@ export async function startWorker(
       args,
       inputs: env,
       credentials,
+      scheduled: lease?.identity.checkpoint !== undefined,
     };
     const line = JSON.stringify(input) + '\n';
     lifetime.signal.throwIfAborted();
@@ -339,7 +388,17 @@ export async function startWorker(
     const stdout = child.stdout.pipeThrough(
       new TransformStream<Uint8Array, Uint8Array>()
     );
-    return { identity, stdout, exited, stop };
+    return {
+      identity,
+      stdout,
+      exited,
+      stop,
+      interrupted: () =>
+        child.signalCode !== null ||
+        (input.scheduled === true &&
+          child.exitCode !== 0 &&
+          child.exitCode !== 1),
+    };
   } catch (error) {
     await stop();
     throw error;

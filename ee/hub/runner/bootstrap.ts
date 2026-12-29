@@ -122,7 +122,19 @@ for await (const line of console) {
     input.credentials !== undefined &&
     Date.now() >= input.credentials.expiresAt
   )
-    process.exit(1);
+    process.exit(input.scheduled === true ? 125 : 1);
+  if (input.scheduled === true) {
+    // Bubblewrap reports SIGKILL and exit(137) alike. Observe the command
+    // here before that translation, keeping its output private.
+    const command = Bun.spawn(argv, {
+      env,
+      stdin: 'ignore',
+      stdout: 'ignore',
+      stderr: 'ignore',
+    });
+    const code = await command.exited;
+    process.exit(command.signalCode !== null ? 125 : code === 0 ? 0 : 1);
+  }
   process.execve('/bin/bun', argv, env);
 }
 process.exit(1);
