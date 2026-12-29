@@ -7,6 +7,7 @@ import {
   patternCovers,
   type SealedContent,
   type ServiceHeadRecord,
+  type ServiceHeadRecordV2,
 } from '@thaddeus.run/authority';
 import {
   type Analyzer,
@@ -90,6 +91,7 @@ import {
   PAGE_WORKSPACES,
   QUERY_LINE,
   QUERY_MATCHES,
+  QUEUE_PAGE,
 } from './limits';
 import {
   type BisectInput,
@@ -133,7 +135,9 @@ import {
   parsePatch,
   parsePropose,
   parseQuery,
+  parseQueue,
   parseRead,
+  parseRecordCheck,
   parseRepositoryQuery,
   parseRepositorySearch,
   parseRevert,
@@ -150,8 +154,12 @@ import {
   type QueryInput,
   type QueryMatch,
   type QueryResult,
+  type QueueInput,
+  type QueueItem,
+  type QueuePage,
   type ReadInput,
   type ReadResult,
+  type RecordCheckInput,
   type RepositorySearch,
   type RepositorySearchPage,
   type RevertInput,
@@ -170,6 +178,7 @@ import {
   type WriteInput,
   type WriteResult,
 } from './protocol';
+import { publishReview, reviewPrefix, reviewState } from './queue';
 import {
   type BaseUpdate,
   type BatchSequence,
@@ -4448,6 +4457,91 @@ export class Workspaces {
     if (state.membersVersion !== version) denied();
   }
 
+  /** Each poll reads a bounded range of the proposal log, even on a cold service. */
+  async queue(
+    authorization: Authorization,
+    id: string,
+    input: QueueInput = {}
+  ): Promise<QueuePage> {
+    const request = parseQueue(input);
+    const at = await this.#enter(authorization, 'read');
+    const { tenant, repo } = at;
+    const state = await this.#open(at, id);
+    await this.#syncMembers(state);
+    // The person behind an agent can already land its proposals. If an
+    // explicit share exists, its read and path limits still apply.
+    const access =
+      authorization.subject === state.meta.owner.principal &&
+      !this.#reaches(authorization, state)
+        ? authorization
+        : this.#access(authorization, state);
+    const members = state.membersVersion;
+    const after = request.after ?? 0;
+    const limit = request.limit ?? QUEUE_PAGE;
+    const items: QueueItem[] = [];
+    let next: number | null = null;
+    for (let offset = 1; offset <= limit + 1; offset++) {
+      const seq = after + offset;
+      const proposal = await this.#readProposal(state.meta, seq);
+      if (proposal === undefined) break;
+      if (offset > limit) {
+        next = seq - 1;
+        break;
+      }
+      if (!proposal.paths.every((path) => access.allows(path))) continue;
+      const checkpoint = await this.#readCheckpoint(
+        state.meta,
+        proposal.checkpoint.seq
+      );
+      if (checkpoint === undefined)
+        throw new WorkspaceError(
+          'invalid_record',
+          'missing proposed checkpoint'
+        );
+      this.#matchProposal(proposal, checkpoint);
+      const attemptedAt =
+        (await this.#read<number>(
+          reviewPrefix(authorization, proposal) + 'attempt'
+        )) ?? null;
+      const head = await this.#viewHead(tenant, repo, proposal.view);
+      let status: QueueItem['state'];
+      if (head.id === proposal.base) {
+        status = await reviewState(
+          this.#backend,
+          this.#authority,
+          authorization,
+          proposal
+        );
+      } else {
+        const landed = await this.#landedAs(tenant, repo, proposal);
+        status =
+          landed === null
+            ? { kind: 'conflict', head: head.id, version: head.version }
+            : {
+                kind: 'landed',
+                head: landed.id,
+                version: landed.version,
+                evidence: landed.evidence,
+              };
+      }
+      items.push({
+        checkpoint: { ...proposal.checkpoint, name: checkpoint.name },
+        proposal: proposalInfo(proposal),
+        attemptedAt,
+        state: status,
+      });
+    }
+    await Promise.all([
+      this.#confirmMembership(state, members),
+      this.#authority.recheck(authorization),
+    ]);
+    const version = digest(
+      'thaddeus.workspace.queue.v1',
+      JSON.stringify([tenant, repo, id, after, limit, items, next])
+    );
+    return { version, items: version === request.known ? null : items, next };
+  }
+
   /** Record an approval only for the candidate the service has proposed. */
   async approve(
     authorization: Authorization,
@@ -4455,8 +4549,36 @@ export class Workspaces {
     input: ProposeInput,
     options: StoringOptions = {}
   ): Promise<EvidenceRecord> {
-    const request = parsePropose(input);
-    const at = await this.#enter(authorization, 'review', 'symbols');
+    return this.#review(authorization, id, parsePropose(input), options);
+  }
+
+  /** Worker reports name the proposal and policy observed at the start of the run. */
+  async recordCheck(
+    authorization: Authorization,
+    id: string,
+    input: RecordCheckInput,
+    options: StoringOptions = {}
+  ): Promise<{ readonly id: string }> {
+    const record = await this.#review(
+      authorization,
+      id,
+      parseRecordCheck(input),
+      options
+    );
+    return { id: record.id };
+  }
+
+  async #review(
+    authorization: Authorization,
+    id: string,
+    request: ProposeInput | RecordCheckInput,
+    options: StoringOptions
+  ): Promise<EvidenceRecord> {
+    const check = 'run' in request ? request : undefined;
+    const at =
+      check === undefined
+        ? await this.#enter(authorization, 'review', 'symbols')
+        : await this.#enter(authorization, 'execute');
     const state = await this.#open(at, id);
     await Promise.all([this.#sync(state, false), this.#syncCheckpoints(state)]);
     if (
@@ -4470,7 +4592,7 @@ export class Workspaces {
     if (proposal === null)
       throw new WorkspaceError(
         'not_proposed',
-        'propose the checkpoint before approving it'
+        'propose the checkpoint before recording evidence'
       );
     await this.#checkJournal(authorization, state, checkpoint);
     const member = state.members.find((m) => m.did === authorization.subject);
@@ -4481,17 +4603,27 @@ export class Workspaces {
       )
         denied();
     }
-    if (
-      (await this.#viewHead(at.tenant, at.repo, proposal.view)).id !==
-      proposal.base
-    )
-      throw new WorkspaceError('stale_base', 'the proposed base has moved');
-    await options.storing?.();
-    await this.#confirmMembership(state, members);
-    return this.#authority.approve(authorization, proposal, {
-      backend: this.#backend,
-      proposal: proposal.id,
-    });
+    const record = await publishReview(
+      this.#backend,
+      this.#authority,
+      authorization,
+      proposal,
+      check,
+      async () => {
+        if (
+          (await this.#viewHead(at.tenant, at.repo, proposal.view)).id !==
+          proposal.base
+        )
+          throw new WorkspaceError('stale_base', 'the proposed base has moved');
+        await options.storing?.();
+        await this.#confirmMembership(state, members);
+      }
+    );
+    await Promise.all([
+      this.#confirmMembership(state, members),
+      this.#authority.recheck(authorization),
+    ]);
+    return record;
   }
 
   /**
@@ -4625,6 +4757,13 @@ export class Workspaces {
           entries: entries.map((e) => [e.path, e.contentId]),
         });
         await this.#confirmMembership(state, members);
+        // Keep the start even if the worker dies or a gate refuses this try.
+        // The signed head is the only commit point for a successful landing.
+        await this.#authority.recheck(authorization);
+        await this.#create(
+          reviewPrefix(authorization, proposal) + 'attempt',
+          this.#now()
+        );
         return this.#authority.land(authorization, landing, this.#backend);
       });
       if (landed === null) {
@@ -5028,7 +5167,7 @@ export class Workspaces {
   // scope the call needs, and that the repository is served.
   async #enter(
     authorization: Authorization,
-    scope: 'read' | 'edit' | 'integrate' | 'review',
+    scope: 'read' | 'edit' | 'integrate' | 'review' | 'execute',
     mode: 'files' | 'symbols' = 'files'
   ): Promise<Served> {
     await this.#authority.recheck(authorization);
@@ -5251,31 +5390,55 @@ export class Workspaces {
     return state;
   }
 
+  async #readCheckpoint({ tenant, repo, id }: WorkspaceMeta, seq: number) {
+    const record = await this.#read<CheckpointRecord>(
+      checkpointKey(tenant, repo, id, seq)
+    );
+    if (record === undefined) return;
+    const { id: recordId, ...body } = record;
+    if (
+      record.v !== 1 ||
+      record.workspace !== id ||
+      record.seq !== seq ||
+      checkpointId(body) !== recordId
+    ) {
+      throw new WorkspaceError(
+        'invalid_record',
+        `the record stored as checkpoint ${seq} is not that checkpoint`
+      );
+    }
+    return record;
+  }
+
+  async #readProposal({ tenant, repo, id }: WorkspaceMeta, seq: number) {
+    const record = await this.#read<ProposalRecord>(
+      proposalKey(tenant, repo, id, seq)
+    );
+    if (record === undefined) return;
+    if (
+      record.v !== 1 ||
+      record.workspace !== id ||
+      record.seq !== seq ||
+      proposalId(record) !== record.id
+    ) {
+      throw new WorkspaceError(
+        'invalid_record',
+        `the record stored as proposal ${seq} is not that proposal`
+      );
+    }
+    return record;
+  }
+
   // Reads the checkpoint and proposal logs forward from what this process
   // has: one read of each that finds no key when nothing is new. Each
   // record must be the one its place calls for.
   async #syncCheckpoints(state: State): Promise<void> {
-    const { tenant, repo, id } = state.meta;
     await Promise.all([
       (async () => {
         for (;;) {
           const seq = state.checkpoints.length + 1;
-          const record = await this.#read<CheckpointRecord>(
-            checkpointKey(tenant, repo, id, seq)
-          );
+          const record = await this.#readCheckpoint(state.meta, seq);
           if (record === undefined) return;
-          const { id: recordId, ...body } = record;
-          if (
-            record.v !== 1 ||
-            record.workspace !== id ||
-            record.seq !== seq ||
-            checkpointId(body) !== recordId
-          ) {
-            throw new WorkspaceError(
-              'invalid_record',
-              `the record stored as checkpoint ${seq} is not that checkpoint`
-            );
-          }
           // Another call in this process may have read it meanwhile.
           if (state.checkpoints.length === seq - 1) {
             state.checkpoints.push(record);
@@ -5285,21 +5448,8 @@ export class Workspaces {
       (async () => {
         for (;;) {
           const seq = state.proposals.length + 1;
-          const record = await this.#read<ProposalRecord>(
-            proposalKey(tenant, repo, id, seq)
-          );
+          const record = await this.#readProposal(state.meta, seq);
           if (record === undefined) return;
-          if (
-            record.v !== 1 ||
-            record.workspace !== id ||
-            record.seq !== seq ||
-            proposalId(record) !== record.id
-          ) {
-            throw new WorkspaceError(
-              'invalid_record',
-              `the record stored as proposal ${seq} is not that proposal`
-            );
-          }
           if (state.proposals.length === seq - 1) {
             state.proposals.push(record);
           }
@@ -5335,18 +5485,26 @@ export class Workspaces {
       (p) => p.checkpoint.seq === checkpoint.seq
     );
     if (found === undefined) return null;
+    this.#matchProposal(found, checkpoint);
+    return found;
+  }
+
+  // The queue and landing both consume the full diff of this exact checkpoint.
+  #matchProposal(found: ProposalRecord, checkpoint: CheckpointRecord): void {
     if (
       found.checkpoint.id !== checkpoint.id ||
       found.revision !== checkpoint.revision ||
       found.base !== checkpoint.base.head ||
-      found.view !== checkpoint.base.view
+      found.view !== checkpoint.base.view ||
+      found.baseVersion !== checkpoint.base.version ||
+      found.paths.length !== checkpoint.changes.length ||
+      found.paths.some((path, i) => path !== checkpoint.changes[i].path)
     ) {
       throw new WorkspaceError(
         'invalid_record',
         `proposal ${found.seq} does not match checkpoint ${checkpoint.seq}`
       );
     }
-    return found;
   }
 
   #checkpointInfo(state: State, record: CheckpointRecord): CheckpointInfo {
@@ -5407,7 +5565,7 @@ export class Workspaces {
     tenant: string,
     repo: string,
     proposal: ProposalRecord
-  ): Promise<ServiceHeadRecord | null> {
+  ): Promise<ServiceHeadRecordV2 | null> {
     const record = await this.#authority.headAt(
       tenant,
       repo,

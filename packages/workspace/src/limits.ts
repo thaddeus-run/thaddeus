@@ -34,6 +34,9 @@ export const PAGE_INSPECT = 20_000;
 /** The most workspaces one page of a workspace listing holds. */
 export const PAGE_WORKSPACES = 100;
 
+/** Each proposal can require a full set of signed evidence and budget reads. */
+export const QUEUE_PAGE = 8;
+
 /** The most matches one query page answers. */
 export const QUERY_MATCHES = 200;
 

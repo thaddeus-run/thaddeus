@@ -1,10 +1,13 @@
 import {
   type Action,
   type ActorClaim,
+  assertCheckResult,
   assertPath,
   assertPattern,
   AuthorityError,
   canonicalSymbols,
+  type CheckResult,
+  type LandingStatus,
   MAX_EVIDENCE,
   type Proof,
   type Scope,
@@ -37,6 +40,7 @@ import {
   PATCH_FILES,
   QUERY_MATCHES,
   QUERY_TEXT,
+  QUEUE_PAGE,
 } from './limits';
 import {
   type BaseUpdate,
@@ -80,6 +84,7 @@ export const OPS = [
   'share',
   'checkpoint',
   'checkpoints',
+  'queue',
   'propose',
   'approve',
   'land',
@@ -92,13 +97,23 @@ export const CORE_OPS: readonly [
   'sync',
   'bisect',
   'revert',
-] = [...OPS, 'update-base', 'conflicts', 'sync', 'bisect', 'revert'];
+  'record-check',
+] = [
+  ...OPS,
+  'update-base',
+  'conflicts',
+  'sync',
+  'bisect',
+  'revert',
+  'record-check',
+];
 export type WorkspaceOp = (typeof CORE_OPS)[number];
 
 /** The calls that act on one workspace and name it in their path. */
 export const WORKSPACE_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
   'bisect',
   'revert',
+  'record-check',
   'get',
   'sync',
   'files',
@@ -114,6 +129,7 @@ export const WORKSPACE_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
   'conflicts',
   'checkpoint',
   'checkpoints',
+  'queue',
   'propose',
   'approve',
   'land',
@@ -123,6 +139,7 @@ export const WORKSPACE_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
 export const STORING_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
   'bisect',
   'revert',
+  'record-check',
   'create',
   'write',
   'patch',
@@ -156,6 +173,8 @@ const OP_SCOPE: Readonly<Record<Exclude<WorkspaceOp, 'session'>, Scope>> = {
   revert: 'edit',
   checkpoint: 'edit',
   checkpoints: 'read',
+  queue: 'read',
+  'record-check': 'execute',
   propose: 'edit',
   approve: 'review',
   land: 'integrate',
@@ -425,6 +444,51 @@ export interface CheckpointsInput extends Covered {
   // The `seq` of the last checkpoint of the page before.
   readonly after?: number;
   readonly limit?: number;
+}
+
+export interface QueueInput extends Covered {
+  /** The proposal position returned as next on the preceding page. */
+  readonly after?: number;
+  readonly limit?: number;
+  /** Digest returned for the same page on the previous poll. */
+  readonly known?: string;
+}
+
+export interface RecordCheckInput extends ProposeInput, CheckResult {
+  readonly proposal: string;
+  readonly policyVersion: number;
+  /** Consecutive per check name, proposal and policy, starting at one. */
+  readonly run: number;
+}
+
+export interface QueueItem {
+  readonly checkpoint: {
+    readonly seq: number;
+    readonly id: string;
+    readonly name: string;
+  };
+  readonly proposal: ProposalInfo;
+  readonly attemptedAt: number | null;
+  readonly state:
+    | {
+        readonly kind: 'landed';
+        readonly head: string;
+        readonly version: number;
+        readonly evidence: readonly string[];
+      }
+    | {
+        readonly kind: 'conflict';
+        readonly head: string;
+        readonly version: number;
+      }
+    | (LandingStatus & { readonly kind: 'pending' | 'ready' | 'escalated' });
+}
+
+export interface QueuePage {
+  readonly version: string;
+  /** Null if the caller already has this version, including its cursor. */
+  readonly items: readonly QueueItem[] | null;
+  readonly next: number | null;
 }
 
 /** A checkpoint by its name, or by its number in the workspace. */
@@ -1594,7 +1658,7 @@ export function parseCheckpoint(value: unknown): CheckpointInput {
   };
 }
 
-export function parseCheckpoints(value: unknown): CheckpointsInput {
+function parsePage(value: unknown, maximum: number): CheckpointsInput {
   const input = object('the request', value);
   return {
     ...(input.after === undefined
@@ -1602,8 +1666,42 @@ export function parseCheckpoints(value: unknown): CheckpointsInput {
       : { after: whole('after', input.after) }),
     ...(input.limit === undefined
       ? {}
-      : { limit: count('limit', input.limit, PAGE_WORKSPACES) }),
+      : { limit: count('limit', input.limit, maximum) }),
     ...covered(input),
+  };
+}
+
+export function parseCheckpoints(value: unknown): CheckpointsInput {
+  return parsePage(value, PAGE_WORKSPACES);
+}
+
+export function parseQueue(value: unknown): QueueInput {
+  const input = object('the request', value);
+  return {
+    ...parsePage(input, QUEUE_PAGE),
+    ...(input.known === undefined
+      ? {}
+      : { known: contentId('known', input.known) }),
+  };
+}
+
+export function parseRecordCheck(value: unknown): RecordCheckInput {
+  const input = object('the request', value);
+  const check = checked(() => {
+    assertCheckResult(input);
+    return { name: input.name, outcome: input.outcome };
+  });
+  if (
+    typeof input.proposal !== 'string' ||
+    !/^[0-9a-f]{32}$/.test(input.proposal)
+  )
+    malformed('a check needs the exact proposal id');
+  return {
+    ...parsePropose(input),
+    ...check,
+    proposal: input.proposal,
+    policyVersion: whole('policyVersion', input.policyVersion),
+    run: count('run', input.run, Number.MAX_SAFE_INTEGER),
   };
 }
 
@@ -1807,6 +1905,10 @@ export function parseInput(op: WorkspaceOp, value: unknown): unknown {
       return parseCheckpoint(value);
     case 'checkpoints':
       return parseCheckpoints(value);
+    case 'queue':
+      return parseQueue(value);
+    case 'record-check':
+      return parseRecordCheck(value);
     case 'approve':
     case 'propose':
       return parsePropose(value);

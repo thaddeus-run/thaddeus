@@ -66,7 +66,7 @@ export type UnsignedEvidence = EvidenceVersion & {
   readonly revision: string;
   readonly paths: readonly string[];
   // The check and its outcome; null for an approval.
-  readonly check: CheckResult | null;
+  readonly check: (CheckResult & { readonly run?: number }) | null;
   readonly policyVersion: number;
   readonly service: string;
   readonly at: number;
@@ -184,6 +184,7 @@ export function evidenceBytes(record: UnsignedEvidence): Uint8Array {
       ],
       record.credentialIssuedAt,
       ...(record.v === 1 ? [] : [record.symbols, record.proposal]),
+      ...(record.v === 2 && record.check !== null ? [record.check.run] : []),
     ]
   );
 }
@@ -205,11 +206,16 @@ export function verifyEvidenceRecord(
     record === null ||
     typeof record !== 'object' ||
     (record.v === 1
-      ? 'symbols' in record || 'proposal' in record
+      ? 'symbols' in record ||
+        'proposal' in record ||
+        record.check?.run !== undefined
       : record.v !== 2 ||
         record.symbols === undefined ||
         typeof record.proposal !== 'string' ||
-        record.kind !== 'approval') ||
+        (record.kind === 'check' &&
+          (record.symbols !== null ||
+            !Number.isSafeInteger(record.check?.run) ||
+            (record.check?.run ?? 0) < 1))) ||
     record.service !== service ||
     (record.kind !== 'approval' && record.kind !== 'check') ||
     (record.kind === 'approval') !== (record.check === null)

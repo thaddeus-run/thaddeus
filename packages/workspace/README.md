@@ -87,6 +87,8 @@ const found = await client.query(ws.id, { text: 'timeout' });
 | `checkpoint`   | `edit`            | Names what the workspace holds now                     |
 | `checkpoints`  | `read`            | The checkpoints in order, with their proposals         |
 | `propose`      | `edit`            | Offers a checkpoint for landing on its base's view     |
+| `queue`        | `read`            | Current gates and outcomes for proposed checkpoints    |
+| `record-check` | `execute`         | Report a required check on the standalone service      |
 | `approve`      | `review`          | Records signed evidence for the proposed checkpoint    |
 | `land`         | `integrate`       | Makes a proposed checkpoint the view's next version    |
 
@@ -575,6 +577,65 @@ answers the version it wrote and never lands twice. The caller must reach the
 workspace and hold `integrate` over every path it changes; approvals and checks
 a landing rule asks for go in `evidence`.
 
+## Review a proposal
+
+Poll `client.queue(workspace, { after, limit, known })` with the key that will
+land the change. The MCP `queue` tool, the signed HTTP route and a host calling
+`callWorkspace` use the same request and response. Use `list` to discover
+workspaces. The key must own the workspace or hold a read share. The principal
+who delegated the owner's session can also poll a known workspace ID. Every poll
+checks read access to every changed path. A page inspects up to eight proposals.
+Follow `next` as `after` even on an empty page until `next` is null.
+
+Save each page's `version` with its items. To refresh, repeat each page with its
+version as `known`. An unchanged page returns `items: null`. A changed page
+replaces the saved page. Poll earlier pages too, since an older proposal can
+land. Restart with no saved versions when changing credentials.
+
+Each item identifies the checkpoint and proposal, including its base and exact
+revision. The proposal ID is the integration attempt ID. `attemptedAt` records
+the first try, including a try interrupted before the authority answered.
+
+- `pending` lists the required checks, their latest runs and outcomes, and
+  approval counts. Your own approvals do not count toward your landing.
+- `escalated` names a standing veto, a path requiring human review or an
+  exhausted attempt budget. Reading the queue never spends an attempt.
+- `ready` means the listed evidence satisfies the current gates for this caller.
+  Pass `state.evidence` to `land`. The service checks the caller's integration
+  authority and the gates again.
+- `conflict` identifies the head that moved past the base. Update the base,
+  resolve any file conflicts and propose a new checkpoint.
+- `landed` gives the signed head's ID, version and evidence. It stays landed
+  when a later change moves the view again.
+
+On the standalone service a worker with `execute` over the changed paths can
+report a required check. Keep the proposal and policy from the job you ran.
+
+```ts
+await worker.recordCheck(workspace, {
+  checkpoint: item.checkpoint.seq,
+  proposal: item.proposal.id,
+  policyVersion: state.policyVersion,
+  name: check.name,
+  run: check.run + 1,
+  outcome: exitCode === 0 ? 'pass' : 'fail',
+});
+```
+
+Save the request before sending. After a lost reply resend the same run with the
+same key. A different result for that run returns `retry_reused`. A run number
+gap or a different proposal or policy returns `stale_result`. A revoked result
+no longer counts. Run the check again with the next number. A policy change
+starts a fresh set of checks and reviews. A new run supersedes every earlier
+result for that check. Landing with an older pass returns `stale_evidence`.
+
+Only workspace calls populate the queue. Approvals recorded before the upgrade
+remain usable by ID at landing, subject to the current policy and revocations.
+To include them in the queue, approve again after upgrading. The approval index
+requires conditional writes, as landing does. On a store with only atomic
+creation, `approve` returns signed evidence by ID and leaves the queue
+unchanged.
+
 ## Errors and retries
 
 A refusal carries a stable `code`, a message and, where it helps, `details`.
@@ -656,10 +717,9 @@ proof would pass for another workspace or other content at the same paths. For
 binds the read proof inside the input to the same request with an empty body.
 
 A host that limits storage passes `storing`, which runs when a `create`,
-`write`, `patch`, `share`, `update-base`, `checkpoint`, `propose`, `approve` or
-`land` is about to store something new. Each approval records fresh evidence. A
-write retried with the same id gets its original answer without another storage
-check.
+`write`, `patch`, `share`, `update-base`, `checkpoint`, `propose`, `approve`,
+`record-check` or `land` is about to store something new. A write retried with
+the same id gets its original answer without another storage check.
 
 Discarding a workspace (THA-156) remains future work. `@thaddeus.run/mcp` serves
 a subset of the calls as MCP tools, and
