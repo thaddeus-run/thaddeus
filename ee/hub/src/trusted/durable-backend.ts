@@ -248,7 +248,9 @@ export class DurableBackend
     } catch (error) {
       throw unavailable(key, error);
     }
-    let outcome: { version: string; old: Row | undefined } | undefined;
+    let outcome:
+      | { version: string; old: Row | undefined; retired: string | undefined }
+      | undefined;
     try {
       if (this.#brokenWrites) throw new Error('writes are broken by a test');
       outcome = this.#storage.transactionSync(() => {
@@ -259,6 +261,7 @@ export class DurableBackend
             : old !== undefined && old.t === expected.version;
         if (!matches) return undefined;
         const version = crypto.randomUUID();
+        const retired = old?.r2 != null ? this.#retireRun(key, old) : undefined;
         this.#sql.exec(
           'INSERT OR REPLACE INTO kv (k, v, r2, n, t) VALUES (?, ?, ?, ?, ?)',
           key,
@@ -272,7 +275,7 @@ export class DurableBackend
           bytes.byteLength - (old?.n ?? 0),
           old === undefined ? 1 : 0
         );
-        return { version, old };
+        return { version, old, retired };
       });
     } catch (error) {
       if (r2 !== null) await this.#bucket.delete(r2).catch(() => {});
@@ -282,7 +285,9 @@ export class DurableBackend
       if (r2 !== null) await this.#bucket.delete(r2);
       return { status: 'conflict' };
     }
-    if (outcome.old?.r2 != null) await this.#bucket.delete(outcome.old.r2);
+    if (outcome.retired !== undefined)
+      await this.deleteExpiredOutput(outcome.retired);
+    else if (outcome.old?.r2 != null) await this.#bucket.delete(outcome.old.r2);
     return { status: 'written', version: outcome.version };
   }
 
@@ -413,6 +418,47 @@ export class DurableBackend
       return old;
     });
     if (row?.r2 != null) await this.#bucket.delete(row.r2);
+  }
+
+  // A sealed log can spill the whole run record into R2. Keep the old
+  // object's pointer and byte count in the same transaction that replaces
+  // the run. The alarm can then retry a failed deletion without losing the
+  // current status or touching a newer attempt.
+  #retireRun(key: string, old: Row): string | undefined {
+    const run =
+      /^(trusted\/[^/]+\/[0-9a-f]{64}\/workspace\/[0-9a-f]{32}\/)runs\/[0-9a-f]{64}$/.exec(
+        key
+      );
+    if (run === null) return undefined;
+    const version = crypto.randomUUID();
+    const retired = run[1] + 'stale-output/' + version;
+    this.#sql.exec(
+      'INSERT INTO kv (k, r2, n, t) VALUES (?, ?, ?, ?)',
+      retired,
+      old.r2,
+      old.n,
+      version
+    );
+    this.#add(retired, old.n ?? 0, 1);
+    return retired;
+  }
+
+  // Expired output is immutable and already unreadable. Keep its
+  // row and usage until R2 confirms deletion so a failed alarm can retry.
+  // A concurrent rollback can remove the row while the request is in flight.
+  async deleteExpiredOutput(key: string): Promise<void> {
+    const row = this.#row(key);
+    if (row?.r2 == null) return this.delete(key);
+    const object = row.r2;
+    await this.#bucket.delete(object);
+    this.#storage.transactionSync(() => {
+      const removed = this.#sql.exec(
+        'DELETE FROM kv WHERE k = ? AND r2 = ?',
+        key,
+        object
+      );
+      if (removed.rowsWritten > 0) this.#add(key, -(row.n ?? 0), -1);
+    });
   }
 
   /**

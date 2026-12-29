@@ -76,6 +76,7 @@ import {
   type StorageUsage,
 } from './durable-backend';
 import { rootKey, serviceSigner } from './keys';
+import { collectRunOutput, type OutputRequest, runOutput } from './run-output';
 import { SEED_SIDE_LINES, seededSides, seedFiles } from './seeded';
 import {
   dateOf,
@@ -335,8 +336,41 @@ export class TenantObject extends DurableObject<HubEnv> {
         return;
       }
     }
+    // A tenant may outlive every workspace owner. Sweep even when there
+    // are no active supervisors. Limit R2 operations per alarm and resume
+    // at the last key on the next slice.
+    const storage = this.ctx.storage;
+    const cursor = await storage.get<string>('output-cursor');
+    const keys = storage.sql
+      .exec<{ k: string }>(
+        `SELECT k FROM kv WHERE k > ? AND
+       (k GLOB 'trusted/*/workspace/*/runs/*' OR
+        k GLOB 'trusted/*/workspace/*/artifacts/*' OR
+        k GLOB 'trusted/*/workspace/*/stale-output/*')
+       ORDER BY k LIMIT 32`,
+        cursor ?? 'trusted/'
+      )
+      .toArray()
+      .map((row) => row.k);
+    // A bad record or unavailable object must not block other workspaces,
+    // the daily usage copy or the next alarm. Retry on the next full pass.
+    let failed = 0;
+    for (const key of keys) {
+      try {
+        await collectRunOutput(backend, this.#tenant, key);
+      } catch {
+        failed++;
+      }
+    }
+    if (failed > 0) console.error('Run output cleanup failed', { failed });
+    if (keys.length === 32) {
+      await storage.put('output-cursor', keys[31]);
+      await storage.setAlarm(Date.now() + 1000);
+      return;
+    }
+    if (cursor !== undefined) await storage.delete('output-cursor');
     await this.#copyDay();
-    await this.ctx.storage.setAlarm(nextRun(this.#tenant, Date.now()));
+    await storage.setAlarm(nextRun(this.#tenant, Date.now()));
   }
 
   // Today's storage per scope into Postgres, on one connection. The mailbox
@@ -942,6 +976,16 @@ export class TenantObject extends DurableObject<HubEnv> {
     return this.#read(signed, async (_, auth) =>
       this.#svc().workspaces.list(auth, after === null ? {} : { after })
     );
+  }
+
+  async workspaceOutput(
+    signed: Signed,
+    request: OutputRequest
+  ): Promise<Outcome<ReadableStream<Uint8Array>>> {
+    return this.#read(signed, async (_, auth) => {
+      const chunks = runOutput(this.#svc(), auth, request);
+      return streamOf(await chunks.next(), chunks);
+    });
   }
 
   async workspaceInspection(
@@ -1727,7 +1771,7 @@ function streamOf(
       } catch (error) {
         const code = (error as { code?: unknown }).code;
         console.error(
-          `a change part stopped: ${typeof code === 'string' ? code : (error as Error).name}`
+          `a response stream stopped: ${typeof code === 'string' ? code : (error as Error).name}`
         );
         throw error;
       }

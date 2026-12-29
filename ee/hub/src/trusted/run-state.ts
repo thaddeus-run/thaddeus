@@ -30,6 +30,10 @@ export interface RunRecord {
   readonly state: RunState;
   readonly definition: SealedContent;
   readonly leaseUntil: number | null;
+  readonly output?: {
+    readonly expiresAt: number;
+    readonly sealed: SealedContent;
+  };
 }
 
 export function runKey(auth: Authorization, workspace: string, id: string) {
@@ -50,6 +54,11 @@ export function readRun(bytes: Uint8Array, id: string): RunRecord {
   return record;
 }
 
+export function canReadRun(auth: Authorization, workspace: WorkspaceStatus) {
+  const { paths, except } = workspace.access;
+  return auth.whole && paths.includes('**') && except.length === 0;
+}
+
 // Even a pass/fail bit can disclose a file outside a share. Require whole
 // repository and workspace grants, including for web keys. Never return the
 // command, inputs, lease, or a credentialed command's outcome.
@@ -59,14 +68,7 @@ export async function inspectRun(
   workspace: WorkspaceStatus,
   id: string | undefined
 ): Promise<RunState | null> {
-  const { paths, except } = workspace.access;
-  if (
-    id === undefined ||
-    !auth.whole ||
-    !paths.includes('**') ||
-    except.length > 0
-  )
-    return null;
+  if (id === undefined || !canReadRun(auth, workspace)) return null;
   const bytes = await backend.get(runKey(auth, workspace.id, id));
   if (bytes === undefined) return null;
   const { state } = readRun(bytes, id);

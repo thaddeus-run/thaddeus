@@ -428,6 +428,37 @@ export async function workspacePage(
   const position = query.get('position');
   const checkpoint = query.get('checkpointAfter');
   const run = query.get('run');
+  const log = query.get('logAfter');
+  const artifact = query.get('artifact');
+  if (log !== null || artifact !== null) {
+    const execution = query.get('execution');
+    if (
+      run === null ||
+      execution === null ||
+      execution === '' ||
+      (log !== null && artifact !== null)
+    )
+      throw notFound();
+    const body = workspaceValue(
+      await tenant.workspaceOutput(await sign(), {
+        workspace: id,
+        id: run,
+        execution,
+        ...(artifact === null ? { after: cursor(log ?? '') } : { artifact }),
+      })
+    );
+    return new Response(body, {
+      headers: {
+        'cache-control': 'private, no-store',
+        'x-content-type-options': 'nosniff',
+        'content-type':
+          artifact === null
+            ? 'application/x-ndjson'
+            : 'application/octet-stream',
+        ...(artifact === null ? {} : { 'content-disposition': 'attachment' }),
+      },
+    });
+  }
   const pending = query.get('pending');
   const fileHead = query.get('fileHead');
   const request: InspectionRequest = {

@@ -1,9 +1,14 @@
 // Runs inside Bubblewrap before any workspace bytes arrive.
 import { dlopen, ptr } from 'bun:ffi';
 import {
+  closeSync,
+  constants,
+  fstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readlinkSync,
+  readSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
@@ -72,6 +77,41 @@ function restrictKernel() {
   return symbols.seccomp_load(filter) === 0;
 }
 
+// Only flat, predeclared names in the sandbox's workspace. Opening first
+// with NOFOLLOW and NONBLOCK keeps a symlink or FIFO from redirecting or
+// hanging the upload. The host checks framing and the byte limit again.
+function upload(names: readonly string[], limit: number) {
+  function send(bytes: Uint8Array) {
+    let offset = 0;
+    while (offset < bytes.length)
+      offset += writeSync(2, bytes.subarray(offset));
+  }
+  for (const name of names) {
+    const fd = openSync(
+      name,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+    );
+    try {
+      const file = fstatSync(fd);
+      if (!file.isFile() || file.size > limit) process.exit(1);
+      limit -= file.size;
+      const header = Buffer.alloc(4);
+      header.writeUInt32BE(file.size);
+      send(header);
+      const buffer = Buffer.alloc(65536);
+      let left = file.size;
+      while (left > 0) {
+        const n = readSync(fd, buffer, 0, Math.min(left, buffer.length), null);
+        if (n === 0) process.exit(1);
+        send(buffer.subarray(0, n));
+        left -= n;
+      }
+    } finally {
+      closeSync(fd);
+    }
+  }
+}
+
 const host = process.argv.slice(2);
 const status = readFileSync('/proc/self/status', 'utf8');
 if (
@@ -99,12 +139,20 @@ for await (const line of console) {
     continue;
   }
   if (input.credentials !== undefined) {
-    // A command can encode a credential or split it across writes. Send
-    // stdout to the same /dev/null as stderr before starting tenant code.
     const { symbols } = dlopen('libc.so.6', {
       dup2: { args: ['int', 'int'], returns: 'int' },
+      prctl: { args: ['int', 'u64', 'u64', 'u64', 'u64'], returns: 'int' },
     });
-    if (symbols.dup2(2, 1) !== 1) process.exit(1);
+    if (input.output === undefined) {
+      // A command can split or encode a credential. Close both channels.
+      if (symbols.dup2(2, 1) !== 1) process.exit(1);
+    } else if (input.output.names.length > 0) {
+      // PR_SET_DUMPABLE=0 denies same-uid commands access to the
+      // bootstrap's descriptors through procfs. We must be PID 1 so
+      // there is no other process holding the artifact pipe.
+      if (process.pid !== 1 || symbols.prctl(4, 0, 0, 0, 0) !== 0)
+        process.exit(125);
+    }
     for (const [name, value] of Object.entries(input.credentials.secrets)) {
       input.inputs['THAD_SECRET_' + name] = value;
     }
@@ -125,14 +173,22 @@ for await (const line of console) {
     process.exit(input.scheduled === true ? 125 : 1);
   if (input.scheduled === true) {
     // Bubblewrap reports SIGKILL and exit(137) alike. Observe the command
-    // here before that translation, keeping its output private.
+    // here before that translation. Both command streams go to the log
+    // pipe. The bootstrap alone writes the declared files on fd 2.
     const command = Bun.spawn(argv, {
       env,
       stdin: 'ignore',
-      stdout: 'ignore',
-      stderr: 'ignore',
+      stdout: input.output !== undefined ? 'inherit' : 'ignore',
+      stderr: input.output !== undefined ? 1 : 'ignore',
     });
     const code = await command.exited;
+    if (input.output !== undefined && command.signalCode === null) {
+      try {
+        upload(input.output.names, input.output.limit);
+      } catch {
+        process.exit(1);
+      }
+    }
     process.exit(command.signalCode !== null ? 125 : code === 0 ? 0 : 1);
   }
   process.execve('/bin/bun', argv, env);

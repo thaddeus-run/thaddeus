@@ -1,4 +1,5 @@
-import type { RunState } from '../src/trusted/run-state';
+import type { RunRecord, RunState } from '../src/trusted/run-state';
+import { receiveArtifacts } from './output';
 import type { RunQueue } from './queue';
 import type { WorkerEnvironment, Workload } from './workload';
 
@@ -45,7 +46,16 @@ export class RunnerPool {
   // Serialize renewals with the pre-exec check and final write. A separate
   // deadline stops the worker even when a storage request stops answering.
   async #supervise(
-    { grant, definition, update, deadline, source, onRenew }: Attempt,
+    {
+      grant,
+      definition,
+      update,
+      deadline,
+      source,
+      onRenew,
+      capture,
+      stage,
+    }: Attempt,
     environment: WorkerEnvironment,
     approve?: (run: Workload) => void
   ) {
@@ -77,6 +87,7 @@ export class RunnerPool {
     let pulse = setTimeout(heartbeat, this.#leaseMs / 3);
     const unsubscribe = onRenew(renew);
     let outcome: RunState['status'] = 'lost';
+    let output: RunRecord['output'];
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       if (environment.definition.approval === 'required') approve?.(grant);
@@ -88,12 +99,21 @@ export class RunnerPool {
           outcome = 'timed_out';
           stop();
         }, definition.timeoutMs);
-      await worker.exited;
+      const [files] = await Promise.all([
+        receiveArtifacts(worker.upload, definition.artifacts ?? []),
+        capture?.drain(worker.stdout),
+        worker.exited,
+      ]);
+      clearTimeout(timeout);
       if (!stopped && !environment.interrupted(grant)) {
+        // Upload under the live lease. Only the final conditional write can
+        // make these files visible, even if cancellation wins during staging.
+        if (files !== null) output = await stage(files);
+        if (stopped) return;
         outcome =
           definition.secrets.length > 0
             ? 'finished'
-            : environment.passed(grant) === true
+            : files !== null && environment.passed(grant) === true
               ? 'passed'
               : 'failed';
       }
@@ -104,7 +124,7 @@ export class RunnerPool {
       clearTimeout(timeout);
       await writes;
       clearTimeout(watchdog);
-      await update(outcome);
+      await update(outcome, output);
     }
   }
 }

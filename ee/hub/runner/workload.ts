@@ -17,21 +17,25 @@ interface Identity extends Pick<Execution, 'workspace' | 'seq' | 'kind'> {
 // attempt. Abort ends its lease on revocation, expiry, failure or worker exit.
 type Provider = (identity: Identity, signal: AbortSignal) => Promise<string>;
 
-interface Environment {
+interface CacheScope {
   readonly tenant: string;
   readonly repo: string;
   readonly name: string;
   readonly approval: 'automatic' | 'required';
+}
+
+interface Environment extends CacheScope {
   readonly secrets: ReadonlyMap<string, Provider>;
   // Trusted, preinstalled files relative to node_modules. Workers never
   // publish to this cache or see the host package manager's directory.
-  readonly dependencies?: ReadonlyMap<string, Uint8Array>;
+  readonly dependencies?: ReadonlyMap<string, Uint8Array> | DependencyCache;
 }
 
 export interface Lease {
+  readonly capture: boolean;
   readonly identity: Identity;
   readonly signal: AbortSignal;
-  readonly dependencies: ReadonlyMap<string, Uint8Array>;
+  readonly dependencies: Iterable<readonly [string, Uint8Array]>;
   resolve(): Promise<Record<string, string>>;
   execDeadline(): number;
   check(): void;
@@ -54,11 +58,49 @@ function denied(): Error {
   return new Error('Worker credentials unavailable');
 }
 
+function cacheScope({ tenant, repo, name, approval }: CacheScope) {
+  return address(encodeRecord([tenant, repo, name, approval, Bun.revision]));
+}
+
+// A trusted installer pins the manifest once. Environments in this scope
+// can share the backing files across workspaces. Copy and verify each file
+// before staging so a changed cache cannot substitute code after approval.
+export class DependencyCache {
+  readonly #scope: string;
+  readonly #files: ReadonlyMap<string, Uint8Array>;
+  readonly #manifest: readonly [string, string][];
+
+  constructor(scope: CacheScope, files: ReadonlyMap<string, Uint8Array>) {
+    this.#scope = cacheScope(scope);
+    this.#files = files;
+    this.#manifest = Array.from(files, ([path, bytes]): [string, string] => {
+      assertPath(path);
+      return [path, address(bytes)];
+    }).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  }
+
+  fingerprint(scope: CacheScope) {
+    if (cacheScope(scope) !== this.#scope) throw denied();
+    return address(encodeRecord(this.#manifest));
+  }
+
+  *verified(scope: CacheScope & { cache: string }) {
+    if (this.fingerprint(scope) !== scope.cache) throw denied();
+    for (const [path, digest] of this.#manifest) {
+      const file = this.#files.get(path);
+      if (file === undefined) throw denied();
+      const bytes = new Uint8Array(file);
+      if (address(bytes) !== digest) throw denied();
+      yield ['node_modules/' + path, bytes] as const;
+    }
+  }
+}
+
 // Only the trusted service holds the environment and grants access. A queued
 // run pins the command and secret names without fetching or storing values.
 export class WorkerEnvironment {
   readonly #config: Environment;
-  readonly #dependencies = new Map<string, Uint8Array>();
+  readonly #dependencies: DependencyCache;
   readonly definition;
   // A copy of the public identity cannot redeem a grant. Losing the host
   // or recreating the environment invalidates every outstanding handle.
@@ -69,22 +111,25 @@ export class WorkerEnvironment {
   constructor(config: Environment) {
     this.#config = { ...config, secrets: new Map(config.secrets) };
     const { tenant, repo, name, approval } = config;
-    const cache: [string, string][] = [];
-    for (const [path, value] of config.dependencies ?? []) {
-      assertPath(path);
-      const bytes = new Uint8Array(value);
-      this.#dependencies.set('node_modules/' + path, bytes);
-      cache.push([path, address(bytes)]);
-    }
+    this.#dependencies =
+      config.dependencies instanceof DependencyCache
+        ? config.dependencies
+        : new DependencyCache(
+            config,
+            new Map(
+              Array.from(config.dependencies ?? [], ([path, file]) => [
+                path,
+                new Uint8Array(file),
+              ])
+            )
+          );
     this.definition = Object.freeze({
       tenant,
       repo,
       name,
       approval,
       runtime: Bun.revision,
-      cache: address(
-        encodeRecord(cache.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
-      ),
+      cache: this.#dependencies.fingerprint(config),
     });
   }
 
@@ -138,6 +183,7 @@ export class WorkerEnvironment {
         kind,
         paths: [...request.paths],
         args: [...request.args],
+        artifacts: [...(request.artifacts ?? [])],
       },
       inputs: { ...request.inputs },
       names,
@@ -222,7 +268,8 @@ export class WorkerEnvironment {
       const worker = await startWorker(reader, execution, inputs, {
         identity,
         signal,
-        dependencies: this.#dependencies,
+        capture: names.length === 0,
+        dependencies: this.#dependencies.verified(this.definition),
         check,
         resolve,
         execDeadline: () => execDeadline,
@@ -243,7 +290,13 @@ export class WorkerEnvironment {
         finish();
         return exited;
       };
-      return { identity, stdout: worker.stdout, exited, stop };
+      return {
+        identity,
+        stdout: worker.stdout,
+        upload: worker.upload,
+        exited,
+        stop,
+      };
     } catch {
       finish();
       // Provider errors and OS diagnostics may contain credentials.
