@@ -681,6 +681,11 @@ describe('THA-91 trusted-host boundary', () => {
       ],
       'workspaces/$org/$repo.ts': [
         {
+          method: 'POST',
+          path: () => `/api/workspaces/${acme}/web`,
+          status: 401,
+        },
+        {
           method: 'GET',
           path: () => `/api/workspaces/${acme}/web`,
           status: 401,

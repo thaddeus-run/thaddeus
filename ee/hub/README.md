@@ -471,8 +471,8 @@ it leaves out. A graph analyzes at most 200 supported files and 1 MiB, against
 TypeScript's ES5 library so it fits in one tenant object's memory. Past that it
 analyzes nothing, keeps no file text and holds every id until the workspace is
 back within the bound. A deployed hub loads the analyzer only for private
-repository search, so the workspace inspector shows no graph. No structured-edit
-intent is recorded yet (THA-145).
+repository search and proposals under semantic review. The workspace inspector
+shows no graph there. No structured-edit intent is recorded yet (THA-145).
 
 The original admin endpoint, `GET /api/workspaces/:org/:repo`, answers an
 organization's admins every workspace of a repository as JSON: its id and name,
@@ -486,6 +486,25 @@ authority, and grants are set on the members page. A public repository is read
 through its public reader, so any admin of the organization gets the list. The
 page's `?directory=1` and `?workspace=<id>` requests always use the signed-in
 member's own read grant.
+
+### Review a proposal
+
+Open **Review queue** in a shared workspace. Each entry shows the proposed
+checkpoint, its exact revision and base, the changed paths and the integration
+attempt. The queue checks your access to every changed path. It can return an
+empty page with a **Next proposals** link.
+
+The queue shows what would block you from landing the proposal. Your own
+approval only counts for another integrator. A semantic review rule can clear a
+mechanical change or require a named human reviewer. Checks and standing vetoes
+still apply. A landed entry links to **Why this version changed** and identifies
+the signed head, evidence and policy that accepted it.
+
+An admin grants `review` and `veto` separately in **Members**. **Approve**
+records evidence for that proposal under the displayed policy. **Veto** blocks
+landings on the same view that touch any of the proposal's paths. You can
+withdraw your own veto, including after the base moves. ThadHub signs each
+request with your session's web key.
 
 ## Usage and limits
 

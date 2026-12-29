@@ -265,6 +265,11 @@ interface AttemptRecord {
   readonly version: number;
 }
 
+interface VetoCondition {
+  readonly base: string | null;
+  readonly policyVersion: number;
+}
+
 // One stored veto and, once withdrawn, when.
 interface VetoEntry {
   readonly veto: VetoRecord;
@@ -3054,6 +3059,8 @@ export class Authority {
    * principal and the attempt, so a retry whose first answer was lost gets
    * the same veto back instead of recording a second one. Without it each
    * call records a new veto.
+   * Pass `expected` when the decision depends on a reviewed head and policy.
+   * They must still be current when a new veto is published.
    */
   veto(
     authorization: Authorization,
@@ -3061,6 +3068,7 @@ export class Authority {
       readonly view: string;
       readonly reason: string;
       readonly attempt?: string;
+      readonly expected?: VetoCondition;
     }
   ): Promise<VetoRecord> {
     const { claims, action } = internalsOf(authorization);
@@ -3132,10 +3140,12 @@ export class Authority {
             requestedBy: requestedBy(claims),
             credentialIssuedAt: claims.issuedAt,
           });
-          const stored = await this.#appendVeto(authorization, input.view, {
-            kind: 'veto',
-            veto,
-          });
+          const stored = await this.#appendVeto(
+            authorization,
+            input.view,
+            { kind: 'veto', veto },
+            input.expected
+          );
           // Another try of the same attempt got there first.
           if (stored.kind === 'veto' && stored.veto !== veto) {
             return copy(sameVeto(stored.veto, claims, action, input.reason));
@@ -3358,7 +3368,8 @@ export class Authority {
           readonly id: string;
           readonly at: number;
           readonly requestedBy: RequestedBy;
-        }
+        },
+    expected?: VetoCondition
   ): Promise<VetoLogEntry> {
     const { tenant, repo } = authorization;
     const state = await this.#syncVetoes(tenant, repo, view);
@@ -3385,9 +3396,19 @@ export class Authority {
       const entry: VetoLogEntry = { v: 1, seq, ...fields };
       const key = vetoLogKey(tenant, repo, view, seq);
       if (
-        (await this.#publish(tenant, key, entry, () =>
-          this.recheck(authorization)
-        )) === true
+        (await this.#publish(tenant, key, entry, async () => {
+          await this.recheck(authorization);
+          if (
+            expected !== undefined &&
+            (this.policy(tenant).version !== expected.policyVersion ||
+              ((await this.#currentHead(tenant, repo, view))?.id ?? null) !==
+                expected.base)
+          )
+            throw new AuthorityError(
+              'stale_result',
+              'the veto policy or base changed'
+            );
+        })) === true
       ) {
         this.#applyVeto(state, entry, tenant, repo, view, seq);
         return entry;

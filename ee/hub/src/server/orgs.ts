@@ -882,7 +882,8 @@ export async function syncPolicy(
         tenant: orgId,
         admin: actor.did,
         expectedVersion: current.version,
-        policy: body,
+        // A grant edit must not erase the view's review and check requirements.
+        policy: { ...body, landing: current.landing },
       };
       const outcome = await tenant.changePolicy(
         change,

@@ -114,6 +114,26 @@ describe('lock ordering against gates', () => {
     );
   });
 
+  test('a veto tied to a review cannot follow a concurrent landing or policy change', async () => {
+    for (const move of ['head', 'policy']) {
+      const l = await landingWorld({ rules: [] });
+      const auth = await l.authorize(l.alice, 'veto');
+      const integrate = await l.authorize(l.integrator, 'integrate');
+      const change =
+        move === 'head'
+          ? l.w.authority.land(integrate, landInput({ attempt: 'a' }))
+          : changePolicy(l.w, TENANT, l.admin, 0, l.body());
+      const veto = l.w.authority.veto(auth, {
+        view: 'main',
+        reason: 'reviewed the previous state',
+        expected: { base: null, policyVersion: 0 },
+      });
+      await change;
+      await refused(veto, 'stale_result');
+      expect(await l.w.authority.vetoes(TENANT, 'app', 'main')).toEqual([]);
+    }
+  });
+
   test('lock ordering against approver revocation and policy change', async () => {
     const l1 = await landingWorld();
     const land1 = await readyToLand(l1);

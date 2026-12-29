@@ -1,4 +1,8 @@
-import type { Proof, RevokeRequest } from '@thaddeus.run/authority';
+import {
+  MAX_VETO_REASON,
+  type Proof,
+  type RevokeRequest,
+} from '@thaddeus.run/authority';
 import { encodeRecord } from '@thaddeus.run/store';
 import {
   actionFor,
@@ -24,8 +28,10 @@ import {
   tenantOf,
   TrustedError,
 } from '../trusted/client';
+import type { Decision } from '../trusted/review';
 import { checkId } from '../trusted/run-state';
 import type { InspectionRequest } from '../trusted/workspace-inspection';
+import { authorizeWeb } from './authorize';
 import { hubEnv } from './context';
 import { errorResponse, HubError, notFound, signInFirst } from './errors';
 import { orgLimits } from './limits';
@@ -41,6 +47,7 @@ import {
 } from './machine';
 import { type Org, withHandles } from './orgs';
 import { type OpenRepo, openRepo, type Viewer } from './repo';
+import { jsonBody } from './session';
 import { boundedBody, requestDigest, signedHeaders } from './signed-request';
 import { charge, unauthenticated } from './usage';
 import { webDidOf } from './web-key';
@@ -199,10 +206,9 @@ export async function workspaceCall(
         token,
         proof,
         digest,
-        // A patch's second proof is bound to this request with an empty
-        // body, since the body holds it.
+        // The read proof is bound to an empty body since the body holds it.
         readDigest:
-          route.op === 'patch'
+          route.op === 'patch' || route.op === 'propose'
             ? await requestDigest(request.method, path, new Uint8Array())
             : undefined,
         signed: {
@@ -408,10 +414,11 @@ async function signWorkspaceRead(open: OpenRepo): Promise<Signed> {
 function workspaceValue<T>(outcome: Outcome<T>): T {
   if (outcome.ok) return outcome.value;
   switch (outcome.code) {
+    case 'stale_result':
     case 'conflict':
       throw new HubError(
         409,
-        'conflict',
+        outcome.code,
         'The workspace changed. Refresh to try again.'
       );
     case 'replay_capacity':
@@ -475,6 +482,12 @@ export async function workspacePage(
     } satisfies WorkspaceDirectory;
   }
   if (!WORKSPACE_ID.test(id)) throw notFound();
+  const queueAfter = query.get('queueAfter');
+  if (queueAfter !== null) {
+    return workspaceValue(
+      await tenant.workspaceQueue(await sign(), id, cursor(queueAfter))
+    );
+  }
   const position = query.get('position');
   const checkpoint = query.get('checkpointAfter');
   const selected = __HUB_LOCAL__
@@ -535,4 +548,118 @@ export async function workspacePage(
   return workspaceValue(
     await tenant.workspaceInspection(await sign(), request)
   );
+}
+
+function decisionOf(body: Record<string, unknown>): Decision {
+  const { action, policyVersion, reason, attempt, veto } = body;
+  if (
+    action === 'withdraw' &&
+    typeof veto === 'string' &&
+    /^[a-f0-9]{32}$/.test(veto)
+  )
+    return { action, veto };
+  if (
+    typeof policyVersion === 'number' &&
+    Number.isSafeInteger(policyVersion)
+  ) {
+    if (action === 'approve') return { action, policyVersion };
+    if (
+      action === 'veto' &&
+      typeof reason === 'string' &&
+      reason.trim() !== '' &&
+      reason.length <= MAX_VETO_REASON &&
+      typeof attempt === 'string' &&
+      /^[a-f0-9-]{36}$/.test(attempt)
+    )
+      return { action, policyVersion, reason: reason.trim(), attempt };
+  }
+  throw new HubError(400, 'malformed', 'Invalid review decision.');
+}
+
+// Reopen the exact queue position under this session before signing. Neither
+// the paths, view nor checkpoint number come from the browser.
+export async function decideReview(
+  viewer: NonNullable<Viewer>,
+  org: string,
+  repo: string,
+  request: Request
+) {
+  const open = await openRepo(viewer, org, repo, 'read', 'member');
+  const workspace = new URL(request.url).searchParams.get('workspace');
+  if (!workspace || !WORKSPACE_ID.test(workspace)) throw notFound();
+  const body = await jsonBody<Record<string, unknown>>(request);
+  const { position, proposal } = body;
+  if (
+    typeof position !== 'number' ||
+    !Number.isSafeInteger(position) ||
+    position < 1 ||
+    typeof proposal !== 'string' ||
+    !/^[a-f0-9]{32}$/.test(proposal)
+  )
+    throw new HubError(400, 'malformed', 'Invalid proposal.');
+  const decision = decisionOf(body);
+  const tenant = tenantOf(hubEnv(), open.orgId);
+  const [item] = workspaceValue(
+    await tenant.workspaceQueue(
+      await signWorkspaceRead(open),
+      workspace,
+      position - 1,
+      1
+    )
+  ).queue;
+  if (item === undefined) throw notFound();
+  if (
+    item.proposal.id !== proposal ||
+    (decision.action !== 'withdraw' &&
+      (!('policyVersion' in item.state) ||
+        item.state.policyVersion !== decision.policyVersion))
+  )
+    throw new HubError(
+      409,
+      'stale_result',
+      'Proposal or policy changed. Refresh and review again.'
+    );
+  const target = {
+    workspace,
+    checkpoint: item.checkpoint.seq,
+    view: item.proposal.view,
+    base: item.proposal.base.head,
+  };
+  const signed = await authorizeWeb(viewer, org, {
+    scope: decision.action === 'approve' ? 'review' : 'veto',
+    repo,
+    paths: item.paths,
+    digest: await requestDigest(
+      'POST',
+      request.url,
+      encodeRecord({ target, proposal, decision })
+    ),
+  });
+  const result = await tenant.decide(
+    signed,
+    target,
+    decision,
+    (await orgLimits(open.orgId)).storage
+  );
+  if (!result.ok) {
+    switch (result.code) {
+      case 'attempt_reused':
+      case 'stale_base':
+      case 'stale_result':
+        throw new HubError(
+          409,
+          result.code,
+          'Review changed. Refresh and try again.'
+        );
+      case 'storage_full':
+      case 'storage_limit':
+      case 'usage_sizing':
+        throw new HubError(
+          statusFor(result.code),
+          result.code,
+          'Storage unavailable for this decision.'
+        );
+    }
+  }
+  return workspaceValue(result);
 }
