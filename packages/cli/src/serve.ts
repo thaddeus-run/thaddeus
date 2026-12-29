@@ -1,4 +1,5 @@
 import type { Identity } from '@thaddeus.run/identity';
+import type { ServedHeadSigner } from '@thaddeus.run/log';
 import { FileBackend } from '@thaddeus.run/persist';
 import type { LandPolicy } from '@thaddeus.run/platform';
 import type { AttestationSigner } from '@thaddeus.run/reputation';
@@ -27,6 +28,7 @@ export interface ServeOptions {
   backend?: Backend & ReplayNonceBackend;
   port?: number; // default 4000; pass 0 for an OS-assigned port (tests)
   policy?: LandPolicy; // default blockOnConflict (createServer's default)
+  servedHeadSigner?: ServedHeadSigner;
   attester?: AttestationSigner; // production signer, normally managed KMS
   /** @deprecated Development-only local private-key signer. */
   host?: Identity;
@@ -101,6 +103,7 @@ export function startServer(opts: ServeOptions): RunningServer {
     quotas: opts.quotas,
     policy: opts.policy,
     attester: opts.attester,
+    servedHeadSigner: opts.servedHeadSigner,
     host: opts.host,
     attestationRateLimit: opts.attestationRateLimit,
     minMerges: opts.minMerges,

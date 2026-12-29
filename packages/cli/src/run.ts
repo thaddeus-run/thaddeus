@@ -4351,6 +4351,7 @@ async function dispatch(
             's3-region': { type: 'string' },
             's3-path-style': { type: 'boolean' },
             host: { type: 'boolean' },
+            'sign-served-heads': { type: 'boolean' },
             'attestation-aws-kms-key-arn': { type: 'string' },
             'attestation-rate-limit': { type: 'string' },
             'min-merges': { type: 'string' },
@@ -4517,6 +4518,15 @@ async function dispatch(
             'use either --host or --attestation-aws-kms-key-arn, not both'
           );
         }
+        if (
+          values['sign-served-heads'] === true &&
+          values.host !== true &&
+          kmsKeyArn === undefined
+        ) {
+          throw usageError(
+            '--sign-served-heads requires --host or --attestation-aws-kms-key-arn'
+          );
+        }
         const rawAttestationRateLimit = values['attestation-rate-limit'];
         const configuredAttestationRateLimit =
           rawAttestationRateLimit === undefined
@@ -4653,6 +4663,10 @@ async function dispatch(
             port,
             attester,
             host,
+            servedHeadSigner:
+              values['sign-served-heads'] === true
+                ? (attester ?? host)
+                : undefined,
             attestationRateLimit: configuredAttestationRateLimit,
             minMerges,
             maxRequestBodyBytes,

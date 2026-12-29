@@ -56,11 +56,19 @@ interface CursorSession {
   readonly revision: number;
   readonly revisionNow: () => number;
   readonly source: BufferedPageSource<unknown>;
+  pending?: AbortController;
   expiresAt: number;
   timer?: ReturnType<typeof setTimeout>;
   // Set by release(): the source is closed and the next page must fail.
   released?: boolean;
 }
+
+// Only commit observations for the items that survived byte packing, after
+// validating the cursor and reserving any continuation the page needs.
+export type PreparePage<T> = (
+  candidates: readonly T[],
+  signal: AbortSignal
+) => Promise<(selected: readonly T[]) => Promise<void>>;
 
 interface PageInput<T> {
   readonly request: PageRequest;
@@ -70,6 +78,8 @@ interface PageInput<T> {
   readonly resource?: string;
   readonly revisionNow: () => number;
   readonly createSource: () => Promise<PageSource<T>>;
+  // Resolve per-request data before the synchronous wire-size checks.
+  readonly prepare?: PreparePage<T>;
   readonly render: (items: readonly T[], nextCursor: string | null) => unknown;
   readonly maxBytes?: number;
   // Upper bound on the bytes an item adds to the empty rendered page.
@@ -125,7 +135,7 @@ export class CursorRegistry {
   // #sessions when its cursor is taken, and a first page has none yet, so
   // these count as held until page() returns.
   readonly #inFlight = new Map<string, number>();
-  #closed = false;
+  readonly #shutdown = new AbortController();
 
   constructor(config: PaginationConfig) {
     this.#config = config;
@@ -149,7 +159,7 @@ export class CursorRegistry {
   }
 
   async #page<T>(input: PageInput<T>): Promise<PageResult> {
-    if (this.#closed) {
+    if (this.#shutdown.signal.aborted) {
       throw new PaginationError('pagination_cursor_invalid');
     }
     const initialRevision = input.revisionNow();
@@ -195,7 +205,17 @@ export class CursorRegistry {
       }
       let items = [...chunk.items];
       let done = chunk.done;
-      const knownToFit = chunk.fits === true;
+      let pending: AbortController | undefined;
+      let commit: ((selected: readonly T[]) => Promise<void>) | undefined;
+      if (input.prepare !== undefined) {
+        pending = new AbortController();
+        // Final pages have no cursor session for close() to walk.
+        commit = await input.prepare(
+          items,
+          AbortSignal.any([pending.signal, this.#shutdown.signal])
+        );
+      }
+      const knownToFit = chunk.fits === true && input.prepare === undefined;
       let body =
         knownToFit && !done && input.isWithinLimit === undefined
           ? undefined
@@ -220,20 +240,32 @@ export class CursorRegistry {
       }
       if (done) {
         await source.close();
+        if (commit !== undefined) {
+          await commit(items);
+          body = input.render(items, null);
+        }
         return { body, nextCursor: null };
       }
-      const nextCursor = await this.#store({
+      const nextCursor = await this.#reserve({
         binding: input.binding,
         resource: input.resource,
         revision: capturedRevision,
         revisionNow: input.revisionNow,
         source: source as BufferedPageSource<unknown>,
-        expiresAt: Date.now() + this.#config.cursorTtlMs,
+        // Reserve capacity while the signer runs. The reader's time starts
+        // only after the page is ready to return.
+        pending,
+        expiresAt: Infinity,
       });
-      return {
-        body: input.render(items, nextCursor),
-        nextCursor,
-      };
+      try {
+        if (commit !== undefined) await commit(items);
+        body = input.render(items, nextCursor);
+        this.#activate(nextCursor);
+        return { body, nextCursor };
+      } catch (error) {
+        this.#take(nextCursor);
+        throw error;
+      }
     } catch (error) {
       await source.close();
       throw error;
@@ -258,9 +290,14 @@ export class CursorRegistry {
    */
   async release(resource: string): Promise<void> {
     const closing: Promise<void>[] = [];
-    for (const session of this.#sessions.values()) {
+    for (const [token, session] of this.#sessions) {
       if (session.resource !== resource || session.released === true) continue;
       session.released = true;
+      // A reservation has no reader yet. Only issued cursors need a tombstone.
+      if (session.pending !== undefined) {
+        this.#sessions.delete(token);
+        session.pending.abort();
+      }
       closing.push(session.source.close());
     }
     await Promise.all(closing);
@@ -268,8 +305,8 @@ export class CursorRegistry {
 
   /** Idempotently invalidates every outstanding cursor and releases resources. */
   async close(): Promise<void> {
-    if (this.#closed && this.#sessions.size === 0) return;
-    this.#closed = true;
+    if (this.#shutdown.signal.aborted && this.#sessions.size === 0) return;
+    this.#shutdown.abort();
     const sessions = [...this.#sessions.values()];
     this.#sessions.clear();
     await Promise.all(
@@ -293,7 +330,7 @@ export class CursorRegistry {
     return session;
   }
 
-  async #store(session: CursorSession): Promise<string> {
+  async #reserve(session: CursorSession): Promise<string> {
     await this.#cleanupExpired();
     // The snapshot may have changed while cleanup ran, and its owner may have
     // released this resource before the cursor was registered for release()
@@ -302,7 +339,7 @@ export class CursorRegistry {
       await session.source.close();
       throw new PaginationError('pagination_snapshot_changed');
     }
-    if (this.#closed) {
+    if (this.#shutdown.signal.aborted) {
       await session.source.close();
       throw new PaginationError('pagination_cursor_invalid');
     }
@@ -316,6 +353,22 @@ export class CursorRegistry {
         crypto.getRandomValues(new Uint8Array(CURSOR_BYTES))
       ).toString('base64url');
     } while (this.#sessions.has(token));
+    this.#sessions.set(token, session);
+    return token;
+  }
+
+  #activate(token: string): void {
+    const session = this.#sessions.get(token);
+    if (session === undefined) {
+      throw new PaginationError('pagination_cursor_invalid');
+    }
+    if (
+      session.released === true ||
+      session.revisionNow() !== session.revision
+    ) {
+      throw new PaginationError('pagination_snapshot_changed');
+    }
+    session.pending = undefined;
     session.expiresAt = Date.now() + this.#config.cursorTtlMs;
     session.timer = setTimeout(
       () => {
@@ -326,8 +379,6 @@ export class CursorRegistry {
       this.#config.cursorTtlMs
     );
     session.timer.unref?.();
-    this.#sessions.set(token, session);
-    return token;
   }
 
   async #cleanupExpired(): Promise<void> {
