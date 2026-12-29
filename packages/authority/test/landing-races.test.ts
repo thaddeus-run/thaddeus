@@ -82,7 +82,7 @@ describe('lock ordering against gates', () => {
     expect(await l2.w.authority.head(TENANT, 'app', 'main')).toBeNull();
 
     const l3 = await landingWorld({ rules: [] });
-    const vAuth3 = await l3.authorize(l3.alice, 'review', ['src/auth/**']);
+    const vAuth3 = await l3.authorize(l3.alice, 'veto', ['src/auth/**']);
     const iAuth3 = await l3.authorize(l3.integrator, 'integrate');
     const vetoing = l3.w.authority.veto(vAuth3, { view: 'main', reason: 'no' });
     const landing3 = l3.w.authority.land(
@@ -93,7 +93,7 @@ describe('lock ordering against gates', () => {
     await refused(landing3, 'vetoed');
 
     const l4 = await landingWorld({ rules: [] });
-    const vAuth4 = await l4.authorize(l4.alice, 'review', ['src/auth/**']);
+    const vAuth4 = await l4.authorize(l4.alice, 'veto', ['src/auth/**']);
     const iAuth4 = await l4.authorize(l4.integrator, 'integrate');
     const landed4 = l4.w.authority.land(
       iAuth4,

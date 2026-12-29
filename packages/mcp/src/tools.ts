@@ -1,4 +1,4 @@
-import type { Scope } from '@thaddeus.run/authority';
+import { type Scope, SCOPES } from '@thaddeus.run/authority';
 import {
   CALL_FILES,
   type FileEdit,
@@ -123,7 +123,7 @@ export const TOOLS: readonly ToolDefinition[] = [
     inputSchema: object({
       scope: {
         type: 'string',
-        enum: ['read', 'edit', 'review', 'integrate'],
+        enum: SCOPES,
         description: 'The scope to check, read when left out.',
       },
     }),
@@ -447,7 +447,7 @@ export const TOOLS: readonly ToolDefinition[] = [
     name: 'approve',
     title: 'Approve a proposed checkpoint',
     description:
-      'Records a review of this exact proposal and returns signed evidence to cite when landing. Requires review over every change.',
+      'Records a review of this exact proposal and returns signed evidence to cite when landing. Requires approve (formerly review) over every changed path.',
     inputSchema: object({ workspace, checkpoint: checkpointRef }, [
       'workspace',
       'checkpoint',

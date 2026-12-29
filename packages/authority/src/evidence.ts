@@ -79,9 +79,11 @@ export type UnsignedEvidence = EvidenceVersion & {
 // A reviewer's standing objection to landings on one view that change any
 // path its patterns reach. It stands until the reviewer withdraws it, or
 // until the reviewer's credential is revoked or the policy stops granting
-// them review over those paths. Expiry of the credential does not lift it.
+// them veto over those paths. Expiry of the credential does not lift it.
 export interface VetoRecord {
   readonly v: 1;
+  // Earlier vetoes stood under the combined review grant.
+  readonly scope?: 'veto';
   readonly id: string;
   readonly tenant: string;
   readonly repo: string;

@@ -115,7 +115,7 @@ if (mode === 'coord-setup') {
     admins: [admin.did],
     members: [
       { subject: integrator.did, kind: 'worker', grants: g(['integrate']) },
-      { subject: alice.did, kind: 'human', grants: g(['review']) },
+      { subject: alice.did, kind: 'human', grants: g(['veto']) },
     ],
     landing: [],
   });
@@ -154,7 +154,7 @@ if (mode === 'coord-warm') {
 }
 
 if (mode === 'coord-veto') {
-  const veto = await authority.veto(await auth(alice, 'human', 'review'), {
+  const veto = await authority.veto(await auth(alice, 'human', 'veto'), {
     view: 'main',
     reason: 'hold',
   });
@@ -162,7 +162,7 @@ if (mode === 'coord-veto') {
 }
 
 if (mode === 'coord-withdraw') {
-  await authority.withdrawVeto(await auth(alice, 'human', 'review'), {
+  await authority.withdrawVeto(await auth(alice, 'human', 'veto'), {
     view: 'main',
     veto: arg3,
   });
