@@ -72,6 +72,7 @@ import {
   revokeBody,
   type RevokeRequest,
 } from './proof';
+import { grantLimits, policyAudit, type PolicyAudit } from './roles';
 import {
   assertKind,
   assertName,
@@ -179,6 +180,7 @@ export interface AuditRecord {
   readonly detail?: string;
   // For landings and advances: the gate state the decision was made under.
   readonly gates?: GatePositions;
+  readonly policy?: PolicyAudit;
 }
 
 /**
@@ -262,6 +264,8 @@ interface AttemptRecord {
 interface VetoEntry {
   readonly veto: VetoRecord;
   withdrawnAt: number | null;
+  // Last policy checked for uninterrupted veto authority. Null means lapsed.
+  checkedThrough?: number | null;
 }
 
 // A view's vetoes as this process has read them: every veto by id, and the
@@ -569,12 +573,25 @@ export function internalsOf(authorization: unknown): Internals {
   return internals;
 }
 
-// A worker predating symbol grants reads policy records directly, including
-// when it rechecks a file credential issued before a policy change. Leave
-// it no paths to authorize, while keeping exclusions in force.
-function storedPolicy(policy: TenantPolicy): TenantPolicy {
+interface StoredPolicy extends TenantPolicy {
+  readonly auditId?: string;
+  readonly roleMembers?: TenantPolicy['members'];
+}
+
+function storedPolicy(policy: TenantPolicy, auditId: string): StoredPolicy {
+  // A reader unaware of roles would miss their exclusions or let a
+  // re-grant revive an old credential. Hide members from such readers.
+  if (
+    policy.teams !== undefined ||
+    policy.limits !== undefined ||
+    policy.members.some((m) => m.roles !== undefined)
+  )
+    return { ...policy, auditId, members: [], roleMembers: policy.members };
+  // Workers predating symbol grants see no paths to authorize, while
+  // keeping exclusions in force.
   return {
     ...policy,
+    auditId,
     members: policy.members.map((member) => ({
       ...member,
       grants: member.grants.map((grant) =>
@@ -820,8 +837,21 @@ export class Authority {
 
   // Restore the paths only alongside a validated symbol restriction.
   async #readPolicy(key: string): Promise<TenantPolicy | undefined> {
-    const policy = await this.#read<TenantPolicy>(key);
-    if (policy === undefined) return undefined;
+    const stored = await this.#readStoredPolicy(key);
+    if (stored === undefined) return undefined;
+    const { auditId: _, ...policy } = stored;
+    return policy;
+  }
+
+  async #readStoredPolicy(key: string): Promise<StoredPolicy | undefined> {
+    const stored = await this.#read<StoredPolicy>(key);
+    if (stored === undefined) return undefined;
+    const { roleMembers, ...policy } = stored;
+    if (roleMembers !== undefined)
+      return {
+        ...policy,
+        ...canonicalPolicyBody({ ...policy, members: roleMembers }),
+      };
     return {
       ...policy,
       members: policy.members.map((member) => ({
@@ -1097,17 +1127,14 @@ export class Authority {
       // here even when this authority has not seen it.
       if (
         this.#policies.has(tenant) ||
-        !(await this.#create(policyKey(tenant, 0), storedPolicy(policy)))
+        !(await this.#create(
+          policyKey(tenant, 0),
+          storedPolicy(policy, this.#auditId(policy.changedAt))
+        ))
       ) {
         throw new AuthorityError('tenant_exists', `${tenant} already exists`);
       }
       this.#notePolicy(policy);
-      await this.#audit({
-        tenant,
-        event: 'tenant.create',
-        outcome: 'allow',
-        detail: `admins ${canonical.admins.join(', ')}`,
-      });
       return policy;
     });
   }
@@ -1123,7 +1150,10 @@ export class Authority {
    * the version after `expectedVersion` holds exactly this change by this
    * admin, that version is returned instead of `conflict`.
    */
-  changePolicy(change: PolicyChange, proof: Proof): Promise<TenantPolicy> {
+  changePolicy(request: PolicyChange, proof: Proof): Promise<TenantPolicy> {
+    // Capture the signed actor, tenant and expected version before waiting
+    // for the tenant lock. The caller retains its request object.
+    const change = { ...request };
     this.#assertService(change.service);
     const body = policyChangeBody(change);
     assertDid('admin', change.admin);
@@ -1170,18 +1200,26 @@ export class Authority {
               `policy is at version ${current.version}, not ${change.expectedVersion}`
             );
           }
+          const changedAt = this.#now();
+          const limits = grantLimits(
+            current,
+            wanted,
+            changedAt,
+            DEFAULT_TTL.human.maxMs + 2 * PROOF_SKEW_MS
+          );
           const next: TenantPolicy = deepFreeze({
             tenant: change.tenant,
             version: current.version + 1,
             ...wanted,
             changedBy: change.admin,
-            changedAt: this.#now(),
+            changedAt,
+            ...(limits.length > 0 ? { limits } : {}),
           });
           if (
             (await this.#publish(
               change.tenant,
               policyKey(change.tenant, next.version),
-              storedPolicy(next)
+              storedPolicy(next, this.#auditId(next.changedAt))
             )) === false
           ) {
             // We may have finished this very change after a lost answer.
@@ -1196,7 +1234,9 @@ export class Authority {
           this.#notePolicy(next);
           return next;
         },
-        (next) => `version ${next.version}`
+        undefined,
+        undefined,
+        'deny-only'
       );
     });
   }
@@ -1215,11 +1255,7 @@ export class Authority {
       policyKey(change.tenant, change.expectedVersion + 1)
     );
     if (stored === undefined || stored.changedBy !== change.admin) return null;
-    const body = canonicalPolicyBody({
-      admins: stored.admins,
-      members: stored.members,
-      ...(stored.landing === undefined ? {} : { landing: stored.landing }),
-    });
+    const body = canonicalPolicyBody(stored);
     return JSON.stringify(body) === JSON.stringify(wanted)
       ? deepFreeze(stored)
       : null;
@@ -1591,17 +1627,25 @@ export class Authority {
       }
     }
     const member = memberOf(policy, claims.principal);
+    const limits = (policy.limits ?? []).filter(
+      (limit) =>
+        limit.subject === claims.principal &&
+        claims.policyVersion < limit.version
+    );
     for (const pattern of action.paths) {
-      if (
-        member === undefined ||
-        !grantsCover(
-          member.grants,
+      const covered = (grants: readonly Grant[]) =>
+        grantsCover(
+          grants,
           action.repo,
           action.scope,
           pattern,
           except,
           action.symbols
-        )
+        );
+      if (
+        member === undefined ||
+        !covered(member.grants) ||
+        limits.some((limit) => !covered(limit.grants))
       ) {
         throw new AuthorityError(
           'policy_denied',
@@ -1929,7 +1973,7 @@ export class Authority {
                 `${view} is at version ${current ?? 'none'}, not ${expectedVersion ?? 'none'}`
               );
             }
-            this.#assertNotVetoed(policy, vetoes, changed);
+            await this.#assertNotVetoed(policy, vetoes, changed);
             const content = {
               tenant,
               repo,
@@ -2144,7 +2188,7 @@ export class Authority {
                 'stale_result',
                 'the landing policy changed'
               );
-            this.#assertNotVetoed(policy, vetoes, changed);
+            await this.#assertNotVetoed(policy, vetoes, changed);
             const content: HeadContent = {
               tenant,
               repo,
@@ -2769,7 +2813,7 @@ export class Authority {
       false,
       runs
     );
-    return this.#blockingVeto(policy, vetoes, paths) === undefined
+    return (await this.#blockingVeto(policy, vetoes, paths)) === undefined
       ? status
       : { ...status, escalation: 'veto' };
   }
@@ -3112,13 +3156,16 @@ export class Authority {
     const loaded = await this.#syncVetoes(tenant, repo, view);
     await this.#syncTenant(tenant);
     const policy = this.policy(tenant);
-    return [...loaded.entries.values()]
-      .map((entry) => this.#vetoState(policy, entry))
-      .sort((a, b) =>
-        a.veto.at === b.veto.at
-          ? byCodeUnit(a.veto.id, b.veto.id)
-          : a.veto.at - b.veto.at
-      );
+    const states = await Promise.all(
+      [...loaded.entries.values()].map((entry) =>
+        this.#vetoState(policy, entry)
+      )
+    );
+    return states.sort((a, b) =>
+      a.veto.at === b.veto.at
+        ? byCodeUnit(a.veto.id, b.veto.id)
+        : a.veto.at - b.veto.at
+    );
   }
 
   // A view's vetoes and withdrawals, read forward from what this authority
@@ -3268,27 +3315,52 @@ export class Authority {
     );
   }
 
-  // A veto stands until withdrawn, unless the credential that recorded it
-  // was revoked or the policy no longer grants its principal veto over the
-  // vetoed paths. The credential expiring does not lift it.
-  #vetoState(policy: TenantPolicy, entry: VetoEntry): VetoState {
-    const { veto, withdrawnAt } = entry;
+  // A veto outlives its credential, but losing authority permanently
+  // lapses it. A peer can miss both a downgrade and a re-grant between
+  // reads, so check each intervening policy once, even after restart.
+  async #vetoState(policy: TenantPolicy, entry: VetoEntry): Promise<VetoState> {
+    const { veto, withdrawnAt, checkedThrough = veto.policyVersion } = entry;
     if (withdrawnAt !== null) return { veto, status: 'withdrawn', withdrawnAt };
-    const member = memberOf(policy, veto.requestedBy.principal);
-    const holds =
+    const covers = (version: TenantPolicy) => {
+      const member = memberOf(version, veto.requestedBy.principal);
+      return (
+        member !== undefined &&
+        coversVeto(member.grants, veto.scope ?? 'review', veto)
+      );
+    };
+    let holds =
+      checkedThrough !== null &&
       !this.#isRevoked(recorderOf(veto)) &&
-      member !== undefined &&
-      coversVeto(member.grants, veto.scope ?? 'review', veto);
+      covers(policy);
+    for (
+      let v = (checkedThrough ?? policy.version) + 1;
+      holds && v < policy.version;
+      v++
+    ) {
+      const past = await this.#readPolicy(policyKey(policy.tenant, v));
+      if (past?.version !== v || past.tenant !== policy.tenant)
+        throw new AuthorityError(
+          'invalid_claim',
+          'missing policy in veto history'
+        );
+      holds = covers(past);
+    }
+    // A concurrent veto log read can run ahead of this policy snapshot.
+    // An earlier policy says nothing about a veto recorded later.
+    if (policy.version >= veto.policyVersion && entry.checkedThrough !== null)
+      entry.checkedThrough = holds
+        ? Math.max(entry.checkedThrough ?? 0, policy.version)
+        : null;
     return { veto, status: holds ? 'standing' : 'lapsed', withdrawnAt: null };
   }
 
   // Throws `vetoed` when a standing veto reaches a path the landing changes.
-  #assertNotVetoed(
+  async #assertNotVetoed(
     policy: TenantPolicy,
     vetoes: ViewVetoes,
     changed: readonly string[]
-  ): void {
-    const block = this.#blockingVeto(policy, vetoes, changed);
+  ): Promise<void> {
+    const block = await this.#blockingVeto(policy, vetoes, changed);
     if (block !== undefined) {
       const { veto, hit } = block;
       throw new AuthorityError(
@@ -3298,18 +3370,21 @@ export class Authority {
     }
   }
 
-  #blockingVeto(
+  async #blockingVeto(
     policy: TenantPolicy,
     vetoes: ViewVetoes,
     changed: readonly string[]
   ) {
     for (const entry of vetoes.entries.values()) {
-      const { veto, status } = this.#vetoState(policy, entry);
-      if (status !== 'standing') continue;
+      const { veto } = entry;
       const hit = changed.find((path) =>
         reaches(veto.paths, veto.except, path)
       );
-      if (hit !== undefined) return { veto, hit };
+      if (
+        hit !== undefined &&
+        (await this.#vetoState(policy, entry)).status === 'standing'
+      )
+        return { veto, hit };
     }
     return undefined;
   }
@@ -3325,13 +3400,40 @@ export class Authority {
       const record = await this.#read<AuditRecord>(key);
       if (record !== undefined) records.push(record);
     }
-    return records;
+    // A successful change and its audit share one immutable policy row.
+    // A crash after publication or a retry cannot lose or duplicate it.
+    // Older versions have a separate audit entry and no auditId.
+    let previous: TenantPolicy | undefined;
+    for (const key of [
+      ...(await this.#backend.list(`${POLICY_PREFIX}${tenant}/`)),
+    ].sort(byCodeUnit)) {
+      const policy = await this.#readStoredPolicy(key);
+      if (policy === undefined) continue;
+      if (policy.auditId !== undefined) {
+        records.push({
+          id: policy.auditId,
+          at: policy.changedAt,
+          tenant,
+          outcome: 'allow',
+          policy: policyAudit(previous, policy),
+          event: policy.changedBy === null ? 'tenant.create' : 'policy.change',
+          ...(policy.changedBy === null
+            ? { detail: `admins ${policy.admins.join(', ')}` }
+            : { actor: policy.changedBy, detail: `version ${policy.version}` }),
+        });
+      }
+      previous = policy;
+    }
+    return records.sort((a, b) => byCodeUnit(a.id, b.id));
+  }
+
+  #auditId(at: number): string {
+    return `${pad(at, 15)}-${this.#instance}-${pad(this.#auditSeq++, 12)}`;
   }
 
   async #audit(record: Omit<AuditRecord, 'id' | 'at'>): Promise<void> {
     const at = this.#now();
-    const seq = this.#auditSeq++;
-    const id = `${pad(at, 15)}-${this.#instance}-${pad(seq, 12)}`;
+    const id = this.#auditId(at);
     const full: AuditRecord = { id, at, ...record };
     await this.#backend.put(
       `authority/audit/${record.tenant}/${id}`,

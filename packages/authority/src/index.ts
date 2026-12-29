@@ -95,6 +95,8 @@ export type {
   RevokeRequest,
   RevokeTarget,
 } from './proof';
+export { effectiveMembers } from './roles';
+export type { GrantLimit, PolicyAudit, Role, RoleGrant, Team } from './roles';
 export {
   assertPath,
   assertPattern,
