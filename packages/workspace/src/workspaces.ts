@@ -724,6 +724,7 @@ export class Workspaces {
   readonly #inspect: number;
   readonly #states = new Map<string, State>();
   readonly #bases = new Map<string, Promise<BaseTree>>();
+  readonly #deliveryAncestry = new Map<string, string[]>();
   readonly #locks = new Map<string, Promise<void>>();
   readonly #preparations: Map<string, Promise<void>>;
   readonly #analyzerSource: WorkspacesOptions['analyzer'];
@@ -1134,37 +1135,65 @@ export class Workspaces {
     };
   }
 
-  // A retained record must belong to the chain this service still serves.
-  // headAt checks both the signature and the storage location.
+  // Keep only verified ancestor IDs by version, scoped to this cutover and
+  // view. Always reread the current tip and any requested historical record.
   async #deliveryHistory(at: Served, view: string) {
     const { tenant, repo } = at;
-    let head = await this.#authority.head(tenant, repo, view);
-    if (head === null) throw new WorkspaceError('not_found', 'not found');
+    const latest = await this.#authority.head(tenant, repo, view);
+    if (latest === null) throw new WorkspaceError('not_found', 'not found');
     const stored = await this.#authority.headAt(
       tenant,
       repo,
       view,
-      head.version
+      latest.version
     );
-    if (stored?.id !== head.id) invalid();
-    const history = new Map<number, ServiceHeadRecord>();
-    const latest = head;
+    if (stored?.id !== latest.id) invalid();
+    const key = stateKey(at, view);
+    const ids = this.#deliveryAncestry.get(key) ?? [];
+    const suffix = [];
+    let head = latest;
     for (;;) {
-      history.set(head.version, head);
-      if (head.version === 0) break;
+      if (ids[head.version] !== undefined) {
+        if (ids[head.version] !== head.id) invalid();
+        break;
+      }
+      suffix.push(head.id);
+      if (head.version === 0) {
+        if (head.previous !== null) invalid();
+        break;
+      }
       head = await previousHead(this.#authority, head);
     }
-    if (head.previous !== null) invalid();
-    return { history, latest };
+    // Publish only a complete chain. Another reader may have verified
+    // some of the same suffix while we were reading its predecessors.
+    for (let i = suffix.length - 1; i >= 0; i--) {
+      const version = latest.version - i;
+      if (ids[version] !== undefined && ids[version] !== suffix[i]) invalid();
+      ids[version] = suffix[i];
+    }
+    this.#deliveryAncestry.delete(key);
+    this.#deliveryAncestry.set(key, ids);
+    for (const oldest of this.#deliveryAncestry.keys()) {
+      if (this.#deliveryAncestry.size <= this.#maxBases) break;
+      this.#deliveryAncestry.delete(oldest);
+    }
+    const resolve = async (version: number) => {
+      if (version > latest.version) return;
+      if (version === latest.version) return latest;
+      const record = await this.#authority.headAt(tenant, repo, view, version);
+      if (record === null || record.id !== ids[version]) invalid();
+      return record;
+    };
+    return { resolve, latest };
   }
 
   // Replay into a private fold. A live overlay can advance during an await,
   // and a checkpoint may have been taken before the most recent base update.
   async #deliveryTree(at: Served, state: State, point?: CheckpointRecord) {
     const { meta } = state;
-    const { history } = await this.#deliveryHistory(at, meta.base.view);
+    const { resolve } = await this.#deliveryHistory(at, meta.base.view);
     const load = async (ref: WorkspaceBase) => {
-      const head = history.get(ref.version);
+      const head = await resolve(ref.version);
       if (
         head === undefined ||
         head.view !== ref.view ||
@@ -1344,10 +1373,10 @@ export class Workspaces {
   ): Promise<{ pin: DeliveryPin; files: ReadonlyMap<string, string> }> {
     if (target[0] === 'view' || target[0] === 'latest') {
       const [kind, view, version] = target;
-      const { history, latest } = await this.#deliveryHistory(at, view);
+      const { resolve, latest } = await this.#deliveryHistory(at, view);
       if (kind === 'latest' && version !== null && version !== latest.version)
         throw stale();
-      const head = history.get(version ?? latest.version);
+      const head = await resolve(version ?? latest.version);
       if (head === undefined)
         throw new WorkspaceError('not_found', 'not found');
       return {

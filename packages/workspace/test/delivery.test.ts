@@ -20,6 +20,7 @@ import {
 import {
   bytes,
   everything,
+  interceptBackend,
   migrated,
   put,
   refused,
@@ -33,7 +34,16 @@ test('THA-120: live delivery follows readable paths, retained pins survive later
   const key = Identity.create();
   await migrated(s, [{ who: key, grants: everything() }]);
   const token = await session(s, key, { grants: everything() });
-  const fetch = createWorkspaceHandler({ ...s, prefix: '/api' });
+  const reads = new Set<string>();
+  const server = await s.reopen(
+    interceptBackend(s.backend, {
+      get(key, next) {
+        reads.add(key);
+        return next();
+      },
+    })
+  );
+  const fetch = createWorkspaceHandler({ ...server, prefix: '/api' });
   const client = new WorkspaceClient({
     url: 'https://test/api/acme',
     tenant: 'acme',
@@ -57,11 +67,16 @@ test('THA-120: live delivery follows readable paths, retained pins survive later
   ]);
   const paths = ['absent', 'src/lib.rs'];
   const options = { service: s.identity.did, paths };
+  const heads = [...(await s.backend.list('authority/head/acme/'))].sort();
+  expect(reads.has(heads[0])).toBe(true);
+  reads.clear();
   const first = await client.deliver({
     ...options,
     at: ['latest', 'main', null],
   });
   expect(first.at).toEqual(['latest', 'main', 3]);
+  // The projection checked the ancestry. Only the tip needs rereading.
+  expect(heads.filter((key) => reads.has(key))).toEqual(heads.slice(-1));
   expect(text(first.read('src/lib.rs'))).toBe('pub fn run() {}\n');
   expect(first.read('absent')).toBeNull();
   const { seq, entry } = await client.write(id, [put('src/lib.rs', 'new')]);
