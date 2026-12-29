@@ -98,23 +98,31 @@ for await (const line of console) {
     });
     continue;
   }
-  if (input.secrets !== undefined) {
+  if (input.credentials !== undefined) {
     // A command can encode a credential or split it across writes. Send
     // stdout to the same /dev/null as stderr before starting tenant code.
     const { symbols } = dlopen('libc.so.6', {
       dup2: { args: ['int', 'int'], returns: 'int' },
     });
     if (symbols.dup2(2, 1) !== 1) process.exit(1);
-    for (const [name, value] of Object.entries(input.secrets)) {
+    for (const [name, value] of Object.entries(input.credentials.secrets)) {
       input.inputs['THAD_SECRET_' + name] = value;
     }
   }
-  process.execve('/bin/bun', ['/bin/bun', ...input.args], {
+  const argv = ['/bin/bun', ...input.args];
+  const env = {
     PATH: '/bin',
     HOME: '/tmp',
     XDG_CACHE_HOME: '/tmp/cache',
     THAD_EXECUTION_ID: input.id,
     ...input.inputs,
-  });
+  };
+  // The bootstrap may have been descheduled after the launcher sent the grant.
+  if (
+    input.credentials !== undefined &&
+    Date.now() >= input.credentials.expiresAt
+  )
+    process.exit(1);
+  process.execve('/bin/bun', argv, env);
 }
 process.exit(1);

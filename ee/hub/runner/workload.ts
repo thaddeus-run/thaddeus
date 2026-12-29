@@ -53,6 +53,7 @@ export class WorkerEnvironment {
   // A copy of the public identity cannot redeem a grant. Losing the host
   // or recreating the environment invalidates every outstanding handle.
   readonly #grants = new WeakMap<Workload, Grant>();
+  readonly #outcomes = new WeakMap<Workload, boolean>();
 
   constructor(config: Environment) {
     this.#config = { ...config, secrets: new Map(config.secrets) };
@@ -117,6 +118,12 @@ export class WorkerEnvironment {
     grant.lifetime.abort();
   }
 
+  // The command controls its exit byte. Keep even the success flag with
+  // the trusted service and expose only teardown on the worker handle.
+  passed(run: Workload): boolean | undefined {
+    return this.#outcomes.get(run);
+  }
+
   // Claim synchronously so competing dispatches cannot launch a second
   // worker. The launcher resolves the names only after staging the source.
   async start(reader: WorkspaceClient, run: Workload) {
@@ -163,7 +170,10 @@ export class WorkerEnvironment {
         resolve,
         finish,
       });
-      return { ...worker, identity };
+      const exited = worker.exited.then((code) => {
+        this.#outcomes.set(run, code === 0);
+      });
+      return { identity, stdout: worker.stdout, exited, stop: worker.stop };
     } catch {
       finish();
       // Provider errors and OS diagnostics may contain credentials.

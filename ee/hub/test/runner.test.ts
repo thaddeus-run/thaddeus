@@ -16,7 +16,7 @@ import { type Execution, startWorker } from '../runner/start';
 import { WorkerEnvironment } from '../runner/workload';
 
 // Stop even an unexpected launch so a failed assertion leaves no dev worker.
-async function refusal(launch: ReturnType<typeof startWorker>) {
+async function refusal(launch: Promise<{ stop(): Promise<void> }>) {
   return launch.then(
     async (worker) => {
       await worker.stop();
@@ -299,7 +299,7 @@ async function checkWorkloads(
 
   const pending = staging.grant({ ...job, secrets: ['SLOW', 'TOKEN'] });
   const launch = refusal(staging.start(reader, pending));
-  await started.promise;
+  expect(await Promise.race([started.promise, launch])).toBeUndefined();
   staging.revoke(pending);
   delayed.resolve(secret);
   expect(await launch).toMatchObject(denied);
@@ -311,7 +311,8 @@ async function checkWorkloads(
   job.secrets.push('OTHER');
   const run = await production.start(reader, queued);
   expect(await new Response(run.stdout).text()).toBe('');
-  expect(await run.exited).toBe(0);
+  expect(await run.exited).toBeUndefined();
+  expect(production.passed(queued)).toBe(true);
   expect(leases[0].aborted).toBe(true);
   expect(run.identity).toEqual({
     id: queued.identity.id,
@@ -332,7 +333,8 @@ async function checkWorkloads(
   });
   const devWorker = await staging.start(reader, live);
   staging.revoke(live);
-  expect(await devWorker.exited).toBe(137);
+  expect(await devWorker.exited).toBeUndefined();
+  expect(staging.passed(live)).toBe(false);
   const restart = await startWorker(reader, {
     ...request,
     args: ['-e', 'console.log(process.env.THAD_SECRET_TOKEN)'],

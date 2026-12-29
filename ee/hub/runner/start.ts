@@ -23,7 +23,7 @@ export type WorkerInput =
       id: string;
       args: readonly string[];
       inputs: Record<string, string>;
-      secrets?: Record<string, string>;
+      credentials?: { expiresAt: number; secrets: Record<string, string> };
     };
 
 // A fixed Bun toolchain is the only host code mounted in the worker. In
@@ -311,9 +311,13 @@ export async function startWorker(
         child.stdin,
         lifetime.signal
       );
-      return lease?.resolve();
+      if (lease === undefined) return undefined;
+      return {
+        expiresAt: lease.identity.expiresAt,
+        secrets: await lease.resolve(),
+      };
     };
-    const secrets = await Promise.race([
+    const credentials = await Promise.race([
       prepare(),
       child.exited.then(() => {
         throw new Error('Worker exited before receiving source');
@@ -321,7 +325,12 @@ export async function startWorker(
     ]);
     // Never expose the qualification pipe to a credentialed command.
     if (lease !== undefined) await child.stdout.cancel();
-    const input: WorkerInput = { id: identity.id, args, inputs: env, secrets };
+    const input: WorkerInput = {
+      id: identity.id,
+      args,
+      inputs: env,
+      credentials,
+    };
     const line = JSON.stringify(input) + '\n';
     lifetime.signal.throwIfAborted();
     lease?.check();
