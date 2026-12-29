@@ -582,6 +582,7 @@ describe('thaddeus hub agent', () => {
     // The URL names the organization's handle, the signed tenant its ID.
     expect(credential).toMatchObject({
       url: `${HUB}/api/trusted/acme`,
+      folderProtocol: 'workspace-v1',
       tenant: hub.tenantOf('acme'),
       repo: 'small',
       principal: owner.did,

@@ -9,6 +9,7 @@ import { address } from '@thaddeus.run/store';
 import {
   CALL_BYTES,
   CALL_FILES,
+  type DeliveryCache,
   type FileEdit,
   type JournalPosition,
   NAME_LENGTH,
@@ -16,11 +17,19 @@ import {
   type Snapshot,
   WORKSPACE_ID,
   WorkspaceClient,
+  WorkspaceError,
+  WorkspaceRefusal,
   type WorkspaceStatus,
 } from '@thaddeus.run/workspace';
 import {
+  closeSync,
+  constants,
+  fstatSync,
+  fsyncSync,
+  ftruncateSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -28,6 +37,7 @@ import {
   rmdirSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -114,6 +124,7 @@ function workingFile(root: string, path: string, plan?: Replacements) {
     )
   )
     throw new CliError('unsafe_path', `unsafe folder path ${path}`);
+  if (stat(root) === undefined) return;
   const realRoot = realpathSync.native(root);
   let file = root;
   for (const [i, part] of parts.entries()) {
@@ -155,11 +166,22 @@ function workingFile(root: string, path: string, plan?: Replacements) {
   return undefined;
 }
 
+function flushDir(path: string) {
+  if (process.platform === 'win32') return;
+  const fd = openSync(path, 'r');
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 // Keep interrupted downloads and state writes out of the working files.
 function replace(meta: string, path: string, bytes: Uint8Array | string) {
   const tmp = join(meta, `folder-${crypto.randomUUID()}.tmp`);
-  writeFileSync(tmp, bytes, { flag: 'wx', mode: 0o600 });
+  writeFileSync(tmp, bytes, { flag: 'wx', mode: 0o600, flush: true });
   renameSync(tmp, path);
+  flushDir(dirname(path));
 }
 
 function local(root: string, path: string, plan?: Replacements) {
@@ -167,12 +189,72 @@ function local(root: string, path: string, plan?: Replacements) {
   return bytes === undefined ? undefined : address(bytes);
 }
 
-function position(status: WorkspaceStatus) {
+// Keys are partitioned by the signed reader and cutover. Keep staging
+// private, and flush bytes before the progress file can name a new offset.
+function folderCache(meta: string): DeliveryCache {
   return {
-    seq: status.seq,
-    entry: status.head,
-    membersVersion: status.membersVersion,
+    get(key) {
+      const path = join(meta, key);
+      return regular(path) ? readFileSync(path) : undefined;
+    },
+    put(key, bytes) {
+      replace(meta, join(meta, key), bytes);
+    },
+    remove(key) {
+      const path = join(meta, key);
+      if (regular(path)) unlinkSync(path);
+    },
+    append(key, offset, bytes) {
+      const path = join(meta, key);
+      const exists = regular(path);
+      if (offset !== 0 && !exists)
+        throw new CliError('invalid_record', 'missing partial file');
+      const fd = openSync(
+        path,
+        constants.O_WRONLY |
+          constants.O_NOFOLLOW |
+          (exists ? 0 : constants.O_CREAT | constants.O_EXCL),
+        0o600
+      );
+      try {
+        const info = fstatSync(fd);
+        if (!info.isFile() || info.nlink !== 1 || info.size < offset)
+          throw new CliError('invalid_record', 'invalid partial file');
+        ftruncateSync(fd, offset);
+        // Bun can preallocate past EOF for writeFileSync in append mode.
+        for (let done = 0; done < bytes.length; ) {
+          const n = writeSync(
+            fd,
+            bytes,
+            done,
+            bytes.length - done,
+            offset + done
+          );
+          if (n === 0) throw new CliError('invalid_record', 'short write');
+          done += n;
+        }
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+    },
+    promote(key, destination) {
+      renameSync(join(meta, key), join(meta, destination));
+      flushDir(meta);
+    },
   };
+}
+
+// A folder has one active pull. Completing a different pin or selection
+// abandons any partials that the new transfer did not consume.
+function clearStaging(meta: string) {
+  if (stat(meta)?.isDirectory() !== true) return;
+  for (const name of readdirSync(meta))
+    if (
+      name === 'folder-resume.json' ||
+      /^[0-9a-f]{64}\.(part|progress)$/.test(name)
+    )
+      unlinkSync(join(meta, name));
 }
 
 function current(
@@ -190,13 +272,42 @@ function current(
     );
 }
 
+// Hosts with only the original workspace API use a status-bound listing.
+// Normalize its entries here and keep its opaque cursor between pages.
+async function workspacePage(
+  client: WorkspaceClient,
+  ws: string,
+  status: WorkspaceStatus,
+  snapshot: Snapshot | undefined,
+  revision: string | undefined,
+  page: { prefix: string; after?: PageCursor; limit?: number }
+) {
+  const { seq, head: entry, membersVersion } = status;
+  const { at, entries, next } = await client.files(ws, {
+    ...page,
+    at: snapshot ?? { seq, entry, membersVersion, revision },
+  });
+  if (
+    at === undefined ||
+    at.seq !== seq ||
+    at.entry !== entry ||
+    at.membersVersion !== membersVersion
+  )
+    throw new CliError('stale_result', 'workspace changed during listing');
+  return {
+    at,
+    entries: entries.map(({ path, contentId }) => [path, contentId] as const),
+    next,
+  };
+}
+
 // The first page pins the readable revision. Use the same signed guard for
 // all remaining selectors, pages and object reads, including after a retry.
 async function manifest(
   client: WorkspaceClient,
   ws: string,
-  status: WorkspaceStatus,
-  patterns: string[],
+  { patterns, position }: Folder,
+  status: WorkspaceStatus | undefined,
   revision?: string
 ) {
   const files = new Map<string, string>();
@@ -206,26 +317,33 @@ async function manifest(
     const prefix = exact ? pattern : pattern.slice(0, -2);
     let after: PageCursor | undefined;
     do {
-      const page = await client.files(ws, {
-        at: snapshot ?? { ...position(status), revision },
-        prefix,
-        after,
-        limit: exact ? 1 : undefined,
-      });
-      if (
-        page.at === undefined ||
-        page.at.seq !== status.seq ||
-        page.at.entry !== status.head ||
-        page.at.membersVersion !== status.membersVersion ||
-        (revision !== undefined && revision !== page.at.revision)
-      )
+      const limit = exact ? 1 : undefined;
+      const page =
+        status !== undefined
+          ? await workspacePage(client, ws, status, snapshot, revision, {
+              prefix,
+              after,
+              limit,
+            })
+          : await client.files(ws, {
+              projection: 'delivery-v1',
+              at: snapshot ?? 'current',
+              acknowledged:
+                snapshot === undefined && position !== undefined
+                  ? { seq: position.seq, entry: position.entry }
+                  : undefined,
+              prefix,
+              after: typeof after === 'string' ? after : undefined,
+              limit,
+            });
+      if (revision !== undefined && revision !== page.at.revision)
         throw new CliError(
           'stale_result',
           'the service did not return the requested revision'
         );
       snapshot = page.at;
       revision = snapshot.revision;
-      for (const { path, contentId } of page.entries) {
+      for (const [path, contentId] of page.entries) {
         if (exact && path !== pattern) continue;
         if (
           !reaches([pattern], [], path) ||
@@ -242,28 +360,70 @@ async function manifest(
   return { files, snapshot };
 }
 
-function verified(file: string, id: string) {
-  if (!regular(file)) return;
-  const bytes = readFileSync(file);
-  return address(bytes) === id ? bytes : undefined;
+// Preserve the original signed file reads for workspace-only hosts. A
+// refused delivery request never enters this path.
+async function workspaceObjects(
+  client: WorkspaceClient,
+  ws: string,
+  meta: string,
+  snapshot: Snapshot,
+  updates: ReadonlyMap<string, string>
+) {
+  const read = (path: string) => {
+    const id = updates.get(path);
+    if (id === undefined) return null;
+    const file = join(meta, id);
+    if (!regular(file)) return null;
+    const bytes = readFileSync(file);
+    return address(bytes) === id ? bytes : null;
+  };
+  let downloaded = 0,
+    bytes = 0,
+    hits = 0;
+  for (const [path, id] of updates) {
+    if (read(path) !== null) {
+      hits++;
+      continue;
+    }
+    const file = await client.readFile(ws, path, snapshot);
+    if (file?.contentId !== id)
+      throw new CliError(
+        'invalid_record',
+        `content verification failed for ${path}`
+      );
+    replace(meta, join(meta, id), file.bytes);
+    downloaded++;
+    bytes += file.bytes.length;
+  }
+  current(snapshot, await client.get(ws, snapshot));
+  return { downloaded, bytes, hits, read };
 }
 
 async function pull(
   client: WorkspaceClient,
   ws: string,
-  status: WorkspaceStatus,
+  service: string,
   root: string,
   meta: string,
   saved: Folder,
+  status: WorkspaceStatus | undefined,
   revision?: string
 ) {
   const { files, snapshot } = await manifest(
     client,
     ws,
+    saved,
     status,
-    saved.patterns,
     revision
   );
+  const prior = saved.position;
+  if (
+    prior !== undefined &&
+    (snapshot.seq < prior.seq ||
+      snapshot.membersVersion < prior.membersVersion ||
+      (snapshot.seq === prior.seq && snapshot.entry !== prior.entry))
+  )
+    throw new CliError('missing_state', 'workspace lost the saved position');
   assertDistinctLocalPaths(files.keys());
   const previous = new Map(saved.files);
   const retired = new Set<string>();
@@ -282,15 +442,14 @@ async function pull(
   }
   const updates = new Map<string, string>();
   const deletions = new Set<string>();
-  let downloaded = 0;
-  let bytes = 0;
+
   // A local edit survives expansion and unrelated remote changes. Equal
   // results also cover a crash after installing a file but before saving state.
   for (const path of new Set([...previous.keys(), ...files.keys()])) {
     const next = files.get(path);
     const before = previous.get(path);
-    if (next === before) continue;
     const disk = local(root, path);
+    if (next === before) continue;
     if (disk === next) continue;
     if (disk !== before)
       throw new CliError(
@@ -302,19 +461,48 @@ async function pull(
       continue;
     }
     updates.set(path, next);
-    const object = join(meta, next);
-    if (verified(object, next) !== undefined) continue;
-    const result = await client.readFile(ws, path, snapshot);
-    if (result === null || result.contentId !== next)
-      throw new CliError(
-        'invalid_record',
-        `content verification failed for ${path}`
-      );
-    replace(meta, object, result.bytes);
-    downloaded++;
-    bytes += result.bytes.length;
   }
-  current(snapshot, await client.get(ws, snapshot));
+  const { seq, entry, membersVersion } = snapshot;
+  mkdirSync(meta, { recursive: true, mode: 0o700 });
+  // An interrupted first download can resume without repeating its arguments.
+  // Only the final authorization can commit selectors to the folder baseline.
+  if (prior === undefined && saved.pending === undefined)
+    replace(
+      meta,
+      join(meta, 'folder-resume.json'),
+      JSON.stringify({
+        source: saved.source,
+        patterns: saved.patterns,
+        revision,
+      })
+    );
+  const result =
+    status !== undefined
+      ? await workspaceObjects(client, ws, meta, snapshot, updates)
+      : await client.deliver({
+          service,
+          at: ['workspace', ws, seq, entry, membersVersion],
+          paths: [
+            ...previous.keys(),
+            ...files.keys(),
+            ...saved.patterns.filter((p) => !p.endsWith('**')),
+          ],
+          cache: folderCache(meta),
+        });
+  if ('rows' in result) {
+    // Only an explicit, authorized absence can retire a tracked file.
+    for (const [path, id] of result.rows)
+      if ((files.get(path) ?? null) !== id)
+        throw new CliError(
+          'invalid_record',
+          'listing differs from the signed manifest'
+        );
+    await client.files(ws, {
+      projection: 'delivery-v1',
+      at: snapshot,
+      limit: 1,
+    });
+  }
   // An editor can add a file during a download. Inspect whole directories
   // after the last network call, before removing any tracked children.
   const plan: Replacements = { removed: new Map(), directories: [] };
@@ -343,24 +531,38 @@ async function pull(
     saved.pending = pending;
     replace(meta, join(meta, 'folder.json'), JSON.stringify(saved));
   }
-  for (const path of deletions) unlinkSync(join(root, path));
-  for (const dir of plan.directories) rmdirSync(dir);
+  for (const path of deletions) {
+    if (local(root, path) !== previous.get(path))
+      throw new CliError('conflict', 'local file changed');
+    unlinkSync(join(root, path));
+    flushDir(dirname(join(root, path)));
+  }
+  for (const dir of plan.directories) {
+    rmdirSync(dir);
+    flushDir(dirname(dir));
+  }
   const emptyPlan: Replacements = { removed: new Map(), directories: [] };
-  for (const [path, next] of updates) {
+  for (const path of updates.keys()) {
     const file = join(root, path);
     if (local(root, path, emptyPlan) !== previous.get(path))
       throw new CliError('conflict', `${path} changed during download`);
-    const content = verified(join(meta, next), next);
-    if (content === undefined)
+    const content = result.read(path);
+    if (content === null)
       throw new CliError('invalid_record', `damaged object for ${path}`);
     mkdirSync(dirname(file), { recursive: true });
     replace(meta, file, content);
   }
   saved.files = [...files];
-  saved.position = position(status);
+  saved.position = { seq, entry, membersVersion };
   delete saved.pending;
   replace(meta, join(meta, 'folder.json'), JSON.stringify(saved));
-  return { files: files.size, downloaded, bytes, ...snapshot };
+  return {
+    files: files.size,
+    downloaded: result.downloaded,
+    bytes: result.bytes,
+    hits: result.hits,
+    ...snapshot,
+  };
 }
 
 // Only tracked paths can become deletions. Ignore rules apply to new files,
@@ -504,6 +706,7 @@ export async function runFolder(
   if (credential.startsWith(root + sep))
     throw usageError('keep the credential outside the folder');
   const c = new CredentialFile(credential).current();
+  const delivery = c.folderProtocol === 'delivery-v1';
   const client = new WorkspaceClient({
     ...c,
     key: credentialKey(c),
@@ -520,6 +723,7 @@ export async function runFolder(
     c.did,
     c.paths,
     c.except,
+    ...(delivery ? [c.folderProtocol] : []),
   ]);
   if (
     stat(root)?.isDirectory() === false ||
@@ -530,9 +734,19 @@ export async function runFolder(
       'expected a local folder and metadata directory'
     );
   const existing = regular(state);
+  const resume = join(meta, 'folder-resume.json');
+  let revision = values.revision;
   const saved: Folder = existing
     ? JSON.parse(readFileSync(state, 'utf8'))
     : { source, patterns: [], files: [] };
+  if (!existing && step === 'pull' && paths.length === 0 && regular(resume)) {
+    const interrupted: Pick<Folder, 'source' | 'patterns'> & {
+      revision?: string;
+    } = JSON.parse(readFileSync(resume, 'utf8'));
+    saved.source = interrupted.source;
+    saved.patterns = interrupted.patterns;
+    revision ??= interrupted.revision;
+  }
   if (saved.source !== source || stat(join(meta, 'config.json')) !== undefined)
     throw new CliError(
       'wrong_state',
@@ -541,8 +755,11 @@ export async function runFolder(
   if (step === 'pull')
     saved.patterns = [...new Set([...saved.patterns, ...paths])];
   if (saved.patterns.length === 0) throw usageError(HELP.folder);
-  const status = await client.get(ws, saved.position);
-  const access = [c, status.access];
+  const status =
+    step === 'checkpoint' || !delivery
+      ? await client.get(ws, saved.position)
+      : undefined;
+  const access = status === undefined ? [c] : [c, status.access];
   for (const pattern of saved.patterns) {
     assertPattern(pattern);
     // A selector can contain both readable and excluded files. Only refuse
@@ -568,30 +785,64 @@ export async function runFolder(
       throw new CliError('scope_denied', `no longer allowed to sync ${path}`);
   }
   if (!existing) {
-    // The first pull can die after mkdir or while staging folder.json.
+    // The first pull can die at any point before installing folder.json.
     if (
       (stat(root) !== undefined &&
         readdirSync(root).some((name) => name !== '.thaddeus')) ||
       (stat(meta) !== undefined &&
         readdirSync(meta, { withFileTypes: true }).some(
           (item) =>
-            !item.isFile() || !/^folder-[0-9a-f-]{36}\.tmp$/.test(item.name)
+            !item.isFile() ||
+            !/^(?:folder-[0-9a-f-]{36}\.tmp|folder-resume\.json|[0-9a-f]{64}(?:\.(?:object|part|progress))?)$/.test(
+              item.name
+            )
         ))
     )
       throw new CliError('wrong_state', 'start in an empty folder');
-    mkdirSync(meta, { recursive: true, mode: 0o700 });
-    replace(meta, state, JSON.stringify(saved));
   }
-  if (step === 'pull') {
+  if (step === 'pull' || status === undefined) {
     const result = await pull(
       client,
       ws,
-      status,
+      c.service,
       root,
       meta,
       saved,
-      values.revision
-    );
+      status,
+      revision
+    ).catch((error: unknown) => {
+      // Rejecting a new --revision during discovery says nothing about an
+      // interrupted transfer. Server refusals still invalidate its staging.
+      if (
+        values.revision !== undefined &&
+        error instanceof CliError &&
+        error.code === 'stale_result'
+      )
+        throw error;
+      if (
+        error instanceof WorkspaceRefusal ||
+        error instanceof WorkspaceError ||
+        error instanceof CliError
+      ) {
+        if (
+          [
+            'revoked',
+            'scope_denied',
+            'policy_denied',
+            'stale_result',
+            'not_found',
+            'wrong_state',
+            'invalid_record',
+            'missing_state',
+          ].includes(error.code)
+        )
+          clearStaging(meta);
+        if (error instanceof WorkspaceError)
+          throw new CliError(error.code, error.message);
+      }
+      throw error;
+    });
+    clearStaging(meta);
     if (io.json) io.emit(result);
     else
       io.out(

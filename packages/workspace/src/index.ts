@@ -222,3 +222,10 @@ export type {
   TransactionStep,
   TransactionRecord,
 } from './transaction';
+export type { DeliveryPin, DeliveryRow, DeliveryTarget } from './delivery';
+export type {
+  Delivery,
+  DeliveryCache,
+  DeliveryOptions,
+} from './delivery-client';
+export type { Projection, ProjectionInput } from './protocol';

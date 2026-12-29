@@ -1,5 +1,17 @@
+import { decodeCredential, type Proof } from '@thaddeus.run/authority';
 import { decodeRecord, encodeRecord } from '@thaddeus.run/store';
 
+import {
+  boundedBody,
+  decode64,
+  fields,
+  integer,
+  malformed,
+  parseDelivery,
+  parseJson,
+  REQUEST_LIMIT,
+  RESPONSE_LIMIT,
+} from './delivery';
 import {
   callWorkspace,
   closeSession,
@@ -71,7 +83,10 @@ export function refusalResponse(
     }),
     {
       status: statusOf(code),
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        'content-type': 'application/json',
+        'cache-control': 'private, no-store',
+      },
     }
   );
 }
@@ -80,7 +95,10 @@ export function refusalResponse(
 export function recordResponse(value: unknown): Response {
   return new Response(new Uint8Array(encodeRecord(value ?? null)), {
     status: 200,
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      'cache-control': 'private, no-store',
+    },
   });
 }
 
@@ -95,38 +113,6 @@ export function decodeBody(body: Uint8Array): unknown {
   } catch {
     throw new WorkspaceError('malformed', 'the body is not a store record');
   }
-}
-
-// Reads a body, refusing one over the limit without reading all of it.
-async function boundedBody(request: Request): Promise<Uint8Array> {
-  const tooLarge = () =>
-    new WorkspaceError('too_large', `the body is over ${BODY_LIMIT} bytes`, {
-      limit: BODY_LIMIT,
-    });
-  if (Number(request.headers.get('content-length') ?? '0') > BODY_LIMIT) {
-    throw tooLarge();
-  }
-  const reader = request.body?.getReader();
-  if (reader === undefined) return new Uint8Array();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > BODY_LIMIT) {
-      await reader.cancel();
-      throw tooLarge();
-    }
-    chunks.push(value);
-  }
-  const body = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return body;
 }
 
 // One path segment as the name it encodes, or undefined when it is not one.
@@ -156,6 +142,9 @@ export function createWorkspaceHandler(
   const route = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     if (!url.pathname.startsWith(`${prefix}/`)) return notFound();
+    const routePath = url.pathname.slice(prefix.length + 1);
+    if (/^delivery\/[^/]+\/(?:manifest|objects)$/.test(routePath))
+      return deliveryResponse(options, request, url, routePath);
     if (request.method !== 'POST') {
       return new Response(
         JSON.stringify({
@@ -172,7 +161,7 @@ export function createWorkspaceHandler(
     const tenant = segment(parts[0]);
     if (tenant === undefined) return notFound();
     if (parts.length === 2 && (parts[1] === 'issue' || parts[1] === 'revoke')) {
-      const input = decodeBody(await boundedBody(request));
+      const input = decodeBody(await boundedBody(request, BODY_LIMIT));
       return recordResponse(
         parts[1] === 'issue'
           ? await openSession(options, tenant, input)
@@ -197,7 +186,7 @@ export function createWorkspaceHandler(
     if (token === null || proof === null) {
       return refusalResponse('unsigned', 'this route needs a signed request');
     }
-    const body = await boundedBody(request);
+    const body = await boundedBody(request, BODY_LIMIT);
     const path = url.pathname + url.search;
     const digest = await requestDigest(request.method, path, body);
     const input = decodeBody(body);
@@ -218,36 +207,54 @@ export function createWorkspaceHandler(
       response.headers.set('cache-control', 'private, no-store');
       return response;
     }
-    return recordResponse(
-      await callWorkspace(options, {
-        op,
-        tenant,
-        repo,
-        ...(workspace === undefined ? {} : { workspace }),
-        input,
-        token,
-        proof: decodeProof(proof),
-        digest,
-        ...(op === 'patch' ||
-        op === 'update-base' ||
-        op === 'coordinate' ||
-        op === 'bisect' ||
-        op === 'revert'
-          ? {
-              readDigest: await requestDigest(
-                request.method,
-                path,
-                new Uint8Array()
-              ),
-            }
-          : {}),
-      })
-    );
+    const call = callWorkspace(options, {
+      op,
+      tenant,
+      repo,
+      ...(workspace === undefined ? {} : { workspace }),
+      input,
+      token,
+      proof: decodeProof(proof),
+      digest,
+      ...(op === 'patch' ||
+      op === 'update-base' ||
+      op === 'coordinate' ||
+      op === 'bisect' ||
+      op === 'revert'
+        ? {
+            readDigest: await requestDigest(
+              request.method,
+              path,
+              new Uint8Array()
+            ),
+          }
+        : {}),
+    });
+    const payload: unknown = Array.isArray(input) ? input[1] : input;
+    if (
+      op === 'files' &&
+      typeof payload === 'object' &&
+      payload !== null &&
+      'projection' in payload
+    ) {
+      // Storage errors may include a full-tree revision hidden from this reader.
+      try {
+        return recordResponse(await call);
+      } catch (error) {
+        const code = refusalOf(error)?.code ?? 'invalid_record';
+        if (isFault(code))
+          throw new WorkspaceError('invalid_record', 'invalid record');
+        return refusalResponse(code, code.replaceAll('_', ' '));
+      }
+    }
+    return recordResponse(await call);
   };
 
   return async (request) => {
     try {
-      return await route(request);
+      const response = await route(request);
+      response.headers.set('cache-control', 'private, no-store');
+      return response;
     } catch (error) {
       const refused = refusalOf(error);
       if (refused !== null) {
@@ -259,7 +266,13 @@ export function createWorkspaceHandler(
       options.onError?.(error);
       return new Response(
         JSON.stringify({ error: 'internal', message: 'internal error' }),
-        { status: 500, headers: { 'content-type': 'application/json' } }
+        {
+          status: 500,
+          headers: {
+            'content-type': 'application/json',
+            'cache-control': 'private, no-store',
+          },
+        }
       );
     }
   };
@@ -298,4 +311,114 @@ export function refusalOf(error: unknown): {
       ? { details: details as WorkspaceErrorDetails }
       : {}),
   };
+}
+
+// Delivery has its own JSON framing and error vocabulary. Do not copy
+// storage diagnostics or the denied path into a response or ordinary logs.
+async function deliveryResponse(
+  options: WorkspaceHandlerOptions,
+  request: Request,
+  url: URL,
+  route: string
+): Promise<Response> {
+  const refuse = (error: string, status = statusOf(error)) =>
+    Response.json({ error, message: error.replaceAll('_', ' ') }, { status });
+  if (!route.startsWith('delivery/v1/'))
+    return refuse('unsupported_version', 426);
+  if (route !== 'delivery/v1/manifest' && route !== 'delivery/v1/objects')
+    return refuse('not_found');
+  const token = request.headers.get(TOKEN_HEADER);
+  const header = request.headers.get(PROOF_HEADER);
+  if (token === null || header === null) return refuse('unsigned');
+  let proof: Proof;
+  try {
+    const value = parseJson(decode64(header));
+    if (
+      !fields(value, ['timestamp', 'nonce', 'signature']) ||
+      !integer(value.timestamp) ||
+      typeof value.nonce !== 'string' ||
+      typeof value.signature !== 'string'
+    )
+      malformed();
+    decode64(value.signature, 64);
+    proof = {
+      timestamp: value.timestamp,
+      nonce: value.nonce,
+      signature: value.signature,
+    };
+  } catch {
+    return refuse('bad_proof');
+  }
+  try {
+    if (
+      request.method !== 'POST' ||
+      url.search !== '' ||
+      request.headers.has('content-encoding') ||
+      !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(
+        request.headers.get('content-type') ?? ''
+      )
+    )
+      malformed();
+    const body = await boundedBody(request, REQUEST_LIMIT);
+    const input = parseDelivery(parseJson(body), route.endsWith('/objects'));
+    const { tenant, repo, paths } = input;
+    try {
+      const claims = decodeCredential(token, options.authority.did);
+      if (
+        claims.tenant !== tenant ||
+        !claims.grants.some((g) => g.repo === repo)
+      )
+        return refuse('not_found');
+    } catch {
+      return refuse('bad_credential');
+    }
+    const digest = await requestDigest('POST', url.pathname, body);
+    const read = await options.authority.authorize(
+      token,
+      { scope: 'read', tenant, repo, paths, digest },
+      proof
+    );
+    const bytes = await options.workspaces.delivery(
+      read,
+      input.at,
+      proof.nonce,
+      'want' in input ? input : undefined
+    );
+    if (bytes.length > RESPONSE_LIMIT) return refuse('too_large');
+    return new Response(bytes.slice(), {
+      headers: { 'content-type': 'application/json' },
+    });
+  } catch (error) {
+    const code = refusalOf(error)?.code;
+    switch (code) {
+      case 'not_found':
+      case 'unknown_tenant':
+      case 'wrong_tenant':
+      case 'unknown_base':
+        return refuse('not_found');
+      case 'bad_proof':
+      case 'replayed':
+      case 'stale_proof':
+        return refuse('bad_proof');
+      case 'not_yet_valid':
+        return refuse('bad_credential');
+      case 'malformed':
+      case 'too_large':
+      case 'expired':
+      case 'revoked':
+      case 'scope_denied':
+      case 'policy_denied':
+      case 'bad_credential':
+      case 'replay_capacity':
+      case 'stale_result':
+      case 'wrong_state':
+        return refuse(code);
+      case undefined:
+        return error instanceof TypeError || error instanceof SyntaxError
+          ? refuse('invalid_record')
+          : refuse('unavailable', 503);
+      default:
+        return refuse('invalid_record');
+    }
+  }
 }

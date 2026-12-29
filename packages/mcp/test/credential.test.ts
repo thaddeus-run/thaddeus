@@ -53,6 +53,11 @@ test('a file that is not a credential, or whose seed is another key, is refused'
   expect(() =>
     parseCredential(JSON.stringify({ ...credential, url: 'not a url' }))
   ).toThrow('url');
+  expect(() =>
+    parseCredential(
+      JSON.stringify({ ...credential, folderProtocol: 'unknown' })
+    )
+  ).toThrow('folderProtocol');
   const other = await service.agent();
   expect(() =>
     credentialKey({ ...credential, seed: other.credential.seed })

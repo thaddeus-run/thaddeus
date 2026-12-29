@@ -56,6 +56,18 @@ import {
   type Resolution,
   resolvedHead,
 } from './coordination';
+import {
+  type DeliveryPin,
+  type DeliveryTarget,
+  integer,
+  invalid,
+  malformed,
+  type Manifest,
+  manifestId,
+  type ObjectRequest,
+  selectionRevision,
+} from './delivery';
+import { DeliveryObjects } from './delivery-objects';
 import { WorkspaceError } from './errors';
 import {
   type GraphInput,
@@ -146,6 +158,7 @@ import {
   parseLand,
   parseList,
   parsePatch,
+  parseProjection,
   parsePropose,
   parseQuery,
   parseQueue,
@@ -160,6 +173,8 @@ import {
   parseUpdateBase,
   parseWrite,
   type PatchInput,
+  type Projection,
+  type ProjectionInput,
   type ProposalInfo,
   type ProposeInput,
   type ProposeResult,
@@ -697,6 +712,7 @@ function seek(
  */
 export class Workspaces {
   readonly #authority: Authority;
+  readonly #delivery = new DeliveryObjects();
   readonly #custody: KeyCustody;
   readonly #backend: Backend;
   readonly #served: (tenant: string, repo: string) => Promise<number | null>;
@@ -708,6 +724,10 @@ export class Workspaces {
   readonly #inspect: number;
   readonly #states = new Map<string, State>();
   readonly #bases = new Map<string, Promise<BaseTree>>();
+  readonly #deliveryAncestry = new Map<string, string[]>();
+  // One live and one retained fold per cached workspace and cutover.
+  readonly #liveFolds = new WeakMap<State, State>();
+  readonly #checkpointFolds = new WeakMap<State, State>();
   readonly #locks = new Map<string, Promise<void>>();
   readonly #preparations: Map<string, Promise<void>>;
   readonly #analyzerSource: WorkspacesOptions['analyzer'];
@@ -959,13 +979,20 @@ export class Workspaces {
 
   // A cached head can survive the loss of an earlier entry. Walk back from
   // that exact head in bounded groups, reading only this workspace's keys.
-  async #verifyTail(state: State, append = false): Promise<void> {
+  async #verifyTail(
+    state: State,
+    kind: 'resume' | 'append' | 'checkpoint' | 'delivery' = 'resume'
+  ): Promise<void> {
     const { seq, head, meta } = state;
     const { tenant, repo, id } = meta;
     let expected = head;
-    for (let end = seq; end > 0; end -= FOLD_WINDOW) {
+    // Delivery already verified the prefix for this exact pin. Recheck
+    // its stored tip and the gap after it. Durable writes and resume still
+    // require the entire journal to be present in authoritative storage.
+    const through = kind === 'delivery' ? Math.max(0, seq - 1) : 0;
+    for (let end = seq; end > through; end -= FOLD_WINDOW) {
       const entries = await Promise.all(
-        Array.from({ length: Math.min(end, FOLD_WINDOW) }, (_, i) =>
+        Array.from({ length: Math.min(end - through, FOLD_WINDOW) }, (_, i) =>
           this.#journalRecord(state, end - i)
         )
       );
@@ -998,7 +1025,7 @@ export class Workspaces {
         `missing journal entry ${next} before a later entry`
       );
     if (
-      append &&
+      kind === 'append' &&
       meta.v === 2 &&
       seq > 0 &&
       !(await this.#create(parent + seq, { head }))
@@ -1018,7 +1045,7 @@ export class Workspaces {
     read?: Authorization
   ): Promise<void> {
     const members = state.membersVersion;
-    await this.#verifyTail(state, kind === 'append');
+    await this.#verifyTail(state, kind);
     await Promise.all([
       this.#confirmMembership(state, members),
       this.#authority.recheck(authorization),
@@ -1118,6 +1145,360 @@ export class Workspaces {
     };
   }
 
+  // Keep only verified ancestor IDs by version, scoped to this cutover and
+  // view. Always reread the current tip and any requested historical record.
+  async #deliveryHistory(at: Served, view: string) {
+    const { tenant, repo } = at;
+    const latest = await this.#authority.head(tenant, repo, view);
+    if (latest === null) throw new WorkspaceError('not_found', 'not found');
+    const stored = await this.#authority.headAt(
+      tenant,
+      repo,
+      view,
+      latest.version
+    );
+    if (stored?.id !== latest.id) invalid();
+    const key = stateKey(at, view);
+    const ids = this.#deliveryAncestry.get(key) ?? [];
+    const suffix = [];
+    let head = latest;
+    for (;;) {
+      if (ids[head.version] !== undefined) {
+        if (ids[head.version] !== head.id) invalid();
+        break;
+      }
+      suffix.push(head.id);
+      if (head.version === 0) {
+        if (head.previous !== null) invalid();
+        break;
+      }
+      head = await previousHead(this.#authority, head);
+    }
+    // Publish only a complete chain. Another reader may have verified
+    // some of the same suffix while we were reading its predecessors.
+    for (let i = suffix.length - 1; i >= 0; i--) {
+      const version = latest.version - i;
+      if (ids[version] !== undefined && ids[version] !== suffix[i]) invalid();
+      ids[version] = suffix[i];
+    }
+    this.#deliveryAncestry.delete(key);
+    this.#deliveryAncestry.set(key, ids);
+    for (const oldest of this.#deliveryAncestry.keys()) {
+      if (this.#deliveryAncestry.size <= this.#maxBases) break;
+      this.#deliveryAncestry.delete(oldest);
+    }
+    const resolve = async (version: number) => {
+      if (version > latest.version) return;
+      if (version === latest.version) return latest;
+      const record = await this.#authority.headAt(tenant, repo, view, version);
+      if (record === null || record.id !== ids[version]) invalid();
+      return record;
+    };
+    return { resolve, latest };
+  }
+
+  // Replay into a private fold. A live overlay can advance during an await,
+  // and a checkpoint may have been taken before the most recent base update.
+  async #deliveryTree(at: Served, state: State, point?: CheckpointRecord) {
+    const { meta } = state;
+    const { resolve } = await this.#deliveryHistory(at, meta.base.view);
+    const load = async (ref: WorkspaceBase) => {
+      const head = await resolve(ref.version);
+      if (
+        head === undefined ||
+        head.view !== ref.view ||
+        head.id !== ref.head ||
+        head.revision !== ref.revision
+      )
+        invalid();
+      return this.#base(head);
+    };
+    const seq = point?.journal.seq ?? state.seq;
+    const end = point === undefined ? state.head : point.journal.entry;
+    if (!integer(seq)) invalid();
+    const cache = point === undefined ? this.#liveFolds : this.#checkpointFolds;
+    const cached = cache.get(state);
+    let fold: State;
+    if (cached === undefined || cached.seq > seq) {
+      fold = newState(meta);
+    } else {
+      // Live reads recheck the selected tip at release. Check a retained
+      // tip or the parent of a new suffix here before reusing its prefix.
+      if (
+        cached.seq > 0 &&
+        (point !== undefined || cached.seq < seq) &&
+        (await this.#journalRecord(state, cached.seq)).id !== cached.head
+      )
+        invalid();
+      fold = cached.seq === seq ? cached : extendDeliveryFold(cached);
+    }
+    let base = await load(fold.base);
+    for (let i = fold.seq + 1; i <= seq; i++) {
+      const entry = await this.#journalRecord(state, i);
+      for (const change of entry.changes)
+        if (this.#current(fold, base, change.path) !== change.before) invalid();
+      const update = entry.baseUpdate;
+      if (update !== undefined) {
+        const incoming = await load(update.to);
+        for (const file of entry.integration?.files ?? [])
+          if (
+            file.base !== (base.ids.get(file.path) ?? null) ||
+            file.theirs !== (incoming.ids.get(file.path) ?? null)
+          )
+            invalid();
+        for (const file of entry.unchanged ?? [])
+          if ((incoming.ids.get(file.path) ?? null) !== file.contentId)
+            invalid();
+        if (update.state === 'advanced') base = incoming;
+      }
+      this.#apply(fold, entry);
+      if (update !== undefined)
+        for (const [path, file] of fold.overlay)
+          if (file.base !== (base.ids.get(path) ?? null)) invalid();
+    }
+    if (fold.head !== end) invalid();
+    if (point !== undefined) {
+      const { head, revision, version, view } = fold.base;
+      const paths = this.#changedPaths(fold);
+      if (
+        head !== point.base.head ||
+        revision !== point.base.revision ||
+        version !== point.base.version ||
+        view !== point.base.view ||
+        paths.length !== point.changes.length ||
+        point.changes.some((change, i) => {
+          const file = fold.overlay.get(change.path);
+          return (
+            paths[i] !== change.path ||
+            file?.base !== change.before ||
+            file.now !== change.after
+          );
+        }) ||
+        revisionId(contentOf(base, point.changes)) !== point.revision
+      )
+        invalid();
+    }
+    if (fold !== cached) {
+      // Only writers consult the retry index. Keep no per-write history.
+      fold.retries.clear();
+      cache.set(state, fold);
+    }
+    return { fold, base };
+  }
+
+  async #deliveryAccess(
+    at: Served,
+    read: Authorization,
+    id: string,
+    exact: boolean
+  ) {
+    const state = await this.#open(at, id);
+    await this.#syncMembers(state);
+    const access = this.#access(read, state);
+    if (exact)
+      for (const path of read.paths) this.#within(access, path, 'read');
+    return { state, access, members: state.membersVersion };
+  }
+
+  // Re-read mutable inputs after buffering. Revocations acknowledged by
+  // another node before the final recheck must stop even an all-hit read.
+  async #release(at: Served, read: Authorization, pin: DeliveryPin) {
+    const { tenant, repo } = at;
+    if (pin[0] === 'workspace' || pin[0] === 'checkpoint') {
+      const { state, members } = await this.#deliveryAccess(
+        at,
+        read,
+        pin[1],
+        false
+      );
+      if (pin[4] !== members) throw stale();
+      if (pin[0] === 'workspace') {
+        await this.#syncJournal(state);
+        if (state.seq !== pin[2] || state.head !== pin[3]) throw stale();
+        await this.#verifyTail(state, 'delivery');
+        await this.#syncJournal(state);
+        if (state.seq !== pin[2] || state.head !== pin[3]) throw stale();
+      } else if (
+        (await this.#readCheckpoint(state.meta, pin[2]))?.id !== pin[3]
+      )
+        throw stale();
+      await this.#syncMembers(state);
+      if (state.membersVersion !== members) throw stale();
+    } else if (
+      pin[0] === 'latest' &&
+      (await this.#authority.head(tenant, repo, pin[1]))?.version !== pin[2]
+    )
+      throw stale();
+    if ((await this.#served(tenant, repo)) !== at.generation) throw stale();
+    await this.#authority.recheck(read);
+    if (this.#authority.policy(tenant).version !== read.policyVersion)
+      throw stale();
+  }
+
+  /** A readable listing with no cursor or revision derived from hidden files. */
+  async project(
+    read: Authorization,
+    id: string,
+    input: ProjectionInput
+  ): Promise<Projection> {
+    const {
+      prefix = '',
+      after,
+      limit = CALL_FILES,
+      at: requested,
+      acknowledged,
+    } = parseProjection(input);
+    const at = await this.#enter(read, 'read');
+    const { state, access, members } = await this.#deliveryAccess(
+      at,
+      read,
+      id,
+      false
+    );
+    await this.#syncJournal(state);
+    if (acknowledged !== undefined)
+      await this.#acknowledged(state, acknowledged);
+    const { fold, base } = await this.#deliveryTree(at, state);
+    const snapshot = this.#snapshot(
+      fold,
+      base,
+      read,
+      access,
+      requested === 'current'
+        ? { seq: fold.seq, entry: fold.head, membersVersion: members }
+        : requested,
+      members
+    );
+    if (
+      after !== undefined &&
+      (!after.startsWith(prefix) ||
+        !access.allows(after) ||
+        this.#current(fold, base, after) === null)
+    )
+      malformed();
+    const entries: [string, string][] = [];
+    let next: string | null = null;
+    for (const file of this.#walk(fold, base, { prefix, after })) {
+      if (!access.allows(file.path)) continue;
+      if (entries.length === limit) {
+        next = entries[entries.length - 1][0];
+        break;
+      }
+      entries.push([file.path, file.contentId]);
+    }
+    await this.#release(at, read, [
+      'workspace',
+      id,
+      fold.seq,
+      fold.head,
+      members,
+    ]);
+    return { projection: 'delivery-v1', at: snapshot, entries, next };
+  }
+
+  async #selection(
+    at: Served,
+    read: Authorization,
+    target: DeliveryTarget
+  ): Promise<{ pin: DeliveryPin; files: ReadonlyMap<string, string> }> {
+    if (target[0] === 'view' || target[0] === 'latest') {
+      const [kind, view, version] = target;
+      const { resolve, latest } = await this.#deliveryHistory(at, view);
+      if (kind === 'latest' && version !== null && version !== latest.version)
+        throw stale();
+      const head = await resolve(version ?? latest.version);
+      if (head === undefined)
+        throw new WorkspaceError('not_found', 'not found');
+      return {
+        pin: [kind, view, head.version],
+        files: (await this.#base(head)).ids,
+      };
+    }
+    const [kind, id, seq, entry, version] = target;
+    const { state, members } = await this.#deliveryAccess(at, read, id, true);
+    if (version !== undefined && version !== members) throw stale();
+    let point: CheckpointRecord | undefined;
+    let pin: DeliveryPin;
+    if (kind === 'workspace') {
+      await this.#syncJournal(state);
+      if (seq !== state.seq || entry !== state.head) throw stale();
+      pin = [kind, id, seq, entry, members];
+    } else {
+      point = await this.#readCheckpoint(state.meta, seq);
+      if (point === undefined)
+        throw new WorkspaceError('not_found', 'not found');
+      if (entry !== undefined && point.id !== entry) throw stale();
+      pin = ['checkpoint', id, seq, point.id, members];
+    }
+    const { fold, base } = await this.#deliveryTree(at, state, point);
+    if (kind === 'workspace' && (fold.seq !== seq || fold.head !== entry))
+      throw stale();
+    // A manifest needs at most one batch, even on a large base.
+    const files = new Map<string, string>();
+    for (const path of read.paths) {
+      const content = this.#current(fold, base, path);
+      if (content !== null) files.set(path, content);
+    }
+    return { pin, files };
+  }
+
+  /** Serve only paths signed by this reader. A manifest never grants access. */
+  async delivery(
+    read: Authorization,
+    target: DeliveryTarget,
+    nonce: string,
+    objects?: ObjectRequest
+  ): Promise<Uint8Array> {
+    const at = await this.#enter(read, 'read');
+    const { pin, files } = await this.#selection(at, read, target);
+    const rows = await this.#delivery.rows(
+      this.#backend,
+      read,
+      at.generation,
+      files
+    );
+    const manifest: Manifest = [
+      1,
+      this.#authority.did,
+      at.tenant,
+      at.repo,
+      at.generation,
+      read.principal,
+      read.subject,
+      read.policyVersion,
+      pin,
+      selectionRevision(rows),
+      rows,
+    ];
+    const id = manifestId(manifest);
+    if (objects !== undefined && objects.id !== id) throw stale();
+    const result =
+      objects === undefined
+        ? {
+            manifest,
+            id,
+            signature: await this.#authority.signDeliveryReceipt(
+              read,
+              id,
+              nonce
+            ),
+          }
+        : {
+            id,
+            parts: await this.#delivery.parts(
+              this.#backend,
+              this.#custody,
+              read,
+              at.generation,
+              rows,
+              objects
+            ),
+          };
+    const reply = new TextEncoder().encode(JSON.stringify(result));
+    await this.#release(at, read, pin);
+    return reply;
+  }
+
   // Every page and object must come from the same readable tree. A path
   // grant must never expose the revision hash of the hidden files.
   #snapshot(
@@ -1125,20 +1506,28 @@ export class Workspaces {
     base: BaseTree,
     authorization: Authorization,
     access: Access,
-    at: NonNullable<FilesInput['at']>
+    at: NonNullable<FilesInput['at']>,
+    membersVersion = state.membersVersion
   ): Snapshot {
-    const { seq, head: entry, membersVersion } = state;
+    const { seq, head: entry } = state;
     if (
       at.seq !== seq ||
       at.entry !== entry ||
       at.membersVersion !== membersVersion
     )
       throw stale();
-    const key = JSON.stringify([
-      authorization.paths,
-      authorization.except,
-      access.member,
-    ]);
+    // Retain a revision for this visibility on the fold, never the reader's
+    // membership or the decision to grant access. Each page rechecks both.
+    const key = digest(
+      'thaddeus.workspace.visibility.v1',
+      JSON.stringify([
+        authorization.paths,
+        authorization.except,
+        authorization.symbols,
+        access.member,
+        membersVersion,
+      ])
+    );
     if (state.revision?.key !== key || state.revision.entry !== entry) {
       const files = [...this.#walk(state, base, {})].filter((f) =>
         access.allows(f.path)
@@ -6874,6 +7263,18 @@ function contentOf(
     if (contentId !== null) entries.push({ path, contentId });
   }
   return entries.sort((a, b) => byCodeUnit(a.path, b.path));
+}
+
+// #apply mutates tracked paths and batch counters. Extend a private copy
+// so concurrent readers keep the verified tree at their original pin.
+function extendDeliveryFold(prefix: State): State {
+  const fold = newState(prefix.meta);
+  fold.seq = prefix.seq;
+  fold.head = prefix.head;
+  fold.baseUpdate = prefix.baseUpdate;
+  fold.overlay = structuredClone(prefix.overlay);
+  fold.batches = new Map(prefix.batches);
+  return fold;
 }
 
 // A workspace's state before any of its membership or journal is read.

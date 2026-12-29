@@ -4,10 +4,10 @@ import {
   issueAgentCredential,
   writeCredential,
 } from '@thaddeus.run/mcp';
-import { address } from '@thaddeus.run/store';
 import { WorkspaceClient } from '@thaddeus.run/workspace';
 import { expect, test } from 'bun:test';
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -87,10 +87,9 @@ test('THA-13: resume a sparse folder, expand around local edits and checkpoint o
           out: (line) => out.push(line),
           fetchImpl: async (request) => {
             if (intercept !== undefined) return intercept(request, fetch);
-            if (request.url.endsWith('/read')) {
-              if (++reads === 3) throw new Error('disconnected');
-              duringRead?.();
-            }
+            if (request.url.endsWith('/files') && ++reads === 2)
+              throw new Error('disconnected');
+            if (request.url.endsWith('/objects')) duringRead?.();
             return fetch(request);
           },
         }
@@ -99,16 +98,68 @@ test('THA-13: resume a sparse folder, expand around local edits and checkpoint o
     }
     const folder = (step: string, ...args: string[]) =>
       folderAt(id, 'copy', step, ...args);
+    // Both earlier credentials and Hub-issued files use workspace calls.
+    // An unavailable delivery route must never switch a v1 pull to read.
+    const calls: string[] = [];
+    intercept = async (request, next) => {
+      const op = request.url.split('/').at(-1) ?? '';
+      calls.push(op);
+      if (op === 'manifest')
+        return Response.json(
+          { error: 'not_found', message: 'not found' },
+          { status: 404 }
+        );
+      return next(request);
+    };
+    for (const folderProtocol of [undefined, 'workspace-v1'] as const) {
+      writeCredential(join(cwd, 'agent.json'), {
+        ...credential,
+        folderProtocol,
+      });
+      expect(
+        await folderAt(id, 'original', 'pull', 'src/lib.rs')
+      ).toMatchObject({ exit: 0 });
+    }
+    expect(calls).toEqual([
+      'get',
+      'files',
+      'read',
+      'get',
+      'get',
+      'files',
+      'get',
+    ]);
+    calls.length = 0;
+    writeCredential(join(cwd, 'agent.json'), credential);
+    expect(
+      await folderAt(id, 'unsupported', 'pull', 'src/lib.rs')
+    ).toMatchObject({
+      exit: 1,
+      error: { code: 'not_found' },
+    });
+    expect(calls).toEqual(['files', 'manifest']);
+    expect(existsSync(join(cwd, 'unsupported/src/lib.rs'))).toBe(false);
+    intercept = (request, next) => next(request);
+    expect(
+      await folder('pull', 'docs/**', '--revision', '0'.repeat(64))
+    ).toMatchObject({
+      exit: 1,
+      error: { code: 'stale_result' },
+    });
+    expect(existsSync(file(''))).toBe(false);
+    intercept = undefined;
     expect(await folder('pull', 'src/**')).toMatchObject({ exit: 1 });
     expect(existsSync(file('src/lib.rs'))).toBe(false);
+    expect(existsSync(file('.thaddeus/folder.json'))).toBe(false);
     const cached = readdirSync(join(cwd, 'copy/.thaddeus')).filter((name) =>
-      /^[0-9a-f]{64}$/.test(name)
+      name.endsWith('.object')
     );
-    expect(cached).toHaveLength(2);
+    expect(cached).toHaveLength(3);
     writeFileSync(join(cwd, 'copy/.thaddeus', cached[0]), 'damaged');
     expect(await folder('pull', 'src/**')).toMatchObject({
       exit: 0,
-      downloaded: 2,
+      downloaded: 1,
+      hits: 2,
       files: 3,
     });
     expect(readFileSync(file('src/lib.rs'), 'utf8')).toBe('pub fn run() {}\n');
@@ -203,10 +254,17 @@ test('THA-13: resume a sparse folder, expand around local edits and checkpoint o
       { kind: 'write', path: 'src/lib.rs', bytes: enc('lib B\n') },
       { kind: 'write', path: 'src/main.rs', bytes: mainB },
     ]);
+    function damage(bytes: Uint8Array) {
+      const dir = rec('.thaddeus');
+      const name = readdirSync(dir).find(
+        (n) => n.endsWith('.object') && readFileSync(join(dir, n)).equals(bytes)
+      );
+      if (!name) throw new Error('object not staged');
+      writeFileSync(join(dir, name), 'damaged');
+    }
     let gets = 0;
     intercept = async (req, next) => {
-      if (req.url.endsWith('/get') && ++gets === 2)
-        writeFileSync(rec(`.thaddeus/${address(mainB)}`), 'damaged');
+      if (req.url.endsWith('/files') && ++gets === 2) damage(mainB);
       return next(req);
     };
     expect(await run2('pull')).toMatchObject({
@@ -233,8 +291,7 @@ test('THA-13: resume a sparse folder, expand around local edits and checkpoint o
     ]);
     gets = 0;
     intercept = async (req, next) => {
-      if (req.url.endsWith('/get') && ++gets === 2)
-        writeFileSync(rec(`.thaddeus/${address(mainC)}`), 'damaged');
+      if (req.url.endsWith('/files') && ++gets === 2) damage(mainC);
       return next(req);
     };
     expect(await run2('pull')).toMatchObject({
@@ -290,6 +347,74 @@ test('THA-13: resume a sparse folder, expand around local edits and checkpoint o
       exit: 1,
       error: { code: 'unsafe_path' },
     });
+    // Prime b, then interrupt the larger selection one byte into z.
+    const { id: large } = await client.create();
+    await client.write(large, [
+      { kind: 'write', path: 'a', bytes: new Uint8Array(8 * 1024 * 1024 - 1) },
+    ]);
+    await client.write(large, [
+      { kind: 'write', path: 'b', bytes: enc('bb') },
+      { kind: 'write', path: 'z', bytes: enc('abc') },
+    ]);
+    reads = 0;
+    expect(await folderAt(large, 'resume', 'pull', 'b')).toMatchObject({
+      exit: 1,
+    });
+    const offsets: number[] = [];
+    intercept = async (req, next) => {
+      if (!req.url.endsWith('/objects')) return next(req);
+      const { want } = (await req.clone().json()) as { want: number[][] };
+      offsets.push(want[0][1]);
+      const response = await next(req);
+      if (want[0][1] === 0) return response;
+      await response.body?.cancel();
+      throw new Error('lost suffix');
+    };
+    expect(
+      await folderAt(large, 'resume', 'pull', 'a', 'b', 'z')
+    ).toMatchObject({
+      exit: 1,
+      error: { code: 'unavailable' },
+    });
+    expect(offsets).toEqual([0, 1, 1, 1]);
+    expect(existsSync(join(cwd, 'resume/z'))).toBe(false);
+    const meta = join(cwd, 'resume/.thaddeus');
+    const partial = readdirSync(meta).find((n) => n.endsWith('.part'));
+    if (partial === undefined) throw new Error('no durable partial file');
+    expect(
+      await folderAt(
+        large,
+        'resume',
+        'pull',
+        'docs/**',
+        '--revision',
+        '0'.repeat(64)
+      )
+    ).toMatchObject({
+      exit: 1,
+      error: { code: 'stale_result' },
+    });
+    expect(readFileSync(join(meta, partial), 'utf8')).toBe('a');
+    writeFileSync(join(meta, partial), 'a extra');
+    intercept = undefined;
+    const damaged = join(cwd, 'damaged/.thaddeus');
+    cpSync(meta, damaged, { recursive: true });
+    expect(await folderAt(large, 'resume', 'pull')).toMatchObject({
+      exit: 0,
+      bytes: 2,
+      hits: 2,
+    });
+    expect(readFileSync(join(cwd, 'resume/z'), 'utf8')).toBe('abc');
+    // Fetching a and b again requires staging a second partial. The
+    // already flushed byte of z must still count toward the result.
+    for (const name of readdirSync(damaged))
+      if (name.endsWith('.object')) writeFileSync(join(damaged, name), 'bad');
+    expect(await folderAt(large, 'damaged', 'pull')).toMatchObject({
+      exit: 0,
+      bytes: 8 * 1024 * 1024 + 3,
+      hits: 0,
+    });
+    expect(readFileSync(join(cwd, 'damaged/z'), 'utf8')).toBe('abc');
   } finally {
     server.kill();
     await server.exited;
