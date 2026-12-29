@@ -28,6 +28,7 @@ import { Route as ApiOrgsIndexRouteImport } from './routes/api/orgs/index'
 import { Route as ApiSessionsIndexRouteImport } from './routes/api/sessions/index'
 import { Route as AppOrgRepoSettingsRouteImport } from './routes/_app/$org/$repo/settings'
 import { Route as AppOrgRepoWorkspacesRouteImport } from './routes/_app/$org/$repo/workspaces'
+import { Route as AppOrgSettingsAgentsRouteImport } from './routes/_app/$org/settings/agents'
 import { Route as AppOrgSettingsGeneralRouteImport } from './routes/_app/$org/settings/general'
 import { Route as AppOrgSettingsMembersRouteImport } from './routes/_app/$org/settings/members'
 import { Route as AppOrgSettingsUsageRouteImport } from './routes/_app/$org/settings/usage'
@@ -37,6 +38,7 @@ import { Route as ApiHubLinkApproveRouteImport } from './routes/api/hub/link/app
 import { Route as ApiHubLinkCompleteRouteImport } from './routes/api/hub/link/complete'
 import { Route as ApiHubLinkStartRouteImport } from './routes/api/hub/link/start'
 import { Route as ApiKeysDidRemoveRouteImport } from './routes/api/keys/$did.remove'
+import { Route as ApiOrgsOrgAgentsRouteImport } from './routes/api/orgs/$org/agents'
 import { Route as ApiOrgsOrgMembersRouteImport } from './routes/api/orgs/$org/members'
 import { Route as ApiOrgsOrgRenameRouteImport } from './routes/api/orgs/$org/rename'
 import { Route as ApiSearchOrgRepoRouteImport } from './routes/api/search/$org/$repo'
@@ -153,6 +155,11 @@ const AppOrgRepoWorkspacesRoute = AppOrgRepoWorkspacesRouteImport.update({
   path: '/$org/$repo/workspaces',
   getParentRoute: () => AppRoute,
 } as any)
+const AppOrgSettingsAgentsRoute = AppOrgSettingsAgentsRouteImport.update({
+  id: '/$org/settings/agents',
+  path: '/$org/settings/agents',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppOrgSettingsGeneralRoute = AppOrgSettingsGeneralRouteImport.update({
   id: '/$org/settings/general',
   path: '/$org/settings/general',
@@ -196,6 +203,11 @@ const ApiHubLinkStartRoute = ApiHubLinkStartRouteImport.update({
 const ApiKeysDidRemoveRoute = ApiKeysDidRemoveRouteImport.update({
   id: '/api/keys/$did/remove',
   path: '/api/keys/$did/remove',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiOrgsOrgAgentsRoute = ApiOrgsOrgAgentsRouteImport.update({
+  id: '/api/orgs/$org/agents',
+  path: '/api/orgs/$org/agents',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiOrgsOrgMembersRoute = ApiOrgsOrgMembersRouteImport.update({
@@ -333,6 +345,7 @@ export interface FileRoutesByFullPath {
   '/api/sessions/': typeof ApiSessionsIndexRoute
   '/$org/$repo/settings': typeof AppOrgRepoSettingsRoute
   '/$org/$repo/workspaces': typeof AppOrgRepoWorkspacesRoute
+  '/$org/settings/agents': typeof AppOrgSettingsAgentsRoute
   '/$org/settings/general': typeof AppOrgSettingsGeneralRoute
   '/$org/settings/members': typeof AppOrgSettingsMembersRoute
   '/$org/settings/usage': typeof AppOrgSettingsUsageRoute
@@ -341,6 +354,7 @@ export interface FileRoutesByFullPath {
   '/api/hub/link/complete': typeof ApiHubLinkCompleteRoute
   '/api/hub/link/start': typeof ApiHubLinkStartRoute
   '/api/keys/$did/remove': typeof ApiKeysDidRemoveRoute
+  '/api/orgs/$org/agents': typeof ApiOrgsOrgAgentsRoute
   '/api/orgs/$org/members': typeof ApiOrgsOrgMembersRouteWithChildren
   '/api/orgs/$org/rename': typeof ApiOrgsOrgRenameRoute
   '/api/search/$org/$repo': typeof ApiSearchOrgRepoRoute
@@ -383,6 +397,7 @@ export interface FileRoutesByTo {
   '/api/sessions': typeof ApiSessionsIndexRoute
   '/$org/$repo/settings': typeof AppOrgRepoSettingsRoute
   '/$org/$repo/workspaces': typeof AppOrgRepoWorkspacesRoute
+  '/$org/settings/agents': typeof AppOrgSettingsAgentsRoute
   '/$org/settings/general': typeof AppOrgSettingsGeneralRoute
   '/$org/settings/members': typeof AppOrgSettingsMembersRoute
   '/$org/settings/usage': typeof AppOrgSettingsUsageRoute
@@ -391,6 +406,7 @@ export interface FileRoutesByTo {
   '/api/hub/link/complete': typeof ApiHubLinkCompleteRoute
   '/api/hub/link/start': typeof ApiHubLinkStartRoute
   '/api/keys/$did/remove': typeof ApiKeysDidRemoveRoute
+  '/api/orgs/$org/agents': typeof ApiOrgsOrgAgentsRoute
   '/api/orgs/$org/members': typeof ApiOrgsOrgMembersRouteWithChildren
   '/api/orgs/$org/rename': typeof ApiOrgsOrgRenameRoute
   '/api/search/$org/$repo': typeof ApiSearchOrgRepoRoute
@@ -436,6 +452,7 @@ export interface FileRoutesById {
   '/api/sessions/': typeof ApiSessionsIndexRoute
   '/_app/$org/$repo/settings': typeof AppOrgRepoSettingsRoute
   '/_app/$org/$repo/workspaces': typeof AppOrgRepoWorkspacesRoute
+  '/_app/$org/settings/agents': typeof AppOrgSettingsAgentsRoute
   '/_app/$org/settings/general': typeof AppOrgSettingsGeneralRoute
   '/_app/$org/settings/members': typeof AppOrgSettingsMembersRoute
   '/_app/$org/settings/usage': typeof AppOrgSettingsUsageRoute
@@ -444,6 +461,7 @@ export interface FileRoutesById {
   '/api/hub/link/complete': typeof ApiHubLinkCompleteRoute
   '/api/hub/link/start': typeof ApiHubLinkStartRoute
   '/api/keys/$did/remove': typeof ApiKeysDidRemoveRoute
+  '/api/orgs/$org/agents': typeof ApiOrgsOrgAgentsRoute
   '/api/orgs/$org/members': typeof ApiOrgsOrgMembersRouteWithChildren
   '/api/orgs/$org/rename': typeof ApiOrgsOrgRenameRoute
   '/api/search/$org/$repo': typeof ApiSearchOrgRepoRoute
@@ -488,6 +506,7 @@ export interface FileRouteTypes {
     | '/api/sessions/'
     | '/$org/$repo/settings'
     | '/$org/$repo/workspaces'
+    | '/$org/settings/agents'
     | '/$org/settings/general'
     | '/$org/settings/members'
     | '/$org/settings/usage'
@@ -496,6 +515,7 @@ export interface FileRouteTypes {
     | '/api/hub/link/complete'
     | '/api/hub/link/start'
     | '/api/keys/$did/remove'
+    | '/api/orgs/$org/agents'
     | '/api/orgs/$org/members'
     | '/api/orgs/$org/rename'
     | '/api/search/$org/$repo'
@@ -538,6 +558,7 @@ export interface FileRouteTypes {
     | '/api/sessions'
     | '/$org/$repo/settings'
     | '/$org/$repo/workspaces'
+    | '/$org/settings/agents'
     | '/$org/settings/general'
     | '/$org/settings/members'
     | '/$org/settings/usage'
@@ -546,6 +567,7 @@ export interface FileRouteTypes {
     | '/api/hub/link/complete'
     | '/api/hub/link/start'
     | '/api/keys/$did/remove'
+    | '/api/orgs/$org/agents'
     | '/api/orgs/$org/members'
     | '/api/orgs/$org/rename'
     | '/api/search/$org/$repo'
@@ -590,6 +612,7 @@ export interface FileRouteTypes {
     | '/api/sessions/'
     | '/_app/$org/$repo/settings'
     | '/_app/$org/$repo/workspaces'
+    | '/_app/$org/settings/agents'
     | '/_app/$org/settings/general'
     | '/_app/$org/settings/members'
     | '/_app/$org/settings/usage'
@@ -598,6 +621,7 @@ export interface FileRouteTypes {
     | '/api/hub/link/complete'
     | '/api/hub/link/start'
     | '/api/keys/$did/remove'
+    | '/api/orgs/$org/agents'
     | '/api/orgs/$org/members'
     | '/api/orgs/$org/rename'
     | '/api/search/$org/$repo'
@@ -638,6 +662,7 @@ export interface RootRouteChildren {
   ApiHubLinkCompleteRoute: typeof ApiHubLinkCompleteRoute
   ApiHubLinkStartRoute: typeof ApiHubLinkStartRoute
   ApiKeysDidRemoveRoute: typeof ApiKeysDidRemoveRoute
+  ApiOrgsOrgAgentsRoute: typeof ApiOrgsOrgAgentsRoute
   ApiOrgsOrgMembersRoute: typeof ApiOrgsOrgMembersRouteWithChildren
   ApiOrgsOrgRenameRoute: typeof ApiOrgsOrgRenameRoute
   ApiSearchOrgRepoRoute: typeof ApiSearchOrgRepoRoute
@@ -792,6 +817,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppOrgRepoWorkspacesRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/$org/settings/agents': {
+      id: '/_app/$org/settings/agents'
+      path: '/$org/settings/agents'
+      fullPath: '/$org/settings/agents'
+      preLoaderRoute: typeof AppOrgSettingsAgentsRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/$org/settings/general': {
       id: '/_app/$org/settings/general'
       path: '/$org/settings/general'
@@ -853,6 +885,13 @@ declare module '@tanstack/react-router' {
       path: '/api/keys/$did/remove'
       fullPath: '/api/keys/$did/remove'
       preLoaderRoute: typeof ApiKeysDidRemoveRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/orgs/$org/agents': {
+      id: '/api/orgs/$org/agents'
+      path: '/api/orgs/$org/agents'
+      fullPath: '/api/orgs/$org/agents'
+      preLoaderRoute: typeof ApiOrgsOrgAgentsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/orgs/$org/members': {
@@ -1022,6 +1061,7 @@ interface AppRouteChildren {
   AppSettingsUsageRoute: typeof AppSettingsUsageRoute
   AppOrgRepoSettingsRoute: typeof AppOrgRepoSettingsRoute
   AppOrgRepoWorkspacesRoute: typeof AppOrgRepoWorkspacesRoute
+  AppOrgSettingsAgentsRoute: typeof AppOrgSettingsAgentsRoute
   AppOrgSettingsGeneralRoute: typeof AppOrgSettingsGeneralRoute
   AppOrgSettingsMembersRoute: typeof AppOrgSettingsMembersRoute
   AppOrgSettingsUsageRoute: typeof AppOrgSettingsUsageRoute
@@ -1037,6 +1077,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppSettingsUsageRoute: AppSettingsUsageRoute,
   AppOrgRepoSettingsRoute: AppOrgRepoSettingsRoute,
   AppOrgRepoWorkspacesRoute: AppOrgRepoWorkspacesRoute,
+  AppOrgSettingsAgentsRoute: AppOrgSettingsAgentsRoute,
   AppOrgSettingsGeneralRoute: AppOrgSettingsGeneralRoute,
   AppOrgSettingsMembersRoute: AppOrgSettingsMembersRoute,
   AppOrgSettingsUsageRoute: AppOrgSettingsUsageRoute,
@@ -1090,6 +1131,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiHubLinkCompleteRoute: ApiHubLinkCompleteRoute,
   ApiHubLinkStartRoute: ApiHubLinkStartRoute,
   ApiKeysDidRemoveRoute: ApiKeysDidRemoveRoute,
+  ApiOrgsOrgAgentsRoute: ApiOrgsOrgAgentsRoute,
   ApiOrgsOrgMembersRoute: ApiOrgsOrgMembersRouteWithChildren,
   ApiOrgsOrgRenameRoute: ApiOrgsOrgRenameRoute,
   ApiSearchOrgRepoRoute: ApiSearchOrgRepoRoute,

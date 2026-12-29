@@ -44,6 +44,10 @@ export interface RunState {
 }
 
 export interface RunRecord {
+  // Older runs predate key revocation in Hub. No credential is stored.
+  readonly owner?: Pick<Authorization, 'principal' | 'subject'>;
+  // The workspace owner may dispatch with a different issuer's credential.
+  readonly dispatchedBy?: string;
   readonly state: RunState;
   readonly definition: SealedContent;
   readonly leaseUntil: number | null;

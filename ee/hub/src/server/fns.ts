@@ -1,6 +1,7 @@
 import { type AnyRedirect, notFound, redirect } from '@tanstack/react-router';
 import { createServerFn } from '@tanstack/react-start';
 
+import { listAgents } from './agents';
 import { HubError, OrgMoved } from './errors';
 import { listLinkedKeys, pendingLink } from './link';
 import { listMembers, myOrganizations, orgSettings } from './orgs';
@@ -59,6 +60,20 @@ export const getNavigation = createServerFn({ method: 'GET' }).handler(
     };
   }
 );
+
+export const getAgents = createServerFn({ method: 'GET' })
+  .validator((data: { org: string; before?: number }) => data)
+  .handler(async ({ data }) =>
+    asPage(
+      (signedIn) => listAgents(signedIn.user.id, data.org, data.before),
+      (handle) =>
+        redirect({
+          to: '/$org/settings/agents',
+          params: { org: handle },
+          ...MOVED,
+        })
+    )
+  );
 
 /** An organization's members, for its admins; anyone else gets a 404. */
 export const getMembers = createServerFn({ method: 'GET' })

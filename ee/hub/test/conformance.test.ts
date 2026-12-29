@@ -579,6 +579,10 @@ describe('THA-91 trusted-host boundary', () => {
           status: 401,
         },
       ],
+      'orgs/$org/agents.ts': [
+        { method: 'GET', path: () => `/api/orgs/${acme}/agents`, status: 401 },
+        { method: 'POST', path: () => `/api/orgs/${acme}/agents`, status: 401 },
+      ],
       'orgs/$org/members.ts': [
         { method: 'GET', path: () => `/api/orgs/${acme}/members`, status: 401 },
         {

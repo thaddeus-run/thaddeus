@@ -16,6 +16,7 @@ import {
   linkedKeys,
   members,
   organizations,
+  publicReaders,
   repositories,
   retiredHandles,
   session as sessions,
@@ -750,10 +751,20 @@ export async function keysOf(userId: string): Promise<string[]> {
 }
 
 // A repository the hub serves: cut over and not withdrawn.
-const served = and(
+export const served = and(
   isNotNull(repositories.cutoverAt),
   isNull(repositories.withdrawnAt)
 );
+
+// The public reader is a worker too, but only repository visibility may
+// grant or remove it. Its DID stays reserved even with no public repos.
+export async function publicReaderDid(orgId: string) {
+  const [reader] = await db()
+    .select({ did: publicReaders.did })
+    .from(publicReaders)
+    .where(eq(publicReaders.orgId, orgId));
+  return reader?.did;
+}
 
 /**
  * The policy Postgres calls for: an organization's members with their keys
@@ -875,7 +886,30 @@ export async function syncPolicy(
     for (let round = 0; round < 20 && conflicts < 5; round++) {
       const current = unwrap(await tenant.policy());
       if (current === null) throw new Error(`${orgId} has no tenant`);
-      const body = await memberPolicy(orgId);
+      const people = await memberPolicy(orgId);
+      // Hub derives people and the public reader from Postgres. Keep the
+      // signed agent and worker entries from this exact policy version.
+      const reader = await publicReaderDid(orgId);
+      const agents = current.members.filter(
+        (m) => m.kind !== 'human' && m.subject !== reader
+      );
+      // A linked machine can already be a worker. End its old credentials
+      // before it changes kind, so they cannot inherit the person's access.
+      const humans = new Set(people.members.map((m) => m.subject));
+      const members = [...people.members];
+      for (const agent of agents) {
+        if (!humans.has(agent.subject)) members.push(agent);
+        else {
+          const request = {
+            service,
+            tenant: orgId,
+            actor: actor.did,
+            target: { did: agent.subject },
+          };
+          unwrap(await tenant.revoke(request, proveRevoke(actor, request)));
+        }
+      }
+      const body = { ...people, members };
       if (samePolicy(current, body)) return current;
       const change = {
         service,

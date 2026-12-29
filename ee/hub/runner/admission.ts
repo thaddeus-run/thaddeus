@@ -28,7 +28,8 @@ export async function enqueue(
   tenant: string,
   key: string,
   record: RunRecord,
-  expected: ExpectedValue
+  expected: ExpectedValue,
+  check: () => void
 ) {
   // An accepted submission is an idempotency lookup even while all the
   // writers are busy. The caller still verifies the sealed inputs match.
@@ -59,10 +60,7 @@ export async function enqueue(
     // never an uncounted job. Reclaim empty and terminal entries only when
     // full, without scanning finished history or idle workspaces.
     const index = 'runner/' + tenant + '/outstanding';
-    const bytes = await backend.get(index);
-    const keys = bytes === undefined ? [] : decodeRecord(bytes);
-    if (!Array.isArray(keys) || !keys.every((k) => typeof k === 'string'))
-      throw new Error('Invalid runner index');
+    const keys = await outstanding(backend, tenant);
     if (!keys.includes(key)) {
       if (keys.length >= OUTSTANDING) {
         for (const [i, other] of keys.entries()) {
@@ -81,6 +79,7 @@ export async function enqueue(
       if (keys.length >= OUTSTANDING) throw full();
       await backend.put(index, encodeRecord([...keys, key]));
     }
+    check();
     return await backend.putIf(
       key,
       encodeRecord({ ...record, queuedAt: Date.now() }),
@@ -89,5 +88,51 @@ export async function enqueue(
   } finally {
     resolve();
     if (--writer.count === 0) writers.delete(tenant);
+  }
+}
+
+// This is the same bounded index admission uses, never a scan of all runs.
+async function outstanding(
+  backend: Backend,
+  tenant: string
+): Promise<string[]> {
+  const bytes = await backend.get('runner/' + tenant + '/outstanding');
+  const keys = bytes === undefined ? [] : decodeRecord(bytes);
+  if (!Array.isArray(keys) || !keys.every((k) => typeof k === 'string'))
+    throw new Error('Invalid runner index');
+  return keys;
+}
+
+// Revocation competes with the lease and completion on the same row. The
+// runner loses its next heartbeat and cannot publish a result for this job.
+export async function cancelForKey(
+  backend: Backend & ConditionalBackend,
+  tenant: string,
+  did: string
+) {
+  for (const key of await outstanding(backend, tenant)) {
+    for (;;) {
+      const current = await backend.getVersioned(key);
+      if (current === undefined) break;
+      const record = readRun(current.bytes, key.slice(-64));
+      const { state, owner } = record;
+      if (
+        (owner?.subject !== did &&
+          owner?.principal !== did &&
+          record.dispatchedBy !== did) ||
+        !['queued', 'starting', 'running', 'lost'].includes(state.status)
+      )
+        break;
+      const result = await backend.putIf(
+        key,
+        encodeRecord({
+          ...record,
+          state: { ...state, status: 'cancelled' },
+          leaseUntil: null,
+        }),
+        { version: current.version }
+      );
+      if (result.status === 'written') break;
+    }
   }
 }
