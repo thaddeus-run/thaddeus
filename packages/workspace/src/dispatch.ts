@@ -68,7 +68,7 @@ export interface WorkspaceCall {
   // scope and paths, and would pass for another workspace or other content
   // at the same paths, so a call that carries none is refused.
   readonly digest: string;
-  // For a patch or base update with a read proof, the digest of the
+  // For a call with a read proof, the digest of the
   // same request with an empty body.
   readonly readDigest?: string;
 }
@@ -247,10 +247,16 @@ export async function callWorkspace(
     }
     case 'conflicts':
       return workspaces.conflicts(authorization, id, input as ConflictsInput);
+    case 'propose':
     case 'update-base': {
-      const request = input as UpdateBaseInput;
+      const request = input as UpdateBaseInput | ProposeInput;
       let reader: Authorization | undefined;
-      if (request.read !== undefined) {
+      // Older transports have no second digest for proposals. Without one
+      // a proposal can still be reviewed, but never auto-clear.
+      if (
+        request.read !== undefined &&
+        (op !== 'propose' || bound(call.readDigest))
+      ) {
         if (!bound(call.readDigest))
           throw new WorkspaceError('malformed', 'missing read digest');
         try {
@@ -260,8 +266,7 @@ export async function callWorkspace(
             request.read.proof
           );
         } catch (error) {
-          // An edit-only owner can still advance a clean base. Never
-          // open plaintext or attempt a text merge without read access.
+          // Edit-only callers can still propose or advance a clean base.
           if (
             !(error instanceof AuthorityError) ||
             (error.code !== 'scope_denied' && error.code !== 'policy_denied')
@@ -269,7 +274,9 @@ export async function callWorkspace(
             throw error;
         }
       }
-      return workspaces.updateBase(authorization, id, request, options, reader);
+      return 'checkpoint' in request
+        ? workspaces.propose(authorization, id, request, options, reader)
+        : workspaces.updateBase(authorization, id, request, options, reader);
     }
     case 'checkpoint':
       return workspaces.checkpoint(
@@ -291,13 +298,6 @@ export async function callWorkspace(
         authorization,
         id,
         input as RecordCheckInput,
-        options
-      );
-    case 'propose':
-      return workspaces.propose(
-        authorization,
-        id,
-        input as ProposeInput,
         options
       );
     case 'approve':

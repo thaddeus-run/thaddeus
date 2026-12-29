@@ -69,6 +69,7 @@ export type {
 } from './head';
 export {
   canonicalPolicyBody,
+  landingRule,
   MAX_LANDING_RULES,
   MAX_REQUIRED_APPROVALS,
   MAX_REQUIRED_CHECKS,
@@ -79,6 +80,10 @@ export type {
   PolicyBody,
   PolicyChange,
   PolicyMember,
+  ReviewAssessment,
+  ReviewContext,
+  ReviewFinding,
+  ReviewRequirement,
   TenantPolicy,
 } from './policy';
 export {

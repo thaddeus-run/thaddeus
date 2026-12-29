@@ -312,6 +312,7 @@ export class WorkspaceClient {
     let payload = full;
     if (
       op === 'patch' ||
+      op === 'propose' ||
       op === 'update-base' ||
       op === 'coordinate' ||
       op === 'bisect' ||

@@ -4,8 +4,11 @@ import {
   type Authorization,
   type EvidenceRecord,
   type KeyCustody,
+  landingRule,
   patternCovers,
   reaches,
+  type ReviewAssessment,
+  type ReviewContext,
   type SealedContent,
   type ServiceHeadRecord,
   type ServiceHeadRecordV2,
@@ -13,6 +16,7 @@ import {
 import {
   type Analyzer,
   DEFAULT_LIMITS,
+  type Loader,
   ModelLimitError,
   type ModelLimits,
   RULES_PATH,
@@ -236,6 +240,7 @@ import {
   workspacePrefix,
 } from './records';
 import {
+  assessReview,
   comparison,
   type DiffBinding,
   intents,
@@ -394,6 +399,25 @@ class ReadFailure extends Error {
   }
 }
 
+// A model loads files concurrently. Serialize reads so neither side of a
+// comparison can spend plaintext bytes already opened by another file.
+function budgetedLoader(load: Loader): Loader {
+  let remaining = CALL_BYTES;
+  let pending = Promise.resolve();
+  return (path, id, max) => {
+    const current = pending.then(async () => {
+      const bytes = await load(path, id, Math.min(remaining, max));
+      remaining -= bytes?.length ?? 0;
+      return bytes;
+    });
+    pending = current.then(
+      () => undefined,
+      () => undefined
+    );
+    return current;
+  };
+}
+
 /** What a call that stores something takes besides its input. */
 export interface StoringOptions {
   /**
@@ -447,6 +471,7 @@ const damagedKey = (tenant: string, repo: string, id: string): string =>
 // there and what the workspace holds now. A path whose two sides are equal
 // again is dropped, so the overlay lists exactly the paths that differ.
 interface Tracked {
+  readonly authors: Set<string>;
   readonly base: string | null;
   now: string | null;
 }
@@ -787,7 +812,7 @@ export class Workspaces {
     authorization: Authorization,
     request: CreateInput,
     options: StoringOptions,
-    resolution?: string
+    resolution?: { id: string; authors: ReviewContext['authors'] }
   ): Promise<WorkspaceStatus> {
     const at = await this.#enter(authorization, 'edit', 'symbols');
     const { tenant, repo } = at;
@@ -798,7 +823,7 @@ export class Workspaces {
       repo,
       at.generation,
       authorization.subject,
-      resolution === undefined ? request.retry : '\0' + resolution
+      resolution === undefined ? request.retry : '\0' + resolution.id
     );
     const retry = {
       id: request.retry,
@@ -820,7 +845,9 @@ export class Workspaces {
       );
     }
     const fresh: WorkspaceMeta = {
-      ...(resolution === undefined ? {} : { resolution }),
+      ...(resolution === undefined
+        ? {}
+        : { resolution: resolution.id, sourceAuthors: resolution.authors }),
       v: 2,
       id,
       tenant,
@@ -4313,10 +4340,9 @@ export class Workspaces {
           read.repo,
           path,
           hash,
-          bounded ? Math.min(max, remaining) : max
+          max
         );
         await checkClaim?.();
-        if (bounded) remaining -= bytes.length;
         return bytes;
       } catch (error) {
         if (
@@ -4328,17 +4354,7 @@ export class Workspaces {
         throw error;
       }
     };
-    // Analyzer loads are normally parallel. Serialize this attempt's reads so
-    // concurrent files cannot each spend the same remaining bytes.
-    let pending = Promise.resolve();
-    const budgetedLoad: typeof load = (...args) => {
-      const current = pending.then(() => load(...args));
-      pending = current.then(
-        () => undefined,
-        () => undefined
-      );
-      return current;
-    };
+    const analyze = bounded ? budgetedLoader(load) : load;
     const analyzer =
       read === undefined || this.#analyzerSource === undefined
         ? null
@@ -4359,13 +4375,13 @@ export class Workspaces {
               analyzer,
               partition: tenant,
               limits: this.#graphLimits,
-              load: bounded ? budgetedLoad : load,
+              load: analyze,
               ...(bounded && read !== undefined && !read.whole
                 ? { readable: (path: string) => read.allows(path) }
                 : {}),
             },
       open: async (path, hash) => {
-        const bytes = await load(path, hash, remaining);
+        const bytes = await analyze(path, hash, remaining);
         if (!bounded) remaining -= bytes?.length ?? 0;
         return bytes;
       },
@@ -4642,15 +4658,28 @@ export class Workspaces {
         }
         // Capture the journal position and changes together, before
         // checking the immutable record against any symbol restriction.
+        const { resolution, sourceAuthors } = state.meta;
+        // Keep the original format on views without semantic review. A
+        // resolution can only carry authors if every source tracked them.
+        const track =
+          landingRule(this.#authority.policy(tenant), repo, state.base.view)
+            ?.semanticReview !== undefined &&
+          (resolution === undefined || sourceAuthors != null);
+        const authors = track ? new Set(sourceAuthors) : null;
         const changes: PathChange[] = this.#changedPaths(state).map((path) => {
           const tracked = state.overlay.get(path);
+          for (const author of tracked?.authors ?? []) authors?.add(author);
           return {
             path,
             before: tracked?.base ?? null,
             after: tracked?.now ?? null,
           };
         });
+        authors?.delete(authorization.principal);
         const body: Omit<CheckpointRecord, 'id'> = {
+          ...(authors === null
+            ? {}
+            : { authors: [...authors].sort(byCodeUnit) }),
           v: 1,
           workspace: id,
           seq: state.checkpoints.length + 1,
@@ -4714,6 +4743,92 @@ export class Workspaces {
     };
   }
 
+  // A proposal needs only edit authority. Without a matching read proof
+  // for both sides and the analysis rules, it must go to a human instead.
+  async #assess(
+    state: State,
+    checkpoint: CheckpointRecord,
+    edit: Authorization,
+    read: Authorization | undefined
+  ): Promise<ReviewAssessment | undefined> {
+    const { tenant, repo } = edit;
+    const policy = this.#authority.policy(tenant);
+    const rule = landingRule(
+      policy,
+      repo,
+      checkpoint.base.view
+    )?.semanticReview;
+    if (rule === undefined) return;
+    const unavailable = (
+      reason: 'analyzer' | 'authorship' | 'read_scope' | 'bounds'
+    ): ReviewAssessment => ({
+      classifier: 1,
+      analyzer: null,
+      classification: 'unavailable',
+      reason,
+      path: null,
+      policyVersion: policy.version,
+    });
+    if (checkpoint.authors === undefined) return unavailable('authorship');
+    if (
+      read === undefined ||
+      read.scope !== 'read' ||
+      read.credential !== edit.credential ||
+      read.tenant !== tenant ||
+      read.repo !== repo ||
+      read.symbols !== undefined
+    )
+      return unavailable('read_scope');
+    const member = state.members.find((m) => m.did === read.subject);
+    if (member !== undefined && !member.scopes.includes('read'))
+      return unavailable('read_scope');
+    const access = this.#access(read, state);
+    if (checkpoint.changes.length > CALL_FILES) return unavailable('bounds');
+    const base = await this.#base(state.meta, checkpoint.base.revision);
+    const rulesId = base.ids.get(RULES_PATH);
+    if (
+      (rulesId !== undefined && !access.allows(RULES_PATH)) ||
+      checkpoint.changes.some((c) => !access.allows(c.path))
+    )
+      return unavailable('read_scope');
+    if (
+      checkpoint.changes.some(
+        (c) => (base.ids.get(c.path) ?? null) !== c.before
+      ) ||
+      revisionId(contentOf(base, checkpoint.changes)) !== checkpoint.revision
+    )
+      throw new WorkspaceError('invalid_record', 'incorrect proposal revision');
+    if (this.#analyzerSource === undefined) return unavailable('analyzer');
+    const analyzer = await this.#loadAnalyzer(this.#analyzerSource).catch(
+      () => null
+    );
+    if (analyzer === null) return unavailable('analyzer');
+    const load = budgetedLoader(async (path, hash, max) => {
+      if (!access.allows(path)) return null;
+      try {
+        return await this.#openFile(read, tenant, repo, path, hash, max);
+      } catch (error) {
+        if (error instanceof WorkspaceError && error.code === 'too_large')
+          return null;
+        throw new ReadFailure(error);
+      }
+    });
+    try {
+      return await assessReview(
+        { analyzer, partition: tenant, limits: this.#graphLimits, load },
+        checkpoint,
+        base.ids,
+        rule,
+        policy.version
+      );
+    } catch (error) {
+      if (error instanceof ReadFailure) throw error.error;
+      return unavailable(
+        error instanceof ModelLimitError ? 'bounds' : 'analyzer'
+      );
+    }
+  }
+
   /**
    * Offers a checkpoint for landing on the view its workspace's base came
    * from, under an `edit` authorization. The proposal fixes the candidate:
@@ -4726,7 +4841,8 @@ export class Workspaces {
     authorization: Authorization,
     id: string,
     input: ProposeInput,
-    options: StoringOptions = {}
+    options: StoringOptions = {},
+    read?: Authorization
   ): Promise<ProposeResult> {
     const request = parsePropose(input);
     const at = await this.#enter(authorization, 'edit', 'symbols');
@@ -4775,7 +4891,14 @@ export class Workspaces {
           checked = true;
           continue;
         }
+        const assessment = await this.#assess(
+          state,
+          checkpoint,
+          authorization,
+          read
+        );
         const candidate = {
+          ...(assessment === undefined ? {} : { assessment }),
           workspace: id,
           checkpoint: { seq: checkpoint.seq, id: checkpoint.id },
           view,
@@ -4937,9 +5060,8 @@ export class Workspaces {
     );
     if (checkpoint === undefined)
       throw new WorkspaceError('invalid_record', 'missing proposed checkpoint');
-    this.#matchProposal(proposal, checkpoint);
     return {
-      proposal,
+      proposal: this.#matchProposal(proposal, checkpoint),
       checkpoint,
       confirm: () => this.#confirmMembership(state, members),
     };
@@ -5086,6 +5208,9 @@ export class Workspaces {
                     id,
                     checkClaim,
                     checkpoints: sources.map((s) => s.checkpoint),
+                    authors: proposals.some((p) => p.authors === null)
+                      ? null
+                      : [...new Set(proposals.flatMap((p) => p.authors ?? []))],
                   }),
                 storing,
                 this.#now
@@ -5115,7 +5240,16 @@ export class Workspaces {
                 'invalid_record',
                 'resolution proposal changed'
               );
-            proposal = found;
+            const checkpoint = await this.#readCheckpoint(
+              state.meta,
+              result.checkpoint
+            );
+            if (checkpoint === undefined)
+              throw new WorkspaceError(
+                'invalid_record',
+                'missing resolution checkpoint'
+              );
+            proposal = this.#matchProposal(found, checkpoint);
           } else if (result.kind !== 'direct')
             return { kind: 'escalated', reason: result.kind };
         }
@@ -5213,6 +5347,7 @@ export class Workspaces {
     id: string;
     checkClaim: CheckClaim;
     checkpoints: readonly CheckpointRecord[];
+    authors: ReviewContext['authors'];
   }): Promise<Resolution> {
     const { at, read, edit, head, id, checkpoints, checkClaim } = input;
     const { tenant, repo } = at;
@@ -5286,7 +5421,7 @@ export class Workspaces {
         base: { view: head.view, version: head.version },
       },
       {},
-      id
+      { id, authors: input.authors }
     );
     await checkClaim();
     const saved = await this.#commit(
@@ -5316,20 +5451,20 @@ export class Workspaces {
         'invalid_record',
         'the workspace changed during resolution'
       );
-    const attempt = proposalId({
+    // The attempt includes the assessment of the composed bytes, never
+    // one borrowed from a source or predicted from paths alone.
+    const { proposal } = await this.propose(
+      edit,
       workspace,
-      checkpoint: { seq: checkpoint.seq, id: checkpoint.id },
-      view: head.view,
-      base: head.id,
-      baseVersion: head.version,
-      revision: checkpoint.revision,
-      paths: checkpoint.changes.map((c) => c.path),
-    });
+      { checkpoint: checkpoint.seq },
+      { storing: checkClaim },
+      read
+    );
     return {
       kind: 'prepared',
       workspace,
       checkpoint: checkpoint.seq,
-      attempt,
+      attempt: proposal.id,
       base: head.id,
       version: head.version + 1,
       revision: checkpoint.revision,
@@ -5377,7 +5512,7 @@ export class Workspaces {
           'invalid_record',
           'missing proposed checkpoint'
         );
-      this.#matchProposal(proposal, checkpoint);
+      const reviewed = this.#matchProposal(proposal, checkpoint);
       const attemptedAt =
         (await this.#read<number>(
           reviewPrefix(authorization, proposal) + 'attempt'
@@ -5389,7 +5524,7 @@ export class Workspaces {
           this.#backend,
           this.#authority,
           authorization,
-          proposal
+          reviewed
         );
       } else {
         const landed =
@@ -5400,11 +5535,34 @@ export class Workspaces {
             authorization,
             proposal
           ));
+        // A rebased or batched landing is a different proposal. Expose only
+        // this source's assessment, never the other proposals' paths.
+        const version =
+          landed?.attempt === proposal.id
+            ? landed.policyVersion
+            : proposal.assessment?.policyVersion;
+        const review =
+          version === undefined
+            ? undefined
+            : await this.#authority.reviewAt(
+                tenant,
+                repo,
+                proposal.view,
+                version,
+                reviewed
+              );
+        const reason = review === undefined ? {} : { review };
         status =
           landed === null
-            ? { kind: 'conflict', head: head.id, version: head.version }
+            ? {
+                kind: 'conflict',
+                head: head.id,
+                version: head.version,
+                ...reason,
+              }
             : {
                 kind: 'landed',
+                ...reason,
                 head: landed.id,
                 version: landed.version,
                 evidence: landed.evidence,
@@ -5673,7 +5831,12 @@ export class Workspaces {
           reviewPrefix(authorization, proposal) + 'attempt',
           this.#now()
         );
-        return this.#authority.land(authorization, landing, this.#backend);
+        return this.#authority.land(
+          authorization,
+          landing,
+          this.#backend,
+          proposal
+        );
       });
       if (landed === null) {
         throw new WorkspaceError(
@@ -6389,17 +6552,19 @@ export class Workspaces {
   #proposalOf(
     state: State,
     checkpoint: CheckpointRecord
-  ): ProposalRecord | null {
+  ): (ProposalRecord & ReviewContext) | null {
     const found = state.proposals.find(
       (p) => p.checkpoint.seq === checkpoint.seq
     );
     if (found === undefined) return null;
-    this.#matchProposal(found, checkpoint);
-    return found;
+    return this.#matchProposal(found, checkpoint);
   }
 
   // The queue and landing both consume the full diff of this exact checkpoint.
-  #matchProposal(found: ProposalRecord, checkpoint: CheckpointRecord): void {
+  #matchProposal(
+    found: ProposalRecord,
+    checkpoint: CheckpointRecord
+  ): ProposalRecord & ReviewContext {
     if (
       found.checkpoint.id !== checkpoint.id ||
       found.revision !== checkpoint.revision ||
@@ -6414,6 +6579,17 @@ export class Workspaces {
         `proposal ${found.seq} does not match checkpoint ${checkpoint.seq}`
       );
     }
+    return {
+      ...found,
+      authors:
+        checkpoint.authors === undefined
+          ? null
+          : [
+              found.actor.principal,
+              checkpoint.actor.principal,
+              ...checkpoint.authors,
+            ],
+    };
   }
 
   #checkpointInfo(state: State, record: CheckpointRecord): CheckpointInfo {
@@ -6725,7 +6901,12 @@ export class Workspaces {
         for (const file of files) {
           const now = file.result?.contentId ?? null;
           if (now === file.theirs) state.overlay.delete(file.path);
-          else state.overlay.set(file.path, { base: file.theirs, now });
+          else {
+            const authors =
+              state.overlay.get(file.path)?.authors ?? new Set<string>();
+            authors.add(entry.actor.principal);
+            state.overlay.set(file.path, { base: file.theirs, now, authors });
+          }
         }
       }
       state.boundary = entry.seq;
@@ -6740,11 +6921,13 @@ export class Workspaces {
           state.overlay.set(change.path, {
             base: change.before,
             now: change.after,
+            authors: new Set([entry.actor.principal]),
           });
           state.sorted = null;
         }
         continue;
       }
+      tracked.authors.add(entry.actor.principal);
       tracked.now = change.after;
       if (tracked.now === tracked.base) {
         state.overlay.delete(change.path);

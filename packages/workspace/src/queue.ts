@@ -3,6 +3,7 @@ import {
   type Authorization,
   type EvidenceRecord,
   MAX_EVIDENCE,
+  type ReviewContext,
 } from '@thaddeus.run/authority';
 import {
   type Backend,
@@ -44,7 +45,7 @@ export async function reviewState(
   backend: Backend,
   authority: Authority,
   auth: Authorization,
-  proposal: ProposalRecord
+  proposal: ProposalRecord & ReviewContext
 ): Promise<Exclude<QueueItem['state'], { kind: 'landed' | 'conflict' }>> {
   const policy = authority.policy(auth.tenant);
   const rows = reviewers(
@@ -55,7 +56,8 @@ export async function reviewState(
     proposal,
     rows
       .flatMap(({ human, delegated }) => [human?.id, delegated?.id])
-      .filter((id) => id !== undefined)
+      .filter((id) => id !== undefined),
+    { backend, context: proposal }
   );
   if (status.policyVersion !== policy.version)
     throw new WorkspaceError(

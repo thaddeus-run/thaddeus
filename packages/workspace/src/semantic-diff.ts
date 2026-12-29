@@ -1,10 +1,20 @@
 import {
+  type LandingRule,
+  reaches,
+  type ReviewAssessment,
+  type ReviewFinding,
+} from '@thaddeus.run/authority';
+import {
   type Analyzer,
   type AnalyzerVersion,
   type Locator,
   locatorKey,
+  ModelLimitError,
   type ModelLimits,
-  type SemanticModel,
+  type ModelOptions,
+  repositoryRules,
+  RULES_PATH,
+  SemanticModel,
   type Span,
   type UnanalyzedReason,
 } from '@thaddeus.run/graph';
@@ -12,8 +22,14 @@ import type { FilePatch } from '@thaddeus.run/migrate';
 
 import type { GraphPosition } from './graph';
 import type { QueryCoverage } from './indexed';
+import { CALL_FILES } from './limits';
 import type { CheckpointRef } from './protocol';
-import type { JournalEntry, PathChange, WorkspaceBase } from './records';
+import type {
+  CheckpointRecord,
+  JournalEntry,
+  PathChange,
+  WorkspaceBase,
+} from './records';
 
 export interface SemanticDiffQuery {
   readonly kind: 'semantic-diff';
@@ -150,7 +166,7 @@ function classify(
   before: SemanticModel | null,
   after: SemanticModel | null,
   path: string,
-  modified: Set<string>
+  modified?: Set<string>
 ): Classification {
   if (analyzer === null || before === null || after === null)
     return { classification: 'unavailable', reason: 'analyzer' };
@@ -170,13 +186,140 @@ function classify(
   try {
     const result = analyzer.classify?.(before.structure, after.structure, path);
     if (result != null) {
-      for (const key of result.modified) modified.add(key);
-      return { classification: result.classification };
+      if (modified !== undefined)
+        for (const key of result.modified) modified.add(key);
+      if (result.modified.length > 0) return { classification: 'logical' };
+      if (
+        result.classification === 'logical' ||
+        result.classification === 'comment-only' ||
+        result.classification === 'formatting'
+      )
+        return { classification: result.classification };
     }
   } catch {
     // The parser can fail independently of the stored bytes and patches.
   }
   return { classification: 'unavailable', reason: 'analyzer' };
+}
+
+// Compare the checkpoint with its own landing base, even after an update-base.
+// Resolve imports against each side independently. Share the read budget and
+// unchanged dependencies across the two models.
+export async function assessReview(
+  options: ModelOptions,
+  checkpoint: CheckpointRecord,
+  base: ReadonlyMap<string, string>,
+  rule: NonNullable<LandingRule['semanticReview']>,
+  policyVersion: number
+): Promise<ReviewAssessment> {
+  const { analyzer, load } = options;
+  const { changes } = checkpoint;
+  const changed = new Set(changes.map((c) => c.path));
+  const shared = new Map<string, Uint8Array | null>();
+  const open = (side: 'before' | 'after') => {
+    const files = new Map<string, string>();
+    for (const change of changes) {
+      const id = change[side];
+      if (id !== null) files.set(change.path, id);
+    }
+    const rules = base.get(RULES_PATH);
+    if (rules !== undefined && !changed.has(RULES_PATH))
+      files.set(RULES_PATH, rules);
+    return SemanticModel.open(
+      {
+        ...options,
+        load: async (path, id, max) => {
+          if (changed.has(path)) return load(path, id, max);
+          const cached = shared.get(path);
+          if (cached !== undefined) return cached;
+          if (shared.size + changed.size >= CALL_FILES)
+            throw new ModelLimitError('files', CALL_FILES + 1, CALL_FILES);
+          const bytes = await load(path, id, max);
+          shared.set(path, bytes);
+          return bytes;
+        },
+      },
+      {
+        head: side === 'before' ? checkpoint.base.head : checkpoint.id,
+        files,
+        dependency: (path) => (changed.has(path) ? undefined : base.get(path)),
+      }
+    );
+  };
+  const before = await open('before');
+  const after = await open('after');
+  const rules = repositoryRules(shared.get(RULES_PATH) ?? null);
+  const rows = changes.map(({ path }) => ({
+    path,
+    ...classify(analyzer, before, after, path),
+  }));
+  const binding = {
+    classifier: 1 as const,
+    analyzer: analyzer.version,
+    policyVersion,
+  };
+  for (const row of rows) {
+    if (row.classification === 'unavailable') return { ...binding, ...row };
+  }
+  for (const model of [before, after]) {
+    const coverage = model.coverage();
+    if (
+      coverage.unanalyzed.length > 0 ||
+      coverage.excluded.length > 0 ||
+      [...model.structure.files.values()].some((file) =>
+        file.imports.some((i) => !i.external && i.resolved === null)
+      ) ||
+      coverage.ambiguities > 0 ||
+      coverage.unresolved > 0 ||
+      coverage.ambiguousLocators.length > 0 ||
+      coverage.unverified > 0
+    )
+      return {
+        ...binding,
+        path: null,
+        classification: 'uncertain',
+        reason: 'resolution',
+      };
+  }
+  // Keep the strongest reason, including a removal or either half of a move.
+  // A marker in the submitted text is never a trusted generated-file rule.
+  let strongest: ReviewFinding & { path: string | null } = {
+    classification: 'formatting',
+    path: changes[0].path,
+  };
+  for (const { path, classification } of rows) {
+    if (classification === 'logical') {
+      if (reaches(rule.paths, [], path))
+        return { ...binding, path, classification, reason: 'sensitive_path' };
+      // An assignment outside a declaration can change its value without
+      // changing the declaration's signature. Protect the file on both sides.
+      if (
+        [before, after].some(
+          (model) =>
+            model.structure.files
+              .get(path)
+              ?.declarations.some(({ locator }) =>
+                rule.symbols.includes(locator.name)
+              ) === true
+        )
+      )
+        return { ...binding, path, classification, reason: 'sensitive_symbol' };
+      if (
+        !rules.generated(path) ||
+        !before.files.has(path) ||
+        !after.files.has(path)
+      )
+        strongest = { path, classification, reason: 'ordinary' };
+      else if (strongest.classification !== 'logical')
+        strongest = { path, classification: 'generated' };
+    } else if (
+      classification === 'comment-only' &&
+      strongest.classification === 'formatting'
+    ) {
+      strongest = { path, classification };
+    }
+  }
+  return { ...binding, ...strongest };
 }
 
 // Compare identities even when a delete and a fresh declaration leave the

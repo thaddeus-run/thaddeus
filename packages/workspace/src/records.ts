@@ -1,6 +1,6 @@
 import { blake3 } from '@noble/hashes/blake3';
 import { bytesToHex } from '@noble/hashes/utils';
-import type { PrincipalKind } from '@thaddeus.run/authority';
+import type { PrincipalKind, ReviewAssessment } from '@thaddeus.run/authority';
 import { trustedPrefix } from '@thaddeus.run/migrate';
 
 import type { Integration } from './integration';
@@ -70,6 +70,7 @@ export interface WorkspaceActor {
 export interface WorkspaceMeta {
   /** A resolution is retried through its original proposals, never as a new source. */
   readonly resolution?: string;
+  readonly sourceAuthors?: readonly string[] | null;
   // A v2 writer records each journal parent before publishing its successor.
   // A v1 service refuses this metadata, so it cannot bypass that index.
   readonly v: 1 | 2;
@@ -192,6 +193,9 @@ export interface MembersRecord {
  * and a name is used once in a workspace.
  */
 export interface CheckpointRecord {
+  // Contributors to dirty paths besides the checkpointer. An explicit empty
+  // list distinguishes a sole writer from a checkpoint without tracking.
+  readonly authors?: readonly string[];
   readonly v: 1;
   readonly workspace: string;
   readonly seq: number;
@@ -221,6 +225,7 @@ export interface CheckpointRecord {
  */
 export interface ProposalRecord {
   readonly v: 1;
+  readonly assessment?: ReviewAssessment;
   readonly workspace: string;
   readonly seq: number;
   readonly checkpoint: { readonly seq: number; readonly id: string };
@@ -371,14 +376,14 @@ export function checkpointId(record: Omit<CheckpointRecord, 'id'>): string {
         record.actor.credential,
       ],
       record.at,
+      ...(record.authors === undefined ? [] : [record.authors]),
     ])
   );
 }
 
 /**
- * The id of a proposal. It hashes the candidate and the checkpoint, not who
- * proposed it or when, so two processes proposing one checkpoint at once
- * name the same proposal, and a landing of it is one attempt.
+ * Bind the assessment to the same immutable proposal as its approvals.
+ * Proposals without a semantic rule retain their original ids.
  */
 export function proposalId(
   record: Pick<
@@ -388,6 +393,7 @@ export function proposalId(
     | 'view'
     | 'base'
     | 'baseVersion'
+    | 'assessment'
     | 'revision'
     | 'paths'
   >
@@ -402,6 +408,7 @@ export function proposalId(
       record.baseVersion,
       record.revision,
       record.paths,
+      ...(record.assessment === undefined ? [] : [record.assessment]),
     ])
   ).slice(0, 32);
 }

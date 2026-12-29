@@ -651,6 +651,28 @@ the first try, including a try interrupted before the authority answered.
 - `landed` gives the signed head's ID, version and evidence. It stays landed
   when a later change moves the view again.
 
+When a view uses
+[semantic review](../authority/README.md#require-review-by-change-risk),
+`state.review` gives the strongest classification, policy and analyzer versions,
+the decisive path when available, and the required reviewers. Its `requirement`
+is `auto`, `approval` or `human`. Use `state.kind` for the overall decision.
+
+The service compares the proposed checkpoint with its landing base. It uses the
+proposer's read proof to open changed files, their local dependencies and the
+root `.gitattributes`. Formatting and comments can clear automatically. So can
+updates to existing files marked `linguist-generated` on the base, unless they
+change sensitive logic. A header in the file cannot grant this exemption.
+
+The proposal ID binds the finding to the checkpoint. Missing read access,
+analysis limits, parse errors and unresolved references in the changed files
+require a listed human. A policy change also requires human review if the new
+policy uses semantic review. A new checkpoint gets a fresh assessment. Landed
+proposals retain the decision under the policy that accepted them.
+
+If the queue reports `authorship`, the checkpoint predates author tracking on
+this view. Create and propose a fresh checkpoint in each original workspace.
+Until the service knows who wrote the change, no approval can count.
+
 On the standalone service a worker with `execute` over the changed paths can
 report a required check. Keep the proposal and policy from the job you ran.
 
@@ -819,8 +841,9 @@ A host with its own transport calls `callWorkspace`. Every call carries the
 received, as `requestDigest` does for an HTTP request. It must cover the call,
 the workspace and the whole input. A call with no digest is refused, because its
 proof would pass for another workspace or other content at the same paths. For
-`patch` and for `update-base` with a read proof, pass `readDigest` as well. It
-binds the read proof inside the input to the same request with an empty body.
+`patch`, `propose` and `update-base` with a read proof, pass `readDigest` as
+well. It binds the read proof inside the input to the same request with an empty
+body.
 
 A host that limits storage passes `storing`, which runs when a `create`,
 `write`, `patch`, `share`, `update-base`, `checkpoint`, `propose`, `approve`,

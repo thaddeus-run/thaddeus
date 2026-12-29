@@ -44,7 +44,7 @@ import {
 
 // Raise when this adapter's output for the same files changes. It is part
 // of the analyzer version, which every graph answer carries.
-const ADAPTER = 2;
+const ADAPTER = 3;
 
 const EXTENSIONS: readonly string[] = [
   '.ts',
@@ -509,6 +509,18 @@ function syntaxOf({ source, drafts }: Parsed) {
     }
   };
   visit(source);
+  // The compiler recognizes case-insensitive pragmas such as @JSX even
+  // inside prose. Compare its parsed arguments without source positions.
+  if (!('pragmas' in source) || !(source.pragmas instanceof Map))
+    throw new Error('TypeScript did not report comment pragmas');
+  // Pragmas are grouped by name. The effective directive also captures
+  // which of @ts-check and @ts-nocheck came last.
+  const check = 'checkJsDirective' in source ? source.checkJsDirective : null;
+  code.push(
+    JSON.stringify([[...source.pragmas], check], (key, value: unknown) =>
+      key === 'range' || key === 'pos' || key === 'end' ? undefined : value
+    )
+  );
   return {
     code: JSON.stringify(code),
     comments: JSON.stringify(comments),
@@ -578,6 +590,25 @@ export class TypeScriptAnalyzer implements Analyzer {
 
   supports(path: string): boolean {
     return EXTENSIONS.some((extension) => path.endsWith(extension));
+  }
+
+  // Resolve against the revision's paths before opening dependency bytes.
+  *dependencies(
+    partition: string,
+    input: SourceInput,
+    exists: (path: string) => boolean
+  ): Iterable<string> {
+    const host: ts.ModuleResolutionHost = {
+      fileExists: (name) => {
+        const path = fromName(name);
+        return path !== null && this.supports(path) && exists(path);
+      },
+      readFile: () => undefined,
+    };
+    for (const draft of this.#parse(partition, input, []).imports) {
+      const path = resolveSpecifier(draft, input.path, host);
+      if (path !== null) yield path;
+    }
   }
 
   classify(
@@ -953,7 +984,7 @@ function resolveSpecifier(
   draft: ImportDraft,
   from: string,
   host: ts.ModuleResolutionHost,
-  cache: ts.ModuleResolutionCache
+  cache?: ts.ModuleResolutionCache
 ): string | null {
   if (draft.kind === 'reference') {
     const base = from.split('/').slice(0, -1);
@@ -2540,7 +2571,10 @@ function resolveFile(file: Parsed, context: ResolveContext): Resolved {
       specifier: draft.specifier,
       kind: draft.kind,
       resolved: resolved === '' ? null : resolved,
-      external: resolved === '' && isExternal(draft.specifier),
+      external:
+        resolved === '' &&
+        draft.kind !== 'reference' &&
+        isExternal(draft.specifier),
       typeOnly: draft.typeOnly,
     };
   });

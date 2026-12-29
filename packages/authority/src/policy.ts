@@ -39,12 +39,111 @@ export interface LandingRule {
   readonly view: string;
   readonly approvals: number;
   readonly checks: readonly string[];
+  // Adds a risk-dependent requirement above the view's minimum. Sensitive
+  // paths and declaration names need one of the listed human reviewers.
+  readonly semanticReview?: {
+    readonly paths: readonly string[];
+    readonly symbols: readonly string[];
+    readonly reviewers: readonly string[];
+  };
   // A candidate outside these paths or past the limit needs a separate
   // human approval. The view's approvals and checks always apply.
   readonly automation?: {
     readonly paths: readonly string[];
     readonly except?: readonly string[];
     readonly maxAttempts: number;
+  };
+}
+
+/** The strongest finding in the exact base-to-checkpoint diff. */
+export type ReviewFinding =
+  | { readonly classification: 'formatting' | 'comment-only' | 'generated' }
+  | {
+      readonly classification: 'logical';
+      readonly reason: 'sensitive_path' | 'sensitive_symbol' | 'ordinary';
+    }
+  | { readonly classification: 'uncertain'; readonly reason: 'resolution' }
+  | {
+      readonly classification: 'unavailable';
+      readonly reason:
+        | 'syntax'
+        | 'encoding'
+        | 'too-large'
+        | 'bounds'
+        | 'excluded'
+        | 'unsupported'
+        | 'analyzer'
+        | 'read_scope'
+        | 'authorship'
+        | 'missing'
+        | 'policy_changed';
+    };
+
+export type ReviewAssessment = ReviewFinding & {
+  readonly classifier: 1;
+  readonly analyzer: {
+    readonly family: string;
+    readonly version: string;
+  } | null;
+  readonly path: string | null;
+  readonly policyVersion: number;
+};
+
+export type ReviewRequirement = ReviewAssessment & {
+  readonly requirement: 'auto' | 'approval' | 'human';
+  readonly reviewers: readonly string[];
+};
+
+// Authorship stays internal. Only eligible reviewers appear in the queue.
+export interface ReviewContext {
+  readonly assessment?: ReviewAssessment;
+  // Null means the checkpoint predates author tracking.
+  readonly authors: readonly string[] | null;
+}
+
+// Only a service assessment under this policy may clear the semantic gate.
+// In particular, legacy proposals and direct authority calls need a human.
+export function reviewRequirement(
+  policy: TenantPolicy,
+  rule: LandingRule | undefined,
+  context?: ReviewContext
+): ReviewRequirement | undefined {
+  if (rule?.semanticReview === undefined) return;
+  const authors = context?.authors;
+  const assessment = authors === null ? undefined : context?.assessment;
+  const finding: ReviewAssessment =
+    assessment?.policyVersion === policy.version && assessment.classifier === 1
+      ? assessment
+      : {
+          policyVersion: policy.version,
+          classifier: 1,
+          analyzer: null,
+          path: null,
+          classification: 'unavailable',
+          reason:
+            authors === null
+              ? 'authorship'
+              : assessment === undefined
+                ? 'missing'
+                : 'policy_changed',
+        };
+  const requirement =
+    finding.classification === 'comment-only' ||
+    finding.classification === 'formatting' ||
+    finding.classification === 'generated'
+      ? 'auto'
+      : finding.classification === 'logical' && finding.reason === 'ordinary'
+        ? 'approval'
+        : 'human';
+  return {
+    ...finding,
+    requirement,
+    reviewers:
+      requirement === 'human' && authors !== null
+        ? rule.semanticReview.reviewers.filter(
+            (did) => authors?.includes(did) !== true
+          )
+        : [],
   };
 }
 
@@ -144,8 +243,48 @@ export function assertCheckName(name: unknown): asserts name is string {
   }
 }
 
-// Automation is an allowlist. Only exact paths from the trusted diff are
-// classified. A semantic hint, even a fresh one, cannot lower a requirement.
+// A policy names sensitive declarations by name on either side of an edit.
+// Requiring a nonempty reviewer list keeps malformed rules from opening access.
+function canonicalReview(
+  value: unknown
+): NonNullable<LandingRule['semanticReview']> {
+  if (
+    value === null ||
+    typeof value !== 'object' ||
+    !('paths' in value) ||
+    !('symbols' in value) ||
+    !('reviewers' in value)
+  )
+    throw new AuthorityError(
+      'malformed',
+      'semantic review needs paths, symbols and reviewers'
+    );
+  const { paths, symbols, reviewers } = value;
+  if (
+    !Array.isArray(paths) ||
+    paths.length > 10_000 ||
+    !Array.isArray(symbols) ||
+    symbols.length > 200 ||
+    !Array.isArray(reviewers) ||
+    reviewers.length === 0 ||
+    reviewers.length > MAX_REQUIRED_APPROVALS
+  )
+    throw new AuthorityError(
+      'malformed',
+      'semantic review needs up to 10000 paths, 200 symbols and 1-64 reviewers'
+    );
+  for (const path of paths) assertPattern(path);
+  for (const symbol of symbols) assertName('sensitive symbol', symbol);
+  for (const reviewer of reviewers) assertDid('reviewer', reviewer);
+  const unique = (names: string[]) => [...new Set(names)].sort(byCodeUnit);
+  return {
+    paths: unique(paths),
+    symbols: unique(symbols),
+    reviewers: unique(reviewers),
+  };
+}
+
+// Automation is an independent allowlist. A semantic finding cannot widen it.
 function canonicalAutomation(
   value: unknown
 ): NonNullable<LandingRule['automation']> {
@@ -191,10 +330,8 @@ function canonicalLandingRules(rules: unknown): LandingRule[] {
     if (rule === null || typeof rule !== 'object') {
       throw new AuthorityError('malformed', 'each landing rule is an object');
     }
-    const { repo, view, approvals, checks, automation } = rule as Record<
-      string,
-      unknown
-    >;
+    const { repo, view, approvals, checks, automation, semanticReview } =
+      rule as Record<string, unknown>;
     assertName('landing rule repo', repo);
     assertName('landing rule view', view);
     const key = JSON.stringify([repo, view]);
@@ -227,7 +364,7 @@ function canonicalLandingRules(rules: unknown): LandingRule[] {
     // more than a landing may cite could never be met.
     const needed = Math.max(
       approvals as number,
-      automation === undefined ? 0 : 1
+      automation === undefined && semanticReview === undefined ? 0 : 1
     );
     if (needed + names.length > MAX_EVIDENCE) {
       throw new AuthorityError(
@@ -240,6 +377,9 @@ function canonicalLandingRules(rules: unknown): LandingRule[] {
       view,
       approvals: approvals as number,
       checks: names,
+      ...(semanticReview === undefined
+        ? {}
+        : { semanticReview: canonicalReview(semanticReview) }),
       ...(automation === undefined
         ? {}
         : { automation: canonicalAutomation(automation) }),

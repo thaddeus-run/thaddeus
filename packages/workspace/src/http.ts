@@ -217,6 +217,7 @@ export function createWorkspaceHandler(
       proof: decodeProof(proof),
       digest,
       ...(op === 'patch' ||
+      op === 'propose' ||
       op === 'update-base' ||
       op === 'coordinate' ||
       op === 'bisect' ||

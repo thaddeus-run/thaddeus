@@ -67,6 +67,40 @@ async function vetoAuth(l: Landing) {
 }
 
 describe('landing policy and evidence', () => {
+  test('THA-160 a caller cannot supply a mechanical classification to skip review', async () => {
+    const l = await landingWorld({ rules: [] });
+    const rule = {
+      ...MAIN_RULE,
+      approvals: 0,
+      checks: [],
+      semanticReview: {
+        paths: ['src/**'],
+        symbols: [],
+        reviewers: [l.alice.did],
+      },
+    };
+    await changePolicy(l.w, TENANT, l.admin, 0, l.body([rule]));
+    const auth = await l.authorize(l.integrator, 'integrate');
+    const input = {
+      view: 'main',
+      attempt: 'direct',
+      base: null,
+      revision: 'rev-1',
+      changedPaths: ['src/a.ts'],
+      assessment: {
+        classification: 'formatting',
+        policyVersion: 1,
+        classifier: 1,
+      },
+    };
+    await refused(l.w.authority.land(auth, input), 'requirements_unmet');
+    const approval = await l.approve(l.alice, candidate(null));
+    expect(
+      (await l.w.authority.land(auth, { ...input, evidence: [approval.id] }))
+        .version
+    ).toBe(0);
+  });
+
   test('THA-97 only allowlisted paths land automatically and failed attempts survive restart', async () => {
     const rule = {
       ...MAIN_RULE,

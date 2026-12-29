@@ -55,6 +55,9 @@ import {
   type PolicyBody,
   type PolicyChange,
   policyChangeBody,
+  type ReviewContext,
+  reviewRequirement,
+  type ReviewRequirement,
   type TenantPolicy,
 } from './policy';
 import {
@@ -216,6 +219,7 @@ export interface AdvanceInput {
 /** Current gates for the caller as prospective integrator. A read never reserves an attempt. */
 export interface LandingStatus {
   readonly policyVersion: number;
+  readonly review?: ReviewRequirement;
   readonly requiredApprovals: number;
   readonly approvals: number;
   /** A qualifying independent human approved this exact candidate. */
@@ -576,10 +580,16 @@ export function internalsOf(authorization: unknown): Internals {
 
 interface StoredPolicy extends TenantPolicy {
   readonly auditId?: string;
+  readonly reviewMembers?: TenantPolicy['members'];
   readonly roleMembers?: TenantPolicy['members'];
 }
 
 function storedPolicy(policy: TenantPolicy, auditId: string): StoredPolicy {
+  // An older authority must not integrate while ignoring a semantic gate.
+  if (
+    policy.landing?.some((rule) => rule.semanticReview !== undefined) === true
+  )
+    return { ...policy, auditId, members: [], reviewMembers: policy.members };
   // A reader unaware of roles would miss their exclusions or let a
   // re-grant revive an old credential. Hide members from such readers.
   if (
@@ -847,11 +857,12 @@ export class Authority {
   async #readStoredPolicy(key: string): Promise<StoredPolicy | undefined> {
     const stored = await this.#read<StoredPolicy>(key);
     if (stored === undefined) return undefined;
-    const { roleMembers, ...policy } = stored;
-    if (roleMembers !== undefined)
+    const { reviewMembers, roleMembers, ...policy } = stored;
+    const members = reviewMembers ?? roleMembers;
+    if (members !== undefined)
       return {
         ...policy,
-        ...canonicalPolicyBody({ ...policy, members: roleMembers }),
+        ...canonicalPolicyBody({ ...policy, members }),
       };
     return {
       ...policy,
@@ -2070,7 +2081,8 @@ export class Authority {
   land(
     authorization: Authorization,
     input: LandInput,
-    workspace?: Backend
+    workspace?: Backend,
+    context?: ReviewContext
   ): Promise<ServiceHeadRecordV2> {
     const { claims, action } = internalsOf(authorization);
     if (
@@ -2227,7 +2239,14 @@ export class Authority {
               evidence,
               attempt
             );
-            await this.#assertRules(policy, content, records, claims, attempt);
+            await this.#assertRules(
+              policy,
+              content,
+              records,
+              claims,
+              attempt,
+              workspace === this.#backend ? context : undefined
+            );
             const unsigned = {
               v: 2 as const,
               ...content,
@@ -2778,6 +2797,24 @@ export class Authority {
     return false;
   }
 
+  /** Explain a proposal against its recorded policy, even after the view moves. */
+  async reviewAt(
+    tenant: string,
+    repo: string,
+    view: string,
+    version: number,
+    context?: ReviewContext
+  ): Promise<ReviewRequirement | undefined> {
+    const current = this.policy(tenant);
+    const policy =
+      current.version === version
+        ? current
+        : await this.#readPolicy(policyKey(tenant, version));
+    if (policy === undefined)
+      throw new AuthorityError('invalid_claim', 'missing review policy');
+    return reviewRequirement(policy, landingRule(policy, repo, view), context);
+  }
+
   /** Evaluate indexed workspace evidence under the same gates as land, without spending budget. */
   async landingStatus(
     authorization: Authorization,
@@ -2785,7 +2822,8 @@ export class Authority {
       readonly id: string;
       readonly baseVersion: number;
     },
-    ids: readonly string[]
+    ids: readonly string[],
+    workspace?: { backend: Backend; context: ReviewContext }
   ): Promise<LandingStatus> {
     const { tenant, repo } = authorization;
     const { view, base, revision, paths } = canonicalCandidate(candidate);
@@ -2834,6 +2872,7 @@ export class Authority {
       authorization,
       candidate.id,
       false,
+      workspace?.backend === this.#backend ? workspace.context : undefined,
       runs
     );
     return (await this.#blockingVeto(policy, vetoes, paths)) === undefined
@@ -2850,25 +2889,35 @@ export class Authority {
     actor: Pick<CredentialClaims, 'principal' | 'subject'>,
     attempt: string | undefined,
     spend: boolean,
+    context?: ReviewContext,
     runs?: readonly { run: number; id: string | undefined }[]
   ): Promise<LandingStatus> {
     const { repo, view, paths } = content;
     const rule = landingRule(policy, repo, view);
+    const review = reviewRequirement(policy, rule, context);
     const approvals = records.filter(
       (record) =>
         record.kind === 'approval' &&
         record.requestedBy.principal !== actor.principal &&
-        record.requestedBy.subject !== actor.subject
+        record.requestedBy.subject !== actor.subject &&
+        (review === undefined ||
+          review.requirement === 'auto' ||
+          context === undefined ||
+          context.authors?.includes(record.requestedBy.principal) === false)
     );
     const human = approvals.find(
       ({ requestedBy }) =>
         requestedBy.kind === 'human' &&
         requestedBy.subject === requestedBy.principal &&
+        (review?.requirement !== 'human' ||
+          review.reviewers.includes(requestedBy.principal)) &&
         memberOf(policy, requestedBy.principal)?.kind === 'human'
     );
     const automation = rule?.automation;
     let escalation: LandingStatus['escalation'] = null;
-    if (automation !== undefined && human === undefined) {
+    if (review?.requirement === 'human' && human === undefined)
+      escalation = 'human_review';
+    else if (automation !== undefined && human === undefined) {
       if (
         attempt === undefined ||
         !paths.every((path) =>
@@ -2893,7 +2942,10 @@ export class Authority {
       const { principal } = approval.requestedBy;
       if (!distinct.has(principal)) distinct.set(principal, approval.id);
     }
-    const requiredApprovals = rule?.approvals ?? 0;
+    const requiredApprovals = Math.max(
+      rule?.approvals ?? 0,
+      review === undefined || review.requirement === 'auto' ? 0 : 1
+    );
     const eligible = [...distinct.values()];
     const evidence = eligible.slice(
       0,
@@ -2919,6 +2971,7 @@ export class Authority {
     });
     return {
       policyVersion: policy.version,
+      ...(review === undefined ? {} : { review }),
       requiredApprovals,
       approvals: eligible.length,
       humanApproved: human !== undefined,
@@ -2934,7 +2987,8 @@ export class Authority {
     content: HeadContent,
     records: readonly EvidenceRecord[],
     claims: CredentialClaims,
-    attempt?: string
+    attempt?: string,
+    context?: ReviewContext
   ): Promise<void> {
     const { repo, view } = content;
     const status = await this.#requirements(
@@ -2943,12 +2997,23 @@ export class Authority {
       records,
       claims,
       attempt,
-      true
+      true,
+      context
     );
+    if (
+      status.review?.classification === 'unavailable' &&
+      status.review.reason === 'authorship'
+    )
+      throw new AuthorityError(
+        'requirements_unmet',
+        'create a fresh checkpoint for each source to establish review independence'
+      );
     if (status.escalation === 'human_review')
       throw new AuthorityError(
         'requirements_unmet',
-        `${view} needs human approval outside its automated paths or without a landing attempt`
+        status.review?.requirement === 'human'
+          ? `${view} needs human approval from a semantic reviewer`
+          : `${view} needs human approval outside its automated paths or without a landing attempt`
       );
     if (status.escalation === 'attempt_limit')
       throw new AuthorityError(
