@@ -14,8 +14,17 @@ import { address, decodeRecord, encodeRecord } from '@thaddeus.run/store';
 
 import { type Autosave, type AutosaveOptions, openAutosave } from './autosave';
 import type { BisectResult } from './bisect';
+import { boundedBody, invalid, parseJson, RESPONSE_LIMIT } from './delivery';
+import {
+  deliver,
+  type Delivery,
+  type DeliveryOptions,
+  MemoryDeliveryCache,
+  projectedPage,
+  trustedURL,
+} from './delivery-client';
 import type { SessionToken } from './dispatch';
-import type { WorkspaceErrorDetails } from './errors';
+import { type WorkspaceErrorDetails, WorkspaceRefusal } from './errors';
 import type { GraphResult } from './graph';
 import type { QueryOptions, QueryPage, RepositoryQuery } from './indexed';
 import type { ConflictInspection } from './integration';
@@ -47,6 +56,8 @@ import {
   type ListResult,
   type MembersResult,
   type PatchInput,
+  type Projection,
+  type ProjectionInput,
   PROOF_HEADER,
   type ProposeResult,
   type QueryInput,
@@ -77,25 +88,7 @@ import type { TransactionRequest } from './transaction';
 
 export type FetchLike = (request: Request) => Promise<Response>;
 
-/** A refusal from the service, with its stable code and HTTP status. */
-export class WorkspaceRefusal extends Error {
-  readonly code: string;
-  readonly status: number;
-  readonly details: WorkspaceErrorDetails | undefined;
-
-  constructor(
-    status: number,
-    code: string,
-    message: string,
-    details?: WorkspaceErrorDetails
-  ) {
-    super(message);
-    this.name = 'WorkspaceRefusal';
-    this.code = code;
-    this.status = status;
-    this.details = details;
-  }
-}
+export { WorkspaceRefusal } from './errors';
 
 async function refusal(response: Response): Promise<WorkspaceRefusal> {
   const raw = await response.text();
@@ -125,7 +118,8 @@ async function post(
   url: string,
   body: Uint8Array,
   headers: Record<string, string> = {},
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  projection = false
 ): Promise<unknown> {
   signal?.throwIfAborted();
   const response = await fetchImpl(
@@ -133,10 +127,32 @@ async function post(
       method: 'POST',
       headers: { 'content-type': 'application/json', ...headers },
       body: body.slice(),
+      ...(projection ? { redirect: 'error', cache: 'no-store' } : {}),
       signal,
     })
   );
   signal?.throwIfAborted();
+  if (projection) {
+    const bytes = await boundedBody(response, RESPONSE_LIMIT);
+    if (!response.ok)
+      throw await refusal(
+        new Response(bytes.slice(), { status: response.status })
+      );
+    try {
+      const value = parseJson(bytes);
+      if (
+        value === null ||
+        typeof value !== 'object' ||
+        !('v' in value) ||
+        value.v !== 'tplv1' ||
+        !('d' in value)
+      )
+        invalid();
+      return value.d;
+    } catch {
+      return invalid();
+    }
+  }
   if (!response.ok) throw await refusal(response);
   const data = await response.arrayBuffer();
   signal?.throwIfAborted();
@@ -257,6 +273,7 @@ export class WorkspaceClient {
   readonly #fetch: FetchLike;
   readonly #covered: Covered;
   #token: string;
+  readonly #objects = new MemoryDeliveryCache();
 
   constructor(options: WorkspaceClientOptions) {
     this.url = options.url.replace(/\/+$/, '');
@@ -338,7 +355,8 @@ export class WorkspaceClient {
         [TOKEN_HEADER]: token,
         [PROOF_HEADER]: encodeProof(proveAction(this.#key, token, action)),
       },
-      options?.signal
+      options?.signal,
+      op === 'files' && full.projection === 'delivery-v1'
     )) as T;
   }
 
@@ -389,9 +407,42 @@ export class WorkspaceClient {
 
   files(
     workspace: string,
-    input: Omit<FilesInput, 'paths' | 'except'> = {}
-  ): Promise<FilesResult> {
+    input: Omit<ProjectionInput, keyof Covered>
+  ): Promise<Projection>;
+  files(
+    workspace: string,
+    input?: Omit<FilesInput, 'paths' | 'except'>
+  ): Promise<FilesResult>;
+  async files(
+    workspace: string,
+    input:
+      | Omit<FilesInput, 'paths' | 'except'>
+      | Omit<ProjectionInput, keyof Covered> = {}
+  ): Promise<FilesResult | Projection> {
+    if ('projection' in input) {
+      trustedURL(this.url);
+      return projectedPage(
+        await this.#call('files', workspace, { ...input }, true),
+        input
+      );
+    }
     return this.#call('files', workspace, { ...input }, true);
+  }
+
+  /** Materialize a selection from this trusted repository after final authorization. */
+  deliver(options: DeliveryOptions): Promise<Delivery> {
+    return deliver(
+      {
+        url: this.url,
+        tenant: this.tenant,
+        repo: this.repo,
+        key: this.#key,
+        token: this.#token,
+        fetch: this.#fetch,
+      },
+      options,
+      options.cache ?? this.#objects
+    );
   }
 
   changes(

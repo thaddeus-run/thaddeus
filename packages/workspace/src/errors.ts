@@ -134,3 +134,23 @@ export function isFault(code: string): boolean {
 export function statusOf(code: string): number {
   return STATUS[code] ?? 403;
 }
+
+/** A refusal from the service, with its stable code and HTTP status. */
+export class WorkspaceRefusal extends Error {
+  readonly code: string;
+  readonly status: number;
+  readonly details: WorkspaceErrorDetails | undefined;
+
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details?: WorkspaceErrorDetails
+  ) {
+    super(message);
+    this.name = 'WorkspaceRefusal';
+    this.code = code;
+    this.status = status;
+    this.details = details;
+  }
+}

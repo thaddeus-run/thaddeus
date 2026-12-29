@@ -275,3 +275,12 @@ export function checkProofSignature(
     );
   }
 }
+
+/** A delivery receipt binds one manifest to one freshly signed request. */
+export function deliveryReceiptBytes(
+  id: string,
+  digest: string,
+  nonce: string
+): Uint8Array {
+  return signedBytes('thaddeus.delivery.receipt.v1', [id, digest, nonce]);
+}

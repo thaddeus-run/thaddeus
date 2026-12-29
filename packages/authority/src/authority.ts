@@ -63,6 +63,7 @@ import {
   actionBody,
   canonicalAction,
   checkProofSignature,
+  deliveryReceiptBytes,
   ISSUE_DOMAIN,
   issueBody,
   type IssueRequest,
@@ -1097,6 +1098,28 @@ export class Authority {
     const internals = internalsOf(authorization);
     await this.#syncTenant(internals.claims.tenant);
     this.check(authorization);
+  }
+
+  /** Sign only a request-bound delivery receipt, without exposing the service key. */
+  async signDeliveryReceipt(
+    read: Authorization,
+    id: string,
+    nonce: string
+  ): Promise<string> {
+    this.check(read);
+    const { action } = internalsOf(read);
+    if (
+      action.scope !== 'read' ||
+      action.symbols !== undefined ||
+      action.digest === undefined
+    )
+      throw new AuthorityError(
+        'scope_denied',
+        'delivery needs a signed file read'
+      );
+    return base64url(
+      await this.#signer.sign(deliveryReceiptBytes(id, action.digest, nonce))
+    );
   }
 
   /** The tenant's current policy. It is frozen; change it with changePolicy. */

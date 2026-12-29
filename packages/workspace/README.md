@@ -190,6 +190,40 @@ service cannot match your position. A damaged journal returns HTTP 500
 again. Autosave checks its stored position on a clean reopen and keeps pending
 requests bound to the position they started from.
 
+## Read selected files at one revision
+
+Use a trusted service with delivery v1 enabled. Pin its HTTPS URL, signing DID,
+tenant and repository in your configuration. Plain HTTP is allowed on loopback
+for local development. The client never falls back to a keyless pull.
+
+```ts
+const { at } = await client.files(ws.id, {
+  projection: 'delivery-v1',
+  at: 'current',
+  limit: 1,
+});
+const selection = await client.deliver({
+  service,
+  at: ['workspace', ws.id, at.seq, at.entry, at.membersVersion],
+  paths: ['src/main.rs', 'src/lib.rs'],
+});
+const bytes = selection.read('src/main.rs'); // null if authorized but absent
+```
+
+The projection returns only readable `[path, contentId]` pairs. Continue with
+the same `at` and prefix and pass `next` as `after` until it is null. To read a
+retained version use `['view', 'main', 2]`. Use `['latest', 'main', null]` to
+require a stationary head, or `['checkpoint', ws.id, 1]` for a checkpoint. The
+first manifest resolves the pin. The client reuses it across batches, verifies
+receipts and requests missing bytes in ranges totaling at most 8 MiB per call. A
+changed pin returns `stale_result`. Rediscover before starting a new read.
+
+The client keeps verified bytes in memory by default. Supply a private
+`DeliveryCache` for durable resume. Serialize writers to the same selection,
+encrypt shared storage and clear it on sign-out. The folder command supplies a
+disk cache under `.thaddeus`. Its JSON output counts distinct downloaded
+objects, plaintext bytes and verified cache hits.
+
 ## Work in a sparse local folder
 
 Use a credential for the standalone trusted service. Keep it outside the folder.
@@ -210,19 +244,21 @@ does not reconstruct an older tree. With whole-repository access this ID matches
 a checkpoint at the same position. With restricted access the ID covers only
 readable files, including those outside the selection.
 
-A pull checks the saved journal position, lists the selected paths, and
-downloads missing objects. After a disconnect, repeat the same command. The CLI
-checks each complete object in `.thaddeus` against its BLAKE3 ID before reuse. A
-partial object starts over. The cache and working files contain plaintext.
-Revoking access prevents new requests and cannot recall old copies. Keep the
-folder private and run one command at a time.
+A pull lists readable paths at one journal position and fetches signed manifests
+for up to 200 paths each. It rechecks every manifest and the readable revision
+before installing files, even if every object was cached. Repeat the command
+after a disconnect. The CLI resumes a partial file at its last flushed offset if
+the manifest still matches. It checks each complete object against its BLAKE3 ID
+before reuse. The cache and working files contain plaintext. Revoking access
+prevents new requests and cannot recall old copies. Keep the folder private and
+run one command at a time.
 
 A pull preserves local edits and deletions. Paths that collide when folded to
 lowercase or NFC are refused so folders behave the same across filesystems. If
 both sides changed a file differently, save a copy of your edit elsewhere.
 Restore the file to its last pulled contents or to the remote contents, pull
-again, then reconcile your edit. The cache keeps downloaded objects under their
-content IDs.
+again, then reconcile your edit. The cache separates services, tenants,
+repositories, cutovers, principals and holders.
 
 A checkpoint saves selected edits as one write, up to 200 paths and 8 MiB. New
 files follow the root ignore rules. Include both ends of a rename in the

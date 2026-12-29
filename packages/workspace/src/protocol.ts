@@ -272,6 +272,22 @@ export interface Snapshot extends JournalPosition {
   readonly revision: string;
 }
 
+export interface ProjectionInput extends Covered {
+  readonly projection: 'delivery-v1';
+  readonly at: 'current' | Snapshot;
+  readonly acknowledged?: JournalPosition;
+  readonly prefix?: string;
+  readonly after?: string;
+  readonly limit?: number;
+}
+
+export interface Projection {
+  readonly projection: 'delivery-v1';
+  readonly at: Snapshot;
+  readonly entries: readonly [string, string][];
+  readonly next: string | null;
+}
+
 export interface FilesInput extends Covered {
   /** Omit revision only to discover it on the first listing. */
   readonly at?: JournalPosition & { membersVersion: number; revision?: string };
@@ -1079,6 +1095,40 @@ function snapshot(value: unknown) {
     ...(at.revision === undefined
       ? {}
       : { revision: contentId('revision', at.revision) }),
+  };
+}
+
+export function parseProjection(value: unknown): ProjectionInput {
+  const input = object('the request', value);
+  if (
+    input.projection !== 'delivery-v1' ||
+    (input.at === 'current'
+      ? input.after !== undefined
+      : input.acknowledged !== undefined)
+  )
+    malformed('invalid projection or cursor');
+  const at = input.at === 'current' ? 'current' : snapshot(input.at);
+  if (at !== 'current' && at.revision === undefined)
+    malformed('expected a readable revision');
+  return {
+    projection: 'delivery-v1',
+    ...(input.acknowledged === undefined
+      ? {}
+      : { acknowledged: position(input.acknowledged) }),
+    at:
+      at === 'current'
+        ? at
+        : { ...at, revision: contentId('revision', at.revision) },
+    ...covered(input),
+    ...(input.after === undefined
+      ? {}
+      : { after: pathText('after', input.after) }),
+    ...(input.prefix === undefined
+      ? {}
+      : { prefix: pathText('prefix', input.prefix) }),
+    ...(input.limit === undefined
+      ? {}
+      : { limit: count('limit', input.limit, CALL_FILES) }),
   };
 }
 
@@ -1962,7 +2012,9 @@ export function parseInput(op: WorkspaceOp, value: unknown): unknown {
     case 'members':
       return parseCovered(value);
     case 'files':
-      return parseFiles(value);
+      return isObject(value) && 'projection' in value
+        ? parseProjection(value)
+        : parseFiles(value);
     case 'changes':
       return parseChanges(value);
     case 'read':

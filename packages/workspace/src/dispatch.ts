@@ -25,6 +25,7 @@ import {
   type MembersInput,
   parseInput,
   type PatchInput,
+  type ProjectionInput,
   type ProposeInput,
   type QueryInput,
   type QueueInput,
@@ -171,7 +172,11 @@ export async function callWorkspace(
     case 'sync':
       return workspaces.sync(authorization, id, input as SyncInput);
     case 'files':
-      return workspaces.files(authorization, id, input as FilesInput);
+      return typeof input === 'object' &&
+        input !== null &&
+        'projection' in input
+        ? workspaces.project(authorization, id, input as ProjectionInput)
+        : workspaces.files(authorization, id, input as FilesInput);
     case 'changes':
       return workspaces.changes(authorization, id, input as ChangesInput);
     case 'read':

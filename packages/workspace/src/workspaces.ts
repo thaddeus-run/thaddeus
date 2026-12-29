@@ -56,6 +56,18 @@ import {
   type Resolution,
   resolvedHead,
 } from './coordination';
+import {
+  type DeliveryPin,
+  type DeliveryTarget,
+  integer,
+  invalid,
+  malformed,
+  type Manifest,
+  manifestId,
+  type ObjectRequest,
+  selectionRevision,
+} from './delivery';
+import { DeliveryObjects } from './delivery-objects';
 import { WorkspaceError } from './errors';
 import {
   type GraphInput,
@@ -146,6 +158,7 @@ import {
   parseLand,
   parseList,
   parsePatch,
+  parseProjection,
   parsePropose,
   parseQuery,
   parseQueue,
@@ -160,6 +173,8 @@ import {
   parseUpdateBase,
   parseWrite,
   type PatchInput,
+  type Projection,
+  type ProjectionInput,
   type ProposalInfo,
   type ProposeInput,
   type ProposeResult,
@@ -697,6 +712,7 @@ function seek(
  */
 export class Workspaces {
   readonly #authority: Authority;
+  readonly #delivery = new DeliveryObjects();
   readonly #custody: KeyCustody;
   readonly #backend: Backend;
   readonly #served: (tenant: string, repo: string) => Promise<number | null>;
@@ -1116,6 +1132,306 @@ export class Workspaces {
       through,
       more,
     };
+  }
+
+  // A retained record must belong to the chain this service still serves.
+  // headAt checks both the signature and the storage location.
+  async #deliveryHistory(at: Served, view: string) {
+    const { tenant, repo } = at;
+    let head = await this.#authority.head(tenant, repo, view);
+    if (head === null) throw new WorkspaceError('not_found', 'not found');
+    const stored = await this.#authority.headAt(
+      tenant,
+      repo,
+      view,
+      head.version
+    );
+    if (stored?.id !== head.id) invalid();
+    const history = new Map<number, ServiceHeadRecord>();
+    const latest = head;
+    for (;;) {
+      history.set(head.version, head);
+      if (head.version === 0) break;
+      head = await previousHead(this.#authority, head);
+    }
+    if (head.previous !== null) invalid();
+    return { history, latest };
+  }
+
+  // Replay into a private fold. A live overlay can advance during an await,
+  // and a checkpoint may have been taken before the most recent base update.
+  async #deliveryTree(at: Served, state: State, point?: CheckpointRecord) {
+    const { meta } = state;
+    const { history } = await this.#deliveryHistory(at, meta.base.view);
+    const load = async (ref: WorkspaceBase) => {
+      const head = history.get(ref.version);
+      if (
+        head === undefined ||
+        head.view !== ref.view ||
+        head.id !== ref.head ||
+        head.revision !== ref.revision
+      )
+        invalid();
+      return this.#base(head);
+    };
+    const fold = newState(meta);
+    const seq = point?.journal.seq ?? state.seq;
+    const end = point === undefined ? state.head : point.journal.entry;
+    let base = await load(meta.base);
+    if (!integer(seq)) invalid();
+    for (let i = 1; i <= seq; i++) {
+      const entry = await this.#journalRecord(state, i);
+      for (const change of entry.changes)
+        if (this.#current(fold, base, change.path) !== change.before) invalid();
+      const update = entry.baseUpdate;
+      if (update !== undefined) {
+        const incoming = await load(update.to);
+        for (const file of entry.integration?.files ?? [])
+          if (
+            file.base !== (base.ids.get(file.path) ?? null) ||
+            file.theirs !== (incoming.ids.get(file.path) ?? null)
+          )
+            invalid();
+        for (const file of entry.unchanged ?? [])
+          if ((incoming.ids.get(file.path) ?? null) !== file.contentId)
+            invalid();
+        if (update.state === 'advanced') base = incoming;
+      }
+      this.#apply(fold, entry);
+      if (update !== undefined)
+        for (const [path, file] of fold.overlay)
+          if (file.base !== (base.ids.get(path) ?? null)) invalid();
+    }
+    if (fold.head !== end) invalid();
+    if (point !== undefined) {
+      const { head, revision, version, view } = fold.base;
+      const paths = this.#changedPaths(fold);
+      if (
+        head !== point.base.head ||
+        revision !== point.base.revision ||
+        version !== point.base.version ||
+        view !== point.base.view ||
+        paths.length !== point.changes.length ||
+        point.changes.some((change, i) => {
+          const file = fold.overlay.get(change.path);
+          return (
+            paths[i] !== change.path ||
+            file?.base !== change.before ||
+            file.now !== change.after
+          );
+        }) ||
+        revisionId(contentOf(base, point.changes)) !== point.revision
+      )
+        invalid();
+    }
+    return { fold, base };
+  }
+
+  async #deliveryAccess(
+    at: Served,
+    read: Authorization,
+    id: string,
+    exact: boolean
+  ) {
+    const state = await this.#open(at, id);
+    await this.#syncMembers(state);
+    const access = this.#access(read, state);
+    if (exact)
+      for (const path of read.paths) this.#within(access, path, 'read');
+    return { state, access, members: state.membersVersion };
+  }
+
+  // Re-read mutable inputs after buffering. Revocations acknowledged by
+  // another node before the final recheck must stop even an all-hit read.
+  async #release(at: Served, read: Authorization, pin: DeliveryPin) {
+    const { tenant, repo } = at;
+    if (pin[0] === 'workspace' || pin[0] === 'checkpoint') {
+      const { state, members } = await this.#deliveryAccess(
+        at,
+        read,
+        pin[1],
+        false
+      );
+      if (pin[4] !== members) throw stale();
+      if (pin[0] === 'workspace') {
+        await this.#syncJournal(state);
+        if (state.seq !== pin[2] || state.head !== pin[3]) throw stale();
+        await this.#verifyTail(state);
+        await this.#syncJournal(state);
+        if (state.seq !== pin[2] || state.head !== pin[3]) throw stale();
+      } else if (
+        (await this.#readCheckpoint(state.meta, pin[2]))?.id !== pin[3]
+      )
+        throw stale();
+      await this.#syncMembers(state);
+      if (state.membersVersion !== members) throw stale();
+    } else if (
+      pin[0] === 'latest' &&
+      (await this.#authority.head(tenant, repo, pin[1]))?.version !== pin[2]
+    )
+      throw stale();
+    if ((await this.#served(tenant, repo)) !== at.generation) throw stale();
+    await this.#authority.recheck(read);
+    if (this.#authority.policy(tenant).version !== read.policyVersion)
+      throw stale();
+  }
+
+  /** A readable listing with no cursor or revision derived from hidden files. */
+  async project(
+    read: Authorization,
+    id: string,
+    input: ProjectionInput
+  ): Promise<Projection> {
+    const {
+      prefix = '',
+      after,
+      limit = CALL_FILES,
+      at: requested,
+      acknowledged,
+    } = parseProjection(input);
+    const at = await this.#enter(read, 'read');
+    const { state, access, members } = await this.#deliveryAccess(
+      at,
+      read,
+      id,
+      false
+    );
+    await this.#syncJournal(state);
+    if (acknowledged !== undefined)
+      await this.#acknowledged(state, acknowledged);
+    const { fold, base } = await this.#deliveryTree(at, state);
+    fold.membersVersion = members;
+    const snapshot = this.#snapshot(
+      fold,
+      base,
+      read,
+      access,
+      requested === 'current'
+        ? { seq: fold.seq, entry: fold.head, membersVersion: members }
+        : requested
+    );
+    if (
+      after !== undefined &&
+      (!after.startsWith(prefix) ||
+        !access.allows(after) ||
+        this.#current(fold, base, after) === null)
+    )
+      malformed();
+    const entries: [string, string][] = [];
+    let next: string | null = null;
+    for (const file of this.#walk(fold, base, { prefix, after })) {
+      if (!access.allows(file.path)) continue;
+      if (entries.length === limit) {
+        next = entries[entries.length - 1][0];
+        break;
+      }
+      entries.push([file.path, file.contentId]);
+    }
+    await this.#release(at, read, [
+      'workspace',
+      id,
+      fold.seq,
+      fold.head,
+      members,
+    ]);
+    return { projection: 'delivery-v1', at: snapshot, entries, next };
+  }
+
+  async #selection(
+    at: Served,
+    read: Authorization,
+    target: DeliveryTarget
+  ): Promise<{ pin: DeliveryPin; files: ReadonlyMap<string, string> }> {
+    if (target[0] === 'view' || target[0] === 'latest') {
+      const [kind, view, version] = target;
+      const { history, latest } = await this.#deliveryHistory(at, view);
+      if (kind === 'latest' && version !== null && version !== latest.version)
+        throw stale();
+      const head = history.get(version ?? latest.version);
+      if (head === undefined)
+        throw new WorkspaceError('not_found', 'not found');
+      return {
+        pin: [kind, view, head.version],
+        files: (await this.#base(head)).ids,
+      };
+    }
+    const [kind, id, seq, entry, version] = target;
+    const { state, members } = await this.#deliveryAccess(at, read, id, true);
+    if (version !== undefined && version !== members) throw stale();
+    let point: CheckpointRecord | undefined;
+    let pin: DeliveryPin;
+    if (kind === 'workspace') {
+      await this.#syncJournal(state);
+      if (seq !== state.seq || entry !== state.head) throw stale();
+      pin = [kind, id, seq, entry, members];
+    } else {
+      point = await this.#readCheckpoint(state.meta, seq);
+      if (point === undefined)
+        throw new WorkspaceError('not_found', 'not found');
+      if (entry !== undefined && point.id !== entry) throw stale();
+      pin = ['checkpoint', id, seq, point.id, members];
+    }
+    const { fold, base } = await this.#deliveryTree(at, state, point);
+    if (kind === 'workspace' && (fold.seq !== seq || fold.head !== entry))
+      throw stale();
+    return { pin, files: withOverlay(base, fold) };
+  }
+
+  /** Serve only paths signed by this reader. A manifest never grants access. */
+  async delivery(
+    read: Authorization,
+    target: DeliveryTarget,
+    nonce: string,
+    objects?: ObjectRequest
+  ): Promise<Uint8Array> {
+    const at = await this.#enter(read, 'read');
+    const { pin, files } = await this.#selection(at, read, target);
+    const rows = await this.#delivery.rows(
+      this.#backend,
+      read,
+      at.generation,
+      files
+    );
+    const manifest: Manifest = [
+      1,
+      this.#authority.did,
+      at.tenant,
+      at.repo,
+      at.generation,
+      read.principal,
+      read.subject,
+      read.policyVersion,
+      pin,
+      selectionRevision(rows),
+      rows,
+    ];
+    const id = manifestId(manifest);
+    if (objects !== undefined && objects.id !== id) throw stale();
+    const result =
+      objects === undefined
+        ? {
+            manifest,
+            id,
+            signature: await this.#authority.signDeliveryReceipt(
+              read,
+              id,
+              nonce
+            ),
+          }
+        : {
+            id,
+            parts: await this.#delivery.parts(
+              this.#backend,
+              this.#custody,
+              read,
+              at.generation,
+              rows,
+              objects
+            ),
+          };
+    const reply = new TextEncoder().encode(JSON.stringify(result));
+    await this.#release(at, read, pin);
+    return reply;
   }
 
   // Every page and object must come from the same readable tree. A path

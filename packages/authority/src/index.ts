@@ -83,6 +83,7 @@ export type {
 } from './policy';
 export {
   checkActionProof,
+  deliveryReceiptBytes,
   proveAction,
   proveIssue,
   proveRevoke,
