@@ -59,9 +59,11 @@ import {
 } from '@thaddeus.run/workspace';
 import { DurableObject } from 'cloudflare:workers';
 
+import { cancelForKey } from '../../runner/admission';
 import type { HubEnv } from '../env';
 import { formatBytes } from '../lib/bytes';
 import { MAILBOX } from '../server/email';
+import { AgentSessions } from './agents';
 import { type CheckRequest, runCheck } from './check';
 import {
   type Outcome,
@@ -162,6 +164,7 @@ export interface CheckSlice {
 }
 
 interface Service {
+  readonly agents: AgentSessions;
   readonly backend: DurableBackend;
   readonly authority: Authority;
   readonly custody: KeyCustody;
@@ -298,6 +301,7 @@ export class TenantObject extends DurableObject<HubEnv> {
       });
       const workspaces = __HUB_LOCAL__ ? published : new Workspaces(options);
       this.#service = {
+        agents: new AgentSessions(ctx.storage.sql),
         backend,
         authority,
         custody,
@@ -484,17 +488,86 @@ export class TenantObject extends DurableObject<HubEnv> {
     });
   }
 
-  async issue(request: IssueRequest, proof: Proof): Promise<Outcome<Issued>> {
-    return this.#run(() => {
+  async issue(
+    request: IssueRequest,
+    proof: Proof,
+    publicReader = false
+  ): Promise<Outcome<Issued>> {
+    return this.#run(async () => {
       this.#mine(request.tenant);
-      return this.#svc().authority.issue(request, proof);
+      const { authority, agents } = this.#svc();
+      const issued = await authority.issue(request, proof);
+      if (!publicReader && issued.claims.kind !== 'human')
+        agents.issued(issued.claims);
+      return issued;
     });
+  }
+
+  async agentSessions(admin: string, before: number) {
+    return this.#run(() => {
+      const { authority, agents } = this.#svc();
+      if (!authority.policy(this.#tenant).admins.includes(admin))
+        throw new TrustedError('policy_denied', 'Admin required');
+      return agents.list(before);
+    });
+  }
+
+  // End the old credentials before changing a standing grant. Block new
+  // issuance between the two signatures. If publication fails, the old
+  // policy remains visible and the admin can retry without reviving a token.
+  async revokeAgent(
+    request: RevokeRequest,
+    proof: Proof,
+    version: number,
+    replacement: { change: PolicyChange; proof: Proof } | null
+  ): Promise<Outcome<null>> {
+    return this.ctx.blockConcurrencyWhile(() =>
+      this.#run(async () => {
+        this.#mine(request.tenant);
+        const { authority, agents, backend } = this.#svc();
+        const policy = authority.policy(this.#tenant);
+        if (policy.version !== version)
+          throw new TrustedError('conflict', 'Policy changed');
+        if (
+          !('did' in request.target) ||
+          !policy.admins.includes(request.actor)
+        )
+          throw new TrustedError('policy_denied', 'Admin required');
+        const { did } = request.target;
+        const member = policy.members.find((m) => m.subject === did);
+        if (
+          member?.kind === 'human' ||
+          (member === undefined && !agents.has(did))
+        )
+          throw new TrustedError('policy_denied', 'Unknown agent');
+        await authority.revoke(request, proof);
+        // Throwing out of blockConcurrencyWhile resets the object and can
+        // roll back revocation. Return a refusal and keep the key visible
+        // for retry even when it has no standing grant.
+        try {
+          this.#maybeFail('cancelForKey');
+          await cancelForKey(backend, this.#tenant, did);
+        } catch {
+          throw new TrustedError(
+            'cancellation_failed',
+            'Credentials revoked. Retry to finish cancelling checks.'
+          );
+        }
+        agents.revoked(request, true);
+        if (replacement !== null) {
+          this.#mine(replacement.change.tenant);
+          await authority.changePolicy(replacement.change, replacement.proof);
+        }
+        return null;
+      })
+    );
   }
 
   async revoke(request: RevokeRequest, proof: Proof): Promise<Outcome<null>> {
     return this.#run(async () => {
       this.#mine(request.tenant);
       await this.#svc().authority.revoke(request, proof);
+      this.#svc().agents.revoked(request);
       return null;
     });
   }

@@ -128,7 +128,7 @@ export async function authorizePublic(
       kind: 'worker',
       grants: [{ repo, scopes: ['read'], paths: ['**'] }],
     };
-    const outcome = await tenant.issue(request, proveIssue(key, request));
+    const outcome = await tenant.issue(request, proveIssue(key, request), true);
     if (!outcome.ok) {
       if (
         outcome.code === 'not_a_member' ||

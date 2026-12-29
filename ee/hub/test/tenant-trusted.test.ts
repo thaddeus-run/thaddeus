@@ -1684,6 +1684,146 @@ describe('remote workspaces through signed hub routes', () => {
     }
   });
 
+  test('THA-57: only a current admin can grant and revoke worker access, including its queued agent checks', async () => {
+    const path = `/api/orgs/${org}/agents`;
+    const list = async () =>
+      (await alice.fetch(path)).json<{
+        version: number;
+        sessions: { subject: string }[];
+        revocations: { actor: string; subject: string }[];
+      }>();
+    const worker = Identity.create();
+    const grants = [
+      { repo: 'app', scopes: ['read', 'edit', 'execute'], paths: ['**'] },
+    ] as const;
+    const grant = {
+      action: 'grant',
+      kind: 'worker',
+      subject: worker.did,
+      grants,
+    };
+    const version = (await list()).version;
+    expect((await alice.json(path, { ...grant, version })).status).toBe(204);
+    const session = () =>
+      openSession({
+        url: dev.base + '/api/trusted/' + org,
+        tenant: orgId,
+        service: orgService,
+        principal: worker,
+        kind: 'worker',
+        grants,
+      });
+    const direct = await session();
+    const {
+      client,
+      key,
+      url,
+      session: issued,
+    } = await agent(worker, ['read', 'edit', 'execute']);
+    const { id } = await client.create({ name: 'agent access' });
+    await client.share(
+      id,
+      [{ did: aliceWeb, scopes: ['read'], paths: ['**'] }],
+      0
+    );
+    const checkpoint = await client.checkpoint(id, 'queued');
+    const target = { kind: 'build', checkpoint } as const;
+    const opts = { url, tenant: orgId, repo: 'app', key, token: issued.token };
+    expect(
+      (
+        await checkpointCheck(opts, id, {
+          ...target,
+          action: 'queue',
+          paths: ['src/main.rs'],
+          args: [],
+          artifacts: [],
+        })
+      ).status
+    ).toBe('queued');
+
+    const before = await list();
+    expect(before.sessions).toContainEqual(
+      expect.objectContaining({
+        kind: 'agent',
+        subject: key.did,
+        principal: worker.did,
+        grants: [
+          { repo: 'app', scopes: ['edit', 'execute', 'read'], paths: ['**'] },
+        ],
+        expiresAt: issued.expiresAt,
+      })
+    );
+    expect(JSON.stringify(before)).not.toContain(direct.token);
+    expect(JSON.stringify(before)).not.toContain(orgId);
+    expect(
+      (await alice.json(path, { ...grant, version: before.version })).status
+    ).toBe(409);
+    const revoke = {
+      action: 'revoke',
+      subject: worker.did,
+      version: before.version,
+    };
+    const other = await signInByMagicLink(dev.base, 'dave@hub.test');
+    expect((await createOrg(other, 'other-' + randomHex(4))).status).toBe(201);
+    for (const res of [
+      await other.fetch(path),
+      await other.json(path, revoke),
+    ]) {
+      expect([res.status, await res.text()]).toEqual([404, NOT_FOUND]);
+    }
+    expect((await alice.json(path, { ...revoke, version })).status).toBe(409);
+    expect(
+      (await alice.json(path, { ...revoke, subject: aliceWeb })).status
+    ).toBe(404);
+    await client.get(id);
+    expect((await alice.json(path, { ...revoke, actor: key.did })).status).toBe(
+      204
+    );
+    expect((await wsRefusal(session())).code).toBe('not_a_member');
+    expect(
+      checkpointCheck(opts, id, { ...target, action: 'dispatch' })
+    ).rejects.toThrow('revoked');
+    await evict(dev, orgId);
+    const after = await list();
+    expect(after.revocations).toContainEqual(
+      expect.objectContaining({ actor: aliceWeb, subject: worker.did })
+    );
+    expect(after.sessions.some((s) => s.subject === key.did)).toBe(false);
+    expect(
+      await (
+        await alice.fetch(
+          `/api/workspaces/${org}/app?workspace=${id}&check=build-${checkpoint.id}`
+        )
+      ).json()
+    ).toMatchObject({ run: { status: 'cancelled', attempt: 0 } });
+    expect(
+      (await alice.json(path, { ...grant, version: after.version })).status
+    ).toBe(204);
+    await session();
+    expect((await wsRefusal(client.get(id))).code).toBe('revoked');
+
+    // A delegated key has no policy entry to retry from if the runner fails.
+    const delegated = await agent(worker);
+    const retry = {
+      action: 'revoke',
+      subject: delegated.key.did,
+      version: (await list()).version,
+    };
+    await fetch(`${dev.base}/__test/tenant/${orgId}/fail?method=cancelForKey`, {
+      method: 'POST',
+    });
+    expect((await alice.json(path, retry)).status).toBe(500);
+    await evict(dev, orgId);
+    expect((await wsRefusal(delegated.client.session())).code).toBe('revoked');
+    expect(
+      (await list()).sessions.some((s) => s.subject === retry.subject)
+    ).toBe(true);
+    expect((await alice.json(path, retry)).status).toBe(204);
+    expect(
+      (await list()).sessions.some((s) => s.subject === retry.subject)
+    ).toBe(false);
+  });
+
   test('THA-66: an agent runs a failing test and the inspector follows its retry', async () => {
     if (
       process.platform !== 'linux' ||

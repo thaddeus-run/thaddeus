@@ -187,6 +187,13 @@ export class RunQueue {
       );
   }
 
+  // Attribute the attempt to the holder and the member behind it, so
+  // revoking either key also frees the tenant's outstanding slot.
+  get #owner() {
+    const { principal, subject } = this.#execute;
+    return { principal, subject };
+  }
+
   async schedule(
     request: Request,
     environment: WorkerEnvironment
@@ -263,13 +270,21 @@ export class RunQueue {
       status: 'queued',
     };
     const record: RunRecord = {
+      owner: this.#owner,
       state,
       leaseUntil: null,
       definition: await custody.seal(this.#edit, key, encodeRecord(definition)),
     };
-    const result = await enqueue(backend, tenant, key, record, {
-      absent: true,
-    });
+    const result = await enqueue(
+      backend,
+      tenant,
+      key,
+      record,
+      {
+        absent: true,
+      },
+      () => this.#service.authority.check(this.#execute)
+    );
     if (result.status === 'written') return state;
     const prior = await this.#load(id);
     if (
@@ -387,8 +402,9 @@ export class RunQueue {
       this.#service.backend,
       this.#read.tenant,
       key,
-      { state, definition, leaseUntil: null },
-      { version }
+      { state, definition, leaseUntil: null, owner: this.#owner },
+      { version },
+      () => this.#service.authority.check(this.#execute)
     );
     if (result.status === 'conflict')
       throw new WorkspaceError('conflict', 'Check attempt changed');
@@ -601,6 +617,8 @@ export class RunQueue {
       if (now >= until || (output !== undefined && output.expiresAt <= now))
         return false;
       const next: RunRecord = {
+        owner: record.owner ?? this.#owner,
+        dispatchedBy: this.#execute.principal,
         queuedAt: status === 'lost' ? now : record.queuedAt,
         startedAt,
         definition: record.definition,

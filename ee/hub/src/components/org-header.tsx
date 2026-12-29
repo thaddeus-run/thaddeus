@@ -5,12 +5,11 @@ import { open, SegHere } from './repo-header';
 
 const app = getRouteApi('/_app');
 
-// An organization's name and handle and the three pages its admins have:
-// who is in it, what it uses, and its settings. The name comes from the
+// An organization's name and handle and the pages its admins can open. The name comes from the
 // rail's data, since the pages themselves are loaded by handle.
 export function OrgHeader(props: {
   readonly org: string;
-  readonly current: 'members' | 'usage' | 'general';
+  readonly current: 'members' | 'agents' | 'usage' | 'general';
 }): ReactNode {
   const { org, current } = props;
   const name =
@@ -29,6 +28,14 @@ export function OrgHeader(props: {
         >
           {current === 'members' && <SegHere id={`seg-org:${org}`} />}
           Members
+        </Link>
+        <Link
+          to="/$org/settings/agents"
+          params={{ org }}
+          {...open(current === 'agents')}
+        >
+          {current === 'agents' && <SegHere id={`seg-org:${org}`} />}
+          Agents
         </Link>
         <Link
           to="/$org/settings/usage"
