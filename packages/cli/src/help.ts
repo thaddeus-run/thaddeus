@@ -209,7 +209,7 @@ thaddeus hub agent --renew <file> [--ttl 15m] [--json]
   Protocol, on stdin and stdout, for one agent credential file from
   'thaddeus hub agent'. The tools are the workspace calls under their own
   names: session, create, list, get, files, changes, read, write, patch,
-  edit-targets, query, members, share, checkpoint, checkpoints, propose, approve and land.
+  edit-targets, query, members, share, checkpoint, checkpoints, propose, queue, approve and land.
   Each call is signed with the agent's key in the file. The file is read again when it
   changes, so a session renewed with 'thaddeus hub agent --renew' takes
   effect at the next call. stdout carries only JSON-RPC messages, in every

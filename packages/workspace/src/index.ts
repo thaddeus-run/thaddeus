@@ -93,6 +93,7 @@ export {
   QUERY_LINE,
   QUERY_MATCHES,
   QUERY_TEXT,
+  QUEUE_PAGE,
 } from './limits';
 export {
   actionFor,
@@ -151,6 +152,10 @@ export type {
   QueryInput,
   QueryMatch,
   QueryResult,
+  QueueInput,
+  QueueItem,
+  QueuePage,
+  RecordCheckInput,
   ReadInput,
   ReadResult,
   RepositorySearch,

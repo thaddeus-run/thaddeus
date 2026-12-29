@@ -207,6 +207,12 @@ describe('a whole change through tools', () => {
       checkpoint: 'ready',
     });
     expect(proposed.isError).toBe(false);
+    expect((await tool('queue', { workspace: ws })).body.items).toMatchObject([
+      {
+        proposal: { revision: checkpoint.body.revision },
+        state: { kind: 'ready' },
+      },
+    ]);
     const landed = await tool('land', { workspace: ws, checkpoint: 'ready' });
     const base = created.body.base as { version: number };
     expect(landed.body).toMatchObject({

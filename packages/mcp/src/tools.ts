@@ -4,6 +4,7 @@ import {
   type FileEdit,
   type FilePatchRequest,
   type FileRequest,
+  QUEUE_PAGE,
   type ReadResult,
   type TransactionRequest,
   WorkspaceClient,
@@ -433,6 +434,22 @@ export const TOOLS: readonly ToolDefinition[] = [
     annotations: READ,
   },
   {
+    name: 'queue',
+    title: 'Review proposed checkpoints',
+    description:
+      'List landing attempts and current gates for your key. Pass next as after, or poll the same page with known set to its version. Unchanged pages return null items.',
+    inputSchema: object(
+      {
+        workspace,
+        after: { type: 'integer', minimum: 0 },
+        known: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+        ...page(QUEUE_PAGE),
+      },
+      ['workspace']
+    ),
+    annotations: READ,
+  },
+  {
     name: 'propose',
     title: 'Propose a checkpoint for landing',
     description:
@@ -789,6 +806,11 @@ async function call(
       return client.checkpoints(
         given(args, 'workspace'),
         some(args, ['after', 'limit'])
+      );
+    case 'queue':
+      return client.queue(
+        given(args, 'workspace'),
+        some(args, ['after', 'limit', 'known'])
       );
     case 'propose':
       return client.propose(given(args, 'workspace'), checkpointOf(args));

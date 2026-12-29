@@ -210,6 +210,20 @@ export interface AdvanceInput {
   readonly actorClaims?: readonly ActorClaim[];
 }
 
+/** Current gates for the caller as prospective integrator. A read never reserves an attempt. */
+export interface LandingStatus {
+  readonly policyVersion: number;
+  readonly requiredApprovals: number;
+  readonly approvals: number;
+  readonly checks: readonly {
+    readonly name: string;
+    readonly outcome: 'pending' | 'pass' | 'fail';
+    readonly run: number;
+  }[];
+  readonly escalation: 'human_review' | 'attempt_limit' | 'veto' | null;
+  readonly evidence: readonly string[];
+}
+
 export interface LandInput {
   readonly view: string;
   // The caller's identifier for this landing, unique per principal and view.
@@ -604,6 +618,20 @@ const attemptKey = (
     'thaddeus.authority.attempt',
     JSON.stringify([principal, attempt])
   )}`;
+// Consecutive, immutable receipts let a worker retry an old run and let
+// land check for its successor in the same publication order as the head.
+function checkPrefix(
+  { tenant, repo }: { tenant: string; repo: string },
+  proposal: string,
+  policyVersion: number,
+  name: string
+): string {
+  return `authority/check/${tenant}/${digest(
+    'thaddeus.authority.check.v1',
+    JSON.stringify([repo, proposal, policyVersion, name])
+  )}/`;
+}
+
 const evidenceKey = (tenant: string, id: string): string =>
   `authority/evidence/${tenant}/${id}`;
 
@@ -2166,7 +2194,12 @@ export class Authority {
               tenant,
               `${prefix}${pad(record.version, 12)}`,
               record,
-              () => this.#gatesMoved(tenant, repo, record.view, gates, round)
+              async () => {
+                if (await this.#gatesMoved(tenant, repo, view, gates, round))
+                  return true;
+                await this.#assertCurrentChecks(records, attempt);
+                return false;
+              }
             );
             if (published === 'retry') continue;
             if (!published) {
@@ -2333,18 +2366,160 @@ export class Authority {
    * Records the result of a check run on one candidate under an `execute`
    * authorization that reaches every path the candidate changes. Bound like
    * an approval. Only a `pass` satisfies a landing rule, and a landing that
-   * cites a `fail` is refused.
+   * cites a `fail` is refused. A workspace job numbers each run and
+   * supersedes any previous run of that check on the proposal.
    */
-  recordCheck(
+  async recordCheck(
     authorization: Authorization,
     candidate: Candidate,
-    result: CheckResult
+    result: CheckResult,
+    job?: {
+      readonly backend: Backend;
+      readonly proposal: string;
+      readonly policyVersion: number;
+      readonly run: number;
+      readonly storing: () => Promise<void>;
+    }
   ): Promise<EvidenceRecord> {
     assertCheckResult(result);
-    return this.#recordEvidence(authorization, 'execute', candidate, {
-      name: result.name,
-      outcome: result.outcome,
+    const check = { name: result.name, outcome: result.outcome };
+    if (job === undefined)
+      return this.#recordEvidence(authorization, 'execute', candidate, check);
+    const { proposal, policyVersion, run } = job;
+    const { tenant, repo } = authorization;
+    if (authorization.scope !== 'execute' || job.backend !== this.#backend)
+      throw new AuthorityError(
+        'scope_denied',
+        'a numbered check needs execute on a verified workspace checkpoint'
+      );
+    assertAttempt(proposal);
+    if (!Number.isSafeInteger(run) || run < 1)
+      throw new AuthorityError('malformed', 'a check run starts at one');
+    await this.recheck(authorization);
+    const policy = this.policy(tenant);
+    if (policy.version !== policyVersion)
+      throw new AuthorityError('stale_result', 'the check policy changed');
+    if (
+      landingRule(policy, repo, candidate.view)?.checks.includes(check.name) !==
+      true
+    )
+      throw new AuthorityError(
+        'malformed',
+        'the landing policy does not require this check'
+      );
+    const prefix = checkPrefix(
+      authorization,
+      proposal,
+      policyVersion,
+      check.name
+    );
+    const key = prefix + run;
+    const receipt = async () => {
+      const id = await this.#read<string>(key);
+      if (id === undefined) return;
+      const prior = await this.evidence(tenant, id);
+      if (
+        prior === null ||
+        prior.proposal !== proposal ||
+        prior.policyVersion !== policyVersion ||
+        prior.check?.name !== check.name ||
+        prior.check.run !== run
+      )
+        throw new AuthorityError(
+          'invalid_claim',
+          'missing or mismatched check receipt'
+        );
+      if (
+        prior.requestedBy.subject !== authorization.subject ||
+        prior.requestedBy.principal !== authorization.principal ||
+        prior.check.outcome !== check.outcome
+      )
+        throw new AuthorityError(
+          'retry_reused',
+          'this run already recorded another result'
+        );
+      return prior;
+    };
+    const prior = await receipt();
+    if (prior !== undefined) return prior;
+    if (run > 1 && (await this.#read<string>(prefix + (run - 1))) === undefined)
+      throw new AuthorityError(
+        'stale_result',
+        'send the next consecutive check run'
+      );
+    await job.storing();
+    const record = await this.#recordEvidence(
+      authorization,
+      'execute',
+      candidate,
+      { ...check, run },
+      proposal
+    );
+    const won = await this.#publish(tenant, key, record.id, async () => {
+      await this.recheck(authorization);
+      if (
+        this.policy(tenant).version !== policyVersion ||
+        ((await this.#currentHead(tenant, repo, record.view))?.id ?? null) !==
+          record.base
+      )
+        throw new AuthorityError(
+          'stale_result',
+          'the check policy or base changed'
+        );
     });
+    if (won === true) return record;
+    const winner = await receipt();
+    if (winner === undefined)
+      throw new AuthorityError('invalid_claim', 'missing check receipt');
+    return winner;
+  }
+
+  // Check again inside the publication slot, after committed landing retries.
+  // A concurrent run either wins this slot or observes the new head.
+  async #assertCurrentChecks(
+    records: readonly EvidenceRecord[],
+    attempt: string
+  ) {
+    for (const record of records) {
+      if (record.check === null) continue;
+      const prefix = checkPrefix(
+        record,
+        attempt,
+        record.policyVersion,
+        record.check.name
+      );
+      const run = record.check.run ?? 0;
+      if (
+        (run > 0 && (await this.#read<string>(prefix + run)) !== record.id) ||
+        (await this.#read<string>(prefix + (run + 1))) !== undefined
+      )
+        throw new AuthorityError('stale_evidence', 'cite the latest check run');
+    }
+  }
+
+  // Find the last consecutive receipt without scanning the history. Doubling
+  // then bisecting takes at most two probes per bit of a safe integer.
+  async #latestCheck(prefix: string) {
+    let run = 0;
+    let id: string | undefined;
+    let upper = 1;
+    for (;;) {
+      const next = await this.#read<string>(prefix + upper);
+      if (next === undefined) break;
+      id = next;
+      run = upper;
+      upper *= 2;
+    }
+    while (upper - run > 1) {
+      const mid = run + Math.floor((upper - run) / 2);
+      const found = await this.#read<string>(prefix + mid);
+      if (found === undefined) upper = mid;
+      else {
+        run = mid;
+        id = found;
+      }
+    }
+    return { run, id };
   }
 
   // Signs and stores one approval or check result. It takes no lock: a
@@ -2353,7 +2528,7 @@ export class Authority {
     authorization: Authorization,
     scope: 'approve' | 'review' | 'execute',
     candidate: Candidate,
-    check: CheckResult | null,
+    check: EvidenceRecord['check'],
     proposal?: string
   ): Promise<EvidenceRecord> {
     const { claims, action } = internalsOf(authorization);
@@ -2454,7 +2629,8 @@ export class Authority {
     policy: TenantPolicy,
     content: HeadContent,
     ids: readonly string[],
-    attempt: string
+    attempt: string,
+    preview = false
   ): Promise<EvidenceRecord[]> {
     const records: EvidenceRecord[] = [];
     for (const id of ids) {
@@ -2491,6 +2667,7 @@ export class Authority {
         );
       }
       if (this.#isRevoked(recorderOf(record))) {
+        if (preview) continue;
         stale('was recorded with a credential that has since been revoked');
       }
       records.push(record);
@@ -2501,10 +2678,11 @@ export class Authority {
   // One budget per base, shared by every agent. Each slot is immutable.
   // A retry can add evidence without spending again, but changing content
   // under the same attempt id cannot reuse a slot.
-  async #claimAttempt(
+  async #attemptAvailable(
     content: HeadContent,
     attempt: string,
-    limit: number
+    limit: number,
+    spend: boolean
   ): Promise<boolean> {
     const { tenant, repo, view, previous, revision, paths } = content;
     const prefix = `authority/resolution/${viewPath(tenant, repo, view)}${previous ?? 'initial'}/`;
@@ -2514,17 +2692,156 @@ export class Authority {
     );
     for (let slot = 0; slot < limit; slot++) {
       const key = prefix + slot;
-      if (
-        (await this.#create(key, id)) ||
-        (await this.#read<string>(key)) === id
-      )
-        return true;
+      if (spend && (await this.#create(key, id))) return true;
+      const used = await this.#read<string>(key);
+      if (used === id || (!spend && used === undefined)) return true;
     }
     return false;
   }
 
-  // Attempted candidates spend budget even if checks fail. Only a separate
-  // human session can clear an escalation, never its delegated agent key.
+  /** Evaluate indexed workspace evidence under the same gates as land, without spending budget. */
+  async landingStatus(
+    authorization: Authorization,
+    candidate: Candidate & {
+      readonly id: string;
+      readonly baseVersion: number;
+    },
+    ids: readonly string[]
+  ): Promise<LandingStatus> {
+    const { tenant, repo } = authorization;
+    const { view, base, revision, paths } = canonicalCandidate(candidate);
+    if (
+      authorization.scope !== 'read' ||
+      !paths.every((path) => authorization.allows(path))
+    )
+      throw new AuthorityError(
+        'scope_denied',
+        'review needs read access to every changed path'
+      );
+    // A reviewer can be the integrator, so keep room for one self-approval.
+    if (ids.length > MAX_EVIDENCE + 1)
+      throw new AuthorityError('malformed', 'too many review records');
+    await this.recheck(authorization);
+    const vetoes = await this.#syncVetoes(tenant, repo, view);
+    const policy = this.policy(tenant);
+    const content = {
+      tenant,
+      repo,
+      view,
+      previous: base,
+      revision,
+      paths,
+      version: candidate.baseVersion + 1,
+    };
+    const runs = await Promise.all(
+      (landingRule(policy, repo, view)?.checks ?? []).map((name) =>
+        this.#latestCheck(
+          checkPrefix(content, candidate.id, policy.version, name)
+        )
+      )
+    );
+    const records = await this.#citedEvidence(
+      policy,
+      content,
+      [...ids, ...runs.flatMap(({ id }) => (id === undefined ? [] : [id]))],
+      candidate.id,
+      true
+    );
+    const status = await this.#requirements(
+      policy,
+      content,
+      records,
+      authorization,
+      candidate.id,
+      false,
+      runs
+    );
+    return this.#blockingVeto(policy, vetoes, paths) === undefined
+      ? status
+      : { ...status, escalation: 'veto' };
+  }
+
+  // A human can satisfy both gates. Choose that approval first so a ready
+  // candidate always fits in a single evidence list, even at the policy limit.
+  async #requirements(
+    policy: TenantPolicy,
+    content: HeadContent,
+    records: readonly EvidenceRecord[],
+    actor: Pick<CredentialClaims, 'principal' | 'subject'>,
+    attempt: string | undefined,
+    spend: boolean,
+    runs?: readonly { run: number }[]
+  ): Promise<LandingStatus> {
+    const { repo, view, paths } = content;
+    const rule = landingRule(policy, repo, view);
+    const approvals = records.filter(
+      (record) =>
+        record.kind === 'approval' &&
+        record.requestedBy.principal !== actor.principal &&
+        record.requestedBy.subject !== actor.subject
+    );
+    const human = approvals.find(
+      ({ requestedBy }) =>
+        requestedBy.kind === 'human' &&
+        requestedBy.subject === requestedBy.principal &&
+        memberOf(policy, requestedBy.principal)?.kind === 'human'
+    );
+    const automation = rule?.automation;
+    let escalation: LandingStatus['escalation'] = null;
+    if (automation !== undefined && human === undefined) {
+      if (
+        attempt === undefined ||
+        !paths.every((path) =>
+          reaches(automation.paths, automation.except ?? [], path)
+        )
+      )
+        escalation = 'human_review';
+      else if (
+        !(await this.#attemptAvailable(
+          content,
+          attempt,
+          automation.maxAttempts,
+          spend
+        ))
+      )
+        escalation = 'attempt_limit';
+    }
+    const distinct = new Map<string, string>();
+    if (human !== undefined)
+      distinct.set(human.requestedBy.principal, human.id);
+    for (const approval of approvals) {
+      const { principal } = approval.requestedBy;
+      if (!distinct.has(principal)) distinct.set(principal, approval.id);
+    }
+    const requiredApprovals = rule?.approvals ?? 0;
+    const eligible = [...distinct.values()];
+    const evidence = eligible.slice(
+      0,
+      Math.max(
+        requiredApprovals,
+        automation !== undefined && human !== undefined ? 1 : 0
+      )
+    );
+    const checks = (rule?.checks ?? []).map((name, i) => {
+      const match = records.find((record) => record.check?.name === name);
+      if (match?.check?.outcome === 'pass') evidence.push(match.id);
+      return {
+        name,
+        outcome: match?.check?.outcome ?? ('pending' as const),
+        run: runs?.[i].run ?? 0,
+      };
+    });
+    return {
+      policyVersion: policy.version,
+      requiredApprovals,
+      approvals: eligible.length,
+      checks,
+      escalation,
+      evidence,
+    };
+  }
+
+  // Attempted candidates spend budget even if checks fail.
   async #assertRules(
     policy: TenantPolicy,
     content: HeadContent,
@@ -2532,40 +2849,25 @@ export class Authority {
     claims: CredentialClaims,
     attempt?: string
   ): Promise<void> {
-    const { repo, view, paths } = content;
-    const rule = landingRule(policy, repo, view);
-    const approvals = records.filter(
-      (record) =>
-        record.kind === 'approval' &&
-        record.requestedBy.principal !== claims.principal &&
-        record.requestedBy.subject !== claims.subject
+    const { repo, view } = content;
+    const status = await this.#requirements(
+      policy,
+      content,
+      records,
+      claims,
+      attempt,
+      true
     );
-    const automation = rule?.automation;
-    if (
-      automation !== undefined &&
-      !approvals.some(
-        ({ requestedBy }) =>
-          requestedBy.kind === 'human' &&
-          requestedBy.subject === requestedBy.principal &&
-          memberOf(policy, requestedBy.principal)?.kind === 'human'
-      )
-    ) {
-      if (
-        attempt === undefined ||
-        !paths.every((path) =>
-          reaches(automation.paths, automation.except ?? [], path)
-        )
-      )
-        throw new AuthorityError(
-          'requirements_unmet',
-          `${view} needs human approval outside its automated paths or without a landing attempt`
-        );
-      if (!(await this.#claimAttempt(content, attempt, automation.maxAttempts)))
-        throw new AuthorityError(
-          'requirements_unmet',
-          `${view} needs human approval, automated attempt limit reached (${automation.maxAttempts} per base)`
-        );
-    }
+    if (status.escalation === 'human_review')
+      throw new AuthorityError(
+        'requirements_unmet',
+        `${view} needs human approval outside its automated paths or without a landing attempt`
+      );
+    if (status.escalation === 'attempt_limit')
+      throw new AuthorityError(
+        'requirements_unmet',
+        `${view} needs human approval, automated attempt limit reached (${landingRule(policy, repo, view)?.automation?.maxAttempts} per base)`
+      );
     for (const record of records) {
       if (record.check?.outcome === 'fail') {
         throw new AuthorityError(
@@ -2574,28 +2876,17 @@ export class Authority {
         );
       }
     }
-    if (rule === undefined) return;
-    const approvers = new Set(
-      approvals.map((record) => record.requestedBy.principal)
-    );
-    if (approvers.size < rule.approvals) {
+    if (status.approvals < status.requiredApprovals)
       throw new AuthorityError(
         'requirements_unmet',
-        `${view} needs approvals from ${rule.approvals} principals besides the one landing, and this landing has ${approvers.size}`
+        `${view} needs approvals from ${status.requiredApprovals} principals besides the one landing, and this landing has ${status.approvals}`
       );
-    }
-    for (const name of rule.checks) {
-      if (
-        !records.some(
-          (record) =>
-            record.check?.name === name && record.check.outcome === 'pass'
-        )
-      ) {
+    for (const check of status.checks) {
+      if (check.outcome !== 'pass')
         throw new AuthorityError(
           'requirements_unmet',
-          `${view} needs a passing ${name} check`
+          `${view} needs a passing ${check.name} check`
         );
-      }
     }
   }
 
@@ -2977,19 +3268,30 @@ export class Authority {
     vetoes: ViewVetoes,
     changed: readonly string[]
   ): void {
+    const block = this.#blockingVeto(policy, vetoes, changed);
+    if (block !== undefined) {
+      const { veto, hit } = block;
+      throw new AuthorityError(
+        'vetoed',
+        `veto ${veto.id} by ${veto.requestedBy.subject} stands over ${hit}: ${veto.reason}`
+      );
+    }
+  }
+
+  #blockingVeto(
+    policy: TenantPolicy,
+    vetoes: ViewVetoes,
+    changed: readonly string[]
+  ) {
     for (const entry of vetoes.entries.values()) {
       const { veto, status } = this.#vetoState(policy, entry);
       if (status !== 'standing') continue;
       const hit = changed.find((path) =>
         reaches(veto.paths, veto.except, path)
       );
-      if (hit !== undefined) {
-        throw new AuthorityError(
-          'vetoed',
-          `veto ${veto.id} by ${veto.requestedBy.subject} stands over ${hit}: ${veto.reason}`
-        );
-      }
+      if (hit !== undefined) return { veto, hit };
     }
+    return undefined;
   }
 
   /** Every audit record for a tenant, oldest first. */
@@ -3076,7 +3378,7 @@ export class Authority {
       if (
         root !== 'authority' ||
         owner !== tenant ||
-        !['head', 'policy', 'vetolog', 'revocation'].includes(kind)
+        !['head', 'policy', 'vetolog', 'revocation', 'check'].includes(kind)
       ) {
         throw new AuthorityError(
           'invalid_claim',

@@ -1,0 +1,146 @@
+import {
+  type Authority,
+  type Authorization,
+  type EvidenceRecord,
+  MAX_EVIDENCE,
+} from '@thaddeus.run/authority';
+import {
+  type Backend,
+  decodeRecord,
+  encodeRecord,
+  hasConditionalWrites,
+} from '@thaddeus.run/store';
+
+import { WorkspaceError } from './errors';
+import { APPEND_TRIES } from './limits';
+import type { QueueItem, RecordCheckInput } from './protocol';
+import { digest, type ProposalRecord, workspacePrefix } from './records';
+
+interface Approval {
+  readonly by: string;
+  readonly signer: string;
+  readonly id: string;
+}
+
+export function reviewPrefix(
+  auth: Authorization,
+  proposal: ProposalRecord
+): string {
+  return `${workspacePrefix(auth.tenant, auth.repo, proposal.workspace)}review/${proposal.id}/`;
+}
+
+function approvals(bytes?: Uint8Array): readonly Approval[] {
+  return bytes === undefined ? [] : (decodeRecord(bytes) as Approval[]);
+}
+
+// The index only discovers evidence. The authority verifies every signature,
+// candidate, policy and revocation again before it counts anything.
+export async function reviewState(
+  backend: Backend,
+  authority: Authority,
+  auth: Authorization,
+  proposal: ProposalRecord
+): Promise<QueueItem['state']> {
+  const policy = authority.policy(auth.tenant);
+  const rows = approvals(
+    await backend.get(reviewPrefix(auth, proposal) + policy.version)
+  );
+  const status = await authority.landingStatus(
+    auth,
+    proposal,
+    rows.map((row) => row.id)
+  );
+  if (status.policyVersion !== policy.version)
+    throw new WorkspaceError(
+      'stale_result',
+      'the policy changed during review'
+    );
+  const pending =
+    status.approvals < status.requiredApprovals ||
+    status.checks.some((c) => c.outcome !== 'pass');
+  return {
+    ...status,
+    kind:
+      status.escalation !== null ? 'escalated' : pending ? 'pending' : 'ready',
+  };
+}
+
+// Workspace approvals predate the queue. Keep recording them on stores that
+// support atomic creation but cannot replace a shared index conditionally.
+export async function publishReview(
+  backend: Backend,
+  authority: Authority,
+  auth: Authorization,
+  proposal: ProposalRecord,
+  check: RecordCheckInput | undefined,
+  beforeWrite: () => Promise<void>
+): Promise<EvidenceRecord> {
+  const { tenant } = auth;
+  if (check !== undefined) {
+    if (proposal.id !== check.proposal)
+      throw new WorkspaceError('stale_result', 'check names another proposal');
+    return authority.recordCheck(auth, proposal, check, {
+      ...check,
+      backend,
+      storing: beforeWrite,
+    });
+  }
+  const approve = async () => {
+    await beforeWrite();
+    return authority.approve(auth, proposal, {
+      backend,
+      proposal: proposal.id,
+    });
+  };
+  if (!hasConditionalWrites(backend)) return approve();
+  const policy = authority.policy(tenant);
+  const key = reviewPrefix(auth, proposal) + policy.version;
+  // Credential rotation must not let one principal crowd out other reviewers.
+  // Keep the principal's own approval separate from any delegated agent's.
+  const signer = digest(
+    'thaddeus.workspace.approver.v1',
+    JSON.stringify([auth.principal, auth.kind === 'human'])
+  );
+  const by = digest(
+    'thaddeus.workspace.reviewer.v1',
+    JSON.stringify([auth.credential, auth.symbols])
+  );
+  let record: EvidenceRecord | undefined;
+  for (let tries = 0; tries < APPEND_TRIES; tries++) {
+    const current = await backend.getVersioned(key);
+    const rows = approvals(current?.bytes);
+    const prior = rows.find((a) => a.by === by);
+    if (prior !== undefined) {
+      const found = await authority.evidence(tenant, prior.id);
+      if (
+        found === null ||
+        found.proposal !== proposal.id ||
+        found.policyVersion !== policy.version ||
+        found.kind !== 'approval' ||
+        found.requestedBy.credential !== auth.credential
+      )
+        throw new WorkspaceError(
+          'invalid_record',
+          'missing or mismatched approval'
+        );
+      return found;
+    }
+    record ??= await approve();
+    if (record.policyVersion !== policy.version)
+      throw new WorkspaceError(
+        'stale_result',
+        'policy changed while recording evidence'
+      );
+    const next = [
+      ...rows.filter((a) => a.signer !== signer),
+      { by, signer, id: record.id },
+    ].slice(-(MAX_EVIDENCE + 1));
+    const written = await backend.putIf(
+      key,
+      encodeRecord(next),
+      current === undefined ? { absent: true } : { version: current.version }
+    );
+    if (written.status === 'written') return record;
+  }
+  throw new WorkspaceError('conflict', 'review changed concurrently, retry');
+}

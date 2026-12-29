@@ -49,8 +49,11 @@ import {
   type ProposeResult,
   type QueryInput,
   type QueryResult,
+  type QueueInput,
+  type QueuePage,
   readActionFor,
   type ReadResult,
+  type RecordCheckInput,
   requestDigest,
   type RevertInput,
   type RevertResult,
@@ -624,6 +627,22 @@ export class WorkspaceClient {
     input: Omit<CheckpointsInput, 'paths' | 'except'> = {}
   ): Promise<CheckpointsResult> {
     return this.#call('checkpoints', workspace, { ...input }, true);
+  }
+
+  /** Poll a page of proposals and the gates that apply to this caller. */
+  queue(
+    workspace: string,
+    input: Omit<QueueInput, keyof Covered> = {}
+  ): Promise<QueuePage> {
+    return this.#call('queue', workspace, { ...input }, true);
+  }
+
+  /** Publish one completed run. Retry with the same run number and outcome. */
+  recordCheck(
+    workspace: string,
+    input: Omit<RecordCheckInput, keyof Covered>
+  ): Promise<{ readonly id: string }> {
+    return this.#call('record-check', workspace, { ...input }, true);
   }
 
   /**

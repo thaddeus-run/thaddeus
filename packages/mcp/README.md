@@ -52,7 +52,8 @@ workspaces.
 One tool per workspace call, with the names the HTTP routes and the
 `WorkspaceClient` methods of `@thaddeus.run/workspace` use: `session`, `create`,
 `list`, `get`, `files`, `changes`, `read`, `write`, `patch`, `query`, `members`,
-`share`, `checkpoint`, `checkpoints`, `propose` and `land`.
+`share`, `checkpoint`, `checkpoints`, `propose`,
+[`queue`](../workspace/README.md#review-a-proposal), `approve` and `land`.
 
 File content travels as UTF-8 `text`, or as `base64` when it is not text. A
 tool's answer is the service's answer as JSON, in `structuredContent` and as

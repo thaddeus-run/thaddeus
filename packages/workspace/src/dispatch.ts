@@ -26,8 +26,10 @@ import {
   type PatchInput,
   type ProposeInput,
   type QueryInput,
+  type QueueInput,
   readActionFor,
   type ReadInput,
+  type RecordCheckInput,
   type RevertInput,
   type SessionInput,
   type SessionResult,
@@ -259,6 +261,15 @@ export async function callWorkspace(
         authorization,
         id,
         input as CheckpointsInput
+      );
+    case 'queue':
+      return workspaces.queue(authorization, id, input as QueueInput);
+    case 'record-check':
+      return workspaces.recordCheck(
+        authorization,
+        id,
+        input as RecordCheckInput,
+        options
       );
     case 'propose':
       return workspaces.propose(

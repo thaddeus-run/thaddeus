@@ -13,6 +13,7 @@ export type {
   GatePositions,
   Issued,
   LandInput,
+  LandingStatus,
   TtlRule,
 } from './authority';
 export {
@@ -36,6 +37,7 @@ export type {
 } from './custody';
 export { AuthorityError } from './errors';
 export {
+  assertCheckResult,
   CHECK_OUTCOMES,
   MAX_EVIDENCE,
   MAX_VETO_REASON,

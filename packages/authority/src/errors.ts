@@ -24,6 +24,8 @@ export type AuthorityErrorCode =
   | 'bad_ticket'
   | 'invalid_claim'
   | 'decrypt_failed'
+  | 'stale_result'
+  | 'retry_reused'
   | 'stale_evidence'
   | 'requirements_unmet'
   | 'vetoed'
