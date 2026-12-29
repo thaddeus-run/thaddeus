@@ -16,7 +16,9 @@ import {
 import { ready } from '@thaddeus.run/identity';
 import type { HeadRecord } from '@thaddeus.run/log';
 import {
+  type ConsentSource,
   type Cutover,
+  decodeConsent,
   type Entry,
   EVIDENCE_PART_BYTES,
   EVIDENCE_PART_RECORDS,
@@ -34,7 +36,9 @@ import {
   patchFor,
   type PatchProgress,
   type PatchStats,
+  type PinnedView,
   type Progress,
+  repositoryKey,
   type Snapshot,
   type StoredFilePatch,
   type VerifyProgress,
@@ -746,6 +750,45 @@ export class TenantObject extends DurableObject<HubEnv> {
 
   async tree(signed: Signed, view: string): Promise<Outcome<Entry[]>> {
     return this.#read(signed, (m, a) => m.tree(a, view));
+  }
+
+  // A release can describe any path. Only a reader of the entire repository
+  // may use the live source named in the owner's signed cutover consent.
+  async releaseSource(
+    signed: Signed
+  ): Promise<Outcome<ConsentSource & Omit<PinnedView, 'revisions'>>> {
+    return this.#read(signed, async (m, auth) => {
+      if (!isWhole(signed.action) || auth.symbols !== undefined)
+        throw new AuthorityError(
+          'scope_denied',
+          'Releases require full read access'
+        );
+      const { tenant, repo } = auth;
+      const state = await m.status(tenant, repo);
+      if (
+        state?.state !== 'cutover' ||
+        (await m.served(tenant, repo)) !== state.seq
+      )
+        throw new TrustedError('wrong_state', 'Repository is not served');
+      const bytes = await this.#svc().backend.get(
+        `migrate/${tenant}/${repositoryKey(repo)}/consent/${state.consent}`
+      );
+      const consent = decodeConsent(new TextDecoder().decode(bytes));
+      if (
+        consent.id !== state.consent ||
+        consent.tenant !== tenant ||
+        consent.repo !== repo ||
+        consent.service !== this.#svc().authority.did ||
+        consent.source.owner !== state.principal
+      )
+        throw new TrustedError(
+          'invalid_record',
+          'Mismatched migration consent'
+        );
+      const { view, head, version } =
+        consent.views.find((v) => v.view === 'main') ?? consent.views[0];
+      return { ...consent.source, view, head, version };
+    });
   }
 
   // One file at the head, or at `version` when one is given, with no

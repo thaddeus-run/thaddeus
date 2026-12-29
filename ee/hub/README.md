@@ -118,6 +118,51 @@ a version changed, and the web API is `/api/tree`, `/api/raw`, `/api/versions`,
   `RateLimiter` objects. Over a limit the web API answers 429 and the pages send
   the visitor to sign in.
 
+## Reading releases
+
+Open **Releases** at `/:org/:repo/releases` and choose a tag. The address
+`/:org/:repo/releases?tag=v1` opens that release directly. Notes and manifests
+can name any file, so both pages require a signed read over `**` without
+exclusions. A private repository gives other members the shared 404, including
+admins without that grant. A public repository uses its public reader.
+
+Set `HUB_RELEASE_ORIGINS` on the Hub stage to a comma-separated list of trusted
+Thaddeus API origins, such as `https://source.example.org`. Use exact HTTPS
+origins without paths or trailing slashes. Local builds also accept HTTP on
+loopback, for example `HUB_RELEASE_ORIGINS=http://127.0.0.1:4100`. Use that same
+origin when migrating the repository. An empty list disables live reads. Only
+allow servers whose release metadata may be read this way. The keyless API
+itself serves these records without Hub credentials.
+
+On each visit the Hub checks the signed migration consent. The live head of
+`main` (or the first migrated view) must match or extend the owner's signed head
+at migration. The Hub checks `/views` and reads `/views/:view` for longer
+history checks. It reads `/releases?verify=1` for the index or `/releases/:tag`
+for a single record. It never follows redirects. New tags appear without another
+migration, even when the file snapshot predates the tag. The Hub never publishes
+releases, holds release signing keys or stores a second catalog.
+
+The mark covers the release signature and content ID, including the notes and
+manifest. The repository and stored tag must match. The source enforces
+publisher policy and the snapshot at creation. The Hub does not replay that
+policy or download artifact bytes. Compare a file's SHA-256 with the manifest
+before using it. **Download signed release** saves the same fields as
+`thaddeus releases v1 --json`, with a base64 signature.
+
+A damaged tag shows `[unverified]` and hides its contents. Inspect the source
+with `thaddeus verify <source-repo> --server <origin>`. An empty list means the
+source returned no records. **More tags** checks access again and continues the
+list, up to 16 tags at a time. The Hub reduces the batch size when the source
+requires smaller pages. Allow at least two source cursor slots when the view
+history spans multiple pages. One holds the release list while the other checks
+the history. If the cursor expires, reload to start over. For a load failure,
+check source availability, owner and view history. Each read allows eight
+seconds and 32 requests, including head history and empty scan pages. The 20 MiB
+response budget accommodates a full 16 MiB API page plus 4 MiB for those
+additional reads. If a page exceeds these limits, try a direct tag link or use
+`thaddeus releases`. The source's single-tag URL cannot address the path
+segments `.` and `..`.
+
 ## Why a version changed
 
 `/:org/:repo/why/:version` shows who asked for a version and why its changes

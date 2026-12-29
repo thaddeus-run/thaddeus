@@ -33,6 +33,7 @@ import { Route as AppOrgSettingsGeneralRouteImport } from './routes/_app/$org/se
 import { Route as AppOrgSettingsMembersRouteImport } from './routes/_app/$org/settings/members'
 import { Route as AppOrgSettingsUsageRouteImport } from './routes/_app/$org/settings/usage'
 import { Route as OpenOrgRepoIndexRouteImport } from './routes/_open/$org/$repo/index'
+import { Route as OpenOrgRepoReleasesRouteImport } from './routes/_open/$org/$repo/releases'
 import { Route as OpenOrgRepoSearchRouteImport } from './routes/_open/$org/$repo/search'
 import { Route as ApiHubLinkApproveRouteImport } from './routes/api/hub/link/approve'
 import { Route as ApiHubLinkCompleteRouteImport } from './routes/api/hub/link/complete'
@@ -178,6 +179,11 @@ const AppOrgSettingsUsageRoute = AppOrgSettingsUsageRouteImport.update({
 const OpenOrgRepoIndexRoute = OpenOrgRepoIndexRouteImport.update({
   id: '/$org/$repo/',
   path: '/$org/$repo/',
+  getParentRoute: () => OpenRoute,
+} as any)
+const OpenOrgRepoReleasesRoute = OpenOrgRepoReleasesRouteImport.update({
+  id: '/$org/$repo/releases',
+  path: '/$org/$repo/releases',
   getParentRoute: () => OpenRoute,
 } as any)
 const OpenOrgRepoSearchRoute = OpenOrgRepoSearchRouteImport.update({
@@ -349,6 +355,7 @@ export interface FileRoutesByFullPath {
   '/$org/settings/general': typeof AppOrgSettingsGeneralRoute
   '/$org/settings/members': typeof AppOrgSettingsMembersRoute
   '/$org/settings/usage': typeof AppOrgSettingsUsageRoute
+  '/$org/$repo/releases': typeof OpenOrgRepoReleasesRoute
   '/$org/$repo/search': typeof OpenOrgRepoSearchRoute
   '/api/hub/link/approve': typeof ApiHubLinkApproveRoute
   '/api/hub/link/complete': typeof ApiHubLinkCompleteRoute
@@ -401,6 +408,7 @@ export interface FileRoutesByTo {
   '/$org/settings/general': typeof AppOrgSettingsGeneralRoute
   '/$org/settings/members': typeof AppOrgSettingsMembersRoute
   '/$org/settings/usage': typeof AppOrgSettingsUsageRoute
+  '/$org/$repo/releases': typeof OpenOrgRepoReleasesRoute
   '/$org/$repo/search': typeof OpenOrgRepoSearchRoute
   '/api/hub/link/approve': typeof ApiHubLinkApproveRoute
   '/api/hub/link/complete': typeof ApiHubLinkCompleteRoute
@@ -456,6 +464,7 @@ export interface FileRoutesById {
   '/_app/$org/settings/general': typeof AppOrgSettingsGeneralRoute
   '/_app/$org/settings/members': typeof AppOrgSettingsMembersRoute
   '/_app/$org/settings/usage': typeof AppOrgSettingsUsageRoute
+  '/_open/$org/$repo/releases': typeof OpenOrgRepoReleasesRoute
   '/_open/$org/$repo/search': typeof OpenOrgRepoSearchRoute
   '/api/hub/link/approve': typeof ApiHubLinkApproveRoute
   '/api/hub/link/complete': typeof ApiHubLinkCompleteRoute
@@ -510,6 +519,7 @@ export interface FileRouteTypes {
     | '/$org/settings/general'
     | '/$org/settings/members'
     | '/$org/settings/usage'
+    | '/$org/$repo/releases'
     | '/$org/$repo/search'
     | '/api/hub/link/approve'
     | '/api/hub/link/complete'
@@ -562,6 +572,7 @@ export interface FileRouteTypes {
     | '/$org/settings/general'
     | '/$org/settings/members'
     | '/$org/settings/usage'
+    | '/$org/$repo/releases'
     | '/$org/$repo/search'
     | '/api/hub/link/approve'
     | '/api/hub/link/complete'
@@ -616,6 +627,7 @@ export interface FileRouteTypes {
     | '/_app/$org/settings/general'
     | '/_app/$org/settings/members'
     | '/_app/$org/settings/usage'
+    | '/_open/$org/$repo/releases'
     | '/_open/$org/$repo/search'
     | '/api/hub/link/approve'
     | '/api/hub/link/complete'
@@ -852,6 +864,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof OpenOrgRepoIndexRouteImport
       parentRoute: typeof OpenRoute
     }
+    '/_open/$org/$repo/releases': {
+      id: '/_open/$org/$repo/releases'
+      path: '/$org/$repo/releases'
+      fullPath: '/$org/$repo/releases'
+      preLoaderRoute: typeof OpenOrgRepoReleasesRouteImport
+      parentRoute: typeof OpenRoute
+    }
     '/_open/$org/$repo/search': {
       id: '/_open/$org/$repo/search'
       path: '/$org/$repo/search'
@@ -1086,6 +1105,7 @@ const AppRouteChildren: AppRouteChildren = {
 const AppRouteWithChildren = AppRoute._addFileChildren(AppRouteChildren)
 
 interface OpenRouteChildren {
+  OpenOrgRepoReleasesRoute: typeof OpenOrgRepoReleasesRoute
   OpenOrgRepoSearchRoute: typeof OpenOrgRepoSearchRoute
   OpenOrgRepoIndexRoute: typeof OpenOrgRepoIndexRoute
   OpenOrgRepoChangesVersionRoute: typeof OpenOrgRepoChangesVersionRoute
@@ -1095,6 +1115,7 @@ interface OpenRouteChildren {
 }
 
 const OpenRouteChildren: OpenRouteChildren = {
+  OpenOrgRepoReleasesRoute: OpenOrgRepoReleasesRoute,
   OpenOrgRepoSearchRoute: OpenOrgRepoSearchRoute,
   OpenOrgRepoIndexRoute: OpenOrgRepoIndexRoute,
   OpenOrgRepoChangesVersionRoute: OpenOrgRepoChangesVersionRoute,

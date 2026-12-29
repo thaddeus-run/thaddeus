@@ -137,6 +137,7 @@ export default Alchemy.Stack(
       ...secret('HUB_GITHUB_CLIENT_SECRET'),
       ...secret('HUB_RESEND_API_KEY'),
       ...plain('HUB_ALLOWED_EMAILS'),
+      ...plain('HUB_RELEASE_ORIGINS'),
       ...plain('HUB_GITHUB_CLIENT_ID'),
       ...plain('HUB_EMAIL_FROM'),
       ...plain('HUB_LINK_START_LIMIT'),

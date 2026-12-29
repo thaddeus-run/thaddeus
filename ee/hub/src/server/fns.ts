@@ -5,6 +5,7 @@ import { listAgents } from './agents';
 import { HubError, OrgMoved } from './errors';
 import { listLinkedKeys, pendingLink } from './link';
 import { listMembers, myOrganizations, orgSettings } from './orgs';
+import { loadReleases } from './releases';
 import {
   INLINE_TEXT,
   listTree,
@@ -215,6 +216,31 @@ async function asReader<T>(
     throw error;
   }
 }
+
+export const getReleases = createServerFn({ method: 'GET' })
+  .validator(
+    (input: { org: string; repo: string; tag?: string; cursor?: string }) =>
+      input
+  )
+  .handler(async ({ data }) =>
+    asReader(
+      data.org,
+      async (viewer) => {
+        const open = await openRepo(viewer, data.org, data.repo);
+        return {
+          public: open.public,
+          page: await loadReleases(open, data.tag, data.cursor),
+        };
+      },
+      (org) =>
+        redirect({
+          to: '/$org/$repo/releases',
+          params: { org, repo: data.repo },
+          search: { tag: data.tag },
+          ...MOVED,
+        })
+    )
+  );
 
 // Open the search page without sending the repository's tree to the browser.
 // The search itself checks the viewer again on every request.
