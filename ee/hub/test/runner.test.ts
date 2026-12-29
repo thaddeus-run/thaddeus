@@ -12,10 +12,11 @@ import {
   migrated,
   service,
 } from '../../../packages/workspace/test/helpers';
-import { startWorker } from '../runner/start';
+import { type Execution, startWorker } from '../runner/start';
+import { WorkerEnvironment } from '../runner/workload';
 
 // Stop even an unexpected launch so a failed assertion leaves no dev worker.
-async function refusal(launch: ReturnType<typeof startWorker>) {
+async function refusal(launch: Promise<{ stop(): Promise<void> }>) {
   return launch.then(
     async (worker) => {
       await worker.stop();
@@ -25,7 +26,7 @@ async function refusal(launch: ReturnType<typeof startWorker>) {
   );
 }
 
-test('THA-136: workers read only their source and lose private state on teardown', async () => {
+test('THA-136 and THA-140: worker source, inputs and credentials stay with one run', async () => {
   const hub = await service();
   const server = Bun.serve({
     hostname: '127.0.0.1',
@@ -149,6 +150,7 @@ test('THA-136: workers read only their source and lose private state on teardown
     ).toMatchObject({
       message: expect.stringContaining('Workspace changed'),
     });
+    await checkWorkloads(reader, other, request);
     const previous = process.env.THA_136_SENTINEL;
     process.env.THA_136_SENTINEL = 'host';
     try {
@@ -212,3 +214,131 @@ test('THA-136: workers read only their source and lose private state on teardown
     await server.stop(true);
   }
 }, 30_000);
+
+// Exercise the grant against the same live workspace and two tenant readers.
+async function checkWorkloads(
+  reader: WorkspaceClient,
+  other: WorkspaceClient,
+  request: Execution
+) {
+  const secret = crypto.randomUUID();
+  const digest = new Bun.CryptoHasher('sha256').update(secret).digest('hex');
+  const leases: AbortSignal[] = [];
+  const started = Promise.withResolvers<void>();
+  const delayed = Promise.withResolvers<string>();
+  const settings = {
+    tenant: 'first',
+    repo: 'web',
+    name: 'production',
+    approval: 'required' as const,
+    secrets: new Map([
+      [
+        'TOKEN',
+        ({ id }: { id: string }, signal: AbortSignal) => {
+          leases.push(signal);
+          return Promise.resolve(id + ':' + secret);
+        },
+      ],
+      ['OTHER', () => Promise.resolve('other')],
+      ['BROKEN', () => Promise.reject(new Error(secret))],
+      [
+        'SLOW',
+        () => {
+          started.resolve();
+          return delayed.promise;
+        },
+      ],
+    ]),
+  };
+  const production = new WorkerEnvironment(settings);
+  const staging = new WorkerEnvironment({
+    ...settings,
+    name: 'staging',
+    approval: 'automatic',
+  });
+  const check = `
+    const token = process.env.THAD_SECRET_TOKEN;
+    console.log(token);
+    console.error(token);
+    const [id, value] = token.split(':');
+    if (id === process.env.THAD_EXECUTION_ID &&
+        new Bun.CryptoHasher('sha256').update(value).digest('hex') === '${digest}' &&
+        !process.env.THAD_SECRET_OTHER && process.env.THAD_INPUT_MODE === 'safe' &&
+        (await Bun.file('src/main.rs').text()) === 'first tenant') process.exit(0);
+    process.exit(1);
+  `;
+  const job = {
+    ...request,
+    kind: 'test' as const,
+    args: ['-e', check],
+    inputs: { MODE: 'safe' },
+    secrets: ['TOKEN'],
+    expiresAt: Date.now() + 30_000,
+  };
+  const queued = production.grant(job);
+  const denied = { message: 'Worker credentials unavailable' };
+  expect(() => staging.approve(queued)).toThrow();
+  expect(() => staging.grant({ ...job, secrets: ['UNKNOWN'] })).toThrow();
+  expect(await refusal(production.start(reader, queued))).toMatchObject(denied);
+  production.approve(queued);
+  expect(await refusal(production.start(other, queued))).toMatchObject(denied);
+  const revoked = staging.grant(job);
+  staging.revoke(revoked);
+  const expired = staging.grant({ ...job, expiresAt: Date.now() + 20 });
+  await Bun.sleep(25);
+  for (const grant of [
+    revoked,
+    expired,
+    structuredClone(staging.grant(job)),
+    staging.grant({ ...job, seq: 1 }),
+    staging.grant({ ...job, secrets: ['BROKEN'] }),
+  ]) {
+    expect(await refusal(staging.start(reader, grant))).toMatchObject(denied);
+  }
+  expect(leases).toHaveLength(0);
+
+  const pending = staging.grant({ ...job, secrets: ['SLOW', 'TOKEN'] });
+  const launch = refusal(staging.start(reader, pending));
+  expect(await Promise.race([started.promise, launch])).toBeUndefined();
+  staging.revoke(pending);
+  delayed.resolve(secret);
+  expect(await launch).toMatchObject(denied);
+  expect(leases).toHaveLength(0);
+
+  // Editing the original request cannot change what was approved.
+  job.args[1] = 'process.exit(2)';
+  job.inputs.MODE = 'changed';
+  job.secrets.push('OTHER');
+  const run = await production.start(reader, queued);
+  expect(await new Response(run.stdout).text()).toBe('');
+  expect(await run.exited).toBeUndefined();
+  expect(production.passed(queued)).toBe(true);
+  expect(leases[0].aborted).toBe(true);
+  expect(run.identity).toEqual({
+    id: queued.identity.id,
+    tenant: 'first',
+    repo: 'web',
+    environment: 'production',
+    workspace: request.workspace,
+    seq: 0,
+    kind: 'test',
+    expiresAt: job.expiresAt,
+  });
+  expect(JSON.stringify({ queued, run })).not.toContain(secret);
+  expect(await refusal(production.start(reader, queued))).toMatchObject(denied);
+
+  const live = staging.grant({
+    ...job,
+    args: ['-e', 'setInterval(() => {}, 1000)'],
+  });
+  const devWorker = await staging.start(reader, live);
+  staging.revoke(live);
+  expect(await devWorker.exited).toBeUndefined();
+  expect(staging.passed(live)).toBe(false);
+  const restart = await startWorker(reader, {
+    ...request,
+    args: ['-e', 'console.log(process.env.THAD_SECRET_TOKEN)'],
+  });
+  expect(await new Response(restart.stdout).text()).toBe('undefined\n');
+  expect(await restart.exited).toBe(0);
+}
