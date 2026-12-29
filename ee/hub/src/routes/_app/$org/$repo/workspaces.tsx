@@ -5,12 +5,14 @@ import { type ReactNode, useEffect, useState } from 'react';
 
 import { Loading, PENDING } from '@/components/loading';
 import { open, RepoHeader, SegHere } from '@/components/repo-header';
+import { Review } from '@/components/review';
 import { Command, Page, Scroller } from '@/components/ui';
 import { When } from '@/components/when';
 import { HighlightPool, THEME } from '@/components/worker-pool';
 import { useTheme } from '@/lib/theme';
 import { getWorkspaceAccess } from '@/server/fns';
 import type { WorkspaceDirectory } from '@/server/workspace';
+import type { ReviewPage } from '@/trusted/review';
 import type { WorkspaceFile } from '@/trusted/workspace-file';
 import type { WorkspaceInspection } from '@/trusted/workspace-inspection';
 
@@ -21,6 +23,7 @@ const fields = [
   'after',
   'position',
   'checkpointAfter',
+  'queueAfter',
   'check',
   'graph',
 ] as const;
@@ -61,10 +64,11 @@ function Workspaces(): ReactNode {
   );
 }
 
+type PageData = WorkspaceDirectory | WorkspaceInspection | ReviewPage;
 type Read =
   | { state: 'loading' }
   | { state: 'error'; message: string }
-  | { state: 'ready'; data: WorkspaceDirectory | WorkspaceInspection };
+  | { state: 'ready'; data: PageData };
 
 // One read at a time. Changing the selection unmounts this reader, so even
 // a late response from a previous workspace cannot replace the current one.
@@ -109,7 +113,7 @@ function Live({ url }: { url: string }): ReactNode {
         });
         if (res.ok) {
           backoff = 5000;
-          let data = await res.json<WorkspaceDirectory | WorkspaceInspection>();
+          let data = await res.json<PageData>();
           if ('pending' in data) {
             if (
               previous !== undefined &&
@@ -198,7 +202,7 @@ function Live({ url }: { url: string }): ReactNode {
     <>
       <div className="bar">
         <h1>Workspaces</h1>
-        {search.path && (
+        {(search.path !== undefined || search.queueAfter !== undefined) && (
           <Link className="lnk" to="." search={{ workspace: search.workspace }}>
             Workspace
           </Link>
@@ -230,6 +234,38 @@ function Live({ url }: { url: string }): ReactNode {
         <Scroller>
           {'workspaces' in read.data ? (
             <Directory page={read.data} />
+          ) : 'queue' in read.data ? (
+            <>
+              <h2 className="font-semibold">Review queue</h2>
+              {read.data.queue.length === 0 && (
+                <p>No proposals visible on this page.</p>
+              )}
+              {read.data.queue.map((item) => (
+                <Review
+                  key={
+                    item.proposal.id +
+                    ('policyVersion' in item.state
+                      ? item.state.policyVersion
+                      : item.state.kind)
+                  }
+                  item={item}
+                  url={url}
+                  refresh={() => setRefresh((n) => n + 1)}
+                />
+              ))}
+              {read.data.next !== null && (
+                <Link
+                  className="lnk self-start"
+                  to="."
+                  search={{
+                    workspace: search.workspace,
+                    queueAfter: String(read.data.next),
+                  }}
+                >
+                  Next proposals
+                </Link>
+              )}
+            </>
           ) : (
             <Inspection data={read.data} />
           )}
@@ -338,6 +374,13 @@ function Inspection({ data }: { data: WorkspaceInspection }): ReactNode {
       <section className="panel space-y-2 p-4 wrap-anywhere">
         <div className="flex flex-wrap items-center gap-3">
           <h2 className="text-base font-semibold">{w.name ?? w.id}</h2>
+          <Link
+            className="lnk"
+            to="."
+            search={{ workspace: w.id, queueAfter: '0' }}
+          >
+            Review queue
+          </Link>
           <span className="tag">
             {w.base.view} v{w.base.version}
           </span>

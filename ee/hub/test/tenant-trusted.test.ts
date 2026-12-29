@@ -5,6 +5,7 @@ import {
   proveChangePolicy,
   proveIssue,
   proveRevoke,
+  type TenantPolicy,
 } from '@thaddeus.run/authority';
 import { Identity, ready } from '@thaddeus.run/identity';
 import {
@@ -1067,6 +1068,146 @@ describe('resolve, signed migration routes, limits, and recovery', () => {
 });
 
 describe('remote workspaces through signed hub routes', () => {
+  test('THA-55: a session decides only readable proposals with independent review and veto grants', async () => {
+    const email = 'erin@hub.test';
+    const erin = await signInByMagicLink(dev.base, email);
+    const reviewer = await webDid(dev, await userIdOf(dev, email));
+    const path = 'src/auth.ts';
+    const setRules = async (landing: PolicyBody['landing']) => {
+      const { admins, members, version } = value(
+        await call<Outcome<TenantPolicy>>(dev, orgId, 'policy')
+      );
+      const change = {
+        tenant: orgId,
+        service: orgService,
+        admin: aliceKey.did,
+        expectedVersion: version,
+        policy: { admins, members, landing },
+      };
+      value(
+        await call<Outcome>(
+          dev,
+          orgId,
+          'changePolicy',
+          change,
+          proveChangePolicy(aliceKey, change)
+        )
+      );
+    };
+    await setRules([
+      {
+        repo: 'app',
+        view: 'main',
+        checks: [],
+        approvals: 0,
+        semanticReview: { paths: [path], symbols: [], reviewers: [reviewer] },
+      },
+    ]);
+    try {
+      const grant = {
+        repo: 'app',
+        paths: ['src/**'],
+        scopes: ['read', 'review', 'veto'],
+      };
+      expect((await setMember(alice, org, email, [grant])).status).toBe(204);
+      const { client } = await agent(aliceKey);
+      const { id } = await client.create();
+      await client.write(id, [
+        { kind: 'write', path, bytes: enc('export const limit = 2;') },
+      ]);
+      const checkpoint = await client.checkpoint(id, 'review');
+      const { proposal } = await client.propose(id, checkpoint.seq);
+      const url = `/api/workspaces/${org}/app?workspace=${id}&queueAfter=0`;
+      const share = (did: string, paths: string[]) => ({
+        did,
+        paths,
+        scopes: ['read' as const],
+      });
+      const reader = share(
+        await webDid(dev, await userIdOf(dev, 'bob@hub.test')),
+        ['**']
+      );
+      await client.share(id, [share(reviewer, ['src/other.rs']), reader], 0);
+      expect(await (await erin.fetch(url)).json()).toMatchObject({ queue: [] });
+      await client.share(id, [share(reviewer, ['src/**']), reader], 1);
+      const { queue } = await (
+        await erin.fetch(url)
+      ).json<{ queue: { state: { policyVersion: number } }[] }>();
+      expect(queue).toMatchObject([
+        {
+          proposal,
+          checkpoint: { id: checkpoint.id },
+          state: {
+            review: {
+              reason: 'sensitive_path',
+              requirement: 'human',
+              reviewers: [reviewer],
+            },
+          },
+        },
+      ]);
+      const target = {
+        proposal: proposal.id,
+        position: proposal.position,
+        policyVersion: queue[0].state.policyVersion,
+      };
+      const approve = { ...target, action: 'approve' };
+      const veto = {
+        ...target,
+        action: 'veto',
+        reason: 'Missing test',
+        attempt: crypto.randomUUID(),
+      };
+      for (const body of [approve, veto]) {
+        expect(await (await bob.json(url, body)).text()).toBe(NOT_FOUND);
+      }
+      expect(
+        (
+          await erin.json(url, {
+            ...approve,
+            policyVersion: target.policyVersion + 1,
+          })
+        ).status
+      ).toBe(409);
+      expect(
+        (await erin.json(url, { ...approve, proposal: 'a'.repeat(32) })).status
+      ).toBe(409);
+      const accepted = await (
+        await erin.json(url, approve)
+      ).json<{ id: string }>();
+      expect((await client.queue(id)).items?.[0]?.state).toMatchObject({
+        approvals: 1,
+      });
+      expect(
+        await (await erin.json(url, approve)).json<{ id: string }>()
+      ).toEqual(accepted);
+      const blocked = await (await erin.json(url, veto)).json<{ id: string }>();
+      expect(await (await erin.json(url, veto)).json<{ id: string }>()).toEqual(
+        blocked
+      );
+      expect(
+        (await erin.json(url, { ...veto, reason: 'Different decision' })).status
+      ).toBe(409);
+      expect((await client.queue(id)).items?.[0]?.state).toMatchObject({
+        escalation: 'veto',
+      });
+      await evict(dev, orgId);
+      expect(await (await erin.fetch(url)).json()).toMatchObject({
+        queue: [{ vetoes: [{ id: blocked.id, reason: veto.reason }] }],
+      });
+      const withdraw = { ...target, action: 'withdraw', veto: blocked.id };
+      expect(await (await bob.json(url, withdraw)).text()).toBe(NOT_FOUND);
+      expect((await erin.json(url, withdraw)).status).toBe(200);
+      expect((await client.queue(id)).items?.[0]?.state).toMatchObject({
+        kind: 'ready',
+      });
+      await client.share(id, [], 2);
+      expect(await (await erin.json(url, approve)).text()).toBe(NOT_FOUND);
+    } finally {
+      await setRules([]);
+    }
+  });
+
   test('isolates agents, enforces shared CAS/scoping, and restricts admin workspace listing', async () => {
     const one = await agent(aliceKey);
     const two = await agent(bobKey);

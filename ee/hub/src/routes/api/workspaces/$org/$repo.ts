@@ -1,11 +1,17 @@
 import { createFileRoute } from '@tanstack/react-router';
 
-import { withViewer } from '@/server/session';
-import { workspacePage } from '@/server/workspace';
+import { withViewer, withWebSession } from '@/server/session';
+import { decideReview, workspacePage } from '@/server/workspace';
 
 export const Route = createFileRoute('/api/workspaces/$org/$repo')({
   server: {
     handlers: {
+      POST: ({ params, request }) =>
+        withWebSession(async (viewer) =>
+          Response.json(
+            await decideReview(viewer, params.org, params.repo, request)
+          )
+        ),
       GET: ({ params, request }) =>
         withViewer(async (viewer) => {
           const page = await workspacePage(

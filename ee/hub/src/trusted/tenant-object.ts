@@ -52,6 +52,7 @@ import {
   type RepositorySearchPage,
   servedBy,
   whileServedBy,
+  WorkspaceError,
   type WorkspaceOp,
   type WorkspaceOverview,
   Workspaces,
@@ -77,6 +78,7 @@ import {
   type StorageUsage,
 } from './durable-backend';
 import { rootKey, serviceSigner } from './keys';
+import { type Decision, type ReviewPage, reviewPage } from './review';
 import { collectRunOutput, type OutputRequest, runOutput } from './run-output';
 import { SEED_SIDE_LINES, seededSides, seedFiles } from './seeded';
 import {
@@ -165,7 +167,7 @@ interface Service {
   readonly custody: KeyCustody;
   readonly migrator: Migrator;
   readonly workspaces: Workspaces;
-  readonly published: Pick<Workspaces, 'searchRepository'>;
+  readonly published: Workspaces;
 }
 
 // The scope each migration step needs, over the whole repository. The
@@ -285,8 +287,8 @@ export class TenantObject extends DurableObject<HubEnv> {
         whileServed: whileServedBy(migrator),
         now: () => Date.now() + this.#clockOffset,
       };
-      // Keep published indexes in this tenant. Local stages share the cache
-      // with the inspector. On deploy only search may load the analyzer.
+      // Only search and semantic review load the analyzer on deploy.
+      // Local stages also share the cache with the inspector.
       const published = new Workspaces({
         ...options,
         analyzer: () => import('./semantic').then((m) => m.loadAnalyzer()),
@@ -902,12 +904,12 @@ export class TenantObject extends DurableObject<HubEnv> {
   ): Promise<Outcome<Uint8Array>> {
     this.#maybeFail('workspace');
     return this.#run(async () => {
-      const { authority, workspaces } = this.#svc();
+      const { authority, workspaces, published } = this.#svc();
       const { body, op, ...route } = request;
       const result = await callWorkspace(
         {
           authority,
-          workspaces,
+          workspaces: op === 'propose' ? published : workspaces,
           now: () => Date.now() + this.#clockOffset,
           storing: async () => {
             if (storageLimit !== null) await this.#gate(storageLimit);
@@ -978,6 +980,66 @@ export class TenantObject extends DurableObject<HubEnv> {
     return this.#read(signed, async (_, auth) =>
       this.#svc().workspaces.list(auth, after === null ? {} : { after })
     );
+  }
+
+  async workspaceQueue(
+    signed: Signed,
+    workspace: string,
+    after: number,
+    limit?: number
+  ): Promise<Outcome<ReviewPage>> {
+    return this.#read(signed, (_, auth) =>
+      reviewPage(this.#svc(), auth, workspace, after, limit)
+    );
+  }
+
+  // The Worker signs only the paths of a proposal returned by workspaceQueue.
+  // The authority checks the separate review or veto grant on every write.
+  async decide(
+    signed: Signed,
+    target: {
+      workspace: string;
+      checkpoint: number;
+      view: string;
+      base: string;
+    },
+    decision: Decision,
+    storageLimit: number
+  ): Promise<Outcome<{ id: string }>> {
+    return this.#run(async () => {
+      const { authority, workspaces } = this.#svc();
+      const auth = await this.#authorize(signed);
+      const { workspace, checkpoint, view, base } = target;
+      if (decision.action === 'approve') {
+        const { id } = await workspaces.approve(
+          auth,
+          workspace,
+          { checkpoint },
+          {
+            storing: async () => {
+              await this.#gate(storageLimit);
+              if (
+                authority.policy(auth.tenant).version !== decision.policyVersion
+              )
+                throw new WorkspaceError('stale_result', 'Review changed');
+            },
+          }
+        );
+        return { id };
+      }
+      await this.#gate(storageLimit);
+      if (decision.action === 'withdraw') {
+        await authority.withdrawVeto(auth, { view, veto: decision.veto });
+        return { id: decision.veto };
+      }
+      const { id } = await authority.veto(auth, {
+        view,
+        reason: decision.reason,
+        attempt: decision.attempt,
+        expected: { base, policyVersion: decision.policyVersion },
+      });
+      return { id };
+    });
   }
 
   async workspaceCheck(

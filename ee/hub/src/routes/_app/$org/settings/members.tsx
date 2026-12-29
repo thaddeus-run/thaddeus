@@ -14,6 +14,7 @@ const SCOPES: readonly Scope[] = [
   'edit',
   'execute',
   'review',
+  'veto',
   'integrate',
 ];
 
