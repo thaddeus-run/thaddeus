@@ -347,6 +347,69 @@ const client = new WorkspaceClient({
   read answers at most 8 MiB of file bytes, and a file over 8 MiB is read in
   slices and cannot be replaced.
 
+### Run checkpoint checks in development
+
+Use the same pinned Bun on an unprivileged Linux x64 host for the local Hub and
+the runner. The runner needs Bubblewrap, libseccomp and a systemd user session
+with delegated CPU, memory and process limits. With the local Hub environment
+set up, run these in the same shell from the repository root.
+
+```sh
+export HUB_CHECK_PORT=43129
+export HUB_CHECK_KEY=$(openssl rand -hex 32)
+bun ee/hub/runner/dev.ts &
+CI= moon run hub:dev
+```
+
+Keep the same key with Hub and its loopback runner across restarts. Neither
+agents nor their commands need it. The runner accepts two jobs at once. If both
+slots are busy, dispatch leaves the check queued. The profile pins the launcher,
+bootstrap, Bun executable and mounted libraries. A different profile cannot run
+a queued check. Deployed stages do not bind the runner.
+
+The workspace owner calls `checkpointCheck` with its `WorkspaceClient` options.
+Its session needs whole-repository `read`, `edit` and `execute`. Each call signs
+the exact request for all three scopes.
+
+```ts
+import { checkpointCheck } from './runner/check';
+
+const check = { kind: 'build', checkpoint } as const;
+await checkpointCheck(options, workspace, {
+  ...check,
+  action: 'queue',
+  paths: ['src/main.ts'],
+  args: ['src/main.ts', '--outfile=result.js'],
+  artifacts: ['result.js'],
+});
+const result = await checkpointCheck(options, workspace, {
+  ...check,
+  action: 'dispatch',
+});
+```
+
+Queue one build and one test per checkpoint. The command is `bun build` or
+`bun test` followed by `args`. Select up to 200 checkpoint files totaling 8 MiB.
+Use a new checkpoint to change the selection, command or artifact names. The
+runner accepts up to 16 workspace-root artifacts totaling 4 MiB. It provides no
+secrets or network access.
+
+Dispatch waits for the result. A second call with `action: 'status'` reads it
+during execution. To cancel or retry, send `action: 'cancel'` or
+`action: 'retry'` and the current `attempt`. Retry queues the same job. Dispatch
+again to run it. After a disconnect, check status first. A lost lease allows
+another dispatch, with a new attempt and execution ID.
+
+Open **Workspaces**, select the workspace and choose **Build** or **Test**
+beside the checkpoint. Full repository and workspace access is required. Select
+an artifact name to download it. Log and artifact links for completed attempts
+remain valid after retry until the original output expires. The log includes the
+attempt’s exit code and evidence. **Signed evidence** downloads a portable
+[service observation](../../packages/authority/README.md#verify-a-portable-checkpoint-check).
+Pin the checkpoint, command, environment returned at queue time, service, runner
+and current attempt independently when verifying. The exit code stays in Hub.
+The v1 signature covers the outcome and artifact digests.
+
 ### Inspect a workspace
 
 Open **Workspaces** in a repository. An admin can see the directory. Other

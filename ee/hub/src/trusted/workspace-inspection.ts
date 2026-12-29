@@ -1,6 +1,7 @@
 import {
   type Authority,
   type Authorization,
+  type KeyCustody,
   reaches,
 } from '@thaddeus.run/authority';
 import type { Migrator } from '@thaddeus.run/migrate';
@@ -19,7 +20,7 @@ import {
   type WorkspaceStatus,
 } from '@thaddeus.run/workspace';
 
-import { inspectRun, type RunState } from './run-state';
+import { type InspectedRun, inspectRun } from './run-state';
 import { inspectWorkspaceFile, type WorkspaceFile } from './workspace-file';
 
 // How long an inspection waits for the symbol graph before it answers
@@ -51,7 +52,7 @@ interface Save {
 export interface WorkspaceInspection {
   readonly workspace: Omit<WorkspaceStatus, 'access'>;
   readonly pending: boolean;
-  readonly run: RunState | null;
+  readonly run: InspectedRun | null;
   readonly lastSave: Save | null;
   readonly changes: ChangesResult;
   readonly checkpoints: CheckpointsResult;
@@ -136,6 +137,7 @@ export async function inspectWorkspace(
       'get' | 'members' | 'changes' | 'checkpoints' | 'graph'
     >;
     authority: Authority;
+    custody: KeyCustody;
     migrator: Migrator;
     backend: Backend;
   },
@@ -204,7 +206,7 @@ export async function inspectWorkspace(
       ({ proposal }) =>
         proposal?.id === next.attempt && proposal.revision === next.revision
     );
-  const run = await inspectRun(service.backend, auth, status, request.run);
+  const run = await inspectRun(service, auth, status, request.run);
   const { access: _access, ...workspace } = await workspaces.get(auth, id);
   if (
     status.head !== workspace.head ||

@@ -1,6 +1,7 @@
 import type { RunRecord, RunState } from '../src/trusted/run-state';
 import { receiveArtifacts } from './output';
 import type { RunQueue } from './queue';
+import type { remoteRunner } from './remote';
 import type { WorkerEnvironment, Workload } from './workload';
 
 type Attempt = NonNullable<Awaited<ReturnType<RunQueue['claim']>>>;
@@ -11,8 +12,18 @@ export class RunnerPool {
   readonly #limit: number;
   readonly #leaseMs: number;
   #active = 0;
+  readonly #remote?: ReturnType<typeof remoteRunner>;
 
-  constructor({ limit, leaseMs = 5_000 }: { limit: number; leaseMs?: number }) {
+  constructor({
+    limit,
+    leaseMs = 5_000,
+    remote,
+  }: {
+    limit: number;
+    leaseMs?: number;
+    remote?: ReturnType<typeof remoteRunner>;
+  }) {
+    this.#remote = remote;
     if (
       !Number.isSafeInteger(limit) ||
       limit < 1 ||
@@ -46,19 +57,12 @@ export class RunnerPool {
   // Serialize renewals with the pre-exec check and final write. A separate
   // deadline stops the worker even when a storage request stops answering.
   async #supervise(
-    {
-      grant,
-      definition,
-      update,
-      deadline,
-      source,
-      onRenew,
-      capture,
-      stage,
-    }: Attempt,
+    attempt: Attempt,
     environment: WorkerEnvironment,
     approve?: (run: Workload) => void
   ) {
+    const { grant, definition, update, deadline, onRenew, capture, stage } =
+      attempt;
     let running = false;
     let stopped = false;
     let writes = Promise.resolve();
@@ -86,26 +90,31 @@ export class RunnerPool {
     };
     let pulse = setTimeout(heartbeat, this.#leaseMs / 3);
     const unsubscribe = onRenew(renew);
-    let outcome: RunState['status'] = 'lost';
+    let outcome: RunState['status'] | 'busy' = 'lost';
     let output: RunRecord['output'];
+    let result: Awaited<ReturnType<typeof receiveArtifacts>> | undefined;
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       if (environment.definition.approval === 'required') approve?.(grant);
-      const worker = await environment.start(await source(), grant, () =>
-        renew(true).then(deadline)
-      );
-      if (definition.timeoutMs !== null)
-        timeout = setTimeout(() => {
-          outcome = 'timed_out';
-          stop();
-        }, definition.timeoutMs);
-      const [files] = await Promise.all([
-        receiveArtifacts(worker.upload, definition.artifacts ?? []),
-        capture?.drain(worker.stdout),
-        worker.exited,
-      ]);
+      const start = async () => {
+        await renew(true);
+        if (stopped) throw new Error('Lease ended');
+        if (definition.timeoutMs !== null)
+          timeout = setTimeout(() => {
+            outcome = 'timed_out';
+            stop();
+          }, definition.timeoutMs);
+        return deadline();
+      };
+      const received =
+        this.#remote !== undefined && capture !== undefined
+          ? await this.#remote(attempt, capture, start, () => stopped)
+          : await runLocal(attempt, environment, start);
       clearTimeout(timeout);
-      if (!stopped && !environment.interrupted(grant)) {
+      if (received === 'busy') outcome = 'busy';
+      else if (!stopped && !received.interrupted) {
+        result = received;
+        const { files, exitCode } = received;
         // Upload under the live lease. Only the final conditional write can
         // make these files visible, even if cancellation wins during staging.
         if (files !== null) output = await stage(files);
@@ -113,7 +122,7 @@ export class RunnerPool {
         outcome =
           definition.secrets.length > 0
             ? 'finished'
-            : files !== null && environment.passed(grant) === true
+            : files !== null && exitCode === 0 && received.passed
               ? 'passed'
               : 'failed';
       }
@@ -124,7 +133,26 @@ export class RunnerPool {
       clearTimeout(timeout);
       await writes;
       clearTimeout(watchdog);
-      await update(outcome, output);
+      if (outcome === 'busy') await attempt.release();
+      else await update(outcome, output, result);
     }
   }
+}
+
+async function runLocal(
+  { source, grant, definition, capture }: Attempt,
+  environment: WorkerEnvironment,
+  start: () => Promise<number>
+) {
+  const worker = await environment.start(await source(), grant, start);
+  const [result] = await Promise.all([
+    receiveArtifacts(worker.upload, definition.artifacts ?? []),
+    capture?.drain(worker.stdout),
+    worker.exited,
+  ]);
+  return {
+    ...result,
+    passed: environment.passed(grant) === true,
+    interrupted: environment.interrupted(grant),
+  };
 }

@@ -2,7 +2,11 @@ import {
   assertPath,
   type Authority,
   type Authorization,
+  type CheckStatus,
+  checkTarget,
   type KeyCustody,
+  type ServiceSigner,
+  signCheckEvidence,
 } from '@thaddeus.run/authority';
 import { type Migrator, revisionId } from '@thaddeus.run/migrate';
 import {
@@ -13,6 +17,7 @@ import {
   encodeRecord,
 } from '@thaddeus.run/store';
 import {
+  CALL_BYTES,
   checkpointId,
   type CheckpointInfo,
   checkpointKey,
@@ -24,6 +29,7 @@ import {
 
 import type { NodeGuard } from '../../../packages/server/src/node-guard';
 import {
+  attemptKey,
   readRun,
   runKey,
   type RunRecord,
@@ -35,6 +41,8 @@ import type { WorkerEnvironment } from './workload';
 
 interface Service {
   readonly authority: Authority;
+  readonly identity: ServiceSigner;
+  readonly runner?: string;
   readonly backend: Backend & ConditionalBackend;
   readonly custody: KeyCustody;
   readonly workspaces: Pick<Workspaces, 'get' | 'checkpoints'>;
@@ -56,6 +64,7 @@ type Request = Pick<Execution, 'paths' | 'args' | 'artifacts'> &
 interface Definition extends Execution {
   readonly checkpoint: string;
   readonly number: number;
+  readonly base: string;
   readonly timeoutMs: number | null;
   readonly revision: string;
   readonly inputs: Readonly<Record<string, string>>;
@@ -65,6 +74,22 @@ interface Definition extends Execution {
 
 const fingerprint = (value: unknown) => address(encodeRecord(value));
 
+// A selected subset of files, a different artifact requirement, or a
+// different run must never verify as the same attempt of the same check.
+function manifest(id: string, def: Definition) {
+  return fingerprint([
+    'linux-x64-bwrap-v1',
+    id,
+    def.environment,
+    def.inputs,
+    def.secrets,
+    def.paths,
+    def.artifacts ?? [],
+    def.timeoutMs,
+    def.kind,
+  ]);
+}
+
 // The service issues fresh authorizations on restart. The queue retains no
 // token, reader key, grant, provider value or plaintext command.
 export class RunQueue {
@@ -73,12 +98,14 @@ export class RunQueue {
   readonly #refresh = new Set<() => Promise<void>>();
   #read: Authorization;
   #edit: Authorization;
+  #execute: Authorization;
 
   constructor(
     service: Service,
     workspace: string,
     read: Authorization,
     edit: Authorization,
+    execute: Authorization,
     guard?: NodeGuard
   ) {
     // Hub's DurableBackend has shared CAS. FileBackend needs the same
@@ -105,11 +132,16 @@ export class RunQueue {
     this.#workspace = workspace;
     this.#read = read;
     this.#edit = edit;
+    this.#execute = execute;
   }
 
   // Refresh from a new session of the same workspace owner. A grant
   // with secrets keeps its original expiry even when the owner renews.
-  async renew(read: Authorization, edit: Authorization) {
+  async renew(
+    read: Authorization,
+    edit: Authorization,
+    execute: Authorization
+  ) {
     if (
       read.tenant !== this.#read.tenant ||
       read.repo !== this.#read.repo ||
@@ -117,18 +149,30 @@ export class RunQueue {
       read.principal !== this.#read.principal
     )
       throw new WorkspaceError('scope_denied', 'Run owner changed');
-    await this.#authorize(read, edit);
+    await this.#authorize(read, edit, execute);
     this.#read = read;
     this.#edit = edit;
+    this.#execute = execute;
     // The old session may end before the next periodic heartbeat.
     await Promise.all(Array.from(this.#refresh, (refresh) => refresh()));
   }
 
-  async #authorize(read = this.#read, edit = this.#edit) {
+  async #authorize(
+    read = this.#read,
+    edit = this.#edit,
+    execute = this.#execute
+  ) {
     const { authority, workspaces } = this.#service;
     await authority.recheck(edit);
+    await authority.recheck(execute);
     if (
       !read.whole ||
+      read.scope !== 'read' ||
+      !execute.whole ||
+      execute.scope !== 'execute' ||
+      execute.credential !== read.credential ||
+      execute.tenant !== read.tenant ||
+      execute.repo !== read.repo ||
       !edit.whole ||
       edit.scope !== 'edit' ||
       edit.credential !== read.credential ||
@@ -191,6 +235,7 @@ export class RunQueue {
       workspace,
       checkpoint: target.id,
       number: target.seq,
+      base: target.base.head,
       timeoutMs,
       seq: target.journal.seq,
       revision: target.revision,
@@ -202,7 +247,7 @@ export class RunQueue {
       secrets: secrets ?? [],
       environment: profile,
     };
-    await this.#source(definition);
+    await this.#source(definition, this.#service.runner !== undefined);
     const id = fingerprint([workspace, retry]);
     const key = runKey(this.#read, workspace, id);
     const state: RunState = {
@@ -210,11 +255,8 @@ export class RunQueue {
       checkpoint: target.id,
       revision: target.revision,
       kind,
-      environment: fingerprint([
-        profile,
-        definition.inputs,
-        definition.secrets,
-      ]),
+      ...(this.#service.runner ? { runner: this.#service.runner } : {}),
+      environment: manifest(id, definition),
       attempt: 0,
       execution: null,
       status: 'queued',
@@ -258,12 +300,12 @@ export class RunQueue {
     const def = decodeRecord(bytes) as Definition;
     const { state } = record;
     if (
+      state.runner !== this.#service.runner ||
       def.workspace !== this.#workspace ||
       def.checkpoint !== state.checkpoint ||
       def.revision !== state.revision ||
       def.kind !== state.kind ||
-      fingerprint([def.environment, def.inputs, def.secrets]) !==
-        state.environment
+      manifest(state.id, def) !== state.environment
     )
       throw new WorkspaceError('invalid_record', 'Run definition changed');
     return def;
@@ -294,17 +336,136 @@ export class RunQueue {
     }
   }
 
+  // Requeue the sealed job exactly once for a particular finished attempt.
+  // A delayed retry must never restart a newer attempt or publish old output.
+  async retry(id: string, attempt: number): Promise<RunState> {
+    const { key, record, version } = await this.#load(id);
+    const { state: prior, definition } = record;
+    if (
+      prior.attempt !== attempt ||
+      !['passed', 'failed', 'cancelled', 'timed_out', 'lost'].includes(
+        prior.status
+      )
+    )
+      throw new WorkspaceError('conflict', 'Check attempt changed');
+    // Only completed attempts are immutable. A lost lease can still be
+    // cancelled or reclaimed, so a losing retry must not archive it.
+    if (
+      prior.status !== 'lost' &&
+      prior.execution !== null &&
+      record.output !== undefined &&
+      record.output.expiresAt > Date.now()
+    )
+      await this.#service.backend.putIf(
+        attemptKey(this.#read, this.#workspace, id, prior.execution),
+        encodeRecord({ state: prior, output: record.output }),
+        { absent: true }
+      );
+    const { evidence: _evidence, exitCode: _exit, ...target } = prior;
+    // Reserve the next attempt now so a late cancel cannot stop this retry.
+    const state: RunState = {
+      ...target,
+      attempt: attempt + 1,
+      execution: null,
+      status: 'queued',
+    };
+    const result = await this.#service.backend.putIf(
+      key,
+      encodeRecord({ state, definition, leaseUntil: null }),
+      { version }
+    );
+    if (result.status === 'conflict')
+      throw new WorkspaceError('conflict', 'Check attempt changed');
+    return state;
+  }
+
+  // A service observation names its runner separately. Only the public
+  // THA-132 fields leave custody. The signature and outputs commit together.
+  async #observe(
+    def: Definition,
+    state: RunState,
+    startedAt: number,
+    status: CheckStatus,
+    result?: Awaited<ReturnType<typeof receiveArtifacts>>,
+    expiresAt?: number
+  ): Promise<RunState> {
+    if (
+      def.kind === 'development' ||
+      def.secrets.length > 0 ||
+      state.attempt === 0
+    )
+      return state;
+    const signer = this.#service.identity;
+    const finishedAt = Date.now();
+    const evidence = await signCheckEvidence(
+      {
+        ...checkTarget({
+          checkpoint: {
+            id: def.checkpoint,
+            revision: def.revision,
+            base: { head: def.base },
+          },
+          command: { cwd: '.', argv: ['bun', ...def.args] },
+          runner: this.#service.runner ?? signer.did,
+          environment: state.environment,
+          attempt: state.attempt,
+        }),
+        startedAt,
+        finishedAt,
+        expiresAt: expiresAt ?? finishedAt + 7 * 86_400_000,
+        status,
+        artifacts: result?.files?.map((file) => address(file.bytes)) ?? [],
+      },
+      { kind: 'service', signer }
+    );
+    return {
+      ...state,
+      evidence,
+      ...(result?.exitCode === undefined ? {} : { exitCode: result.exitCode }),
+    };
+  }
+
   // Compete with completion and renewals on the same version. A cancelled
   // attempt cannot subsequently publish a result or be reclaimed.
-  async cancel(id: string): Promise<RunState> {
+  async cancel(id: string, attempt?: number): Promise<RunState> {
     for (;;) {
       const { record, version, key } = await this.#load(id);
+      if (attempt !== undefined && record.state.attempt !== attempt)
+        throw new WorkspaceError('conflict', 'Check attempt changed');
       if (
         !['queued', 'starting', 'running', 'lost'].includes(record.state.status)
       )
         return record.state;
-      const state: RunState = { ...record.state, status: 'cancelled' };
-      const bytes = encodeRecord({ ...record, state, leaseUntil: null });
+      const cancelled: RunState = { ...record.state, status: 'cancelled' };
+      const state =
+        record.startedAt === undefined
+          ? cancelled
+          : await this.#observe(
+              await this.#open(key, record),
+              cancelled,
+              record.startedAt,
+              'cancelled'
+            );
+      // A runner can disappear before its first heartbeat. Give the signed
+      // cancellation the same retention and download path as a finished job.
+      let { output } = record;
+      if (
+        state.evidence !== undefined &&
+        (output === undefined || output.expiresAt <= Date.now())
+      )
+        output = await new Capture().save(
+          this.#service,
+          this.#edit,
+          this.#workspace,
+          key,
+          state
+        );
+      const bytes = encodeRecord({
+        ...record,
+        state,
+        output,
+        leaseUntil: null,
+      });
       const result = await this.#service.backend.putIf(key, bytes, { version });
       if (result.status === 'written') return state;
     }
@@ -323,7 +484,11 @@ export class RunQueue {
     )
       throw new WorkspaceError('conflict', 'Worker environment changed');
     const sessionEnd = () =>
-      Math.min(this.#read.expiresAt, this.#edit.expiresAt);
+      Math.min(
+        this.#read.expiresAt,
+        this.#edit.expiresAt,
+        this.#execute.expiresAt
+      );
     // Only automatic dev sessions without credentials can renew beyond
     // this session. Their shorter durable lease still stops at sessionEnd.
     const renewable =
@@ -333,14 +498,19 @@ export class RunQueue {
     const originalEnd = sessionEnd();
     const expiresAt = renewable ? Date.now() + 2_147_483_647 : originalEnd;
     const grant = environment.grant({ ...definition, expiresAt });
+    const startedAt = Date.now();
+    const { evidence: _evidence, exitCode: _exit, ...target } = state;
     const attempt = {
-      ...state,
-      attempt: state.attempt + 1,
+      ...target,
+      attempt:
+        state.status === 'lost'
+          ? state.attempt + 1
+          : Math.max(1, state.attempt),
       execution: grant.identity.id,
     };
     const capture = definition.secrets.length === 0 ? new Capture() : undefined;
     const stage = (
-      files?: NonNullable<Awaited<ReturnType<typeof receiveArtifacts>>>
+      files?: NonNullable<Awaited<ReturnType<typeof receiveArtifacts>>['files']>
     ) =>
       capture?.save(
         this.#service,
@@ -354,7 +524,8 @@ export class RunQueue {
     let until = expiresAt;
     const update = async (
       status: Exclude<RunState['status'], 'queued' | 'cancelled'>,
-      staged?: RunRecord['output']
+      staged?: RunRecord['output'],
+      observation?: Awaited<ReturnType<typeof receiveArtifacts>>
     ) => {
       await this.#authorize();
       if (Date.now() >= until) return false;
@@ -364,14 +535,33 @@ export class RunQueue {
           : (status === 'passed' || status === 'failed') && staged !== undefined
             ? staged
             : await stage();
+      const active = status === 'starting' || status === 'running';
+      const current: RunState = { ...attempt, status };
+      const nextState =
+        active || status === 'lost' || status === 'finished'
+          ? current
+          : await this.#observe(
+              definition,
+              current,
+              startedAt,
+              status === 'timed_out'
+                ? 'expired'
+                : observation?.files == null
+                  ? 'partial'
+                  : status === 'passed'
+                    ? 'pass'
+                    : 'fail',
+              observation,
+              output?.expiresAt
+            );
       const now = Date.now();
       if (now >= until || (output !== undefined && output.expiresAt <= now))
         return false;
-      const active = status === 'starting' || status === 'running';
       const next: RunRecord = {
+        startedAt,
         definition: record.definition,
         ...(output !== undefined ? { output } : {}),
-        state: { ...attempt, status },
+        state: nextState,
         leaseUntil: active
           ? Math.min(now + leaseMs, expiresAt, sessionEnd())
           : null,
@@ -404,6 +594,13 @@ export class RunQueue {
         }
         return () => this.#refresh.delete(refresh);
       },
+      // An authenticated capacity refusal means no worker started. Even if the
+      // session has expired, this CAS can only undo our own claim.
+      release: async () => {
+        await this.#service.backend.putIf(key, encodeRecord(record), {
+          version: expected,
+        });
+      },
       deadline: () => until,
       source: () => this.#source(definition),
     };
@@ -411,7 +608,7 @@ export class RunQueue {
 
   // Only ids from the checkpoint and its signed base may reach readContent.
   // The workspace can advance or delete files while this run waits.
-  async #source(def: Definition): Promise<CheckpointSource> {
+  async #source(def: Definition, bounded = false): Promise<CheckpointSource> {
     const { tenant, repo } = this.#read;
     const { backend, migrator } = this.#service;
     const bytes = await backend.get(
@@ -426,6 +623,7 @@ export class RunQueue {
       cp.id !== def.checkpoint ||
       checkpointId(cp) !== def.checkpoint ||
       cp.workspace !== def.workspace ||
+      cp.base.head !== def.base ||
       cp.revision !== def.revision ||
       cp.journal.seq !== def.seq
     )
@@ -452,8 +650,25 @@ export class RunQueue {
         'invalid_record',
         'Checkpoint revision mismatch'
       );
-    if (def.paths.some((path) => !files.has(path)))
-      throw new WorkspaceError('not_found', 'Missing checkpoint file');
+    const selected = def.paths.map((path) => {
+      const contentId = files.get(path);
+      if (contentId === undefined)
+        throw new WorkspaceError('not_found', 'Missing checkpoint file');
+      return { path, contentId };
+    });
+    if (bounded) {
+      // Reject over-sized selections before reserving this checkpoint. Older
+      // migrations have no stored size and require an authorized read.
+      const facts = await migrator.contentFacts(this.#read, selected);
+      let total = 0;
+      for (const [i, file] of selected.entries()) {
+        total +=
+          facts[i]?.size ??
+          (await migrator.readContent(this.#read, file)).length;
+        if (total > CALL_BYTES)
+          throw new WorkspaceError('too_large', 'Check source exceeds 8 MiB');
+      }
+    }
     return {
       tenant,
       repo,

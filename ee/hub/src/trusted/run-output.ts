@@ -16,7 +16,14 @@ import {
 } from '@thaddeus.run/workspace';
 
 import type { DurableBackend } from './durable-backend';
-import { canReadRun, readRun, runKey, type RunState } from './run-state';
+import {
+  attemptKey,
+  canReadRun,
+  outputPath,
+  readRun,
+  runKey,
+  type RunRecord,
+} from './run-state';
 
 export interface Artifact {
   readonly name: string;
@@ -35,18 +42,6 @@ export type OutputRequest = {
   readonly id: string;
   readonly execution: string;
 } & ({ readonly after: number } | { readonly artifact: string });
-
-// Bind the private log and artifact list to the exact attempt. Content can
-// be shared by runs, but a blob address alone never grants access to it.
-export function outputPath(key: string, state: RunState, expiresAt: number) {
-  return [
-    key,
-    state.checkpoint,
-    state.revision,
-    state.execution,
-    expiresAt,
-  ].join('/');
-}
 
 export function artifactPrefix(auth: Authorization, workspace: string) {
   return workspacePrefix(auth.tenant, auth.repo, workspace) + 'artifacts/';
@@ -82,8 +77,19 @@ export async function* runOutput(
     if (!canReadRun(auth, before)) missing();
     const stored = await backend.get(key);
     if (stored === undefined) missing();
-    const { state, output } = readRun(stored, id);
+    let { state, output } = readRun(stored, id);
+    if (state.execution !== execution) {
+      const archived = await backend.get(
+        attemptKey(auth, workspace, id, execution)
+      );
+      if (archived === undefined) missing();
+      ({ state, output } = decodeRecord(archived) as Pick<
+        RunRecord,
+        'state' | 'output'
+      >);
+    }
     if (
+      state.id !== id ||
       state.execution !== execution ||
       output === undefined ||
       output.expiresAt <= Date.now()
@@ -129,6 +135,8 @@ export async function* runOutput(
           checkpoint: state.checkpoint,
           revision: state.revision,
           status: state.status,
+          exitCode: state.exitCode,
+          evidence: state.evidence,
           log: log.slice(after),
           next: log.length,
           truncated,
@@ -160,6 +168,18 @@ export async function collectRunOutput(
   const now = Date.now();
   const prefix = 'trusted/' + tenant + '/';
   if (!key.startsWith(prefix)) return;
+  if (
+    /^[0-9a-f]{64}\/workspace\/[0-9a-f]{32}\/attempts\/[0-9a-f]{64}\/[0-9a-f-]{36}$/.test(
+      key.slice(prefix.length)
+    )
+  ) {
+    const bytes = await backend.get(key);
+    if (bytes === undefined) return;
+    const { output } = decodeRecord(bytes) as Pick<RunRecord, 'output'>;
+    if (output !== undefined && output.expiresAt <= now)
+      await backend.deleteExpiredOutput(key);
+    return;
+  }
   const match =
     /^[0-9a-f]{64}\/workspace\/[0-9a-f]{32}\/(?:artifacts\/(\d+)\/[0-9a-f]{64}|runs\/([0-9a-f]{64})|stale-output\/[0-9a-f-]{36})$/.exec(
       key.slice(prefix.length)

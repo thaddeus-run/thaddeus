@@ -129,7 +129,10 @@ if (
 }
 writeSync(1, Uint8Array.of(1));
 
-for await (const line of console) {
+const lines = console[Symbol.asyncIterator]();
+for (;;) {
+  const { done, value: line } = await lines.next();
+  if (done === true) process.exit(1);
   const input: WorkerInput = JSON.parse(line);
   if ('path' in input) {
     mkdirSync(dirname(input.path), { recursive: true });
@@ -146,7 +149,7 @@ for await (const line of console) {
     if (input.output === undefined) {
       // A command can split or encode a credential. Close both channels.
       if (symbols.dup2(2, 1) !== 1) process.exit(1);
-    } else if (input.output.names.length > 0) {
+    } else {
       // PR_SET_DUMPABLE=0 denies same-uid commands access to the
       // bootstrap's descriptors through procfs. We must be PID 1 so
       // there is no other process holding the artifact pipe.
@@ -181,9 +184,19 @@ for await (const line of console) {
       stdout: input.output !== undefined ? 'inherit' : 'ignore',
       stderr: input.output !== undefined ? 1 : 'ignore',
     });
+    // A non-dumpable PID 1 can outlive Bubblewrap. The launcher keeps
+    // stdin open for the entire job. Its death closes the last writer.
+    if (input.output !== undefined)
+      void lines.next().then(
+        () => process.exit(125),
+        () => process.exit(125)
+      );
     const code = await command.exited;
     if (input.output !== undefined && command.signalCode === null) {
       try {
+        // Keep the command's actual exit byte separate from bootstrap
+        // failure, a signal, and any subsequent artifact error.
+        writeSync(2, Uint8Array.of(code));
         upload(input.output.names, input.output.limit);
       } catch {
         process.exit(1);
@@ -193,4 +206,3 @@ for await (const line of console) {
   }
   process.execve('/bin/bun', argv, env);
 }
-process.exit(1);

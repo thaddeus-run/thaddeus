@@ -4,6 +4,7 @@ import { localState } from 'alchemy/State';
 import * as Effect from 'effect/Effect';
 import * as Redacted from 'effect/Redacted';
 
+import { workerRuntime } from './runner/profile';
 import type { RateLimiter } from './src/trusted/rate-limiter';
 import type { TenantObject } from './src/trusted/tenant-object';
 import type { UsageMeter } from './src/trusted/usage-meter';
@@ -115,6 +116,17 @@ export default Alchemy.Stack(
         : plain('HUB_ORIGIN')),
       // Development keys as hex: the service signing seed and the root key.
       ...secret('HUB_SERVICE_SEED'),
+      ...(!prod &&
+      env.HUB_STATE !== 'cloudflare' &&
+      process.platform === 'linux' &&
+      process.arch === 'x64' &&
+      env.HUB_CHECK_PORT
+        ? {
+            ...plain('HUB_CHECK_PORT'),
+            ...secret('HUB_CHECK_KEY'),
+            HUB_CHECK_RUNTIME: workerRuntime(),
+          }
+        : {}),
       ...secret('HUB_ROOT_KEY'),
       // Deployed keys in AWS KMS, used with the restricted runtime user.
       ...plain('HUB_SERVICE_KMS_KEY_ARN'),

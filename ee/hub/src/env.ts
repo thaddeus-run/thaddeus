@@ -11,6 +11,9 @@ export interface HubEnv extends KeyEnv {
   DB: Hyperdrive;
   // '1' only on stages whose name starts with `test`.
   HUB_TEST_HOOKS: string;
+  HUB_CHECK_PORT?: string;
+  HUB_CHECK_KEY?: string;
+  HUB_CHECK_RUNTIME?: string;
   // '1' turns on Better Auth's sign-in limit, counted in RateLimiter objects.
   // On for every stage except test stages, which turn it on per test.
   HUB_RATE_LIMIT?: string;
