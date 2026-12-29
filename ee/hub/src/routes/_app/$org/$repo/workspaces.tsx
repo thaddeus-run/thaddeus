@@ -21,6 +21,7 @@ const fields = [
   'after',
   'position',
   'checkpointAfter',
+  'check',
   'graph',
 ] as const;
 type Search = Partial<Record<(typeof fields)[number], string>>;
@@ -315,6 +316,16 @@ function Inspection({ data }: { data: WorkspaceInspection }): ReactNode {
   const { workspace: w, changes, lastSave, checkpoints, landing, file } = data;
   const search = Route.useSearch();
   const previous = search.from === 'previous';
+  const params = Route.useParams();
+  const { run } = data;
+  const output = (artifact?: string) =>
+    `/api/workspaces/${encodeURIComponent(params.org)}/${encodeURIComponent(params.repo)}?` +
+    new URLSearchParams({
+      workspace: w.id,
+      run: run?.id ?? '',
+      execution: run?.execution ?? '',
+      ...(artifact === undefined ? { logAfter: '0' } : { artifact }),
+    });
   const filePage = {
     workspace: w.id,
     checkpointAfter: search.checkpointAfter,
@@ -380,6 +391,17 @@ function Inspection({ data }: { data: WorkspaceInspection }): ReactNode {
             <span>Save #{c.journal.seq}</span>
             <code title={c.revision}>{c.revision.slice(0, 12)}</code>
             <When at={c.createdAt} />
+            {__HUB_LOCAL__ &&
+              (['build', 'test'] as const).map((kind) => (
+                <Link
+                  key={kind}
+                  className="lnk"
+                  to="."
+                  search={{ ...search, check: kind + '-' + c.id }}
+                >
+                  {kind === 'build' ? 'Build' : 'Test'}
+                </Link>
+              ))}
             {c.proposal !== null && (
               <span title={c.proposal.id}>
                 {landing?.proposal === c.proposal.id
@@ -392,6 +414,62 @@ function Inspection({ data }: { data: WorkspaceInspection }): ReactNode {
             )}
           </div>
         ))}
+        {__HUB_LOCAL__ &&
+          search.check &&
+          (run === null ? (
+            <p className="text-muted">No visible check for this checkpoint.</p>
+          ) : (
+            <div className="mt-3 space-y-2 border-t pt-3" aria-live="polite">
+              <div className="flex flex-wrap items-center gap-3">
+                <strong>
+                  {run.kind === 'build' ? 'Build' : 'Test'} ·{' '}
+                  {run.checkpoint.slice(0, 12)}
+                </strong>
+                <span className="tag">{run.status}</span>
+                <span>Attempt {Math.max(1, run.attempt)}</span>
+                {run.exitCode !== undefined && <span>Exit {run.exitCode}</span>}
+                {run.execution && run.status !== 'starting' && (
+                  <a className="lnk" href={output()} download="check.ndjson">
+                    Log and artifact list
+                  </a>
+                )}
+                {run.artifacts?.map(({ name }) => (
+                  <a
+                    key={name}
+                    className="lnk"
+                    href={output(name)}
+                    download={name}
+                  >
+                    {name}
+                  </a>
+                ))}
+              </div>
+              <p className="text-muted">
+                Revision <code>{run.revision}</code>
+              </p>
+              <p className="text-muted">
+                Environment <code>{run.environment}</code>
+              </p>
+              {run.evidence !== undefined && (
+                <details>
+                  <summary className="cursor-pointer">Signed evidence</summary>
+                  <a
+                    className="lnk"
+                    download="check.json"
+                    href={
+                      'data:application/json,' +
+                      encodeURIComponent(JSON.stringify(run.evidence))
+                    }
+                  >
+                    Download JSON
+                  </a>
+                  <pre className="text-xs whitespace-pre-wrap">
+                    {JSON.stringify(run.evidence, null, 2)}
+                  </pre>
+                </details>
+              )}
+            </div>
+          ))}
         {checkpoints.next !== null && (
           <Link
             to="."

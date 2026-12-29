@@ -5,10 +5,11 @@ import {
   WORKSPACE_ID,
   type WorkspaceClient,
 } from '@thaddeus.run/workspace';
-import { readFileSync, readlinkSync } from 'node:fs';
+import { readFileSync, readlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { ARTIFACT_BYTES, validateArtifacts } from './output';
+import { bootstrap, libraries } from './profile';
 import type { Lease } from './workload';
 
 export interface Execution {
@@ -48,16 +49,6 @@ function sandbox(unit: string, upload: boolean) {
   ) {
     throw new Error('Workers require an unprivileged Linux x64 runner');
   }
-  const libraries = [
-    '/lib64/ld-linux-x86-64.so.2',
-    ...[
-      'libc.so.6',
-      'libdl.so.2',
-      'libm.so.6',
-      'libpthread.so.0',
-      'libseccomp.so.2',
-    ].map((name) => '/lib/x86_64-linux-gnu/' + name),
-  ];
   const namespaces = ['user', 'pid', 'mnt', 'net', 'ipc', 'uts', 'cgroup'].map(
     (name) => readlinkSync('/proc/self/ns/' + name)
   );
@@ -113,7 +104,7 @@ function sandbox(unit: string, upload: boolean) {
       process.execPath,
       '/bin/bun',
       '--ro-bind',
-      join(import.meta.dir, 'bootstrap.ts'),
+      bootstrap(),
       '/bootstrap.ts',
       ...libraries.flatMap((path) => ['--ro-bind', path, path]),
       '--dev-bind',
@@ -180,6 +171,20 @@ function qualifiedScope(pid: number, unit: string) {
 // Bubblewrap exits before Linux finishes killing the PID namespace. Wait
 // until the entire scope is empty or systemd collects it.
 async function waitForTeardown(scope: string) {
+  // The non-dumpable PID 1 that owns the result pipe can outlive the
+  // launcher on cancellation. Kill the qualified scope, including children.
+  try {
+    writeFileSync(join(scope, 'cgroup.kill'), '1');
+  } catch (error) {
+    if (
+      !(
+        error instanceof Error &&
+        'code' in error &&
+        (error.code === 'ENOENT' || error.code === 'ENODEV')
+      )
+    )
+      throw error;
+  }
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
     try {
@@ -322,7 +327,7 @@ export async function startWorker(
   const capture = scheduled && lease.capture;
   const names = [...artifacts];
   validateArtifacts(names, []);
-  const child = sandbox(unit, capture && names.length > 0);
+  const child = sandbox(unit, capture);
   const lifetime = new AbortController();
   let scope: string | undefined;
   const cancel = () => {
@@ -395,7 +400,8 @@ export async function startWorker(
     lifetime.signal.throwIfAborted();
     lease?.check();
     await child.stdin.write(line);
-    await child.stdin.end();
+    if (capture) await child.stdin.flush();
+    else await child.stdin.end();
     const stdout = child.stdout.pipeThrough(
       new TransformStream<Uint8Array, Uint8Array>()
     );

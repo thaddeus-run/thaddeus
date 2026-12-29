@@ -1,11 +1,16 @@
+import {
+  checkTarget,
+  type Grant,
+  verifyCheckEvidence,
+} from '@thaddeus.run/authority';
 import { Identity } from '@thaddeus.run/identity';
 import { FileBackend } from '@thaddeus.run/persist';
+import { address } from '@thaddeus.run/store';
 import { expect, test } from 'bun:test';
 
 import { guardNode } from '../../../packages/server/src/node-guard';
 import {
   bytes,
-  editor,
   holder,
   migrated,
   put,
@@ -19,6 +24,10 @@ import { DependencyCache, WorkerEnvironment } from '../runner/workload';
 import { runOutput } from '../src/trusted/run-output';
 import { inspectWorkspace } from '../src/trusted/workspace-inspection';
 
+const grants: Grant[] = [
+  { repo: 'web', scopes: ['read', 'edit', 'execute'], paths: ['**'] },
+];
+
 test('THA-137: duplicate and recovered jobs use only their own checkpoint, environment and attempt', async () => {
   const { dir, cleanup } = tempDir();
   const backend = new FileBackend(dir);
@@ -29,12 +38,13 @@ test('THA-137: duplicate and recovered jobs use only their own checkpoint, envir
     const guest = Identity.create();
     await migrated(
       hub,
-      [owner, guest].map((who) => ({ who, grants: editor() })),
+      [owner, guest].map((who) => ({ who, grants })),
       [{ 'src/value': 'base', 'src/main.ts': 'process.exit(2)' }]
     );
-    const key = await holder(hub, owner);
+    const key = await holder(hub, owner, grants);
     const read = await key.can('read');
     const edit = await key.can('edit');
+    const execute = await key.can('execute');
     const { id } = await hub.workspaces.create(edit, { retry: 'create' });
     await hub.workspaces.write(edit, id, {
       retry: 'write',
@@ -54,8 +64,8 @@ test('THA-137: duplicate and recovered jobs use only their own checkpoint, envir
       name: 'first',
       retry: 'save',
     });
-    expect(() => new RunQueue(hub, id, read, edit)).toThrow();
-    const queue = new RunQueue(hub, id, read, edit, guard);
+    expect(() => new RunQueue(hub, id, read, edit, execute)).toThrow();
+    const queue = new RunQueue(hub, id, read, edit, execute, guard);
     const settings = {
       tenant: 'acme',
       repo: 'web',
@@ -84,6 +94,15 @@ test('THA-137: duplicate and recovered jobs use only their own checkpoint, envir
       args: ['src/main.ts'],
       inputs: { MODE: 'recorded' },
     };
+    // An owner cannot run code with edit alone or borrow another session's grant.
+    for (const denied of [
+      edit,
+      await key.can('execute', ['src/**']),
+      await (await holder(hub, owner, grants)).can('execute'),
+    ])
+      expect(
+        new RunQueue(hub, id, read, edit, denied, guard).schedule(job, env)
+      ).rejects.toMatchObject({ code: 'scope_denied' });
     const [queued, duplicate] = await Promise.all([
       queue.schedule(job, env),
       queue.schedule(job, env),
@@ -114,12 +133,17 @@ test('THA-137: duplicate and recovered jobs use only their own checkpoint, envir
       members: [{ did: guest.did, scopes: ['read'], paths: ['src/**'] }],
       expectedVersion: 0,
     });
-    const other = await holder(hub, guest);
+    const other = await holder(hub, guest, grants);
     const guestRead = await other.can('read');
     expect(
-      new RunQueue(hub, id, guestRead, await other.can('edit'), guard).cancel(
-        queued.id
-      )
+      new RunQueue(
+        hub,
+        id,
+        guestRead,
+        await other.can('edit'),
+        await other.can('execute'),
+        guard
+      ).cancel(queued.id)
     ).rejects.toMatchObject({ code: 'scope_denied' });
     const inspect = async (auth: typeof read) =>
       (
@@ -145,12 +169,13 @@ test('THA-137: duplicate and recovered jobs use only their own checkpoint, envir
     if (orphan === null) throw new Error('No first attempt');
     await Bun.sleep(110);
     const fresh = await hub.reopen(new FileBackend(dir));
-    const again = await holder(fresh, owner);
+    const again = await holder(fresh, owner, grants);
     const restart = new RunQueue(
       fresh,
       id,
       await again.can('read'),
       await again.can('edit'),
+      await again.can('execute'),
       guard
     );
     expect(await Array.fromAsync(restart.pending())).toMatchObject([
@@ -204,7 +229,22 @@ test('THA-137: duplicate and recovered jobs use only their own checkpoint, envir
         env
       );
       await pool.dispatch(queue, probe.id, env);
-      expect((await queue.status(probe.id)).status).toBe(status);
+      const result = await queue.status(probe.id);
+      expect(result.status).toBe(status);
+      if (status === 'failed') {
+        expect(result.exitCode).toBe(137);
+        expect(result.evidence?.status).toBe('fail');
+        await queue.retry(probe.id, 1);
+        await pool.dispatch(queue, probe.id, env);
+        expect(await queue.status(probe.id)).toMatchObject({
+          attempt: 2,
+          exitCode: 137,
+          evidence: { attempt: 2, status: 'fail' },
+        });
+        expect(queue.retry(probe.id, 1)).rejects.toMatchObject({
+          code: 'conflict',
+        });
+      }
     }
 
     const dev = await queue.schedule(
@@ -227,9 +267,13 @@ test('THA-137: duplicate and recovered jobs use only their own checkpoint, envir
     );
     // The original session ends before the first periodic heartbeat.
     const host = new RunnerPool({ limit: 1, leaseMs: 9_000 });
-    const brief = await holder(hub, owner, editor(), { ttlMs: 1800 });
+    const brief = await holder(hub, owner, grants, { ttlMs: 1800 });
     const initial = await brief.can('read');
-    await queue.renew(initial, await brief.can('edit'));
+    await queue.renew(
+      initial,
+      await brief.can('edit'),
+      await brief.can('execute')
+    );
     const live = host.dispatch(queue, dev.id, env);
     try {
       const deadline = Date.now() + 5000;
@@ -240,7 +284,7 @@ test('THA-137: duplicate and recovered jobs use only their own checkpoint, envir
         await Bun.sleep(20);
       const before = await restart.status(dev.id);
       expect(before.status).toBe('running');
-      await queue.renew(read, edit);
+      await queue.renew(read, edit, execute);
       await Bun.sleep(initial.expiresAt - Date.now() + 100);
       expect(await restart.status(dev.id)).toEqual(before);
       expect(await pool.dispatch(restart, dev.id, env)).toBe(false);
@@ -253,6 +297,7 @@ test('THA-137: duplicate and recovered jobs use only their own checkpoint, envir
     }
     expect((await queue.status(dev.id)).status).toBe('cancelled');
     expect(await pool.dispatch(queue, dev.id, env)).toBe(false);
+    expect((await queue.status(short.id)).evidence?.status).toBe('expired');
   } finally {
     await guard.release();
     cleanup();
@@ -275,19 +320,20 @@ test('THA-139: resume one execution and publish only complete, authorized output
     const guest = Identity.create();
     await migrated(
       hub,
-      [owner, guest].map((who) => ({ who, grants: editor() })),
+      [owner, guest].map((who) => ({ who, grants })),
       [{ 'src/value': 'checkpoint' }]
     );
-    const key = await holder(hub, owner);
+    const key = await holder(hub, owner, grants);
     const read = await key.can('read');
     const edit = await key.can('edit');
+    const execute = await key.can('execute');
     const workspace = (await hub.workspaces.create(edit, { retry: 'create' }))
       .id;
     const checkpoint = await hub.workspaces.checkpoint(edit, workspace, {
       name: 'output',
       retry: 'save',
     });
-    const queue = new RunQueue(hub, workspace, read, edit, guard);
+    const queue = new RunQueue(hub, workspace, read, edit, execute, guard);
     const env = new WorkerEnvironment({
       tenant: 'acme',
       repo: 'web',
@@ -317,7 +363,8 @@ test('THA-139: resume one execution and publish only complete, authorized output
       expect(queue.schedule({ ...job, ...change }, env)).rejects.toMatchObject({
         code: 'malformed',
       });
-    const { id } = await queue.schedule(job, env);
+    const scheduled = await queue.schedule(job, env);
+    const { id } = scheduled;
     const running = pool.dispatch(queue, id, env);
     try {
       const deadline = Date.now() + 5000;
@@ -343,7 +390,27 @@ test('THA-139: resume one execution and publish only complete, authorized output
       });
       await running;
       const fresh = await hub.reopen(new FileBackend(dir));
-      const auth = await (await holder(fresh, owner)).can('read');
+      const auth = await (await holder(fresh, owner, grants)).can('read');
+      const result = await queue.status(id);
+      const targetCheck = checkTarget({
+        checkpoint,
+        command: { cwd: '.', argv: ['bun', ...job.args] },
+        runner: hub.identity.did,
+        environment: scheduled.environment,
+        attempt: 1,
+      });
+      expect(
+        verifyCheckEvidence(result.evidence, {
+          ...targetCheck,
+          kind: 'service',
+          service: hub.identity.did,
+          now: Date.now(),
+        })
+      ).toEqual({ kind: 'service', status: 'pass' });
+      expect(result.exitCode).toBe(0);
+      expect(result.evidence?.artifacts).toEqual([
+        address(bytes('checkpoint')),
+      ]);
       const page = await runOutput(fresh, auth, { ...target, after: 6 }).next();
       const last = JSON.parse(new TextDecoder().decode(page.value));
       expect(last).toMatchObject({
@@ -357,7 +424,32 @@ test('THA-139: resume one execution and publish only complete, authorized output
         expect(last.log).not.toContain(control);
       expect(last.log.length).toBeLessThan(20_000);
       const artifact = { ...target, artifact: 'result.bin' };
-      const other = await (await holder(hub, guest)).can('read');
+      await queue.retry(id, 1);
+      const old = await runOutput(fresh, auth, { ...target, after: 0 }).next();
+      expect(JSON.parse(new TextDecoder().decode(old.value))).toMatchObject({
+        exitCode: 0,
+        evidence: result.evidence,
+      });
+      // A restart can leave an attempt without even its first log frame.
+      await queue.claim(id, env, 100);
+      await Bun.sleep(110);
+      expect((await queue.status(id)).status).toBe('lost');
+      const cancelled = await queue.cancel(id, 2);
+      if (cancelled.execution === null) throw new Error('Missing execution');
+      await queue.retry(id, 2);
+      const archived = await runOutput(fresh, auth, {
+        workspace,
+        id,
+        execution: cancelled.execution,
+        after: 0,
+      }).next();
+      expect(
+        JSON.parse(new TextDecoder().decode(archived.value))
+      ).toMatchObject({
+        log: '',
+        evidence: { status: 'cancelled', attempt: 2 },
+      });
+      const other = await (await holder(hub, guest, grants)).can('read');
       for (const [version, paths] of [
         ['src/**'],
         ['**'],
@@ -407,6 +499,14 @@ test('THA-139: resume one execution and publish only complete, authorized output
       expect(
         runOutput(hub, read, { ...target, artifact: 'result.bin' }).next()
       ).rejects.toMatchObject({ code: 'not_found' });
+      const state = await queue.status(scheduled.id);
+      if (status === 'finished') {
+        expect(state.evidence).toBeUndefined();
+        expect(state.exitCode).toBeUndefined();
+      } else {
+        expect(state.evidence?.status).toBe('partial');
+        expect(state.exitCode).toBe(0);
+      }
       if (status === 'finished')
         expect(
           runOutput(hub, read, { ...target, after: 0 }).next()
@@ -417,6 +517,7 @@ test('THA-139: resume one execution and publish only complete, authorized output
       workspace,
       read,
       edit,
+      execute,
       guard
     );
     const short = await brief.schedule(
@@ -439,11 +540,12 @@ test('THA-139: resume one execution and publish only complete, authorized output
     expect((await runOutput(hub, read, target).next()).value).toEqual(
       bytes('temporary')
     );
+    await brief.retry(short.id, 1);
     await Bun.sleep(710);
     expect(runOutput(hub, read, target).next()).rejects.toMatchObject({
       code: 'not_found',
     });
-    expect((await queue.status(short.id)).status).toBe('passed');
+    expect((await queue.status(short.id)).status).toBe('queued');
   } finally {
     await guard.release();
     cleanup();

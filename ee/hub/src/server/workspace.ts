@@ -4,6 +4,7 @@ import {
   actionFor,
   BODY_LIMIT,
   decodeBody,
+  decodeProof,
   OPS,
   parseInput,
   statusOf,
@@ -16,12 +17,14 @@ import {
   type WorkspaceOverview,
 } from '@thaddeus.run/workspace';
 
+import { parseCheck } from '../trusted/check';
 import {
   type Outcome,
   type Signed,
   tenantOf,
   TrustedError,
 } from '../trusted/client';
+import { checkId } from '../trusted/run-state';
 import type { InspectionRequest } from '../trusted/workspace-inspection';
 import { hubEnv } from './context';
 import { errorResponse, HubError, notFound, signInFirst } from './errors';
@@ -147,7 +150,14 @@ export async function workspaceCall(
 ): Promise<Response> {
   const org = await requireOrg(handle);
   const orgId = org.id;
-  const route = routeOf(splat);
+  const check =
+    __HUB_LOCAL__ && hubEnv().HUB_CHECK_PORT
+      ? /^([a-f0-9]{32})\/check$/.exec(splat)?.[1]
+      : undefined;
+  const route =
+    check === undefined
+      ? routeOf(splat)
+      : { op: 'check' as const, workspace: check };
   if (!REPO.test(repo) || route === null) throw notFound();
   const url = new URL(request.url);
   const path = url.pathname + url.search;
@@ -155,11 +165,33 @@ export async function workspaceCall(
   // the call's input. Nothing has shown who sent the request yet, so one
   // refused here is counted under `none`.
   const prepared = await orNone(orgId, 'machine', async () => {
-    const body = await boundedBody(request, BODY_LIMIT);
+    const body = await boundedBody(
+      request,
+      route.op === 'check' ? 65536 : BODY_LIMIT
+    );
     const { token, proof } = signedHeaders(request);
     try {
-      const input = parseInput(route.op, decodeBody(body));
       const digest = await requestDigest(request.method, path, body);
+      if (route.op === 'check') {
+        const check = parseCheck(decodeBody(body));
+        return {
+          check,
+          read: decodeProof(request.headers.get('x-thaddeus-read-proof') ?? ''),
+          edit: decodeProof(request.headers.get('x-thaddeus-edit-proof') ?? ''),
+          signed: {
+            token,
+            proof,
+            action: {
+              tenant: orgId,
+              repo,
+              scope: 'execute',
+              paths: ['**'],
+              digest,
+            },
+          } satisfies Signed,
+        };
+      }
+      const input = parseInput(route.op, decodeBody(body));
       return {
         body,
         token,
@@ -191,27 +223,43 @@ export async function workspaceCall(
     group: 'machine',
     limited: payer.who !== 'none',
   });
-  const stores = STORING_OPS.has(route.op);
+  const stores =
+    route.op === 'check'
+      ? prepared.check?.action !== 'status' &&
+        prepared.check?.action !== 'cancel'
+      : STORING_OPS.has(route.op);
   const storage = stores ? (limits ?? (await orgLimits(orgId))).storage : null;
   let outcome: Outcome<Uint8Array>;
   try {
-    outcome = await tenantOf(hubEnv(), orgId).workspace(
-      {
-        op: route.op,
-        repo,
-        ...(route.workspace === undefined
-          ? {}
-          : { workspace: route.workspace }),
-        body: prepared.body,
-        token: prepared.token,
-        proof: prepared.proof,
-        digest: prepared.digest,
-        ...(prepared.readDigest === undefined
-          ? {}
-          : { readDigest: prepared.readDigest }),
-      },
-      storage
-    );
+    const tenant = tenantOf(hubEnv(), orgId);
+    if (prepared.check !== undefined && route.op === 'check') {
+      outcome = await tenant.workspaceCheck(
+        prepared.signed,
+        route.workspace,
+        prepared.check,
+        prepared.read,
+        prepared.edit,
+        storage
+      );
+    } else if (prepared.body !== undefined && route.op !== 'check') {
+      outcome = await tenant.workspace(
+        {
+          op: route.op,
+          repo,
+          ...(route.workspace === undefined
+            ? {}
+            : { workspace: route.workspace }),
+          body: prepared.body,
+          token: prepared.token,
+          proof: prepared.proof,
+          digest: prepared.digest,
+          ...(prepared.readDigest === undefined
+            ? {}
+            : { readDigest: prepared.readDigest }),
+        },
+        storage
+      );
+    } else throw notFound();
   } catch (error) {
     // The tenant object gave no answer, so the caller got no result and its
     // bytes are charged to nobody.
@@ -427,7 +475,13 @@ export async function workspacePage(
   if (!WORKSPACE_ID.test(id)) throw notFound();
   const position = query.get('position');
   const checkpoint = query.get('checkpointAfter');
-  const run = query.get('run');
+  const selected = __HUB_LOCAL__
+    ? /^(build|test)-([a-f0-9]{64})$/.exec(query.get('check') ?? '')
+    : null;
+  const run =
+    selected !== null
+      ? checkId(id, selected[1], selected[2])
+      : query.get('run');
   const log = query.get('logAfter');
   const artifact = query.get('artifact');
   if (log !== null || artifact !== null) {

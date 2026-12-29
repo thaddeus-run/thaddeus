@@ -46,6 +46,8 @@ import {
   keyless,
   type Keyless,
 } from '../../../packages/migrate/test/helpers';
+import { checkpointCheck } from '../runner/check';
+import { serveChecks } from '../runner/dev';
 import { TENANT_ID } from '../src/server/orgs';
 import type { WorkspaceRow } from '../src/server/workspace';
 import { type CookieJar, signInByMagicLink } from './support/browser';
@@ -91,6 +93,8 @@ import {
 setDefaultTimeout(120_000);
 
 let dev: Dev;
+const checkKey = randomHex(32);
+let runner: Awaited<ReturnType<typeof serveChecks>>;
 let alice: CookieJar;
 let bob: CookieJar;
 let aliceKey: Identity;
@@ -206,7 +210,7 @@ async function graphOf(
 
 async function agent(
   machine: Identity,
-  scopes: ('read' | 'edit' | 'integrate')[] = ['read', 'edit']
+  scopes: ('read' | 'edit' | 'integrate' | 'execute')[] = ['read', 'edit']
 ) {
   const key = Identity.create();
   const url = `${dev.base}/api/trusted/${org}`;
@@ -230,7 +234,14 @@ async function agent(
 
 beforeAll(async () => {
   await ready();
-  dev = await startDev({ env: { HUB_ROOT_KEY: ROOT_KEY } });
+  runner = await serveChecks(0, checkKey);
+  dev = await startDev({
+    env: {
+      HUB_ROOT_KEY: ROOT_KEY,
+      HUB_CHECK_PORT: runner.url.port,
+      HUB_CHECK_KEY: checkKey,
+    },
+  });
   alice = await signInByMagicLink(dev.base, 'alice@hub.test');
   bob = await signInByMagicLink(dev.base, 'bob@hub.test');
   aliceWeb = await webDid(dev, await userIdOf(dev, 'alice@hub.test'));
@@ -261,6 +272,7 @@ beforeAll(async () => {
 }, 300_000);
 
 afterAll(async () => {
+  await runner?.stop();
   await dev?.stop();
 }, 30_000);
 
@@ -1529,6 +1541,78 @@ describe('remote workspaces through signed hub routes', () => {
     } finally {
       await setLimit(dev, org, { storage: null });
     }
+  });
+
+  test('THA-66: an agent runs a failing test and the inspector follows its retry', async () => {
+    if (
+      process.platform !== 'linux' ||
+      process.arch !== 'x64' ||
+      process.getuid?.() === 0
+    )
+      return;
+    const { client, key, session, url } = await agent(aliceKey, [
+      'read',
+      'edit',
+      'execute',
+    ]);
+    const { id } = await client.create({ name: 'check' });
+    await client.write(id, [
+      {
+        kind: 'write',
+        path: 'sum.test.ts',
+        bytes: enc(
+          "import { test, expect } from 'bun:test'; test('sum', () => expect(2 + 2).toBe(5))"
+        ),
+      },
+    ]);
+    const checkpoint = await client.checkpoint(id, 'broken');
+    const target = { checkpoint, kind: 'test' } as const;
+    const options = {
+      url,
+      tenant: orgId,
+      repo: 'app',
+      key,
+      token: session.token,
+    };
+    const check = (request: Parameters<typeof checkpointCheck>[2]) =>
+      checkpointCheck(options, id, request);
+    const queued = await check({
+      ...target,
+      action: 'queue',
+      paths: ['sum.test.ts'],
+      args: [],
+      artifacts: [],
+    });
+    expect(queued.status).toBe('queued');
+    await client.share(
+      id,
+      [{ did: aliceWeb, scopes: ['read'], paths: ['**'] }],
+      0
+    );
+    const inspect = async () =>
+      (
+        await alice.fetch(
+          `/api/workspaces/${org}/app?workspace=${id}&check=test-${checkpoint.id}`
+        )
+      ).json<{ run: typeof queued }>();
+    const dispatch = () => check({ ...target, action: 'dispatch' });
+    const first = await dispatch();
+    expect(first).toMatchObject({
+      status: 'failed',
+      exitCode: 1,
+      evidence: { status: 'fail', attempt: 1, service: orgService },
+    });
+    expect(await inspect()).toMatchObject({ run: first });
+    await check({ ...target, action: 'retry', attempt: 1 });
+    expect(check({ ...target, action: 'cancel', attempt: 1 })).rejects.toThrow(
+      '409'
+    );
+    expect((await inspect()).run).toEqual({ ...queued, attempt: 2 });
+    expect(await dispatch()).toMatchObject({
+      status: 'failed',
+      exitCode: 1,
+      evidence: { attempt: 2 },
+    });
   });
 
   // THA-169: a whole change through the hub's routes, from a workspace to a

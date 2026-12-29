@@ -10,9 +10,12 @@ import {
   type Artifact,
   artifactPrefix,
   type Output,
-  outputPath,
 } from '../src/trusted/run-output';
-import type { RunRecord, RunState } from '../src/trusted/run-state';
+import {
+  outputPath,
+  type RunRecord,
+  type RunState,
+} from '../src/trusted/run-state';
 
 const DAY = 86_400_000;
 const LOG_BYTES = 16 * 1024;
@@ -54,25 +57,30 @@ export async function receiveArtifacts(
   stream: ReadableStream<Uint8Array> | undefined,
   names: readonly string[]
 ) {
-  if (stream === undefined) return names.length === 0 ? [] : null;
-  const buffer = Buffer.alloc(ARTIFACT_BYTES + names.length * 4);
+  if (stream === undefined) return { exitCode: undefined, files: null };
+  const buffer = Buffer.alloc(1 + ARTIFACT_BYTES + names.length * 4);
   let length = 0;
   for await (const part of chunks(stream)) {
     if (length + part.length <= buffer.length) buffer.set(part, length);
     length += part.length;
   }
-  if (length > buffer.length) return null;
-  let offset = 0;
+  const exitCode = length === 0 ? undefined : buffer[0];
+  const partial = { exitCode, files: null };
+  if (length > buffer.length || length === 0) return partial;
+  let offset = 1;
   const files = [];
   for (const name of names) {
-    if (offset + 4 > length) return null;
+    if (offset + 4 > length) return partial;
     const size = buffer.readUInt32BE(offset);
     offset += 4;
-    if (offset + size > length) return null;
-    files.push({ name, bytes: buffer.subarray(offset, offset + size) });
+    if (offset + size > length) return partial;
+    files.push({
+      name,
+      bytes: new Uint8Array(buffer.subarray(offset, offset + size)),
+    });
     offset += size;
   }
-  return offset === length ? files : null;
+  return { exitCode, files: offset === length ? files : null };
 }
 
 // A bounded prefix keeps offsets stable for reconnects. Decode across pipe
@@ -84,6 +92,16 @@ export class Capture {
   #saved?: RunRecord['output'];
   #version = 0;
   #savedVersion = -1;
+
+  snapshot() {
+    return { log: this.#log, truncated: this.#truncated };
+  }
+
+  restore({ log, truncated }: Pick<Output, 'log' | 'truncated'>) {
+    if (this.#log !== log || this.#truncated !== truncated) this.#version++;
+    this.#log = log;
+    this.#truncated = truncated;
+  }
 
   async drain(stream: ReadableStream<Uint8Array>) {
     const decoder = new TextDecoder();
@@ -123,7 +141,7 @@ export class Capture {
     workspace: string,
     key: string,
     state: RunState,
-    files?: NonNullable<Awaited<ReturnType<typeof receiveArtifacts>>>
+    files?: NonNullable<Awaited<ReturnType<typeof receiveArtifacts>>['files']>
   ) {
     const bucket = Math.min(DAY, retentionMs);
     const expiresAt = Math.ceil((Date.now() + retentionMs) / bucket) * bucket;

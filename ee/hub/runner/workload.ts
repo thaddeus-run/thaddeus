@@ -2,6 +2,7 @@ import { assertPath } from '@thaddeus.run/authority';
 import { address, encodeRecord } from '@thaddeus.run/store';
 import type { WorkspaceClient } from '@thaddeus.run/workspace';
 
+import { workerRuntime } from './profile';
 import { type CheckpointSource, type Execution, startWorker } from './start';
 
 interface Identity extends Pick<Execution, 'workspace' | 'seq' | 'kind'> {
@@ -21,6 +22,7 @@ interface CacheScope {
   readonly tenant: string;
   readonly repo: string;
   readonly name: string;
+  readonly runtime?: string;
   readonly approval: 'automatic' | 'required';
 }
 
@@ -58,8 +60,10 @@ function denied(): Error {
   return new Error('Worker credentials unavailable');
 }
 
-function cacheScope({ tenant, repo, name, approval }: CacheScope) {
-  return address(encodeRecord([tenant, repo, name, approval, Bun.revision]));
+function cacheScope({ tenant, repo, name, approval, runtime }: CacheScope) {
+  return address(
+    encodeRecord([tenant, repo, name, approval, runtime ?? Bun.revision])
+  );
 }
 
 // A trusted installer pins the manifest once. Environments in this scope
@@ -128,7 +132,11 @@ export class WorkerEnvironment {
       repo,
       name,
       approval,
-      runtime: Bun.revision,
+      runtime:
+        config.runtime ??
+        (process.platform === 'linux' && process.arch === 'x64'
+          ? workerRuntime()
+          : Bun.revision),
       cache: this.#dependencies.fingerprint(config),
     });
   }
@@ -226,6 +234,7 @@ export class WorkerEnvironment {
   ) {
     const grant = this.#grants.get(run);
     const { identity } = run;
+    if (this.definition.runtime !== workerRuntime()) throw denied();
     if (
       grant?.state !== 'approved' ||
       identity.tenant !== reader.tenant ||
@@ -269,7 +278,10 @@ export class WorkerEnvironment {
         identity,
         signal,
         capture: names.length === 0,
-        dependencies: this.#dependencies.verified(this.definition),
+        dependencies: this.#dependencies.verified({
+          ...this.#config,
+          cache: this.definition.cache,
+        }),
         check,
         resolve,
         execDeadline: () => execDeadline,

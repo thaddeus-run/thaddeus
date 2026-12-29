@@ -61,6 +61,7 @@ import { DurableObject } from 'cloudflare:workers';
 import type { HubEnv } from '../env';
 import { formatBytes } from '../lib/bytes';
 import { MAILBOX } from '../server/email';
+import { type CheckRequest, runCheck } from './check';
 import {
   type Outcome,
   PUT_LIMIT,
@@ -346,6 +347,7 @@ export class TenantObject extends DurableObject<HubEnv> {
         `SELECT k FROM kv WHERE k > ? AND
        (k GLOB 'trusted/*/workspace/*/runs/*' OR
         k GLOB 'trusted/*/workspace/*/artifacts/*' OR
+        k GLOB 'trusted/*/workspace/*/attempts/*' OR
         k GLOB 'trusted/*/workspace/*/stale-output/*')
        ORDER BY k LIMIT 32`,
         cursor ?? 'trusted/'
@@ -976,6 +978,44 @@ export class TenantObject extends DurableObject<HubEnv> {
     return this.#read(signed, async (_, auth) =>
       this.#svc().workspaces.list(auth, after === null ? {} : { after })
     );
+  }
+
+  async workspaceCheck(
+    signed: Signed,
+    workspace: string,
+    request: CheckRequest,
+    readProof: Proof,
+    editProof: Proof,
+    storageLimit: number | null
+  ): Promise<Outcome<Uint8Array>> {
+    return this.#run(async () => {
+      const execute = await this.#authorize(signed);
+      const read = await this.#authorize({
+        ...signed,
+        action: { ...signed.action, scope: 'read' },
+        proof: readProof,
+      });
+      const edit = await this.#authorize({
+        ...signed,
+        action: { ...signed.action, scope: 'edit' },
+        proof: editProof,
+      });
+      if (storageLimit !== null) await this.#gate(storageLimit);
+      const service = {
+        ...this.#svc(),
+        identity: await serviceSigner(this.env),
+      };
+      const state = await runCheck(
+        this.env,
+        service,
+        workspace,
+        read,
+        edit,
+        execute,
+        request
+      );
+      return new Uint8Array(encodeRecord(state));
+    });
   }
 
   async workspaceOutput(
