@@ -189,8 +189,10 @@ apply to the combined grants.
 Changing the team's role to `read` stops Alice's next edit under `src/`,
 including edits delegated to an agent or waiting in a queue. Her session can
 still read there and edit under `docs/`. Restoring `write` requires a fresh
-credential for that edit. A policy change cannot recall plaintext already
-delivered.
+credential for that edit. Members with only direct grants still follow the
+current policy. For example, a public reader can resume when a repository
+becomes public again. Explicit credential and DID revocations still apply. A
+policy change cannot recall plaintext already delivered.
 
 `authority.audit('acme')` returns the actor, time and policy version. The
 `policy` field identifies provisioning or tenant admin authority and lists the

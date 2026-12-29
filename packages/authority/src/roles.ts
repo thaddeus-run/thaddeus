@@ -135,10 +135,23 @@ export function grantLimits(
       limits.push({ ...limit, until: now + lifetime });
     else if (limit.until > now) limits.push(limit);
   }
+  // Direct-only credentials follow the current grants. For example, a
+  // public reader can resume when a repository becomes public again.
+  // Remember reductions for principals gaining, keeping or losing roles.
+  const subjects = new Set<string>();
+  for (const policy of [previous, next]) {
+    for (const member of policy.members)
+      if (member.roles !== undefined) subjects.add(member.subject);
+    for (const team of policy.teams ?? [])
+      if (team.roles.length > 0)
+        for (const did of team.members) subjects.add(did);
+  }
+  if (subjects.size === 0) return limits;
   const members = new Map(
     effectiveMembers(next).map((member) => [member.subject, member])
   );
   for (const member of effectiveMembers(previous)) {
+    if (!subjects.has(member.subject)) continue;
     const current = members.get(member.subject);
     const grants = current?.kind === member.kind ? current.grants : [];
     if (!grantsSubsume(grants, member.grants))

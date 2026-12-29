@@ -209,3 +209,33 @@ test('THA-159: team updates bind the exact membership and role to the signed pol
     (await restarted.authority.vetoes(TENANT, 'app', 'main'))[0].status
   ).toBe('lapsed');
 });
+
+test('THA-159: a direct-only public reader follows repository visibility even alongside team roles', async () => {
+  const w = await world();
+  const admin = Identity.create();
+  const reader = Identity.create();
+  const grants = [grant(['read'])];
+  const roster = [member(admin, 'human', [])];
+  const hidden: PolicyBody = {
+    admins: [admin.did],
+    members: roster,
+    teams: [
+      {
+        name: 'ops',
+        members: [admin.did],
+        roles: [{ role: 'maintain', repo: 'app', paths: ['**'] }],
+      },
+    ],
+  };
+  const visible = {
+    ...hidden,
+    members: [...roster, member(reader, 'worker', grants)],
+  };
+  await w.authority.createTenant(TENANT, visible);
+  const cached = await issue(w, reader, { kind: 'worker', grants });
+  await use(w, reader, cached, act('read'));
+  await changePolicy(w, TENANT, admin, 0, hidden);
+  await refused(use(w, reader, cached, act('read')), 'policy_denied');
+  await changePolicy(w, TENANT, admin, 1, visible);
+  await use(w, reader, cached, act('read'));
+});
