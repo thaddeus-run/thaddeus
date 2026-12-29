@@ -238,3 +238,9 @@ export type {
   LifecycleResult,
   WorkerTarget,
 } from './lifecycle';
+export type {
+  CompactionReport,
+  ManagedWorkspaces,
+  RetentionPolicy,
+  WorkspaceGate,
+} from './retention';
