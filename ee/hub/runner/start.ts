@@ -12,6 +12,8 @@ import { ARTIFACT_BYTES, validateArtifacts } from './output';
 import { bootstrap, libraries } from './profile';
 import type { Lease } from './workload';
 
+export const WORKER_MIB = 384;
+
 export interface Execution {
   readonly workspace: string;
   readonly seq: number;
@@ -65,7 +67,7 @@ function sandbox(unit: string, upload: boolean) {
       '-p',
       'CPUQuotaPeriodSec=100ms',
       '-p',
-      'MemoryMax=384M',
+      'MemoryMax=' + WORKER_MIB + 'M',
       '-p',
       'MemorySwapMax=0',
       '-p',
@@ -158,7 +160,7 @@ function qualifiedScope(pid: number, unit: string) {
   const read = (file: string) => readFileSync(join(scope, file), 'utf8').trim();
   if (
     read('cpu.max') !== '100000 100000' ||
-    read('memory.max') !== String(384 * 1024 * 1024) ||
+    read('memory.max') !== String(WORKER_MIB * 1024 * 1024) ||
     read('memory.swap.max') !== '0' ||
     read('memory.oom.group') !== '1' ||
     read('pids.max') !== '128'

@@ -68,6 +68,7 @@ const SIZING_RETRY_AFTER = 5;
 // A refusal's status: the one the workspace package gives its code, and 503
 // while the organization's stored rows are being sized.
 function statusFor(code: string): number {
+  if (code === 'queue_full') return 429;
   return code === 'usage_sizing' ? 503 : statusOf(code);
 }
 
@@ -82,6 +83,7 @@ function refuse(
   const headers: Record<string, string> = {
     'content-type': 'application/json',
   };
+  if (code === 'queue_full') headers['retry-after'] = '1';
   if (code === 'usage_sizing') {
     headers['retry-after'] = String(SIZING_RETRY_AFTER);
   }

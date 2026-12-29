@@ -34,18 +34,47 @@ export function remoteRunner(port: number, secret: string) {
         'scope_denied',
         'Only development checks are supported'
       );
-    const source = await attempt.source();
-    const files: Uint8Array[] = [];
-    for (const path of paths) files.push(await source.file(path));
-    const send = (until: number, job?: Job) =>
+    const send = (until: number, job?: Job, reserve?: string) =>
       fetch(url, {
         method: 'POST',
         redirect: 'manual',
         signal: AbortSignal.timeout(4000),
-        body: wire.seal({ id, until, job }),
+        body: wire.seal({ id, until, job, reserve }),
       });
+    const pause = () =>
+      new Promise<void>((resolve) => setTimeout(resolve, 250));
+    let loading: Promise<Uint8Array[]> | undefined;
+    let abandoned = false;
+    const loadFiles = async () => {
+      const source = await attempt.source();
+      const files: Uint8Array[] = [];
+      for (const path of paths) {
+        if (abandoned || stopped()) throw new Error('Lease ended');
+        files.push(await source.file(path));
+      }
+      return files;
+    };
     try {
-      let response = await send(await start(), {
+      let response = await send(deadline(), undefined, identity.tenant);
+      let files: Uint8Array[] | void;
+      for (;;) {
+        if (!response.ok) throw new Error('Worker unavailable');
+        const reply = await wire.open(response);
+        if (reply.id === id && 'busy' in reply) return 'busy';
+        if (reply.id !== id || !('granted' in reply))
+          throw new Error('Unexpected reservation');
+        // Reading a checkpoint can span multiple leases. Keep forwarding
+        // the committed deadline until the source is ready for delivery.
+        if (reply.granted) {
+          loading ??= loadFiles();
+          files = await Promise.race([loading, pause()]);
+          if (files !== undefined) break;
+        } else await pause();
+        if (stopped() || deadline() <= Date.now())
+          throw new Error('Lease ended');
+        response = await send(deadline());
+      }
+      response = await send(await start(), {
         identity,
         workspace,
         seq,
@@ -59,12 +88,11 @@ export function remoteRunner(port: number, secret: string) {
       for (;;) {
         if (!response.ok) throw new Error('Worker unavailable');
         const reply = await wire.open(response);
-        if (reply.id === id && 'busy' in reply) return 'busy';
         if (reply.id !== id || !('log' in reply))
           throw new Error('Unexpected worker response');
         capture.restore(reply);
         if (reply.result !== undefined) return reply.result;
-        await new Promise((resolve) => setTimeout(resolve, 250));
+        await pause();
         if (stopped() || deadline() <= Date.now())
           return {
             exitCode: undefined,
@@ -86,6 +114,10 @@ export function remoteRunner(port: number, secret: string) {
         interrupted: true,
       };
     } finally {
+      // A checkpoint read cannot be aborted. On poll failure stop staging
+      // more files and hold this dispatch until the current read settles.
+      abandoned = true;
+      await loading?.catch(() => undefined);
       await send(0).catch(() => undefined);
     }
   };

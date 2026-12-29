@@ -20,6 +20,7 @@ export type Job = Execution & {
 export type Delivery = {
   readonly id: string;
   readonly until: number;
+  readonly reserve?: string;
   readonly job?: Job;
 };
 export type Result = Awaited<ReturnType<typeof receiveArtifacts>> & {
@@ -27,6 +28,7 @@ export type Result = Awaited<ReturnType<typeof receiveArtifacts>> & {
   readonly interrupted: boolean;
 };
 export type Progress =
+  | { readonly id: string; readonly granted: boolean }
   | { readonly id: string; readonly busy: true }
   | {
       readonly id: string;

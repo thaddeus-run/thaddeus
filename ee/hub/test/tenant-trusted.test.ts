@@ -1615,6 +1615,54 @@ describe('remote workspaces through signed hub routes', () => {
     });
   });
 
+  test('THA-142: the check bound covers every workspace and survives tenant eviction', async () => {
+    const { client, key, session, url } = await agent(aliceKey, [
+      'read',
+      'edit',
+      'execute',
+    ]);
+    const options = {
+      url,
+      tenant: orgId,
+      repo: 'app',
+      key,
+      token: session.token,
+    };
+    const checks = await Promise.all(
+      Array.from({ length: 9 }, async (_, i) => {
+        const { id } = await client.create({ name: 'burst-' + i });
+        const checkpoint = await client.checkpoint(id, 'build');
+        const target = { kind: 'build', checkpoint } as const;
+        return {
+          queue: () =>
+            checkpointCheck(options, id, {
+              ...target,
+              action: 'queue',
+              paths: ['src/main.rs'],
+              args: [],
+              artifacts: [],
+            }),
+          cancel: () =>
+            checkpointCheck(options, id, {
+              ...target,
+              action: 'cancel',
+              attempt: 0,
+            }),
+        };
+      })
+    );
+    const admitted = checks.slice(0, 8);
+    await Promise.all(admitted.map((check) => check.queue()));
+    await evict(dev, orgId);
+    expect(await wsRefusal(checks[8].queue())).toMatchObject({
+      status: 429,
+      code: 'queue_full',
+    });
+    await Promise.all(admitted.map((check) => check.cancel()));
+    expect((await checks[8].queue()).status).toBe('queued');
+    await checks[8].cancel();
+  });
+
   // THA-169: a whole change through the hub's routes, from a workspace to a
   // version on main, and what refuses one.
   test('lands a change with no checkout, shows it on the versions and change pages, and refuses a full store, a stale base and a credential without integrate', async () => {

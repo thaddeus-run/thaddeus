@@ -2,6 +2,7 @@ import type { RunRecord, RunState } from '../src/trusted/run-state';
 import { receiveArtifacts } from './output';
 import type { RunQueue } from './queue';
 import type { remoteRunner } from './remote';
+import { type Capacity, WorkerSlots } from './slots';
 import type { WorkerEnvironment, Workload } from './workload';
 
 type Attempt = NonNullable<Awaited<ReturnType<RunQueue['claim']>>>;
@@ -9,31 +10,28 @@ type Attempt = NonNullable<Awaited<ReturnType<RunQueue['claim']>>>;
 // One pool per Linux supervisor, independent of how many workspaces Hub
 // serves. Redelivery after a restart claims only queued or lost attempts.
 export class RunnerPool {
-  readonly #limit: number;
+  readonly #pending = new Set<string>();
+  readonly #slots: WorkerSlots;
   readonly #leaseMs: number;
-  #active = 0;
   readonly #remote?: ReturnType<typeof remoteRunner>;
 
   constructor({
-    limit,
     leaseMs = 5_000,
     remote,
-  }: {
-    limit: number;
+    ...capacity
+  }: Capacity & {
     leaseMs?: number;
     remote?: ReturnType<typeof remoteRunner>;
   }) {
     this.#remote = remote;
-    if (
-      !Number.isSafeInteger(limit) ||
-      limit < 1 ||
-      !Number.isSafeInteger(leaseMs) ||
-      leaseMs < 100 ||
-      leaseMs > 60_000
-    )
+    if (!Number.isSafeInteger(leaseMs) || leaseMs < 100 || leaseMs > 60_000)
       throw new RangeError('Invalid worker limit or lease');
-    this.#limit = limit;
+    this.#slots = new WorkerSlots(capacity);
     this.#leaseMs = leaseMs;
+  }
+
+  stats() {
+    return this.#slots.stats();
   }
 
   async dispatch(
@@ -42,15 +40,28 @@ export class RunnerPool {
     environment: WorkerEnvironment,
     approve?: (run: Workload) => void
   ): Promise<boolean> {
-    if (this.#active >= this.#limit) return false;
-    this.#active++;
+    const state = await queue.status(id);
+    if (state.status !== 'queued' && state.status !== 'lost') return false;
+    // Redelivery must not take another place in line while the same
+    // attempt waits. The durable claim still arbitrates across supervisors.
+    const key = queue.attemptKey(state);
+    if (this.#pending.has(key)) return false;
+    const slot = this.#slots.request(
+      queue.tenant,
+      state.kind === 'development'
+    );
+    if (slot === null) return false;
+    this.#pending.add(key);
     try {
-      const attempt = await queue.claim(id, environment, this.#leaseMs);
+      await slot.ready;
+      const attempt = await queue
+        .claim(id, environment, this.#leaseMs, state)
+        .finally(() => this.#pending.delete(key));
       if (attempt === null) return false;
       await this.#supervise(attempt, environment, approve);
       return true;
     } finally {
-      this.#active--;
+      slot.release();
     }
   }
 

@@ -5,6 +5,7 @@ import { ready } from '@thaddeus.run/identity';
 import { channel, type Job, type Result } from './channel';
 import { Capture, receiveArtifacts } from './output';
 import { workerRuntime } from './profile';
+import { type Capacity, WorkerSlots } from './slots';
 import { startWorker } from './start';
 
 async function launch(
@@ -70,18 +71,36 @@ function run(job: Job, until: number) {
   return { state, done, lifetime, capture };
 }
 
-export async function serveChecks(port: number, secret: string) {
+interface Reservation {
+  readonly tenant: string;
+  readonly slot: NonNullable<ReturnType<WorkerSlots['request']>>;
+  until: number;
+  active?: ReturnType<typeof run>;
+}
+
+export async function serveChecks(
+  port: number,
+  secret: string,
+  capacity: Capacity = { limit: 2 }
+) {
   await ready();
   const wire = channel(secret);
-  const jobs = new Map<string, ReturnType<typeof run>>();
+  const slots = new WorkerSlots(capacity);
+  const jobs = new Map<string, Reservation>();
   const seen = new Map<string, number>();
+  // Keep the reservation through teardown, even if an expiry and a
+  // cancellation arrive together.
+  const retire = async (id: string) => {
+    const entry = jobs.get(id);
+    if (entry === undefined) return;
+    jobs.delete(id);
+    entry.active?.lifetime.abort();
+    await entry.active?.done;
+    entry.slot.release();
+  };
   const sweep = setInterval(() => {
     const now = Date.now();
-    for (const [id, job] of jobs)
-      if (job.state.until <= now) {
-        job.lifetime.abort();
-        void job.done.then(() => jobs.delete(id));
-      }
+    for (const [id, job] of jobs) if (job.until <= now) void retire(id);
     for (const [id, expires] of seen) if (expires <= now) seen.delete(id);
   }, 100);
   sweep.unref();
@@ -93,32 +112,46 @@ export async function serveChecks(port: number, secret: string) {
       const delivery = await wire.open(request).catch(() => null);
       if (delivery === null || !('until' in delivery))
         return new Response(null, { status: 403 });
-      const { id, until, job } = delivery;
-      let active = jobs.get(id);
+      const { id, until, job, reserve } = delivery;
       if (until === 0) {
-        active?.lifetime.abort();
-        await active?.done;
-        jobs.delete(id);
+        await retire(id);
         return new Response(null, { status: 204 });
       }
       const now = Date.now();
       if (until <= now || until > now + 60_000)
         return new Response(null, { status: 409 });
-      if (job !== undefined) {
-        if (job.identity.id !== id || seen.has(id))
+
+      // Only a small authenticated ticket waits. The tenant object sends
+      // source once this supervisor has reserved the corresponding budget.
+      if (reserve !== undefined) {
+        if (seen.has(id) || jobs.has(id))
           return new Response(null, { status: 409 });
-        if (jobs.size >= 2) return new Response(wire.seal({ id, busy: true }));
+        const slot = slots.request(reserve);
+        if (slot === null) return new Response(wire.seal({ id, busy: true }));
         seen.set(id, until);
-        active = run(job, until);
-        jobs.set(id, active);
+        jobs.set(id, { slot, tenant: reserve, until });
       }
-      if (
-        active === undefined ||
-        active.state.failed === true ||
-        active.state.until <= now
-      )
+      const entry = jobs.get(id);
+      if (entry === undefined || entry.until <= now)
         return new Response(null, { status: 409 });
-      active.state.until = Math.max(active.state.until, until);
+      entry.until = Math.max(entry.until, until);
+      if (job !== undefined) {
+        if (
+          !entry.slot.granted() ||
+          entry.active !== undefined ||
+          job.identity.id !== id ||
+          job.identity.tenant !== entry.tenant ||
+          job.kind === 'development'
+        )
+          return new Response(null, { status: 409 });
+        entry.active = run(job, entry.until);
+      }
+      const { active } = entry;
+      if (active === undefined)
+        return new Response(wire.seal({ id, granted: entry.slot.granted() }));
+      if (active.state.failed === true)
+        return new Response(null, { status: 409 });
+      active.state.until = entry.until;
       return new Response(
         wire.seal({
           id,
@@ -130,11 +163,11 @@ export async function serveChecks(port: number, secret: string) {
   });
   return {
     url: server.url,
+    stats: () => slots.stats(),
     async stop() {
       clearInterval(sweep);
-      for (const job of jobs.values()) job.lifetime.abort();
       await server.stop(true);
-      await Promise.all(Array.from(jobs.values(), (job) => job.done));
+      await Promise.all(Array.from(jobs.keys(), retire));
     },
   };
 }
@@ -142,7 +175,15 @@ export async function serveChecks(port: number, secret: string) {
 if (import.meta.main) {
   const server = await serveChecks(
     Number(process.env.HUB_CHECK_PORT),
-    process.env.HUB_CHECK_KEY ?? ''
+    process.env.HUB_CHECK_KEY ?? '',
+    {
+      limit: Number(process.env.HUB_CHECK_WORKERS ?? 2),
+      perTenant: Number(process.env.HUB_CHECK_PER_TENANT ?? 1),
+      tenantMemoryMiB: Number(process.env.HUB_CHECK_MEMORY_MIB ?? 384),
+    }
   );
   process.stdout.write('Development checks on ' + server.url + '\n');
+  setInterval(() => {
+    process.stdout.write(JSON.stringify({ runner: server.stats() }) + '\n');
+  }, 10_000).unref();
 }

@@ -6,6 +6,7 @@ import {
   requestDigest,
   TOKEN_HEADER,
   type WorkspaceClientOptions,
+  WorkspaceRefusal,
 } from '@thaddeus.run/workspace';
 
 import type { CheckRequest } from '../src/trusted/check';
@@ -46,6 +47,21 @@ export async function checkpointCheck(
       'x-thaddeus-edit-proof': proof('edit'),
     },
   });
+  if (response.status === 429) {
+    const body: unknown = await response.json();
+    if (
+      body !== null &&
+      typeof body === 'object' &&
+      'error' in body &&
+      body.error === 'queue_full'
+    )
+      throw new WorkspaceRefusal(
+        429,
+        'queue_full',
+        'Too many outstanding runs. Retry after a run finishes.'
+      );
+    throw new Error('Check refused (429): ' + JSON.stringify(body));
+  }
   if (!response.ok)
     throw new Error(
       'Check refused (' + response.status + '): ' + (await response.text())
