@@ -551,7 +551,11 @@ async function agent(args: readonly string[], env: HubEnv): Promise<number> {
     let renewed: AgentCredential;
     try {
       renewed = await renewAgentCredential(
-        { ...before, url: `${session.login.url}/api/trusted/${resolved.org}` },
+        {
+          ...before,
+          url: `${session.login.url}/api/trusted/${resolved.org}`,
+          folderProtocol: 'workspace-v1',
+        },
         session.identity,
         {
           // The service this machine linked to, never the file's: the file
@@ -613,6 +617,7 @@ async function agent(args: readonly string[], env: HubEnv): Promise<number> {
   const resolved = await resolveTarget(session.hub, target, env.out);
   const credential = await issueAgentCredential({
     url: `${session.login.url}/api/trusted/${resolved.org}`,
+    folderProtocol: 'workspace-v1',
     tenant: resolved.tenant,
     repo: resolved.repo,
     service,

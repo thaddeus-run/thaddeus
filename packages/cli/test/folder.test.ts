@@ -98,6 +98,47 @@ test('THA-13: resume a sparse folder, expand around local edits and checkpoint o
     }
     const folder = (step: string, ...args: string[]) =>
       folderAt(id, 'copy', step, ...args);
+    // Both earlier credentials and Hub-issued files use workspace calls.
+    // An unavailable delivery route must never switch a v1 pull to read.
+    const calls: string[] = [];
+    intercept = async (request, next) => {
+      const op = request.url.split('/').at(-1) ?? '';
+      calls.push(op);
+      if (op === 'manifest')
+        return Response.json(
+          { error: 'not_found', message: 'not found' },
+          { status: 404 }
+        );
+      return next(request);
+    };
+    for (const folderProtocol of [undefined, 'workspace-v1'] as const) {
+      writeCredential(join(cwd, 'agent.json'), {
+        ...credential,
+        folderProtocol,
+      });
+      expect(
+        await folderAt(id, 'original', 'pull', 'src/lib.rs')
+      ).toMatchObject({ exit: 0 });
+    }
+    expect(calls).toEqual([
+      'get',
+      'files',
+      'read',
+      'get',
+      'get',
+      'files',
+      'get',
+    ]);
+    calls.length = 0;
+    writeCredential(join(cwd, 'agent.json'), credential);
+    expect(
+      await folderAt(id, 'unsupported', 'pull', 'src/lib.rs')
+    ).toMatchObject({
+      exit: 1,
+      error: { code: 'not_found' },
+    });
+    expect(calls).toEqual(['files', 'manifest']);
+    expect(existsSync(join(cwd, 'unsupported/src/lib.rs'))).toBe(false);
     intercept = (request, next) => next(request);
     expect(
       await folder('pull', 'docs/**', '--revision', '0'.repeat(64))

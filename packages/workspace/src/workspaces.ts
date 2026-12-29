@@ -1360,13 +1360,14 @@ export class Workspaces {
       await this.#acknowledged(state, acknowledged);
     const { fold, base } = await this.#deliveryTree(at, state);
     const snapshot = this.#snapshot(
-      { ...fold, membersVersion: members },
+      fold,
       base,
       read,
       access,
       requested === 'current'
         ? { seq: fold.seq, entry: fold.head, membersVersion: members }
-        : requested
+        : requested,
+      members
     );
     if (
       after !== undefined &&
@@ -1432,7 +1433,13 @@ export class Workspaces {
     const { fold, base } = await this.#deliveryTree(at, state, point);
     if (kind === 'workspace' && (fold.seq !== seq || fold.head !== entry))
       throw stale();
-    return { pin, files: withOverlay(base, fold) };
+    // A manifest needs at most one batch, even on a large base.
+    const files = new Map<string, string>();
+    for (const path of read.paths) {
+      const content = this.#current(fold, base, path);
+      if (content !== null) files.set(path, content);
+    }
+    return { pin, files };
   }
 
   /** Serve only paths signed by this reader. A manifest never grants access. */
@@ -1499,20 +1506,28 @@ export class Workspaces {
     base: BaseTree,
     authorization: Authorization,
     access: Access,
-    at: NonNullable<FilesInput['at']>
+    at: NonNullable<FilesInput['at']>,
+    membersVersion = state.membersVersion
   ): Snapshot {
-    const { seq, head: entry, membersVersion } = state;
+    const { seq, head: entry } = state;
     if (
       at.seq !== seq ||
       at.entry !== entry ||
       at.membersVersion !== membersVersion
     )
       throw stale();
-    const key = JSON.stringify([
-      authorization.paths,
-      authorization.except,
-      access.member,
-    ]);
+    // Retain a revision for this visibility on the fold, never the reader's
+    // membership or the decision to grant access. Each page rechecks both.
+    const key = digest(
+      'thaddeus.workspace.visibility.v1',
+      JSON.stringify([
+        authorization.paths,
+        authorization.except,
+        authorization.symbols,
+        access.member,
+        membersVersion,
+      ])
+    );
     if (state.revision?.key !== key || state.revision.entry !== entry) {
       const files = [...this.#walk(state, base, {})].filter((f) =>
         access.allows(f.path)

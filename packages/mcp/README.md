@@ -29,6 +29,7 @@ by its owner only.
   "url": "https://hub.thaddeus.run/api/trusted/acme",
   "tenant": "<tenant id>",
   "repo": "web",
+  "folderProtocol": "workspace-v1",
   "service": "did:key:…",
   "did": "did:key:…",
   "seed": "<the agent key's 32-byte seed, base64>",
@@ -39,6 +40,10 @@ by its owner only.
   "principal": "did:key:… (the member who opened the session)"
 }
 ```
+
+The optional `folderProtocol` selects how
+[folder pulls](../workspace/README.md#work-in-a-sparse-local-folder) read files.
+It does not change MCP calls or grant access.
 
 Every call is signed by the agent's key, so the token is not a bearer secret,
 and the service checks every call against the scopes and paths the session was

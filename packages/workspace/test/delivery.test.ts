@@ -290,6 +290,8 @@ test('THA-120: projection pagination and warm reads respect current membership a
   const first = await reader.files(id, page);
   expect(first.next).toBe('a');
   const next = { ...page, at: first.at };
+  // The owner's readable revision includes b and d at the same journal pin.
+  await refused(owner.files(id, next), 'stale_result');
   const last = await reader.files(id, { ...next, after: 'a' });
   expect(last.next).toBeNull();
   expect(last.entries.map(([p]) => p)).toEqual(['c']);

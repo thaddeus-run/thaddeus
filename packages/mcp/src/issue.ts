@@ -25,6 +25,9 @@ export interface IssueAgentOptions {
   readonly url: string;
   readonly tenant: string;
   readonly repo: string;
+  // Standalone services support delivery. Hosts with only the original
+  // workspace routes select workspace-v1 before the first folder request.
+  readonly folderProtocol?: AgentCredential['folderProtocol'];
   // The DID of the trusted service, which the signed request names.
   readonly service: string;
   // The member that opens the session and signs the request.
@@ -120,6 +123,7 @@ async function sessionFor(
     url: options.url.replace(/\/+$/, ''),
     tenant: options.tenant,
     repo: grant.repo,
+    folderProtocol: options.folderProtocol ?? 'delivery-v1',
     service: options.service,
     did: key.did,
     seed,
@@ -177,6 +181,7 @@ export function renewAgentCredential(
   return sessionFor(
     {
       url: credential.url,
+      folderProtocol: credential.folderProtocol ?? 'workspace-v1',
       tenant: credential.tenant,
       repo: grant.repo,
       service: options.service,

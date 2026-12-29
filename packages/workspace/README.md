@@ -226,9 +226,15 @@ objects, plaintext bytes and verified cache hits.
 
 ## Work in a sparse local folder
 
-Use a credential for the standalone trusted service. Keep it outside the folder.
-Start in an empty directory and quote the path patterns so the shell leaves them
-alone.
+Keep the credential outside the folder. Start in an empty directory and quote
+the path patterns so the shell leaves them alone.
+
+`issueAgentCredential` defaults to `folderProtocol: 'delivery-v1'` for
+standalone services. For a service exposing only signed workspace calls, select
+`folderProtocol: 'workspace-v1'` at issuance. `thaddeus hub agent` selects that
+mode. Older credential files without this field also use workspace calls. They
+read one file at a time and restart a partial file from zero. The CLI chooses
+the protocol before discovery and never switches after a failed request.
 
 ```sh
 thaddeus folder pull "$workspace" work 'src/**' README.md --credential agent.json
@@ -244,14 +250,14 @@ does not reconstruct an older tree. With whole-repository access this ID matches
 a checkpoint at the same position. With restricted access the ID covers only
 readable files, including those outside the selection.
 
-A pull lists readable paths at one journal position and fetches signed manifests
-for up to 200 paths each. It rechecks every manifest and the readable revision
-before installing files, even if every object was cached. Repeat the command
-after a disconnect. The CLI resumes a partial file at its last flushed offset if
-the manifest still matches. It checks each complete object against its BLAKE3 ID
-before reuse. The cache and working files contain plaintext. Revoking access
-prevents new requests and cannot recall old copies. Keep the folder private and
-run one command at a time.
+A delivery-v1 pull lists readable paths at one journal position and fetches
+signed manifests for up to 200 paths each. It rechecks every manifest and the
+readable revision before installing files, even if every object was cached.
+Repeat the command after a disconnect. The CLI resumes a partial file at its
+last flushed offset if the manifest still matches. It checks each complete
+object against its BLAKE3 ID before reuse. The cache and working files contain
+plaintext. Revoking access prevents new requests and cannot recall old copies.
+Keep the folder private and run one command at a time.
 
 A pull preserves local edits and deletions. Paths that collide when folded to
 lowercase or NFC are refused so folders behave the same across filesystems. If

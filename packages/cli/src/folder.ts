@@ -13,6 +13,7 @@ import {
   type FileEdit,
   type JournalPosition,
   NAME_LENGTH,
+  type PageCursor,
   type Snapshot,
   WORKSPACE_ID,
   WorkspaceClient,
@@ -271,12 +272,42 @@ function current(
     );
 }
 
+// Hosts with only the original workspace API use a status-bound listing.
+// Normalize its entries here and keep its opaque cursor between pages.
+async function workspacePage(
+  client: WorkspaceClient,
+  ws: string,
+  status: WorkspaceStatus,
+  snapshot: Snapshot | undefined,
+  revision: string | undefined,
+  page: { prefix: string; after?: PageCursor; limit?: number }
+) {
+  const { seq, head: entry, membersVersion } = status;
+  const { at, entries, next } = await client.files(ws, {
+    ...page,
+    at: snapshot ?? { seq, entry, membersVersion, revision },
+  });
+  if (
+    at === undefined ||
+    at.seq !== seq ||
+    at.entry !== entry ||
+    at.membersVersion !== membersVersion
+  )
+    throw new CliError('stale_result', 'workspace changed during listing');
+  return {
+    at,
+    entries: entries.map(({ path, contentId }) => [path, contentId] as const),
+    next,
+  };
+}
+
 // The first page pins the readable revision. Use the same signed guard for
 // all remaining selectors, pages and object reads, including after a retry.
 async function manifest(
   client: WorkspaceClient,
   ws: string,
   { patterns, position }: Folder,
+  status: WorkspaceStatus | undefined,
   revision?: string
 ) {
   const files = new Map<string, string>();
@@ -284,19 +315,27 @@ async function manifest(
   for (const pattern of patterns) {
     const exact = !pattern.endsWith('**');
     const prefix = exact ? pattern : pattern.slice(0, -2);
-    let after: string | undefined;
+    let after: PageCursor | undefined;
     do {
-      const page = await client.files(ws, {
-        projection: 'delivery-v1',
-        at: snapshot ?? 'current',
-        acknowledged:
-          snapshot === undefined && position !== undefined
-            ? { seq: position.seq, entry: position.entry }
-            : undefined,
-        prefix,
-        after,
-        limit: exact ? 1 : undefined,
-      });
+      const limit = exact ? 1 : undefined;
+      const page =
+        status !== undefined
+          ? await workspacePage(client, ws, status, snapshot, revision, {
+              prefix,
+              after,
+              limit,
+            })
+          : await client.files(ws, {
+              projection: 'delivery-v1',
+              at: snapshot ?? 'current',
+              acknowledged:
+                snapshot === undefined && position !== undefined
+                  ? { seq: position.seq, entry: position.entry }
+                  : undefined,
+              prefix,
+              after: typeof after === 'string' ? after : undefined,
+              limit,
+            });
       if (revision !== undefined && revision !== page.at.revision)
         throw new CliError(
           'stale_result',
@@ -321,6 +360,45 @@ async function manifest(
   return { files, snapshot };
 }
 
+// Preserve the original signed file reads for workspace-only hosts. A
+// refused delivery request never enters this path.
+async function workspaceObjects(
+  client: WorkspaceClient,
+  ws: string,
+  meta: string,
+  snapshot: Snapshot,
+  updates: ReadonlyMap<string, string>
+) {
+  const read = (path: string) => {
+    const id = updates.get(path);
+    if (id === undefined) return null;
+    const file = join(meta, id);
+    if (!regular(file)) return null;
+    const bytes = readFileSync(file);
+    return address(bytes) === id ? bytes : null;
+  };
+  let downloaded = 0,
+    bytes = 0,
+    hits = 0;
+  for (const [path, id] of updates) {
+    if (read(path) !== null) {
+      hits++;
+      continue;
+    }
+    const file = await client.readFile(ws, path, snapshot);
+    if (file?.contentId !== id)
+      throw new CliError(
+        'invalid_record',
+        `content verification failed for ${path}`
+      );
+    replace(meta, join(meta, id), file.bytes);
+    downloaded++;
+    bytes += file.bytes.length;
+  }
+  current(snapshot, await client.get(ws, snapshot));
+  return { downloaded, bytes, hits, read };
+}
+
 async function pull(
   client: WorkspaceClient,
   ws: string,
@@ -328,9 +406,16 @@ async function pull(
   root: string,
   meta: string,
   saved: Folder,
+  status: WorkspaceStatus | undefined,
   revision?: string
 ) {
-  const { files, snapshot } = await manifest(client, ws, saved, revision);
+  const { files, snapshot } = await manifest(
+    client,
+    ws,
+    saved,
+    status,
+    revision
+  );
   const prior = saved.position;
   if (
     prior !== undefined &&
@@ -391,24 +476,33 @@ async function pull(
         revision,
       })
     );
-  const result = await client.deliver({
-    service,
-    at: ['workspace', ws, seq, entry, membersVersion],
-    paths: [
-      ...previous.keys(),
-      ...files.keys(),
-      ...saved.patterns.filter((p) => !p.endsWith('**')),
-    ],
-    cache: folderCache(meta),
-  });
-  // Only an explicit, authorized absence can retire a tracked file.
-  for (const [path, id] of result.rows)
-    if ((files.get(path) ?? null) !== id)
-      throw new CliError(
-        'invalid_record',
-        'listing differs from the signed manifest'
-      );
-  await client.files(ws, { projection: 'delivery-v1', at: snapshot, limit: 1 });
+  const result =
+    status !== undefined
+      ? await workspaceObjects(client, ws, meta, snapshot, updates)
+      : await client.deliver({
+          service,
+          at: ['workspace', ws, seq, entry, membersVersion],
+          paths: [
+            ...previous.keys(),
+            ...files.keys(),
+            ...saved.patterns.filter((p) => !p.endsWith('**')),
+          ],
+          cache: folderCache(meta),
+        });
+  if ('rows' in result) {
+    // Only an explicit, authorized absence can retire a tracked file.
+    for (const [path, id] of result.rows)
+      if ((files.get(path) ?? null) !== id)
+        throw new CliError(
+          'invalid_record',
+          'listing differs from the signed manifest'
+        );
+    await client.files(ws, {
+      projection: 'delivery-v1',
+      at: snapshot,
+      limit: 1,
+    });
+  }
   // An editor can add a file during a download. Inspect whole directories
   // after the last network call, before removing any tracked children.
   const plan: Replacements = { removed: new Map(), directories: [] };
@@ -612,6 +706,7 @@ export async function runFolder(
   if (credential.startsWith(root + sep))
     throw usageError('keep the credential outside the folder');
   const c = new CredentialFile(credential).current();
+  const delivery = c.folderProtocol === 'delivery-v1';
   const client = new WorkspaceClient({
     ...c,
     key: credentialKey(c),
@@ -628,6 +723,7 @@ export async function runFolder(
     c.did,
     c.paths,
     c.except,
+    ...(delivery ? [c.folderProtocol] : []),
   ]);
   if (
     stat(root)?.isDirectory() === false ||
@@ -660,7 +756,9 @@ export async function runFolder(
     saved.patterns = [...new Set([...saved.patterns, ...paths])];
   if (saved.patterns.length === 0) throw usageError(HELP.folder);
   const status =
-    step === 'checkpoint' ? await client.get(ws, saved.position) : undefined;
+    step === 'checkpoint' || !delivery
+      ? await client.get(ws, saved.position)
+      : undefined;
   const access = status === undefined ? [c] : [c, status.access];
   for (const pattern of saved.patterns) {
     assertPattern(pattern);
@@ -695,14 +793,14 @@ export async function runFolder(
         readdirSync(meta, { withFileTypes: true }).some(
           (item) =>
             !item.isFile() ||
-            !/^(?:folder-[0-9a-f-]{36}\.tmp|folder-resume\.json|[0-9a-f]{64}\.(?:object|part|progress))$/.test(
+            !/^(?:folder-[0-9a-f-]{36}\.tmp|folder-resume\.json|[0-9a-f]{64}(?:\.(?:object|part|progress))?)$/.test(
               item.name
             )
         ))
     )
       throw new CliError('wrong_state', 'start in an empty folder');
   }
-  if (status === undefined) {
+  if (step === 'pull' || status === undefined) {
     const result = await pull(
       client,
       ws,
@@ -710,6 +808,7 @@ export async function runFolder(
       root,
       meta,
       saved,
+      status,
       revision
     ).catch((error: unknown) => {
       // Rejecting a new --revision during discovery says nothing about an

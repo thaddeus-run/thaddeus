@@ -38,6 +38,8 @@ export interface AgentCredential {
   // The tenant as requests sign it: ThadHub's tenant ID of the organization.
   readonly tenant: string;
   readonly repo: string;
+  // Older files use the original signed workspace calls for folder pulls.
+  readonly folderProtocol?: 'workspace-v1' | 'delivery-v1';
   // The DID of the trusted service the session was issued by.
   readonly service: string;
   // The agent's key: its DID and its 32-byte seed in base64.
@@ -114,6 +116,13 @@ export function parseCredential(
   if (typeof v.expiresAt !== 'number' || !Number.isSafeInteger(v.expiresAt)) {
     fail(path, 'expiresAt is missing');
   }
+  const { folderProtocol } = v;
+  if (
+    folderProtocol !== undefined &&
+    folderProtocol !== 'workspace-v1' &&
+    folderProtocol !== 'delivery-v1'
+  )
+    fail(path, 'unknown folderProtocol');
   try {
     new URL(v.url as string);
   } catch {
@@ -140,6 +149,7 @@ export function parseCredential(
     url: v.url as string,
     tenant: v.tenant as string,
     repo: v.repo as string,
+    ...(folderProtocol === undefined ? {} : { folderProtocol }),
     service: v.service as string,
     did: v.did as string,
     seed: v.seed as string,
