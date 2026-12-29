@@ -46,14 +46,21 @@ repository in or change its settings.
 
 ## Link this machine
 
-```sh
-thaddeus hub login                 # https://hub.thaddeus.run unless you pass a URL
-```
+Only the user runs `thaddeus hub login`, in their own terminal. Login reads the
+identity and saves the hub link under `$HOME/.config/thaddeus/`. The user must
+use the same `HOME` you'll use for later `hub` commands.
 
-It prints `Open <url> and enter <code>`, then waits until someone approves the
-code in a signed-in browser. Run it in the background, give the user the URL and
-the code, and wait for `linked <did> to <email> on <hub>`. A hub URL must use
-https, except on localhost.
+If you use a [separate key](collaboration.md#run-with-your-own-key), give the
+user the exact directory to set as `AGENT_HOME` in their terminal. Ask them to
+run `HOME="$AGENT_HOME" thaddeus hub login`. Keep using `HOME="$AGENT_HOME"` for
+every later `thaddeus` command with that key.
+
+Login defaults to https://hub.thaddeus.run. Other hubs require HTTPS except on
+`localhost` or `127.0.0.1`. When the terminal prints
+`Open <url> and enter <code>`, the user enters the code at `/link` in a
+signed-in browser. The code links that key to their account. Never ask them to
+share it. Wait for them to confirm that the terminal printed
+`linked <did> to <email> on <hub>` before you run the next `hub` command.
 
 `thaddeus hub logout` deletes the saved link and keeps the identity. The hub
 keeps the key linked until the user removes it at `/settings/keys`.
@@ -87,24 +94,31 @@ thaddeus hub status <org>/<repo>
 
 A second `migrate` to the same repository is refused with
 `<org>/<repo> is already in ThadHub (exists)`. To show versions pushed since the
-move, roll back and migrate again. Ask the user first: between the two commands
-the repository is gone from the hub, and a rollback makes it private, so a
-public repository has to be made public again on its settings page.
+move, roll back and migrate again. Warn the user that the repository disappears
+from the hub between the two commands. Rollback makes it private, so the user
+must restore public access on the settings page if they want it public again.
 
-```sh
-thaddeus hub rollback <org>/<repo>       # asks y/N; --yes skips the question
-thaddeus hub migrate <server-url> <owner>/<repo> --to <org>/<repo>
-```
+Only the user runs rollback and answers its y/N question. They must use the same
+`HOME` as login and your later hub commands. Give them the command for the
+linked key.
+
+- For the default home, use `thaddeus hub rollback <org>/<repo>`.
+- For a separate key, have them set `AGENT_HOME` as they did at
+  [login](#link-this-machine) and run
+  `HOME="$AGENT_HOME" thaddeus hub rollback <org>/<repo>`.
+
+Wait for the user to confirm the withdrawal. Then you may repeat
+[`hub migrate`](#move-a-repository-in) with that same `HOME`.
 
 ## Withdraw a repository
 
-`thaddeus hub rollback <org>/<repo>` takes the repository off the hub. The
+[Rollback](#bring-newer-versions-in) takes the repository off the hub. The
 source on the keyless server was never changed. The hub deletes its readable
 copy of the files and patches but keeps the migration's evidence: the
 owner-signed records it read from the source, which hold every path and every
 signed why in the clear. So a rollback does not remove every trace of the
 repository from the hub, and it frees only part of the storage the usage page
-shows. Ask the user before running it.
+shows. Only the user runs it.
 
 ## Limits
 
