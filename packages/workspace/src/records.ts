@@ -193,8 +193,8 @@ export interface MembersRecord {
  * and a name is used once in a workspace.
  */
 export interface CheckpointRecord {
-  // Contributors to dirty paths besides the checkpointer. An explicit empty
-  // list distinguishes a sole writer from a checkpoint without tracking.
+  // Writers through this journal position, including batch sources. An
+  // absent list means the service cannot establish review independence.
   readonly authors?: readonly string[];
   readonly v: 1;
   readonly workspace: string;

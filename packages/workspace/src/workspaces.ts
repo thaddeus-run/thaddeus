@@ -471,7 +471,6 @@ const damagedKey = (tenant: string, repo: string, id: string): string =>
 // there and what the workspace holds now. A path whose two sides are equal
 // again is dropped, so the overlay lists exactly the paths that differ.
 interface Tracked {
-  readonly authors: Set<string>;
   readonly base: string | null;
   now: string | null;
 }
@@ -494,6 +493,9 @@ interface State {
   seq: number;
   head: string | null;
   updatedAt: number;
+  // Keep the journal's writers even after a source path disappears. A move
+  // can be a delete and a later write with different bytes at another path.
+  authors: Set<string>;
   overlay: Map<string, Tracked>;
   // The overlay's paths in order, built when a listing first needs them and
   // dropped when an entry changes which paths the overlay holds.
@@ -4665,21 +4667,16 @@ export class Workspaces {
           landingRule(this.#authority.policy(tenant), repo, state.base.view)
             ?.semanticReview !== undefined &&
           (resolution === undefined || sourceAuthors != null);
-        const authors = track ? new Set(sourceAuthors) : null;
         const changes: PathChange[] = this.#changedPaths(state).map((path) => {
           const tracked = state.overlay.get(path);
-          for (const author of tracked?.authors ?? []) authors?.add(author);
           return {
             path,
             before: tracked?.base ?? null,
             after: tracked?.now ?? null,
           };
         });
-        authors?.delete(authorization.principal);
         const body: Omit<CheckpointRecord, 'id'> = {
-          ...(authors === null
-            ? {}
-            : { authors: [...authors].sort(byCodeUnit) }),
+          ...(track ? { authors: [...state.authors].sort(byCodeUnit) } : {}),
           v: 1,
           workspace: id,
           seq: state.checkpoints.length + 1,
@@ -6902,10 +6899,8 @@ export class Workspaces {
           const now = file.result?.contentId ?? null;
           if (now === file.theirs) state.overlay.delete(file.path);
           else {
-            const authors =
-              state.overlay.get(file.path)?.authors ?? new Set<string>();
-            authors.add(entry.actor.principal);
-            state.overlay.set(file.path, { base: file.theirs, now, authors });
+            state.authors.add(entry.actor.principal);
+            state.overlay.set(file.path, { base: file.theirs, now });
           }
         }
       }
@@ -6914,6 +6909,7 @@ export class Workspaces {
       for (const { path } of entry.unchanged ?? []) state.overlay.delete(path);
       state.sorted = null;
     }
+    if (entry.changes.length > 0) state.authors.add(entry.actor.principal);
     for (const change of entry.changes) {
       const tracked = state.overlay.get(change.path);
       if (tracked === undefined) {
@@ -6921,13 +6917,11 @@ export class Workspaces {
           state.overlay.set(change.path, {
             base: change.before,
             now: change.after,
-            authors: new Set([entry.actor.principal]),
           });
           state.sorted = null;
         }
         continue;
       }
-      tracked.authors.add(entry.actor.principal);
       tracked.now = change.after;
       if (tracked.now === tracked.base) {
         state.overlay.delete(change.path);
@@ -7455,6 +7449,7 @@ function extendDeliveryFold(prefix: State): State {
   fold.seq = prefix.seq;
   fold.head = prefix.head;
   fold.baseUpdate = prefix.baseUpdate;
+  fold.authors = new Set(prefix.authors);
   fold.overlay = structuredClone(prefix.overlay);
   fold.batches = new Map(prefix.batches);
   return fold;
@@ -7476,6 +7471,7 @@ function newState(meta: WorkspaceMeta): State {
     seq: 0,
     head: null,
     updatedAt: meta.createdAt,
+    authors: new Set(meta.sourceAuthors),
     overlay: new Map(),
     sorted: null,
     retries: new Map(),

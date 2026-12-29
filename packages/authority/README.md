@@ -268,10 +268,12 @@ a file that declares it. Uncertain or missing analysis requires a listed human
 too. Other logical changes need at least one independent approval.
 
 List at least one reviewer with review authority over the whole proposal. They
-must use their own human session. The integrator and authors of the proposal or
-its batch sources cannot supply the required independent approval. A qualifying
-approval also counts toward the view's minimum. Existing checks, automation
-restrictions and vetoes always apply.
+must use their own human session. The integrator and anyone who created or
+proposed the checkpoint cannot supply the independent approval. The service also
+excludes everyone who wrote changes in the workspace up to that checkpoint,
+including writers on batch sources and files that later moved or disappeared. A
+qualifying approval also counts toward the view's minimum. Existing checks,
+automation restrictions and vetoes always apply.
 
 Upgrade every authority process before enabling this rule. Older versions cannot
 use member grants under a policy that requires semantic review.

@@ -971,6 +971,30 @@ test('THA-160 only mechanical edits clear semantic review of the proposed revisi
     integrator.land(legacy.workspace, 1, { evidence: [old.id] }),
     'requirements_unmet'
   );
+  const { id: moved } = await integrator.create();
+  await integrator.share(
+    moved,
+    [{ did: writer.did, scopes: ['read', 'edit'], paths: ['**'] }],
+    0
+  );
+  await author.write(moved, [put('src/draft.ts', logical)], {
+    expect: { seq: 0 },
+  });
+  await integrator.write(moved, [del('src/draft.ts'), put(path, logical)], {
+    expect: { seq: 1 },
+  });
+  await integrator.checkpoint(moved, 'moved');
+  await integrator.propose(moved, 1);
+  const original = await author.approve(moved, 1);
+  expect(await state(moved, integrator)).toMatchObject({
+    kind: 'escalated',
+    approvals: 0,
+    review: { reviewers: [lead.did] },
+  });
+  await refused(
+    integrator.land(moved, 1, { evidence: [original.id] }),
+    'requirements_unmet'
+  );
   const cases = [
     ['comment-only', 'ready', put(path, '// clarify\n' + code)],
     ['comment-only', 'ready', put('src/use.ts', '// note\n' + consumer)],
