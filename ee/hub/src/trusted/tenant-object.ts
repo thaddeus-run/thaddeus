@@ -3,6 +3,7 @@ import {
   Authority,
   AuthorityError,
   type Authorization,
+  effectiveMembers,
   type Issued,
   type IssueRequest,
   KeyCustody,
@@ -1287,7 +1288,7 @@ export class TenantObject extends DurableObject<HubEnv> {
       }
       await authority.refresh(this.#tenant);
       const policy = authority.policy(this.#tenant);
-      const principalMember = policy.members.find(
+      const principalMember = effectiveMembers(policy).find(
         (m) => m.subject === request.principal
       );
       if (principalMember === undefined) {

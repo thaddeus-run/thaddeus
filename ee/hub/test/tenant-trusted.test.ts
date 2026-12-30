@@ -179,6 +179,25 @@ async function wsRefusal(work: Promise<unknown>): Promise<WorkspaceRefusal> {
   return caught as WorkspaceRefusal;
 }
 
+// Change only the test tenant's clock and always restore it for later calls.
+async function withTenantClock(offset: number, run: () => Promise<void>) {
+  const setOffset = async (ms: number) => {
+    const res = await fetch(
+      `${dev.base}/__test/tenant/${orgId}/clock?ms=${ms}`,
+      {
+        method: 'POST',
+      }
+    );
+    expect(res.status).toBe(200);
+  };
+  try {
+    await setOffset(offset);
+    await run();
+  } finally {
+    await setOffset(0);
+  }
+}
+
 async function signedPost(
   path: string,
   domain: string,
@@ -2496,26 +2515,19 @@ describe('remote workspaces through signed hub routes', () => {
       },
     ]);
 
-    // Give Bob restricted read access (src/** except src/secret.ts) and share ws1 with his delivery holder key.
+    const selection = {
+      paths: ['src/**'],
+      except: ['src/secret.ts'],
+    };
     await setMember(alice, org, 'bob@hub.test', [
-      {
-        repo: 'app',
-        scopes: ['read'],
-        paths: ['src/**'],
-        except: ['src/secret.ts'],
-      },
+      { repo: 'app', scopes: ['read'], ...selection },
     ]);
     const guestKey = Identity.create();
     const ownerDeliveryKey = Identity.create();
     await owner.client.share(
       ws1.id,
       [
-        {
-          did: guestKey.did,
-          scopes: ['read'],
-          paths: ['src/**'],
-          except: ['src/secret.ts'],
-        },
+        { did: guestKey.did, scopes: ['read'], ...selection },
         { did: ownerDeliveryKey.did, scopes: ['read'], paths: ['**'] },
       ],
       0
@@ -2570,14 +2582,53 @@ describe('remote workspaces through signed hub routes', () => {
     };
 
     try {
+      // Grant Bob's web key the same read only through a team in the
+      // tenant policy. Issuance must see both the role and its exclusion.
+      const subject = await webDid(dev, await userIdOf(dev, 'bob@hub.test'));
+      const { admins, members, version } = value(
+        await call<Outcome<TenantPolicy>>(dev, orgId, 'policy')
+      );
+      const change = {
+        tenant: orgId,
+        service: orgService,
+        admin: aliceKey.did,
+        expectedVersion: version,
+        policy: {
+          admins,
+          members: members.map((m) =>
+            m.subject === subject ? { ...m, grants: [] } : m
+          ),
+          teams: [
+            {
+              name: 'readers',
+              members: [subject],
+              roles: [{ role: 'read' as const, repo: 'app', ...selection }],
+            },
+          ],
+        },
+      };
+      value(
+        await call<Outcome>(
+          dev,
+          orgId,
+          'changePolicy',
+          change,
+          proveChangePolicy(aliceKey, change)
+        )
+      );
+
       // 1. Web-session delivery authorization (no browser key wrapping): refuses bad TTL, over-scoped paths and unshared ws2.
       expect(
         (
-          await alice.json(`/api/delivery/${org}/app/authorize`, {
-            subject: ownerDeliveryKey.did,
-            paths: ['src/**'],
-            ttlMs: 10 * 60 * 1000,
-          })
+          await alice.json(
+            `/api/delivery/${org}/app/authorize`,
+            {
+              subject: ownerDeliveryKey.did,
+              paths: ['src/**'],
+              ttlMs: 10 * 60 * 1000,
+            },
+            { keepalive: false }
+          )
         ).status
       ).toBe(400);
       // An excluded path must not disclose whether the holder has a share.
@@ -2596,11 +2647,15 @@ describe('remote workspaces through signed hub routes', () => {
       expect(denials).toEqual(Array(3).fill([403, 'policy_denied']));
       expect(
         (
-          await bob.json(`/api/delivery/${org}/app/authorize`, {
-            subject: guestKey.did,
-            paths: ['src/**'],
-            except: ['**'],
-          })
+          await bob.json(
+            `/api/delivery/${org}/app/authorize`,
+            {
+              subject: guestKey.did,
+              paths: ['src/**'],
+              except: ['**'],
+            },
+            { keepalive: false }
+          )
         ).status
       ).toBe(400);
       const unsharedWeb = await bob.json(`/api/delivery/${org}/app/authorize`, {
@@ -2615,8 +2670,7 @@ describe('remote workspaces through signed hub routes', () => {
 
       const webAuthRes = await bob.json(`/api/delivery/${org}/app/authorize`, {
         subject: guestKey.did,
-        paths: ['src/**'],
-        except: ['src/secret.ts'],
+        ...selection,
         workspace: ws1.id,
         ttlMs: 240_000,
       });
@@ -2661,6 +2715,7 @@ describe('remote workspaces through signed hub routes', () => {
       const postAuth = (raw: string) =>
         fetch(issueUrl, {
           method: 'POST',
+          keepalive: false,
           headers: { 'content-type': 'application/json' },
           body: raw,
         });
@@ -2701,7 +2756,7 @@ describe('remote workspaces through signed hub routes', () => {
         repo: 'app',
         key: guestKey,
         token: guestAuth.token,
-        covered: { paths: ['src/**'], except: ['src/secret.ts'] },
+        covered: selection,
       });
       const proj = await guestClient.files(ws1.id, {
         projection: 'delivery-v1',
@@ -2899,10 +2954,7 @@ describe('remote workspaces through signed hub routes', () => {
 
       // Move the tenant clock past expiry without waiting for the TTL.
       const shiftMs = Math.max(1, guestAuth.expiresAt - Date.now() + 1000);
-      await fetch(`${dev.base}/__test/tenant/${orgId}/clock?ms=${shiftMs}`, {
-        method: 'POST',
-      });
-      try {
+      await withTenantClock(shiftMs, async () => {
         const expired = await deliveryPost(
           '/api/trusted/delivery/v1/manifest',
           guestKey,
@@ -2918,11 +2970,7 @@ describe('remote workspaces through signed hub routes', () => {
           403,
           'expired',
         ]);
-      } finally {
-        await fetch(`${dev.base}/__test/tenant/${orgId}/clock?ms=0`, {
-          method: 'POST',
-        });
-      }
+      });
 
       // Revoke guest delivery token; immediate refusal even on warm client.
       await closeSession({
@@ -3130,6 +3178,7 @@ describe('durability across eviction and dev restart', () => {
       )
     ).toBe('before\n');
 
+    const beforeRestart = Date.now();
     await dev.restart();
 
     expect(
@@ -3227,54 +3276,52 @@ describe('durability across eviction and dev restart', () => {
       });
     }
 
-    // THA-121: delivery revocations, replay nonces and authorized reads survive restart.
-    if (durableDelivery !== undefined) {
-      const revokedAfter = await wsRefusal(
-        new WorkspaceClient({
-          url: `${dev.base}/api/trusted/${org}`,
-          tenant: orgId,
-          repo: 'app',
-          key: durableDelivery.revokedKey,
-          token: durableDelivery.revokedToken,
-        }).deliver({
-          service: orgService,
-          at: ['view', 'main', 1],
-          paths: ['src/main.rs'],
-        })
-      );
-      expect(revokedAfter.code).toBe('revoked');
+    // Exclude the restart delay so expiry cannot mask a lost revocation or nonce.
+    const delivery = durableDelivery;
+    if (delivery !== undefined) {
+      await withTenantClock(beforeRestart - Date.now(), async () => {
+        const readMain = (key: Identity, token: string) =>
+          new WorkspaceClient({
+            url: `${dev.base}/api/trusted/${org}`,
+            tenant: orgId,
+            repo: 'app',
+            key,
+            token,
+          }).deliver({
+            service: orgService,
+            at: ['view', 'main', 1],
+            paths: ['src/main.rs'],
+          });
+        const revokedAfter = await wsRefusal(
+          readMain(delivery.revokedKey, delivery.revokedToken)
+        );
+        expect(revokedAfter.code).toBe('revoked');
 
-      const replayAfter = await fetch(
-        `${dev.base}/api/trusted/delivery/v1/manifest`,
-        {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            [TOKEN_HEADER]: durableDelivery.activeToken,
-            [PROOF_HEADER]: durableDelivery.replayedProof,
-          },
-          body: durableDelivery.replayedRaw,
-        }
-      );
-      expect([
-        replayAfter.status,
-        (await replayAfter.json<{ error: string }>()).error,
-      ]).toEqual([403, 'bad_proof']);
+        const replayAfter = await fetch(
+          `${dev.base}/api/trusted/delivery/v1/manifest`,
+          {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              [TOKEN_HEADER]: delivery.activeToken,
+              [PROOF_HEADER]: delivery.replayedProof,
+            },
+            body: delivery.replayedRaw,
+          }
+        );
+        expect([
+          replayAfter.status,
+          (await replayAfter.json<{ error: string }>()).error,
+        ]).toEqual([403, 'bad_proof']);
 
-      const freshAfter = await new WorkspaceClient({
-        url: `${dev.base}/api/trusted/${org}`,
-        tenant: orgId,
-        repo: 'app',
-        key: durableDelivery.activeKey,
-        token: durableDelivery.activeToken,
-      }).deliver({
-        service: orgService,
-        at: ['view', 'main', 1],
-        paths: ['src/main.rs'],
+        const freshAfter = await readMain(
+          delivery.activeKey,
+          delivery.activeToken
+        );
+        expect(dec(freshAfter.read('src/main.rs') ?? undefined)).toBe(
+          WS_FILES['src/main.rs']
+        );
       });
-      expect(dec(freshAfter.read('src/main.rs') ?? undefined)).toBe(
-        WS_FILES['src/main.rs']
-      );
     }
   }, 300_000);
 });
