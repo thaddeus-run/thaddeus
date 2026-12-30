@@ -74,6 +74,23 @@ function logKey(seq: number): string {
   return `${DELEGATION_LOG_PREFIX}${pad(seq, 12)}`;
 }
 
+function nativeBudgetKey(agent: string): string {
+  return `delegation/native/${agent}`;
+}
+
+// Native state may live outside the repository. Neither a legacy grant nor an
+// empty portable budget can tell us whether the native store revoked it.
+async function requireBudgetAdapter(
+  backend: Backend,
+  agent: string
+): Promise<void> {
+  if (
+    !hasDelegationBudget(backend) &&
+    (await backend.get(nativeBudgetKey(agent))) !== undefined
+  )
+    throw new Error('native delegation budget adapter is unavailable');
+}
+
 // Keep pending log positions alongside the previous signed projection. A
 // replacement and the removal of its recovery marker are one conditional write.
 function grantProjection(bytes: Uint8Array | undefined) {
@@ -410,6 +427,7 @@ export class DelegationLedger {
     backend: Backend,
     agent: string
   ): Promise<boolean> {
+    await requireBudgetAdapter(backend, agent);
     return (
       !hasConditionalWrites(backend) &&
       !hasDelegationBudget(backend) &&
@@ -429,11 +447,8 @@ export class DelegationLedger {
     return async (agent) => {
       if ((await backend.get(`revoked/${agent}`)) !== undefined)
         return undefined;
-      if (
-        budget === undefined &&
-        !(await DelegationLedger.usesLegacyMembership(backend, agent))
-      )
-        budget = createBudgetBackend(backend);
+      if (!(await DelegationLedger.usesLegacyMembership(backend, agent)))
+        budget ??= createBudgetBackend(backend);
       return (await readSelectedGrant(backend, budget, agent, 'list'))?.grant;
     };
   }
@@ -1067,6 +1082,7 @@ export class DelegationLedger {
     agents: readonly string[]
   ): Promise<void> {
     for (const agent of agents) {
+      await requireBudgetAdapter(this.#backend, agent);
       const current = this.#grants.get(agent);
       const result = await this.#budget.releaseBudget({
         delegationKey: agent,
@@ -1148,6 +1164,7 @@ export class DelegationLedger {
       this.#revoked.add(agent);
       return true;
     }
+    await requireBudgetAdapter(this.#backend, agent);
     if ((await this.#budget.readBudgetAuthority(agent)).revoked) {
       this.#revoked.add(agent);
       return true;
@@ -1373,7 +1390,15 @@ export class DelegationLedger {
    * into the active rolling window).
    */
   async #ensureMigrated(agent: string): Promise<void> {
+    await requireBudgetAdapter(this.#backend, agent);
     if (this.#migrated.has(agent)) return;
+    if (hasDelegationBudget(this.#backend)) {
+      // Record the authority before even the first native write. A revocation
+      // can commit there and stop before its log entry or tombstone is durable.
+      await this.#backend.putIf(nativeBudgetKey(agent), encodeRecord(true), {
+        absent: true,
+      });
+    }
     let lifetimeChanges = 0;
     let lifetimeSpend = 0;
     let hasLegacy = false;

@@ -54,6 +54,11 @@ If the repository already has a delegation log or the delegate has a budget
 record, listing and revocation require access to that authority. A backend
 downgrade cannot silently restore an older grant.
 
+- `delegation/native/<agent>` records when a delegate starts using a native
+  budget adapter. The ledger writes this marker before the first native budget
+  mutation. If a revocation commits there before the shared log or tombstone is
+  written, the marker prevents a server without the adapter from sharing keys
+  with that delegate or treating the portable budget as unused.
 - `budget/v1/<keyHash>/state`: single record updated exclusively with `putIf`.
   Holds `seq`, BLAKE3-chained `checkpointHash`, `highWaterTimeMs`, `revoked`,
   `lifetimeChanges`, `lifetimeSpend`, `windowEntries`, and unarchived

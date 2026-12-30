@@ -26,14 +26,15 @@ beforeAll(ready);
 describe('DelegationLedger (THA-116)', () => {
   test('native accounting also needs conditional grant publication', async () => {
     const memory = new MemoryBackend();
-    const native = Object.assign(new ConditionalBudgetStore(memory), {
+    const basic = {
       get: memory.get.bind(memory),
       put: memory.put.bind(memory),
       putIfAbsent: memory.putIfAbsent.bind(memory),
       list: memory.list.bind(memory),
       openScan: memory.openScan.bind(memory),
       delete: memory.delete.bind(memory),
-    });
+    };
+    const native = Object.assign(new ConditionalBudgetStore(memory), basic);
     expect(
       await DelegationLedger.open(native).catch((error: unknown) => error)
     ).toBeInstanceOf(TypeError);
@@ -59,6 +60,32 @@ describe('DelegationLedger (THA-116)', () => {
     expect(
       await DelegationLedger.activeGrantReader(readOnly)(grant.agent)
     ).toEqual(grant);
+
+    // Interrupt a native revocation before its first log entry or tombstone.
+    const legacy = scoped(basic, 'old/');
+    await legacy.put(`grant/${grant.agent}`, encodeRecord(grant));
+    const warm = await DelegationLedger.open(scoped(memory, 'old/'));
+    expect((await warm.checkDelegate(grant.agent)).allow).toBe(true);
+    const migrating = await DelegationLedger.open({
+      ...scoped(adapter, 'old/'),
+      putIfAbsent: () => Promise.reject(new Error('interrupted append')),
+    });
+    expect((await migrating.revoke(grant.agent, grant.operator)).ok).toBe(
+      false
+    );
+    expect(
+      (await native.readBudgetAuthority('old/' + grant.agent)).revoked
+    ).toBe(true);
+    expect(await warm.checkDelegate(grant.agent)).toMatchObject({
+      allow: false,
+      code: 'storage_unavailable',
+    });
+    for (const reopened of [legacy, scoped(memory, 'old/')]) {
+      const read = DelegationLedger.activeGrantReader(reopened);
+      expect(
+        await read(grant.agent).catch((error: unknown) => error)
+      ).toBeInstanceOf(Error);
+    }
   });
 
   test('a grant page keeps a member replaced between projection and authority reads', async () => {
