@@ -51,6 +51,11 @@ import { checkpointCheck } from '../runner/check';
 import { serveChecks } from '../runner/dev';
 import { TENANT_ID } from '../src/server/orgs';
 import type { WorkspaceRow } from '../src/server/workspace';
+import {
+  type ServiceReleaseRecord,
+  signReleaseActorClaim,
+  verifyServiceRelease,
+} from '../src/trusted/releases';
 import { type CookieJar, signInByMagicLink } from './support/browser';
 import { type Dev, randomHex, startDev } from './support/dev';
 import {
@@ -102,6 +107,9 @@ let aliceKey: Identity;
 let bobKey: Identity;
 let aliceWeb = '';
 let source: Keyless;
+let durableRelease:
+  | { readonly id: string; readonly req: Record<string, unknown> }
+  | undefined;
 
 const ROOT_KEY = randomHex(32);
 const org = `acme-${randomHex(6)}`;
@@ -1204,6 +1212,7 @@ describe('remote workspaces through signed hub routes', () => {
       await client.share(id, [], 2);
       expect(await (await erin.json(url, approve)).text()).toBe(NOT_FOUND);
     } finally {
+      await setMember(alice, org, 'dave@hub.test', []);
       await setRules([]);
     }
   });
@@ -2015,6 +2024,444 @@ describe('remote workspaces through signed hub routes', () => {
       'scope_denied'
     );
   });
+
+  test('THA-53: policy-authorized release creation binds tested revisions, preserves attribution and optional signatures, and rejects denied, stale and duplicate requests', async () => {
+    const dave = await signInByMagicLink(dev.base, 'dave@hub.test');
+    const carol = await signInByMagicLink(dev.base, 'carol@hub.test');
+    const carolId = await userIdOf(dev, 'carol@hub.test');
+    await alice.fetch(`/api/orgs/${org}/members/${carolId}/remove`, {
+      method: 'POST',
+    });
+    const secondOrg = `rel-other-${randomHex(4)}`;
+    await createOrg(carol, secondOrg);
+    const errOf = async (res: Response) =>
+      [res.status, (await res.json<{ error?: string }>()).error] as const;
+    expect(
+      (
+        await setMember(alice, org, 'dave@hub.test', [
+          { repo: 'app', scopes: ['read'], paths: ['**'] },
+        ])
+      ).status
+    ).toBe(204);
+
+    const setRules = async (landing: PolicyBody['landing']) => {
+      const { admins, members, version } = value(
+        await call<Outcome<TenantPolicy>>(dev, orgId, 'policy')
+      );
+      const change = {
+        tenant: orgId,
+        service: orgService,
+        admin: aliceKey.did,
+        expectedVersion: version,
+        policy: { admins, members, landing },
+      };
+      return value(
+        await call<Outcome<TenantPolicy>>(
+          dev,
+          orgId,
+          'changePolicy',
+          change,
+          proveChangePolicy(aliceKey, change)
+        )
+      );
+    };
+    const postTrustedRelease = async (
+      targetOrg: string,
+      targetTenant: string,
+      token: string,
+      signer: Identity,
+      body: unknown,
+      options?: { readonly keepalive?: boolean }
+    ) => {
+      const path = `/api/trusted/${targetOrg}/app/releases`;
+      const bytes = encodeRecord(body);
+      const action = {
+        scope: 'integrate' as const,
+        tenant: targetTenant,
+        repo: 'app',
+        paths: ['**'],
+        digest: await requestDigest('POST', path, bytes),
+      };
+      const proof = proveAction(signer, token, action);
+      const res = await fetch(`${dev.base}${path}`, {
+        method: 'POST',
+        ...(options?.keepalive === undefined
+          ? {}
+          : { keepalive: options.keepalive }),
+        headers: {
+          'content-type': 'application/json',
+          'x-thaddeus-token': token,
+          'x-thaddeus-proof': base64url(enc(JSON.stringify(proof))),
+        },
+        body: Buffer.from(bytes),
+      });
+      const raw = new Uint8Array(await res.arrayBuffer());
+      return {
+        status: res.status,
+        body: (res.ok ? decodeRecord(raw) : JSON.parse(dec(raw))) as Record<
+          string,
+          unknown
+        >,
+      };
+    };
+
+    try {
+      // Untested revision (last landing on app had no test check evidence).
+      const before = await (
+        await alice.fetch(`/api/releases/${org}/app`)
+      ).json<{
+        page: {
+          kind: 'list';
+          candidate: {
+            version: number;
+            head: string;
+            revision: string;
+            policyVersion: number;
+            eligible: boolean;
+          };
+        };
+      }>();
+      expect(before.page.candidate.eligible).toBe(false);
+      const untested = await alice.json(`/api/releases/${org}/app`, {
+        tag: 'v0.0.1-untested',
+        head: before.page.candidate.head,
+        revision: before.page.candidate.revision,
+        policyVersion: before.page.candidate.policyVersion,
+        notes: null,
+        artifacts: [],
+        attempt: 'att-untested',
+      });
+      expect(await errOf(untested)).toEqual([403, 'requirements_unmet']);
+
+      // Configure policy requiring check 'test', land a tested revision.
+      const policy = await setRules([
+        { repo: 'app', view: 'main', checks: ['test'], approvals: 0 },
+      ]);
+      const lander = await agent(aliceKey, [
+        'read',
+        'edit',
+        'execute',
+        'integrate',
+      ]);
+      const ws = await lander.client.create({ name: 'release-tested' });
+      await lander.client.write(ws.id, [
+        {
+          kind: 'write',
+          path: 'src/release.ts',
+          bytes: enc('export const v = 1;\n'),
+        },
+      ]);
+      const cp1 = await lander.client.checkpoint(ws.id, 'tested-v1');
+      const prop1 = await lander.client.propose(ws.id, cp1.seq);
+      const check1 = await lander.client.recordCheck(ws.id, {
+        checkpoint: cp1.seq,
+        name: 'test',
+        outcome: 'pass',
+        proposal: prop1.proposal.id,
+        policyVersion: policy.version,
+        run: 1,
+      });
+      const landed1 = await lander.client.land(ws.id, cp1.seq, {
+        evidence: [check1.id],
+      });
+
+      const artifact = {
+        name: 'app-linux.tar.gz',
+        uri: 'https://downloads.example/app-linux.tar.gz',
+        sha256: 'b'.repeat(64),
+        size: 1024,
+        mediaType: 'application/gzip',
+      };
+      const req1 = {
+        tag: 'v1.0.0',
+        view: 'main',
+        version: landed1.version,
+        head: landed1.head,
+        revision: landed1.revision,
+        policyVersion: policy.version,
+        evidence: [check1.id],
+        notes: 'Tested release notes',
+        artifacts: [artifact],
+        attempt: 'rel-attempt-1',
+      };
+
+      // Denied requests: read-only member (including malformed probe), narrow grant, outsider (second tenant), cross-origin.
+      expect((await dave.json(`/api/releases/${org}/app`, req1)).status).toBe(
+        404
+      );
+      expect((await dave.json(`/api/releases/${org}/app`, {})).status).toBe(
+        404
+      );
+      expect(
+        (
+          await setMember(alice, org, 'dave@hub.test', [
+            { repo: 'app', scopes: ['read', 'integrate'], paths: ['src/**'] },
+          ])
+        ).status
+      ).toBe(204);
+      expect((await dave.json(`/api/releases/${org}/app`, req1)).status).toBe(
+        404
+      );
+      expect(
+        (
+          await setMember(alice, org, 'dave@hub.test', [
+            { repo: 'app', scopes: ['read'], paths: ['**'] },
+          ])
+        ).status
+      ).toBe(204);
+      // Policy version bumped by member updates; refresh expected version.
+      const currentPolicy = value(
+        await call<Outcome<TenantPolicy>>(dev, orgId, 'policy')
+      ).version;
+      req1.policyVersion = currentPolicy;
+      expect((await carol.json(`/api/releases/${org}/app`, req1)).status).toBe(
+        404
+      );
+      expect(
+        (
+          await alice.json(`/api/releases/${org}/app`, req1, {
+            origin: 'https://evil.example',
+          })
+        ).status
+      ).toBe(403);
+      const wrongTenant = await postTrustedRelease(
+        secondOrg,
+        await tenantIdOf(dev, secondOrg),
+        lander.session.token,
+        lander.key,
+        req1
+      );
+      expect([wrongTenant.status, wrongTenant.body.error]).toEqual([
+        403,
+        'wrong_tenant',
+      ]);
+
+      // Stale policyVersion rejected.
+      const stalePol = await alice.json(`/api/releases/${org}/app`, {
+        ...req1,
+        policyVersion: currentPolicy - 1,
+        attempt: 'rel-stale-pol',
+      });
+      expect(await errOf(stalePol)).toEqual([409, 'stale_result']);
+
+      // Failure recovery: inject failure, retry same attempt cleanly.
+      await fetch(
+        `${dev.base}/__test/tenant/${orgId}/fail?method=createRelease`,
+        {
+          method: 'POST',
+        }
+      );
+      expect((await alice.json(`/api/releases/${org}/app`, req1)).status).toBe(
+        500
+      );
+
+      // Authorized web create without browser key custody.
+      const createdRes = await alice.json(`/api/releases/${org}/app`, req1);
+      expect(createdRes.status).toBe(201);
+      const createdText = await createdRes.text();
+      expect(createdText).not.toContain(orgId);
+      const created = JSON.parse(createdText) as {
+        created: boolean;
+        release: {
+          id: string;
+          tag: string;
+          version: number;
+          head: string;
+          revision: string;
+          policyVersion: number;
+          requestedBy: { did: string };
+          signedBy: unknown[];
+        };
+      };
+      expect(created.created).toBe(true);
+      expect(created.release).toMatchObject({
+        tag: 'v1.0.0',
+        version: landed1.version,
+        head: landed1.head,
+        revision: landed1.revision,
+        policyVersion: currentPolicy,
+        requestedBy: { did: aliceWeb },
+        signedBy: [],
+      });
+      durableRelease = { id: created.release.id, req: { ...req1 } };
+
+      // Repeated attempt returns 200 with same ID even after eviction and at storage limit.
+      await evict(dev, orgId);
+      await setLimit(dev, org, { storage: (await usageOf(dev, org)).bytes });
+      try {
+        const repeatRes = await alice.json(`/api/releases/${org}/app`, req1);
+        expect(repeatRes.status).toBe(200);
+        expect(await repeatRes.json()).toMatchObject({
+          created: false,
+          release: { id: created.release.id },
+        });
+      } finally {
+        await setLimit(dev, org, { storage: null });
+      }
+
+      // Attempt reuse with altered content -> 409 attempt_reused; existing tag -> 409 exists.
+      const reused = await alice.json(`/api/releases/${org}/app`, {
+        ...req1,
+        notes: 'Altered notes',
+      });
+      expect(await errOf(reused)).toEqual([409, 'attempt_reused']);
+      const dupTag = await alice.json(`/api/releases/${org}/app`, {
+        ...req1,
+        attempt: 'rel-attempt-other',
+      });
+      expect(await errOf(dupTag)).toEqual([409, 'exists']);
+
+      // Machine/agent signed create with optional actor signature + bad claim check.
+      const content = {
+        tenant: orgId,
+        repo: 'app',
+        tag: 'v1.0.1',
+        view: 'main',
+        version: landed1.version,
+        head: landed1.head,
+        revision: landed1.revision,
+        policyVersion: currentPolicy,
+        evidence: [check1.id],
+        notes: 'Signed by actor too',
+        artifacts: [artifact],
+      };
+      const goodClaim = signReleaseActorClaim(aliceKey, content);
+      const badClaim = signReleaseActorClaim(aliceKey, {
+        ...content,
+        tag: 'v-wrong',
+      });
+      const badClaimRes = await postTrustedRelease(
+        org,
+        orgId,
+        lander.session.token,
+        lander.key,
+        {
+          ...req1,
+          tag: 'v1.0.1',
+          notes: content.notes,
+          attempt: 'rel-bad-claim',
+          actorClaims: [badClaim],
+        },
+        { keepalive: false }
+      );
+      expect([badClaimRes.status, badClaimRes.body.error]).toEqual([
+        400,
+        'invalid_claim',
+      ]);
+      const signedRes = await postTrustedRelease(
+        org,
+        orgId,
+        lander.session.token,
+        lander.key,
+        {
+          ...req1,
+          tag: 'v1.0.1',
+          notes: content.notes,
+          attempt: 'rel-signed-1',
+          actorClaims: [goodClaim],
+        }
+      );
+      expect(signedRes.status).toBe(201);
+      const record = signedRes.body.release as ServiceReleaseRecord;
+      expect(
+        verifyServiceRelease(record, orgService, {
+          tenant: orgId,
+          repo: 'app',
+          tag: 'v1.0.1',
+        })
+      ).toBe(true);
+
+      // Both releases render on the THA-52 Releases page without leaking tenant ID.
+      const listHtml = await (await dave.fetch(`/${org}/app/releases`)).text();
+      expect(listHtml).toContain('v1.0.0');
+      expect(listHtml).toContain('v1.0.1');
+      expect(listHtml).not.toContain('Create release');
+      expect(listHtml).not.toContain(orgId);
+      const detailHtml = await (
+        await dave.fetch(`/${org}/app/releases?tag=v1.0.1`)
+      ).text();
+      for (const expected of [
+        '[verified]',
+        '[attributed]',
+        record.id,
+        aliceKey.did,
+        check1.id,
+        'Signed by actor too',
+        'app-linux.tar.gz',
+      ]) {
+        expect(detailHtml).toContain(expected);
+      }
+
+      // Stale head rejected after a newer revision lands.
+      const ws2 = await lander.client.create({ name: 'release-tested-2' });
+      await lander.client.write(ws2.id, [
+        {
+          kind: 'write',
+          path: 'src/release.ts',
+          bytes: enc('export const v = 2;\n'),
+        },
+      ]);
+      const cp2 = await lander.client.checkpoint(ws2.id, 'tested-v2');
+      const prop2 = await lander.client.propose(ws2.id, cp2.seq);
+      const check2 = await lander.client.recordCheck(ws2.id, {
+        checkpoint: cp2.seq,
+        name: 'test',
+        outcome: 'pass',
+        proposal: prop2.proposal.id,
+        policyVersion: currentPolicy,
+        run: 1,
+      });
+      await lander.client.land(ws2.id, cp2.seq, { evidence: [check2.id] });
+      const staleHead = await alice.json(`/api/releases/${org}/app`, {
+        ...req1,
+        tag: 'v1.0.2-stale',
+        attempt: 'rel-stale-head',
+      });
+      expect(await errOf(staleHead)).toEqual([409, 'stale_head']);
+
+      // Tampered stored release renders [unverified] and hides tampered notes.
+      const latestCand = (
+        await (
+          await alice.fetch(`/api/releases/${org}/app`)
+        ).json<{
+          page: { candidate: { head: string; revision: string } };
+        }>()
+      ).page.candidate;
+      const tampered = await alice.json(`/api/releases/${org}/app`, {
+        tag: 'v-tampered',
+        head: latestCand.head,
+        revision: latestCand.revision,
+        policyVersion: currentPolicy,
+        notes: 'Original notes',
+        artifacts: [],
+        attempt: 'rel-tampered',
+      });
+      expect(tampered.status).toBe(201);
+      const keys = (await probeIn(dev, orgId, {
+        op: 'list',
+        prefix: `trusted/${orgId}/`,
+      })) as string[];
+      const tagStoredKey = keys.find((k) =>
+        k.endsWith('/release/tag/v-tampered')
+      );
+      expect(tagStoredKey).toBeDefined();
+      await probeIn(dev, orgId, {
+        op: 'put',
+        key: tagStoredKey,
+        value: Buffer.from(
+          encodeRecord({ ...record, tag: 'v-tampered', notes: 'Forged notes' })
+        ).toString('base64'),
+      });
+      const damagedHtml = await (
+        await alice.fetch(`/${org}/app/releases?tag=v-tampered`)
+      ).text();
+      expect(damagedHtml).toContain('[unverified]');
+      expect(damagedHtml).not.toContain('Forged notes');
+    } finally {
+      await setMember(alice, org, 'dave@hub.test', []);
+      await setRules([]);
+    }
+  }, 120_000);
 });
 
 describe('durability across eviction and dev restart', () => {
@@ -2106,5 +2553,26 @@ describe('durability across eviction and dev restart', () => {
         (rebuilt.graph.file?.symbols ?? []).map((x) => [x.display, x.id])
       )
     ).toEqual(graphIds);
+
+    // THA-53: created release, attribution, evidence and idempotency survive restart.
+    if (durableRelease !== undefined) {
+      const afterRestartHtml = await (
+        await alice.fetch(
+          `/${org}/app/releases?tag=${encodeURIComponent(String(durableRelease.req.tag))}`
+        )
+      ).text();
+      expect(afterRestartHtml).toContain('[verified]');
+      expect(afterRestartHtml).toContain(durableRelease.id);
+      expect(afterRestartHtml).toContain(String(durableRelease.req.notes));
+      const retryAfterRestart = await alice.json(
+        `/api/releases/${org}/app`,
+        durableRelease.req
+      );
+      expect(retryAfterRestart.status).toBe(200);
+      expect(await retryAfterRestart.json()).toMatchObject({
+        created: false,
+        release: { id: durableRelease.id },
+      });
+    }
   }, 300_000);
 });

@@ -118,7 +118,7 @@ a version changed, and the web API is `/api/tree`, `/api/raw`, `/api/versions`,
   `RateLimiter` objects. Over a limit the web API answers 429 and the pages send
   the visitor to sign in.
 
-## Reading releases
+## Reading and creating releases
 
 Open **Releases** at `/:org/:repo/releases` and choose a tag. The address
 `/:org/:repo/releases?tag=v1` opens that release directly. Notes and manifests
@@ -126,21 +126,48 @@ can name any file, so both pages require a signed read over `**` without
 exclusions. A private repository gives other members the shared 404, including
 admins without that grant. A public repository uses its public reader.
 
+### Policy-authorized release creation
+
+Members with a full-repository `integrate` grant can create releases from
+`/:org/:repo/releases` (`POST /api/releases/:org/:repo`) or with a signed
+machine or agent credential (`POST /api/trusted/:org/:repo/releases`). Each
+release binds its tag, notes and artifact manifest to the current published view
+head, exact revision, applicable policy version and verified auditable evidence
+(passing checks and any required approvals, with no standing veto). Untested
+revisions are refused.
+
+ThadHub signs the service release record in the tenant object and records the
+requesting principal and credential under `requestedBy` as attribution, never as
+the requester's signature (ADR 0006, ADR 0007). Browser sessions need no client
+key custody. Callers that hold an Ed25519 key can attach optional `actorClaims`
+over the canonical release content; ThadHub verifies every claim before storing
+the release and lists only verified claims under **Signed by**.
+
+Every creation request carries an `attempt` id scoped to the principal within a
+tenant and repository. Repeating the same attempt returns the original release
+(`200`) without creating a duplicate, even if the head, policy or storage usage
+has moved since. Reusing a reserved attempt with different inputs returns
+`409 attempt_reused`, an existing tag returns `409 exists`, and a moved head or
+policy returns `409 stale_head` or `409 stale_result`. Damaged service records
+stay visible as `[unverified]` with their payload hidden.
+
+### Live source releases
+
 Set `HUB_RELEASE_ORIGINS` on the Hub stage to a comma-separated list of trusted
 Thaddeus API origins, such as `https://source.example.org`. Use exact HTTPS
 origins without paths or trailing slashes. Local builds also accept HTTP on
 loopback, for example `HUB_RELEASE_ORIGINS=http://127.0.0.1:4100`. Use that same
-origin when migrating the repository. An empty list disables live reads. Only
-allow servers whose release metadata may be read this way. The keyless API
-itself serves these records without Hub credentials.
+origin when migrating the repository. An empty list disables live source reads
+while keeping ThadHub's own service releases enabled. Only allow servers whose
+release metadata may be read this way. The keyless API itself serves these
+records without Hub credentials.
 
 On each visit the Hub checks the signed migration consent. The live head of
 `main` (or the first migrated view) must match or extend the owner's signed head
 at migration. The Hub checks `/views` and reads `/views/:view` for longer
 history checks. It reads `/releases?verify=1` for the index or `/releases/:tag`
-for a single record. It never follows redirects. New tags appear without another
-migration, even when the file snapshot predates the tag. The Hub never publishes
-releases, holds release signing keys or stores a second catalog.
+for a single record. It never follows redirects. New source tags appear without
+another migration, even when the file snapshot predates the tag.
 
 The mark covers the release signature and content ID, including the notes and
 manifest. The repository and stored tag must match. The source enforces

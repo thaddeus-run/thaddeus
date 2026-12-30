@@ -489,13 +489,56 @@ describe('landing policy and evidence', () => {
     expect(denied.map((r) => r.code)).toEqual(['scope_denied']);
 
     const evidence = await l.evidence(c);
+    const aliceRec = await l.w.authority.evidence(TENANT, evidence[0] ?? '');
+    const bobRec = await l.w.authority.evidence(TENANT, evidence[1] ?? '');
+    expect(aliceRec).not.toBeNull();
+    expect(bobRec).not.toBeNull();
+    expect(await l.w.authority.evidenceActive(bobRec as EvidenceRecord)).toBe(
+      true
+    );
     const bobReview = await l.authorize(l.bob, 'review');
-    await revoke(l.w, TENANT, l.admin, { did: l.bob.did });
+    let revokeSettled = false;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const held = l.w.authority.whileAuthorized(bobReview, 'main', async () => {
+      entered.resolve();
+      await release.promise;
+      expect(revokeSettled).toBe(false);
+      return 'committed';
+    });
+    await entered.promise;
+    const revoking = revoke(l.w, TENANT, l.admin, { did: l.bob.did }).then(
+      () => {
+        revokeSettled = true;
+      }
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(revokeSettled).toBe(false);
+    release.resolve();
+    expect(await held).toBe('committed');
+    await revoking;
+    let ranAfterRevoke = false;
+    await refused(
+      l.w.authority.whileAuthorized(bobReview, 'main', () => {
+        ranAfterRevoke = true;
+        return Promise.resolve();
+      }),
+      'revoked'
+    );
+    expect(ranAfterRevoke).toBe(false);
     await refused(l.w.authority.approve(bobReview, c), 'revoked');
+    expect(await l.w.authority.evidenceActive(bobRec as EvidenceRecord)).toBe(
+      false
+    );
     expect(
       (await refused(l.land({ attempt: 'rev', evidence }), 'stale_evidence'))
         .message
     ).toContain('revoked');
+    // Natural credential expiry does not revoke previously recorded evidence.
+    l.w.clock.advance(24 * HOUR);
+    expect(await l.w.authority.evidenceActive(aliceRec as EvidenceRecord)).toBe(
+      true
+    );
   });
 
   test('advance passes the landing gate and still writes format 1', async () => {

@@ -229,7 +229,13 @@ export const getReleases = createServerFn({ method: 'GET' })
         const open = await openRepo(viewer, data.org, data.repo);
         return {
           public: open.public,
-          page: await loadReleases(open, data.tag, data.cursor),
+          page: await loadReleases(
+            open,
+            data.tag,
+            data.cursor,
+            viewer,
+            data.org
+          ),
         };
       },
       (org) =>

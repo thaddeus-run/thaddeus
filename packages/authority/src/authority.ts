@@ -1116,6 +1116,35 @@ export class Authority {
     this.check(authorization);
   }
 
+  /**
+   * Runs `work` under the tenant's shared lock and the view's mutex after
+   * rechecking `authorization`, so concurrent revocations and policy changes
+   * wait for it (or refuse it if they arrived first) and landings or vetoes on
+   * the same view take turns with it.
+   */
+  whileAuthorized<T>(
+    authorization: Authorization,
+    view: string,
+    work: () => Promise<T>
+  ): Promise<T> {
+    const internals = internalsOf(authorization);
+    if (internals.authority !== this) {
+      throw new AuthorityError(
+        'bad_credential',
+        'the authorization came from another authority'
+      );
+    }
+    assertName('view', view);
+    return this.#shared(
+      internals.claims.tenant,
+      { repo: internals.action.repo, view },
+      async () => {
+        await this.recheck(authorization);
+        return work();
+      }
+    );
+  }
+
   /** Sign only a request-bound delivery receipt, without exposing the service key. */
   async signDeliveryReceipt(
     read: Authorization,
@@ -2722,6 +2751,13 @@ export class Authority {
       );
     }
     return deepFreeze(record);
+  }
+
+  /** True while the credential and keys that recorded `record` are not revoked. */
+  async evidenceActive(record: EvidenceRecord): Promise<boolean> {
+    assertTenant(record.tenant);
+    await this.#syncTenant(record.tenant);
+    return !this.#isRevoked(recorderOf(record));
   }
 
   // The cited evidence, each checked against the candidate about to land.
