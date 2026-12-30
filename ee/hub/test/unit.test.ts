@@ -1495,7 +1495,7 @@ describe('service release records', () => {
       .then(() => {
         revokeSettled = true;
       });
-    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 20));
     expect(revokeSettled).toBe(false);
     releaseWrite.resolve();
     expect((await inflight).created).toBe(true);

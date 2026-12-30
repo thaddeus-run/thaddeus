@@ -512,7 +512,7 @@ describe('landing policy and evidence', () => {
         revokeSettled = true;
       }
     );
-    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 20));
     expect(revokeSettled).toBe(false);
     release.resolve();
     expect(await held).toBe('committed');
