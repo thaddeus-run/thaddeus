@@ -19,6 +19,7 @@ import {
   expectRejects,
   get,
   grantAgent,
+  land,
   landBody,
   post,
 } from './helpers';
@@ -244,10 +245,15 @@ describe('attestation rate limiter, security, and portable reputation', () => {
   test('binds repo/kind/ref/subject/sig, deduplicates claims, and shares rate limit across merge and release', async () => {
     const owner = Identity.create();
     const author = Identity.create();
+    let interrupted = true;
     const srv = createServer({
       backend: new MemoryBackend(),
       host: Identity.create(),
       attestationRateLimit: 1,
+      policy: () => {
+        if (interrupted) throw new Error('policy unavailable');
+        return { allow: true };
+      },
     });
     await setupDelegated(srv, 'delegated', owner, author);
     const first = makeOp('one.ts', author);
@@ -297,14 +303,12 @@ describe('attestation rate limiter, security, and portable reputation', () => {
       ),
       { ...c1, subj_sig: new Uint8Array(64) },
     ];
-    const landRes = await post(
-      srv,
-      '/repos/delegated/land',
-      await landBody(srv.fetch, 'delegated', [second.id], owner, 'main', {
-        contrib: [c1, c1, c2, ...badClaims].map(encodeClaim),
-      }),
-      owner
-    );
+    const contrib = [c1, c1, c2, ...badClaims].map(encodeClaim);
+    const submit = () =>
+      land(srv, 'delegated', [second.id], owner, { contrib });
+    expect((await expectRejects(submit())).message).toBe('policy unavailable');
+    interrupted = false;
+    const landRes = await submit();
     expect(await landRes.json()).toMatchObject({
       landed: true,
       attestations: {

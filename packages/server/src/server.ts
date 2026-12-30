@@ -2,7 +2,6 @@ import {
   DEFAULT_ROLLING_WINDOW_MS,
   type Delegation,
   type DelegationDenyCode,
-  delegationId,
   DelegationLedger,
   SPEND_UNIT,
   verifyDelegation,
@@ -70,7 +69,6 @@ import {
   type BudgetCheckpoint,
   BudgetStateError,
   type Capability,
-  createBudgetBackend,
   decodeRecord,
   DEFAULT_REPLAY_NONCE_CAPACITY,
   encodeRecord,
@@ -4177,6 +4175,9 @@ export function createServer(config: ServerConfig): Server {
           )
         );
       }
+      // Before the journal exists the caller owns the attestation reservations.
+      // Once written, only recovery can tell whether they should be released.
+      let journaled = false;
       // Final atomic budget consumption gate: runs only after every read-only
       // policy, scope, veto and reputation gate allowed, linearizing via `putIf`
       // keyed by `(agent, decoded.id)` before the signed head advances.
@@ -4194,6 +4195,7 @@ export function createServer(config: ServerConfig): Server {
           );
           if (held.status !== 'written')
             throw new LandEffectsError('land reservation conflict');
+          journaled = true;
           const consumed = await ledger.consumeForLand({
             headId: decoded.id,
             ops: p.incomingOps,
@@ -4359,10 +4361,19 @@ export function createServer(config: ServerConfig): Server {
         attestationReservations: prepared.reservations,
       };
       const effectsKey = `meta/land-effects/${decoded.id}${reservation === undefined ? '' : '-' + reservation.id}`;
+      const settleFailure = (outcome: 'unwritten' | 'unknown') =>
+        journaled
+          ? recoverLandEffects(name, repo.headRecords, {
+              key: effectsKey,
+              outcome,
+            })
+          : releaseAttestationReservations(prepared.reservations);
       return withRepoRevision(name, async () => {
         try {
-          if (reservation === undefined)
+          if (reservation === undefined) {
             await effectsBackend.put(effectsKey, encodeRecord(effects));
+            journaled = true;
+          }
         } catch (error) {
           await releaseAttestationReservations(prepared.reservations);
           return ledgerErrorResponse(error);
@@ -4385,34 +4396,25 @@ export function createServer(config: ServerConfig): Server {
             error instanceof LandEffectsError ||
             (error instanceof BackendError && error.code === 'unavailable');
           try {
-            await recoverLandEffects(name, repo.headRecords, {
-              key: effectsKey,
-              outcome: unwritten ? 'unwritten' : 'unknown',
-            });
+            await settleFailure(unwritten ? 'unwritten' : 'unknown');
           } catch (recoveryError) {
             return ledgerErrorResponse(recoveryError);
           } finally {
             repoCache.delete(name);
             platform.forget(name);
           }
-          if (error instanceof LandEffectsError) {
-            await releaseAttestationReservations(prepared.reservations);
+          if (error instanceof LandEffectsError)
             return ledgerErrorResponse(error.cause);
-          }
           if (error instanceof HeadVerificationError)
             return headError(409, error.verification);
           throw error;
         }
         if (!result.landed) {
           try {
-            await recoverLandEffects(name, repo.headRecords, {
-              key: effectsKey,
-              outcome: 'unwritten',
-            });
+            await settleFailure('unwritten');
           } catch (error) {
             return ledgerErrorResponse(error);
           }
-          await releaseAttestationReservations(prepared.reservations);
           if (storageFailure !== undefined) {
             return json(503, {
               error: storageFailure.reason,
@@ -4641,34 +4643,14 @@ export function createServer(config: ServerConfig): Server {
           // A cursor owns this scan. Opening a full ledger here would replay
           // unrelated delegates' histories even for a one-record cold page.
           const backend = rawMetaBackend(name);
-          const budget = createBudgetBackend(backend);
+          const readGrant = DelegationLedger.activeGrantReader(backend);
           return backendPageSource(
             await backend.openScan('grant/'),
             async (key) => {
               const agent = key.slice('grant/'.length);
-              if (
-                agent.includes('/') ||
-                (await backend.get(`revoked/${agent}`)) !== undefined
-              )
-                return undefined;
-              const bytes = await backend.get(key);
-              if (bytes === undefined) return undefined;
-              let grant: Delegation;
-              try {
-                grant = decodeRecord(bytes) as Delegation;
-                if (grant.agent !== agent || !verifyDelegation(grant))
-                  return undefined;
-              } catch {
-                return undefined;
-              }
-              const authority = await budget.readBudgetAuthority(agent);
-              if (
-                authority.revoked ||
-                (authority.activeDelegationId !== null &&
-                  authority.activeDelegationId !== delegationId(grant))
-              )
-                return undefined;
-              return encodeDelegation(grant);
+              if (agent.includes('/')) return undefined;
+              const grant = await readGrant(agent);
+              return grant === undefined ? undefined : encodeDelegation(grant);
             }
           );
         },

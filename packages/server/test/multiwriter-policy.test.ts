@@ -10,7 +10,12 @@ import {
 } from '@thaddeus.run/store';
 import { beforeAll, describe, expect, test } from 'bun:test';
 
-import { type Bundle, decodeBundle, encodeDelegation } from '../src/dto';
+import {
+  type Bundle,
+  decodeBundle,
+  decodeDelegation,
+  encodeDelegation,
+} from '../src/dto';
 import type { RepoPolicyRecord } from '../src/index';
 import { normalizeRepoPolicy } from '../src/repo-policy';
 import { createServer, type Server } from '../src/server';
@@ -688,9 +693,21 @@ describe('multi-writer enforcement and repo policy', () => {
     }
   );
 
-  test('THA-116: grant pages bound backend reads, including cursor continuations', async () => {
+  test('THA-116: bounded grant pages include an activated replacement after a failed projection', async () => {
     class Counting extends MemoryBackend {
       reads = 0;
+      interrupt?: 'activation' | 'projection';
+      override async putIf(
+        key: string,
+        bytes: Uint8Array,
+        expected: ExpectedValue
+      ) {
+        if (this.interrupt === 'activation' && key.endsWith('/state'))
+          this.interrupt = 'projection';
+        if (this.interrupt === 'projection' && key.includes('/grant/'))
+          throw new Error('interrupted grant projection');
+        return super.putIf(key, bytes, expected);
+      }
       override async getVersioned(key: string) {
         if (key.endsWith('/state')) this.reads++;
         return super.getVersioned(key);
@@ -700,14 +717,20 @@ describe('multi-writer enforcement and repo policy', () => {
     const srv = createServer({ backend });
     const owner = Identity.create();
     await createRepo(srv, 'r', owner);
-    for (let i = 0; i < 4; i++)
+    for (let i = 0; i < 3; i++)
       await grantAgent(srv, 'r', Identity.create(), owner);
+    const agent = Identity.create();
+    await grantAgent(srv, 'r', agent, owner);
+    backend.interrupt = 'activation';
+    expect(
+      (await grantAgent(srv, 'r', agent, owner, { maxSpend: 1 })).status
+    ).toBe(503);
     const fresh = createServer({ backend });
     let cursor: string | null = null;
-    let seen = 0;
+    const seen = new Map<string, number>();
     do {
       backend.reads = 0;
-      const page: { grants: unknown[]; nextCursor: string | null } = await json(
+      const page: { grants: string[]; nextCursor: string | null } = await json(
         get(
           fresh,
           '/repos/r/grants?limit=1' +
@@ -715,10 +738,12 @@ describe('multi-writer enforcement and repo policy', () => {
         )
       );
       expect(backend.reads).toBeLessThanOrEqual(1);
-      seen += page.grants.length;
+      for (const grant of page.grants.map(decodeDelegation))
+        seen.set(grant.agent, grant.maxSpend);
       cursor = page.nextCursor;
     } while (cursor !== null);
-    expect(seen).toBe(4);
+    expect(seen.get(agent.did)).toBe(1);
+    expect(seen.size).toBe(4);
   });
 
   test('THA-116: rolling hourly rate window survives restart and reopens after one hour', async () => {

@@ -342,6 +342,24 @@ export class DelegationLedger {
     return ledger;
   }
 
+  /** Resolve one scanned grant at a time without loading the other delegates
+   * or replaying the shared log. A listing never writes a pending projection.
+   */
+  static activeGrantReader(
+    backend: Backend
+  ): (agent: string) => Promise<Delegation | undefined> {
+    const reader = new DelegationLedger(
+      backend,
+      createBudgetBackend(backend),
+      {}
+    );
+    return async (agent) => {
+      if ((await backend.get(`revoked/${agent}`)) !== undefined)
+        return undefined;
+      return reader.#resolveDelegation(agent, 'list');
+    };
+  }
+
   /** Reads shared delegation log entries written by peer replicas. */
   sync(): Promise<void> {
     return this.#withLogLock(() => this.#syncLocked());
@@ -1154,7 +1172,10 @@ export class DelegationLedger {
 
   // The active budget sequence, not the last attempted replacement, selects
   // the grant. An unmarked legacy edit must never be overwritten by replay.
-  async #resolveDelegation(agent: string): Promise<Delegation | undefined> {
+  async #resolveDelegation(
+    agent: string,
+    mode: 'lookup' | 'list' = 'lookup'
+  ): Promise<Delegation | undefined> {
     const bytes = await this.#backend.get(`grant/${agent}`);
     const { grant, pending } = grantProjection(bytes);
     if (
@@ -1163,10 +1184,11 @@ export class DelegationLedger {
     )
       return undefined;
     const stored = grant === undefined ? undefined : freezeDelegation(grant);
-    const latest = this.#grants.get(agent);
-    if (pending.length === 0 && latest === undefined) return stored;
-    const { grantSeq, activeDelegationId } =
+    if (mode === 'lookup' && pending.length === 0 && !this.#grants.has(agent))
+      return stored;
+    const { grantSeq, activeDelegationId, revoked } =
       await this.#budget.readBudgetAuthority(agent);
+    if (mode === 'list' && revoked) return undefined;
     if (grantSeq === null || !pending.includes(grantSeq)) {
       if (
         stored === undefined ||
@@ -1187,7 +1209,8 @@ export class DelegationLedger {
         'corrupt_state',
         'active delegation log entry is invalid'
       );
-    await this.#writeGrantRecord(entry.delegation, grantSeq, 'publish');
+    if (mode === 'lookup')
+      await this.#writeGrantRecord(entry.delegation, grantSeq, 'publish');
     return entry.delegation;
   }
 
