@@ -246,22 +246,33 @@ describe('attestation rate limiter, security, and portable reputation', () => {
     const owner = Identity.create();
     const author = Identity.create();
     const tick = Date.now();
-    class LostReply extends MemoryBackend {
-      loseReply = true;
+    class InterruptedJournal extends MemoryBackend {
+      fault: 'write' | 'readback' | 'reply' | undefined = 'write';
+      override async getVersioned(key: string) {
+        if (this.fault === 'readback' && key.includes('/land-effects/')) {
+          this.fault = 'reply';
+          throw new Error('journal readback unavailable');
+        }
+        return super.getVersioned(key);
+      }
       override async putIf(
         key: string,
         bytes: Uint8Array,
         expected: ExpectedValue
       ) {
+        if (this.fault === 'write' && key.includes('/land-effects/')) {
+          this.fault = 'readback';
+          throw new Error('journal write unavailable');
+        }
         const result = await super.putIf(key, bytes, expected);
-        if (this.loseReply && key.includes('/land-effects/')) {
-          this.loseReply = false;
+        if (this.fault === 'reply' && key.includes('/land-effects/')) {
+          this.fault = undefined;
           throw new Error('lost journal reply');
         }
         return result;
       }
     }
-    const backend = new LostReply();
+    const backend = new InterruptedJournal();
     let interrupted = true;
     const srv = createServer({
       backend,
@@ -326,7 +337,8 @@ describe('attestation rate limiter, security, and portable reputation', () => {
       land(srv, 'delegated', [second.id], owner, { contrib });
     expect((await expectRejects(submit())).message).toBe('policy unavailable');
     interrupted = false;
-    expect((await submit()).status).toBe(503);
+    expect((await submit()).status).toBe(503); // write and readback fail
+    expect((await submit()).status).toBe(503); // write commits, reply lost
     const landRes = await submit();
     expect(await landRes.json()).toMatchObject({
       landed: true,

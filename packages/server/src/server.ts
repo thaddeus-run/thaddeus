@@ -1123,11 +1123,7 @@ export function createServer(config: ServerConfig): Server {
   async function recoverLandEffects(
     name: string,
     heads: HeadStore,
-    failed?: {
-      key: string;
-      outcome: 'unwritten' | 'unknown';
-      unconfirmedReservations?: readonly string[];
-    }
+    failed?: { key: string; outcome: 'unwritten' | 'unknown' }
   ): Promise<void> {
     const backend = rawMetaBackend(name);
     const keys =
@@ -1142,11 +1138,7 @@ export function createServer(config: ServerConfig): Server {
       const bytes = hasConditionalWrites(backend)
         ? current?.bytes
         : await backend.get(key);
-      if (bytes === undefined) {
-        if (failed?.unconfirmedReservations !== undefined)
-          await releaseAttestationReservations(failed.unconfirmedReservations);
-        continue;
-      }
+      if (bytes === undefined) continue;
       const effects = decodeRecord(bytes) as LandEffects;
       if (
         effects === null ||
@@ -4380,15 +4372,17 @@ export function createServer(config: ServerConfig): Server {
         attestationReservations: prepared.reservations,
       };
       const effectsKey = `meta/land-effects/${decoded.id}${reservation === undefined ? '' : '-' + reservation.id}`;
-      const settleFailure = (outcome: 'unwritten' | 'unknown') =>
-        journal !== 'none'
-          ? recoverLandEffects(name, repo.headRecords, {
-              key: effectsKey,
-              outcome,
-              unconfirmedReservations:
-                journal === 'creating' ? prepared.reservations : undefined,
-            })
-          : releaseAttestationReservations(prepared.reservations);
+      const settleFailure = async (outcome: 'unwritten' | 'unknown') => {
+        // Until journal creation is acknowledged no head write can start.
+        // Free this attempt's slots even if the journal read also fails.
+        if (journal !== 'written')
+          await releaseAttestationReservations(prepared.reservations);
+        if (journal !== 'none')
+          await recoverLandEffects(name, repo.headRecords, {
+            key: effectsKey,
+            outcome,
+          });
+      };
       return withRepoRevision(name, async () => {
         try {
           if (reservation === undefined) {
