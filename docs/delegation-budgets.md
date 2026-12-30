@@ -39,10 +39,12 @@ inspection (`readBudget`), and legacy adoption (`seedLegacyBudget`). Grant pages
 call `readBudgetAuthority` to check the active grant ID and revocation without
 reconstructing rolling usage. `ConditionalBudgetStore` implements it over any
 `Backend & ConditionalBackend` (`MemoryBackend`, `FileBackend`, `S3Backend`, or
-`DurableBackend`) with no second coordination scheme. Cross-node accounting
-requires `conditionalWrites: 'shared'`. Memory and file stores coordinate
-writers only within one process. Other server writes still require one server
-per store.
+`DurableBackend`) with no second coordination scheme. Even adapters with native
+budget methods must provide conditional writes for the ledger to publish the
+selected grant safely. Owner-only lands work on basic backends without those
+methods. Cross-node accounting requires `conditionalWrites: 'shared'`. Memory
+and file stores coordinate writers only within one process. Other server writes
+still require one server per store.
 
 - `budget/v1/<keyHash>/state`: single record updated exclusively with `putIf`.
   Holds `seq`, BLAKE3-chained `checkpointHash`, `highWaterTimeMs`, `revoked`,
@@ -107,7 +109,11 @@ commit ahead of a cached repository, the server reopens that repository.
 The budget keeps a trailing window and the point through which it pruned older
 entries. A longer replacement grant that reaches past that point rebuilds its
 usage from the durable event log, excluding refunded charges and untimed legacy
-totals.
+totals. Refunds and revocations commit before rebuilding their response
+snapshots. If the archive cannot be read or verified, the snapshot reports
+`storage_unavailable` or `corrupt_state`, marks the delegate ineligible, and
+shows no remaining allowance for a capped window. In that case the retained
+window usage is only a lower bound.
 
 ## Clock skew, partitions, and offline behavior
 
@@ -144,10 +150,11 @@ totals.
 `GET /repos/:name/grants/:agent/budget` (CLI: `thaddeus grants <did> [--json]`,
 client: `Client.grantBudget`) requires a signed request from either the
 repository owner or the named delegate (`401` unsigned, `403` other caller,
-`404` unknown repo or agent). The response explains `limits`, `expiry`, `used`,
-`remaining`, `eligible`, `rejectionCode`, `rejectionReason`, `lastRejection`,
-`checkpoint` (`seq`, `hash`, `highWaterTimeMs`, `storageVersion`), consumed
-`events`, and `audit` decisions without exposing private content or file paths.
+`404` unknown repo or agent). Responses carry `Cache-Control: no-store`. The
+report explains `limits`, `expiry`, `used`, `remaining`, `eligible`,
+`rejectionCode`, `rejectionReason`, `lastRejection`, `checkpoint` (`seq`,
+`hash`, `highWaterTimeMs`, `storageVersion`), consumed `events`, and `audit`
+decisions without exposing private content or file paths.
 
 ## Migration and backup recovery
 

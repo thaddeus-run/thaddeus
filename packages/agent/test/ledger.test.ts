@@ -7,7 +7,12 @@ import {
   inventoryBackend,
   MemoryBackend,
 } from '@thaddeus.run/persist';
-import { encodeRecord, type ExpectedValue } from '@thaddeus.run/store';
+import {
+  ConditionalBudgetStore,
+  encodeRecord,
+  type ExpectedValue,
+  scoped,
+} from '@thaddeus.run/store';
 import { beforeAll, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -19,6 +24,42 @@ import { DelegationLedger } from '../src/ledger';
 beforeAll(ready);
 
 describe('DelegationLedger (THA-116)', () => {
+  test('native accounting also needs conditional grant publication', async () => {
+    const memory = new MemoryBackend();
+    const native = Object.assign(new ConditionalBudgetStore(memory), {
+      get: memory.get.bind(memory),
+      put: memory.put.bind(memory),
+      putIfAbsent: memory.putIfAbsent.bind(memory),
+      list: memory.list.bind(memory),
+      openScan: memory.openScan.bind(memory),
+      delete: memory.delete.bind(memory),
+    });
+    expect(
+      await DelegationLedger.open(native).catch((error: unknown) => error)
+    ).toBeInstanceOf(TypeError);
+
+    const adapter = Object.assign(native, {
+      conditionalWrites: memory.conditionalWrites,
+      getVersioned: memory.getVersioned.bind(memory),
+      putIf: memory.putIf.bind(memory),
+    });
+    const backend = scoped(adapter, 'r/');
+    const ledger = await DelegationLedger.open(backend);
+    const grant = signDelegation(
+      {
+        agent: Identity.create().did,
+        paths: ['**'],
+        maxChanges: 1,
+        maxSpend: 1,
+      },
+      Identity.create()
+    );
+    expect((await ledger.grant(grant)).ok).toBe(true);
+    expect(
+      await DelegationLedger.activeGrantReader(backend)(grant.agent)
+    ).toEqual(grant);
+  });
+
   test('coordinates grants, budgets, and revocations across replicas without overspend', async () => {
     const owner = Identity.create();
     const agent = Identity.create();

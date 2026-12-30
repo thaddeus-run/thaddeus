@@ -10,6 +10,7 @@ import {
   type BudgetSnapshot,
   BudgetStateError,
   type BudgetUsageSummary,
+  type ConditionalBackend,
   type ConsumeBudgetInput,
   createBudgetBackend,
   decodeRecord,
@@ -298,7 +299,7 @@ export interface DelegationBudgetReport {
  * and rolling windows against the authoritative backend state record.
  */
 export class DelegationLedger {
-  readonly #backend: Backend;
+  readonly #backend: Backend & ConditionalBackend;
   readonly #budget: DelegationBudgetBackend;
   readonly #now: () => number;
   readonly #maxClockSkewMs: number;
@@ -314,6 +315,11 @@ export class DelegationLedger {
     budget: DelegationBudgetBackend,
     options: DelegationLedgerOptions
   ) {
+    // Native budget methods coordinate the counters. Publishing the selected
+    // grant still needs a version check so a delayed writer cannot replace it.
+    if (!hasConditionalWrites(backend)) {
+      throw new TypeError('delegation grants require conditional writes');
+    }
     this.#backend = backend;
     this.#budget = budget;
     this.#now = options.now ?? Date.now;
@@ -330,9 +336,6 @@ export class DelegationLedger {
     backend: Backend,
     options: DelegationLedgerOptions = {}
   ): Promise<DelegationLedger> {
-    if (backend.putIfAbsent === undefined && !hasConditionalWrites(backend)) {
-      throw new TypeError('delegation log requires atomic creation');
-    }
     const budget = createBudgetBackend(backend, {
       defaultClockSkewMs: options.maxClockSkewMs,
       defaultMaxRetries: options.maxRetries,
@@ -1232,15 +1235,11 @@ export class DelegationLedger {
         const entry = build(seq);
         const bytes = encodeRecord(entry);
         const key = logKey(seq);
-        let won = false;
-        if (this.#backend.putIfAbsent !== undefined) {
-          won = await this.#backend.putIfAbsent(key, bytes);
-        } else if (hasConditionalWrites(this.#backend)) {
-          const res = await this.#backend.putIf(key, bytes, { absent: true });
-          won = res.status === 'written';
-        } else {
-          throw new TypeError('delegation log requires atomic creation');
-        }
+        const won =
+          this.#backend.putIfAbsent !== undefined
+            ? await this.#backend.putIfAbsent(key, bytes)
+            : (await this.#backend.putIf(key, bytes, { absent: true }))
+                .status === 'written';
         if (won) {
           this.#applyLogEntry(entry);
           this.#nextLogSeq = seq + 1;
@@ -1269,11 +1268,6 @@ export class DelegationLedger {
     phase: 'prepare' | 'publish'
   ): Promise<void> {
     const key = `grant/${delegation.agent}`;
-    if (!hasConditionalWrites(this.#backend)) {
-      if (phase === 'publish')
-        await this.#backend.put(key, encodeRecord(delegation));
-      return;
-    }
     for (let i = 0; i < this.#maxRetries; i++) {
       const current = await this.#backend.getVersioned(key);
       const { grant, pending } = grantProjection(current?.bytes);

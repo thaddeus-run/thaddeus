@@ -242,7 +242,7 @@ export interface ReadBudgetInput {
   readonly limits: BudgetLimits;
   readonly now: number;
   readonly maxClockSkewMs?: number;
-  /** `0` returns snapshot only without reading event logs or audit keys. */
+  /** `0` skips event and audit output. Wider windows may still need archived events. */
   readonly eventsLimit?: number;
   /** When set, also checks for an existing idempotent receipt for this operation ID. */
   readonly operationId?: string;
@@ -1540,7 +1540,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
         // Unknown write outcome: read state back to see whether our operation
         // actually committed before the reply was lost.
         const recovered = await this.#recoverUnknownConsume(
-          input,
+          { ...input, now },
           maxClockSkewMs,
           attempt
         );
@@ -1720,12 +1720,11 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
           if (fence.status === 'conflict') continue;
           currentVersion = fence.version;
         }
-        const snapshot = buildSnapshot(
+        const snapshot = await this.#settlementSnapshot(
           state,
-          input.limits,
-          input.now,
-          maxClockSkewMs,
-          currentVersion
+          input,
+          currentVersion,
+          maxClockSkewMs
         );
         return released !== undefined
           ? {
@@ -1829,12 +1828,11 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
         return {
           status: 'released',
           event,
-          snapshot: buildSnapshot(
+          snapshot: await this.#settlementSnapshot(
             nextState,
-            input.limits,
-            input.now,
-            maxClockSkewMs,
-            write.version
+            input,
+            write.version,
+            maxClockSkewMs
           ),
           retries: attempt,
         };
@@ -1890,12 +1888,11 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
             return {
               status: 'released',
               event: landed,
-              snapshot: buildSnapshot(
+              snapshot: await this.#settlementSnapshot(
                 check.state,
-                input.limits,
-                input.now,
-                maxClockSkewMs,
-                check.version
+                input,
+                check.version,
+                maxClockSkewMs
               ),
               retries: attempt,
             };
@@ -1959,13 +1956,12 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
       }
       const { state, expected, version } = loaded;
       if (state.revoked) {
-        const snapshot = buildSnapshot(
+        const snapshot = await this.#settlementSnapshot(
           state,
-          input.limits,
-          input.now,
-          this.#defaultClockSkewMs,
+          input,
           version,
-          input.delegationId
+          this.#defaultClockSkewMs,
+          state.activeDelegationId ?? input.delegationId
         );
         return {
           status: 'already_revoked',
@@ -2040,11 +2036,9 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
         return {
           status: 'revoked',
           event,
-          snapshot: buildSnapshot(
+          snapshot: await this.#settlementSnapshot(
             nextState,
-            input.limits,
-            input.now,
-            this.#defaultClockSkewMs,
+            input,
             write.version
           ),
           retries: attempt,
@@ -2096,11 +2090,9 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
             return {
               status: 'revoked',
               event: revokeEvent,
-              snapshot: buildSnapshot(
+              snapshot: await this.#settlementSnapshot(
                 check.state,
-                input.limits,
-                input.now,
-                this.#defaultClockSkewMs,
+                input,
                 check.version
               ),
               retries: attempt,
@@ -2342,6 +2334,43 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
     }
   }
 
+  /** Report the committed version, even if another writer has since advanced
+   * it. A missing archive must not undo a refund or emergency revocation. */
+  async #settlementSnapshot(
+    state: StoredBudgetState,
+    input: Pick<ReadBudgetInput, 'limits' | 'now'>,
+    version: string | null,
+    maxClockSkewMs = this.#defaultClockSkewMs,
+    activeDelegationId = state.activeDelegationId
+  ): Promise<BudgetSnapshot> {
+    const window = await this.#resolveWindowEntries(
+      state,
+      input.now,
+      input.limits.rollingWindowMs
+    );
+    const snapshot = buildSnapshot(
+      state,
+      input.limits,
+      input.now,
+      maxClockSkewMs,
+      version,
+      activeDelegationId,
+      'entries' in window ? window.entries : state.windowEntries
+    );
+    if ('entries' in window) return snapshot;
+    // Retained usage is only a lower bound. Never promise spare capacity.
+    return {
+      ...snapshot,
+      eligible: false,
+      rejectionCode: window.error,
+      rejectionReason: window.reason,
+      remaining: {
+        ...snapshot.remaining,
+        windowChanges: input.limits.maxChangesPerHour === null ? null : 0,
+      },
+    };
+  }
+
   /** Replay the missing tail when a wider grant reaches past the retained entries. */
   async #resolveWindowEntries(
     state: StoredBudgetState,
@@ -2504,12 +2533,11 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
       };
     }
     if (existing === null || existing === 'unavailable') return null;
-    const snapshot = buildSnapshot(
+    const snapshot = await this.#settlementSnapshot(
       loaded.state,
-      input.limits,
-      input.now,
-      maxClockSkewMs,
-      loaded.version
+      input,
+      loaded.version,
+      maxClockSkewMs
     );
     if (
       !sameCharge(

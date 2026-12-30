@@ -109,6 +109,33 @@ async function pushAndLand(
 }
 
 describe('multi-writer enforcement and repo policy', () => {
+  test('a basic backend can land owner changes but refuses delegation', async () => {
+    const memory = new MemoryBackend();
+    const backend = {
+      get: memory.get.bind(memory),
+      put: memory.put.bind(memory),
+      list: memory.list.bind(memory),
+      openScan: memory.openScan.bind(memory),
+      delete: memory.delete.bind(memory),
+      consumeNonce: memory.consumeNonce.bind(memory),
+    };
+    const srv = createServer({ backend });
+    const owner = Identity.create();
+    await createRepo(srv, 'r', owner);
+    const change = await commitLocal(owner, 'owned');
+    expect((await pushAndLand(srv, 'r', change, owner)).landed).toBe(true);
+    const peer = createServer({ backend });
+    const pulled = await get(peer, '/repos/r/pull?view=main');
+    expect(
+      decodeBundle((await pulled.json()) as Bundle).ops.map((op) => op.id)
+    ).toEqual(change.heads);
+    const grant = await grantAgent(peer, 'r', Identity.create(), owner);
+    expect(grant.status).toBe(503);
+    expect(await grant.json()).toMatchObject({
+      code: 'budget_storage_unavailable',
+    });
+  });
+
   test('delegate scope, cold-cache revoke race, and post-revoke denial', async () => {
     const owner = Identity.create();
     const agent = Identity.create();
@@ -935,6 +962,7 @@ describe('multi-writer enforcement and repo policy', () => {
         signedReq('GET', budgetPath, viewer, undefined, clock())
       );
       expect(res.status).toBe(200);
+      expect(res.headers.get('cache-control')).toBe('no-store');
       const body = (await res.json()) as Record<string, unknown>;
       expect(body).toMatchObject({
         repo: 'r',

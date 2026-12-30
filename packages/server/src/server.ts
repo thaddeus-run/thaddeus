@@ -3972,15 +3972,6 @@ export function createServer(config: ServerConfig): Server {
       if (repo === undefined) {
         return json(404, { error: `no repo ${name}` });
       }
-      let ledger: DelegationLedger;
-      try {
-        ledger = await ledgerFor(name);
-      } catch (error) {
-        return ledgerErrorResponse(
-          error,
-          'delegation budget storage is unavailable'
-        );
-      }
       // Every head must be an op the server has already ingested; a reference to
       // unknown history means the closure is partial and land would be wrong.
       const known = new Set(repo.log.ops().map((o) => o.id));
@@ -4057,7 +4048,32 @@ export function createServer(config: ServerConfig): Server {
         reachableOps(repo.log.ops(), decoded.heads)
       );
       if (!snapshot.ok) return headError(400, snapshot);
-      const priorInto = [...current.heads];
+      // Only new delegate operations require budget storage. An owner may
+      // still advance a signed head on a backend without conditional writes.
+      const priorSet = new Set(
+        reachableOps(repo.log.ops(), current.heads).map((op) => op.id)
+      );
+      const incoming = reachableOps(repo.log.ops(), fromHeads).filter(
+        (op) => !priorSet.has(op.id)
+      );
+      const agents = [
+        ...new Set(
+          incoming
+            .map((op) => op.author)
+            .filter((author) => author !== meta.owner)
+        ),
+      ];
+      let ledger: DelegationLedger | undefined;
+      if (agents.length > 0) {
+        try {
+          ledger = await ledgerFor(name);
+        } catch (error) {
+          return ledgerErrorResponse(
+            error,
+            'delegation budget storage is unavailable'
+          );
+        }
+      }
       repo.log.view(target, current.heads);
       const effectsBackend = rawMetaBackend(name);
       let headSlot: HeadSlot | undefined;
@@ -4120,6 +4136,7 @@ export function createServer(config: ServerConfig): Server {
           tagged('policy_denied', gate)
         ),
         tagged('delegation_denied', async (p) => {
+          if (ledger === undefined) return { allow: true };
           const pre = await ledger.preflightLand({
             headId: decoded.id,
             ops: p.incomingOps,
@@ -4184,7 +4201,7 @@ export function createServer(config: ServerConfig): Server {
       gates.push(
         tagged('delegation_denied', async (p) => {
           if (reservation === undefined) return { allow: true };
-          if (!hasConditionalWrites(effectsBackend))
+          if (ledger === undefined || !hasConditionalWrites(effectsBackend))
             throw new LandEffectsError(
               'land reservations require conditional writes'
             );
@@ -4283,19 +4300,6 @@ export function createServer(config: ServerConfig): Server {
       );
       // Prepare secondary effects before committing authority, then durably
       // stage them. Recovery applies only outboxes whose head actually landed.
-      const priorSet = new Set(
-        reachableOps(repo.log.ops(), priorInto).map((op) => op.id)
-      );
-      const incoming = reachableOps(repo.log.ops(), fromHeads).filter(
-        (op) => !priorSet.has(op.id)
-      );
-      const agents = [
-        ...new Set(
-          incoming
-            .map((op) => op.author)
-            .filter((author) => author !== meta.owner)
-        ),
-      ];
       const attestationSummary = emptyAttestationSummary(receivedClaims);
       let prepared: PreparedAttestations = {
         contributions: [],
@@ -5215,7 +5219,9 @@ export function createServer(config: ServerConfig): Server {
           if (repoName === undefined || agentDid === undefined) {
             return malformedPath();
           }
-          return getGrantBudget(repoName, agentDid, req, url);
+          const response = await getGrantBudget(repoName, agentDid, req, url);
+          response.headers.set('cache-control', 'no-store');
+          return response;
         }
         const grantsMatch = path.match(/^\/repos\/(.+)\/grants$/);
         if (grantsMatch !== null && req.method === 'POST') {

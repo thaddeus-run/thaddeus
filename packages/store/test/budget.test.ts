@@ -124,6 +124,67 @@ const limits = (overrides: Partial<BudgetLimits> = {}): BudgetLimits => ({
 });
 
 describe('ConditionalBudgetStore (THA-116)', () => {
+  test('refund and revocation snapshots count pruned usage in a wider window', async () => {
+    for (const failMode of ['none', 'lost-reply'] as const) {
+      const backend = new FakeConditionalBackend();
+      const store = new ConditionalBudgetStore(backend);
+      const key = { delegationKey: 'agent', delegationId: 'grant' };
+      for (const now of [10_000, 12_000, 3_615_000]) {
+        expect(
+          (
+            await store.consumeBudget({
+              ...key,
+              operationId: String(now),
+              now,
+              changes: 1,
+              spend: 1,
+              spendUnit: BUDGET_SPEND_UNIT,
+              limits: limits({ rollingWindowMs: 1000 }),
+            })
+          ).status
+        ).toBe('consumed');
+      }
+      const wider = {
+        ...key,
+        now: 3_615_000,
+        limits: limits({ rollingWindowMs: 7_200_000, maxChangesPerHour: 2 }),
+      };
+      const refund = {
+        ...wider,
+        operationId: String(wider.now),
+        consumeSeq: 3,
+      };
+      const revoke = { ...wider, actor: 'owner' };
+      const exhausted = {
+        used: { windowChanges: 2 },
+        remaining: { windowChanges: 0 },
+        eligible: false,
+      };
+      backend.failOnce = true;
+      backend.failMode = failMode;
+      expect(await store.releaseBudget(refund)).toMatchObject({
+        status: 'released',
+        snapshot: exhausted,
+      });
+      expect(await store.releaseBudget(refund)).toMatchObject({
+        status: 'already_released',
+        snapshot: exhausted,
+      });
+      expect(
+        await store.releaseBudget({ ...refund, operationId: 'missing' })
+      ).toMatchObject({ status: 'not_found', snapshot: exhausted });
+      backend.failMode = failMode;
+      expect(await store.revokeBudget(revoke)).toMatchObject({
+        status: 'revoked',
+        snapshot: exhausted,
+      });
+      expect(await store.revokeBudget(revoke)).toMatchObject({
+        status: 'already_revoked',
+        snapshot: exhausted,
+      });
+    }
+  });
+
   test('concurrent replicas cannot overspend; retries are idempotent and payload conflicts fail closed', async () => {
     const backend = new FakeConditionalBackend();
     const replicaA = createBudgetBackend(scoped(backend, 'repo/r/'));
@@ -542,8 +603,11 @@ describe('ConditionalBudgetStore (THA-116)', () => {
       await reopened.consumeBudget({ ...retry, operationId: 'over' })
     ).toMatchObject({ status: 'rejected', code: 'rate_window_exceeded' });
     expect(
-      (await reopened.releaseBudget({ ...widened, consumeSeq: 1 })).status
-    ).toBe('released');
+      await reopened.releaseBudget({ ...widened, consumeSeq: 1 })
+    ).toMatchObject({
+      status: 'released',
+      snapshot: { used: { windowChanges: MAX_BUDGET_RECENT_OPS } },
+    });
     expect((await reopened.consumeBudget(retry)).status).toBe('consumed');
     await archiver.releaseBudget({ ...widened, consumeSeq: 1 });
     expect((await archiver.consumeBudget(retry)).status).toBe('duplicate');
@@ -565,14 +629,26 @@ describe('ConditionalBudgetStore (THA-116)', () => {
     expect((await reopened.readBudgetAuthority('agent-many')).revoked).toBe(
       false
     );
+    const damaged = {
+      ...widened,
+      limits: { ...widened.limits, rollingWindowMs: 8_000_000 },
+    };
     expect(
-      await reopened
-        .readBudget({
-          ...widened,
-          limits: { ...widened.limits, rollingWindowMs: 8_000_000 },
-        })
-        .catch((error: unknown) => error)
+      await reopened.readBudget(damaged).catch((error: unknown) => error)
     ).toMatchObject({ code: 'corrupt_state' });
+    expect(
+      await reopened.revokeBudget({ ...damaged, actor: 'owner' })
+    ).toMatchObject({
+      status: 'revoked',
+      snapshot: {
+        revoked: true,
+        eligible: false,
+        rejectionCode: 'corrupt_state',
+      },
+    });
+    expect((await archiver.readBudgetAuthority('agent-many')).revoked).toBe(
+      true
+    );
 
     // S6 + S10: rewinding a seq=0 legacy seed trips stale_counter; NaN eventsLimit throws.
     const legacyBackend = new FakeConditionalBackend();
