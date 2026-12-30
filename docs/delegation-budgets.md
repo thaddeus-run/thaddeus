@@ -99,9 +99,10 @@ After expiry, recovery conditionally writes a fence into the empty slot before
 refunding. This changes the slot version so that a delayed write cannot land
 after the refund. If a signed head wins the race, recovery checks that head
 instead. A new authorized land can replace the fence. If storage is unavailable,
-the journal stays in place for the next recovery. Before caching a cold open,
-the server checks for new signed heads even if a peer already cleared the
-journal.
+the journal stays in place for the next recovery. On a cold open, the server
+checks for new signed heads even if a peer already cleared the journal. It then
+loads the objects and operations those heads reference. If recovery finds a peer
+commit ahead of a cached repository, the server reopens that repository.
 
 The budget keeps a trailing window and the point through which it pruned older
 entries. A longer replacement grant that reaches past that point rebuilds its

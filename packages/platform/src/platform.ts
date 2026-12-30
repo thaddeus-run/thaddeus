@@ -244,12 +244,19 @@ export class Platform {
     return repo;
   }
 
-  // Re-open a durable scope: Store.open then OpLog.load (order matters), rebuilt.
-  async openDurable(name: string, backend: Backend): Promise<Repo> {
+  // Capture signed heads before loading the content they reference. A peer can
+  // upload and publish while recovery runs, so opening the store first could
+  // pair a new head with an older object or operation snapshot.
+  async openDurable(
+    name: string,
+    backend: Backend,
+    recoverHeads?: (heads: HeadStore) => Promise<void>
+  ): Promise<Repo> {
     const scopedBackend = scoped(backend, `repo/${name}/`);
+    const headRecords = await HeadStore.load(name, scopedBackend);
+    await recoverHeads?.(headRecords);
     const store = await MemoryStore.open(scopedBackend);
     const log = await OpLogClass.load(store, scopedBackend);
-    const headRecords = await HeadStore.load(name, scopedBackend);
     // Repair raw projections that track an older signed version, including a
     // failed post-commit repoint. A projection with other heads is unpublished
     // local work and must remain untouched.

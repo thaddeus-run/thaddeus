@@ -1013,7 +1013,7 @@ export function createServer(config: ServerConfig): Server {
   // successor the peer is about to persist. The signed chain decides forks.
   async function settleReservation(
     name: string,
-    repo: Repo,
+    heads: HeadStore,
     key: string,
     effects: LandEffects,
     reservation: LandReservation,
@@ -1053,8 +1053,7 @@ export function createServer(config: ServerConfig): Server {
     };
     if (
       phase === 'publishing' &&
-      repo.headRecords.history(effects.view)[successor.version]?.id ===
-        effects.head
+      heads.history(effects.view)[successor.version]?.id === effects.head
     )
       return 'committed';
     // The grace period postpones takeover, never visibility of a durable winner.
@@ -1092,13 +1091,16 @@ export function createServer(config: ServerConfig): Server {
         }
         // A different fence version also proves the old write cannot land.
       }
-      // A peer may have committed between opening the repo and reading the
-      // outbox. Refresh from the verified tip, even if it is past this land.
+      // A warm cache predating a peer commit may lack its objects and ops.
+      // Reopen the whole snapshot instead of importing just the signed tip.
       const chain = durable.history(effects.view);
       const tip = chain.at(-1);
       if (tip !== undefined && tip.version >= successor.version) {
-        await repo.headRecords.import(chain, successor.owner);
-        repo.log.view(effects.view, tip.heads);
+        if (
+          repoCache.get(name)?.headRecords === heads &&
+          tip.version > (heads.current(effects.view)?.version ?? -1)
+        )
+          evictRepo(name);
         if (chain[successor.version]?.id === effects.head) return 'committed';
       }
     } else if (phase !== 'preparing' && phase !== 'cancelled') {
@@ -1118,7 +1120,7 @@ export function createServer(config: ServerConfig): Server {
   // entries replay idempotently through the atomic budget contract.
   async function recoverLandEffects(
     name: string,
-    repo: Repo,
+    heads: HeadStore,
     failed?: { key: string; outcome: 'unwritten' | 'unknown' }
   ): Promise<void> {
     const backend = rawMetaBackend(name);
@@ -1155,7 +1157,7 @@ export function createServer(config: ServerConfig): Server {
           throw new Error('missing conditional land outbox');
         const outcome = await settleReservation(
           name,
-          repo,
+          heads,
           key,
           effects,
           effects.reservation,
@@ -1165,7 +1167,7 @@ export function createServer(config: ServerConfig): Server {
         if (outcome === 'pending') continue;
         committed = outcome === 'committed';
       } else {
-        committed = repo.headRecords
+        committed = heads
           .history(effects.view)
           .some((record) => record.id === effects.head);
       }
@@ -1236,26 +1238,28 @@ export function createServer(config: ServerConfig): Server {
       const loaded = repoCache.get(name);
       if (loaded !== undefined) return loaded;
       const openStarted = performance.now();
-      const repo = await platform.openDurable(name, config.backend);
-      if (
-        repo.headRecords.owner !== undefined &&
-        repo.headRecords.owner !== meta.owner
-      ) {
-        throw new Error(
-          `signed-head owner disagrees with repo metadata: ${name}`
-        );
-      }
-      try {
-        await recoverLandEffects(name, repo);
-        // A peer may have published and deleted its outbox since the initial
-        // head load. Check the next slot even when the journal scan was empty.
-        for (const view of repo.headRecords.views()) {
-          await repo.headRecords.refresh(view);
-          const current = repo.headRecords.current(view);
-          if (current !== undefined) repo.log.view(view, current.heads);
+      const repo = await platform.openDurable(
+        name,
+        config.backend,
+        async (heads) => {
+          if (heads.owner !== undefined && heads.owner !== meta.owner) {
+            throw new Error(
+              `signed-head owner disagrees with repo metadata: ${name}`
+            );
+          }
+          try {
+            await recoverLandEffects(name, heads);
+            // A peer may have published and deleted its outbox since the initial
+            // head load. Check the next slot even when the journal scan was empty.
+            for (const view of heads.views()) await heads.refresh(view);
+          } catch (error) {
+            throw new LandEffectsError(error);
+          }
         }
-      } catch (error) {
-        throw new LandEffectsError(error);
+      );
+      for (const view of repo.headRecords.views()) {
+        const current = repo.headRecords.current(view);
+        if (current !== undefined) repo.log.view(view, current.heads);
       }
       repoCache.set(name, repo);
       // Opening may have finished a recall that carries pending reveals.
@@ -3953,6 +3957,19 @@ export function createServer(config: ServerConfig): Server {
           code: 'owner_signature_required',
         });
       }
+      // Recovery can invalidate an older snapshot. A cold open performs its
+      // own recovery before loading the operations and objects.
+      const cached = repoCache.get(name);
+      if (cached !== undefined) {
+        try {
+          await recoverLandEffects(name, cached.headRecords);
+        } catch (error) {
+          return ledgerErrorResponse(
+            error,
+            'pending land bookkeeping could not be recovered'
+          );
+        }
+      }
       const repo = await getRepo(name);
       if (repo === undefined) {
         return json(404, { error: `no repo ${name}` });
@@ -3964,14 +3981,6 @@ export function createServer(config: ServerConfig): Server {
         return ledgerErrorResponse(
           error,
           'delegation budget storage is unavailable'
-        );
-      }
-      try {
-        await recoverLandEffects(name, repo);
-      } catch (error) {
-        return ledgerErrorResponse(
-          error,
-          'pending land bookkeeping could not be recovered'
         );
       }
       // Every head must be an op the server has already ingested; a reference to
@@ -4376,7 +4385,7 @@ export function createServer(config: ServerConfig): Server {
             error instanceof LandEffectsError ||
             (error instanceof BackendError && error.code === 'unavailable');
           try {
-            await recoverLandEffects(name, repo, {
+            await recoverLandEffects(name, repo.headRecords, {
               key: effectsKey,
               outcome: unwritten ? 'unwritten' : 'unknown',
             });
@@ -4396,7 +4405,7 @@ export function createServer(config: ServerConfig): Server {
         }
         if (!result.landed) {
           try {
-            await recoverLandEffects(name, repo, {
+            await recoverLandEffects(name, repo.headRecords, {
               key: effectsKey,
               outcome: 'unwritten',
             });
@@ -4411,7 +4420,7 @@ export function createServer(config: ServerConfig): Server {
             });
           }
         } else {
-          await recoverLandEffects(name, repo).catch(() => {});
+          await recoverLandEffects(name, repo.headRecords).catch(() => {});
           attestationSummary.issued = prepared.contributions.length;
           recordAttestationSummary(attestationSummary);
         }

@@ -4,12 +4,13 @@ import { copyBackend, MemoryBackend } from '@thaddeus.run/persist';
 import {
   BackendError,
   type ExpectedValue,
+  MemoryStore,
   type PutIfResult,
   scoped,
 } from '@thaddeus.run/store';
 import { beforeAll, describe, expect, test } from 'bun:test';
 
-import { encodeDelegation } from '../src/dto';
+import { type Bundle, decodeBundle, encodeDelegation } from '../src/dto';
 import type { RepoPolicyRecord } from '../src/index';
 import { normalizeRepoPolicy } from '../src/repo-policy';
 import { createServer, type Server } from '../src/server';
@@ -305,22 +306,52 @@ describe('multi-writer enforcement and repo policy', () => {
     ).toMatchObject({ landed: true });
   });
 
+  test('THA-116: a peer upload and land during cold open is pullable immediately', async () => {
+    const backend = new MemoryBackend();
+    const writer = createServer({ backend });
+    const owner = Identity.create();
+    const agent = Identity.create();
+    await createRepo(writer, 'r', owner);
+    await grantAgent(writer, 'r', agent, owner);
+    const change = await commitLocal(agent, 'a', { content: 'peer upload' });
+    // Separate backend handles keep the two servers' local quota locks independent.
+    let published = false;
+    const reader = createServer({
+      backend: {
+        ...scoped(backend, ''),
+        consumeNonce: backend.consumeNonce.bind(backend),
+        async list(prefix) {
+          if (!published && prefix.endsWith('/land-effects/')) {
+            published = true;
+            expect(
+              (await pushAndLand(writer, 'r', change, agent, owner)).landed
+            ).toBe(true);
+          }
+          return backend.list(prefix);
+        },
+      },
+    });
+    expect(await json(get(reader, '/repos/r/views/main'))).toMatchObject({
+      head: { version: 1 },
+    });
+    const pull = await get(reader, '/repos/r/pull?view=main');
+    expect(pull.status).toBe(200);
+    const { ops, objects, caps } = decodeBundle((await pull.json()) as Bundle);
+    expect(ops.map((op) => op.id)).toEqual(change.heads);
+    const store = new MemoryStore();
+    await store.ingest(objects[0], caps);
+    expect(await store.get(ops[0].payload!, agent)).toEqual(enc('peer upload'));
+  });
+
   test('THA-116: an interrupted head write restores allowance before a different successor', async () => {
     class CatchingUp extends MemoryBackend {
-      cleaned = false;
       finishHead?: () => Promise<boolean>;
       override async list(prefix: string) {
-        if (prefix.endsWith('/land-effects/')) {
-          await this.finishHead?.();
-          if (this.cleaned)
-            for (const key of await super.list(prefix)) await this.delete(key);
-        }
+        if (prefix.endsWith('/land-effects/')) await this.finishHead?.();
         return super.list(prefix);
       }
     }
     const catchingUp = new CatchingUp();
-    const cleaned = new CatchingUp();
-    cleaned.cleaned = true;
     const beforeHead = new MemoryBackend();
     const beforePublication = new MemoryBackend();
     class Interrupted extends MemoryBackend {
@@ -344,8 +375,6 @@ describe('multi-writer enforcement and repo policy', () => {
           this.fail = false;
           await copyBackend(this, beforeHead);
           await copyBackend(this, catchingUp);
-          await copyBackend(this, cleaned);
-          cleaned.finishHead = () => cleaned.putIfAbsent(key, bytes);
           catchingUp.finishHead = () => catchingUp.putIfAbsent(key, bytes);
           throw new BackendError('unavailable', 'head write failed');
         }
@@ -369,7 +398,6 @@ describe('multi-writer enforcement and repo policy', () => {
       [beforePublication, 0],
       [beforeHead, 1],
       [catchingUp, 1],
-      [cleaned, 1],
     ] as const) {
       const recovered = createServer({
         backend: snapshot,
