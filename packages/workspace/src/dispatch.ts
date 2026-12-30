@@ -37,6 +37,7 @@ import {
   type SessionInput,
   type SessionResult,
   type ShareInput,
+  type SnapshotInput,
   STORING_OPS,
   type SyncInput,
   type UpdateBaseInput,
@@ -344,6 +345,8 @@ export async function callWorkspace(
       );
     case 'land':
       return workspaces.land(authorization, id, input as LandInput, options);
+    case 'snapshot':
+      return workspaces.snapshot(authorization, id, input as SnapshotInput);
   }
 }
 

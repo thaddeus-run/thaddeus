@@ -172,6 +172,8 @@ export type {
   SessionResult,
   ShareInput,
   Snapshot,
+  SnapshotInput,
+  SnapshotLookupResult,
   SyncEntry,
   SyncInput,
   SyncResult,
@@ -244,3 +246,15 @@ export type {
   RetentionPolicy,
   WorkspaceGate,
 } from './retention';
+export { virtualStore } from './vfs';
+export type {
+  VfsBase,
+  VfsGuard,
+  VfsOpen,
+  VfsPage,
+  VfsRepository,
+  VfsSnapshot,
+  VfsStore,
+  VfsView,
+  Workcopy,
+} from './vfs';

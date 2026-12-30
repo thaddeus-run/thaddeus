@@ -89,6 +89,7 @@ const found = await client.query(ws.id, { text: 'timeout' });
 | `conflicts`    | `read`            | Inspects three file versions and recorded decisions    |
 | `checkpoint`   | `edit`            | Names what the workspace holds now                     |
 | `checkpoints`  | `read`            | The checkpoints in order, with their proposals         |
+| `snapshot`     | `read`            | Verified lookup, read, list and grep at one checkpoint |
 | `propose`      | `edit`            | Offers a checkpoint for landing on its base's view     |
 | `queue`        | `read`            | Current gates and outcomes for proposed checkpoints    |
 | `record-check` | `execute`         | Report a required check on the standalone service      |
@@ -192,6 +193,97 @@ service cannot match your position. A damaged journal returns HTTP 500
 `invalid_record`. Keep local edits and reconcile the histories before writing
 again. Autosave checks its stored position on a clean reopen and keeps pending
 requests bound to the position they started from.
+
+## Virtual filesystem and selective materialization
+
+For editors, agents and execution workers that want a pinned copy-on-write
+handle without copying the repository per workspace, open a virtual store from
+the same `WorkspaceClientOptions`:
+
+```ts
+import { virtualStore } from '@thaddeus.run/workspace';
+import { createFolderAdapter } from '@thaddeus.run/workspace/folder';
+
+const store = virtualStore(options);
+const repo = await store.open('acme/web');
+const view = await repo.checkout(
+  { view: 'main' },
+  { copyOnWrite: true, retry: 'open-1' }
+);
+const {
+  files: [file],
+} = await view.read({ path: 'src/api.ts' });
+const saved = await view.patch(
+  [
+    {
+      path: file.path,
+      expect: file.contentId ?? undefined,
+      edits: [{ find: 'return 1', replace: 'return 2' }],
+    },
+  ],
+  { retry: 'edit-1', expect: view.at }
+);
+const next = await repo.workcopy(view.workspace);
+if (next.at.entry !== saved.entry) throw new Error('review intervening saves');
+const { snapshot } = await next.snapshot('candidate', {
+  retry: 'checkpoint-1',
+  expect: next.at,
+});
+
+const adapter = createFolderAdapter({ client });
+const folder = await adapter.materialize(snapshot, ['src/api.ts']);
+try {
+  // Run a tool against folder.root bound to folder.binding.
+} finally {
+  await folder.dispose();
+}
+```
+
+`store.open` matches `<tenant>/<repo>` against the credential and verifies
+`read` file authority (symbol-only credentials are refused). `Workcopy` pins one
+observed `{ seq, entry }`, base, membership version and access view: live
+`read`, `list` and `grep` discard results with `stale_result` if any of them
+change, and `write`, `patch` and `snapshot` forward the caller's saved
+`{ retry, expect }` guard unchanged for atomic CAS and idempotent replay after a
+lost reply. `write(path, new Uint8Array(0), guard)` creates an empty file and
+`write(path, null, guard)` writes a tombstone hiding any base file.
+
+`repo.snapshot(id, checkpoint)` and `view.snapshot(name, guard)` return an
+immutable `VfsSnapshot` backed by the signed `snapshot` route. Before returning
+metadata or bytes, the service verifies the checkpoint record, signed base head
+chain, journal replay, change list and full-tree revision, and rechecks current
+access and membership before opening bytes and before returning a page. Later
+edits, base updates or workspace discard do not invalidate an existing
+checkpoint snapshot; losing access or revoking the credential refuses the next
+page.
+
+`@thaddeus.run/workspace/folder` is a separate worker-only entry so the default
+`@thaddeus.run/workspace` SDK loads without host filesystem APIs.
+`FolderAdapter` validates every requested path up front (rejecting empty lists,
+duplicates, unsafe segments, case/Unicode folding collisions and
+file-versus-directory conflicts), streams one bounded reply at a time into a
+private `0o700` staging directory without following symlinks, checks each file's
+byte count and BLAKE3 content ID, rechecks `execute` authority when configured,
+and renames the staging directory into place only on complete success. Any
+failure removes the staging directory and exposes nothing. Each run receives its
+own isolated directory and `ExecutionBinding` (`tenant`, `repo`, `workspace`,
+`checkpointId`, `checkpointName`, `revision`, `files`); tool output stays local
+until an explicit, guarded save.
+
+Explicitly unsupported filesystem behavior (`UNSUPPORTED_FILESYSTEM_BEHAVIOR`):
+
+- `automatic-writeback`: local edits inside a materialized directory are never
+  pushed back automatically.
+- `device-files`: block/character devices, FIFOs and sockets are unsupported.
+- `symlinks` and `hardlinks`: symlinks are never created or followed, and runs
+  never share writable files via hardlinks.
+- `permission-tracking`: POSIX mode bits, ownership, ACLs and xattrs are not
+  tracked.
+- `file-locks`: `flock`/`fcntl` locks are host-local and not coordinated across
+  workers.
+- `file-watching`: OS file watch events do not observe remote workspace writes.
+- `credential-mounting`: credentials are never written into the materialized
+  directory.
 
 ## Read selected files at one revision
 

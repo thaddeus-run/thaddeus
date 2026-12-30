@@ -45,8 +45,8 @@ import { WORKSPACE_ID } from './records';
 //   /<tenant>/revoke                         end one
 //   /<tenant>/<repo>/workspaces/<call>       session, create, list
 //   /<tenant>/<repo>/workspaces/<id>/<call>  get, files, changes, read,
-//                                            write, patch, query, members,
-//                                            share
+//                                            write, patch, query, snapshot,
+//                                            members, share
 //   /<tenant>/<repo>/workspaces/<id>/queries/<kind>  repository query page
 //
 // A workspace call carries the credential token and a proof in two headers.
