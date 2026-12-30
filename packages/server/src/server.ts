@@ -14,6 +14,7 @@ import {
   encodeHeadRecord,
   type HeadRecord,
   type HeadRecordWire,
+  HeadSlot,
   HeadStore,
   type HeadVerification,
   HeadVerificationError,
@@ -352,13 +353,10 @@ class LandEffectsError extends Error {
 
 interface LandReservation {
   readonly id: string;
-  readonly phase:
-    | 'preparing'
-    | 'funded'
-    | 'publishing'
-    | 'recovering'
-    | 'cancelled';
+  readonly phase: 'preparing' | 'publishing' | 'recovering' | 'cancelled';
   readonly startedAt: number;
+  readonly slotVersion: string | null;
+  readonly deadlineMs: number | null;
   readonly agents: readonly string[];
   readonly successor: HeadRecord;
 }
@@ -1030,23 +1028,29 @@ export function createServer(config: ServerConfig): Server {
       successor.id !== effects.head ||
       successor.view !== effects.view ||
       successor.repo !== name ||
+      (reservation.slotVersion !== null &&
+        typeof reservation.slotVersion !== 'string') ||
+      (reservation.deadlineMs !== null &&
+        !Number.isSafeInteger(reservation.deadlineMs)) ||
       !Array.isArray(agents) ||
       agents.some((agent) => typeof agent !== 'string') ||
       key !== `meta/land-effects/${effects.head}-${id}`
     ) {
       throw new BudgetStateError('corrupt_state', 'invalid land reservation');
     }
-    const transition = async (next: LandReservation['phase']) =>
-      (
-        await backend.putIf(
-          key,
-          encodeRecord({
-            ...effects,
-            reservation: { ...reservation, phase: next },
-          }),
-          { version }
-        )
-      ).status === 'written';
+    const transition = async (next: LandReservation['phase']) => {
+      const written = await backend.putIf(
+        key,
+        encodeRecord({
+          ...effects,
+          reservation: { ...reservation, phase: next },
+        }),
+        { version }
+      );
+      if (written.status === 'conflict') return false;
+      version = written.version;
+      return true;
+    };
     if (
       phase === 'publishing' &&
       repo.headRecords.history(effects.view)[successor.version]?.id ===
@@ -1057,10 +1061,9 @@ export function createServer(config: ServerConfig): Server {
     const active =
       failure === undefined &&
       Date.parse(now()) - reservation.startedAt < 60_000;
-    if (active && (phase === 'preparing' || phase === 'funded'))
-      return 'pending';
+    if (active && phase === 'preparing') return 'pending';
     if (phase === 'publishing' || phase === 'recovering') {
-      const durable = await HeadStore.load(name, backend);
+      let durable = await HeadStore.load(name, backend);
       const winner = durable.history(effects.view)[successor.version];
       if (winner === undefined && active && phase === 'publishing')
         return 'pending';
@@ -1072,9 +1075,22 @@ export function createServer(config: ServerConfig): Server {
       ) {
         if (phase === 'publishing' && !(await transition('recovering')))
           return 'pending';
-        // All gates passed before the writer set publishing. Finish that exact
-        // signed successor or let the next pass observe a competing winner.
-        await durable.advance(successor);
+        const slot = await HeadSlot.open(backend, successor);
+        const expired =
+          reservation.deadlineMs !== null &&
+          Date.parse(now()) >= reservation.deadlineMs;
+        if (slot === undefined) {
+          durable = await HeadStore.load(name, backend);
+        } else if (slot.version === reservation.slotVersion) {
+          if (!expired) {
+            await durable.advance(successor, slot);
+          } else if (!(await slot.fence())) {
+            // A late head won or a peer fenced the same empty slot. Read the
+            // verified winner before choosing whether to keep the charge.
+            durable = await HeadStore.load(name, backend);
+          }
+        }
+        // A different fence version also proves the old write cannot land.
       }
       // A peer may have committed between opening the repo and reading the
       // outbox. Refresh from the verified tip, even if it is past this land.
@@ -1085,11 +1101,7 @@ export function createServer(config: ServerConfig): Server {
         repo.log.view(effects.view, tip.heads);
         if (chain[successor.version]?.id === effects.head) return 'committed';
       }
-    } else if (
-      phase !== 'preparing' &&
-      phase !== 'funded' &&
-      phase !== 'cancelled'
-    ) {
+    } else if (phase !== 'preparing' && phase !== 'cancelled') {
       throw new BudgetStateError(
         'corrupt_state',
         'invalid land reservation phase'
@@ -1233,16 +1245,15 @@ export function createServer(config: ServerConfig): Server {
           `signed-head owner disagrees with repo metadata: ${name}`
         );
       }
-      // Signed history is authoritative for shared views. Raw view/* values may
-      // still hold local or legacy projections, but they are never trust input.
-      for (const view of repo.headRecords.views()) {
-        const current = repo.headRecords.current(view);
-        if (current !== undefined) {
-          repo.log.view(view, current.heads);
-        }
-      }
       try {
         await recoverLandEffects(name, repo);
+        // A peer may have published and deleted its outbox since the initial
+        // head load. Check the next slot even when the journal scan was empty.
+        for (const view of repo.headRecords.views()) {
+          await repo.headRecords.refresh(view);
+          const current = repo.headRecords.current(view);
+          if (current !== undefined) repo.log.view(view, current.heads);
+        }
       } catch (error) {
         throw new LandEffectsError(error);
       }
@@ -4041,6 +4052,24 @@ export function createServer(config: ServerConfig): Server {
       if (!snapshot.ok) return headError(400, snapshot);
       const priorInto = [...current.heads];
       repo.log.view(target, current.heads);
+      const effectsBackend = rawMetaBackend(name);
+      let headSlot: HeadSlot | undefined;
+      if (hasConditionalWrites(effectsBackend)) {
+        try {
+          headSlot = await HeadSlot.open(effectsBackend, decoded);
+        } catch (error) {
+          return ledgerErrorResponse(error);
+        }
+        if (headSlot === undefined) {
+          repoCache.delete(name);
+          platform.forget(name);
+          return headError(409, {
+            ok: false,
+            code: 'fork',
+            message: 'signed successor already committed',
+          });
+        }
+      }
       // Ephemeral in-memory source view: reuse a constant name so the view
       // count stays bounded. Safe because withRepoLock serializes land calls
       // per repo — each land overwrites the view before reading it. It lives
@@ -4189,9 +4218,8 @@ export function createServer(config: ServerConfig): Server {
             }
             return { allow: false, reason: consumed.reason };
           }
-          // A timed batch stays refundable until the funded journal write
-          // returns and every grant still permits dispatch. Only publishing
-          // authorizes a peer to complete a possibly in-flight head write.
+          // Recovery needs the earliest deadline for the entire batch,
+          // including when the writer crashes during the journal write.
           const checkExpiry = () => {
             const at = Date.parse(now());
             const expired = consumed.snapshots.find(
@@ -4205,9 +4233,14 @@ export function createServer(config: ServerConfig): Server {
               reason: `delegation for agent ${expired.delegationKey} expired at ${expired.expiry.notAfter}`,
             };
           };
-          const timed = consumed.snapshots.some(
-            ({ limits }) => limits.notAfterMs !== null
-          );
+          let deadlineMs: number | null = null;
+          for (const { limits } of consumed.snapshots) {
+            if (
+              limits.notAfterMs !== null &&
+              (deadlineMs === null || limits.notAfterMs < deadlineMs)
+            )
+              deadlineMs = limits.notAfterMs;
+          }
           let version = held.version;
           const transition = async (phase: LandReservation['phase']) => {
             const written = await writeLandEffects(
@@ -4215,7 +4248,7 @@ export function createServer(config: ServerConfig): Server {
                 effectsKey,
                 encodeRecord({
                   ...effects,
-                  reservation: { ...reservation, phase },
+                  reservation: { ...reservation, phase, deadlineMs },
                 }),
                 { version }
               )
@@ -4224,13 +4257,8 @@ export function createServer(config: ServerConfig): Server {
               throw new LandEffectsError('publication was taken over');
             version = written.version;
           };
-          if (timed) {
-            const expired = checkExpiry();
-            if (expired !== undefined) return expired;
-            await transition('funded');
-            const delayed = checkExpiry();
-            if (delayed !== undefined) return delayed;
-          }
+          const beforePublish = checkExpiry();
+          if (beforePublish !== undefined) return beforePublish;
           await transition('publishing');
           // No head write has been issued by this caller. If the journal
           // reply was slow, cancel by CAS before returning the refusal.
@@ -4306,6 +4334,8 @@ export function createServer(config: ServerConfig): Server {
           : {
               id: crypto.randomUUID(),
               phase: 'preparing',
+              slotVersion: headSlot?.version ?? null,
+              deadlineMs: null,
               startedAt: Date.parse(now()),
               agents,
               successor: decoded,
@@ -4319,7 +4349,6 @@ export function createServer(config: ServerConfig): Server {
         contributions: prepared.contributions,
         attestationReservations: prepared.reservations,
       };
-      const effectsBackend = rawMetaBackend(name);
       const effectsKey = `meta/land-effects/${decoded.id}${reservation === undefined ? '' : '-' + reservation.id}`;
       return withRepoRevision(name, async () => {
         try {
@@ -4338,6 +4367,7 @@ export function createServer(config: ServerConfig): Server {
             author: PublicIdentity.fromDid(signer),
             policy: all(...gates),
             headRecord: decoded,
+            headSlot,
           });
         } catch (error) {
           // A lost reply can mean the head is already durable. Leave the

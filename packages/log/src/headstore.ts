@@ -1,4 +1,9 @@
-import { type Backend, decodeRecord, encodeRecord } from '@thaddeus.run/store';
+import {
+  type Backend,
+  type ConditionalBackend,
+  decodeRecord,
+  encodeRecord,
+} from '@thaddeus.run/store';
 
 import {
   type HeadRecord,
@@ -11,6 +16,93 @@ const KEY_PATTERN = /^head\/([^/]+)\/(\d{16})$/;
 
 function keyFor(view: string, version: number): string {
   return `head/${encodeURIComponent(view)}/${version.toString().padStart(16, '0')}`;
+}
+
+// A fence occupies an otherwise empty next slot. It names its signed parent,
+// never contributes a head, and cannot be mistaken for a signed record.
+const FENCE = /^thaddeus\.head-fence\.v1:([0-9a-f]{64}):[0-9a-f-]{36}$/;
+// Only HeadStore can publish through a slot, after verifying the successor.
+let publishSlot: (
+  slot: HeadSlot,
+  record: HeadRecord,
+  bytes: Uint8Array
+) => Promise<boolean>;
+
+function fenceParent(raw: unknown): string | undefined {
+  return typeof raw === 'string' ? FENCE.exec(raw)?.[1] : undefined;
+}
+
+/** Bind an attempted publication and its recovery to the same empty slot.
+ * Expiry can then fence a delayed create without overwriting a signed winner.
+ */
+export class HeadSlot {
+  readonly #backend: Backend & ConditionalBackend;
+  readonly #key: string;
+  readonly #previous: string;
+  readonly version: string | null;
+
+  private constructor(
+    backend: Backend & ConditionalBackend,
+    key: string,
+    previous: string,
+    version: string | null
+  ) {
+    this.#backend = backend;
+    this.#key = key;
+    this.#previous = previous;
+    this.version = version;
+  }
+
+  static async open(
+    backend: Backend & ConditionalBackend,
+    record: HeadRecord
+  ): Promise<HeadSlot | undefined> {
+    if (record.previous === null)
+      throw new TypeError('expected a signed successor');
+    const key = keyFor(record.view, record.version);
+    const current = await backend.getVersioned(key);
+    if (
+      current !== undefined &&
+      fenceParent(decodeRecord(current.bytes)) !== record.previous
+    )
+      return undefined;
+    return new HeadSlot(
+      backend,
+      key,
+      record.previous,
+      current?.version ?? null
+    );
+  }
+
+  async #replace(bytes: Uint8Array): Promise<boolean> {
+    const written = await this.#backend.putIf(
+      this.#key,
+      bytes,
+      this.version === null ? { absent: true } : { version: this.version }
+    );
+    return written.status === 'written';
+  }
+
+  fence(): Promise<boolean> {
+    return this.#replace(
+      encodeRecord(
+        `thaddeus.head-fence.v1:${this.#previous}:${crypto.randomUUID()}`
+      )
+    );
+  }
+
+  static {
+    publishSlot = (slot, record, bytes) => {
+      if (
+        keyFor(record.view, record.version) !== slot.#key ||
+        record.previous !== slot.#previous
+      )
+        throw new TypeError('head slot does not match successor');
+      return slot.version === null && slot.#backend.putIfAbsent !== undefined
+        ? slot.#backend.putIfAbsent(slot.#key, bytes)
+        : slot.#replace(bytes);
+    };
+  }
 }
 
 function fail(verification: Exclude<HeadVerification, { ok: true }>): never {
@@ -65,6 +157,7 @@ export class HeadStore {
       return store;
     }
     const grouped = new Map<string, Map<number, HeadRecord>>();
+    const fences: { view: string; version: number; previous: string }[] = [];
     for (const key of await backend.list('head/')) {
       const match = key.match(KEY_PATTERN);
       if (match === null) {
@@ -89,7 +182,13 @@ export class HeadStore {
       }
       let record: HeadRecord;
       try {
-        record = decodeRecord(bytes) as HeadRecord;
+        const raw = decodeRecord(bytes);
+        const previous = fenceParent(raw);
+        if (previous !== undefined) {
+          fences.push({ view, version, previous });
+          continue;
+        }
+        record = raw as HeadRecord;
       } catch {
         throw new Error(`corrupt signed-head record: ${key}`);
       }
@@ -130,6 +229,11 @@ export class HeadStore {
       store.#owner ??= chain[0]?.owner;
       store.#histories.set(view, chain.map(copyRecord));
     }
+    for (const { view, version, previous } of fences) {
+      const current = store.current(view);
+      if (current?.id !== previous || current.version + 1 !== version)
+        throw new Error('head fence does not follow signed history');
+    }
     return store;
   }
 
@@ -162,6 +266,26 @@ export class HeadStore {
     return record === undefined ? undefined : copyRecord(record);
   }
 
+  /** Catch commits made during a cold open without rereading the verified prefix. */
+  async refresh(view: string): Promise<void> {
+    const backend = this.#backend;
+    if (backend === undefined) return;
+    await this.#serialize(async () => {
+      const history = this.#histories.get(view);
+      if (history === undefined) return;
+      for (;;) {
+        const bytes = await backend.get(keyFor(view, history.length));
+        if (bytes === undefined) return;
+        const raw = decodeRecord(bytes);
+        if (fenceParent(raw) === history.at(-1)?.id) return;
+        const record = raw as HeadRecord;
+        if (record.view !== view || record.version !== history.length)
+          throw new Error('signed-head record does not match its key');
+        this.#validateAdvance(record)?.push(copyRecord(record));
+      }
+    });
+  }
+
   async bootstrap(record: HeadRecord): Promise<void> {
     return this.#serialize(() => this.#bootstrap(record));
   }
@@ -191,11 +315,19 @@ export class HeadStore {
     this.#histories.set(record.view, [copyRecord(record)]);
   }
 
-  async advance(record: HeadRecord): Promise<void> {
-    return this.#serialize(() => this.#advance(record));
+  async advance(record: HeadRecord, slot?: HeadSlot): Promise<void> {
+    return this.#serialize(() => this.#advance(record, slot));
   }
 
-  async #advance(record: HeadRecord): Promise<void> {
+  async #advance(record: HeadRecord, slot?: HeadSlot): Promise<void> {
+    const history = this.#validateAdvance(record);
+    if (history === undefined) return;
+    await this.#write(record, slot);
+    history.push(copyRecord(record));
+  }
+
+  // Both catch-up reads and new writes must extend the verified prefix.
+  #validateAdvance(record: HeadRecord): HeadRecord[] | undefined {
     const history = this.#histories.get(record.view);
     if (history === undefined) {
       fail({
@@ -245,8 +377,7 @@ export class HeadStore {
         message: 'head record is not the direct successor',
       });
     }
-    await this.#write(record);
-    history.push(copyRecord(record));
+    return history;
   }
 
   async import(
@@ -290,13 +421,15 @@ export class HeadStore {
     return result;
   }
 
-  async #write(record: HeadRecord): Promise<void> {
+  async #write(record: HeadRecord, slot?: HeadSlot): Promise<void> {
     if (this.#backend === undefined) {
       return;
     }
     const key = keyFor(record.view, record.version);
     const bytes = encodeRecord(record);
-    if (this.#backend.putIfAbsent !== undefined) {
+    if (slot !== undefined) {
+      if (await publishSlot(slot, record, bytes)) return;
+    } else if (this.#backend.putIfAbsent !== undefined) {
       if (await this.#backend.putIfAbsent(key, bytes)) {
         return;
       }
@@ -315,6 +448,12 @@ export class HeadStore {
     } catch {
       throw new Error(`corrupt signed-head record already exists: ${key}`);
     }
+    if (fenceParent(existing) !== undefined)
+      fail({
+        ok: false,
+        code: 'fork',
+        message: 'signed-head slot was fenced during publication',
+      });
     const verified = verifyHead(existing);
     if (!verified.ok) {
       fail(verified);

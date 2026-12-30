@@ -25,6 +25,11 @@ head or ancestor, forgery, duplicate, or unrelated extra operation.
 last record in a completely valid contiguous chain, and load/import fail closed
 on corruption or conflict.
 
+When a delegated land expires with a head write still in flight, recovery can
+conditionally reserve the next empty slot with a fence. The fence names the
+verified parent and leaves `current()` unchanged. The old write loses its
+conditional create. A newly authorized successor can replace the fence.
+
 > **Status: spike.** In-memory and durable backends are single-process. Content
 > merge and convergence over sealed metadata remain deferred.
 

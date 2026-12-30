@@ -1,5 +1,5 @@
 import type { Identity, PublicIdentity } from '@thaddeus.run/identity';
-import type { Conflict, HeadRecord, OpLog } from '@thaddeus.run/log';
+import type { Conflict, HeadRecord, HeadSlot, OpLog } from '@thaddeus.run/log';
 import { HeadStore, OpLog as OpLogClass, verifyHead } from '@thaddeus.run/log';
 import {
   type Backend,
@@ -94,6 +94,7 @@ export class Repo {
     author?: Identity | PublicIdentity;
     policy?: LandPolicy;
     headRecord?: HeadRecord;
+    headSlot?: HeadSlot;
   }): Promise<LandResult> {
     // `author` remains part of the policy proposal; the optional headRecord is
     // separately verified as the owner's authority for a shared projection.
@@ -175,7 +176,7 @@ export class Repo {
     // Persist signed authority before its derived in-memory/server projection.
     // If a later projection write fails, reopening hydrates it from HeadStore.
     if (opts.headRecord !== undefined) {
-      await this.headRecords.advance(opts.headRecord);
+      await this.headRecords.advance(opts.headRecord, opts.headSlot);
     }
     try {
       await this.log.repoint(into, mergedHeads);

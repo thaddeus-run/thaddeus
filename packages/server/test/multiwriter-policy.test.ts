@@ -307,13 +307,20 @@ describe('multi-writer enforcement and repo policy', () => {
 
   test('THA-116: an interrupted head write restores allowance before a different successor', async () => {
     class CatchingUp extends MemoryBackend {
+      cleaned = false;
       finishHead?: () => Promise<boolean>;
       override async list(prefix: string) {
-        if (prefix.endsWith('/land-effects/')) await this.finishHead?.();
+        if (prefix.endsWith('/land-effects/')) {
+          await this.finishHead?.();
+          if (this.cleaned)
+            for (const key of await super.list(prefix)) await this.delete(key);
+        }
         return super.list(prefix);
       }
     }
     const catchingUp = new CatchingUp();
+    const cleaned = new CatchingUp();
+    cleaned.cleaned = true;
     const beforeHead = new MemoryBackend();
     const beforePublication = new MemoryBackend();
     class Interrupted extends MemoryBackend {
@@ -337,6 +344,8 @@ describe('multi-writer enforcement and repo policy', () => {
           this.fail = false;
           await copyBackend(this, beforeHead);
           await copyBackend(this, catchingUp);
+          await copyBackend(this, cleaned);
+          cleaned.finishHead = () => cleaned.putIfAbsent(key, bytes);
           catchingUp.finishHead = () => catchingUp.putIfAbsent(key, bytes);
           throw new BackendError('unavailable', 'head write failed');
         }
@@ -360,6 +369,7 @@ describe('multi-writer enforcement and repo policy', () => {
       [beforePublication, 0],
       [beforeHead, 1],
       [catchingUp, 1],
+      [cleaned, 1],
     ] as const) {
       const recovered = createServer({
         backend: snapshot,
@@ -389,41 +399,83 @@ describe('multi-writer enforcement and repo policy', () => {
     });
   });
 
-  test('THA-116: a timed-out head write can arrive after the first recovery read', async () => {
-    class Late extends MemoryBackend {
-      timeout = false;
-      complete?: () => Promise<boolean>;
-      override async putIfAbsent(key: string, bytes: Uint8Array) {
-        if (this.timeout && key.includes('/head/')) {
-          this.timeout = false;
-          this.complete = () => super.putIfAbsent(key, bytes);
-          throw new Error('head write timed out');
+  test.each([false, true])(
+    'THA-116: late write after timeout with expired=%s',
+    async (expired) => {
+      let now = Date.now();
+      const clock = () => new Date(now).toISOString();
+      class Late extends MemoryBackend {
+        timeout = false;
+        complete?: () => Promise<boolean>;
+        override async putIfAbsent(key: string, bytes: Uint8Array) {
+          if (this.timeout && key.includes('/head/')) {
+            this.timeout = false;
+            this.complete = () => super.putIfAbsent(key, bytes);
+            if (expired) now += 1_000;
+            throw new Error('head write timed out');
+          }
+          return super.putIfAbsent(key, bytes);
         }
-        return super.putIfAbsent(key, bytes);
+      }
+      const backend = new Late();
+      const srv = createServer({ backend, now: clock });
+      const owner = Identity.create();
+      const agent = Identity.create();
+      await createRepo(srv, 'r', owner);
+      const grant = signDelegation(
+        {
+          agent: agent.did,
+          paths: ['**'],
+          maxChanges: 1,
+          maxSpend: 1,
+          not_after: new Date(now + 1000).toISOString(),
+        },
+        owner
+      );
+      await post(
+        srv,
+        '/repos/r/grants',
+        { delegation: encodeDelegation(grant) },
+        owner
+      );
+      const change = await commitLocal(agent, 'late');
+      await push(srv, 'r', change.bundle, agent);
+      backend.timeout = true;
+      await expectRejects(land(srv, 'r', change.heads, owner));
+      expect(await backend.complete!()).toBe(false);
+      const fresh = createServer({ backend, now: clock });
+      expect(await json(get(fresh, '/repos/r/views/main'))).toMatchObject({
+        head: { version: expired ? 0 : 1 },
+      });
+      const path = `/repos/r/grants/${encodeURIComponent(agent.did)}/budget`;
+      expect(
+        await json(fresh.fetch(signedReq('GET', path, owner)))
+      ).toMatchObject({
+        used: {
+          lifetimeChanges: expired ? 0 : 1,
+          lifetimeSpend: expired ? 0 : 1,
+        },
+      });
+      if (expired) {
+        await grantAgent(fresh, 'r', agent, owner, {
+          maxSpend: 1,
+          now: clock(),
+        });
+        expect(
+          await json(land(fresh, 'r', change.heads, owner, {}, clock()))
+        ).toMatchObject({ landed: true });
+        const reopened = createServer({ backend, now: clock });
+        expect(await json(get(reopened, '/repos/r/views/main'))).toMatchObject({
+          head: { version: 1 },
+        });
+        expect(
+          await json(
+            reopened.fetch(signedReq('GET', path, owner, undefined, clock()))
+          )
+        ).toMatchObject({ used: { lifetimeSpend: 1 } });
       }
     }
-    const backend = new Late();
-    const srv = createServer({ backend });
-    const owner = Identity.create();
-    const agent = Identity.create();
-    await createRepo(srv, 'r', owner);
-    await grantAgent(srv, 'r', agent, owner, { maxSpend: 1 });
-    const change = await commitLocal(agent, 'late');
-    await push(srv, 'r', change.bundle, agent);
-    backend.timeout = true;
-    await expectRejects(land(srv, 'r', change.heads, owner));
-    await backend.complete!();
-    const fresh = createServer({ backend });
-    expect(await json(get(fresh, '/repos/r/views/main'))).toMatchObject({
-      head: { version: 1 },
-    });
-    const path = `/repos/r/grants/${encodeURIComponent(agent.did)}/budget`;
-    expect(
-      await json(fresh.fetch(signedReq('GET', path, owner)))
-    ).toMatchObject({
-      used: { lifetimeChanges: 1, lifetimeSpend: 1 },
-    });
-  });
+  );
 
   test('THA-116: failed journal writes and recovery return 503, and a refused batch refunds both authors', async () => {
     class Interrupted extends MemoryBackend {
@@ -513,27 +565,25 @@ describe('multi-writer enforcement and repo policy', () => {
       const clock = () => new Date(now).toISOString();
       const interrupted = new MemoryBackend();
       class Delayed extends MemoryBackend {
-        journalWrites = 0;
         delay = false;
-        reads = 0;
+        reserving = false;
         override async putIf(
           key: string,
           bytes: Uint8Array,
           expected: ExpectedValue
         ) {
+          if (key.includes('/land-effects/')) this.reserving = true;
           const stalled =
             this.delay &&
             key.includes('/land-effects/') &&
-            'version' in expected &&
-            ++this.journalWrites ===
-              (stage === 'journal' ? 1 : stage === 'dispatch' ? 2 : 0);
+            ((stage === 'journal' && 'absent' in expected) ||
+              (stage === 'dispatch' && 'version' in expected));
           if (stalled) {
             this.delay = false;
             now += 1000;
           }
           const result = await super.putIf(key, bytes, expected);
-          if (stalled && stage === 'journal')
-            await copyBackend(this, interrupted);
+          if (stalled) await copyBackend(this, interrupted);
           if (this.delay && stage === 'charged' && key.endsWith('/state')) {
             this.delay = false;
             now += 1000;
@@ -545,8 +595,8 @@ describe('multi-writer enforcement and repo policy', () => {
           if (
             this.delay &&
             key.endsWith('/state') &&
-            ++this.reads ===
-              (stage === 'preflight' ? 1 : stage === 'reservation' ? 2 : 0)
+            ((stage === 'preflight' && !this.reserving) ||
+              (stage === 'reservation' && this.reserving))
           ) {
             this.delay = false;
             now += 1000;
@@ -590,10 +640,10 @@ describe('multi-writer enforcement and repo policy', () => {
       ).toMatchObject({
         used: { lifetimeSpend: 0 },
         checkpoint: {
-          seq: stage === 'preflight' || stage === 'reservation' ? 0 : 2,
+          seq: stage === 'charged' || stage === 'dispatch' ? 2 : 0,
         },
       });
-      if (stage === 'journal') {
+      if (stage === 'journal' || stage === 'dispatch') {
         now += 61_000;
         const cold = createServer({ backend: interrupted, now: clock });
         expect(await json(get(cold, '/repos/r/views/main'))).toMatchObject({

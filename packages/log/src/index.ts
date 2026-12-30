@@ -20,7 +20,7 @@ export type {
   HeadRejectionCode,
   HeadVerification,
 } from './head';
-export { HeadStore, HeadVerificationError } from './headstore';
+export { HeadSlot, HeadStore, HeadVerificationError } from './headstore';
 export {
   canonicalServedHead,
   isServedHead,

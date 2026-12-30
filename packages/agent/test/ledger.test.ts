@@ -279,23 +279,23 @@ describe('DelegationLedger (THA-116)', () => {
     ).toMatchObject({ allow: false, code: 'conflict' });
   });
 
-  test.each(['activation', 'projection'])(
+  test.each(['activation', 'projection', 'republish'])(
     'THA-116: failed grant %s leaves a usable committed grant',
     async (stage) => {
       class Interrupted extends MemoryBackend {
-        fail = false;
+        fail?: 'activation' | 'projection' | 'after-activation';
         override async putIf(
           key: string,
           bytes: Uint8Array,
           expected: ExpectedValue
         ) {
+          if (this.fail === 'projection' && key.endsWith('/state'))
+            this.fail = 'after-activation';
           if (
-            this.fail &&
-            (stage === 'activation'
-              ? key.endsWith('/state')
-              : key.startsWith('grant/'))
+            (this.fail === 'activation' && key.endsWith('/state')) ||
+            (this.fail === 'after-activation' && key.startsWith('grant/'))
           ) {
-            this.fail = false;
+            this.fail = undefined;
             throw new Error('interrupted replacement');
           }
           return super.putIf(key, bytes, expected);
@@ -318,11 +318,15 @@ describe('DelegationLedger (THA-116)', () => {
           )
         );
       expect((await grant(3)).ok).toBe(true);
-      backend.fail = true;
+      backend.fail = stage === 'activation' ? 'activation' : 'projection';
       expect(await grant(1)).toMatchObject({
         ok: false,
         code: 'storage_unavailable',
       });
+      if (stage === 'republish') {
+        backend.fail = 'activation';
+        expect((await grant(3)).ok).toBe(false);
+      }
       const fresh = await DelegationLedger.open(backend);
       for (const replica of [fresh, ledger]) {
         expect(await replica.checkDelegate(agent)).toMatchObject({

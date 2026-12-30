@@ -52,7 +52,6 @@ type DelegationLogEntry =
       readonly kind: 'grant';
       readonly delegation: Delegation;
       readonly delegationId: string;
-      readonly previousVersion?: string | null;
       readonly at: number;
     }
   | {
@@ -72,10 +71,31 @@ function logKey(seq: number): string {
   return `${DELEGATION_LOG_PREFIX}${pad(seq, 12)}`;
 }
 
-// A file backend can reuse a version when a rollback writes identical bytes.
-// A completed projection must never be repaired over a later legacy edit.
-function publishedKey(seq: number): string {
-  return `delegation/published/${pad(seq, 12)}`;
+// Keep pending log positions alongside the previous signed projection. A
+// replacement and the removal of its recovery marker are one conditional write.
+function grantProjection(bytes: Uint8Array | undefined) {
+  if (bytes === undefined) return { grant: undefined, pending: [] as number[] };
+  let raw: unknown;
+  try {
+    raw = decodeRecord(bytes);
+  } catch {
+    return { grant: undefined, pending: [] as number[] };
+  }
+  if (raw === null || typeof raw !== 'object')
+    return { grant: undefined, pending: [] as number[] };
+  const { pendingGrants, ...grant } = raw as Delegation & {
+    pendingGrants?: number[];
+  };
+  if (
+    pendingGrants !== undefined &&
+    (!Array.isArray(pendingGrants) ||
+      pendingGrants.some((seq) => !Number.isSafeInteger(seq) || seq < 0))
+  )
+    throw new BudgetStateError('corrupt_state', 'invalid pending grants');
+  return {
+    grant: grant.agent === undefined ? undefined : grant,
+    pending: pendingGrants ?? [],
+  };
 }
 
 function freezeDelegation(d: Delegation): Delegation {
@@ -107,7 +127,6 @@ function parseLogEntry(
     if (
       delegation === undefined ||
       typeof e.delegationId !== 'string' ||
-      (e.previousVersion != null && typeof e.previousVersion !== 'string') ||
       !verifyDelegation(delegation) ||
       delegationId(delegation) !== e.delegationId
     ) {
@@ -119,7 +138,6 @@ function parseLogEntry(
       kind: 'grant',
       delegation: freezeDelegation(delegation),
       delegationId: e.delegationId,
-      previousVersion: e.previousVersion,
       at: e.at,
     };
   }
@@ -387,17 +405,12 @@ export class DelegationLedger {
       }
 
       // The log holds an intent. Only the budget CAS selects the active one.
-      const previousVersion = hasConditionalWrites(this.#backend)
-        ? ((await this.#backend.getVersioned(`grant/${frozen.agent}`))
-            ?.version ?? null)
-        : undefined;
       const appended = await this.#appendLog((seq) => ({
         v: 1,
         seq,
         kind: 'grant',
         delegation: frozen,
         delegationId: id,
-        previousVersion,
         at: now,
       }));
       if (appended === undefined) {
@@ -416,6 +429,7 @@ export class DelegationLedger {
             'agent is revoked; revocation is terminal — grant a fresh identity',
         };
       }
+      await this.#writeGrantRecord(frozen, appended, 'prepare');
       const checkpoint = await this.#budget.activateGrant(
         frozen.agent,
         id,
@@ -431,8 +445,7 @@ export class DelegationLedger {
               : 'delegation changed during publication; retry',
         };
       }
-      await this.#writeGrantRecord(frozen, appended);
-      await this.#backend.put(publishedKey(appended), encodeRecord(true));
+      await this.#writeGrantRecord(frozen, appended, 'publish');
       await this.#budget.recordBudgetAudit?.({
         delegationKey: frozen.agent,
         entry: {
@@ -1139,33 +1152,30 @@ export class DelegationLedger {
     await this.sync();
   }
 
-  // An appended grant can fail before activation. In that case the stored
-  // grant remains usable. A rollback-time edit has no such proof of ordering.
+  // The active budget sequence, not the last attempted replacement, selects
+  // the grant. An unmarked legacy edit must never be overwritten by replay.
   async #resolveDelegation(agent: string): Promise<Delegation | undefined> {
-    const key = `grant/${agent}`;
-    const bytes = await this.#backend.get(key);
-    let stored: Delegation | undefined;
-    if (bytes !== undefined) {
-      try {
-        const d = decodeRecord(bytes) as Delegation;
-        if (d.agent !== agent || !verifyDelegation(d)) return undefined;
-        stored = freezeDelegation(d);
-      } catch {
-        return undefined;
-      }
-    }
+    const bytes = await this.#backend.get(`grant/${agent}`);
+    const { grant, pending } = grantProjection(bytes);
+    if (
+      grant !== undefined &&
+      (grant.agent !== agent || !verifyDelegation(grant))
+    )
+      return undefined;
+    const stored = grant === undefined ? undefined : freezeDelegation(grant);
     const latest = this.#grants.get(agent);
-    if (latest === undefined) return stored;
-    const storedId = stored === undefined ? null : delegationId(stored);
-    if (storedId === delegationId(latest)) return latest;
-
+    if (pending.length === 0 && latest === undefined) return stored;
     const { grantSeq, activeDelegationId } =
       await this.#budget.readBudgetAuthority(agent);
-    if (grantSeq === null || activeDelegationId === storedId) return stored;
-    if (!hasConditionalWrites(this.#backend)) return undefined;
-
-    // Activation won but the legacy projection may have failed. Repair only
-    // the exact predecessor observed by the owner, never a later legacy edit.
+    if (grantSeq === null || !pending.includes(grantSeq)) {
+      if (
+        stored === undefined ||
+        (activeDelegationId !== null &&
+          activeDelegationId !== delegationId(stored))
+      )
+        return undefined;
+      return stored;
+    }
     const logged = await this.#backend.get(logKey(grantSeq));
     const entry = logged === undefined ? null : parseLogEntry(logged, grantSeq);
     if (
@@ -1177,19 +1187,7 @@ export class DelegationLedger {
         'corrupt_state',
         'active delegation log entry is invalid'
       );
-    const current = await this.#backend.getVersioned(key);
-    if (
-      (current?.version ?? null) !== entry.previousVersion ||
-      (await this.#backend.get(publishedKey(grantSeq))) !== undefined
-    )
-      return undefined;
-    const written = await this.#backend.putIf(
-      key,
-      encodeRecord(entry.delegation),
-      current === undefined ? { absent: true } : { version: current.version }
-    );
-    if (written.status !== 'written') return undefined;
-    await this.#backend.put(publishedKey(grantSeq), encodeRecord(true));
+    await this.#writeGrantRecord(entry.delegation, grantSeq, 'publish');
     return entry.delegation;
   }
 
@@ -1241,26 +1239,47 @@ export class DelegationLedger {
     });
   }
 
-  async #writeGrantRecord(delegation: Delegation, seq: number): Promise<void> {
+  /** Preserve newer in-flight grants when finishing an earlier projection. */
+  async #writeGrantRecord(
+    delegation: Delegation,
+    seq: number,
+    phase: 'prepare' | 'publish'
+  ): Promise<void> {
     const key = `grant/${delegation.agent}`;
     if (!hasConditionalWrites(this.#backend)) {
-      await this.#backend.put(key, encodeRecord(delegation));
+      if (phase === 'publish')
+        await this.#backend.put(key, encodeRecord(delegation));
       return;
     }
     for (let i = 0; i < this.#maxRetries; i++) {
-      const existing = await this.#backend.getVersioned(key);
-      const authority = await this.#budget.readBudgetAuthority(
+      const current = await this.#backend.getVersioned(key);
+      const { grant, pending } = grantProjection(current?.bytes);
+      const { grantSeq, revoked } = await this.#budget.readBudgetAuthority(
         delegation.agent
       );
-      if (authority.grantSeq !== seq || authority.revoked) return;
-      const res = await this.#backend.putIf(
+      if (revoked || (grantSeq !== null && grantSeq > seq)) return;
+      if (phase === 'publish' && (grantSeq !== seq || !pending.includes(seq))) {
+        if (
+          grant !== undefined &&
+          verifyDelegation(grant) &&
+          delegationId(grant) === delegationId(delegation)
+        )
+          return;
+        throw new Error('grant changed during publication');
+      }
+      const remaining =
+        phase === 'prepare'
+          ? [...pending.filter((n) => grantSeq === null || n >= grantSeq), seq]
+          : pending.filter((n) => n > seq);
+      const written = await this.#backend.putIf(
         key,
-        encodeRecord(delegation),
-        existing === undefined
-          ? { absent: true }
-          : { version: existing.version }
+        encodeRecord({
+          ...(phase === 'prepare' ? grant : delegation),
+          ...(remaining.length === 0 ? {} : { pendingGrants: remaining }),
+        }),
+        current === undefined ? { absent: true } : { version: current.version }
       );
-      if (res.status === 'written') return;
+      if (written.status === 'written') return;
     }
     throw new Error(
       `grant record for ${delegation.agent} kept contending during publish`

@@ -67,12 +67,13 @@ per store.
 - `delegation/log/<12-digit seq>`: shared sequential log (`putIfAbsent`) for
   grant and revocation visibility across replicas, alongside legacy `grant/` and
   `revoked/` records for verification and rollback compatibility. A grant starts
-  as an intent. The budget record selects its active log sequence. If activation
-  fails, the previous grant remains active. If the server stops after
-  activation, it can finish writing the legacy grant over the exact version the
-  owner replaced. A receipt at `delegation/published/<seq>` prevents replay over
-  later edits, even when the file backend reuses a content version. After a
-  conflicting rollback edit the owner must republish.
+  as an intent. The server stages its log position in `pendingGrants` alongside
+  the previous signed grant. The budget record selects the active log position.
+  If activation fails, the previous grant remains usable. If the server stops
+  after activation, the next reader can finish the pending grant. One
+  conditional write publishes the signed grant and removes its pending position.
+  A later legacy edit has no pending position to replay, even if it restores
+  identical file contents. The owner must republish after a conflicting edit.
 
 ## Land recovery
 
@@ -81,22 +82,26 @@ reserving budget for each author. Direct callers of `consumeForLand` must also
 supply a durable reservation for batches with multiple delegates. Each charge
 reads the clock after the storage reads on every attempt. The server rechecks
 all authors' expiry after the journal writes and before sending the signed head.
-An interrupted timed batch in the `funded` phase is refundable. Only
-`publishing` permits recovery to finish a signed head. Reservations count
-against the limits. A refusal cancels the attempt. Each refund appends a
-`release` event tied to the original charge sequence, and restores both lifetime
-and rolling allowance. A retry of the same head has its own attempt ID, so
-replaying a refund cannot undo the retry.
+The attempt starts in `preparing`. Once all gates pass, the server records
+`publishing` with the earliest expiry and the version of the empty head slot.
+Reservations count against the limits. A refusal cancels the attempt. Each
+refund appends a `release` event tied to the original charge sequence, and
+restores both lifetime and rolling allowance. A retry of the same head has its
+own attempt ID, so replaying a refund cannot undo the retry.
 
-Only a fully funded attempt may enter publication. The signed successor in
-durable history decides which land won, including after a lost write reply.
 Recovery during open or land gives a live writer 60 seconds before taking over
-an interrupted attempt with a conditional write. It cancels unfinished
-reservations and completes an authorized publication if the head slot remains
-empty. A timeout can leave a write in flight, so recovery retries that exact
-successor. Only a definite failure before the write or a different signed
-successor in that slot releases the losing attempt. If storage is unavailable,
-the outbox stays in place for the next recovery.
+an interrupted attempt with a conditional write. It refunds unfinished
+preparations. For a publication with a lost reply, the signed successor in
+durable history decides which land won. If the slot is still empty and the
+deadline has not passed, recovery retries the same signed successor.
+
+After expiry, recovery conditionally writes a fence into the empty slot before
+refunding. This changes the slot version so that a delayed write cannot land
+after the refund. If a signed head wins the race, recovery checks that head
+instead. A new authorized land can replace the fence. If storage is unavailable,
+the journal stays in place for the next recovery. Before caching a cold open,
+the server checks for new signed heads even if a peer already cleared the
+journal.
 
 The budget keeps a trailing window and the point through which it pruned older
 entries. A longer replacement grant that reaches past that point rebuilds its
