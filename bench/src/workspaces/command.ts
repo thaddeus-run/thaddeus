@@ -4,26 +4,49 @@ import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { WORK_ROOT } from '../fixtures/cache';
+import { detectMachine } from '../machine';
 import { type Host, UsageError } from '../record';
 import {
   measureWorkspaces,
   unusableSize,
   type WorkspaceMeasureResult,
 } from './measure';
+import { measureWorkspacesVfs, type VfsMeasureResult } from './vfs';
 
-// `bench workspaces`: the remote workspace measurement (THA-152). It writes
-// what each workspace call costs, at each repository size, to a JSON file.
+// `bench workspaces`: the remote workspace measurement (THA-152) and opt-in
+// `--vfs` virtual filesystem and materialization cost measurement (THA-114).
 
-export const WORKSPACES_USAGE = `  bun src/cli.ts workspaces [--files N,N,...] [--size BYTES] [--repeats N]
-                     [--cold-repeats N] [--s3 s3://bucket/prefix [--s3-endpoint URL]]
+export const WORKSPACES_USAGE = `  bun src/cli.ts workspaces [--vfs] [--files N,N,...] [--size BYTES] [--repeats N]
+                     [--cold-repeats N] [--workspaces N,N,...] [--depths N,N,...]
+                     [--materialize N] [--s3 s3://bucket/prefix [--s3-endpoint URL]]
                      [--out file]
                      One agent opens workspaces on a migrated repository of each size
                      and reads and edits in them over HTTP on this machine. Times each
                      call warm and as the first call of a fresh service in this
                      process, and counts its bytes on the wire, its backend reads
                      and writes and the replay nonces it spends.
+                     --vfs measures virtualStore, FolderAdapter materialization,
+                     incremental storage/memory deltas across workspaces, and save
+                     latency across journal depths.
                      --s3 uses a fresh sub-prefix of an existing bucket, with AWS_*
                      credentials`;
+
+function intList(name: string, value: string, min: number): readonly number[] {
+  const nums = value.split(',').map((text) => {
+    if (text.trim() === '') {
+      throw new UsageError(`--${name} takes whole numbers of ${min} or more`);
+    }
+    const n = Number(text);
+    if (!Number.isSafeInteger(n) || n < min) {
+      throw new UsageError(`--${name} takes whole numbers of ${min} or more`);
+    }
+    return n;
+  });
+  if (new Set(nums).size !== nums.length) {
+    throw new UsageError(`--${name} takes each count once`);
+  }
+  return nums;
+}
 
 function positive(name: string, value: string | undefined, fallback: number) {
   if (value === undefined) return fallback;
@@ -41,16 +64,21 @@ export async function workspacesCommand(
   const { values } = parseArgs({
     args: [...argv],
     options: {
+      vfs: { type: 'boolean', default: false },
       files: { type: 'string' },
       size: { type: 'string' },
       repeats: { type: 'string' },
       'cold-repeats': { type: 'string' },
+      workspaces: { type: 'string' },
+      depths: { type: 'string' },
+      materialize: { type: 'string' },
       s3: { type: 'string' },
       's3-endpoint': { type: 'string' },
       out: { type: 'string' },
     },
     strict: true,
   });
+  const vfsMode = values.vfs === true;
   if (values['s3-endpoint'] !== undefined && values.s3 === undefined) {
     throw new UsageError('--s3-endpoint needs --s3');
   }
@@ -59,21 +87,28 @@ export async function workspacesCommand(
   if (values.s3 !== undefined && match === null) {
     throw new UsageError('--s3 takes an s3://bucket/prefix URL');
   }
-  const sizes = (values.files ?? '100,1000').split(',').map((text) => {
-    const n = Number(text);
-    if (!Number.isSafeInteger(n) || n < 100) {
-      throw new UsageError('--files takes whole numbers of 100 or more');
-    }
-    return n;
-  });
-  // Each count gets its own backend, named by the count.
-  if (new Set(sizes).size !== sizes.length) {
-    throw new UsageError('--files takes each count once');
-  }
+  const sizes = intList(
+    'files',
+    values.files ?? (vfsMode ? '10000' : '100,1000'),
+    vfsMode ? 1 : 100
+  );
   // Refused here, before a repository is published and migrated: a size
   // the measured calls cannot run on.
-  const size = positive('size', values.size, 2048);
-  const repeats = positive('repeats', values.repeats, 30);
+  const size = positive('size', values.size, vfsMode ? 4096 : 2048);
+  const repeats = positive('repeats', values.repeats, vfsMode ? 100 : 30);
+  const coldRepeats = positive('cold-repeats', values['cold-repeats'], 5);
+  const workspaceCounts =
+    values.workspaces === undefined
+      ? undefined
+      : intList('workspaces', values.workspaces, 1);
+  const journalDepths =
+    values.depths === undefined
+      ? undefined
+      : intList('depths', values.depths, 0);
+  const materializeCount =
+    values.materialize === undefined
+      ? undefined
+      : positive('materialize', values.materialize, 1);
   const unusable = unusableSize(size);
   if (unusable !== null) throw new UsageError(`--size ${size}: ${unusable}`);
   mkdirSync(WORK_ROOT, { recursive: true });
@@ -84,16 +119,18 @@ export async function workspacesCommand(
     match === null || (match[2] ?? '') === ''
       ? ''
       : (match[2] ?? '').replace(/\/?$/, '/');
-  const results: WorkspaceMeasureResult[] = [];
+  const results: (WorkspaceMeasureResult | VfsMeasureResult)[] = [];
   try {
     for (const files of sizes) {
       // A fresh origin per size, so one repository's records never sit
       // beside another's.
+      const originDir =
+        match === null ? join(work, `origin-${files}`) : undefined;
       const origin =
-        match === null
-          ? new FileBackend(join(work, `origin-${files}`))
+        originDir !== undefined
+          ? new FileBackend(originDir)
           : new S3Backend({
-              bucket: match[1] ?? '',
+              bucket: match![1] ?? '',
               prefix: `${userPrefix}${run}/${files}/`,
               region: process.env.AWS_REGION ?? 'us-east-1',
               ...(values['s3-endpoint'] === undefined
@@ -108,37 +145,67 @@ export async function workspacesCommand(
                     : { sessionToken: process.env.AWS_SESSION_TOKEN }),
                 }),
             });
+      const originName =
+        match === null
+          ? 'FileBackend'
+          : `S3Backend ${values['s3-endpoint'] ?? 'AWS'} s3://${match[1]}/${userPrefix}${run}/${files}/`;
       results.push(
-        await measureWorkspaces({
-          files,
-          size,
-          repeats,
-          coldRepeats: positive('cold-repeats', values['cold-repeats'], 5),
-          origin,
-          local: new FileBackend(join(work, `pending-${files}`)),
-          originName:
-            match === null
-              ? 'FileBackend'
-              : `S3Backend ${values['s3-endpoint'] ?? 'AWS'} s3://${match[1]}/${userPrefix}${run}/${files}/`,
-          log: host.log,
-        })
+        vfsMode
+          ? await measureWorkspacesVfs({
+              files,
+              size,
+              repeats,
+              coldRepeats,
+              origin,
+              ...(originDir === undefined ? {} : { originDir }),
+              originName,
+              ...(workspaceCounts === undefined ? {} : { workspaceCounts }),
+              ...(journalDepths === undefined ? {} : { journalDepths }),
+              ...(materializeCount === undefined ? {} : { materializeCount }),
+              materializeDir: join(work, `materialize-${files}`),
+              log: host.log,
+            })
+          : await measureWorkspaces({
+              files,
+              size,
+              repeats,
+              coldRepeats,
+              origin,
+              local: new FileBackend(join(work, `pending-${files}`)),
+              originName,
+              log: host.log,
+            })
       );
     }
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
   const { sha, short } = host.commit();
+  const machine = vfsMode
+    ? detectMachine(host.machineId ?? 'local', {
+        probe: host.probe,
+        machinesDir: host.machinesDir,
+      })
+    : undefined;
   const out =
     values.out === undefined
       ? join(
           host.outDir,
-          `workspaces-${(results[0]?.startedAt ?? '').slice(0, 10)}-${short}-${match === null ? 'file' : 's3'}.json`
+          `workspaces-${vfsMode ? 'vfs-' : ''}${(results[0]?.startedAt ?? '').slice(0, 10)}-${short}-${match === null ? 'file' : 's3'}.json`
         )
       : resolve(values.out);
   mkdirSync(dirname(out), { recursive: true });
   writeFileSync(
     out,
-    `${JSON.stringify({ commit: sha, runs: results }, null, 2)}\n`
+    `${JSON.stringify(
+      {
+        commit: sha,
+        ...(machine === undefined ? {} : { machine }),
+        runs: results,
+      },
+      null,
+      2
+    )}\n`
   );
   host.log(`wrote ${out}`);
   return 0;
