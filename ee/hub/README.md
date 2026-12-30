@@ -528,6 +528,84 @@ Pin the checkpoint, command, environment returned at queue time, service, runner
 and current attempt independently when verifying. The exit code stays in Hub.
 The v1 signature covers the outcome and artifact digests.
 
+### Check landed revisions
+
+Set `HUB_POST_LAND` to a JSON array at stage configuration time. Use the
+immutable tenant ID and public DIDs. Each repository names one view. For
+example, generate the setting from the worker and reviewer identities.
+
+```ts
+const setting = JSON.stringify([
+  {
+    tenant,
+    concurrency: 2,
+    revertsPerHour: 3,
+    repositories: [
+      {
+        repo: 'web',
+        view: 'main',
+        worker: worker.did,
+        reviewer: reviewer.did,
+        beforeLand: ['secure/**'],
+        autoRevert: true,
+        bisectSteps: 12,
+        leaseMs: 120000,
+        checks: [
+          {
+            name: 'values',
+            args: ['test', 'values.test.ts'],
+            files: ['values.test.ts', 'value'],
+            query: 'paths',
+          },
+        ],
+      },
+    ],
+  },
+]);
+```
+
+Grant the worker whole-repository `read`, `edit`, `execute` and `integrate`. Run
+one supervisor per check on the Linux runner described above. Supply a function
+that returns current signed workspace client options and a callback that
+delivers alerts to the named reviewer. Restart the supervisor if it exits.
+
+```ts
+import { claimCI, executeCI, watchCI } from './runner/post-land';
+
+const agent = async () => ({ ...(await workerSession()), check: 'values' });
+await watchCI(agent, notifyReviewer, signal);
+```
+
+The supervisor checks the latest head, then picks up any intervening landings as
+one batch. The sandbox runs Bun with `args` and only the listed files. Optional
+`query` adds `ci-input.json`. Use `paths` for changed paths or `diff` for rows
+with `path`, `before` and `after` content IDs. A missing side is null. The
+comparison starts at the last green head, or the previous revision for the first
+batch. A query alone needs no checkout. The same 200-file and 8 MiB limits
+apply, including the generated file.
+
+Existing landing rules still apply. For `beforeLand` paths, share the checkpoint
+with the worker for whole-workspace reads. Run each check against the proposed
+checkpoint before landing. Preflight compares against the workspace base.
+
+```ts
+const options = { ...(await agent()), preflight: { workspace, seq } };
+const job = await claimCI(options);
+if (job.kind === 'run') await executeCI(options, job);
+```
+
+Only a pass on the landed head qualifies for release. Attestations expire after
+seven days. The supervisor rechecks expired results and resumes lost attempts
+after the lease expires. A confirmed failure starts a bisect from the last
+passing batch. Hub proposes an inverse and lands it if policy allows. The
+`reverted` result includes milliseconds since the breaking landing. Sensitive
+paths keep their review requirements.
+
+The reviewer gets the affected version, reason and any repair workspace. At the
+concurrency limit the supervisor retries as slots open. For a conflict,
+inconsistent results, a missing baseline or an exhausted repair budget, review
+the proposal or land a correction. The next head starts a new check.
+
 ### Inspect a workspace
 
 Open **Workspaces** in a repository. An admin can see the directory. Other

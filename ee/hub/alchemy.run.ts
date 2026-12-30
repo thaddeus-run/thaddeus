@@ -4,6 +4,7 @@ import { localState } from 'alchemy/State';
 import * as Effect from 'effect/Effect';
 import * as Redacted from 'effect/Redacted';
 
+import { ciBinding } from './runner/ci-policy';
 import { workerRuntime } from './runner/profile';
 import type { RateLimiter } from './src/trusted/rate-limiter';
 import type { TenantObject } from './src/trusted/tenant-object';
@@ -138,6 +139,7 @@ export default Alchemy.Stack(
       ...secret('HUB_RESEND_API_KEY'),
       ...plain('HUB_ALLOWED_EMAILS'),
       ...plain('HUB_RELEASE_ORIGINS'),
+      ...(yield* Effect.promise(() => ciBinding(env.HUB_POST_LAND))),
       ...plain('HUB_GITHUB_CLIENT_ID'),
       ...plain('HUB_EMAIL_FROM'),
       ...plain('HUB_LINK_START_LIMIT'),
