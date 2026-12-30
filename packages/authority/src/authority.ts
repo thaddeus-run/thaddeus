@@ -3858,25 +3858,32 @@ export class Authority {
     }
   }
 
-  // Read the next empty slot BEFORE checking the gates. A gate writer
-  // racing that check must win this same slot, forcing a fresh decision.
-  // Signing and evidence reads stay independent across repositories.
-  async #publish(
+  // Queue same-process writers on the tenant publication slot so bursts across
+  // unrelated workspaces do not burn APPEND_TRIES against each other. Read the
+  // next empty slot BEFORE checking the gates. A gate writer racing that check
+  // must win this same slot, forcing a fresh decision. Signing and evidence
+  // reads stay independent across repositories.
+  #publish(
     tenant: string,
     key: string,
     value: unknown,
     recheck?: () => Promise<boolean | void>
   ): Promise<boolean | 'retry'> {
-    for (let tries = 0; tries < APPEND_TRIES; tries++) {
-      const { slot, seq } = await this.#nextPublication(tenant);
-      if ((await this.#backend.get(key)) !== undefined) return false;
-      if ((await recheck?.()) === true) return 'retry';
-      if (await this.#create(slot, { key, value })) {
-        await this.#finishPublication(tenant, seq, slot, { key, value });
-        return true;
+    return this.#locks.mutex(`publish:${tenant}`, async () => {
+      for (let tries = 0; tries < APPEND_TRIES; tries++) {
+        const { slot, seq } = await this.#nextPublication(tenant);
+        if ((await this.#backend.get(key)) !== undefined) return false;
+        if ((await recheck?.()) === true) return 'retry';
+        if (await this.#create(slot, { key, value })) {
+          await this.#finishPublication(tenant, seq, slot, { key, value });
+          return true;
+        }
       }
-    }
-    throw new AuthorityError('conflict', 'concurrent authority changes, retry');
+      throw new AuthorityError(
+        'conflict',
+        'concurrent authority changes, retry'
+      );
+    });
   }
 
   // Creates `key` only if it is absent, so concurrent writers of a versioned

@@ -233,6 +233,22 @@ describe('multi-process coordination over a shared backend', () => {
       }),
       'revoked'
     );
+    const burst = await holder(peer, alice);
+    const burstEdit = await burst.can('edit');
+    const burstIds = await Promise.all(
+      Array.from({ length: APPEND_TRIES + 8 }, (_, i) =>
+        peer.workspaces.create(burstEdit, { retry: `burst-${i}` })
+      )
+    );
+    const saved = await Promise.all(
+      burstIds.map(({ id: ws }, i) =>
+        peer.workspaces.write(burstEdit, ws, {
+          retry: `save-${i}`,
+          edits: [put('draft', `v${i}`)],
+        })
+      )
+    );
+    expect(saved.every((r) => r.seq === 1 && !r.retried)).toBe(true);
   });
 
   test('THA-85: cached and restarted services refuse a gap before a later write', async () => {
