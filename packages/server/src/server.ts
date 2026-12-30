@@ -1,8 +1,9 @@
 import {
-  AgentRegistry,
+  DEFAULT_ROLLING_WINDOW_MS,
   type Delegation,
-  delegationPolicy,
-  SPEND_PER_LAND,
+  type DelegationDenyCode,
+  DelegationLedger,
+  SPEND_UNIT,
   verifyDelegation,
 } from '@thaddeus.run/agent';
 import { SymbolOpLog } from '@thaddeus.run/graph';
@@ -12,7 +13,10 @@ import {
   encodeHeadRecord,
   type HeadRecord,
   type HeadRecordWire,
+  HeadSlot,
+  HeadStore,
   type HeadVerification,
+  HeadVerificationError,
   MissingReachableOperationError,
   type Op,
   type ServedHeadSigner,
@@ -61,10 +65,14 @@ import {
 } from '@thaddeus.run/review';
 import {
   type Backend,
+  BackendError,
+  type BudgetCheckpoint,
+  BudgetStateError,
   type Capability,
   decodeRecord,
   DEFAULT_REPLAY_NONCE_CAPACITY,
   encodeRecord,
+  hasConditionalWrites,
   MAX_REPLAY_NONCE_CAPACITY,
   publicDid,
   type ReplayNonceBackend,
@@ -297,6 +305,9 @@ export interface ServerConfig extends LimitConfig {
   replayCacheCapacity?: number;
   // Accepted signed timestamp skew. The protocol ceiling is five minutes.
   requestSkewMs?: number;
+  // Clock skew tolerance behind the authoritative delegation budget high-water
+  // mark before failing closed. Defaults to 5_000 ms.
+  budgetClockSkewMs?: number;
   // Called when a repository is opened into memory or evicted from the
   // repository cache, so an operator can see what the server holds.
   onRepoCache?: (event: RepoCacheEvent) => void;
@@ -332,7 +343,24 @@ interface RepoMeta {
   owner: string;
 }
 
+class LandEffectsError extends Error {
+  constructor(cause: unknown) {
+    super('land bookkeeping is unavailable', { cause });
+  }
+}
+
+interface LandReservation {
+  readonly id: string;
+  readonly phase: 'preparing' | 'publishing' | 'recovering' | 'cancelled';
+  readonly startedAt: number;
+  readonly slotVersion: string | null;
+  readonly deadlineMs: number | null;
+  readonly agents: readonly string[];
+  readonly successor: HeadRecord;
+}
+
 interface LandEffects {
+  readonly reservation?: LandReservation;
   readonly repo: string;
   readonly view: string;
   readonly head: string;
@@ -599,6 +627,13 @@ export function createServer(config: ServerConfig): Server {
     validateDecoded(decodeReleaseWire(wire));
   const configuredReplayNonceCapacity = replayNonceCapacity(config);
   const configuredRequestSkewMs = requestTimestampSkew(config.requestSkewMs);
+  if (
+    config.budgetClockSkewMs !== undefined &&
+    (!Number.isSafeInteger(config.budgetClockSkewMs) ||
+      config.budgetClockSkewMs < 0)
+  ) {
+    throw new RangeError('budgetClockSkewMs must be a non-negative integer');
+  }
   const configuredAttestationRateLimit = attestationRateLimit(
     config.attestationRateLimit
   );
@@ -710,6 +745,10 @@ export function createServer(config: ServerConfig): Server {
   const locks = new Map<string, Promise<unknown>>();
   const metaBackend = (name: string): Backend =>
     scoped(config.backend, `repo/${name}/`);
+  // Direct backend scope preserving ConditionalBackend (`getVersioned`/`putIf`)
+  // for durable multi-node delegation and budget records.
+  const rawMetaBackend = (name: string): Backend =>
+    scoped(rawBackend, `repo/${name}/`);
 
   async function readMeta(name: string): Promise<RepoMeta | undefined> {
     const bytes = await metaBackend(name).get('meta/repo');
@@ -734,30 +773,40 @@ export function createServer(config: ServerConfig): Server {
     return json(500, { error: msg });
   }
 
-  // Durable per-repo AgentRegistry cache, keyed by the in-flight BUILD promise
-  // (not the resolved registry) so registryFor is single-flight: two concurrent
-  // cold-cache callers share ONE AgentRegistry instance, mutated in place. If we
-  // cached the resolved value instead, both callers would build separate
-  // registries and the last `set` would clobber a grant/revoke on the other.
-  const registries = new Map<string, Promise<AgentRegistry>>();
+  // Bounded per-repo DelegationLedger cache, keyed by in-flight open promise so
+  // concurrent cold-cache callers share one instance. Every decision still
+  // reads the shared delegation log forward and enforces budgets atomically
+  // against durable conditional storage rather than process-local counters.
+  const ledgers = new Map<string, Promise<DelegationLedger>>();
 
-  // Single-flight cacher: store the build promise synchronously (before any
-  // await) so a second caller in the same tick reuses it. Callers already
-  // `await registryFor(name)`, so they all share the one instance.
-  function registryFor(name: string): Promise<AgentRegistry> {
-    let p = registries.get(name);
+  function ledgerFor(name: string): Promise<DelegationLedger> {
+    let p = ledgers.get(name);
     if (p === undefined) {
-      // Evict a REJECTED build so a transient load error self-heals on the next
-      // request instead of poisoning the repo until restart (the success promise
-      // stays cached for single-flight).
-      p = buildRegistry(name).catch((e: unknown) => {
-        registries.delete(name);
+      p = DelegationLedger.open(rawMetaBackend(name), {
+        now: () => Date.parse(now()),
+        maxClockSkewMs: config.budgetClockSkewMs,
+      }).catch((e: unknown) => {
+        ledgers.delete(name);
         throw e;
       });
-      registries.set(name, p);
+      ledgers.set(name, p);
       trimRepoCache(name);
     }
     return p;
+  }
+
+  /** Map delegation ledger open or read failures to fail-closed 503 responses. */
+  function ledgerErrorResponse(
+    error: unknown,
+    fallbackMessage = 'delegation storage is unavailable'
+  ): Response {
+    if (error instanceof BudgetStateError) {
+      return json(503, { error: error.message, code: error.code });
+    }
+    return json(503, {
+      error: fallbackMessage,
+      code: 'budget_storage_unavailable',
+    });
   }
 
   // Durable per-repo ProvenanceLog cache — the "why" (P04) alongside the code.
@@ -894,7 +943,8 @@ export function createServer(config: ServerConfig): Server {
   // failure trips a request-local circuit so one batch cannot hammer KMS.
   async function prepareAttestations(
     claims: readonly ContributionClaim[],
-    summary: AttestationSummary
+    summary: AttestationSummary,
+    landAttempt?: string
   ): Promise<PreparedAttestations> {
     const contributions: Contribution[] = [];
     const reservations: string[] = [];
@@ -912,11 +962,14 @@ export function createServer(config: ServerConfig): Server {
         });
         continue;
       }
+      // A late journal write or a repeated recovery must never release the
+      // rate slot of another land attempt for the same claim and clock tick.
       const event = JSON.stringify([
         claim.subject,
         claim.repo,
         claim.kind,
         claim.ref,
+        ...(landAttempt === undefined ? [] : [landAttempt]),
       ]);
       let reservation: Awaited<ReturnType<AttestationRateLimiter['reserve']>>;
       try {
@@ -948,18 +1001,143 @@ export function createServer(config: ServerConfig): Server {
     return { contributions, reservations };
   }
 
+  /** Keep journal failures distinct from exceptions thrown by a caller's policy. */
+  async function writeLandEffects<T>(write: Promise<T>): Promise<T> {
+    try {
+      return await write;
+    } catch (error) {
+      throw new LandEffectsError(error);
+    }
+  }
+
+  // The writer can cancel only while it owns the outbox. After a crash a
+  // peer takes over publication by CAS, so a late writer cannot refund a
+  // successor the peer is about to persist. The signed chain decides forks.
+  async function settleReservation(
+    name: string,
+    heads: HeadStore,
+    key: string,
+    effects: LandEffects,
+    reservation: LandReservation,
+    version: string,
+    failure?: 'unwritten' | 'unknown'
+  ): Promise<'committed' | 'cancelled' | 'pending'> {
+    const backend = rawMetaBackend(name);
+    if (!hasConditionalWrites(backend))
+      throw new Error('land reservations require conditional writes');
+    const { id, agents, successor, phase } = reservation;
+    if (
+      successor.id !== effects.head ||
+      successor.view !== effects.view ||
+      successor.repo !== name ||
+      (reservation.slotVersion !== null &&
+        typeof reservation.slotVersion !== 'string') ||
+      (reservation.deadlineMs !== null &&
+        !Number.isSafeInteger(reservation.deadlineMs)) ||
+      !Array.isArray(agents) ||
+      agents.some((agent) => typeof agent !== 'string') ||
+      key !== `meta/land-effects/${effects.head}-${id}`
+    ) {
+      throw new BudgetStateError('corrupt_state', 'invalid land reservation');
+    }
+    const transition = async (next: LandReservation['phase']) => {
+      const written = await backend.putIf(
+        key,
+        encodeRecord({
+          ...effects,
+          reservation: { ...reservation, phase: next },
+        }),
+        { version }
+      );
+      if (written.status === 'conflict') return false;
+      version = written.version;
+      return true;
+    };
+    if (
+      phase === 'publishing' &&
+      heads.history(effects.view)[successor.version]?.id === effects.head
+    )
+      return 'committed';
+    // The grace period postpones takeover, never visibility of a durable winner.
+    const active =
+      failure === undefined &&
+      Date.parse(now()) - reservation.startedAt < 60_000;
+    if (active && phase === 'preparing') return 'pending';
+    if (phase === 'publishing' || phase === 'recovering') {
+      let durable = await HeadStore.load(name, backend);
+      const winner = durable.history(effects.view)[successor.version];
+      if (winner === undefined && active && phase === 'publishing')
+        return 'pending';
+      // A timed-out create can still arrive after an empty read. Only a
+      // definite no-write failure lets the original publisher cancel here.
+      if (
+        winner === undefined &&
+        (failure !== 'unwritten' || phase === 'recovering')
+      ) {
+        if (phase === 'publishing' && !(await transition('recovering')))
+          return 'pending';
+        const slot = await HeadSlot.open(backend, successor);
+        const expired =
+          reservation.deadlineMs !== null &&
+          Date.parse(now()) >= reservation.deadlineMs;
+        if (slot === undefined) {
+          durable = await HeadStore.load(name, backend);
+        } else if (slot.version === reservation.slotVersion) {
+          if (!expired) {
+            await durable.advance(successor, slot);
+          } else if (!(await slot.fence())) {
+            // A late head won or a peer fenced the same empty slot. Read the
+            // verified winner before choosing whether to keep the charge.
+            durable = await HeadStore.load(name, backend);
+          }
+        }
+        // A different fence version also proves the old write cannot land.
+      }
+      // A warm cache predating a peer commit may lack its objects and ops.
+      // Reopen the whole snapshot instead of importing just the signed tip.
+      const chain = durable.history(effects.view);
+      const tip = chain.at(-1);
+      if (tip !== undefined && tip.version >= successor.version) {
+        if (
+          repoCache.get(name)?.headRecords === heads &&
+          tip.version > (heads.current(effects.view)?.version ?? -1)
+        )
+          evictRepo(name);
+        if (chain[successor.version]?.id === effects.head) return 'committed';
+      }
+    } else if (phase !== 'preparing' && phase !== 'cancelled') {
+      throw new BudgetStateError(
+        'corrupt_state',
+        'invalid land reservation phase'
+      );
+    }
+    if (phase !== 'cancelled' && !(await transition('cancelled')))
+      return 'pending';
+    await (await ledgerFor(name)).releaseLand(effects.head, id, agents);
+    return 'cancelled';
+  }
+
   // Apply a committed land's secondary durable effects from a write-ahead
-  // record. Fixed per-head meter keys and content-addressed contributions make
-  // retries idempotent after any partial failure.
+  // record. Contributions are content-addressed; legacy pre-THA-116 meter
+  // entries replay idempotently through the atomic budget contract.
   async function recoverLandEffects(
     name: string,
-    repo: Repo,
-    openingRegistry?: AgentRegistry
+    heads: HeadStore,
+    failed?: { key: string; outcome: 'unwritten' | 'unknown' }
   ): Promise<void> {
-    const backend = metaBackend(name);
-    const keys = [...(await backend.list('meta/land-effects/'))].sort();
+    const backend = rawMetaBackend(name);
+    const keys =
+      failed === undefined
+        ? [...(await backend.list('meta/land-effects/'))].sort()
+        : [failed.key];
     for (const key of keys) {
-      const bytes = await backend.get(key);
+      if (key.slice('meta/land-effects/'.length).includes('/')) continue;
+      const current = hasConditionalWrites(backend)
+        ? await backend.getVersioned(key)
+        : undefined;
+      const bytes = hasConditionalWrites(backend)
+        ? current?.bytes
+        : await backend.get(key);
       if (bytes === undefined) continue;
       const effects = decodeRecord(bytes) as LandEffects;
       if (
@@ -975,9 +1153,26 @@ export function createServer(config: ServerConfig): Server {
       ) {
         throw new Error(`stored land effects are invalid: ${key}`);
       }
-      const committed = repo.headRecords
-        .history(effects.view)
-        .some((record) => record.id === effects.head);
+      let committed: boolean;
+      if (effects.reservation !== undefined) {
+        if (current === undefined)
+          throw new Error('missing conditional land outbox');
+        const outcome = await settleReservation(
+          name,
+          heads,
+          key,
+          effects,
+          effects.reservation,
+          current.version,
+          failed?.outcome
+        );
+        if (outcome === 'pending') continue;
+        committed = outcome === 'committed';
+      } else {
+        committed = heads
+          .history(effects.view)
+          .some((record) => record.id === effects.head);
+      }
       if (!committed) {
         await releaseAttestationReservations(
           effects.attestationReservations ?? []
@@ -985,35 +1180,23 @@ export function createServer(config: ServerConfig): Server {
         await backend.delete(key);
         continue;
       }
-      for (const meter of effects.meters) {
-        if (
-          typeof meter.agent !== 'string' ||
-          !Number.isSafeInteger(meter.changes) ||
-          meter.changes < 0
-        ) {
-          throw new Error(`stored land meter is invalid: ${key}`);
-        }
-        const meterKey = `meter-land/${effects.head}/${encodeURIComponent(meter.agent)}`;
-        const meterBytes = encodeRecord({
-          head: effects.head,
-          agent: meter.agent,
-          changes: meter.changes,
-          spend: SPEND_PER_LAND,
-        });
-        let created = false;
-        if (backend.putIfAbsent !== undefined) {
-          created = await backend.putIfAbsent(meterKey, meterBytes);
-        } else if ((await backend.get(meterKey)) === undefined) {
-          await backend.put(meterKey, meterBytes);
-          created = true;
-        }
-        // On open, the registry has replayed every delta already in storage.
-        // During live retries it already charged the land at commit.
-        if (
-          created &&
-          openingRegistry?.delegationFor(meter.agent) !== undefined
-        ) {
-          openingRegistry.record(meter.agent, meter.changes, SPEND_PER_LAND);
+      if (effects.meters.length > 0) {
+        const ledger = await ledgerFor(name);
+        const recoveredAt = Date.parse(now());
+        for (const meter of effects.meters) {
+          if (
+            typeof meter.agent !== 'string' ||
+            !Number.isSafeInteger(meter.changes) ||
+            meter.changes < 0
+          ) {
+            throw new Error(`stored land meter is invalid: ${key}`);
+          }
+          await ledger.recoverLegacyMeter({
+            headId: effects.head,
+            agent: meter.agent,
+            changes: meter.changes,
+            now: recoveredAt,
+          });
         }
       }
       if (effects.contributions.length > 0) {
@@ -1039,57 +1222,6 @@ export function createServer(config: ServerConfig): Server {
     }
   }
 
-  // Build the durable AgentRegistry for a repo: register every persisted grant,
-  // replay the persisted meters, then apply revocations. Load order matters —
-  // record() throws for an unregistered agent, so grants must be registered
-  // before their meters replay; revocations apply last.
-  async function buildRegistry(name: string): Promise<AgentRegistry> {
-    const reg = new AgentRegistry();
-    const b = metaBackend(name);
-    for (const key of await b.list('grant/')) {
-      const bytes = await b.get(key);
-      if (bytes !== undefined) {
-        try {
-          reg.register(decodeRecord(bytes) as Delegation);
-        } catch {
-          // skip a corrupt/invalid persisted grant
-        }
-      }
-    }
-    for (const key of await b.list('meter/')) {
-      const bytes = await b.get(key);
-      if (bytes !== undefined) {
-        const agent = key.slice('meter/'.length);
-        const m = decodeRecord(bytes) as { changes: number; spend: number };
-        try {
-          // replayMeter, not record: restoring durable lifetime totals must not
-          // stamp them into the current hour's rate window (P9).
-          reg.replayMeter(agent, m.changes, m.spend);
-        } catch {
-          // a meter for an agent with no grant — skip
-        }
-      }
-    }
-    for (const key of await b.list('meter-land/')) {
-      const bytes = await b.get(key);
-      if (bytes === undefined) continue;
-      try {
-        const meter = decodeRecord(bytes) as {
-          agent: string;
-          changes: number;
-          spend: number;
-        };
-        reg.replayMeter(meter.agent, meter.changes, meter.spend);
-      } catch {
-        // A corrupt or orphaned delta confers no additional usage authority.
-      }
-    }
-    for (const key of await b.list('revoked/')) {
-      reg.revoke(key.slice('revoked/'.length));
-    }
-    return reg;
-  }
-
   async function getRepo(name: string): Promise<Repo | undefined> {
     const cached = repoCache.get(name);
     if (cached !== undefined) {
@@ -1108,24 +1240,29 @@ export function createServer(config: ServerConfig): Server {
       const loaded = repoCache.get(name);
       if (loaded !== undefined) return loaded;
       const openStarted = performance.now();
-      const repo = await platform.openDurable(name, config.backend);
-      if (
-        repo.headRecords.owner !== undefined &&
-        repo.headRecords.owner !== meta.owner
-      ) {
-        throw new Error(
-          `signed-head owner disagrees with repo metadata: ${name}`
-        );
-      }
-      // Signed history is authoritative for shared views. Raw view/* values may
-      // still hold local or legacy projections, but they are never trust input.
+      const repo = await platform.openDurable(
+        name,
+        config.backend,
+        async (heads) => {
+          if (heads.owner !== undefined && heads.owner !== meta.owner) {
+            throw new Error(
+              `signed-head owner disagrees with repo metadata: ${name}`
+            );
+          }
+          try {
+            await recoverLandEffects(name, heads);
+            // A peer may have published and deleted its outbox since the initial
+            // head load. Check the next slot even when the journal scan was empty.
+            for (const view of heads.views()) await heads.refresh(view);
+          } catch (error) {
+            throw new LandEffectsError(error);
+          }
+        }
+      );
       for (const view of repo.headRecords.views()) {
         const current = repo.headRecords.current(view);
-        if (current !== undefined) {
-          repo.log.view(view, current.heads);
-        }
+        if (current !== undefined) repo.log.view(view, current.heads);
       }
-      await recoverLandEffects(name, repo, await registryFor(name));
       repoCache.set(name, repo);
       // Opening may have finished a recall that carries pending reveals.
       refreshRevealSchedule(name);
@@ -1231,7 +1368,7 @@ export function createServer(config: ServerConfig): Server {
     void cursorRegistry.release(name).catch(() => {});
     repoCache.delete(name);
     platform.forget(name);
-    registries.delete(name);
+    ledgers.delete(name);
     provenances.delete(name);
     vetoes.delete(name);
     reviews.delete(name);
@@ -1250,7 +1387,7 @@ export function createServer(config: ServerConfig): Server {
   function trimRepoCache(keep?: string): void {
     const names = new Set([
       ...repoCache.keys(),
-      ...registries.keys(),
+      ...ledgers.keys(),
       ...provenances.keys(),
       ...vetoes.keys(),
       ...reviews.keys(),
@@ -2309,7 +2446,7 @@ export function createServer(config: ServerConfig): Server {
           }
           evictRepo(name);
           revealSchedule.delete(name);
-          registries.delete(name);
+          ledgers.delete(name);
           provenances.delete(name);
           vetoes.delete(name);
           reviews.delete(name);
@@ -2628,10 +2765,31 @@ export function createServer(config: ServerConfig): Server {
       }
       let authorized = signer === meta.owner;
       if (!authorized && repoPolicy.release.creators === 'delegates') {
-        const registry = await registryFor(name);
-        authorized =
-          registry.delegationFor(signer) !== undefined &&
-          !registry.isRevoked(signer);
+        let ledger: DelegationLedger;
+        try {
+          ledger = await ledgerFor(name);
+        } catch (error) {
+          return ledgerErrorResponse(error);
+        }
+        const check = await ledger.checkDelegate(signer, {
+          now: Date.parse(now()),
+        });
+        if (check.allow) {
+          authorized = true;
+        } else if (
+          check.code === 'storage_unavailable' ||
+          check.code === 'clock_skew' ||
+          check.code === 'stale_counter' ||
+          check.code === 'corrupt_state'
+        ) {
+          return json(503, {
+            error: check.reason,
+            code:
+              check.code === 'storage_unavailable'
+                ? 'budget_storage_unavailable'
+                : check.code,
+          });
+        }
       }
       if (!authorized && repoPolicy.release.creators === 'allowList') {
         authorized = repoPolicy.release.allow.includes(signer);
@@ -3656,16 +3814,45 @@ export function createServer(config: ServerConfig): Server {
       return json(400, { error: 'malformed bundle' });
     }
     return withRepoLock(name, async () => {
-      // Owner-or-delegate gate INSIDE the lock: re-check against the one-true
-      // registry AFTER acquiring the lock, so a revoke that ran just before is
-      // seen. The owner is always authorized; a non-owner must hold a
-      // non-revoked delegation for this repo.
+      // Owner-or-delegate gate INSIDE the lock: re-check against authoritative
+      // shared delegation state so peer revocations and expiry take effect at once.
       if (signer !== meta.owner) {
-        const reg = await registryFor(name);
-        if (
-          !(reg.delegationFor(signer) !== undefined && !reg.isRevoked(signer))
-        )
+        let ledger: DelegationLedger;
+        try {
+          ledger = await ledgerFor(name);
+        } catch (error) {
+          return ledgerErrorResponse(error);
+        }
+        const check = await ledger.checkDelegate(signer, {
+          now: Date.parse(now()),
+        });
+        if (!check.allow) {
+          if (
+            check.code === 'storage_unavailable' ||
+            check.code === 'clock_skew' ||
+            check.code === 'stale_counter' ||
+            check.code === 'corrupt_state'
+          ) {
+            return json(503, {
+              error: check.reason,
+              code:
+                check.code === 'storage_unavailable'
+                  ? 'budget_storage_unavailable'
+                  : check.code,
+            });
+          }
+          if (
+            check.code === 'revoked' ||
+            check.code === 'not_yet_valid' ||
+            check.code === 'expired'
+          ) {
+            return json(403, {
+              error: `not authorized to write this repo: ${check.reason}`,
+              code: check.code,
+            });
+          }
           return json(403, { error: 'not authorized to write this repo' });
+        }
       }
       return quotaMutation(name, meta.owner, false, async () => {
         await quotas.preflight(bundle.objects);
@@ -3704,6 +3891,17 @@ export function createServer(config: ServerConfig): Server {
     const parsed = safeParseJson(body);
     if (parsed === undefined || parsed === null || typeof parsed !== 'object') {
       return json(400, { error: 'invalid JSON body' });
+    }
+    if (
+      Object.hasOwn(parsed, 'spend') ||
+      Object.hasOwn(parsed, 'cost') ||
+      Object.hasOwn(parsed, 'meter')
+    ) {
+      return json(400, {
+        error:
+          'client-reported spend is not accepted without verifiable metering evidence',
+        code: 'unverified_spend',
+      });
     }
     const {
       fromHeads,
@@ -3761,20 +3959,22 @@ export function createServer(config: ServerConfig): Server {
           code: 'owner_signature_required',
         });
       }
+      // Recovery can invalidate an older snapshot. A cold open performs its
+      // own recovery before loading the operations and objects.
+      const cached = repoCache.get(name);
+      if (cached !== undefined) {
+        try {
+          await recoverLandEffects(name, cached.headRecords);
+        } catch (error) {
+          return ledgerErrorResponse(
+            error,
+            'pending land bookkeeping could not be recovered'
+          );
+        }
+      }
       const repo = await getRepo(name);
       if (repo === undefined) {
         return json(404, { error: `no repo ${name}` });
-      }
-      // Reopening can replace the registry while recovering pending charges.
-      const reg = await registryFor(name);
-      try {
-        await recoverLandEffects(name, repo);
-      } catch (error) {
-        return json(500, {
-          error: `pending land bookkeeping could not be recovered: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        });
       }
       // Every head must be an op the server has already ingested; a reference to
       // unknown history means the closure is partial and land would be wrong.
@@ -3852,8 +4052,51 @@ export function createServer(config: ServerConfig): Server {
         reachableOps(repo.log.ops(), decoded.heads)
       );
       if (!snapshot.ok) return headError(400, snapshot);
-      const priorInto = [...current.heads];
+      // Only new delegate operations require budget storage. An owner may
+      // still advance a signed head on a backend without conditional writes.
+      const priorSet = new Set(
+        reachableOps(repo.log.ops(), current.heads).map((op) => op.id)
+      );
+      const incoming = reachableOps(repo.log.ops(), fromHeads).filter(
+        (op) => !priorSet.has(op.id)
+      );
+      const agents = [
+        ...new Set(
+          incoming
+            .map((op) => op.author)
+            .filter((author) => author !== meta.owner)
+        ),
+      ];
+      let ledger: DelegationLedger | undefined;
+      if (agents.length > 0) {
+        try {
+          ledger = await ledgerFor(name);
+        } catch (error) {
+          return ledgerErrorResponse(
+            error,
+            'delegation budget storage is unavailable'
+          );
+        }
+      }
       repo.log.view(target, current.heads);
+      const effectsBackend = rawMetaBackend(name);
+      let headSlot: HeadSlot | undefined;
+      if (hasConditionalWrites(effectsBackend)) {
+        try {
+          headSlot = await HeadSlot.open(effectsBackend, decoded);
+        } catch (error) {
+          return ledgerErrorResponse(error);
+        }
+        if (headSlot === undefined) {
+          repoCache.delete(name);
+          platform.forget(name);
+          return headError(409, {
+            ok: false,
+            code: 'fork',
+            message: 'signed successor already committed',
+          });
+        }
+      }
       // Ephemeral in-memory source view: reuse a constant name so the view
       // count stays bounded. Safe because withRepoLock serializes land calls
       // per repo — each land overwrites the view before reading it. It lives
@@ -3877,6 +4120,10 @@ export function createServer(config: ServerConfig): Server {
       // caller can tell a conflict from a veto from a policy rule. The first
       // gate that refuses sets it (`all` stops there).
       const refusal: { code?: LandRefusalCode } = {};
+      let budgetRefusal:
+        | { code: DelegationDenyCode; checkpoint: BudgetCheckpoint | null }
+        | undefined;
+      let storageFailure: { code: string; reason: string } | undefined;
       const tagged =
         (code: LandRefusalCode, gate: LandPolicy): LandPolicy =>
         async (p) => {
@@ -3892,10 +4139,35 @@ export function createServer(config: ServerConfig): Server {
         ...repoPolicyGates(repoPolicy, provLog).map((gate) =>
           tagged('policy_denied', gate)
         ),
-        tagged(
-          'delegation_denied',
-          delegationPolicy(reg, (a) => a === meta.owner)
-        ),
+        tagged('delegation_denied', async (p) => {
+          if (ledger === undefined) return { allow: true };
+          const pre = await ledger.preflightLand({
+            headId: decoded.id,
+            ops: p.incomingOps,
+            exempt: (a) => a === meta.owner,
+            now: Date.parse(now()),
+          });
+          if (!pre.allow) {
+            if (
+              pre.code === 'storage_unavailable' ||
+              pre.code === 'clock_skew' ||
+              pre.code === 'stale_counter' ||
+              pre.code === 'corrupt_state'
+            ) {
+              storageFailure = {
+                code:
+                  pre.code === 'storage_unavailable'
+                    ? 'budget_storage_unavailable'
+                    : pre.code,
+                reason: pre.reason,
+              };
+            } else {
+              budgetRefusal = { code: pre.code, checkpoint: pre.checkpoint };
+            }
+            return { allow: false, reason: pre.reason };
+          }
+          return { allow: true };
+        }),
         tagged(
           'vetoed',
           blockOnVeto(
@@ -3924,23 +4196,116 @@ export function createServer(config: ServerConfig): Server {
           )
         );
       }
+      // A lost creation reply may still leave a durable journal. Recover that
+      // attempt by key, even if the caller never received its version.
+      let journal: 'none' | 'creating' | 'written' = 'none';
+      // Final atomic budget consumption gate: runs only after every read-only
+      // policy, scope, veto and reputation gate allowed, linearizing via `putIf`
+      // keyed by `(agent, decoded.id)` before the signed head advances.
+      gates.push(
+        tagged('delegation_denied', async (p) => {
+          if (reservation === undefined) return { allow: true };
+          if (ledger === undefined || !hasConditionalWrites(effectsBackend))
+            throw new LandEffectsError(
+              'land reservations require conditional writes'
+            );
+          journal = 'creating';
+          const held = await writeLandEffects(
+            effectsBackend.putIf(effectsKey, encodeRecord(effects), {
+              absent: true,
+            })
+          );
+          if (held.status !== 'written')
+            throw new LandEffectsError('land reservation conflict');
+          journal = 'written';
+          const consumed = await ledger.consumeForLand({
+            headId: decoded.id,
+            ops: p.incomingOps,
+            exempt: (a) => a === meta.owner,
+            reservation: {
+              id: reservation.id,
+              isPending: async () =>
+                (await effectsBackend.getVersioned(effectsKey))?.version ===
+                held.version,
+            },
+          });
+          if (!consumed.allow) {
+            if (
+              consumed.code === 'storage_unavailable' ||
+              consumed.code === 'clock_skew' ||
+              consumed.code === 'stale_counter' ||
+              consumed.code === 'corrupt_state'
+            ) {
+              storageFailure = {
+                code:
+                  consumed.code === 'storage_unavailable'
+                    ? 'budget_storage_unavailable'
+                    : consumed.code,
+                reason: consumed.reason,
+              };
+            } else {
+              budgetRefusal = {
+                code: consumed.code,
+                checkpoint: consumed.checkpoint,
+              };
+            }
+            return { allow: false, reason: consumed.reason };
+          }
+          // Recovery needs the earliest deadline for the entire batch,
+          // including when the writer crashes during the journal write.
+          const checkExpiry = () => {
+            const at = Date.parse(now());
+            const expired = consumed.snapshots.find(
+              ({ limits }) =>
+                limits.notAfterMs !== null && at >= limits.notAfterMs
+            );
+            if (expired === undefined) return undefined;
+            budgetRefusal = { code: 'expired', checkpoint: expired.checkpoint };
+            return {
+              allow: false as const,
+              reason: `delegation for agent ${expired.delegationKey} expired at ${expired.expiry.notAfter}`,
+            };
+          };
+          let deadlineMs: number | null = null;
+          for (const { limits } of consumed.snapshots) {
+            if (
+              limits.notAfterMs !== null &&
+              (deadlineMs === null || limits.notAfterMs < deadlineMs)
+            )
+              deadlineMs = limits.notAfterMs;
+          }
+          let version = held.version;
+          const transition = async (phase: LandReservation['phase']) => {
+            const written = await writeLandEffects(
+              effectsBackend.putIf(
+                effectsKey,
+                encodeRecord({
+                  ...effects,
+                  reservation: { ...reservation, phase, deadlineMs },
+                }),
+                { version }
+              )
+            );
+            if (written.status !== 'written')
+              throw new LandEffectsError('publication was taken over');
+            version = written.version;
+          };
+          const beforePublish = checkExpiry();
+          if (beforePublish !== undefined) return beforePublish;
+          await transition('publishing');
+          // No head write has been issued by this caller. If the journal
+          // reply was slow, cancel by CAS before returning the refusal.
+          const expired = checkExpiry();
+          if (expired !== undefined) {
+            await transition('cancelled');
+            return expired;
+          }
+          return { allow: true };
+        })
+      );
       // Prepare secondary effects before committing authority, then durably
       // stage them. Recovery applies only outboxes whose head actually landed.
-      const priorSet = new Set(
-        reachableOps(repo.log.ops(), priorInto).map((op) => op.id)
-      );
-      const incoming = reachableOps(repo.log.ops(), fromHeads).filter(
-        (op) => !priorSet.has(op.id)
-      );
-      const countByAuthor = new Map<string, number>();
-      for (const op of incoming) {
-        if (op.author !== meta.owner) {
-          countByAuthor.set(op.author, (countByAuthor.get(op.author) ?? 0) + 1);
-        }
-      }
-      const meters = [...countByAuthor]
-        .filter(([agent]) => reg.delegationFor(agent) !== undefined)
-        .map(([agent, changes]) => ({ agent, changes }));
+      const attemptId = agents.length === 0 ? undefined : crypto.randomUUID();
       const attestationSummary = emptyAttestationSummary(receivedClaims);
       let prepared: PreparedAttestations = {
         contributions: [],
@@ -3981,25 +4346,52 @@ export function createServer(config: ServerConfig): Server {
           [...eligible.entries()]
             .sort(([left], [right]) => left.localeCompare(right))
             .map(([, claim]) => claim),
-          attestationSummary
+          attestationSummary,
+          attemptId
         );
       }
+      const reservation: LandReservation | undefined =
+        attemptId === undefined
+          ? undefined
+          : {
+              id: attemptId,
+              phase: 'preparing',
+              slotVersion: headSlot?.version ?? null,
+              deadlineMs: null,
+              startedAt: Date.parse(now()),
+              agents,
+              successor: decoded,
+            };
       const effects: LandEffects = {
+        ...(reservation === undefined ? {} : { reservation }),
         repo: name,
         view: target,
         head: decoded.id,
-        meters,
+        meters: [],
         contributions: prepared.contributions,
         attestationReservations: prepared.reservations,
       };
-      const effectsBackend = metaBackend(name);
-      const effectsKey = `meta/land-effects/${decoded.id}`;
+      const effectsKey = `meta/land-effects/${decoded.id}${reservation === undefined ? '' : '-' + reservation.id}`;
+      const settleFailure = async (outcome: 'unwritten' | 'unknown') => {
+        // Until journal creation is acknowledged no head write can start.
+        // Free this attempt's slots even if the journal read also fails.
+        if (journal !== 'written')
+          await releaseAttestationReservations(prepared.reservations);
+        if (journal !== 'none')
+          await recoverLandEffects(name, repo.headRecords, {
+            key: effectsKey,
+            outcome,
+          });
+      };
       return withRepoRevision(name, async () => {
         try {
-          await effectsBackend.put(effectsKey, encodeRecord(effects));
+          if (reservation === undefined) {
+            await effectsBackend.put(effectsKey, encodeRecord(effects));
+            journal = 'written';
+          }
         } catch (error) {
           await releaseAttestationReservations(prepared.reservations);
-          throw error;
+          return ledgerErrorResponse(error);
         }
 
         let result: LandResult;
@@ -4010,30 +4402,42 @@ export function createServer(config: ServerConfig): Server {
             author: PublicIdentity.fromDid(signer),
             policy: all(...gates),
             headRecord: decoded,
+            headSlot,
           });
         } catch (error) {
-          if (meters.length > 0) {
-            // The signed head may have committed before the write failed.
-            // Reopen against durable history to settle the pending charge,
-            // keeping the registry so its hourly window survives the retry.
+          // A lost reply can mean the head is already durable. Leave the
+          // journal intact if the authoritative outcome cannot be read.
+          const unwritten =
+            error instanceof LandEffectsError ||
+            (error instanceof BackendError && error.code === 'unavailable');
+          try {
+            await settleFailure(unwritten ? 'unwritten' : 'unknown');
+          } catch (recoveryError) {
+            return ledgerErrorResponse(recoveryError);
+          } finally {
             repoCache.delete(name);
             platform.forget(name);
-          } else {
-            await effectsBackend.delete(effectsKey).catch(() => {});
-            await releaseAttestationReservations(prepared.reservations);
           }
+          if (error instanceof LandEffectsError)
+            return ledgerErrorResponse(error.cause);
+          if (error instanceof HeadVerificationError)
+            return headError(409, error.verification);
           throw error;
         }
         if (!result.landed) {
-          await effectsBackend.delete(effectsKey).catch(() => {});
-          await releaseAttestationReservations(prepared.reservations);
-        } else {
-          // Charge the committed head exactly once under the repo lock.
-          // A failed or unacknowledged write leaves the outbox for recovery.
-          for (const meter of meters) {
-            reg.record(meter.agent, meter.changes, SPEND_PER_LAND);
+          try {
+            await settleFailure('unwritten');
+          } catch (error) {
+            return ledgerErrorResponse(error);
           }
-          await recoverLandEffects(name, repo).catch(() => {});
+          if (storageFailure !== undefined) {
+            return json(503, {
+              error: storageFailure.reason,
+              code: storageFailure.code,
+            });
+          }
+        } else {
+          await recoverLandEffects(name, repo.headRecords).catch(() => {});
           attestationSummary.issued = prepared.contributions.length;
           recordAttestationSummary(attestationSummary);
         }
@@ -4043,7 +4447,19 @@ export function createServer(config: ServerConfig): Server {
           ...result,
           ...(result.landed ? { head: encodeHeadRecord(decoded) } : {}),
           ...(result.landed ? { attestations: attestationSummary } : {}),
-          ...(result.landed ? {} : { code: refusal.code ?? 'nothing_to_land' }),
+          ...(result.landed
+            ? {}
+            : {
+                code: refusal.code ?? 'nothing_to_land',
+                ...(budgetRefusal === undefined
+                  ? {}
+                  : {
+                      budgetCode: budgetRefusal.code,
+                      ...(budgetRefusal.checkpoint === null
+                        ? {}
+                        : { checkpoint: budgetRefusal.checkpoint }),
+                    }),
+              }),
         });
       });
     });
@@ -4098,32 +4514,45 @@ export function createServer(config: ServerConfig): Server {
       return json(400, { error: 'invalid delegation signature' });
     }
     return withRepoLock(name, async () => {
-      const reg = await registryFor(name);
-      // Revocation is terminal (P09): register() would replace the grant record
-      // but never clear the quarantine, so a re-grant would 200 yet leave the
-      // agent permanently blocked (and absent from GET /grants). Reject it
-      // explicitly so the terminal semantics are unambiguous — issue a fresh DID.
-      if (reg.isRevoked(d.agent)) {
-        return json(409, {
-          error:
-            'agent is revoked; revocation is terminal — grant a fresh identity',
-          code: 'revoked',
-        });
+      let ledger: DelegationLedger;
+      try {
+        ledger = await ledgerFor(name);
+      } catch (error) {
+        return ledgerErrorResponse(error);
       }
-      // register() can throw on a malformed delegation; map it to a 400 rather
-      // than letting it escape as a 500 (defense-in-depth after verifyDelegation).
       return withRepoRevision(name, async () => {
+        let granted: Awaited<ReturnType<DelegationLedger['grant']>>;
         try {
-          reg.register(d);
+          granted = await ledger.grant(d, { now: Date.parse(now()) });
         } catch {
           return json(400, { error: 'invalid delegation' });
         }
-        await metaBackend(name).put(`grant/${d.agent}`, encodeRecord(d));
+        if (!granted.ok) {
+          if (granted.code === 'revoked') {
+            return json(409, { error: granted.reason, code: 'revoked' });
+          }
+          if (granted.code === 'conflict') {
+            return json(409, { error: granted.reason, code: 'conflict' });
+          }
+          return json(503, {
+            error: granted.reason,
+            code:
+              granted.code === 'storage_unavailable'
+                ? 'budget_storage_unavailable'
+                : granted.code,
+          });
+        }
         return json(200, {
           agent: d.agent,
           paths: [...d.paths],
           maxChanges: d.maxChanges,
           maxSpend: d.maxSpend,
+          spendUnit: d.spendUnit ?? SPEND_UNIT,
+          maxChangesPerHour: d.maxChangesPerHour ?? null,
+          not_before: d.not_before ?? null,
+          not_after: d.not_after ?? null,
+          rollingWindowMs: d.rollingWindowMs ?? DEFAULT_ROLLING_WINDOW_MS,
+          delegationId: granted.delegationId,
         });
       });
     });
@@ -4178,14 +4607,46 @@ export function createServer(config: ServerConfig): Server {
           return json(404, { error: `no repo ${name}` });
         }
         return withRepoRevision(name, async () => {
+          let ledger: DelegationLedger | undefined;
+          try {
+            if (
+              !(await DelegationLedger.usesLegacyMembership(
+                rawMetaBackend(name),
+                agent
+              ))
+            )
+              ledger = await ledgerFor(name);
+          } catch (error) {
+            return ledgerErrorResponse(error);
+          }
           const recalled =
             recallBundle === undefined
               ? undefined
               : await ingestBundle(name, repo, recallBundle, signer, true);
-          const reg = await registryFor(name);
-          reg.revoke(agent);
-          await metaBackend(name).put(`revoked/${agent}`, encodeRecord(true));
-          return json(200, { agent, revoked: true, recalled });
+          if (ledger === undefined) {
+            // Commit the legacy tombstone and recalled objects in one batch.
+            await metaBackend(name).put(`revoked/${agent}`, encodeRecord(true));
+            return json(200, { agent, revoked: true, recalled });
+          }
+          const revoked = await ledger.revoke(agent, signer, {
+            now: Date.parse(now()),
+          });
+          if (!revoked.ok) {
+            const status = revoked.code === 'conflict' ? 409 : 503;
+            return json(status, {
+              error: revoked.reason,
+              code:
+                revoked.code === 'storage_unavailable'
+                  ? 'budget_storage_unavailable'
+                  : revoked.code,
+            });
+          }
+          return json(200, {
+            agent,
+            revoked: true,
+            recalled,
+            checkpoint: revoked.checkpoint,
+          });
         });
       })
     );
@@ -4198,30 +4659,99 @@ export function createServer(config: ServerConfig): Server {
     }
     if (url.searchParams.get('verify') === '1')
       return storedRecords(name, url, 'grant/');
-    const reg = await registryFor(name);
-    const b = metaBackend(name);
-    return paged({
-      url,
-      binding: `grants:${name}`,
-      repo: name,
-      revisionNow: repoRevisionNow(name),
-      createSource: async () => {
-        const scan = await b.openScan('grant/');
-        return backendPageSource(scan, async (key) => {
-          const bytes = await b.get(key);
-          if (bytes === undefined) return undefined;
-          try {
-            const delegation = decodeRecord(bytes) as Delegation;
-            return reg.isRevoked(delegation.agent)
-              ? undefined
-              : encodeDelegation(delegation);
-          } catch {
-            return undefined;
-          }
+    try {
+      return await paged({
+        url,
+        binding: `grants:${name}`,
+        repo: name,
+        revisionNow: repoRevisionNow(name),
+        createSource: async () => {
+          // A cursor owns this scan. Opening a full ledger here would replay
+          // unrelated delegates' histories even for a one-record cold page.
+          const backend = rawMetaBackend(name);
+          const readGrant = DelegationLedger.activeGrantReader(backend);
+          return backendPageSource(
+            await backend.openScan('grant/'),
+            async (key) => {
+              const agent = key.slice('grant/'.length);
+              if (agent.includes('/')) return undefined;
+              const grant = await readGrant(agent);
+              return grant === undefined ? undefined : encodeDelegation(grant);
+            }
+          );
+        },
+        render: (grants, nextCursor) => ({ grants, nextCursor }),
+      });
+    } catch (error) {
+      return ledgerErrorResponse(error);
+    }
+  }
+
+  /**
+   * Authenticated read/audit endpoint for one delegate's remaining allowance,
+   * consumed events, expiry, rejection reason, and authoritative checkpoint
+   * without exposing private content.
+   */
+  async function getGrantBudget(
+    name: string,
+    agent: string,
+    req: Request,
+    url: URL
+  ): Promise<Response> {
+    const nowMs = Date.parse(now());
+    const signer = await verifyRequest(
+      'GET',
+      url.pathname,
+      new Uint8Array(0),
+      headers(req),
+      nowMs
+    );
+    if (signer instanceof Response) return signer;
+    const meta = await readMeta(name);
+    if (meta === undefined) {
+      return json(404, { error: `no repo ${name}` });
+    }
+    if (signer !== meta.owner && signer !== agent) {
+      return json(403, {
+        error: 'not authorized to inspect this delegation budget',
+        code: 'forbidden',
+      });
+    }
+    const rawLimit = url.searchParams.get('eventsLimit');
+    let eventsLimit: number | undefined;
+    if (rawLimit !== null) {
+      const parsedLimit = Number(rawLimit);
+      if (
+        rawLimit.trim() === '' ||
+        !Number.isSafeInteger(parsedLimit) ||
+        parsedLimit < 1 ||
+        parsedLimit > 1_000
+      ) {
+        return json(400, {
+          error: 'eventsLimit must be an integer between 1 and 1000',
         });
-      },
-      render: (grants, nextCursor) => ({ grants, nextCursor }),
-    });
+      }
+      eventsLimit = parsedLimit;
+    }
+    try {
+      const ledger = await ledgerFor(name);
+      const report = await ledger.inspectBudget(agent, {
+        now: nowMs,
+        eventsLimit,
+      });
+      if (report === undefined) {
+        return json(404, {
+          error: `no delegation for agent ${agent}`,
+          code: 'not_found',
+        });
+      }
+      return json(200, { repo: name, ...report });
+    } catch (error) {
+      return ledgerErrorResponse(
+        error,
+        'delegation budget storage is unavailable'
+      );
+    }
   }
 
   /** Return the stored proofs for this repository across all subjects and hosts. */
@@ -4694,7 +5224,27 @@ export function createServer(config: ServerConfig): Server {
             ? malformedPath()
             : listContributions(name, url);
         }
-        // grants / revoke: GET+POST /repos/:name/grants and POST /repos/:name/revoke
+        // grants / budget / revoke: GET /repos/:name/grants/:agent/budget,
+        // GET+POST /repos/:name/grants, and POST /repos/:name/revoke
+        const grantBudgetMatch = path.match(
+          /^\/repos\/(.+)\/grants\/([^/]+)\/budget$/
+        );
+        if (grantBudgetMatch !== null && req.method === 'GET') {
+          const repoName = safeDecode(
+            grantBudgetMatch[1],
+            limits.maxFieldBytes
+          );
+          const agentDid = safeDecode(
+            grantBudgetMatch[2],
+            limits.maxFieldBytes
+          );
+          if (repoName === undefined || agentDid === undefined) {
+            return malformedPath();
+          }
+          const response = await getGrantBudget(repoName, agentDid, req, url);
+          response.headers.set('cache-control', 'no-store');
+          return response;
+        }
         const grantsMatch = path.match(/^\/repos\/(.+)\/grants$/);
         if (grantsMatch !== null && req.method === 'POST') {
           const repoName = safeDecode(grantsMatch[1], limits.maxFieldBytes);
@@ -4751,6 +5301,8 @@ export function createServer(config: ServerConfig): Server {
     try {
       return await server.fetch(req);
     } catch (error) {
+      if (error instanceof LandEffectsError)
+        return ledgerErrorResponse(error.cause);
       if (error instanceof ServedHeadUnavailable) {
         return json(503, { error: 'served head unavailable' });
       }

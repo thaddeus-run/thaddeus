@@ -1,5 +1,5 @@
 import type { Identity, PublicIdentity } from '@thaddeus.run/identity';
-import type { Conflict, HeadRecord, OpLog } from '@thaddeus.run/log';
+import type { Conflict, HeadRecord, HeadSlot, OpLog } from '@thaddeus.run/log';
 import { HeadStore, OpLog as OpLogClass, verifyHead } from '@thaddeus.run/log';
 import {
   type Backend,
@@ -94,6 +94,7 @@ export class Repo {
     author?: Identity | PublicIdentity;
     policy?: LandPolicy;
     headRecord?: HeadRecord;
+    headSlot?: HeadSlot;
   }): Promise<LandResult> {
     // `author` remains part of the policy proposal; the optional headRecord is
     // separately verified as the owner's authority for a shared projection.
@@ -175,7 +176,7 @@ export class Repo {
     // Persist signed authority before its derived in-memory/server projection.
     // If a later projection write fails, reopening hydrates it from HeadStore.
     if (opts.headRecord !== undefined) {
-      await this.headRecords.advance(opts.headRecord);
+      await this.headRecords.advance(opts.headRecord, opts.headSlot);
     }
     try {
       await this.log.repoint(into, mergedHeads);
@@ -243,12 +244,19 @@ export class Platform {
     return repo;
   }
 
-  // Re-open a durable scope: Store.open then OpLog.load (order matters), rebuilt.
-  async openDurable(name: string, backend: Backend): Promise<Repo> {
+  // Capture signed heads before loading the content they reference. A peer can
+  // upload and publish while recovery runs, so opening the store first could
+  // pair a new head with an older object or operation snapshot.
+  async openDurable(
+    name: string,
+    backend: Backend,
+    recoverHeads?: (heads: HeadStore) => Promise<void>
+  ): Promise<Repo> {
     const scopedBackend = scoped(backend, `repo/${name}/`);
+    const headRecords = await HeadStore.load(name, scopedBackend);
+    await recoverHeads?.(headRecords);
     const store = await MemoryStore.open(scopedBackend);
     const log = await OpLogClass.load(store, scopedBackend);
-    const headRecords = await HeadStore.load(name, scopedBackend);
     // Repair raw projections that track an older signed version, including a
     // failed post-commit repoint. A projection with other heads is unpublished
     // local work and must remain untouched.

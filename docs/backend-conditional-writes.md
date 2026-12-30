@@ -206,15 +206,15 @@ Other `Backend` methods (`get`, `put`, `delete`, `list`) do not use
 
 ## How the listed cases use it
 
-| Case                           | How it uses the contract                                                                                                                                                | Moved by           |
-| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
-| View re-points (`view/<name>`) | Read heads with their version, add the operation, `putIf` the new heads. The record names the operations, so a retry sees its own                                       | not scheduled      |
-| Nonce consumption              | Keeps `consumeNonce`. It also cleans expired nonces and enforces capacity, which one-key compare-and-swap cannot do. `DurableBackend` is `shared` for it already        | none needed        |
-| Delegation meters and budgets  | One record per meter and period. Increment with `putIf`, and refuse before writing when the new count passes the budget                                                 | THA-116            |
-| Reveal claiming                | `putIf` with `{ absent: true }` on a claim key. The winner reveals, and every other claimant reads the claim                                                            | the caller's issue |
-| Safe repository creation       | `putIf` with `{ absent: true }` on the repository record. A second creator gets `conflict` and reads who won                                                            | not scheduled      |
-| Idempotent ingestion           | Content-addressed keys need no versions: `putIfAbsent`, then compare bytes on `false`, as `HeadStore` already does                                                      | none needed        |
-| Land and revoke                | Both update one record conditionally, such as the delegation that grants the land. Whichever `putIf` comes first wins, and the other reads the result and decides again | THA-83             |
+| Case                           | How it uses the contract                                                                                                                                                                       | Moved by           |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
+| View re-points (`view/<name>`) | Read heads with their version, add the operation, `putIf` the new heads. The record names the operations, so a retry sees its own                                                              | not scheduled      |
+| Nonce consumption              | Keeps `consumeNonce`. It also cleans expired nonces and enforces capacity, which one-key compare-and-swap cannot do. `DurableBackend` is `shared` for it already                               | none needed        |
+| Delegation meters and budgets  | One record per delegation (`budget/v1/<hash>/state`) updated with `putIf`, paired with immutable `op/` receipts and sequential `log/` entries ([delegation-budgets.md](delegation-budgets.md)) | THA-116 (shipped)  |
+| Reveal claiming                | `putIf` with `{ absent: true }` on a claim key. The winner reveals, and every other claimant reads the claim                                                                                   | the caller's issue |
+| Safe repository creation       | `putIf` with `{ absent: true }` on the repository record. A second creator gets `conflict` and reads who won                                                                                   | not scheduled      |
+| Idempotent ingestion           | Content-addressed keys need no versions: `putIfAbsent`, then compare bytes on `false`, as `HeadStore` already does                                                                             | none needed        |
+| Land and revoke                | Both update one record conditionally, such as the delegation that grants the land. Whichever `putIf` comes first wins, and the other reads the result and decides again                        | THA-83             |
 
 The trusted service's landings (THA-67) do not need the first and last rows in
 that form. A service head chain is one immutable record per version, created

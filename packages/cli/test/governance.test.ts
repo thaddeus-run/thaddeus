@@ -155,16 +155,62 @@ describe('grants and rate caps', () => {
         )
       ).toBe(2);
     }
+    expect(
+      await run(
+        ['grant', mateDid, '--not-before', '2026-02-30T00:00:00Z'],
+        env(ownerWc, ownerHome)
+      )
+    ).toBe(2);
+    expect(
+      await run(
+        [
+          'grant',
+          mateDid,
+          '--not-before',
+          '2027-01-01T00:00:00Z',
+          '--not-after',
+          '2026-01-01T00:00:00Z',
+        ],
+        env(ownerWc, ownerHome)
+      )
+    ).toBe(2);
 
     expect(
       await run(
-        ['grant', mateDid, '--paths', 'src/**', '--max-changes-per-hour', '1'],
+        [
+          'grant',
+          mateDid,
+          '--paths',
+          'src/**',
+          '--max-changes-per-hour',
+          '1',
+          '--not-before',
+          '2020-01-01T00:00:00Z',
+          '--not-after',
+          '2099-01-01T00:00:00Z',
+        ],
         env(ownerWc, ownerHome)
       )
     ).toBe(0);
     const out: string[] = [];
     await run(['grants'], env(ownerWc, ownerHome, out));
     expect(out.join('\n')).toContain('1/h');
+    expect(out.join('\n')).toContain('2099-01-01T00:00:00Z');
+
+    const budgetOut: string[] = [];
+    expect(
+      await run(
+        ['grants', mateDid, '--json'],
+        env(ownerWc, ownerHome, budgetOut)
+      )
+    ).toBe(0);
+    const budget = JSON.parse(budgetOut.join('')) as Record<string, unknown>;
+    expect(budget).toMatchObject({
+      agent: mateDid,
+      eligible: true,
+      limits: { spendUnit: 'land', maxChangesPerHour: 1 },
+      expiry: { status: 'active' },
+    });
 
     await run(['clone', 'http://t', 'proj2', mateWc], env(mateWc, mateHome));
     const ownerClient = new Client(

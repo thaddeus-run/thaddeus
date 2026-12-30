@@ -375,11 +375,12 @@
       "version": "0.1.15-alpha",
       "dependencies": {
         "@thaddeus.run/identity": "workspace:*",
+        "@thaddeus.run/store": "workspace:*",
       },
       "devDependencies": {
         "@thaddeus.run/log": "workspace:*",
+        "@thaddeus.run/persist": "workspace:*",
         "@thaddeus.run/platform": "workspace:*",
-        "@thaddeus.run/store": "workspace:*",
         "@types/bun": "catalog:",
         "@typescript/native-preview": "catalog:",
         "tsdown": "catalog:",

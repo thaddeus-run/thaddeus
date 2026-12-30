@@ -8,7 +8,7 @@ import {
   signClaim,
   signContribution,
 } from '@thaddeus.run/reputation';
-import { encodeRecord } from '@thaddeus.run/store';
+import { encodeRecord, type ExpectedValue } from '@thaddeus.run/store';
 import { beforeAll, describe, expect, test } from 'bun:test';
 
 import { AttestationRateLimiter } from '../src/attestation-rate';
@@ -19,6 +19,7 @@ import {
   expectRejects,
   get,
   grantAgent,
+  land,
   landBody,
   post,
 } from './helpers';
@@ -244,10 +245,44 @@ describe('attestation rate limiter, security, and portable reputation', () => {
   test('binds repo/kind/ref/subject/sig, deduplicates claims, and shares rate limit across merge and release', async () => {
     const owner = Identity.create();
     const author = Identity.create();
+    const tick = Date.now();
+    class InterruptedJournal extends MemoryBackend {
+      fault: 'write' | 'readback' | 'reply' | undefined = 'write';
+      override async getVersioned(key: string) {
+        if (this.fault === 'readback' && key.includes('/land-effects/')) {
+          this.fault = 'reply';
+          throw new Error('journal readback unavailable');
+        }
+        return super.getVersioned(key);
+      }
+      override async putIf(
+        key: string,
+        bytes: Uint8Array,
+        expected: ExpectedValue
+      ) {
+        if (this.fault === 'write' && key.includes('/land-effects/')) {
+          this.fault = 'readback';
+          throw new Error('journal write unavailable');
+        }
+        const result = await super.putIf(key, bytes, expected);
+        if (this.fault === 'reply' && key.includes('/land-effects/')) {
+          this.fault = undefined;
+          throw new Error('lost journal reply');
+        }
+        return result;
+      }
+    }
+    const backend = new InterruptedJournal();
+    let interrupted = true;
     const srv = createServer({
-      backend: new MemoryBackend(),
+      backend,
+      now: () => new Date(tick).toISOString(),
       host: Identity.create(),
       attestationRateLimit: 1,
+      policy: () => {
+        if (interrupted) throw new Error('policy unavailable');
+        return { allow: true };
+      },
     });
     await setupDelegated(srv, 'delegated', owner, author);
     const first = makeOp('one.ts', author);
@@ -297,14 +332,14 @@ describe('attestation rate limiter, security, and portable reputation', () => {
       ),
       { ...c1, subj_sig: new Uint8Array(64) },
     ];
-    const landRes = await post(
-      srv,
-      '/repos/delegated/land',
-      await landBody(srv.fetch, 'delegated', [second.id], owner, 'main', {
-        contrib: [c1, c1, c2, ...badClaims].map(encodeClaim),
-      }),
-      owner
-    );
+    const contrib = [c1, c1, c2, ...badClaims].map(encodeClaim);
+    const submit = () =>
+      land(srv, 'delegated', [second.id], owner, { contrib });
+    expect((await expectRejects(submit())).message).toBe('policy unavailable');
+    interrupted = false;
+    expect((await submit()).status).toBe(503); // write and readback fail
+    expect((await submit()).status).toBe(503); // write commits, reply lost
+    const landRes = await submit();
     expect(await landRes.json()).toMatchObject({
       landed: true,
       attestations: {
@@ -319,6 +354,13 @@ describe('attestation rate limiter, security, and portable reputation', () => {
       ).json()
     ).toMatchObject({ attested: 1, counted: 1 });
 
+    // Recover past the grace period. A cancelled attempt must not release
+    // the successful same-tick retry's slot before the next release request.
+    const cold = createServer({
+      backend,
+      now: () => new Date(tick + 61_000).toISOString(),
+    });
+    expect((await get(cold, '/repos/delegated/views/main')).status).toBe(200);
     expect(
       (
         await post(

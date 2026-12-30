@@ -1,4 +1,9 @@
-import { type Delegation, verifyDelegation } from './delegation';
+import {
+  DEFAULT_ROLLING_WINDOW_MS,
+  type Delegation,
+  MAX_ROLLING_WINDOW_MS,
+  verifyDelegation,
+} from './delegation';
 
 // An agent's running totals against its delegation caps.
 export interface Usage {
@@ -6,27 +11,25 @@ export interface Usage {
   readonly spend: number;
 }
 
-// The fixed P9 rate-window span. The Delegation field is a count per trailing
-// hour, not a configurable window — see the design doc's non-goals.
-const HOUR_MS = 3_600_000;
-
-// The enforcement authority: verified delegations + a quarantine set + a
-// per-agent meter. Unlike ReputationLog (keep-and-label), this REJECTS invalid
-// grants — a forged delegation confers nothing. Spike — in-memory, single
-// process.
+// Lightweight in-memory enforcement helper for local/single-process use (e.g.
+// examples and unit tests). Production and multi-node deployments use
+// `DelegationLedger` over a `ConditionalBackend` so expiry, revocation, rolling
+// windows, and budget counters are durable and atomic across replicas.
 export class AgentRegistry {
   readonly #grants: Map<string, Delegation> = new Map();
   readonly #quarantine: Set<string> = new Set();
   readonly #meter: Map<string, { changes: number; spend: number }> = new Map();
-  // Timestamped landings inside the trailing hour, per agent — the P9 rate
-  // window. Pruned lazily on record/read; never persisted (a restart forgets
-  // the current hour, documented spike behavior).
   readonly #window: Map<string, { at: number; changes: number }[]> = new Map();
   readonly #now: () => number;
 
-  // The clock is injectable so window expiry is testable without sleeping.
+  // The clock is injectable so window and grant expiry are testable without sleeping.
   constructor(now: () => number = Date.now) {
     this.#now = now;
+  }
+
+  /** Current wall-clock time in ms from this registry's clock. */
+  now(): number {
+    return this.#now();
   }
 
   // Verify and store a delegation (one active per agent; re-register replaces).
@@ -42,10 +45,6 @@ export class AgentRegistry {
         `refusing to register an invalid delegation for ${d.agent}`
       );
     }
-    // Store a FROZEN DEEP COPY: the policy enforces on these fields WITHOUT
-    // re-checking the signature, so a caller mutating paths/caps (on the original
-    // or on the object delegationFor returns) must not be able to widen an
-    // already-verified grant.
     const copy: Delegation = Object.freeze({
       ...d,
       paths: Object.freeze([...d.paths]),
@@ -55,8 +54,7 @@ export class AgentRegistry {
   }
 
   // Quarantine an agent: delegationPolicy then rejects all its ops at land.
-  // Revocation is terminal — there is no unrevoke. Replace a compromised agent
-  // with a new identity.
+  // Revocation is terminal — there is no unrevoke.
   revoke(agent: string): void {
     this.#quarantine.add(agent);
   }
@@ -83,7 +81,6 @@ export class AgentRegistry {
       : { changes: u.changes, spend: u.spend };
   }
 
-  // Shared validation + lifetime accumulation for record/replayMeter.
   #accumulate(agent: string, changes: number, spend: number): void {
     if (!this.#grants.has(agent)) {
       throw new TypeError(
@@ -103,42 +100,40 @@ export class AgentRegistry {
     });
   }
 
-  // After a successful land: += `changes` (the number of ops landed, matching
-  // what delegationPolicy counts) and += spend for the agent. The policy never
-  // calls this — recording is the caller's post-land step. Re-registering a
-  // delegation does NOT reset the meter (the budget is a lifetime cap).
+  // After a successful land: += `changes` and += `spend` for the agent.
   record(agent: string, changes: number, spend = 0): void {
     this.#accumulate(agent, changes, spend);
     if (changes > 0) {
+      // A replacement grant can look back farther than the current one.
       const entries = this.#window.get(agent) ?? [];
       entries.push({ at: this.#now(), changes });
-      this.#window.set(agent, this.#prune(entries));
+      this.#window.set(agent, this.#prune(entries, MAX_ROLLING_WINDOW_MS));
     }
   }
 
-  // Restore persisted lifetime totals WITHOUT window accounting. The server's
-  // registry rebuild replays durable meters through this — recording them via
-  // record() would stamp an agent's whole history into the current hour and
-  // block it until the window slides.
+  // Restore persisted lifetime totals without stamping historical counts into
+  // the active rolling window.
   replayMeter(agent: string, changes: number, spend = 0): void {
     this.#accumulate(agent, changes, spend);
   }
 
-  // Changes landed within the trailing hour (the P9 rate-window numerator).
+  // Changes landed within the trailing rolling window.
   recentChanges(agent: string): number {
     const entries = this.#window.get(agent);
     if (entries === undefined) {
       return 0;
     }
-    const pruned = this.#prune(entries);
-    this.#window.set(agent, pruned);
+    const windowMs =
+      this.#grants.get(agent)?.rollingWindowMs ?? DEFAULT_ROLLING_WINDOW_MS;
+    const pruned = this.#prune(entries, windowMs);
     return pruned.reduce((sum, e) => sum + e.changes, 0);
   }
 
   #prune(
-    entries: readonly { at: number; changes: number }[]
+    entries: readonly { at: number; changes: number }[],
+    windowMs: number
   ): { at: number; changes: number }[] {
-    const cutoff = this.#now() - HOUR_MS;
+    const cutoff = this.#now() - windowMs;
     return entries.filter((e) => e.at > cutoff);
   }
 }

@@ -46,9 +46,9 @@ History & meaning
 
 Access & trust
   verify <repo> [--checkpoint FILE]  check signed history against independent receipts
-  grant  <did> [--paths a,b] [--max-changes N] [--max-spend N]  grant push to a DID/agent
+  grant  <did> [--paths a,b] [--max-changes N] [--max-spend N] [--not-before ISO] [--not-after ISO]  grant push to a DID/agent
   revoke <did>                                  revoke a grant and rotate keys
-  grants                                        list active grants
+  grants [did]                                  list active grants or inspect one delegate budget
   policy [set|clear]                            show or select repo land policy
   reputation <did>|export|import                inspect or move reputation
   schedule-reveal <path> --at <ISO>             make committed content public later
@@ -503,7 +503,7 @@ thaddeus query references <name> [--json]
   List immutable releases newest-first, or show one release with its signer,
   view snapshot, notes, and artifact metadata. JSON signatures are base64.`,
 
-  grant: `thaddeus grant <did> [--paths a,b] [--max-changes N] [--max-spend N] [--max-changes-per-hour N] [--json]
+  grant: `thaddeus grant <did> [--paths a,b] [--max-changes N] [--max-spend N] [--max-changes-per-hour N] [--not-before ISO] [--not-after ISO] [--rolling-window-ms MS] [--json]
 
   Grant <did> push access to the repo, scoped to --paths (globs, default **)
   and capped at --max-changes ops (default 1,000,000). Also shares the
@@ -512,11 +512,12 @@ thaddeus query references <name> [--json]
   is stale, since you can only share what you can decrypt.
   Delegates upload signed operations but cannot create branches or sign shared
   landings; the owner reviews their uploaded head IDs and signs the landing.
-  --max-spend caps successful lands per delegate in this repo (default 1,000,000).
-  Each land with new operations by the delegate costs one unit, regardless of
-  batch size. Retries cost nothing. Replacing the grant keeps the total.
+  --max-spend caps successful lands per delegate in this repo (default 1,000,000,
+  unit: land). Each land with new operations by the delegate costs one unit,
+  regardless of batch size. Retries cost nothing. Replacing the grant keeps the total.
   --max-changes-per-hour caps how many delegate-authored ops the owner may land
-  within any trailing hour (default: no hourly cap).`,
+  within any trailing rolling window (default 1 hour; override with --rolling-window-ms).
+  --not-before and --not-after set strict UTC ISO-8601 validity bounds (...Z).`,
 
   revoke: `thaddeus revoke <did> [--json]
 
@@ -527,9 +528,11 @@ thaddeus query references <name> [--json]
   Fresh clones no longer receive keys for recalled content; plaintext already
   read before revoke cannot be un-read.`,
 
-  grants: `thaddeus grants [--json]
+  grants: `thaddeus grants [did] [--json]
 
-  List the repo's active (non-revoked) delegations.`,
+  List the repo's active (non-revoked) delegations, or inspect one delegate's
+  durable budget allowance, expiry, consumed events, rejection reason, and
+  authoritative checkpoint (signed as repo owner or the delegate itself).`,
 
   policy: `thaddeus policy [--json]
 thaddeus policy set [--require-provenance] [--require-checks ci,proof]

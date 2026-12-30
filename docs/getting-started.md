@@ -287,7 +287,12 @@ Replacing the grant keeps the total. Upgrade the server before relying on this
 cap. Existing meter entries that recorded zero spend stay at zero.
 
 `--max-changes` limits the total number of operations. `--max-changes-per-hour`
-limits operations within any trailing hour. All three limits apply together.
+limits operations within any trailing rolling window (default 1 hour, durable
+across restarts and replicas). `--not-before` and `--not-after` set strict UTC
+validity bounds (`...Z`). All limits apply together. Inspect one delegate's
+remaining allowance, expiry and last rejection with `thaddeus grants <did>`. Use
+`thaddeus grants <did> --json` to see the most recent 100 events and audit
+entries. Set a custom window with `--rolling-window-ms`.
 
 The collaborator can then clone, read, edit and publish; every `push` re-wraps
 its new objects for all members, so the owner can read their work too:
