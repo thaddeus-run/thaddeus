@@ -1,6 +1,7 @@
 import type { Action, Proof } from '@thaddeus.run/authority';
 
 import type { HubEnv } from '../env';
+import type { DeliveryObjectRequest, DeliverySelection } from './delivery';
 
 /** The most bytes one uploaded file may hold. */
 export const PUT_LIMIT = 16 * 1024 * 1024;
@@ -57,6 +58,17 @@ export interface WorkspaceRequest {
   readonly digest: string;
   // For a patch: the digest its second proof carries.
   readonly readDigest?: string;
+}
+
+/**
+ * One call to `/api/trusted/delivery/v1/(manifest|objects)` as the Worker
+ * hands it to a tenant object after framing, credential and tenant checks.
+ */
+export interface DeliveryRpcRequest {
+  readonly token: string;
+  readonly proof: Proof;
+  readonly digest: string;
+  readonly input: DeliverySelection | DeliveryObjectRequest;
 }
 
 /** A refusal from the trusted service, with its stable code. */

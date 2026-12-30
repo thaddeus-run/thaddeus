@@ -57,11 +57,15 @@ import { Route as OpenOrgRepoChangesVersionRouteImport } from './routes/_open/$o
 import { Route as OpenOrgRepoTreeSplatRouteImport } from './routes/_open/$org/$repo/tree.$'
 import { Route as OpenOrgRepoWhyVersionRouteImport } from './routes/_open/$org/$repo/why.$version'
 import { Route as ApiChangesOrgRepoVersionRouteImport } from './routes/api/changes/$org/$repo/$version'
+import { Route as ApiDeliveryOrgRepoAuthorizeRouteImport } from './routes/api/delivery/$org/$repo/authorize'
 import { Route as ApiRawOrgRepoSplatRouteImport } from './routes/api/raw/$org/$repo/$'
 import { Route as ApiTrustedOrgRepoReleasesRouteImport } from './routes/api/trusted/$org/$repo/releases'
+import { Route as ApiTrustedDeliveryVersionManifestRouteImport } from './routes/api/trusted/delivery/$version/manifest'
+import { Route as ApiTrustedDeliveryVersionObjectsRouteImport } from './routes/api/trusted/delivery/$version/objects'
 import { Route as ApiWhyOrgRepoVersionRouteImport } from './routes/api/why/$org/$repo/$version'
 import { Route as ApiOrgsOrgMembersUserIdRemoveRouteImport } from './routes/api/orgs/$org/members.$userId.remove'
 import { Route as ApiOrgsOrgReposRepoVisibilityRouteImport } from './routes/api/orgs/$org/repos.$repo.visibility'
+import { Route as ApiTrustedOrgRepoDeliveryAuthorizeRouteImport } from './routes/api/trusted/$org/$repo/delivery/authorize'
 import { Route as ApiTrustedOrgRepoMigrateStepRouteImport } from './routes/api/trusted/$org/$repo/migrate/$step'
 import { Route as ApiTrustedOrgRepoWorkspacesSplatRouteImport } from './routes/api/trusted/$org/$repo/workspaces/$'
 
@@ -305,6 +309,12 @@ const ApiChangesOrgRepoVersionRoute =
     path: '/api/changes/$org/$repo/$version',
     getParentRoute: () => rootRouteImport,
   } as any)
+const ApiDeliveryOrgRepoAuthorizeRoute =
+  ApiDeliveryOrgRepoAuthorizeRouteImport.update({
+    id: '/api/delivery/$org/$repo/authorize',
+    path: '/api/delivery/$org/$repo/authorize',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ApiRawOrgRepoSplatRoute = ApiRawOrgRepoSplatRouteImport.update({
   id: '/api/raw/$org/$repo/$',
   path: '/api/raw/$org/$repo/$',
@@ -314,6 +324,18 @@ const ApiTrustedOrgRepoReleasesRoute =
   ApiTrustedOrgRepoReleasesRouteImport.update({
     id: '/api/trusted/$org/$repo/releases',
     path: '/api/trusted/$org/$repo/releases',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const ApiTrustedDeliveryVersionManifestRoute =
+  ApiTrustedDeliveryVersionManifestRouteImport.update({
+    id: '/api/trusted/delivery/$version/manifest',
+    path: '/api/trusted/delivery/$version/manifest',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const ApiTrustedDeliveryVersionObjectsRoute =
+  ApiTrustedDeliveryVersionObjectsRouteImport.update({
+    id: '/api/trusted/delivery/$version/objects',
+    path: '/api/trusted/delivery/$version/objects',
     getParentRoute: () => rootRouteImport,
   } as any)
 const ApiWhyOrgRepoVersionRoute = ApiWhyOrgRepoVersionRouteImport.update({
@@ -331,6 +353,12 @@ const ApiOrgsOrgReposRepoVisibilityRoute =
   ApiOrgsOrgReposRepoVisibilityRouteImport.update({
     id: '/api/orgs/$org/repos/$repo/visibility',
     path: '/api/orgs/$org/repos/$repo/visibility',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const ApiTrustedOrgRepoDeliveryAuthorizeRoute =
+  ApiTrustedOrgRepoDeliveryAuthorizeRouteImport.update({
+    id: '/api/trusted/$org/$repo/delivery/authorize',
+    path: '/api/trusted/$org/$repo/delivery/authorize',
     getParentRoute: () => rootRouteImport,
   } as any)
 const ApiTrustedOrgRepoMigrateStepRoute =
@@ -392,12 +420,16 @@ export interface FileRoutesByFullPath {
   '/$org/$repo/tree/$': typeof OpenOrgRepoTreeSplatRoute
   '/$org/$repo/why/$version': typeof OpenOrgRepoWhyVersionRoute
   '/api/changes/$org/$repo/$version': typeof ApiChangesOrgRepoVersionRoute
+  '/api/delivery/$org/$repo/authorize': typeof ApiDeliveryOrgRepoAuthorizeRoute
   '/api/raw/$org/$repo/$': typeof ApiRawOrgRepoSplatRoute
   '/api/trusted/$org/$repo/releases': typeof ApiTrustedOrgRepoReleasesRoute
+  '/api/trusted/delivery/$version/manifest': typeof ApiTrustedDeliveryVersionManifestRoute
+  '/api/trusted/delivery/$version/objects': typeof ApiTrustedDeliveryVersionObjectsRoute
   '/api/why/$org/$repo/$version': typeof ApiWhyOrgRepoVersionRoute
   '/$org/$repo/changes/': typeof OpenOrgRepoChangesIndexRoute
   '/api/orgs/$org/members/$userId/remove': typeof ApiOrgsOrgMembersUserIdRemoveRoute
   '/api/orgs/$org/repos/$repo/visibility': typeof ApiOrgsOrgReposRepoVisibilityRoute
+  '/api/trusted/$org/$repo/delivery/authorize': typeof ApiTrustedOrgRepoDeliveryAuthorizeRoute
   '/api/trusted/$org/$repo/migrate/$step': typeof ApiTrustedOrgRepoMigrateStepRoute
   '/api/trusted/$org/$repo/workspaces/$': typeof ApiTrustedOrgRepoWorkspacesSplatRoute
 }
@@ -447,12 +479,16 @@ export interface FileRoutesByTo {
   '/$org/$repo/tree/$': typeof OpenOrgRepoTreeSplatRoute
   '/$org/$repo/why/$version': typeof OpenOrgRepoWhyVersionRoute
   '/api/changes/$org/$repo/$version': typeof ApiChangesOrgRepoVersionRoute
+  '/api/delivery/$org/$repo/authorize': typeof ApiDeliveryOrgRepoAuthorizeRoute
   '/api/raw/$org/$repo/$': typeof ApiRawOrgRepoSplatRoute
   '/api/trusted/$org/$repo/releases': typeof ApiTrustedOrgRepoReleasesRoute
+  '/api/trusted/delivery/$version/manifest': typeof ApiTrustedDeliveryVersionManifestRoute
+  '/api/trusted/delivery/$version/objects': typeof ApiTrustedDeliveryVersionObjectsRoute
   '/api/why/$org/$repo/$version': typeof ApiWhyOrgRepoVersionRoute
   '/$org/$repo/changes': typeof OpenOrgRepoChangesIndexRoute
   '/api/orgs/$org/members/$userId/remove': typeof ApiOrgsOrgMembersUserIdRemoveRoute
   '/api/orgs/$org/repos/$repo/visibility': typeof ApiOrgsOrgReposRepoVisibilityRoute
+  '/api/trusted/$org/$repo/delivery/authorize': typeof ApiTrustedOrgRepoDeliveryAuthorizeRoute
   '/api/trusted/$org/$repo/migrate/$step': typeof ApiTrustedOrgRepoMigrateStepRoute
   '/api/trusted/$org/$repo/workspaces/$': typeof ApiTrustedOrgRepoWorkspacesSplatRoute
 }
@@ -505,12 +541,16 @@ export interface FileRoutesById {
   '/_open/$org/$repo/tree/$': typeof OpenOrgRepoTreeSplatRoute
   '/_open/$org/$repo/why/$version': typeof OpenOrgRepoWhyVersionRoute
   '/api/changes/$org/$repo/$version': typeof ApiChangesOrgRepoVersionRoute
+  '/api/delivery/$org/$repo/authorize': typeof ApiDeliveryOrgRepoAuthorizeRoute
   '/api/raw/$org/$repo/$': typeof ApiRawOrgRepoSplatRoute
   '/api/trusted/$org/$repo/releases': typeof ApiTrustedOrgRepoReleasesRoute
+  '/api/trusted/delivery/$version/manifest': typeof ApiTrustedDeliveryVersionManifestRoute
+  '/api/trusted/delivery/$version/objects': typeof ApiTrustedDeliveryVersionObjectsRoute
   '/api/why/$org/$repo/$version': typeof ApiWhyOrgRepoVersionRoute
   '/_open/$org/$repo/changes/': typeof OpenOrgRepoChangesIndexRoute
   '/api/orgs/$org/members/$userId/remove': typeof ApiOrgsOrgMembersUserIdRemoveRoute
   '/api/orgs/$org/repos/$repo/visibility': typeof ApiOrgsOrgReposRepoVisibilityRoute
+  '/api/trusted/$org/$repo/delivery/authorize': typeof ApiTrustedOrgRepoDeliveryAuthorizeRoute
   '/api/trusted/$org/$repo/migrate/$step': typeof ApiTrustedOrgRepoMigrateStepRoute
   '/api/trusted/$org/$repo/workspaces/$': typeof ApiTrustedOrgRepoWorkspacesSplatRoute
 }
@@ -562,12 +602,16 @@ export interface FileRouteTypes {
     | '/$org/$repo/tree/$'
     | '/$org/$repo/why/$version'
     | '/api/changes/$org/$repo/$version'
+    | '/api/delivery/$org/$repo/authorize'
     | '/api/raw/$org/$repo/$'
     | '/api/trusted/$org/$repo/releases'
+    | '/api/trusted/delivery/$version/manifest'
+    | '/api/trusted/delivery/$version/objects'
     | '/api/why/$org/$repo/$version'
     | '/$org/$repo/changes/'
     | '/api/orgs/$org/members/$userId/remove'
     | '/api/orgs/$org/repos/$repo/visibility'
+    | '/api/trusted/$org/$repo/delivery/authorize'
     | '/api/trusted/$org/$repo/migrate/$step'
     | '/api/trusted/$org/$repo/workspaces/$'
   fileRoutesByTo: FileRoutesByTo
@@ -617,12 +661,16 @@ export interface FileRouteTypes {
     | '/$org/$repo/tree/$'
     | '/$org/$repo/why/$version'
     | '/api/changes/$org/$repo/$version'
+    | '/api/delivery/$org/$repo/authorize'
     | '/api/raw/$org/$repo/$'
     | '/api/trusted/$org/$repo/releases'
+    | '/api/trusted/delivery/$version/manifest'
+    | '/api/trusted/delivery/$version/objects'
     | '/api/why/$org/$repo/$version'
     | '/$org/$repo/changes'
     | '/api/orgs/$org/members/$userId/remove'
     | '/api/orgs/$org/repos/$repo/visibility'
+    | '/api/trusted/$org/$repo/delivery/authorize'
     | '/api/trusted/$org/$repo/migrate/$step'
     | '/api/trusted/$org/$repo/workspaces/$'
   id:
@@ -674,12 +722,16 @@ export interface FileRouteTypes {
     | '/_open/$org/$repo/tree/$'
     | '/_open/$org/$repo/why/$version'
     | '/api/changes/$org/$repo/$version'
+    | '/api/delivery/$org/$repo/authorize'
     | '/api/raw/$org/$repo/$'
     | '/api/trusted/$org/$repo/releases'
+    | '/api/trusted/delivery/$version/manifest'
+    | '/api/trusted/delivery/$version/objects'
     | '/api/why/$org/$repo/$version'
     | '/_open/$org/$repo/changes/'
     | '/api/orgs/$org/members/$userId/remove'
     | '/api/orgs/$org/repos/$repo/visibility'
+    | '/api/trusted/$org/$repo/delivery/authorize'
     | '/api/trusted/$org/$repo/migrate/$step'
     | '/api/trusted/$org/$repo/workspaces/$'
   fileRoutesById: FileRoutesById
@@ -713,10 +765,14 @@ export interface RootRouteChildren {
   ApiVersionsOrgRepoRoute: typeof ApiVersionsOrgRepoRoute
   ApiWorkspacesOrgRepoRoute: typeof ApiWorkspacesOrgRepoRoute
   ApiChangesOrgRepoVersionRoute: typeof ApiChangesOrgRepoVersionRoute
+  ApiDeliveryOrgRepoAuthorizeRoute: typeof ApiDeliveryOrgRepoAuthorizeRoute
   ApiRawOrgRepoSplatRoute: typeof ApiRawOrgRepoSplatRoute
   ApiTrustedOrgRepoReleasesRoute: typeof ApiTrustedOrgRepoReleasesRoute
+  ApiTrustedDeliveryVersionManifestRoute: typeof ApiTrustedDeliveryVersionManifestRoute
+  ApiTrustedDeliveryVersionObjectsRoute: typeof ApiTrustedDeliveryVersionObjectsRoute
   ApiWhyOrgRepoVersionRoute: typeof ApiWhyOrgRepoVersionRoute
   ApiOrgsOrgReposRepoVisibilityRoute: typeof ApiOrgsOrgReposRepoVisibilityRoute
+  ApiTrustedOrgRepoDeliveryAuthorizeRoute: typeof ApiTrustedOrgRepoDeliveryAuthorizeRoute
   ApiTrustedOrgRepoMigrateStepRoute: typeof ApiTrustedOrgRepoMigrateStepRoute
   ApiTrustedOrgRepoWorkspacesSplatRoute: typeof ApiTrustedOrgRepoWorkspacesSplatRoute
 }
@@ -1059,6 +1115,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiChangesOrgRepoVersionRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/delivery/$org/$repo/authorize': {
+      id: '/api/delivery/$org/$repo/authorize'
+      path: '/api/delivery/$org/$repo/authorize'
+      fullPath: '/api/delivery/$org/$repo/authorize'
+      preLoaderRoute: typeof ApiDeliveryOrgRepoAuthorizeRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/raw/$org/$repo/$': {
       id: '/api/raw/$org/$repo/$'
       path: '/api/raw/$org/$repo/$'
@@ -1071,6 +1134,20 @@ declare module '@tanstack/react-router' {
       path: '/api/trusted/$org/$repo/releases'
       fullPath: '/api/trusted/$org/$repo/releases'
       preLoaderRoute: typeof ApiTrustedOrgRepoReleasesRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/trusted/delivery/$version/manifest': {
+      id: '/api/trusted/delivery/$version/manifest'
+      path: '/api/trusted/delivery/$version/manifest'
+      fullPath: '/api/trusted/delivery/$version/manifest'
+      preLoaderRoute: typeof ApiTrustedDeliveryVersionManifestRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/trusted/delivery/$version/objects': {
+      id: '/api/trusted/delivery/$version/objects'
+      path: '/api/trusted/delivery/$version/objects'
+      fullPath: '/api/trusted/delivery/$version/objects'
+      preLoaderRoute: typeof ApiTrustedDeliveryVersionObjectsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/why/$org/$repo/$version': {
@@ -1092,6 +1169,13 @@ declare module '@tanstack/react-router' {
       path: '/api/orgs/$org/repos/$repo/visibility'
       fullPath: '/api/orgs/$org/repos/$repo/visibility'
       preLoaderRoute: typeof ApiOrgsOrgReposRepoVisibilityRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/trusted/$org/$repo/delivery/authorize': {
+      id: '/api/trusted/$org/$repo/delivery/authorize'
+      path: '/api/trusted/$org/$repo/delivery/authorize'
+      fullPath: '/api/trusted/$org/$repo/delivery/authorize'
+      preLoaderRoute: typeof ApiTrustedOrgRepoDeliveryAuthorizeRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/trusted/$org/$repo/migrate/$step': {
@@ -1207,10 +1291,16 @@ const rootRouteChildren: RootRouteChildren = {
   ApiVersionsOrgRepoRoute: ApiVersionsOrgRepoRoute,
   ApiWorkspacesOrgRepoRoute: ApiWorkspacesOrgRepoRoute,
   ApiChangesOrgRepoVersionRoute: ApiChangesOrgRepoVersionRoute,
+  ApiDeliveryOrgRepoAuthorizeRoute: ApiDeliveryOrgRepoAuthorizeRoute,
   ApiRawOrgRepoSplatRoute: ApiRawOrgRepoSplatRoute,
   ApiTrustedOrgRepoReleasesRoute: ApiTrustedOrgRepoReleasesRoute,
+  ApiTrustedDeliveryVersionManifestRoute:
+    ApiTrustedDeliveryVersionManifestRoute,
+  ApiTrustedDeliveryVersionObjectsRoute: ApiTrustedDeliveryVersionObjectsRoute,
   ApiWhyOrgRepoVersionRoute: ApiWhyOrgRepoVersionRoute,
   ApiOrgsOrgReposRepoVisibilityRoute: ApiOrgsOrgReposRepoVisibilityRoute,
+  ApiTrustedOrgRepoDeliveryAuthorizeRoute:
+    ApiTrustedOrgRepoDeliveryAuthorizeRoute,
   ApiTrustedOrgRepoMigrateStepRoute: ApiTrustedOrgRepoMigrateStepRoute,
   ApiTrustedOrgRepoWorkspacesSplatRoute: ApiTrustedOrgRepoWorkspacesSplatRoute,
 }

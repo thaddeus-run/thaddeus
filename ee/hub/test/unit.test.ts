@@ -2,6 +2,7 @@ import {
   type Action,
   Authority,
   type Grant,
+  type IssueRequest,
   proveAction,
   proveIssue,
   proveRevoke,
@@ -12,7 +13,10 @@ import {
   PublicIdentity,
   ready,
 } from '@thaddeus.run/identity';
+import { contentKey } from '@thaddeus.run/migrate';
 import { MemoryBackend } from '@thaddeus.run/persist';
+import { address, encodeRecord } from '@thaddeus.run/store';
+import { CALL_BYTES } from '@thaddeus.run/workspace';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -40,6 +44,13 @@ import { derivePolicy, samePolicy } from '../src/server/policy';
 import { boundedBody, provenHolder } from '../src/server/signed-request';
 import { charge, settle } from '../src/server/usage';
 import {
+  assertWorkspaceMemberCovers,
+  DELIVERY_MAX_TTL_MS,
+  parseDeliveryBody,
+  parseStrictJson,
+  validateDeliveryIssueRequest,
+} from '../src/trusted/delivery';
+import {
   type Fetcher,
   Kms,
   kmsRootKey,
@@ -56,6 +67,7 @@ import {
   verifyReleaseActorClaim,
   verifyServiceRelease,
 } from '../src/trusted/releases';
+import { sealedCacheUrl, SealedObjectCache } from '../src/trusted/sealed-cache';
 import {
   applyMigrations,
   startPostgres,
@@ -1516,6 +1528,260 @@ describe('service release records', () => {
     expect(
       await existingServiceReleaseTags(baseSvc, readAuth, ['v-rev-after'])
     ).toEqual([]);
+  });
+});
+
+describe('THA-121: delivery request parsing, scope validation and sealed-object cache', () => {
+  test('rejects malformed delivery requests, oversized batches, non-read scopes and TTLs over 5m', async () => {
+    await ready();
+    const svc = Identity.create().did;
+    const member = Identity.create().did;
+    const holder = Identity.create().did;
+    const enc = (s: string) => new TextEncoder().encode(s);
+    const badJson: [string, Uint8Array][] = [
+      ['dup-key', enc('{"a":1,"a":2}')],
+      ['negative', enc('{"a":-1}')],
+      ['float', enc('{"a":1.5}')],
+      ['surrogate', enc('{"a":"\\ud800"}')],
+      ['bad-utf8', new Uint8Array([0xff, 0xfe])],
+    ];
+    const failedJson: string[] = [];
+    for (const [label, bytes] of badJson) {
+      try {
+        parseStrictJson(bytes);
+        failedJson.push(label);
+      } catch {
+        // expected
+      }
+    }
+    expect(failedJson).toEqual([]);
+
+    const validManifest = {
+      tenant: 'acme',
+      repo: 'web',
+      at: ['view', 'main', 1],
+      paths: ['a.ts', 'b.ts'],
+    };
+    expect(parseDeliveryBody(validManifest, false).paths).toEqual([
+      'a.ts',
+      'b.ts',
+    ]);
+    const badBodies: [string, unknown, boolean, string][] = [
+      [
+        'unsorted',
+        { ...validManifest, paths: ['b.ts', 'a.ts'] },
+        false,
+        'malformed',
+      ],
+      ['extra-field', { ...validManifest, extra: 1 }, false, 'malformed'],
+      [
+        'bad-pin',
+        { ...validManifest, at: ['view', 'main', null] },
+        false,
+        'malformed',
+      ],
+      [
+        'over-8m',
+        {
+          ...validManifest,
+          id: 'a'.repeat(64),
+          want: [[0, 0, CALL_BYTES + 1]],
+        },
+        true,
+        'too_large',
+      ],
+    ];
+    const failedBodies: string[] = [];
+    for (const [label, body, objects, expected] of badBodies) {
+      try {
+        parseDeliveryBody(body, objects);
+        failedBodies.push(`${label}: did not throw`);
+      } catch (error) {
+        if ((error as { code?: string }).code !== expected) {
+          failedBodies.push(
+            `${label}: got ${(error as { code?: string }).code}`
+          );
+        }
+      }
+    }
+    expect(failedBodies).toEqual([]);
+
+    const baseIssue = {
+      service: svc,
+      tenant: 'acme',
+      principal: member,
+      subject: holder,
+      kind: 'agent' as const,
+      grants: [{ repo: 'web', scopes: ['read' as const], paths: ['src/**'] }],
+      ttlMs: DELIVERY_MAX_TTL_MS,
+    };
+    expect(
+      validateDeliveryIssueRequest(baseIssue, {
+        service: svc,
+        tenant: 'acme',
+        repo: 'web',
+      }).ttlMs
+    ).toBe(DELIVERY_MAX_TTL_MS);
+
+    const badIssues: [string, IssueRequest][] = [
+      ['ttl-over-max', { ...baseIssue, ttlMs: DELIVERY_MAX_TTL_MS + 1 }],
+      ['ttl-zero', { ...baseIssue, ttlMs: 0 }],
+      ['service-subject', { ...baseIssue, subject: svc }],
+      ['wrong-tenant', { ...baseIssue, tenant: 'other' }],
+      [
+        'edit-scope',
+        {
+          ...baseIssue,
+          grants: [
+            {
+              repo: 'web',
+              scopes: ['read', 'edit'],
+              paths: ['src/**'],
+            },
+          ],
+        },
+      ],
+      [
+        'other-repo',
+        {
+          ...baseIssue,
+          grants: [{ repo: 'other', scopes: ['read'], paths: ['src/**'] }],
+        },
+      ],
+    ];
+    const failedIssues: string[] = [];
+    for (const [label, req] of badIssues) {
+      try {
+        validateDeliveryIssueRequest(req, {
+          service: svc,
+          tenant: 'acme',
+          repo: 'web',
+        });
+        failedIssues.push(label);
+      } catch {
+        // expected
+      }
+    }
+    expect(failedIssues).toEqual([]);
+
+    const wsMember = {
+      did: holder,
+      scopes: ['read'] as const,
+      paths: ['src/**'],
+      except: ['src/secret.ts'],
+    };
+    expect(() =>
+      assertWorkspaceMemberCovers(wsMember, ['src/**'], ['src/secret.ts'])
+    ).not.toThrow();
+    expect(() =>
+      assertWorkspaceMemberCovers(wsMember, ['src/**'], [])
+    ).toThrow();
+    expect(() =>
+      assertWorkspaceMemberCovers(wsMember, ['docs/**'], [])
+    ).toThrow();
+  });
+
+  test('caches only verified immutable sealed objects under opaque keys and handles cache/origin faults', async () => {
+    await ready();
+    const svc = Identity.create().did;
+    const store = new Map<string, Uint8Array>();
+    const openKey = () =>
+      crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, [
+        'encrypt',
+        'decrypt',
+      ]);
+    const cache = new SealedObjectCache({
+      serviceDid: svc,
+      tenant: 'acme',
+      openKey,
+      openCache: () =>
+        Promise.resolve({
+          match(req: Request) {
+            const found = store.get(req.url);
+            return Promise.resolve(
+              found === undefined ? undefined : new Response(found.slice())
+            );
+          },
+          async put(req: Request, res: Response) {
+            store.set(req.url, new Uint8Array(await res.arrayBuffer()));
+          },
+          delete(req: Request) {
+            return Promise.resolve(store.delete(req.url));
+          },
+        }),
+    });
+
+    const payload = new TextEncoder().encode('sealed-plaintext-sample');
+    const cid = address(payload);
+    const key = contentKey('acme', 'web', {
+      path: 'src/app.ts',
+      contentId: cid,
+    });
+    const record = encodeRecord({
+      v: 1,
+      path: 'src/app.ts',
+      contentId: cid,
+      size: payload.byteLength,
+      sealed: {
+        v: 1,
+        alg: 'xchacha20poly1305',
+        keyVersion: 1,
+        nonce: new Uint8Array(24).fill(7),
+        ciphertext: new Uint8Array(32).fill(9),
+      },
+    });
+    const urlA = sealedCacheUrl(svc, 'acme', 1, key, 'obj-1');
+    expect(urlA).not.toBe(sealedCacheUrl(svc, 'globex', 1, key, 'obj-1'));
+    expect(urlA).not.toContain('acme');
+    expect(urlA).not.toContain('src/app.ts');
+    expect(urlA).not.toContain(cid);
+
+    let originReads = 0;
+    const loadOrigin = () => {
+      originReads += 1;
+      return Promise.resolve(record);
+    };
+
+    const read = (objectId: string, generation = 1) =>
+      cache.runScope(generation, () => cache.read(key, objectId, loadOrigin));
+    // Non-delivery reads, mutable records, revisions and foreign keys bypass the cache.
+    expect(await cache.read(key, 'obj-1', loadOrigin)).toEqual(record);
+    for (const other of [
+      'authority/policy/acme/0',
+      'authority/head/acme/web/main',
+      key.replace('acme', 'globex'),
+      key.replace('/content/', '/revision/'),
+    ]) {
+      await cache.runScope(1, () => cache.read(other, 'obj-1', loadOrigin));
+    }
+    expect(store.size).toBe(0);
+    originReads = 0;
+    expect(await read('obj-1')).toEqual(record);
+    const frame = store.get(urlA);
+    if (frame === undefined) throw new Error('cache did not fill');
+    const cached = new TextDecoder().decode(frame);
+    expect(cached).not.toContain('src/app.ts');
+    expect(cached).not.toContain(cid);
+    expect(await read('obj-1')).toEqual(record);
+    expect(originReads).toBe(1);
+
+    // Replacing an object or re-importing the repo changes the cache partition.
+    expect(await read('obj-2')).toEqual(record);
+    expect(await read('obj-1', 2)).toEqual(record);
+    expect(originReads).toBe(3);
+    store.set(sealedCacheUrl(svc, 'acme', 2, key, 'obj-1'), frame);
+    expect(await read('obj-1', 2)).toEqual(record);
+    expect(originReads).toBe(4);
+
+    cache.testControl('fail-put');
+    expect(await read('obj-3')).toEqual(record);
+    expect(await read('obj-3')).toEqual(record);
+    expect(originReads).toBe(6);
+    const outage = new Error('origin unavailable');
+    const result = await cache
+      .runScope(1, () => cache.read(key, 'obj-4', () => Promise.reject(outage)))
+      .catch((error: unknown) => error);
+    expect(result).toBe(outage);
   });
 });
 

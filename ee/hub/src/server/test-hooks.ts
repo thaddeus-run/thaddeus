@@ -3,6 +3,7 @@ import { count, eq } from 'drizzle-orm';
 
 import type { HubEnv } from '../env';
 import { rootKey } from '../trusted/keys';
+import type { CacheFaultMode } from '../trusted/sealed-cache';
 import { type BackendProbe, contains } from '../trusted/tenant-object';
 import { authorizeWeb } from './authorize';
 import { db } from './context';
@@ -299,6 +300,14 @@ export async function testHook(
   if (area === 'tenant' && op === 'clock' && request.method === 'POST') {
     await object.testClock(Number(url.searchParams.get('ms') ?? '0'));
     return new Response('ok');
+  }
+  if (
+    area === 'tenant' &&
+    op === 'delivery-cache' &&
+    request.method === 'POST'
+  ) {
+    const mode = (url.searchParams.get('mode') ?? 'stats') as CacheFaultMode;
+    return Response.json(await object.testDeliveryCache(mode));
   }
 
   // One tenant object method, with its arguments as a JSON array.

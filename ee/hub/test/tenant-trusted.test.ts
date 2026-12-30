@@ -9,16 +9,21 @@ import {
 } from '@thaddeus.run/authority';
 import { Identity, ready } from '@thaddeus.run/identity';
 import {
+  contentKey,
   EVIDENCE_PART_BYTES,
   EVIDENCE_PART_RECORDS,
   MISSING_LIMIT,
+  type StoredContent,
 } from '@thaddeus.run/migrate';
 import { address, decodeRecord, encodeRecord } from '@thaddeus.run/store';
 import {
   closeSession,
+  encodeProof,
   type GraphResult,
   journalKey,
   openSession,
+  PROOF_HEADER,
+  TOKEN_HEADER,
   WorkspaceClient,
   WorkspaceRefusal,
 } from '@thaddeus.run/workspace';
@@ -109,6 +114,16 @@ let aliceWeb = '';
 let source: Keyless;
 let durableRelease:
   | { readonly id: string; readonly req: Record<string, unknown> }
+  | undefined;
+let durableDelivery:
+  | {
+      readonly revokedToken: string;
+      readonly revokedKey: Identity;
+      readonly replayedRaw: string;
+      readonly replayedProof: string;
+      readonly activeToken: string;
+      readonly activeKey: Identity;
+    }
   | undefined;
 
 const ROOT_KEY = randomHex(32);
@@ -2462,6 +2477,643 @@ describe('remote workspaces through signed hub routes', () => {
       await setRules([]);
     }
   }, 120_000);
+
+  test('THA-121: issues short-lived scoped delivery auth, enforces expiry/revocation/replay, isolates tenants/caches and recovers from cache/origin faults', async () => {
+    const owner = await agent(aliceKey, ['read', 'edit', 'integrate']);
+    const bigPayload = `export const big = '${'x'.repeat(40 * 1024)}';\n`;
+    const ws1 = await owner.client.create({ name: 'delivery-primary' });
+    const ws2 = await owner.client.create({ name: 'delivery-private' });
+    await owner.client.write(ws1.id, [
+      { kind: 'write', path: 'src/big.ts', bytes: enc(bigPayload) },
+      { kind: 'write', path: 'src/secret.ts', bytes: enc('SECRET_TOKEN=1\n') },
+    ]);
+    const cp1 = await owner.client.checkpoint(ws1.id, 'v-big');
+    await owner.client.write(ws2.id, [
+      {
+        kind: 'write',
+        path: 'src/main.rs',
+        bytes: enc('fn private_ws() {}\n'),
+      },
+    ]);
+
+    // Give Bob restricted read access (src/** except src/secret.ts) and share ws1 with his delivery holder key.
+    await setMember(alice, org, 'bob@hub.test', [
+      {
+        repo: 'app',
+        scopes: ['read'],
+        paths: ['src/**'],
+        except: ['src/secret.ts'],
+      },
+    ]);
+    const guestKey = Identity.create();
+    const ownerDeliveryKey = Identity.create();
+    await owner.client.share(
+      ws1.id,
+      [
+        {
+          did: guestKey.did,
+          scopes: ['read'],
+          paths: ['src/**'],
+          except: ['src/secret.ts'],
+        },
+        { did: ownerDeliveryKey.did, scopes: ['read'], paths: ['**'] },
+      ],
+      0
+    );
+
+    const deliveryPost = async (
+      path: string,
+      holder: Identity,
+      token: string,
+      body: {
+        tenant: string;
+        repo: string;
+        at: unknown;
+        paths: string[];
+        id?: string;
+        want?: number[][];
+      },
+      nonce?: string
+    ) => {
+      const raw = JSON.stringify(body);
+      const digest = await requestDigest('POST', path, enc(raw));
+      const proof = encodeProof(
+        proveAction(
+          holder,
+          token,
+          {
+            scope: 'read',
+            tenant: body.tenant,
+            repo: body.repo,
+            paths: body.paths,
+            digest,
+          },
+          { nonce }
+        )
+      );
+      const res = await fetch(`${dev.base}${path}`, {
+        method: 'POST',
+        keepalive: false,
+        headers: {
+          'content-type': 'application/json',
+          [TOKEN_HEADER]: token,
+          [PROOF_HEADER]: proof,
+        },
+        body: raw,
+      });
+      return {
+        res,
+        raw,
+        proof,
+        json: await res.json<Record<string, unknown>>(),
+      };
+    };
+
+    try {
+      // 1. Web-session delivery authorization (no browser key wrapping): refuses bad TTL, over-scoped paths and unshared ws2.
+      expect(
+        (
+          await alice.json(`/api/delivery/${org}/app/authorize`, {
+            subject: ownerDeliveryKey.did,
+            paths: ['src/**'],
+            ttlMs: 10 * 60 * 1000,
+          })
+        ).status
+      ).toBe(400);
+      // An excluded path must not disclose whether the holder has a share.
+      const denials = [];
+      for (const workspace of [undefined, ws1.id, ws2.id]) {
+        const denied = await bob.json(`/api/delivery/${org}/app/authorize`, {
+          subject: guestKey.did,
+          paths: ['src/secret.ts'],
+          workspace,
+        });
+        denials.push([
+          denied.status,
+          (await denied.json<{ error: string }>()).error,
+        ]);
+      }
+      expect(denials).toEqual(Array(3).fill([403, 'policy_denied']));
+      expect(
+        (
+          await bob.json(`/api/delivery/${org}/app/authorize`, {
+            subject: guestKey.did,
+            paths: ['src/**'],
+            except: ['**'],
+          })
+        ).status
+      ).toBe(400);
+      const unsharedWeb = await bob.json(`/api/delivery/${org}/app/authorize`, {
+        subject: guestKey.did,
+        paths: ['src/main.rs'],
+        workspace: ws2.id,
+      });
+      expect([unsharedWeb.status, await unsharedWeb.text()]).toEqual([
+        404,
+        NOT_FOUND,
+      ]);
+
+      const webAuthRes = await bob.json(`/api/delivery/${org}/app/authorize`, {
+        subject: guestKey.did,
+        paths: ['src/**'],
+        except: ['src/secret.ts'],
+        workspace: ws1.id,
+        ttlMs: 240_000,
+      });
+      expect(webAuthRes.status).toBe(200);
+      expect(webAuthRes.headers.get('cache-control')).toBe('private, no-store');
+      expect(webAuthRes.headers.get('cdn-cache-control')).toBe('no-store');
+      const guestAuth = await webAuthRes.json<{
+        token: string;
+        expiresAt: number;
+        service: string;
+        tenant: string;
+        repo: string;
+      }>();
+      expect(guestAuth).toMatchObject({
+        service: orgService,
+        tenant: orgId,
+        repo: 'app',
+      });
+
+      // 2. Signed machine delivery authorization: refuses non-read scopes, TTL > 5m, and replayed issue proof.
+      const issueUrl = `${dev.base}/api/trusted/${org}/app/delivery/authorize`;
+      const makeIssue = (
+        overrides: Record<string, unknown> = {},
+        workspace?: string
+      ) => {
+        const req = {
+          service: orgService,
+          tenant: orgId,
+          principal: aliceKey.did,
+          subject: ownerDeliveryKey.did,
+          kind: 'agent' as const,
+          grants: [{ repo: 'app', scopes: ['read' as const], paths: ['**'] }],
+          ttlMs: 240_000,
+          ...overrides,
+        };
+        return JSON.stringify({
+          request: req,
+          proof: proveIssue(aliceKey, req),
+          ...(workspace === undefined ? {} : { workspace }),
+        });
+      };
+      const postAuth = (raw: string) =>
+        fetch(issueUrl, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: raw,
+        });
+      expect(
+        (
+          await postAuth(
+            makeIssue({
+              grants: [
+                { repo: 'app', scopes: ['read', 'edit'], paths: ['**'] },
+              ],
+            })
+          )
+        ).status
+      ).toBe(403);
+      expect(
+        (await postAuth(makeIssue({ ttlMs: 10 * 60 * 1000 }))).status
+      ).toBe(400);
+      const ownerRaw = makeIssue({}, ws1.id);
+      const ownerAuthRes = await postAuth(ownerRaw);
+      expect(ownerAuthRes.status).toBe(200);
+      expect(ownerAuthRes.headers.get('cache-control')).toBe(
+        'private, no-store'
+      );
+      const ownerAuth = await ownerAuthRes.json<{
+        token: string;
+        expiresAt: number;
+      }>();
+      const replayedIssue = await postAuth(ownerRaw);
+      expect([
+        replayedIssue.status,
+        (await replayedIssue.json<{ error: string }>()).error,
+      ]).toEqual([403, 'replayed']);
+
+      // 3. End-to-end delivery-v1 via WorkspaceClient (projection, live workspace, checkpoint, retained view, second identity).
+      const guestClient = new WorkspaceClient({
+        url: `${dev.base}/api/trusted/${org}`,
+        tenant: orgId,
+        repo: 'app',
+        key: guestKey,
+        token: guestAuth.token,
+        covered: { paths: ['src/**'], except: ['src/secret.ts'] },
+      });
+      const proj = await guestClient.files(ws1.id, {
+        projection: 'delivery-v1',
+        at: 'current',
+      });
+      expect(proj.entries.map(([p]) => p)).not.toContain('src/secret.ts');
+      expect(proj.entries.map(([p]) => p)).toContain('src/big.ts');
+      const cacheControl = async (mode: string) =>
+        (
+          await fetch(
+            `${dev.base}/__test/tenant/${orgId}/delivery-cache?mode=${mode}`,
+            { method: 'POST' }
+          )
+        ).json<{
+          hits: number;
+          misses: number;
+          corruptHits: number;
+          cacheErrors: number;
+          originErrors: number;
+          evictions: number;
+        }>();
+      const livePin = [
+        'workspace',
+        ws1.id,
+        proj.at.seq,
+        proj.at.entry,
+        proj.at.membersVersion,
+      ] as const;
+      // The first large object is absent from both caches. Fail its R2 read,
+      // then retry the same selection with a fresh proof.
+      await cacheControl('fail-origin');
+      const failedRead = await deliveryPost(
+        '/api/trusted/delivery/v1/manifest',
+        guestKey,
+        guestAuth.token,
+        { tenant: orgId, repo: 'app', at: livePin, paths: ['src/big.ts'] }
+      );
+      expect([
+        failedRead.res.status,
+        failedRead.res.headers.get('cache-control'),
+        failedRead.json,
+      ]).toEqual([
+        503,
+        'private, no-store',
+        { error: 'unavailable', message: 'unavailable' },
+      ]);
+      expect((await cacheControl('stats')).originErrors).toBe(1);
+      // Keep the row but remove its referenced object. Repair it before retry.
+      const bigKey = contentKey(orgId, 'app', {
+        path: 'src/big.ts',
+        contentId: cid(bigPayload),
+      });
+      const original = (await probeIn(dev, orgId, {
+        op: 'getVersioned',
+        key: bigKey,
+      })) as { value: string };
+      await probeIn(dev, orgId, { op: 'dropObject', key: bigKey });
+      try {
+        const missing = await deliveryPost(
+          '/api/trusted/delivery/v1/manifest',
+          guestKey,
+          guestAuth.token,
+          { tenant: orgId, repo: 'app', at: livePin, paths: ['src/big.ts'] }
+        );
+        expect([missing.res.status, missing.json]).toEqual([
+          500,
+          { error: 'invalid_record', message: 'invalid record' },
+        ]);
+      } finally {
+        await probeIn(dev, orgId, {
+          op: 'put',
+          key: bigKey,
+          value: original.value,
+        });
+      }
+      const live = await guestClient.deliver({
+        service: orgService,
+        at: livePin,
+        paths: ['src/big.ts', 'src/main.rs'],
+      });
+      expect(dec(live.read('src/big.ts') ?? undefined)).toBe(bigPayload);
+      expect(dec(live.read('src/main.rs') ?? undefined)).toBe(
+        WS_FILES['src/main.rs']
+      );
+      const fromCp = await guestClient.deliver({
+        service: orgService,
+        at: ['checkpoint', ws1.id, cp1.seq],
+        paths: ['src/main.rs'],
+      });
+      expect(dec(fromCp.read('src/main.rs') ?? undefined)).toBe(
+        WS_FILES['src/main.rs']
+      );
+      // Out-of-scope path and unshared second workspace are refused.
+      expect(
+        (
+          await wsRefusal(
+            guestClient.deliver({
+              service: orgService,
+              at: ['checkpoint', ws1.id, cp1.seq],
+              paths: ['src/secret.ts'],
+            })
+          )
+        ).code
+      ).toBe('scope_denied');
+      expect(
+        (
+          await wsRefusal(
+            guestClient.files(ws2.id, {
+              projection: 'delivery-v1',
+              at: 'current',
+            })
+          )
+        ).code
+      ).toBe('not_found');
+
+      // 4. Framing, version 426, cross-tenant 404, replay, expiry and revocation.
+      const v2 = await fetch(`${dev.base}/api/trusted/delivery/v2/manifest`, {
+        method: 'POST',
+      });
+      expect([
+        v2.status,
+        v2.headers.get('cache-control'),
+        (await v2.json<{ error: string }>()).error,
+      ]).toEqual([426, 'private, no-store', 'unsupported_version']);
+
+      const badQuery = await deliveryPost(
+        '/api/trusted/delivery/v1/manifest?x=1',
+        guestKey,
+        guestAuth.token,
+        {
+          tenant: orgId,
+          repo: 'app',
+          at: ['view', 'main', 1],
+          paths: ['src/main.rs'],
+        }
+      );
+      expect([badQuery.res.status, badQuery.json.error]).toEqual([
+        400,
+        'malformed',
+      ]);
+
+      const foreign = await deliveryPost(
+        '/api/trusted/delivery/v1/manifest',
+        guestKey,
+        guestAuth.token,
+        {
+          tenant: 'other-tenant',
+          repo: 'app',
+          at: ['view', 'main', 1],
+          paths: ['src/main.rs'],
+        }
+      );
+      expect([
+        foreign.res.status,
+        foreign.res.headers.get('cache-control'),
+        foreign.json,
+      ]).toEqual([
+        404,
+        'private, no-store',
+        { error: 'not_found', message: 'not found' },
+      ]);
+
+      const firstManifest = await deliveryPost(
+        '/api/trusted/delivery/v1/manifest',
+        guestKey,
+        guestAuth.token,
+        {
+          tenant: orgId,
+          repo: 'app',
+          at: ['view', 'main', 1],
+          paths: ['src/main.rs'],
+        },
+        'tha121-replay-nonce-1'
+      );
+      expect(firstManifest.res.status).toBe(200);
+      expect(firstManifest.res.headers.get('cdn-cache-control')).toBe(
+        'no-store'
+      );
+      const replayed = await fetch(
+        `${dev.base}/api/trusted/delivery/v1/manifest`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            [TOKEN_HEADER]: guestAuth.token,
+            [PROOF_HEADER]: firstManifest.proof,
+          },
+          body: firstManifest.raw,
+        }
+      );
+      expect([
+        replayed.status,
+        (await replayed.json<{ error: string }>()).error,
+      ]).toEqual([403, 'bad_proof']);
+
+      // Move the tenant clock past expiry without waiting for the TTL.
+      const shiftMs = Math.max(1, guestAuth.expiresAt - Date.now() + 1000);
+      await fetch(`${dev.base}/__test/tenant/${orgId}/clock?ms=${shiftMs}`, {
+        method: 'POST',
+      });
+      try {
+        const expired = await deliveryPost(
+          '/api/trusted/delivery/v1/manifest',
+          guestKey,
+          guestAuth.token,
+          {
+            tenant: orgId,
+            repo: 'app',
+            at: ['view', 'main', 1],
+            paths: ['src/main.rs'],
+          }
+        );
+        expect([expired.res.status, expired.json.error]).toEqual([
+          403,
+          'expired',
+        ]);
+      } finally {
+        await fetch(`${dev.base}/__test/tenant/${orgId}/clock?ms=0`, {
+          method: 'POST',
+        });
+      }
+
+      // Revoke guest delivery token; immediate refusal even on warm client.
+      await closeSession({
+        url: `${dev.base}/api/trusted/${org}`,
+        tenant: orgId,
+        service: orgService,
+        actor: guestKey,
+        target: { credential: guestAuth.token },
+      });
+      expect(
+        (
+          await wsRefusal(
+            guestClient.deliver({
+              service: orgService,
+              at: ['view', 'main', 1],
+              paths: ['src/main.rs'],
+            })
+          )
+        ).code
+      ).toBe('revoked');
+
+      // 5. Sealed-object edge cache & origin/cache error paths on the >32 KiB R2-backed file.
+      const deliverBig = () =>
+        new WorkspaceClient({
+          url: `${dev.base}/api/trusted/${org}`,
+          tenant: orgId,
+          repo: 'app',
+          key: ownerDeliveryKey,
+          token: ownerAuth.token,
+        }).deliver({
+          service: orgService,
+          at: ['checkpoint', ws1.id, cp1.seq],
+          paths: ['src/big.ts'],
+        });
+
+      await evict(dev, orgId);
+      await cacheControl('reset');
+      // Cold read fills the sealed cache (or hits existing workerd cache after prior read);
+      // test corrupt-frame, corrupt-seal, cache errors, origin error and origin corruption.
+      expect(dec((await deliverBig()).read('src/big.ts') ?? undefined)).toBe(
+        bigPayload
+      );
+      await evict(dev, orgId);
+      expect(dec((await deliverBig()).read('src/big.ts') ?? undefined)).toBe(
+        bigPayload
+      );
+      expect((await cacheControl('stats')).hits).toBeGreaterThanOrEqual(1);
+
+      await evict(dev, orgId);
+      await cacheControl('corrupt-frame');
+      expect(dec((await deliverBig()).read('src/big.ts') ?? undefined)).toBe(
+        bigPayload
+      );
+      expect((await cacheControl('stats')).corruptHits).toBeGreaterThanOrEqual(
+        1
+      );
+
+      await evict(dev, orgId);
+      await cacheControl('corrupt-seal');
+      expect(dec((await deliverBig()).read('src/big.ts') ?? undefined)).toBe(
+        bigPayload
+      );
+      expect((await cacheControl('stats')).evictions).toBeGreaterThanOrEqual(1);
+
+      await evict(dev, orgId);
+      await cacheControl('fail-match');
+      expect(dec((await deliverBig()).read('src/big.ts') ?? undefined)).toBe(
+        bigPayload
+      );
+      expect((await cacheControl('stats')).cacheErrors).toBeGreaterThanOrEqual(
+        1
+      );
+
+      // A failure reaching the tenant must also give a sanitized refusal.
+      await fetch(`${dev.base}/__test/tenant/${orgId}/fail?method=delivery`, {
+        method: 'POST',
+      });
+      const originDown = await deliveryPost(
+        '/api/trusted/delivery/v1/manifest',
+        ownerDeliveryKey,
+        ownerAuth.token,
+        {
+          tenant: orgId,
+          repo: 'app',
+          at: ['view', 'main', 1],
+          paths: ['src/main.rs'],
+        }
+      );
+      expect([
+        originDown.res.status,
+        originDown.res.headers.get('cache-control'),
+        originDown.json,
+      ]).toEqual([
+        503,
+        'private, no-store',
+        { error: 'unavailable', message: 'unavailable' },
+      ]);
+
+      // Corrupt authoritative seal in backend returns sanitized 500 invalid_record; repair recovers without restart.
+      const smallKey = contentKey(orgId, 'app', {
+        path: 'src/main.rs',
+        contentId: cid(WS_FILES['src/main.rs']),
+      });
+      const origRecord = (await probeIn(dev, orgId, {
+        op: 'get',
+        key: smallKey,
+      })) as { value: string };
+      const origBytes = Uint8Array.from(atob(origRecord.value), (c) =>
+        c.charCodeAt(0)
+      );
+      const parsed = decodeRecord(origBytes) as StoredContent;
+      const badCipher = parsed.sealed.ciphertext.slice();
+      badCipher[0] ^= 1;
+      await probeIn(dev, orgId, {
+        op: 'put',
+        key: smallKey,
+        value: Buffer.from(
+          encodeRecord({
+            ...parsed,
+            sealed: { ...parsed.sealed, ciphertext: badCipher },
+          })
+        ).toString('base64'),
+      });
+      try {
+        const corruptOrigin = await wsRefusal(
+          new WorkspaceClient({
+            url: `${dev.base}/api/trusted/${org}`,
+            tenant: orgId,
+            repo: 'app',
+            key: ownerDeliveryKey,
+            token: ownerAuth.token,
+          }).deliver({
+            service: orgService,
+            at: ['view', 'main', 1],
+            paths: ['src/main.rs'],
+          })
+        );
+        expect(corruptOrigin.status).toBe(500);
+        expect(corruptOrigin.code).toBe('invalid_record');
+        expect(corruptOrigin.message).not.toContain('src/main.rs');
+      } finally {
+        await probeIn(dev, orgId, {
+          op: 'put',
+          key: smallKey,
+          value: origRecord.value,
+        });
+      }
+      expect(
+        dec(
+          (
+            await new WorkspaceClient({
+              url: `${dev.base}/api/trusted/${org}`,
+              tenant: orgId,
+              repo: 'app',
+              key: ownerDeliveryKey,
+              token: ownerAuth.token,
+            }).deliver({
+              service: orgService,
+              at: ['view', 'main', 1],
+              paths: ['src/main.rs'],
+            })
+          ).read('src/main.rs') ?? undefined
+        )
+      ).toBe(WS_FILES['src/main.rs']);
+
+      // Retain handles for the restart durability check at the end of this file.
+      const replayForRestart = await deliveryPost(
+        '/api/trusted/delivery/v1/manifest',
+        ownerDeliveryKey,
+        ownerAuth.token,
+        {
+          tenant: orgId,
+          repo: 'app',
+          at: ['view', 'main', 1],
+          paths: ['src/main.rs'],
+        },
+        'tha121-restart-replay-nonce'
+      );
+      expect(replayForRestart.res.status).toBe(200);
+      durableDelivery = {
+        revokedToken: guestAuth.token,
+        revokedKey: guestKey,
+        replayedRaw: replayForRestart.raw,
+        replayedProof: replayForRestart.proof,
+        activeToken: ownerAuth.token,
+        activeKey: ownerDeliveryKey,
+      };
+    } finally {
+      await setMember(alice, org, 'bob@hub.test', []);
+    }
+  }, 120_000);
 });
 
 describe('durability across eviction and dev restart', () => {
@@ -2573,6 +3225,56 @@ describe('durability across eviction and dev restart', () => {
         created: false,
         release: { id: durableRelease.id },
       });
+    }
+
+    // THA-121: delivery revocations, replay nonces and authorized reads survive restart.
+    if (durableDelivery !== undefined) {
+      const revokedAfter = await wsRefusal(
+        new WorkspaceClient({
+          url: `${dev.base}/api/trusted/${org}`,
+          tenant: orgId,
+          repo: 'app',
+          key: durableDelivery.revokedKey,
+          token: durableDelivery.revokedToken,
+        }).deliver({
+          service: orgService,
+          at: ['view', 'main', 1],
+          paths: ['src/main.rs'],
+        })
+      );
+      expect(revokedAfter.code).toBe('revoked');
+
+      const replayAfter = await fetch(
+        `${dev.base}/api/trusted/delivery/v1/manifest`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            [TOKEN_HEADER]: durableDelivery.activeToken,
+            [PROOF_HEADER]: durableDelivery.replayedProof,
+          },
+          body: durableDelivery.replayedRaw,
+        }
+      );
+      expect([
+        replayAfter.status,
+        (await replayAfter.json<{ error: string }>()).error,
+      ]).toEqual([403, 'bad_proof']);
+
+      const freshAfter = await new WorkspaceClient({
+        url: `${dev.base}/api/trusted/${org}`,
+        tenant: orgId,
+        repo: 'app',
+        key: durableDelivery.activeKey,
+        token: durableDelivery.activeToken,
+      }).deliver({
+        service: orgService,
+        at: ['view', 'main', 1],
+        paths: ['src/main.rs'],
+      });
+      expect(dec(freshAfter.read('src/main.rs') ?? undefined)).toBe(
+        WS_FILES['src/main.rs']
+      );
     }
   }, 300_000);
 });
