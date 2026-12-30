@@ -33,20 +33,24 @@ verified signed operations in the landing closure.
 ## Backend contract and linearization
 
 `DelegationBudgetBackend` in `@thaddeus.run/store` defines atomic, idempotent
-budget consumption (`consumeBudget`), terminal revocation (`revokeBudget`),
-audit inspection (`readBudget`), and legacy adoption (`seedLegacyBudget`).
-`ConditionalBudgetStore` implements it over any `Backend & ConditionalBackend`
-(`MemoryBackend`, `FileBackend`, `S3Backend`, or `DurableBackend`) with no
-second coordination scheme. Cross-node accounting requires
-`conditionalWrites: 'shared'`. Memory and file stores coordinate writers only
-within one process. Other server writes still require one server per store.
+budget consumption (`consumeBudget`), refunds (`releaseBudget`), grant
+replacement (`activateGrant`), terminal revocation (`revokeBudget`), audit
+inspection (`readBudget`), and legacy adoption (`seedLegacyBudget`). Grant pages
+call `readBudgetAuthority` to check the active grant ID and revocation without
+reconstructing rolling usage. `ConditionalBudgetStore` implements it over any
+`Backend & ConditionalBackend` (`MemoryBackend`, `FileBackend`, `S3Backend`, or
+`DurableBackend`) with no second coordination scheme. Cross-node accounting
+requires `conditionalWrites: 'shared'`. Memory and file stores coordinate
+writers only within one process. Other server writes still require one server
+per store.
 
 - `budget/v1/<keyHash>/state`: single record updated exclusively with `putIf`.
   Holds `seq`, BLAKE3-chained `checkpointHash`, `highWaterTimeMs`, `revoked`,
   `lifetimeChanges`, `lifetimeSpend`, `windowEntries`, and unarchived
-  `recentOps`. Because both consumption and revocation update this same key via
-  `putIf`, concurrent replicas cannot overspend and revocation races linearize
-  into one total order.
+  `recentOps`. The active grant ID and its position in the delegation log share
+  this record. A replacement changes the version before the server acknowledges
+  it, so a pending charge under an older grant loses its conditional write.
+  Grant updates leave the usage sequence unchanged.
 - `budget/v1/<keyHash>/op/<opHash>`: receipt keyed by operation/run ID (the
   signed head ID on land). A conditional write advances the receipt only when a
   refunded operation is retried. Exact retries return `duplicate` without
@@ -68,8 +72,11 @@ within one process. Other server writes still require one server per store.
 
 ## Land recovery
 
-The final policy gate reads the clock again and records a unique attempt in
-`meta/land-effects/` before reserving budget for each author. Reservations count
+The final policy gate records a unique attempt in `meta/land-effects/` before
+reserving budget for each author. Direct callers of `consumeForLand` must also
+supply a durable reservation for batches with multiple delegates. Each charge
+reads the clock after the storage reads on every attempt. The server rechecks
+all authors' expiry before publishing the signed head. Reservations count
 against the limits. A refusal cancels the attempt. Each refund appends a
 `release` event tied to the original charge sequence, and restores both lifetime
 and rolling allowance. A retry of the same head has its own attempt ID, so
@@ -80,8 +87,10 @@ durable history decides which land won, including after a lost write reply.
 Recovery during open or land gives a live writer 60 seconds before taking over
 an interrupted attempt with a conditional write. It cancels unfinished
 reservations and completes an authorized publication if the head slot remains
-empty. A different signed successor in that slot releases the losing attempt. If
-storage is unavailable, the outbox stays in place for the next recovery.
+empty. A timeout can leave a write in flight, so recovery retries that exact
+successor. Only a definite failure before the write or a different signed
+successor in that slot releases the losing attempt. If storage is unavailable,
+the outbox stays in place for the next recovery.
 
 The budget keeps a trailing window and the point through which it pruned older
 entries. A longer replacement grant that reaches past that point rebuilds its
@@ -105,7 +114,10 @@ totals.
   observed `(seq, checkpointHash)`. If storage returns an older or forked
   checkpoint while a replica is live, it fails closed with `stale_counter`.
   Every state decode verifies the hash chain from `baseHash` through `recentOps`
-  and fails closed with `corrupt_state` on tampering.
+  and a checksum covering the checkpoint, grant, clock and rolling window.
+  Corruption in state or in archived events needed to reconstruct a window fails
+  closed with `corrupt_state`. These checks detect storage damage. They assume
+  the backend itself is trusted.
 - **Offline and partition behavior**: Every authorization and consumption reads
   authoritative storage. When the backend is unreachable, `push`, `land`,
   `grant`, `revoke`, and budget inspection fail closed with HTTP 503

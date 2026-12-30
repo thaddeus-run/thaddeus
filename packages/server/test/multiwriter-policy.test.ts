@@ -37,7 +37,7 @@ interface LandResult {
 
 class FailFirstLandWrite extends MemoryBackend {
   #failed = false;
-  failure: 'meter-write' | 'meter-reply' | 'head-reply' = 'meter-write';
+  failure?: 'meter-write' | 'meter-reply' | 'head-reply';
   override async putIfAbsent(key: string, bytes: Uint8Array): Promise<boolean> {
     if (
       this.failure === 'head-reply' &&
@@ -56,6 +56,7 @@ class FailFirstLandWrite extends MemoryBackend {
     expected: ExpectedValue
   ): Promise<PutIfResult> {
     if (
+      this.failure !== undefined &&
       this.failure !== 'head-reply' &&
       !this.#failed &&
       key.includes('/budget/v1/') &&
@@ -171,13 +172,13 @@ describe('multi-writer enforcement and repo policy', () => {
 
   test('durable maxChanges budget survives restart and recovers failed meter-delta writes', async () => {
     const lostReply = new FailFirstLandWrite();
-    lostReply.failure = 'meter-reply';
     for (const backend of [new MemoryBackend(), lostReply]) {
       const owner = Identity.create();
       const agent = Identity.create();
       const srv = createServer({ backend });
       await createRepo(srv, 'r', owner);
       await grantAgent(srv, 'r', agent, owner, { maxChanges: 1 });
+      if (backend === lostReply) lostReply.failure = 'meter-reply';
 
       expect(
         (
@@ -215,8 +216,8 @@ describe('multi-writer enforcement and repo policy', () => {
       const backend = new FailFirstLandWrite();
       const srv = createServer({ backend });
       await createRepo(srv, 'r', owner);
-      backend.failure = failure;
       await grantAgent(srv, 'r', agent, owner, { maxSpend: 2 });
+      backend.failure = failure;
       const upload = async (path: string) => {
         const { bundle, heads } = await commitLocal(agent, path);
         expect((await push(srv, 'r', bundle, agent)).status).toBe(200);
@@ -374,51 +375,196 @@ describe('multi-writer enforcement and repo policy', () => {
     });
   });
 
-  test('THA-116: the final land gate rechecks expiry after a delayed preflight', async () => {
-    let now = Date.parse('2026-12-20T12:00:00Z');
-    const clock = () => new Date(now).toISOString();
-    class Delayed extends MemoryBackend {
-      delay = false;
-      override async getVersioned(key: string) {
-        const value = await super.getVersioned(key);
-        if (this.delay && key.endsWith('/state')) {
-          this.delay = false;
-          now += 1000;
+  test('THA-116: a timed-out head write can arrive after the first recovery read', async () => {
+    class Late extends MemoryBackend {
+      timeout = false;
+      complete?: () => Promise<boolean>;
+      override async putIfAbsent(key: string, bytes: Uint8Array) {
+        if (this.timeout && key.includes('/head/')) {
+          this.timeout = false;
+          this.complete = () => super.putIfAbsent(key, bytes);
+          throw new Error('head write timed out');
         }
-        return value;
+        return super.putIfAbsent(key, bytes);
       }
     }
-    const backend = new Delayed();
+    const backend = new Late();
+    const srv = createServer({ backend });
     const owner = Identity.create();
     const agent = Identity.create();
-    const srv = createServer({ backend, now: clock });
-    await createRepo(srv, 'r', owner, clock());
-    const delegation = signDelegation(
-      {
-        agent: agent.did,
-        paths: ['**'],
-        maxChanges: 1,
-        maxSpend: 1,
-        not_after: new Date(now + 1000).toISOString(),
-      },
-      owner
-    );
-    await post(
-      srv,
-      '/repos/r/grants',
-      { delegation: encodeDelegation(delegation) },
-      owner,
-      clock()
-    );
-    const change = await commitLocal(agent, 'a');
-    expect((await push(srv, 'r', change.bundle, agent, clock())).status).toBe(
-      200
-    );
-    backend.delay = true;
+    await createRepo(srv, 'r', owner);
+    await grantAgent(srv, 'r', agent, owner, { maxSpend: 1 });
+    const change = await commitLocal(agent, 'late');
+    await push(srv, 'r', change.bundle, agent);
+    backend.timeout = true;
+    await expectRejects(land(srv, 'r', change.heads, owner));
+    await backend.complete!();
+    const fresh = createServer({ backend });
+    expect(await json(get(fresh, '/repos/r/views/main'))).toMatchObject({
+      head: { version: 1 },
+    });
+    const path = `/repos/r/grants/${encodeURIComponent(agent.did)}/budget`;
     expect(
-      await json(land(srv, 'r', change.heads, owner, {}, clock()))
-    ).toMatchObject({ landed: false, budgetCode: 'expired' });
+      await json(fresh.fetch(signedReq('GET', path, owner)))
+    ).toMatchObject({
+      used: { lifetimeChanges: 1, lifetimeSpend: 1 },
+    });
   });
+
+  test('THA-116: failed journal writes and recovery return 503, and a refused batch refunds both authors', async () => {
+    class Interrupted extends MemoryBackend {
+      fault?: 'journal' | 'recovery' | 'second';
+      charges = 0;
+      override async list(prefix: string) {
+        if (this.fault === 'recovery' && prefix.includes('/land-effects/'))
+          throw new Error('outbox unavailable');
+        return super.list(prefix);
+      }
+      override async putIf(
+        key: string,
+        bytes: Uint8Array,
+        expected: ExpectedValue
+      ) {
+        if (this.fault === 'journal' && key.includes('/land-effects/'))
+          throw new Error('outbox unavailable');
+        const result = await super.putIf(key, bytes, expected);
+        if (
+          this.fault === 'second' &&
+          key.endsWith('/state') &&
+          ++this.charges === 2
+        ) {
+          this.failRead = true;
+          throw new Error('lost charge response');
+        }
+        return result;
+      }
+      failRead = false;
+      override async getVersioned(key: string) {
+        if (this.failRead && key.endsWith('/state')) {
+          this.failRead = false;
+          throw new Error('charge readback failed');
+        }
+        return super.getVersioned(key);
+      }
+    }
+    const backend = new Interrupted();
+    const srv = createServer({ backend });
+    const owner = Identity.create();
+    await createRepo(srv, 'r', owner);
+    const agents = [Identity.create(), Identity.create()];
+    const heads: string[] = [];
+    for (const agent of agents) {
+      await grantAgent(srv, 'r', agent, owner, { maxSpend: 1 });
+      const change = await commitLocal(agent, String(heads.length));
+      await push(srv, 'r', change.bundle, agent);
+      heads.push(...change.heads);
+    }
+    const body = await landBody(srv.fetch, 'r', heads, owner);
+    for (const fault of ['journal', 'second', 'recovery'] as const) {
+      backend.fault = fault;
+      const response = await post(srv, '/repos/r/land', body, owner);
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({
+        code: 'budget_storage_unavailable',
+      });
+    }
+    const fresh = createServer({ backend });
+    expect((await get(fresh, '/repos/r/views/main')).status).toBe(503);
+    backend.fault = undefined;
+    for (const agent of agents) {
+      const path = `/repos/r/grants/${encodeURIComponent(agent.did)}/budget`;
+      expect(
+        await json(fresh.fetch(signedReq('GET', path, owner)))
+      ).toMatchObject({
+        used: { lifetimeChanges: 0, lifetimeSpend: 0, windowChanges: 0 },
+      });
+    }
+    expect(await json(post(fresh, '/repos/r/land', body, owner))).toMatchObject(
+      { landed: true }
+    );
+    for (const agent of agents) {
+      const path = `/repos/r/grants/${encodeURIComponent(agent.did)}/budget`;
+      expect(
+        await json(fresh.fetch(signedReq('GET', path, owner)))
+      ).toMatchObject({
+        used: { lifetimeChanges: 1, lifetimeSpend: 1, windowChanges: 1 },
+      });
+    }
+  });
+
+  test.each(['preflight', 'reservation', 'charged'])(
+    'THA-116: expiry at %s blocks publication',
+    async (stage) => {
+      let now = Date.parse('2026-12-20T12:00:00Z');
+      const clock = () => new Date(now).toISOString();
+      class Delayed extends MemoryBackend {
+        delay = false;
+        reads = 0;
+        override async putIf(
+          key: string,
+          bytes: Uint8Array,
+          expected: ExpectedValue
+        ) {
+          const result = await super.putIf(key, bytes, expected);
+          if (this.delay && stage === 'charged' && key.endsWith('/state')) {
+            this.delay = false;
+            now += 1000;
+          }
+          return result;
+        }
+        override async getVersioned(key: string) {
+          const value = await super.getVersioned(key);
+          if (
+            this.delay &&
+            key.endsWith('/state') &&
+            ++this.reads ===
+              (stage === 'preflight' ? 1 : stage === 'reservation' ? 2 : 0)
+          ) {
+            this.delay = false;
+            now += 1000;
+          }
+          return value;
+        }
+      }
+      const backend = new Delayed();
+      const owner = Identity.create();
+      const agent = Identity.create();
+      const srv = createServer({ backend, now: clock });
+      await createRepo(srv, 'r', owner, clock());
+      const delegation = signDelegation(
+        {
+          agent: agent.did,
+          paths: ['**'],
+          maxChanges: 1,
+          maxSpend: 1,
+          not_after: new Date(now + 1000).toISOString(),
+        },
+        owner
+      );
+      await post(
+        srv,
+        '/repos/r/grants',
+        { delegation: encodeDelegation(delegation) },
+        owner,
+        clock()
+      );
+      const change = await commitLocal(agent, 'a');
+      expect((await push(srv, 'r', change.bundle, agent, clock())).status).toBe(
+        200
+      );
+      backend.delay = true;
+      expect(
+        await json(land(srv, 'r', change.heads, owner, {}, clock()))
+      ).toMatchObject({ landed: false, budgetCode: 'expired' });
+      const path = `/repos/r/grants/${encodeURIComponent(agent.did)}/budget`;
+      expect(
+        await json(srv.fetch(signedReq('GET', path, owner, undefined, clock())))
+      ).toMatchObject({
+        used: { lifetimeSpend: 0 },
+        checkpoint: { seq: stage === 'charged' ? 2 : 0 },
+      });
+    }
+  );
 
   test('THA-116: grant pages bound backend reads, including cursor continuations', async () => {
     class Counting extends MemoryBackend {

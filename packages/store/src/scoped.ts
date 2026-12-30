@@ -39,6 +39,10 @@ export function scoped(backend: Backend, prefix: string): Backend {
     ...(hasDelegationBudget(backend)
       ? ({
           budgetCoordination: backend.budgetCoordination,
+          activateGrant: (key, id, seq) =>
+            backend.activateGrant(prefix + key, id, seq),
+          readBudgetAuthority: (key) =>
+            backend.readBudgetAuthority(prefix + key),
           consumeBudget: async (input) => {
             const res = await backend.consumeBudget({
               ...input,

@@ -1,6 +1,7 @@
 import {
   DEFAULT_ROLLING_WINDOW_MS,
   type Delegation,
+  MAX_ROLLING_WINDOW_MS,
   verifyDelegation,
 } from './delegation';
 
@@ -103,11 +104,10 @@ export class AgentRegistry {
   record(agent: string, changes: number, spend = 0): void {
     this.#accumulate(agent, changes, spend);
     if (changes > 0) {
-      const windowMs =
-        this.#grants.get(agent)?.rollingWindowMs ?? DEFAULT_ROLLING_WINDOW_MS;
+      // A replacement grant can look back farther than the current one.
       const entries = this.#window.get(agent) ?? [];
       entries.push({ at: this.#now(), changes });
-      this.#window.set(agent, this.#prune(entries, windowMs));
+      this.#window.set(agent, this.#prune(entries, MAX_ROLLING_WINDOW_MS));
     }
   }
 
@@ -126,7 +126,6 @@ export class AgentRegistry {
     const windowMs =
       this.#grants.get(agent)?.rollingWindowMs ?? DEFAULT_ROLLING_WINDOW_MS;
     const pruned = this.#prune(entries, windowMs);
-    this.#window.set(agent, pruned);
     return pruned.reduce((sum, e) => sum + e.changes, 0);
   }
 

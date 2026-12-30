@@ -216,12 +216,6 @@ interface LandConsumeInput {
   readonly reservation?: ConsumeBudgetInput['reservation'];
 }
 
-interface LandCharge {
-  readonly agent: string;
-  readonly seq: number;
-  readonly limits: BudgetLimits;
-}
-
 export type LandConsumeResult =
   | {
       readonly allow: true;
@@ -364,22 +358,14 @@ export class DelegationLedger {
     const now = options?.now ?? this.#now();
     const frozen = freezeDelegation(delegation);
     const id = delegationId(frozen);
-    const limits = delegationBudgetLimits(frozen);
 
     try {
       await this.sync();
       await this.#ensureMigrated(frozen.agent);
-      const report = await this.#budget.readBudget({
-        delegationKey: frozen.agent,
-        delegationId: id,
-        limits,
-        now,
-        maxClockSkewMs: this.#maxClockSkewMs,
-        eventsLimit: 0,
-      });
+      const authority = await this.#budget.readBudgetAuthority(frozen.agent);
       if (
         this.#revoked.has(frozen.agent) ||
-        report.snapshot.revoked ||
+        authority.revoked ||
         (await this.#backend.get(`revoked/${frozen.agent}`)) !== undefined
       ) {
         this.#revoked.add(frozen.agent);
@@ -399,7 +385,7 @@ export class DelegationLedger {
         delegationId: id,
         at: now,
       }));
-      if (!appended) {
+      if (appended === undefined) {
         return {
           ok: false,
           code: 'conflict',
@@ -415,6 +401,21 @@ export class DelegationLedger {
             'agent is revoked; revocation is terminal — grant a fresh identity',
         };
       }
+      const checkpoint = await this.#budget.activateGrant(
+        frozen.agent,
+        id,
+        appended
+      );
+      if (typeof checkpoint === 'string') {
+        return {
+          ok: false,
+          code: checkpoint,
+          reason:
+            checkpoint === 'revoked'
+              ? 'agent is revoked'
+              : 'delegation changed during publication; retry',
+        };
+      }
       await this.#writeGrantRecord(frozen);
       await this.#budget.recordBudgetAudit?.({
         delegationKey: frozen.agent,
@@ -423,14 +424,14 @@ export class DelegationLedger {
           kind: 'grant',
           outcome: 'allow',
           delegationId: id,
-          checkpointSeq: report.snapshot.checkpoint.seq,
+          checkpointSeq: checkpoint.seq,
         },
       });
       return {
         ok: true,
         delegation: frozen,
         delegationId: id,
-        checkpoint: report.snapshot.checkpoint,
+        checkpoint,
       };
     } catch (error) {
       if (error instanceof BudgetStateError) {
@@ -577,6 +578,13 @@ export class DelegationLedger {
           reason: `agent ${agent} is revoked`,
         };
       }
+      if (snapshot.activeDelegationId !== id) {
+        return {
+          allow: false,
+          code: 'conflict',
+          reason: 'delegation changed during authorization',
+        };
+      }
       if (snapshot.rejectionCode === 'clock_skew') {
         return {
           allow: false,
@@ -713,6 +721,11 @@ export class DelegationLedger {
           this.#revoked.add(agent);
           return rejectPreflight('revoked', `agent ${agent} is revoked`);
         }
+        if (snapshot.activeDelegationId !== delegationId(d))
+          return rejectPreflight(
+            'conflict',
+            'delegation changed during authorization'
+          );
         if (snapshot.rejectionCode === 'clock_skew') {
           return rejectPreflight(
             'clock_skew',
@@ -800,41 +813,10 @@ export class DelegationLedger {
   }
 
   /**
-   * Atomically and idempotently consumes budget for every contributing
-   * delegate in a verified land, keyed by `(agent, headId)`. Spend is always
-   * derived from the verified operations (`SPEND_PER_LAND = 1` per delegate
-   * with new ops), never from caller-reported input.
+   * Charge each contributing delegate once per head. A batch spans several
+   * conditional records, so the caller must journal its attempt for recovery.
    */
   async consumeForLand(input: LandConsumeInput): Promise<LandConsumeResult> {
-    const charges: LandCharge[] = [];
-    const result = await this.#consumeForLand(input, charges);
-    // The server cancels its durable reservation as a group. Direct ledger
-    // callers own only the new charges they made, never a peer's duplicate.
-    if (!result.allow && input.reservation === undefined) {
-      for (const charge of charges) {
-        const released = await this.#budget.releaseBudget({
-          delegationKey: charge.agent,
-          operationId: input.headId,
-          consumeSeq: charge.seq,
-          limits: charge.limits,
-          now: input.now ?? this.#now(),
-        });
-        if (released.status === 'rejected')
-          return {
-            allow: false,
-            code: released.code,
-            reason: released.reason,
-            checkpoint: null,
-          };
-      }
-    }
-    return result;
-  }
-
-  async #consumeForLand(
-    input: LandConsumeInput,
-    charges: LandCharge[]
-  ): Promise<LandConsumeResult> {
     const now = input.now ?? this.#now();
     const opsByAgent = new Map<string, LandOperationRef[]>();
     for (const op of input.ops) {
@@ -844,6 +826,14 @@ export class DelegationLedger {
       opsByAgent.set(op.author, list);
     }
     const sortedAgents = [...opsByAgent.keys()].sort();
+    if (sortedAgents.length > 1 && input.reservation === undefined) {
+      return {
+        allow: false,
+        code: 'conflict',
+        reason: 'multi-author consumption requires a durable land reservation',
+        checkpoint: null,
+      };
+    }
     if (sortedAgents.length === 0) {
       return { allow: true, events: [], snapshots: [] };
     }
@@ -894,6 +884,7 @@ export class DelegationLedger {
           delegationId: delegationId(d),
           operationId: input.headId,
           reservation: input.reservation,
+          clock: input.now === undefined ? this.#now : undefined,
           changes,
           spend: SPEND_PER_LAND,
           spendUnit: SPEND_UNIT,
@@ -922,12 +913,6 @@ export class DelegationLedger {
             checkpoint: res.snapshot.checkpoint,
           };
         }
-        if (res.status === 'consumed')
-          charges.push({
-            agent,
-            seq: res.event.seq,
-            limits: res.snapshot.limits,
-          });
         events.push(res.event);
         snapshots.push(res.snapshot);
       }
@@ -1038,18 +1023,7 @@ export class DelegationLedger {
       this.#revoked.add(agent);
       return true;
     }
-    const current = this.#grants.get(agent);
-    const limits =
-      current === undefined ? ZERO_LIMITS : delegationBudgetLimits(current);
-    const report = await this.#budget.readBudget({
-      delegationKey: agent,
-      delegationId: current === undefined ? null : delegationId(current),
-      limits,
-      now: this.#now(),
-      maxClockSkewMs: this.#maxClockSkewMs,
-      eventsLimit: 0,
-    });
-    if (report.snapshot.revoked) {
+    if ((await this.#budget.readBudgetAuthority(agent)).revoked) {
       this.#revoked.add(agent);
       return true;
     }
@@ -1174,7 +1148,9 @@ export class DelegationLedger {
     }
   }
 
-  #appendLog(build: (seq: number) => DelegationLogEntry): Promise<boolean> {
+  #appendLog(
+    build: (seq: number) => DelegationLogEntry
+  ): Promise<number | undefined> {
     return this.#withLogLock(async () => {
       await this.#syncLocked();
       for (let tries = 0; tries < APPEND_TRIES; tries++) {
@@ -1194,7 +1170,7 @@ export class DelegationLedger {
         if (won) {
           this.#applyLogEntry(entry);
           this.#nextLogSeq = seq + 1;
-          return true;
+          return seq;
         }
         const existingBytes = await this.#backend.get(key);
         if (existingBytes === undefined) continue;
@@ -1208,7 +1184,7 @@ export class DelegationLedger {
         this.#applyLogEntry(parsed);
         this.#nextLogSeq = seq + 1;
       }
-      return false;
+      return undefined;
     });
   }
 

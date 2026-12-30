@@ -4,6 +4,8 @@ import {
   type Backend,
   BackendError,
   type ConditionalBackend,
+  decodeRecord,
+  encodeRecord,
   type ExpectedValue,
   type PutIfResult,
   scanKeys,
@@ -12,7 +14,6 @@ import {
 import {
   BUDGET_SPEND_UNIT,
   type BudgetLimits,
-  BudgetStateError,
   ConditionalBudgetStore,
   createBudgetBackend,
   DEFAULT_BUDGET_WINDOW_MS,
@@ -107,21 +108,6 @@ class FakeConditionalBackend implements Backend, ConditionalBackend {
     for (const [k, v] of snap) {
       this.#ver += 1;
       this.#data.set(k, { bytes: v.slice(), version: `v${this.#ver}` });
-    }
-  }
-
-  corruptState(): void {
-    for (const [k, v] of this.#data) {
-      if (k.endsWith('/state')) {
-        const text = new TextDecoder()
-          .decode(v.bytes)
-          .replace(/"lifetimeChanges":\d+/, '"lifetimeChanges":0');
-        this.#ver += 1;
-        this.#data.set(k, {
-          bytes: new TextEncoder().encode(text),
-          version: `v${this.#ver}`,
-        });
-      }
     }
   }
 }
@@ -472,20 +458,33 @@ describe('ConditionalBudgetStore (THA-116)', () => {
       })
     ).toMatchObject({ status: 'rejected', code: 'revoked' });
 
-    // Tampered counter bytes on disk fail closed with corrupt_state.
-    backend.corruptState();
-    let corruptErr: unknown;
-    try {
-      await new ConditionalBudgetStore(backend).readBudget({
-        delegationKey: 'agent-fault',
-        delegationId: 'del-f',
-        limits: cap,
-        now: now + 60,
-      });
-    } catch (error) {
-      corruptErr = error;
+    // Well-formed changes to any enforcement field must fail on a cold read.
+    const key = (await backend.list('budget/')).find((k) =>
+      k.endsWith('/state')
+    )!;
+    const state = decodeRecord((await backend.get(key))!) as Record<
+      string,
+      unknown
+    >;
+    for (const patch of [
+      { lifetimeChanges: 0 },
+      { windowEntries: [] },
+      { windowFloorMs: 1 },
+      { highWaterTimeMs: 0 },
+      { activeDelegationId: 'other' },
+    ]) {
+      await backend.put(key, encodeRecord({ ...state, ...patch }));
+      expect(
+        await new ConditionalBudgetStore(backend)
+          .readBudget({
+            delegationKey: 'agent-fault',
+            delegationId: 'del-f',
+            limits: cap,
+            now,
+          })
+          .catch((error: unknown) => error)
+      ).toMatchObject({ code: 'corrupt_state' });
     }
-    expect(corruptErr).toBeInstanceOf(BudgetStateError);
 
     // Archiving past MAX_BUDGET_RECENT_OPS keeps permanent idempotency for op #0.
     const archiveBackend = new FakeConditionalBackend();
@@ -551,6 +550,29 @@ describe('ConditionalBudgetStore (THA-116)', () => {
     expect(
       (await archiver.readBudget(widened)).snapshot.used.windowChanges
     ).toBe(MAX_BUDGET_RECENT_OPS + 1);
+
+    // Only the usage read needs archived history when the window expands.
+    const archiveKey = (await archiveBackend.list('budget/')).find((k) =>
+      k.endsWith('/log/000000000001')
+    )!;
+    const event = decodeRecord(
+      (await archiveBackend.get(archiveKey))!
+    ) as Record<string, unknown>;
+    await archiveBackend.put(
+      archiveKey,
+      encodeRecord({ ...event, changes: 0 })
+    );
+    expect((await reopened.readBudgetAuthority('agent-many')).revoked).toBe(
+      false
+    );
+    expect(
+      await reopened
+        .readBudget({
+          ...widened,
+          limits: { ...widened.limits, rollingWindowMs: 8_000_000 },
+        })
+        .catch((error: unknown) => error)
+    ).toMatchObject({ code: 'corrupt_state' });
 
     // S6 + S10: rewinding a seq=0 legacy seed trips stale_counter; NaN eventsLimit throws.
     const legacyBackend = new FakeConditionalBackend();

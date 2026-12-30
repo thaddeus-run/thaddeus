@@ -240,6 +240,8 @@ describe('AgentRegistry', () => {
     expect(reg.recentChanges(ag.did)).toBe(1);
     t += 60 * 60_000;
     expect(reg.recentChanges(ag.did)).toBe(0);
+    reg.register(grant(op, ag, { rollingWindowMs: 3 * 3_600_000 }));
+    expect(reg.recentChanges(ag.did)).toBe(3);
     expect(reg.usage(ag.did).changes).toBe(7);
   });
 });

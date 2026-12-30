@@ -7,7 +7,7 @@ import {
   inventoryBackend,
   MemoryBackend,
 } from '@thaddeus.run/persist';
-import { encodeRecord } from '@thaddeus.run/store';
+import { encodeRecord, type ExpectedValue } from '@thaddeus.run/store';
 import { beforeAll, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -231,44 +231,52 @@ describe('DelegationLedger (THA-116)', () => {
     ).toMatchObject({ allow: false, code: 'rate_window_exceeded' });
   });
 
-  test('THA-116: a refused batch restores earlier delegates and an exact retry charges once', async () => {
-    const backend = new MemoryBackend();
-    const ledger = await DelegationLedger.open(backend);
+  test('THA-116: a tighter grant fences a pending charge on a peer', async () => {
+    class Racing extends MemoryBackend {
+      replace?: () => Promise<void>;
+      override async putIf(
+        key: string,
+        bytes: Uint8Array,
+        expected: ExpectedValue
+      ) {
+        if (key.endsWith('/state') && this.replace !== undefined) {
+          const replace = this.replace;
+          this.replace = undefined;
+          await replace();
+        }
+        return super.putIf(key, bytes, expected);
+      }
+    }
+    const backend = new Racing();
+    const writer = await DelegationLedger.open(backend);
+    const peer = await DelegationLedger.open(backend);
     const owner = Identity.create();
-    const agents = [Identity.create().did, Identity.create().did].sort();
-    const grant = (agent: string, maxSpend: number) =>
-      ledger.grant(
+    const agent = Identity.create().did;
+    const grant = (maxSpend: number) =>
+      peer.grant(
         signDelegation(
-          {
-            agent,
-            paths: ['**'],
-            maxChanges: 1,
-            maxSpend,
-            maxChangesPerHour: 1,
-          },
+          { agent, paths: ['**'], maxChanges: 10, maxSpend },
           owner
         )
       );
-    await grant(agents[0], 1);
-    await grant(agents[1], 0);
-    const batch = {
-      headId: 'both',
-      ops: agents.map((author) => ({ author, path: 'x' })),
+    expect((await grant(2)).ok).toBe(true);
+    backend.replace = async () => {
+      expect((await grant(0)).ok).toBe(true);
     };
-    expect(await ledger.consumeForLand(batch)).toMatchObject({
-      allow: false,
-      code: 'spend_budget_exceeded',
-    });
-    const peer = await DelegationLedger.open(backend);
-    expect((await peer.inspectBudget(agents[0]))?.used).toEqual({
-      lifetimeChanges: 0,
-      lifetimeSpend: 0,
-      windowChanges: 0,
-    });
-    await grant(agents[1], 1);
-    expect((await peer.consumeForLand(batch)).allow).toBe(true);
-    expect((await ledger.consumeForLand(batch)).allow).toBe(true);
-    expect((await peer.inspectBudget(agents[0]))?.used.lifetimeChanges).toBe(1);
+    const ops = [{ author: agent, path: 'a' }];
+    expect(await writer.consumeForLand({ headId: 'stale', ops })).toMatchObject(
+      {
+        allow: false,
+        code: 'conflict',
+      }
+    );
+    expect((await peer.inspectBudget(agent))?.used.lifetimeSpend).toBe(0);
+    expect(
+      await writer.consumeForLand({
+        headId: 'no-journal',
+        ops: [...ops, { author: owner.did, path: 'b' }],
+      })
+    ).toMatchObject({ allow: false, code: 'conflict' });
   });
 
   test('THA-116: rollback grants cannot resurrect broader scope or replay a legacy outbox twice', async () => {

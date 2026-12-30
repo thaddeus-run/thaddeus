@@ -148,6 +148,8 @@ export interface ConsumeBudgetInput {
   readonly spend: number;
   readonly spendUnit: BudgetSpendUnit;
   readonly limits: BudgetLimits;
+  /** Resample after storage reads on each conditional write attempt. */
+  readonly clock?: () => number;
   readonly now: number;
   readonly maxClockSkewMs?: number;
   readonly maxRetries?: number;
@@ -276,6 +278,14 @@ export interface RecordBudgetAuditInput {
  */
 export interface DelegationBudgetBackend {
   readonly budgetCoordination: ConditionalWriteDomain;
+  activateGrant(
+    delegationKey: string,
+    delegationId: string,
+    grantSeq: number
+  ): Promise<BudgetCheckpoint | 'conflict' | 'revoked'>;
+  readBudgetAuthority(
+    delegationKey: string
+  ): Promise<Pick<BudgetSnapshot, 'activeDelegationId' | 'revoked'>>;
   consumeBudget(input: ConsumeBudgetInput): Promise<ConsumeBudgetResult>;
   releaseBudget(input: ReleaseBudgetInput): Promise<ReleaseBudgetResult>;
   revokeBudget(input: RevokeBudgetInput): Promise<RevokeBudgetResult>;
@@ -292,6 +302,8 @@ export function hasDelegationBudget<B extends Backend>(
   return (
     (candidate.budgetCoordination === 'process' ||
       candidate.budgetCoordination === 'shared') &&
+    typeof candidate.activateGrant === 'function' &&
+    typeof candidate.readBudgetAuthority === 'function' &&
     typeof candidate.consumeBudget === 'function' &&
     typeof candidate.releaseBudget === 'function' &&
     typeof candidate.revokeBudget === 'function' &&
@@ -316,6 +328,8 @@ interface StoredBudgetState {
   readonly v: 1;
   readonly delegationKey: string;
   readonly activeDelegationId: string | null;
+  /** Position in the delegation log, independent of the usage sequence. */
+  readonly grantSeq: number | null;
   readonly seq: number;
   readonly checkpointHash: string;
   readonly baseSeq: number;
@@ -342,6 +356,24 @@ const HEX_64 = /^[0-9a-f]{64}$/;
 
 function hashHex(domain: string, payload: unknown): string {
   return address(enc.encode(`${domain}\n${JSON.stringify(payload)}`));
+}
+
+/** Cover derived window and clock fields as well as immutable archived events. */
+function encodeChecked(record: object): Uint8Array {
+  return encodeRecord({
+    ...record,
+    checksum: hashHex('thaddeus.budget.record.v1', record),
+  });
+}
+
+function decodeChecked(bytes: Uint8Array): unknown {
+  const raw = decodeRecord(bytes);
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw))
+    return null;
+  const { checksum, ...record } = raw as Record<string, unknown>;
+  return checksum === hashHex('thaddeus.budget.record.v1', record)
+    ? record
+    : null;
 }
 
 function pad(n: number, width: number): string {
@@ -518,6 +550,7 @@ function emptyState(
     v: 1,
     delegationKey,
     activeDelegationId: delegationId,
+    grantSeq: null,
     seq: 0,
     checkpointHash: hash,
     baseSeq: 0,
@@ -602,7 +635,7 @@ function parseAndVerifyState(
 ): StoredBudgetState | null {
   let raw: unknown;
   try {
-    raw = decodeRecord(bytes);
+    raw = decodeChecked(bytes);
   } catch {
     return null;
   }
@@ -614,6 +647,8 @@ function parseAndVerifyState(
     s.delegationKey !== expectedDelegationKey ||
     (s.activeDelegationId !== null &&
       typeof s.activeDelegationId !== 'string') ||
+    (s.grantSeq !== null &&
+      (!isNonNegativeInt(s.grantSeq) || !s.activeDelegationId)) ||
     !isNonNegativeInt(s.seq) ||
     typeof s.checkpointHash !== 'string' ||
     !HEX_64.test(s.checkpointHash) ||
@@ -633,9 +668,7 @@ function parseAndVerifyState(
     !isNonNegativeInt(s.archivedThroughSeq) ||
     s.archivedThroughSeq > s.seq ||
     typeof s.hasLegacyOps !== 'boolean' ||
-    (s.windowFloorMs !== undefined &&
-      s.windowFloorMs !== -1 &&
-      !isNonNegativeInt(s.windowFloorMs)) ||
+    (s.windowFloorMs !== -1 && !isNonNegativeInt(s.windowFloorMs)) ||
     !Array.isArray(s.windowEntries) ||
     !Array.isArray(s.recentOps)
   ) {
@@ -731,6 +764,7 @@ function parseAndVerifyState(
     v: 1,
     delegationKey: expectedDelegationKey,
     activeDelegationId: s.activeDelegationId,
+    grantSeq: s.grantSeq,
     seq: s.seq,
     checkpointHash: s.checkpointHash,
     baseSeq: s.baseSeq,
@@ -745,7 +779,7 @@ function parseAndVerifyState(
     lifetimeChanges: s.lifetimeChanges,
     lifetimeSpend: s.lifetimeSpend,
     windowEntries,
-    windowFloorMs: s.windowFloorMs ?? s.highWaterTimeMs,
+    windowFloorMs: s.windowFloorMs,
     recentOps,
     archivedThroughSeq: s.archivedThroughSeq,
     hasLegacyOps: s.hasLegacyOps,
@@ -1040,6 +1074,67 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
     this.#defaultMaxRetries = retries;
   }
 
+  async #readState(delegationKey: string) {
+    const observed = this.#observed.get(delegationKey);
+    const current = await this.#backend.getVersioned(stateKey(delegationKey));
+    const loaded = this.#decodeAndCheckMonotonic(
+      delegationKey,
+      current,
+      observed
+    );
+    if ('error' in loaded)
+      throw new BudgetStateError(loaded.error, loaded.reason);
+    return loaded;
+  }
+
+  /** Listings only need verified authority. A wider grant may need many log reads for usage. */
+  async readBudgetAuthority(
+    delegationKey: string
+  ): Promise<Pick<BudgetSnapshot, 'activeDelegationId' | 'revoked'>> {
+    const { state } = await this.#readState(delegationKey);
+    return {
+      activeDelegationId: state.activeDelegationId,
+      revoked: state.revoked,
+    };
+  }
+
+  /** Fence older grants and in-flight charges on the same conditional record. */
+  async activateGrant(
+    delegationKey: string,
+    delegationId: string,
+    grantSeq: number
+  ): Promise<BudgetCheckpoint | 'conflict' | 'revoked'> {
+    assertNonEmpty('delegationKey', delegationKey);
+    assertNonEmpty('delegationId', delegationId);
+    if (!isNonNegativeInt(grantSeq))
+      throw new TypeError('invalid grant sequence');
+    for (let attempt = 0; attempt < this.#defaultMaxRetries; attempt++) {
+      const { state, expected } = await this.#readState(delegationKey);
+      if (state.revoked) return 'revoked';
+      if (
+        state.grantSeq !== null &&
+        (state.grantSeq > grantSeq ||
+          (state.grantSeq === grantSeq &&
+            state.activeDelegationId !== delegationId))
+      )
+        return 'conflict';
+      const write = await this.#backend.putIf(
+        stateKey(delegationKey),
+        encodeChecked({ ...state, activeDelegationId: delegationId, grantSeq }),
+        expected
+      );
+      if (write.status === 'conflict') continue;
+      this.#noteObserved(delegationKey, state.seq, state.checkpointHash);
+      return {
+        seq: state.seq,
+        hash: state.checkpointHash,
+        highWaterTimeMs: state.highWaterTimeMs,
+        storageVersion: write.version,
+      };
+    }
+    return 'conflict';
+  }
+
   async consumeBudget(input: ConsumeBudgetInput): Promise<ConsumeBudgetResult> {
     assertNonEmpty('delegationKey', input.delegationKey);
     assertNonEmpty('delegationId', input.delegationId);
@@ -1107,11 +1202,13 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
       }
       const { state, expected, version } = loaded;
 
+      let now = input.clock?.() ?? input.now;
+      assertClock(now);
       // If a replacement delegation widened rollingWindowMs past previously
       // pruned entries, reconstruct the missing trailing history from durable logs.
       const resolvedWindow = await this.#resolveWindowEntries(
         state,
-        input.now,
+        now,
         input.limits.rollingWindowMs
       );
       if ('error' in resolvedWindow) {
@@ -1127,7 +1224,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
         buildSnapshot(
           state,
           input.limits,
-          input.now,
+          now,
           maxClockSkewMs,
           version,
           undefined,
@@ -1173,7 +1270,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
           const reason = `operation ${input.operationId} was already charged with different budget values`;
           if (shouldAudit) {
             await this.#writeAudit(input.delegationKey, {
-              at: input.now,
+              at: now,
               kind: 'consume',
               outcome: 'deny',
               code: 'operation_conflict',
@@ -1210,7 +1307,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
         const snapshot = snapshotForDecision();
         if (shouldAudit) {
           await this.#writeAudit(input.delegationKey, {
-            at: input.now,
+            at: now,
             kind: 'consume',
             outcome: 'deny',
             code,
@@ -1231,13 +1328,41 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
         };
       };
 
+      const archived = await this.#archive(state);
+      if (archived === null)
+        return deny('storage_unavailable', 'failed to archive budget receipts');
+
+      // Recovery changes the budget version after cancelling the outbox. A
+      // racing write must either lose its CAS or observe the cancellation.
+      if (
+        input.reservation !== undefined &&
+        !(await input.reservation.isPending())
+      ) {
+        return deny('conflict', 'land reservation was cancelled');
+      }
+      now = input.clock?.() ?? input.now;
+      assertClock(now);
+      if (
+        resolvedWindow.floorMs >= 0 &&
+        resolvedWindow.floorMs > now - input.limits.rollingWindowMs
+      )
+        return deny('clock_skew', 'clock regressed during budget reservation');
       const isRecovery = input.recovery === true;
       if (!isRecovery) {
         if (state.revoked) {
           return deny('revoked', `agent ${input.delegationKey} is revoked`);
         }
 
-        const skewLag = state.highWaterTimeMs - input.now;
+        if (
+          state.grantSeq !== null &&
+          state.activeDelegationId !== input.delegationId
+        )
+          return deny(
+            'conflict',
+            'delegation changed during budget reservation'
+          );
+
+        const skewLag = state.highWaterTimeMs - now;
         if (skewLag > maxClockSkewMs) {
           return deny(
             'clock_skew',
@@ -1246,11 +1371,11 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
         }
       }
 
-      const effectiveNow = Math.max(input.now, state.highWaterTimeMs);
+      const effectiveNow = Math.max(now, state.highWaterTimeMs);
       if (!isRecovery) {
         if (
           input.limits.notBeforeMs !== null &&
-          input.now < input.limits.notBeforeMs
+          now < input.limits.notBeforeMs
         ) {
           return deny(
             'not_yet_valid',
@@ -1270,7 +1395,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
 
       const liveWindow = pruneWindow(
         resolvedWindow.entries,
-        input.now,
+        now,
         input.limits.rollingWindowMs
       );
       const windowChanges = sumWindow(liveWindow);
@@ -1298,10 +1423,6 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
           );
         }
       }
-
-      const archived = await this.#archive(state);
-      if (archived === null)
-        return deny('storage_unavailable', 'failed to archive budget receipts');
 
       const nextSeq = state.seq + 1;
       const nextLifetimeChanges = state.lifetimeChanges + input.changes;
@@ -1348,7 +1469,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
               { at: effectiveNow, changes: input.changes, seq: nextSeq },
             ]
           : resolvedWindow.entries;
-      const retained = retainWindow(candidateWindow, input.now, retainSpanMs);
+      const retained = retainWindow(candidateWindow, now, retainSpanMs);
       const nextWindowFloorMs = Math.max(
         resolvedWindow.floorMs,
         retained.prunedCutoff
@@ -1356,7 +1477,10 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
 
       const nextState: StoredBudgetState = {
         ...archived,
-        activeDelegationId: input.delegationId,
+        activeDelegationId:
+          state.grantSeq === null
+            ? input.delegationId
+            : state.activeDelegationId,
         seq: nextSeq,
         checkpointHash,
         highWaterTimeMs: effectiveNow,
@@ -1367,18 +1491,10 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
         recentOps: [...archived.recentOps, event],
       };
 
-      // Recovery changes the budget version after cancelling the outbox. A
-      // racing write must either lose its CAS or observe the cancellation.
-      if (
-        input.reservation !== undefined &&
-        !(await input.reservation.isPending())
-      ) {
-        return deny('conflict', 'land reservation was cancelled');
-      }
       try {
         const write = await this.#backend.putIf(
           key,
-          encodeRecord(nextState),
+          encodeChecked(nextState),
           expected
         );
         if (write.status === 'conflict') continue;
@@ -1402,7 +1518,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
           snapshot: buildSnapshot(
             nextState,
             input.limits,
-            input.now,
+            now,
             maxClockSkewMs,
             write.version
           ),
@@ -1595,7 +1711,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
           // version even for an empty budget before dropping the outbox.
           const fence = await this.#backend.putIf(
             key,
-            encodeRecord({ ...state, cancelled: input.reservationId }),
+            encodeChecked({ ...state, cancelled: input.reservationId }),
             expected
           );
           if (fence.status === 'conflict') continue;
@@ -1688,7 +1804,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
       try {
         const write = await this.#backend.putIf(
           key,
-          encodeRecord(nextState),
+          encodeChecked(nextState),
           expected
         );
         if (write.status === 'conflict') continue;
@@ -1889,7 +2005,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
       };
       const nextState: StoredBudgetState = {
         ...state,
-        activeDelegationId: input.delegationId ?? state.activeDelegationId,
+        activeDelegationId: state.activeDelegationId ?? input.delegationId,
         seq: nextSeq,
         checkpointHash,
         highWaterTimeMs: effectiveNow,
@@ -1902,7 +2018,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
       try {
         const write = await this.#backend.putIf(
           key,
-          encodeRecord(nextState),
+          encodeChecked(nextState),
           expected
         );
         if (write.status === 'conflict') continue;
@@ -2023,18 +2139,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
         `eventsLimit must be an integer between 0 and ${MAX_BUDGET_AUDIT_LIMIT}`
       );
     }
-    const key = stateKey(input.delegationKey);
-    const observedBeforeRead = this.#observed.get(input.delegationKey);
-    const versioned = await this.#backend.getVersioned(key);
-    const loaded = this.#decodeAndCheckMonotonic(
-      input.delegationKey,
-      versioned,
-      observedBeforeRead
-    );
-    if ('error' in loaded) {
-      throw new BudgetStateError(loaded.error, loaded.reason);
-    }
-    const { state, version } = loaded;
+    const { state, version } = await this.#readState(input.delegationKey);
     const resolvedWindow = await this.#resolveWindowEntries(
       state,
       input.now,
@@ -2052,7 +2157,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
       input.now,
       maxClockSkewMs,
       version,
-      input.delegationId ?? state.activeDelegationId,
+      state.activeDelegationId ?? input.delegationId,
       resolvedWindow.entries
     );
     let existingOperation: BudgetEvent | null | undefined;
@@ -2133,7 +2238,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
       };
       await this.#putImmutable(
         opKey(input.delegationKey, op.operationId),
-        encodeRecord(receipt)
+        encodeChecked(receipt)
       );
     }
     const initial = emptyState(
@@ -2148,7 +2253,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
     );
     const result = await this.#backend.putIf(
       stateKey(input.delegationKey),
-      encodeRecord(initial),
+      encodeChecked(initial),
       { absent: true }
     );
     if (result.status === 'written') {
@@ -2273,7 +2378,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
           };
         }
         try {
-          const parsed = validateBudgetEvent(decodeRecord(bytes));
+          const parsed = validateBudgetEvent(decodeChecked(bytes));
           if (parsed === null || parsed.seq !== seq) {
             return {
               error: 'corrupt_state',
@@ -2334,7 +2439,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
     if (bytes === undefined) return null;
     let event: BudgetEvent;
     try {
-      const raw = decodeRecord(bytes) as Partial<StoredOpReceipt> | null;
+      const raw = decodeChecked(bytes) as Partial<StoredOpReceipt> | null;
       if (
         raw === null ||
         typeof raw !== 'object' ||
@@ -2457,7 +2562,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
     event: BudgetEvent
   ): Promise<void> {
     const receipt: StoredOpReceipt = { v: 1, delegationKey, event };
-    const bytes = encodeRecord(receipt);
+    const bytes = encodeChecked(receipt);
     const created = await this.#backend.putIf(key, bytes, { absent: true });
     if (created.status === 'written') return;
     // Only advance an existing op receipt if this event has a strictly newer
@@ -2471,7 +2576,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
         if (retryCreate.status === 'written') return;
         continue;
       }
-      const raw = decodeRecord(
+      const raw = decodeChecked(
         current.bytes
       ) as Partial<StoredOpReceipt> | null;
       const previous = validateBudgetEvent(raw?.event);
@@ -2504,7 +2609,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
       for (const event of events) {
         await this.#putImmutable(
           logKey(delegationKey, event.seq),
-          encodeRecord(event)
+          encodeChecked(event)
         );
         if (event.kind !== 'revoke') {
           await this.#putOpReceiptMonotonic(
@@ -2566,7 +2671,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
       const bytes = await this.#backend.get(logKey(state.delegationKey, seq));
       if (bytes === undefined) continue;
       try {
-        const parsed = validateBudgetEvent(decodeRecord(bytes));
+        const parsed = validateBudgetEvent(decodeChecked(bytes));
         if (parsed !== null) bySeq.set(parsed.seq, parsed);
       } catch {
         // Ignore unreadable archived log entries if state still has newer ones.
