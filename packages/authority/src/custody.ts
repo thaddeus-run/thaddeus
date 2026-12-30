@@ -232,7 +232,7 @@ export class KeyCustody {
         );
       }
       await this.#record(checked, 'plaintext.read', path, 'allow');
-      this.#authority.check(auth);
+      await this.#authority.recheck(auth);
       return plaintext;
     });
   }

@@ -448,11 +448,13 @@ describe('bench coordination and workspaces', () => {
     });
     const call = (name: string, state: 'warm' | 'cold') =>
       result.calls.find((c) => c.name === name && c.state === state)!;
-    expect(call('create', 'warm').origin.puts).toBe(3);
+    // Publication orders create/save/checkpoint with revocations via one
+    // tenant slot create plus a null marker (+2 puts per published record).
+    expect(call('create', 'warm').origin.puts).toBe(5);
     // Only the first write has no journal parent to record. Across four
-    // writes the mean is (4 + 5 + 5 + 5) / 4, reported to one decimal.
-    expect(call('write 1 file', 'warm').origin.puts).toBe(4.8);
-    expect(call('write 3 files', 'warm').origin.puts).toBe(11);
+    // writes the mean is (6 + 7 + 7 + 7) / 4, reported to one decimal.
+    expect(call('write 1 file', 'warm').origin.puts).toBe(6.8);
+    expect(call('write 3 files', 'warm').origin.puts).toBe(13);
     expect(call('write 1 file', 'warm').origin.lists).toBe(0);
     const batch = call('autosave 8 edits', 'warm');
     expect(batch.origin.nonces).toBe(1);
@@ -487,7 +489,7 @@ describe('bench coordination and workspaces', () => {
         true,
       ]);
     }
-    expect(call('change: checkpoint', 'warm').origin.puts).toBe(1);
+    expect(call('change: checkpoint', 'warm').origin.puts).toBe(3);
     expect(call('change: land', 'warm').origin.putBytes).toBeGreaterThan(
       result.revisionBytes / 2
     );

@@ -352,6 +352,67 @@ describe('queued tickets and crash recovery', () => {
     ]);
   });
 
+  test('THA-83: a secret requires a live job and worker through handoff', async () => {
+    const { w, admin, agent, token } = await queueWorld();
+    const worker = Identity.create();
+    const grants = [grant(['execute'], ['src/**'])];
+    await changePolicy(
+      w,
+      TENANT,
+      admin,
+      0,
+      policy(
+        [admin],
+        [
+          member(agent, 'agent', [grant(['read', 'edit', 'execute'])]),
+          member(worker, 'worker', grants),
+        ]
+      )
+    );
+    const peer = await another(w);
+    const runner = await issue(w, worker, { kind: 'worker', grants });
+    const target = await use(w, worker, runner, act('execute', ['src/**']));
+    const execute = await use(w, agent, token, act('execute', ['**']));
+    const job = await w.authority.redeem(await w.authority.queue(execute));
+    const sent: string[] = [];
+    const send = (path: string, load = () => Promise.resolve(bytes('input'))) =>
+      w.authority.deliverSecret(job, target, {
+        path,
+        load,
+        deliver: (secret) => {
+          sent.push(text(secret));
+        },
+      });
+    await refused(send('other/file'), 'scope_denied');
+    const foreign = await use(peer, worker, runner, act('execute', ['src/**']));
+    await refused(
+      w.authority.deliverSecret(job, foreign, {
+        path: 'src/a.ts',
+        load: () => Promise.resolve(bytes('foreign')),
+        deliver: () => {
+          sent.push('foreign');
+        },
+      }),
+      'bad_credential'
+    );
+    await send('src/a.ts');
+    await refused(
+      send('src/a.ts', async () => {
+        await revoke(peer, TENANT, admin, { credential: runner });
+        return bytes('late');
+      }),
+      'revoked'
+    );
+    expect(sent).toEqual(['input']);
+    const events = (await peer.authority.audit(TENANT)).filter(
+      (r) => r.event === 'worker.secret'
+    );
+    expect(events.map((r) => [r.outcome, r.code])).toEqual([
+      ['allow', undefined],
+      ['deny', 'revoked'],
+    ]);
+  });
+
   test('real process SIGKILL crash and restart preserves all authority state', () => {
     const { dir, cleanup } = tempDir();
     try {

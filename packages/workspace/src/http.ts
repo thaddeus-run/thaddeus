@@ -197,12 +197,18 @@ export function createWorkspaceHandler(
         actionFor('query', { tenant, repo }, page.covered, digest),
         decodeProof(proof)
       );
-      const result = await options.workspaces.queryPage(
-        read,
-        workspace,
-        page.query,
-        { ...page.options, signal: request.signal }
-      );
+      let result: unknown;
+      try {
+        result = await options.workspaces.queryPage(
+          read,
+          workspace,
+          page.query,
+          { ...page.options, signal: request.signal }
+        );
+      } catch (error) {
+        await options.authority.recheck(read);
+        throw error;
+      }
       const response = recordResponse(result);
       response.headers.set('cache-control', 'private, no-store');
       return response;
@@ -381,12 +387,18 @@ async function deliveryResponse(
       { scope: 'read', tenant, repo, paths, digest },
       proof
     );
-    const bytes = await options.workspaces.delivery(
-      read,
-      input.at,
-      proof.nonce,
-      'want' in input ? input : undefined
-    );
+    let bytes: Uint8Array;
+    try {
+      bytes = await options.workspaces.delivery(
+        read,
+        input.at,
+        proof.nonce,
+        'want' in input ? input : undefined
+      );
+    } catch (error) {
+      await options.authority.recheck(read);
+      throw error;
+    }
     if (bytes.length > RESPONSE_LIMIT) return refuse('too_large');
     return new Response(bytes.slice(), {
       headers: { 'content-type': 'application/json' },

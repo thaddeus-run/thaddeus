@@ -214,23 +214,19 @@ Other `Backend` methods (`get`, `put`, `delete`, `list`) do not use
 | Reveal claiming                | `putIf` with `{ absent: true }` on a claim key. The winner reveals, and every other claimant reads the claim                                                                                   | the caller's issue |
 | Safe repository creation       | `putIf` with `{ absent: true }` on the repository record. A second creator gets `conflict` and reads who won                                                                                   | not scheduled      |
 | Idempotent ingestion           | Content-addressed keys need no versions: `putIfAbsent`, then compare bytes on `false`, as `HeadStore` already does                                                                             | none needed        |
-| Land and revoke                | Both update one record conditionally, such as the delegation that grants the land. Whichever `putIf` comes first wins, and the other reads the result and decides again                        | THA-83             |
+| Trusted saves, land and revoke | Compete for the next tenant publication slot with `putIfAbsent`. A losing writer reads the winning change before deciding again                                                                | THA-83 (shipped)   |
 
-The trusted service's landings (THA-67) do not need the first and last rows in
-that form. A service head chain is one immutable record per version, created
-with `putIfAbsent`, so creating the next version is itself the compare-and-swap,
-and each landing attempt's reservation is the record that `putIf` protects.
-Within one `Authority` instance the tenant lock orders landings with
-revocations, vetoes and policy changes, as one ThadHub Durable Object does.
-Since THA-68 every instance reads its tenant's revocation log and the view's
-veto log forward before it lands, and again just before it writes, so a
-revocation or veto that one instance acknowledged refuses the next landing on
-every other. A landing that had finished its last read can still commit after
-one, and its audit entry names the positions it read; the
-[THA-68 design](superpowers/specs/2026-12-10-tha-68-multi-node-coordination-design.md),
-section 4, says why no single-key write closes that without serializing every
-landing in a tenant. The keyless server's first and last rows above are not
-scheduled: it runs one process per store.
+The trusted service reserves a landing attempt with `putIf`. The reservation
+alone cannot advance a head. The service checks authority after finding the next
+empty tenant publication slot. Creating the slot commits the decision. The
+winner or a peer copies the record to its immutable key before the next
+publication proceeds. This closes the gap between the last check and a write
+described in the
+[THA-68 design](superpowers/specs/2026-12-10-tha-68-multi-node-coordination-design.md).
+See
+[revocation during a request](../packages/workspace/README.md#revocation-during-a-request)
+for recovery after an interrupted save. The keyless server still runs one
+process per store.
 
 ## Conformance suite
 

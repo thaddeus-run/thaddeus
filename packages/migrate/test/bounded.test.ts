@@ -164,7 +164,7 @@ describe('evidence parts and summary', () => {
       received: first.length,
     });
     expect(ownReads(pBackend).length).toBeLessThanOrEqual(first.length + 3);
-    expect(tenantReads(pBackend).length).toBeLessThanOrEqual(2);
+    expect(tenantReads(pBackend).length).toBeLessThanOrEqual(3);
     expect(pBackend.scans.filter((p) => p.includes('/received/'))).toEqual([]);
 
     const reopened = await other.reopen();
@@ -175,7 +175,7 @@ describe('evidence parts and summary', () => {
       received: first.length,
     });
     expect(ownReads(pBackend).length).toBeLessThanOrEqual(3);
-    expect(tenantReads(pBackend).length).toBeLessThanOrEqual(2);
+    expect(tenantReads(pBackend).length).toBeLessThanOrEqual(3);
     // Resending an already-stored part does not double count.
     expect(await reopened.migrator.addEvidence(ot2.edit, first)).toEqual({
       consent,
