@@ -495,6 +495,19 @@ async function dropInspectViews(
   }
 }
 
+// Keep the familiar /h label only for grants that actually use an hour.
+function grantRate(
+  grant: Pick<
+    ReturnType<typeof signDelegation>,
+    'maxChangesPerHour' | 'rollingWindowMs'
+  >
+): string {
+  const count = grant.maxChangesPerHour;
+  if (count == null) return '';
+  const ms = grant.rollingWindowMs ?? DEFAULT_ROLLING_WINDOW_MS;
+  return `, ${count}/${ms === DEFAULT_ROLLING_WINDOW_MS ? 'h' : ms + 'ms'}`;
+}
+
 function csv(value: string | undefined): string[] {
   return value === undefined
     ? []
@@ -773,7 +786,17 @@ function notLanded(
     outConflicts(landed.conflicts, (l) => conflictLines.push(l));
   }
   return new CliError(landed.code ?? 'not_landed', line, {
-    details: { reason, conflicts: landed.conflicts, ...options.details },
+    details: {
+      reason,
+      conflicts: landed.conflicts,
+      ...(landed.budgetCode === undefined
+        ? {}
+        : { budgetCode: landed.budgetCode }),
+      ...(landed.checkpoint === undefined
+        ? {}
+        : { checkpoint: landed.checkpoint }),
+      ...options.details,
+    },
     text: [line, ...conflictLines],
   });
 }
@@ -3970,11 +3993,7 @@ async function dispatch(
             ? `, valid ${notBefore ?? '..'}..${notAfter ?? '..'}`
             : '';
         out(
-          `granted ${g.agent} → ${g.paths.join(', ')} (max ${g.maxChanges} changes${
-            delegation.maxChangesPerHour == null
-              ? ''
-              : `, ${delegation.maxChangesPerHour}/h`
-          }, land limit ${g.maxSpend}${windowSummary})`
+          `granted ${g.agent} → ${g.paths.join(', ')} (max ${g.maxChanges} changes${grantRate(delegation)}, land limit ${g.maxSpend}${windowSummary})`
         );
         // A delegation conveys WRITE authority only. To actually collaborate the
         // delegate also needs the decryption capability, so re-wrap every object
@@ -4160,9 +4179,7 @@ async function dispatch(
               ? `, valid ${g.not_before ?? '..'}..${g.not_after ?? '..'}`
               : '';
           out(
-            `${g.agent} → ${g.paths.join(', ')} (max ${g.maxChanges} changes${
-              g.maxChangesPerHour == null ? '' : `, ${g.maxChangesPerHour}/h`
-            }, land limit ${g.maxSpend}${valid})`
+            `${g.agent} → ${g.paths.join(', ')} (max ${g.maxChanges} changes${grantRate(g)}, land limit ${g.maxSpend}${valid})`
           );
         }
         return 0;

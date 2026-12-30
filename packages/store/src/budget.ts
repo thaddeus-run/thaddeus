@@ -69,7 +69,7 @@ export interface BudgetCheckpoint {
 
 export interface BudgetEvent {
   readonly seq: number;
-  readonly kind: 'consume' | 'revoke';
+  readonly kind: 'consume' | 'release' | 'revoke';
   readonly operationId: string;
   readonly delegationId: string | null;
   readonly at: number;
@@ -77,13 +77,16 @@ export interface BudgetEvent {
   readonly spend: number;
   readonly spendUnit: BudgetSpendUnit;
   readonly actor?: string;
+  readonly releasedSeq?: number;
+  readonly reservationId?: string;
+  readonly recovery?: boolean;
   readonly checkpointHash: string;
 }
 
 export interface BudgetAuditEntry {
   readonly id: string;
   readonly at: number;
-  readonly kind: 'consume' | 'revoke' | 'grant' | 'check';
+  readonly kind: 'consume' | 'release' | 'revoke' | 'grant' | 'check';
   readonly outcome: 'allow' | 'deny';
   readonly code?: BudgetRejectionCode;
   readonly reason?: string;
@@ -149,6 +152,11 @@ export interface ConsumeBudgetInput {
   readonly maxClockSkewMs?: number;
   readonly maxRetries?: number;
   readonly recordAudit?: boolean;
+  /** A cancelled land must not charge an agent after recovery has refunded it. */
+  readonly reservation?: {
+    readonly id: string;
+    readonly isPending: () => Promise<boolean>;
+  };
   /**
    * True only when replaying an already-committed pre-THA-116 land outbox:
    * applies lifetime totals idempotently without stamping historical counts
@@ -169,6 +177,36 @@ export type ConsumeBudgetResult =
       readonly code: BudgetRejectionCode;
       readonly reason: string;
       readonly snapshot: BudgetSnapshot | null;
+      readonly retries: number;
+    };
+
+export type ReleaseBudgetInput = {
+  readonly delegationKey: string;
+  readonly operationId: string;
+  readonly limits: BudgetLimits;
+  readonly now: number;
+  readonly reason?: string;
+  readonly maxClockSkewMs?: number;
+  readonly maxRetries?: number;
+  readonly recordAudit?: boolean;
+} & ({ readonly consumeSeq: number } | { readonly reservationId: string });
+
+export type ReleaseBudgetResult =
+  | {
+      readonly status: 'released' | 'already_released';
+      readonly event: BudgetEvent | null;
+      readonly snapshot: BudgetSnapshot;
+      readonly retries: number;
+    }
+  | {
+      readonly status: 'not_found';
+      readonly snapshot: BudgetSnapshot;
+      readonly retries: number;
+    }
+  | {
+      readonly status: 'rejected';
+      readonly code: BudgetRejectionCode;
+      readonly reason: string;
       readonly retries: number;
     };
 
@@ -239,6 +277,7 @@ export interface RecordBudgetAuditInput {
 export interface DelegationBudgetBackend {
   readonly budgetCoordination: ConditionalWriteDomain;
   consumeBudget(input: ConsumeBudgetInput): Promise<ConsumeBudgetResult>;
+  releaseBudget(input: ReleaseBudgetInput): Promise<ReleaseBudgetResult>;
   revokeBudget(input: RevokeBudgetInput): Promise<RevokeBudgetResult>;
   readBudget(input: ReadBudgetInput): Promise<BudgetAuditReport>;
   seedLegacyBudget(input: SeedLegacyBudgetInput): Promise<void>;
@@ -254,6 +293,7 @@ export function hasDelegationBudget<B extends Backend>(
     (candidate.budgetCoordination === 'process' ||
       candidate.budgetCoordination === 'shared') &&
     typeof candidate.consumeBudget === 'function' &&
+    typeof candidate.releaseBudget === 'function' &&
     typeof candidate.revokeBudget === 'function' &&
     typeof candidate.readBudget === 'function' &&
     typeof candidate.seedLegacyBudget === 'function'
@@ -263,6 +303,7 @@ export function hasDelegationBudget<B extends Backend>(
 interface WindowEntry {
   readonly at: number;
   readonly changes: number;
+  readonly seq?: number;
 }
 
 interface StoredOpReceipt {
@@ -289,6 +330,8 @@ interface StoredBudgetState {
   readonly lifetimeChanges: number;
   readonly lifetimeSpend: number;
   readonly windowEntries: readonly WindowEntry[];
+  /** Last discarded timestamp, or -1 while the window has all history. */
+  readonly windowFloorMs: number;
   readonly recentOps: readonly BudgetEvent[];
   readonly archivedThroughSeq: number;
   readonly hasLegacyOps: boolean;
@@ -342,7 +385,7 @@ function genesisHash(
 function nextCheckpointHash(
   prevHash: string,
   seq: number,
-  kind: 'consume' | 'revoke',
+  kind: 'consume' | 'release' | 'revoke',
   operationId: string,
   delegationId: string | null,
   at: number,
@@ -350,9 +393,12 @@ function nextCheckpointHash(
   spend: number,
   lifetimeChanges: number,
   lifetimeSpend: number,
-  revoked: boolean
+  revoked: boolean,
+  releasedSeq?: number,
+  reservationId?: string,
+  recovery?: boolean
 ): string {
-  return hashHex('thaddeus.budget.checkpoint.v1', [
+  const payload: unknown[] = [
     prevHash,
     seq,
     kind,
@@ -364,7 +410,14 @@ function nextCheckpointHash(
     lifetimeChanges,
     lifetimeSpend,
     revoked,
-  ]);
+  ];
+  if (kind === 'release') {
+    payload.push(releasedSeq ?? null);
+  }
+  if (reservationId !== undefined || recovery === true) {
+    payload.push(reservationId ?? null, recovery === true);
+  }
+  return hashHex('thaddeus.budget.checkpoint.v1', payload);
 }
 
 function isNonNegativeInt(value: unknown): value is number {
@@ -479,6 +532,7 @@ function emptyState(
     lifetimeChanges: seededChanges,
     lifetimeSpend: seededSpend,
     windowEntries: [],
+    windowFloorMs: -1,
     recentOps: [],
     archivedThroughSeq: 0,
     hasLegacyOps,
@@ -491,7 +545,7 @@ function validateBudgetEvent(raw: unknown): BudgetEvent | null {
   const e = raw as Record<string, unknown>;
   if (
     !isNonNegativeInt(e.seq) ||
-    (e.kind !== 'consume' && e.kind !== 'revoke') ||
+    (e.kind !== 'consume' && e.kind !== 'release' && e.kind !== 'revoke') ||
     typeof e.operationId !== 'string' ||
     e.operationId.length === 0 ||
     (e.delegationId !== null && typeof e.delegationId !== 'string') ||
@@ -500,9 +554,22 @@ function validateBudgetEvent(raw: unknown): BudgetEvent | null {
     !isNonNegativeFinite(e.spend) ||
     e.spendUnit !== BUDGET_SPEND_UNIT ||
     (e.actor !== undefined && typeof e.actor !== 'string') ||
+    (e.reservationId !== undefined && typeof e.reservationId !== 'string') ||
+    (e.recovery !== undefined && typeof e.recovery !== 'boolean') ||
     typeof e.checkpointHash !== 'string' ||
     !HEX_64.test(e.checkpointHash)
   ) {
+    return null;
+  }
+  if (e.kind === 'release') {
+    if (
+      !isNonNegativeInt(e.releasedSeq) ||
+      e.releasedSeq < 1 ||
+      e.releasedSeq >= e.seq
+    ) {
+      return null;
+    }
+  } else if (e.releasedSeq !== undefined) {
     return null;
   }
   return {
@@ -515,6 +582,11 @@ function validateBudgetEvent(raw: unknown): BudgetEvent | null {
     spend: e.spend,
     spendUnit: e.spendUnit,
     ...(e.actor === undefined ? {} : { actor: e.actor }),
+    ...(e.releasedSeq === undefined ? {} : { releasedSeq: e.releasedSeq }),
+    ...(e.reservationId === undefined
+      ? {}
+      : { reservationId: e.reservationId }),
+    ...(e.recovery === undefined ? {} : { recovery: e.recovery }),
     checkpointHash: e.checkpointHash,
   };
 }
@@ -561,6 +633,9 @@ function parseAndVerifyState(
     !isNonNegativeInt(s.archivedThroughSeq) ||
     s.archivedThroughSeq > s.seq ||
     typeof s.hasLegacyOps !== 'boolean' ||
+    (s.windowFloorMs !== undefined &&
+      s.windowFloorMs !== -1 &&
+      !isNonNegativeInt(s.windowFloorMs)) ||
     !Array.isArray(s.windowEntries) ||
     !Array.isArray(s.recentOps)
   ) {
@@ -572,8 +647,18 @@ function parseAndVerifyState(
     if (item === null || typeof item !== 'object' || Array.isArray(item))
       return null;
     const w = item as Record<string, unknown>;
-    if (!isNonNegativeInt(w.at) || !isNonNegativeInt(w.changes)) return null;
-    windowEntries.push({ at: w.at, changes: w.changes });
+    if (
+      !isNonNegativeInt(w.at) ||
+      !isNonNegativeInt(w.changes) ||
+      (w.seq !== undefined && (!isNonNegativeInt(w.seq) || w.seq < 1))
+    ) {
+      return null;
+    }
+    windowEntries.push({
+      at: w.at,
+      changes: w.changes,
+      ...(w.seq === undefined ? {} : { seq: w.seq }),
+    });
   }
 
   const recentOps: BudgetEvent[] = [];
@@ -607,6 +692,10 @@ function parseAndVerifyState(
     if (event.kind === 'consume') {
       changes += event.changes;
       spend += event.spend;
+    } else if (event.kind === 'release') {
+      changes -= event.changes;
+      spend -= event.spend;
+      if (changes < 0 || spend < 0) return null;
     } else {
       revoked = true;
     }
@@ -621,7 +710,10 @@ function parseAndVerifyState(
       event.spend,
       changes,
       spend,
-      revoked
+      revoked,
+      event.releasedSeq,
+      event.reservationId,
+      event.recovery
     );
     if (event.checkpointHash !== hash) return null;
   }
@@ -653,24 +745,19 @@ function parseAndVerifyState(
     lifetimeChanges: s.lifetimeChanges,
     lifetimeSpend: s.lifetimeSpend,
     windowEntries,
+    windowFloorMs: s.windowFloorMs ?? s.highWaterTimeMs,
     recentOps,
     archivedThroughSeq: s.archivedThroughSeq,
     hasLegacyOps: s.hasLegacyOps,
   };
 }
 
-function pruneWindow(
-  entries: readonly WindowEntry[],
-  pruneNow: number,
-  rollingWindowMs: number
-): WindowEntry[] {
-  const cutoff = pruneNow - rollingWindowMs;
-  const live = entries.filter((entry) => entry.at > cutoff);
-  if (live.length <= MAX_BUDGET_WINDOW_ENTRIES) return live;
+function compactWindowEntries(entries: readonly WindowEntry[]): WindowEntry[] {
+  if (entries.length <= MAX_BUDGET_WINDOW_ENTRIES) return [...entries];
   // Conservative 1-second bucketing: keep the latest timestamp in each second
   // so compacted entries never expire earlier than any individual operation.
   const buckets = new Map<number, { at: number; changes: number }>();
-  for (const entry of live) {
+  for (const entry of entries) {
     const sec = Math.floor(entry.at / 1_000);
     const prev = buckets.get(sec);
     if (prev === undefined) {
@@ -681,6 +768,62 @@ function pruneWindow(
     }
   }
   return [...buckets.values()].sort((a, b) => a.at - b.at);
+}
+
+function pruneWindow(
+  entries: readonly WindowEntry[],
+  pruneNow: number,
+  rollingWindowMs: number
+): WindowEntry[] {
+  const cutoff = pruneNow - rollingWindowMs;
+  const live = entries.filter((entry) => entry.at > cutoff);
+  return compactWindowEntries(live);
+}
+
+function retainWindow(
+  entries: readonly WindowEntry[],
+  pruneNow: number,
+  retainSpanMs: number
+): { entries: WindowEntry[]; prunedCutoff: number } {
+  const cutoff = pruneNow - retainSpanMs;
+  const kept = entries.filter((entry) => entry.at > cutoff);
+  const dropped = kept.length < entries.length;
+  return {
+    entries: compactWindowEntries(kept),
+    prunedCutoff: dropped ? cutoff : -1,
+  };
+}
+
+/** Removes a released consumption event's contribution from retained window entries. */
+function removeFromWindow(
+  entries: readonly WindowEntry[],
+  target: BudgetEvent
+): WindowEntry[] {
+  if (target.changes <= 0 || target.recovery === true) return [...entries];
+  const bySeq = entries.findIndex((entry) => entry.seq === target.seq);
+  if (bySeq !== -1) {
+    return [...entries.slice(0, bySeq), ...entries.slice(bySeq + 1)];
+  }
+  // Fallback for legacy/compacted 1-second buckets without individual `seq`.
+  const targetSec = Math.floor(target.at / 1_000);
+  let idx = entries.findIndex(
+    (entry) => entry.seq === undefined && entry.at === target.at
+  );
+  if (idx === -1) {
+    idx = entries.findIndex(
+      (entry) =>
+        entry.seq === undefined && Math.floor(entry.at / 1_000) === targetSec
+    );
+  }
+  if (idx === -1) return [...entries];
+  const entry = entries[idx];
+  if (entry === undefined) return [...entries];
+  const remaining = entry.changes - target.changes;
+  if (remaining <= 0) {
+    return [...entries.slice(0, idx), ...entries.slice(idx + 1)];
+  }
+  const updated: WindowEntry = { at: entry.at, changes: remaining };
+  return [...entries.slice(0, idx), updated, ...entries.slice(idx + 1)];
 }
 
 function sumWindow(entries: readonly WindowEntry[]): number {
@@ -749,13 +892,14 @@ function buildSnapshot(
   localNow: number,
   maxClockSkewMs: number,
   storageVersion: string | null,
-  activeDelegationIdOverride?: string | null
+  activeDelegationIdOverride?: string | null,
+  windowEntriesOverride?: readonly WindowEntry[]
 ): BudgetSnapshot {
   const skewLag = state.highWaterTimeMs - localNow;
   const clockSkewExceeded = skewLag > maxClockSkewMs;
   const effectiveNow = Math.max(localNow, state.highWaterTimeMs);
   const liveWindow = pruneWindow(
-    state.windowEntries,
+    windowEntriesOverride ?? state.windowEntries,
     localNow,
     limits.rollingWindowMs
   );
@@ -837,11 +981,13 @@ function sameCharge(
   delegationId: string,
   changes: number,
   spend: number,
-  spendUnit: BudgetSpendUnit
+  spendUnit: BudgetSpendUnit,
+  recovery = false
 ): boolean {
   return (
     existing.kind === 'consume' &&
-    (existing.delegationId === null ||
+    (recovery ||
+      existing.delegationId === null ||
       existing.delegationId === delegationId) &&
     existing.changes === changes &&
     existing.spend === spend &&
@@ -961,6 +1107,33 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
       }
       const { state, expected, version } = loaded;
 
+      // If a replacement delegation widened rollingWindowMs past previously
+      // pruned entries, reconstruct the missing trailing history from durable logs.
+      const resolvedWindow = await this.#resolveWindowEntries(
+        state,
+        input.now,
+        input.limits.rollingWindowMs
+      );
+      if ('error' in resolvedWindow) {
+        return {
+          status: 'rejected',
+          code: resolvedWindow.error,
+          reason: resolvedWindow.reason,
+          snapshot: null,
+          retries: attempt,
+        };
+      }
+      const snapshotForDecision = () =>
+        buildSnapshot(
+          state,
+          input.limits,
+          input.now,
+          maxClockSkewMs,
+          version,
+          undefined,
+          resolvedWindow.entries
+        );
+
       // Idempotency check runs before limit checks so a retry of the final
       // permitted operation returns its original receipt without double-charging.
       const existing = await this.#findExistingOperation(
@@ -986,20 +1159,15 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
         };
       }
       if (existing !== null) {
-        const snapshot = buildSnapshot(
-          state,
-          input.limits,
-          input.now,
-          maxClockSkewMs,
-          version
-        );
+        const snapshot = snapshotForDecision();
         if (
           !sameCharge(
             existing,
             input.delegationId,
             input.changes,
             input.spend,
-            input.spendUnit
+            input.spendUnit,
+            input.recovery
           )
         ) {
           const reason = `operation ${input.operationId} was already charged with different budget values`;
@@ -1039,13 +1207,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
         code: BudgetRejectionCode,
         reason: string
       ): Promise<ConsumeBudgetResult> => {
-        const snapshot = buildSnapshot(
-          state,
-          input.limits,
-          input.now,
-          maxClockSkewMs,
-          version
-        );
+        const snapshot = snapshotForDecision();
         if (shouldAudit) {
           await this.#writeAudit(input.delegationKey, {
             at: input.now,
@@ -1107,7 +1269,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
       }
 
       const liveWindow = pruneWindow(
-        state.windowEntries,
+        resolvedWindow.entries,
         input.now,
         input.limits.rollingWindowMs
       );
@@ -1137,50 +1299,9 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
         }
       }
 
-      // Archive oldest inline events before evicting so idempotency receipts and
-      // audit logs are never lost even if a replica crashes mid-update.
-      let baseSeq = state.baseSeq;
-      let baseHash = state.baseHash;
-      let baseChanges = state.baseChanges;
-      let baseSpend = state.baseSpend;
-      let baseRevoked = state.baseRevoked;
-      let archivedThroughSeq = state.archivedThroughSeq;
-      let keptRecent = [...state.recentOps];
-
-      if (keptRecent.length >= MAX_BUDGET_RECENT_OPS) {
-        const flushed = await this.#flushEventsStrict(
-          input.delegationKey,
-          keptRecent
-        );
-        if (!flushed) {
-          return {
-            status: 'rejected',
-            code: 'storage_unavailable',
-            reason: `failed to archive budget receipts for agent ${input.delegationKey}`,
-            snapshot: null,
-            retries: attempt,
-          };
-        }
-        archivedThroughSeq = Math.max(
-          archivedThroughSeq,
-          keptRecent[keptRecent.length - 1]?.seq ?? archivedThroughSeq
-        );
-        const evictCount =
-          keptRecent.length - Math.floor(MAX_BUDGET_RECENT_OPS / 2);
-        for (let i = 0; i < evictCount; i++) {
-          const evicted = keptRecent[i];
-          if (evicted === undefined) break;
-          baseSeq = evicted.seq;
-          baseHash = evicted.checkpointHash;
-          if (evicted.kind === 'consume') {
-            baseChanges += evicted.changes;
-            baseSpend += evicted.spend;
-          } else {
-            baseRevoked = true;
-          }
-        }
-        keptRecent = keptRecent.slice(evictCount);
-      }
+      const archived = await this.#archive(state);
+      if (archived === null)
+        return deny('storage_unavailable', 'failed to archive budget receipts');
 
       const nextSeq = state.seq + 1;
       const nextLifetimeChanges = state.lifetimeChanges + input.changes;
@@ -1196,7 +1317,10 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
         input.spend,
         nextLifetimeChanges,
         nextLifetimeSpend,
-        state.revoked
+        state.revoked,
+        undefined,
+        input.reservation?.id,
+        isRecovery
       );
       const event: BudgetEvent = {
         seq: nextSeq,
@@ -1207,40 +1331,50 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
         changes: input.changes,
         spend: input.spend,
         spendUnit: input.spendUnit,
+        ...(input.reservation === undefined
+          ? {}
+          : { reservationId: input.reservation.id }),
+        ...(isRecovery ? { recovery: true } : {}),
         checkpointHash,
       };
-      const nextWindow =
+      const retainSpanMs = Math.max(
+        input.limits.rollingWindowMs,
+        DEFAULT_BUDGET_WINDOW_MS
+      );
+      const candidateWindow =
         !isRecovery && input.changes > 0
-          ? pruneWindow(
-              [...liveWindow, { at: effectiveNow, changes: input.changes }],
-              input.now,
-              input.limits.rollingWindowMs
-            )
-          : liveWindow;
+          ? [
+              ...resolvedWindow.entries,
+              { at: effectiveNow, changes: input.changes, seq: nextSeq },
+            ]
+          : resolvedWindow.entries;
+      const retained = retainWindow(candidateWindow, input.now, retainSpanMs);
+      const nextWindowFloorMs = Math.max(
+        resolvedWindow.floorMs,
+        retained.prunedCutoff
+      );
 
       const nextState: StoredBudgetState = {
-        v: 1,
-        delegationKey: input.delegationKey,
+        ...archived,
         activeDelegationId: input.delegationId,
         seq: nextSeq,
         checkpointHash,
-        baseSeq,
-        baseHash,
-        baseChanges,
-        baseSpend,
-        baseRevoked,
         highWaterTimeMs: effectiveNow,
-        revoked: state.revoked,
-        revokedAt: state.revokedAt,
-        revokedBy: state.revokedBy,
         lifetimeChanges: nextLifetimeChanges,
         lifetimeSpend: nextLifetimeSpend,
-        windowEntries: nextWindow,
-        recentOps: [...keptRecent, event],
-        archivedThroughSeq,
-        hasLegacyOps: state.hasLegacyOps,
+        windowEntries: retained.entries,
+        windowFloorMs: nextWindowFloorMs,
+        recentOps: [...archived.recentOps, event],
       };
 
+      // Recovery changes the budget version after cancelling the outbox. A
+      // racing write must either lose its CAS or observe the cancellation.
+      if (
+        input.reservation !== undefined &&
+        !(await input.reservation.isPending())
+      ) {
+        return deny('conflict', 'land reservation was cancelled');
+      }
       try {
         const write = await this.#backend.putIf(
           key,
@@ -1322,6 +1456,347 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
       code: 'conflict',
       reason,
       snapshot: null,
+      retries: maxRetries,
+    };
+  }
+
+  /** Flush receipts before folding older events into the checkpoint. */
+  async #archive(state: StoredBudgetState): Promise<StoredBudgetState | null> {
+    if (state.recentOps.length < MAX_BUDGET_RECENT_OPS) return state;
+    let baseSeq = state.baseSeq;
+    let baseHash = state.baseHash;
+    let baseChanges = state.baseChanges;
+    let baseSpend = state.baseSpend;
+    let baseRevoked = state.baseRevoked;
+    const keptRecent = state.recentOps;
+    const flushed = await this.#flushEventsStrict(
+      state.delegationKey,
+      keptRecent
+    );
+    if (!flushed) {
+      return null;
+    }
+    const archivedThroughSeq = state.seq;
+    const evictCount =
+      keptRecent.length - Math.floor(MAX_BUDGET_RECENT_OPS / 2);
+    for (let i = 0; i < evictCount; i++) {
+      const evicted = keptRecent[i];
+      if (evicted === undefined) break;
+      baseSeq = evicted.seq;
+      baseHash = evicted.checkpointHash;
+      if (evicted.kind === 'consume') {
+        baseChanges += evicted.changes;
+        baseSpend += evicted.spend;
+      } else if (evicted.kind === 'release') {
+        baseChanges -= evicted.changes;
+        baseSpend -= evicted.spend;
+      } else {
+        baseRevoked = true;
+      }
+    }
+
+    return {
+      ...state,
+      baseSeq,
+      baseHash,
+      baseChanges,
+      baseSpend,
+      baseRevoked,
+      archivedThroughSeq,
+      recentOps: keptRecent.slice(evictCount),
+    };
+  }
+
+  /**
+   * Atomically and idempotently releases a prior consumption whose land failed
+   * before committing its signed head, keyed by `(delegationKey, operationId,
+   * consumeSeq)`. Never double-refunds or allows counters to go negative.
+   */
+  async releaseBudget(input: ReleaseBudgetInput): Promise<ReleaseBudgetResult> {
+    assertNonEmpty('delegationKey', input.delegationKey);
+    assertNonEmpty('operationId', input.operationId);
+    if (
+      'consumeSeq' in input &&
+      (!isNonNegativeInt(input.consumeSeq) || input.consumeSeq < 1)
+    ) {
+      throw new RangeError('consumeSeq must be a positive integer');
+    }
+    assertLimits(input.limits);
+    assertClock(input.now);
+    const maxClockSkewMs = input.maxClockSkewMs ?? this.#defaultClockSkewMs;
+    const maxRetries = input.maxRetries ?? this.#defaultMaxRetries;
+    assertClockSkew(maxClockSkewMs);
+    assertRetries(maxRetries);
+    const shouldAudit = input.recordAudit !== false;
+    const key = stateKey(input.delegationKey);
+
+    for (let attempt = 0; attempt < maxRetries; attempt++) {
+      const observedBeforeRead = this.#observed.get(input.delegationKey);
+      let versioned: VersionedValue | undefined;
+      try {
+        versioned = await this.#backend.getVersioned(key);
+      } catch {
+        return {
+          status: 'rejected',
+          code: 'storage_unavailable',
+          reason: `budget storage is unavailable for agent ${input.delegationKey}`,
+          retries: attempt,
+        };
+      }
+
+      const loaded = this.#decodeAndCheckMonotonic(
+        input.delegationKey,
+        versioned,
+        observedBeforeRead
+      );
+      if ('error' in loaded) {
+        return {
+          status: 'rejected',
+          code: loaded.error,
+          reason: loaded.reason,
+          retries: attempt,
+        };
+      }
+      const { state, expected, version } = loaded;
+
+      const target = await this.#findExistingOperation(
+        state,
+        input.operationId
+      );
+      if (target === 'unavailable' || target === 'corrupt') {
+        return {
+          status: 'rejected',
+          code: target === 'corrupt' ? 'corrupt_state' : 'storage_unavailable',
+          reason: 'cannot verify the budget receipt',
+          retries: attempt,
+        };
+      }
+      const matches =
+        target !== null &&
+        ('consumeSeq' in input
+          ? target.seq === input.consumeSeq
+          : target.reservationId === input.reservationId);
+      if (!matches) {
+        const released = state.recentOps.find(
+          (e) =>
+            e.kind === 'release' &&
+            e.operationId === input.operationId &&
+            ('consumeSeq' in input
+              ? e.releasedSeq === input.consumeSeq
+              : e.reservationId === input.reservationId)
+        );
+        let currentVersion = version;
+        if (
+          'reservationId' in input &&
+          released === undefined &&
+          target === null
+        ) {
+          // A crashed writer may still have a CAS in flight. Change the
+          // version even for an empty budget before dropping the outbox.
+          const fence = await this.#backend.putIf(
+            key,
+            encodeRecord({ ...state, cancelled: input.reservationId }),
+            expected
+          );
+          if (fence.status === 'conflict') continue;
+          currentVersion = fence.version;
+        }
+        const snapshot = buildSnapshot(
+          state,
+          input.limits,
+          input.now,
+          maxClockSkewMs,
+          currentVersion
+        );
+        return released !== undefined
+          ? {
+              status: 'already_released',
+              event: released,
+              snapshot,
+              retries: attempt,
+            }
+          : { status: 'not_found', snapshot, retries: attempt };
+      }
+
+      const nextLifetimeChanges = state.lifetimeChanges - target.changes;
+      const nextLifetimeSpend = state.lifetimeSpend - target.spend;
+      if (nextLifetimeChanges < 0 || nextLifetimeSpend < 0) {
+        return {
+          status: 'rejected',
+          code: 'corrupt_state',
+          reason: `releasing seq ${target.seq} would underflow budget totals for agent ${input.delegationKey}`,
+          retries: attempt,
+        };
+      }
+
+      const archived = await this.#archive(state);
+      if (archived === null)
+        return {
+          status: 'rejected',
+          code: 'storage_unavailable',
+          reason: 'failed to archive budget receipts',
+          retries: attempt,
+        };
+
+      // Releases never fail on clock skew, expiry, or revocation: advance monotonically.
+      const effectiveNow = Math.max(input.now, state.highWaterTimeMs);
+      const nextSeq = state.seq + 1;
+      const checkpointHash = nextCheckpointHash(
+        state.checkpointHash,
+        nextSeq,
+        'release',
+        input.operationId,
+        target.delegationId,
+        effectiveNow,
+        target.changes,
+        target.spend,
+        nextLifetimeChanges,
+        nextLifetimeSpend,
+        state.revoked,
+        target.seq,
+        target.reservationId
+      );
+      const event: BudgetEvent = {
+        seq: nextSeq,
+        kind: 'release',
+        operationId: input.operationId,
+        delegationId: target.delegationId,
+        at: effectiveNow,
+        changes: target.changes,
+        spend: target.spend,
+        spendUnit: target.spendUnit,
+        releasedSeq: target.seq,
+        ...(target.reservationId === undefined
+          ? {}
+          : { reservationId: target.reservationId }),
+        checkpointHash,
+      };
+      const nextState: StoredBudgetState = {
+        ...archived,
+        seq: nextSeq,
+        checkpointHash,
+        highWaterTimeMs: effectiveNow,
+        lifetimeChanges: nextLifetimeChanges,
+        lifetimeSpend: nextLifetimeSpend,
+        windowEntries:
+          target.at <= state.windowFloorMs
+            ? state.windowEntries
+            : removeFromWindow(state.windowEntries, target),
+        recentOps: [...archived.recentOps, event],
+      };
+
+      try {
+        const write = await this.#backend.putIf(
+          key,
+          encodeRecord(nextState),
+          expected
+        );
+        if (write.status === 'conflict') continue;
+        this.#noteObserved(input.delegationKey, nextSeq, checkpointHash);
+        await this.#flushUnarchived(nextState);
+        if (shouldAudit) {
+          await this.#writeAudit(input.delegationKey, {
+            at: effectiveNow,
+            kind: 'release',
+            outcome: 'allow',
+            ...(input.reason === undefined ? {} : { reason: input.reason }),
+            operationId: input.operationId,
+            delegationId: target.delegationId,
+            changes: target.changes,
+            spend: target.spend,
+            checkpointSeq: nextSeq,
+          });
+        }
+        return {
+          status: 'released',
+          event,
+          snapshot: buildSnapshot(
+            nextState,
+            input.limits,
+            input.now,
+            maxClockSkewMs,
+            write.version
+          ),
+          retries: attempt,
+        };
+      } catch (error) {
+        if (error instanceof BackendError && error.code === 'unavailable') {
+          return {
+            status: 'rejected',
+            code: 'storage_unavailable',
+            reason: `budget storage is unavailable for agent ${input.delegationKey}`,
+            retries: attempt,
+          };
+        }
+        // Check whether the release landed before the reply was lost.
+        try {
+          const observedBeforeRecovery = this.#observed.get(
+            input.delegationKey
+          );
+          const after = await this.#backend.getVersioned(key);
+          const check = this.#decodeAndCheckMonotonic(
+            input.delegationKey,
+            after,
+            observedBeforeRecovery
+          );
+          if ('error' in check) {
+            return {
+              status: 'rejected',
+              code: check.error,
+              reason: check.reason,
+              retries: attempt,
+            };
+          }
+          const landed = check.state.recentOps.find(
+            (e) =>
+              e.kind === 'release' &&
+              e.releasedSeq === target.seq &&
+              e.operationId === input.operationId
+          );
+          if (landed !== undefined) {
+            await this.#flushUnarchived(check.state);
+            if (shouldAudit) {
+              await this.#writeAudit(input.delegationKey, {
+                at: landed.at,
+                kind: 'release',
+                outcome: 'allow',
+                ...(input.reason === undefined ? {} : { reason: input.reason }),
+                operationId: input.operationId,
+                delegationId: landed.delegationId,
+                changes: landed.changes,
+                spend: landed.spend,
+                checkpointSeq: landed.seq,
+              });
+            }
+            return {
+              status: 'released',
+              event: landed,
+              snapshot: buildSnapshot(
+                check.state,
+                input.limits,
+                input.now,
+                maxClockSkewMs,
+                check.version
+              ),
+              retries: attempt,
+            };
+          }
+        } catch {
+          // fall through to storage_unavailable
+        }
+        return {
+          status: 'rejected',
+          code: 'storage_unavailable',
+          reason: `budget release write outcome is unknown for agent ${input.delegationKey}`,
+          retries: attempt,
+        };
+      }
+    }
+
+    return {
+      status: 'rejected',
+      code: 'conflict',
+      reason: `budget state for agent ${input.delegationKey} kept contending during release; retry`,
       retries: maxRetries,
     };
   }
@@ -1560,13 +2035,25 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
       throw new BudgetStateError(loaded.error, loaded.reason);
     }
     const { state, version } = loaded;
+    const resolvedWindow = await this.#resolveWindowEntries(
+      state,
+      input.now,
+      input.limits.rollingWindowMs
+    );
+    if ('error' in resolvedWindow) {
+      if (resolvedWindow.error === 'corrupt_state') {
+        throw new BudgetStateError('corrupt_state', resolvedWindow.reason);
+      }
+      throw new BackendError('unavailable', resolvedWindow.reason);
+    }
     const snapshot = buildSnapshot(
       state,
       input.limits,
       input.now,
       maxClockSkewMs,
       version,
-      input.delegationId ?? state.activeDelegationId
+      input.delegationId ?? state.activeDelegationId,
+      resolvedWindow.entries
     );
     let existingOperation: BudgetEvent | null | undefined;
     if (input.operationId !== undefined) {
@@ -1747,14 +2234,95 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
     }
   }
 
+  /** Replay the missing tail when a wider grant reaches past the retained entries. */
+  async #resolveWindowEntries(
+    state: StoredBudgetState,
+    localNow: number,
+    rollingWindowMs: number
+  ): Promise<
+    | { entries: readonly WindowEntry[]; floorMs: number }
+    | { error: 'storage_unavailable' | 'corrupt_state'; reason: string }
+  > {
+    const requiredCutoff = localNow - rollingWindowMs;
+    if (state.windowFloorMs < 0 || state.windowFloorMs <= requiredCutoff) {
+      return { entries: state.windowEntries, floorMs: state.windowFloorMs };
+    }
+    // A widened rollingWindowMs reaches past pruned windowEntries; scan durable
+    // events backwards until `event.at <= requiredCutoff` (at is monotonic).
+    const releasedSeqs = new Set<number>();
+    const recentBySeq = new Map<number, BudgetEvent>();
+    for (const e of state.recentOps) recentBySeq.set(e.seq, e);
+
+    const reconstructed: WindowEntry[] = [];
+    for (let seq = state.seq; seq >= 1; seq--) {
+      let event: BudgetEvent | undefined = recentBySeq.get(seq);
+      if (event === undefined) {
+        let bytes: Uint8Array | undefined;
+        try {
+          bytes = await this.#backend.get(logKey(state.delegationKey, seq));
+        } catch {
+          return {
+            error: 'storage_unavailable',
+            reason: `failed to read archived budget history for agent ${state.delegationKey}`,
+          };
+        }
+        if (bytes === undefined) {
+          return {
+            error: 'corrupt_state',
+            reason: `archived budget event seq ${seq} is missing for agent ${state.delegationKey}`,
+          };
+        }
+        try {
+          const parsed = validateBudgetEvent(decodeRecord(bytes));
+          if (parsed === null || parsed.seq !== seq) {
+            return {
+              error: 'corrupt_state',
+              reason: `archived budget event seq ${seq} is corrupt for agent ${state.delegationKey}`,
+            };
+          }
+          event = parsed;
+        } catch {
+          return {
+            error: 'corrupt_state',
+            reason: `archived budget event seq ${seq} is corrupt for agent ${state.delegationKey}`,
+          };
+        }
+      }
+      if (event.kind === 'release' && event.releasedSeq !== undefined) {
+        releasedSeqs.add(event.releasedSeq);
+        continue;
+      }
+      if (event.kind === 'consume') {
+        if (event.at <= requiredCutoff) break;
+        if (
+          event.recovery !== true &&
+          !releasedSeqs.has(event.seq) &&
+          event.changes > 0
+        ) {
+          reconstructed.push({
+            at: event.at,
+            changes: event.changes,
+            seq: event.seq,
+          });
+        }
+      }
+    }
+    reconstructed.reverse();
+    return {
+      entries: compactWindowEntries(reconstructed),
+      floorMs: Math.max(-1, requiredCutoff),
+    };
+  }
+
   async #findExistingOperation(
     state: StoredBudgetState,
     operationId: string
   ): Promise<BudgetEvent | null | 'unavailable' | 'corrupt'> {
-    for (const event of state.recentOps) {
-      if (event.kind === 'consume' && event.operationId === operationId) {
-        return event;
-      }
+    for (let i = state.recentOps.length - 1; i >= 0; i--) {
+      const event = state.recentOps[i];
+      if (event?.operationId !== operationId) continue;
+      if (event.kind === 'release') return null;
+      if (event.kind === 'consume') return event;
     }
     if (state.archivedThroughSeq === 0 && !state.hasLegacyOps) return null;
     let bytes: Uint8Array | undefined;
@@ -1764,6 +2332,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
       return 'unavailable';
     }
     if (bytes === undefined) return null;
+    let event: BudgetEvent;
     try {
       const raw = decodeRecord(bytes) as Partial<StoredOpReceipt> | null;
       if (
@@ -1774,12 +2343,15 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
       ) {
         return 'corrupt';
       }
-      const event = validateBudgetEvent(raw.event);
-      if (event === null || event.operationId !== operationId) return 'corrupt';
-      return event;
+      const parsed = validateBudgetEvent(raw.event);
+      if (parsed === null || parsed.operationId !== operationId)
+        return 'corrupt';
+      event = parsed;
     } catch {
       return 'corrupt';
     }
+    if (event.kind === 'release') return null;
+    return event.kind === 'consume' ? event : 'corrupt';
   }
 
   async #recoverUnknownConsume(
@@ -1837,7 +2409,8 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
         input.delegationId,
         input.changes,
         input.spend,
-        input.spendUnit
+        input.spendUnit,
+        input.recovery
       )
     ) {
       return {
@@ -1877,6 +2450,52 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
     }
   }
 
+  /** A delayed archive flush must not overwrite a newer retry receipt. */
+  async #putOpReceiptMonotonic(
+    key: string,
+    delegationKey: string,
+    event: BudgetEvent
+  ): Promise<void> {
+    const receipt: StoredOpReceipt = { v: 1, delegationKey, event };
+    const bytes = encodeRecord(receipt);
+    const created = await this.#backend.putIf(key, bytes, { absent: true });
+    if (created.status === 'written') return;
+    // Only advance an existing op receipt if this event has a strictly newer
+    // seq (re-consume of the same operationId after a previous release).
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const current = await this.#backend.getVersioned(key);
+      if (current === undefined) {
+        const retryCreate = await this.#backend.putIf(key, bytes, {
+          absent: true,
+        });
+        if (retryCreate.status === 'written') return;
+        continue;
+      }
+      const raw = decodeRecord(
+        current.bytes
+      ) as Partial<StoredOpReceipt> | null;
+      const previous = validateBudgetEvent(raw?.event);
+      if (
+        previous === null ||
+        raw?.delegationKey !== delegationKey ||
+        previous.operationId !== event.operationId
+      ) {
+        throw new BudgetStateError(
+          'corrupt_state',
+          'invalid archived budget receipt'
+        );
+      }
+      if (previous.seq >= event.seq) {
+        return;
+      }
+      const updated = await this.#backend.putIf(key, bytes, {
+        version: current.version,
+      });
+      if (updated.status === 'written') return;
+    }
+    throw new BackendError('unavailable', 'could not save budget receipt');
+  }
+
   async #flushEventsStrict(
     delegationKey: string,
     events: readonly BudgetEvent[]
@@ -1887,15 +2506,11 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
           logKey(delegationKey, event.seq),
           encodeRecord(event)
         );
-        if (event.kind === 'consume') {
-          const receipt: StoredOpReceipt = {
-            v: 1,
-            delegationKey,
-            event,
-          };
-          await this.#putImmutable(
+        if (event.kind !== 'revoke') {
+          await this.#putOpReceiptMonotonic(
             opKey(delegationKey, event.operationId),
-            encodeRecord(receipt)
+            delegationKey,
+            event
           );
         }
       }
@@ -1982,6 +2597,7 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
           typeof raw.id === 'string' &&
           isNonNegativeInt(raw.at) &&
           (raw.kind === 'consume' ||
+            raw.kind === 'release' ||
             raw.kind === 'revoke' ||
             raw.kind === 'grant' ||
             raw.kind === 'check') &&

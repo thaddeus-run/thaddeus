@@ -52,6 +52,15 @@ export function scoped(backend: Backend, prefix: string): Backend {
                 }
               : { ...res, snapshot: stripSnapshot(res.snapshot) };
           },
+          releaseBudget: async (input) => {
+            const res = await backend.releaseBudget({
+              ...input,
+              delegationKey: prefix + input.delegationKey,
+            });
+            return res.status === 'rejected'
+              ? res
+              : { ...res, snapshot: stripSnapshot(res.snapshot) };
+          },
           revokeBudget: async (input) => {
             const res = await backend.revokeBudget({
               ...input,

@@ -37,7 +37,9 @@ budget consumption (`consumeBudget`), terminal revocation (`revokeBudget`),
 audit inspection (`readBudget`), and legacy adoption (`seedLegacyBudget`).
 `ConditionalBudgetStore` implements it over any `Backend & ConditionalBackend`
 (`MemoryBackend`, `FileBackend`, `S3Backend`, or `DurableBackend`) with no
-second coordination scheme:
+second coordination scheme. Cross-node accounting requires
+`conditionalWrites: 'shared'`. Memory and file stores coordinate writers only
+within one process. Other server writes still require one server per store.
 
 - `budget/v1/<keyHash>/state`: single record updated exclusively with `putIf`.
   Holds `seq`, BLAKE3-chained `checkpointHash`, `highWaterTimeMs`, `revoked`,
@@ -45,10 +47,11 @@ second coordination scheme:
   `recentOps`. Because both consumption and revocation update this same key via
   `putIf`, concurrent replicas cannot overspend and revocation races linearize
   into one total order.
-- `budget/v1/<keyHash>/op/<opHash>`: immutable `putIfAbsent` receipt keyed by
-  operation/run ID (the signed head ID on land). Exact retries return
-  `duplicate` without double-charging even after archiving past inline capacity;
-  reusing an operation ID with different charge values fails closed with
+- `budget/v1/<keyHash>/op/<opHash>`: receipt keyed by operation/run ID (the
+  signed head ID on land). A conditional write advances the receipt only when a
+  refunded operation is retried. Exact retries return `duplicate` without
+  double-charging even after archiving past inline capacity; reusing an
+  operation ID with different charge values fails closed with
   `operation_conflict`.
 - `budget/v1/<keyHash>/log/<12-digit seq>`: immutable sequential event log
   flushed from `recentOps`. If a writer crashes after `putIf` and before
@@ -59,7 +62,31 @@ second coordination scheme:
   commit messages).
 - `delegation/log/<12-digit seq>`: shared sequential log (`putIfAbsent`) for
   grant and revocation visibility across replicas, alongside legacy `grant/` and
-  `revoked/` records for verification and rollback compatibility.
+  `revoked/` records for verification and rollback compatibility. If the grant
+  record disagrees with the log after a rollback, the owner must republish the
+  grant before the agent can write.
+
+## Land recovery
+
+The final policy gate reads the clock again and records a unique attempt in
+`meta/land-effects/` before reserving budget for each author. Reservations count
+against the limits. A refusal cancels the attempt. Each refund appends a
+`release` event tied to the original charge sequence, and restores both lifetime
+and rolling allowance. A retry of the same head has its own attempt ID, so
+replaying a refund cannot undo the retry.
+
+Only a fully funded attempt may enter publication. The signed successor in
+durable history decides which land won, including after a lost write reply.
+Recovery during open or land gives a live writer 60 seconds before taking over
+an interrupted attempt with a conditional write. It cancels unfinished
+reservations and completes an authorized publication if the head slot remains
+empty. A different signed successor in that slot releases the losing attempt. If
+storage is unavailable, the outbox stays in place for the next recovery.
+
+The budget keeps a trailing window and the point through which it pruned older
+entries. A longer replacement grant that reaches past that point rebuilds its
+usage from the durable event log, excluding refunded charges and untimed legacy
+totals.
 
 ## Clock skew, partitions, and offline behavior
 
@@ -83,9 +110,10 @@ second coordination scheme:
   authoritative storage. When the backend is unreachable, `push`, `land`,
   `grant`, `revoke`, and budget inspection fail closed with HTTP 503
   (`budget_storage_unavailable`) instead of falling back to cached state.
-  Offline verification (`verifyDelegation` / `thaddeus verify`) checks
-  signatures and `not_before`/`not_after` locally, while revocation and budget
-  consumption require reaching the shared backend.
+  Offline callers can use `verifyDelegation` to check the signature and
+  canonical fields. An expired grant can still pass that check. Call
+  `evaluateDelegationTime` separately to check the validity bounds.
+  `thaddeus verify` fetches records from the server.
 
 ## Read and audit API
 

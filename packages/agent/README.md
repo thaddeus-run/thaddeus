@@ -8,10 +8,11 @@ An operator signs a `Delegation` specifying scoped `paths`, lifetime
 `maxChangesPerHour` / `rollingWindowMs`, and optional UTC `not_before` /
 `not_after` validity bounds.
 
-- `DelegationLedger` provides durable, atomic, multi-node-safe grant,
-  revocation, expiry, rolling-window, and budget accounting over any
-  `ConditionalBackend` via `@thaddeus.run/store`'s `DelegationBudgetBackend`
-  contract. See
+- `DelegationLedger` enforces grants, revocation, expiry and budgets through
+  `@thaddeus.run/store`'s `DelegationBudgetBackend`. Coordination across nodes
+  requires shared conditional writes. `MemoryBackend` and `FileBackend`
+  coordinate writers in one process. The server still requires one server per
+  store for other writes. See
   [`docs/delegation-budgets.md`](../../docs/delegation-budgets.md).
 - `AgentRegistry` and `delegationPolicy` remain available for lightweight
   in-memory and single-process enforcement.

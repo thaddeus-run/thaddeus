@@ -10,6 +10,7 @@ import {
   type BudgetSnapshot,
   BudgetStateError,
   type BudgetUsageSummary,
+  type ConsumeBudgetInput,
   createBudgetBackend,
   decodeRecord,
   DEFAULT_BUDGET_CLOCK_SKEW_MS,
@@ -207,6 +208,20 @@ export type LandGateResult =
       readonly checkpoint: BudgetCheckpoint | null;
     };
 
+interface LandConsumeInput {
+  readonly headId: string;
+  readonly ops: readonly LandOperationRef[];
+  readonly exempt?: (author: string) => boolean;
+  readonly now?: number;
+  readonly reservation?: ConsumeBudgetInput['reservation'];
+}
+
+interface LandCharge {
+  readonly agent: string;
+  readonly seq: number;
+  readonly limits: BudgetLimits;
+}
+
 export type LandConsumeResult =
   | {
       readonly allow: true;
@@ -294,6 +309,9 @@ export class DelegationLedger {
     backend: Backend,
     options: DelegationLedgerOptions = {}
   ): Promise<DelegationLedger> {
+    if (backend.putIfAbsent === undefined && !hasConditionalWrites(backend)) {
+      throw new TypeError('delegation log requires atomic creation');
+    }
     const budget = createBudgetBackend(backend, {
       defaultClockSkewMs: options.maxClockSkewMs,
       defaultMaxRetries: options.maxRetries,
@@ -359,7 +377,11 @@ export class DelegationLedger {
         maxClockSkewMs: this.#maxClockSkewMs,
         eventsLimit: 0,
       });
-      if (this.#revoked.has(frozen.agent) || report.snapshot.revoked) {
+      if (
+        this.#revoked.has(frozen.agent) ||
+        report.snapshot.revoked ||
+        (await this.#backend.get(`revoked/${frozen.agent}`)) !== undefined
+      ) {
         this.#revoked.add(frozen.agent);
         return {
           ok: false,
@@ -435,19 +457,48 @@ export class DelegationLedger {
     const now = options?.now ?? this.#now();
     try {
       await this.sync();
-      await this.#ensureMigrated(agent);
+      // A damaged legacy meter must not prevent an emergency revocation.
+      // Keep migration pending so repaired totals can still seed an absent state.
+      let damaged = false;
+      try {
+        await this.#ensureMigrated(agent);
+      } catch (error) {
+        if (
+          !(error instanceof BudgetStateError) ||
+          error.code !== 'corrupt_state'
+        )
+          throw error;
+        damaged = true;
+      }
       const current = this.#grants.get(agent);
       const limits =
         current === undefined ? ZERO_LIMITS : delegationBudgetLimits(current);
       const currentId = current === undefined ? null : delegationId(current);
-      const res = await this.#budget.revokeBudget({
-        delegationKey: agent,
-        delegationId: currentId,
-        actor: by,
-        limits,
-        now,
-        maxRetries: this.#maxRetries,
-      });
+      const prior = damaged
+        ? (
+            await this.#budget.readBudget({
+              delegationKey: agent,
+              delegationId: currentId,
+              limits,
+              now,
+              eventsLimit: 0,
+            })
+          ).snapshot
+        : undefined;
+      const res =
+        prior?.checkpoint.storageVersion === null
+          ? ({
+              status: this.#revoked.has(agent) ? 'already_revoked' : 'revoked',
+              snapshot: prior,
+            } as const)
+          : await this.#budget.revokeBudget({
+              delegationKey: agent,
+              delegationId: currentId,
+              actor: by,
+              limits,
+              now,
+              maxRetries: this.#maxRetries,
+            });
       if (res.status === 'rejected') {
         return { ok: false, code: res.code, reason: res.reason };
       }
@@ -754,12 +805,36 @@ export class DelegationLedger {
    * derived from the verified operations (`SPEND_PER_LAND = 1` per delegate
    * with new ops), never from caller-reported input.
    */
-  async consumeForLand(input: {
-    readonly headId: string;
-    readonly ops: readonly LandOperationRef[];
-    readonly exempt?: (author: string) => boolean;
-    readonly now?: number;
-  }): Promise<LandConsumeResult> {
+  async consumeForLand(input: LandConsumeInput): Promise<LandConsumeResult> {
+    const charges: LandCharge[] = [];
+    const result = await this.#consumeForLand(input, charges);
+    // The server cancels its durable reservation as a group. Direct ledger
+    // callers own only the new charges they made, never a peer's duplicate.
+    if (!result.allow && input.reservation === undefined) {
+      for (const charge of charges) {
+        const released = await this.#budget.releaseBudget({
+          delegationKey: charge.agent,
+          operationId: input.headId,
+          consumeSeq: charge.seq,
+          limits: charge.limits,
+          now: input.now ?? this.#now(),
+        });
+        if (released.status === 'rejected')
+          return {
+            allow: false,
+            code: released.code,
+            reason: released.reason,
+            checkpoint: null,
+          };
+      }
+    }
+    return result;
+  }
+
+  async #consumeForLand(
+    input: LandConsumeInput,
+    charges: LandCharge[]
+  ): Promise<LandConsumeResult> {
     const now = input.now ?? this.#now();
     const opsByAgent = new Map<string, LandOperationRef[]>();
     for (const op of input.ops) {
@@ -778,6 +853,14 @@ export class DelegationLedger {
       // Re-verify path scope against the freshly synced delegation before any
       // consumption, closing both direct-caller gaps and peer narrowing races.
       for (const agent of sortedAgents) {
+        if (this.#revoked.has(agent)) {
+          return {
+            allow: false,
+            code: 'revoked',
+            reason: `agent ${agent} is revoked`,
+            checkpoint: null,
+          };
+        }
         const d = await this.#resolveDelegation(agent);
         if (d === undefined) {
           return {
@@ -810,6 +893,7 @@ export class DelegationLedger {
           delegationKey: agent,
           delegationId: delegationId(d),
           operationId: input.headId,
+          reservation: input.reservation,
           changes,
           spend: SPEND_PER_LAND,
           spendUnit: SPEND_UNIT,
@@ -827,6 +911,23 @@ export class DelegationLedger {
             checkpoint: res.snapshot?.checkpoint ?? null,
           };
         }
+        if (
+          input.reservation !== undefined &&
+          res.event.reservationId !== input.reservation.id
+        ) {
+          return {
+            allow: false,
+            code: 'conflict',
+            reason: 'another attempt reserved this signed head',
+            checkpoint: res.snapshot.checkpoint,
+          };
+        }
+        if (res.status === 'consumed')
+          charges.push({
+            agent,
+            seq: res.event.seq,
+            limits: res.snapshot.limits,
+          });
         events.push(res.event);
         snapshots.push(res.snapshot);
       }
@@ -849,6 +950,26 @@ export class DelegationLedger {
     }
   }
 
+  /** Replayable compensation for an aborted land, scoped to this attempt. */
+  async releaseLand(
+    headId: string,
+    reservationId: string,
+    agents: readonly string[]
+  ): Promise<void> {
+    for (const agent of agents) {
+      const current = this.#grants.get(agent);
+      const result = await this.#budget.releaseBudget({
+        delegationKey: agent,
+        operationId: headId,
+        reservationId,
+        limits:
+          current === undefined ? ZERO_LIMITS : delegationBudgetLimits(current),
+        now: this.#now(),
+      });
+      if (result.status === 'rejected') throw new Error(result.reason);
+    }
+  }
+
   /**
    * Idempotently applies a legacy recovery meter entry (from pre-THA-116
    * `meta/land-effects/` outboxes) through the atomic budget contract without
@@ -863,7 +984,11 @@ export class DelegationLedger {
   }): Promise<void> {
     const now = input.now ?? this.#now();
     await this.sync();
-    const d = await this.#resolveDelegation(input.agent);
+    // Recovery records a historical fact. A later scope change cannot
+    // invalidate a committed outbox or change the amount it charged.
+    const d =
+      this.#grants.get(input.agent) ??
+      (await this.#resolveDelegation(input.agent));
     if (d === undefined) return;
     await this.#ensureMigrated(input.agent);
     const res = await this.#budget.consumeBudget({
@@ -890,7 +1015,9 @@ export class DelegationLedger {
   async activeGrants(): Promise<Delegation[]> {
     await this.sync();
     const active: Delegation[] = [];
-    for (const [agent, d] of this.#grants) {
+    for (const agent of this.#grants.keys()) {
+      const d = await this.#resolveDelegation(agent);
+      if (d === undefined) continue;
       if (this.#revoked.has(agent)) continue;
       if (await this.#isRevokedAfterSync(agent)) continue;
       active.push(d);
@@ -1011,16 +1138,10 @@ export class DelegationLedger {
 
   async #initialLoad(): Promise<void> {
     for (const key of await this.#backend.list('grant/')) {
-      const bytes = await this.#backend.get(key);
-      if (bytes === undefined) continue;
-      try {
-        const d = decodeRecord(bytes) as Delegation;
-        if (verifyDelegation(d)) {
-          this.#grants.set(d.agent, freezeDelegation(d));
-        }
-      } catch {
-        // Ignore corrupt legacy grant records.
-      }
+      const agent = key.slice('grant/'.length);
+      if (agent.includes('/')) continue;
+      const grant = await this.#resolveDelegation(agent);
+      if (grant !== undefined) this.#grants.set(agent, grant);
     }
     for (const key of await this.#backend.list('revoked/')) {
       this.#revoked.add(key.slice('revoked/'.length));
@@ -1028,27 +1149,21 @@ export class DelegationLedger {
     await this.sync();
   }
 
+  // A rollback can replace the grant without appending to the new log. A
+  // mismatch has no reliable ordering, so require the owner to republish.
   async #resolveDelegation(agent: string): Promise<Delegation | undefined> {
-    const cached = this.#grants.get(agent);
-    if (cached !== undefined) return cached;
     const bytes = await this.#backend.get(`grant/${agent}`);
     if (bytes === undefined) return undefined;
-    // Sync before caching a fallback grant/ read so an older record cannot
-    // overwrite a narrower delegation applied concurrently from the log.
-    await this.sync();
-    const synced = this.#grants.get(agent);
-    if (synced !== undefined) return synced;
     try {
       const d = decodeRecord(bytes) as Delegation;
-      if (d.agent === agent && verifyDelegation(d)) {
-        const frozen = freezeDelegation(d);
-        this.#grants.set(agent, frozen);
-        return frozen;
-      }
+      if (d.agent !== agent || !verifyDelegation(d)) return undefined;
+      const logged = this.#grants.get(agent);
+      if (logged !== undefined && delegationId(logged) !== delegationId(d))
+        return undefined;
+      return logged ?? freezeDelegation(d);
     } catch {
-      // Corrupt grant record confers no authority.
+      return undefined;
     }
-    return undefined;
   }
 
   #applyLogEntry(entry: DelegationLogEntry): void {
@@ -1074,8 +1189,7 @@ export class DelegationLedger {
           const res = await this.#backend.putIf(key, bytes, { absent: true });
           won = res.status === 'written';
         } else {
-          await this.#backend.put(key, bytes);
-          won = true;
+          throw new TypeError('delegation log requires atomic creation');
         }
         if (won) {
           this.#applyLogEntry(entry);
@@ -1107,9 +1221,9 @@ export class DelegationLedger {
     for (let i = 0; i < this.#maxRetries; i++) {
       // Always publish the latest delegation in log order so a slower replica
       // never overwrites a newer grant with an older one.
+      const existing = await this.#backend.getVersioned(key);
       await this.sync();
       const latest = this.#grants.get(delegation.agent) ?? delegation;
-      const existing = await this.#backend.getVersioned(key);
       const res = await this.#backend.putIf(
         key,
         encodeRecord(latest),
@@ -1155,9 +1269,14 @@ export class DelegationLedger {
           lifetimeChanges += m.changes;
           lifetimeSpend += m.spend;
           hasLegacy = true;
+        } else {
+          throw new TypeError('invalid totals');
         }
       } catch {
-        // Ignore unreadable legacy meter.
+        throw new BudgetStateError(
+          'corrupt_state',
+          `invalid legacy meter for agent ${agent}`
+        );
       }
     }
 
@@ -1194,9 +1313,14 @@ export class DelegationLedger {
             spend: m.spend,
             at: 0,
           });
+        } else {
+          throw new TypeError('invalid delta');
         }
       } catch {
-        // Ignore unreadable legacy delta.
+        throw new BudgetStateError(
+          'corrupt_state',
+          `invalid legacy meter delta for agent ${agent}`
+        );
       }
     }
 

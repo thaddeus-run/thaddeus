@@ -1,6 +1,6 @@
 import { signDelegation, SPEND_UNIT } from '@thaddeus.run/agent';
 import { Identity, ready } from '@thaddeus.run/identity';
-import { MemoryBackend } from '@thaddeus.run/persist';
+import { copyBackend, MemoryBackend } from '@thaddeus.run/persist';
 import {
   BackendError,
   type ExpectedValue,
@@ -252,6 +252,205 @@ describe('multi-writer enforcement and repo policy', () => {
         });
       }
     }
+  });
+
+  test('THA-116: only the winning signed successor spends allowance across replicas', async () => {
+    const backend = new MemoryBackend();
+    const owner = Identity.create();
+    const agent = Identity.create();
+    const srv = createServer({ backend });
+    await createRepo(srv, 'r', owner);
+    await grantAgent(srv, 'r', agent, owner, {
+      maxChanges: 2,
+      maxSpend: 2,
+      maxChangesPerHour: 2,
+    });
+    const changes = [
+      await commitLocal(agent, 'a'),
+      await commitLocal(agent, 'b'),
+    ];
+    for (const c of changes)
+      expect((await push(srv, 'r', c.bundle, agent)).status).toBe(200);
+    const peer = createServer({ backend });
+    const bodies = await Promise.all(
+      [srv, peer].map((server, i) =>
+        landBody(server.fetch, 'r', changes[i].heads, owner)
+      )
+    );
+    const replies = await Promise.all(
+      [srv, peer].map((server, i) =>
+        post(server, '/repos/r/land', bodies[i], owner)
+      )
+    );
+    expect(replies.map((r) => r.status).sort((a, b) => a - b)).toEqual([
+      200, 409,
+    ]);
+    const fresh = createServer({ backend });
+    const path = `/repos/r/grants/${encodeURIComponent(agent.did)}/budget`;
+    expect(
+      await json(fresh.fetch(signedReq('GET', path, owner)))
+    ).toMatchObject({
+      used: { lifetimeChanges: 1, lifetimeSpend: 1, windowChanges: 1 },
+    });
+    expect(
+      await json(
+        land(
+          fresh,
+          'r',
+          changes[replies.findIndex((r) => r.status === 409)].heads,
+          owner
+        )
+      )
+    ).toMatchObject({ landed: true });
+  });
+
+  test('THA-116: an interrupted head write restores allowance before a different successor', async () => {
+    const beforeHead = new MemoryBackend();
+    const beforePublication = new MemoryBackend();
+    class Interrupted extends MemoryBackend {
+      fail = false;
+      override async putIf(
+        key: string,
+        bytes: Uint8Array,
+        expected: ExpectedValue
+      ) {
+        if (
+          this.fail &&
+          key.includes('/land-effects/') &&
+          'version' in expected
+        ) {
+          await copyBackend(this, beforePublication);
+        }
+        return super.putIf(key, bytes, expected);
+      }
+      override async putIfAbsent(key: string, bytes: Uint8Array) {
+        if (this.fail && key.includes('/head/')) {
+          this.fail = false;
+          await copyBackend(this, beforeHead);
+          throw new BackendError('unavailable', 'head write failed');
+        }
+        return super.putIfAbsent(key, bytes);
+      }
+    }
+    const backend = new Interrupted();
+    const owner = Identity.create();
+    const agent = Identity.create();
+    const srv = createServer({ backend });
+    await createRepo(srv, 'r', owner);
+    await grantAgent(srv, 'r', agent, owner, { maxSpend: 1 });
+    const change = await commitLocal(agent, 'a');
+    await push(srv, 'r', change.bundle, agent);
+    backend.fail = true;
+    await expectRejects(land(srv, 'r', change.heads, owner), BackendError);
+    // Cold opens on the two crash snapshots must cancel an incomplete
+    // reservation but finish the fully authorized publication exactly once.
+    const later = new Date(Date.now() + 61_000).toISOString();
+    for (const [snapshot, version] of [
+      [beforePublication, 0],
+      [beforeHead, 1],
+    ] as const) {
+      const recovered = createServer({ backend: snapshot, now: () => later });
+      expect(await json(get(recovered, '/repos/r/views/main'))).toMatchObject({
+        head: { version },
+      });
+      const path = `/repos/r/grants/${encodeURIComponent(agent.did)}/budget`;
+      expect(
+        await json(
+          recovered.fetch(signedReq('GET', path, owner, undefined, later))
+        )
+      ).toMatchObject({ used: { lifetimeSpend: version } });
+      if (version === 0)
+        expect(
+          await json(land(recovered, 'r', change.heads, owner, {}, later))
+        ).toMatchObject({ landed: true });
+    }
+    const fresh = createServer({ backend });
+    expect(
+      (await pushAndLand(fresh, 'r', await commitLocal(owner, 'other'), owner))
+        .landed
+    ).toBe(true);
+    expect(await json(land(fresh, 'r', change.heads, owner))).toMatchObject({
+      landed: true,
+    });
+  });
+
+  test('THA-116: the final land gate rechecks expiry after a delayed preflight', async () => {
+    let now = Date.parse('2026-12-20T12:00:00Z');
+    const clock = () => new Date(now).toISOString();
+    class Delayed extends MemoryBackend {
+      delay = false;
+      override async getVersioned(key: string) {
+        const value = await super.getVersioned(key);
+        if (this.delay && key.endsWith('/state')) {
+          this.delay = false;
+          now += 1000;
+        }
+        return value;
+      }
+    }
+    const backend = new Delayed();
+    const owner = Identity.create();
+    const agent = Identity.create();
+    const srv = createServer({ backend, now: clock });
+    await createRepo(srv, 'r', owner, clock());
+    const delegation = signDelegation(
+      {
+        agent: agent.did,
+        paths: ['**'],
+        maxChanges: 1,
+        maxSpend: 1,
+        not_after: new Date(now + 1000).toISOString(),
+      },
+      owner
+    );
+    await post(
+      srv,
+      '/repos/r/grants',
+      { delegation: encodeDelegation(delegation) },
+      owner,
+      clock()
+    );
+    const change = await commitLocal(agent, 'a');
+    expect((await push(srv, 'r', change.bundle, agent, clock())).status).toBe(
+      200
+    );
+    backend.delay = true;
+    expect(
+      await json(land(srv, 'r', change.heads, owner, {}, clock()))
+    ).toMatchObject({ landed: false, budgetCode: 'expired' });
+  });
+
+  test('THA-116: grant pages bound backend reads, including cursor continuations', async () => {
+    class Counting extends MemoryBackend {
+      reads = 0;
+      override async getVersioned(key: string) {
+        if (key.endsWith('/state')) this.reads++;
+        return super.getVersioned(key);
+      }
+    }
+    const backend = new Counting();
+    const srv = createServer({ backend });
+    const owner = Identity.create();
+    await createRepo(srv, 'r', owner);
+    for (let i = 0; i < 4; i++)
+      await grantAgent(srv, 'r', Identity.create(), owner);
+    const fresh = createServer({ backend });
+    let cursor: string | null = null;
+    let seen = 0;
+    do {
+      backend.reads = 0;
+      const page: { grants: unknown[]; nextCursor: string | null } = await json(
+        get(
+          fresh,
+          '/repos/r/grants?limit=1' +
+            (cursor === null ? '' : '&cursor=' + cursor)
+        )
+      );
+      expect(backend.reads).toBeLessThanOrEqual(1);
+      seen += page.grants.length;
+      cursor = page.nextCursor;
+    } while (cursor !== null);
+    expect(seen).toBe(4);
   });
 
   test('THA-116: rolling hourly rate window survives restart and reopens after one hour', async () => {

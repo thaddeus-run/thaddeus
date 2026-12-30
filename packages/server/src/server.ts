@@ -1,6 +1,7 @@
 import {
   DEFAULT_ROLLING_WINDOW_MS,
   type Delegation,
+  delegationBudgetLimits,
   type DelegationDenyCode,
   DelegationLedger,
   SPEND_UNIT,
@@ -13,7 +14,9 @@ import {
   encodeHeadRecord,
   type HeadRecord,
   type HeadRecordWire,
+  HeadStore,
   type HeadVerification,
+  HeadVerificationError,
   MissingReachableOperationError,
   type Op,
   type ServedHeadSigner,
@@ -65,9 +68,11 @@ import {
   type BudgetCheckpoint,
   BudgetStateError,
   type Capability,
+  createBudgetBackend,
   decodeRecord,
   DEFAULT_REPLAY_NONCE_CAPACITY,
   encodeRecord,
+  hasConditionalWrites,
   MAX_REPLAY_NONCE_CAPACITY,
   publicDid,
   type ReplayNonceBackend,
@@ -338,7 +343,16 @@ interface RepoMeta {
   owner: string;
 }
 
+interface LandReservation {
+  readonly id: string;
+  readonly phase: 'preparing' | 'publishing' | 'recovering' | 'cancelled';
+  readonly startedAt: number;
+  readonly agents: readonly string[];
+  readonly successor: HeadRecord;
+}
+
 interface LandEffects {
+  readonly reservation?: LandReservation;
   readonly repo: string;
   readonly view: string;
   readonly head: string;
@@ -975,14 +989,108 @@ export function createServer(config: ServerConfig): Server {
     return { contributions, reservations };
   }
 
+  // The writer can cancel only while it owns the outbox. After a crash a
+  // peer takes over publication by CAS, so a late writer cannot refund a
+  // successor the peer is about to persist. The signed chain decides forks.
+  async function settleReservation(
+    name: string,
+    repo: Repo,
+    key: string,
+    effects: LandEffects,
+    reservation: LandReservation,
+    version: string,
+    failed: boolean
+  ): Promise<'committed' | 'cancelled' | 'pending'> {
+    const backend = rawMetaBackend(name);
+    if (!hasConditionalWrites(backend))
+      throw new Error('land reservations require conditional writes');
+    const { id, agents, successor, phase } = reservation;
+    if (
+      successor.id !== effects.head ||
+      successor.view !== effects.view ||
+      successor.repo !== name ||
+      !Array.isArray(agents) ||
+      agents.some((agent) => typeof agent !== 'string') ||
+      key !== `meta/land-effects/${effects.head}-${id}`
+    ) {
+      throw new BudgetStateError('corrupt_state', 'invalid land reservation');
+    }
+    const transition = async (next: LandReservation['phase']) =>
+      (
+        await backend.putIf(
+          key,
+          encodeRecord({
+            ...effects,
+            reservation: { ...reservation, phase: next },
+          }),
+          { version }
+        )
+      ).status === 'written';
+    if (
+      phase === 'publishing' &&
+      repo.headRecords.history(effects.view)[successor.version]?.id ===
+        effects.head
+    )
+      return 'committed';
+    // Give active requests time to finish. Time alone never releases a charge.
+    if (
+      !failed &&
+      (phase === 'preparing' || phase === 'publishing') &&
+      Date.parse(now()) - reservation.startedAt < 60_000
+    )
+      return 'pending';
+    if (phase === 'publishing' || phase === 'recovering') {
+      const durable = await HeadStore.load(name, backend);
+      const winner = durable.history(effects.view)[successor.version];
+      if (winner?.id === effects.head) return 'committed';
+      if (winner === undefined && (!failed || phase === 'recovering')) {
+        if (phase === 'publishing' && !(await transition('recovering')))
+          return 'pending';
+        // All gates passed before the writer set publishing. Finish that exact
+        // signed successor or let the next pass observe a competing winner.
+        await durable.advance(successor);
+        // Rehydrate the current request too. A cold open caches this repo
+        // after recovery, and a hot land reads its frontier immediately.
+        await repo.headRecords.import(
+          durable.history(effects.view),
+          successor.owner
+        );
+        repo.log.view(effects.view, successor.heads);
+        return 'committed';
+      }
+    } else if (phase !== 'preparing' && phase !== 'cancelled') {
+      throw new BudgetStateError(
+        'corrupt_state',
+        'invalid land reservation phase'
+      );
+    }
+    if (phase !== 'cancelled' && !(await transition('cancelled')))
+      return 'pending';
+    await (await ledgerFor(name)).releaseLand(effects.head, id, agents);
+    return 'cancelled';
+  }
+
   // Apply a committed land's secondary durable effects from a write-ahead
   // record. Contributions are content-addressed; legacy pre-THA-116 meter
   // entries replay idempotently through the atomic budget contract.
-  async function recoverLandEffects(name: string, repo: Repo): Promise<void> {
-    const backend = metaBackend(name);
-    const keys = [...(await backend.list('meta/land-effects/'))].sort();
+  async function recoverLandEffects(
+    name: string,
+    repo: Repo,
+    failedKey?: string
+  ): Promise<void> {
+    const backend = rawMetaBackend(name);
+    const keys =
+      failedKey === undefined
+        ? [...(await backend.list('meta/land-effects/'))].sort()
+        : [failedKey];
     for (const key of keys) {
-      const bytes = await backend.get(key);
+      if (key.slice('meta/land-effects/'.length).includes('/')) continue;
+      const current = hasConditionalWrites(backend)
+        ? await backend.getVersioned(key)
+        : undefined;
+      const bytes = hasConditionalWrites(backend)
+        ? current?.bytes
+        : await backend.get(key);
       if (bytes === undefined) continue;
       const effects = decodeRecord(bytes) as LandEffects;
       if (
@@ -998,9 +1106,26 @@ export function createServer(config: ServerConfig): Server {
       ) {
         throw new Error(`stored land effects are invalid: ${key}`);
       }
-      const committed = repo.headRecords
-        .history(effects.view)
-        .some((record) => record.id === effects.head);
+      let committed: boolean;
+      if (effects.reservation !== undefined) {
+        if (current === undefined)
+          throw new Error('missing conditional land outbox');
+        const outcome = await settleReservation(
+          name,
+          repo,
+          key,
+          effects,
+          effects.reservation,
+          current.version,
+          failedKey === key
+        );
+        if (outcome === 'pending') continue;
+        committed = outcome === 'committed';
+      } else {
+        committed = repo.headRecords
+          .history(effects.view)
+          .some((record) => record.id === effects.head);
+      }
       if (!committed) {
         await releaseAttestationReservations(
           effects.attestationReservations ?? []
@@ -3904,7 +4029,6 @@ export function createServer(config: ServerConfig): Server {
       // Each gate is tagged with the code a blocked land reports, so a
       // caller can tell a conflict from a veto from a policy rule. The first
       // gate that refuses sets it (`all` stops there).
-      const landNowMs = Date.parse(now());
       const refusal: { code?: LandRefusalCode } = {};
       let budgetRefusal:
         | { code: DelegationDenyCode; checkpoint: BudgetCheckpoint | null }
@@ -3930,7 +4054,7 @@ export function createServer(config: ServerConfig): Server {
             headId: decoded.id,
             ops: p.incomingOps,
             exempt: (a) => a === meta.owner,
-            now: landNowMs,
+            now: Date.parse(now()),
           });
           if (!pre.allow) {
             if (
@@ -3986,11 +4110,27 @@ export function createServer(config: ServerConfig): Server {
       // keyed by `(agent, decoded.id)` before the signed head advances.
       gates.push(
         tagged('delegation_denied', async (p) => {
+          if (reservation === undefined) return { allow: true };
+          if (!hasConditionalWrites(effectsBackend))
+            throw new Error('land reservations require conditional writes');
+          const held = await effectsBackend.putIf(
+            effectsKey,
+            encodeRecord(effects),
+            { absent: true }
+          );
+          if (held.status !== 'written')
+            throw new Error('land reservation conflict');
           const consumed = await ledger.consumeForLand({
             headId: decoded.id,
             ops: p.incomingOps,
             exempt: (a) => a === meta.owner,
-            now: landNowMs,
+            now: Date.parse(now()),
+            reservation: {
+              id: reservation.id,
+              isPending: async () =>
+                (await effectsBackend.getVersioned(effectsKey))?.version ===
+                held.version,
+            },
           });
           if (!consumed.allow) {
             if (
@@ -4014,6 +4154,21 @@ export function createServer(config: ServerConfig): Server {
             }
             return { allow: false, reason: consumed.reason };
           }
+          const published = await effectsBackend.putIf(
+            effectsKey,
+            encodeRecord({
+              ...effects,
+              reservation: { ...reservation, phase: 'publishing' },
+            }),
+            { version: held.version }
+          );
+          if (published.status !== 'written') {
+            storageFailure = {
+              code: 'budget_storage_unavailable',
+              reason: 'land reservation was cancelled',
+            };
+            return { allow: false, reason: storageFailure.reason };
+          }
           return { allow: true };
         })
       );
@@ -4025,7 +4180,13 @@ export function createServer(config: ServerConfig): Server {
       const incoming = reachableOps(repo.log.ops(), fromHeads).filter(
         (op) => !priorSet.has(op.id)
       );
-      const hasDelegateOps = incoming.some((op) => op.author !== meta.owner);
+      const agents = [
+        ...new Set(
+          incoming
+            .map((op) => op.author)
+            .filter((author) => author !== meta.owner)
+        ),
+      ];
       const attestationSummary = emptyAttestationSummary(receivedClaims);
       let prepared: PreparedAttestations = {
         contributions: [],
@@ -4069,7 +4230,18 @@ export function createServer(config: ServerConfig): Server {
           attestationSummary
         );
       }
+      const reservation: LandReservation | undefined =
+        agents.length === 0
+          ? undefined
+          : {
+              id: crypto.randomUUID(),
+              phase: 'preparing',
+              startedAt: Date.parse(now()),
+              agents,
+              successor: decoded,
+            };
       const effects: LandEffects = {
+        ...(reservation === undefined ? {} : { reservation }),
         repo: name,
         view: target,
         head: decoded.id,
@@ -4077,11 +4249,12 @@ export function createServer(config: ServerConfig): Server {
         contributions: prepared.contributions,
         attestationReservations: prepared.reservations,
       };
-      const effectsBackend = metaBackend(name);
-      const effectsKey = `meta/land-effects/${decoded.id}`;
+      const effectsBackend = rawMetaBackend(name);
+      const effectsKey = `meta/land-effects/${decoded.id}${reservation === undefined ? '' : '-' + reservation.id}`;
       return withRepoRevision(name, async () => {
         try {
-          await effectsBackend.put(effectsKey, encodeRecord(effects));
+          if (reservation === undefined)
+            await effectsBackend.put(effectsKey, encodeRecord(effects));
         } catch (error) {
           await releaseAttestationReservations(prepared.reservations);
           throw error;
@@ -4097,29 +4270,28 @@ export function createServer(config: ServerConfig): Server {
             headRecord: decoded,
           });
         } catch (error) {
-          if (hasDelegateOps) {
-            // The signed head may have committed before the write failed.
-            // Reopen against durable history on the next request; the budget
-            // was already atomically charged under `decoded.id`.
-            repoCache.delete(name);
-            platform.forget(name);
-          } else {
-            await effectsBackend.delete(effectsKey).catch(() => {});
-            await releaseAttestationReservations(prepared.reservations);
-          }
+          // A lost reply can mean the head is already durable. Leave the
+          // journal intact if the authoritative outcome cannot be read.
+          await recoverLandEffects(name, repo, effectsKey).catch(() => {});
+          repoCache.delete(name);
+          platform.forget(name);
+          if (error instanceof HeadVerificationError)
+            return headError(409, error.verification);
           throw error;
         }
-        if (storageFailure !== undefined) {
-          await effectsBackend.delete(effectsKey).catch(() => {});
-          await releaseAttestationReservations(prepared.reservations);
-          return json(503, {
-            error: storageFailure.reason,
-            code: storageFailure.code,
-          });
-        }
         if (!result.landed) {
-          await effectsBackend.delete(effectsKey).catch(() => {});
+          try {
+            await recoverLandEffects(name, repo, effectsKey);
+          } catch (error) {
+            return ledgerErrorResponse(error);
+          }
           await releaseAttestationReservations(prepared.reservations);
+          if (storageFailure !== undefined) {
+            return json(503, {
+              error: storageFailure.reason,
+              code: storageFailure.code,
+            });
+          }
         } else {
           await recoverLandEffects(name, repo).catch(() => {});
           attestationSummary.issued = prepared.contributions.length;
@@ -4332,22 +4504,52 @@ export function createServer(config: ServerConfig): Server {
     }
     if (url.searchParams.get('verify') === '1')
       return storedRecords(name, url, 'grant/');
-    let active: Delegation[];
     try {
-      const ledger = await ledgerFor(name);
-      active = await ledger.activeGrants();
+      return await paged({
+        url,
+        binding: `grants:${name}`,
+        repo: name,
+        revisionNow: repoRevisionNow(name),
+        createSource: async () => {
+          // A cursor owns this scan. Opening a full ledger here would replay
+          // unrelated delegates' histories even for a one-record cold page.
+          const backend = rawMetaBackend(name);
+          const budget = createBudgetBackend(backend);
+          return backendPageSource(
+            await backend.openScan('grant/'),
+            async (key) => {
+              const agent = key.slice('grant/'.length);
+              if (
+                agent.includes('/') ||
+                (await backend.get(`revoked/${agent}`)) !== undefined
+              )
+                return undefined;
+              const bytes = await backend.get(key);
+              if (bytes === undefined) return undefined;
+              let grant: Delegation;
+              try {
+                grant = decodeRecord(bytes) as Delegation;
+                if (grant.agent !== agent || !verifyDelegation(grant))
+                  return undefined;
+              } catch {
+                return undefined;
+              }
+              const { snapshot } = await budget.readBudget({
+                delegationKey: agent,
+                delegationId: null,
+                limits: delegationBudgetLimits(grant),
+                now: Date.parse(now()),
+                eventsLimit: 0,
+              });
+              return snapshot.revoked ? undefined : encodeDelegation(grant);
+            }
+          );
+        },
+        render: (grants, nextCursor) => ({ grants, nextCursor }),
+      });
     } catch (error) {
       return ledgerErrorResponse(error);
     }
-    return paged({
-      url,
-      binding: `grants:${name}`,
-      repo: name,
-      revisionNow: repoRevisionNow(name),
-      createSource: () =>
-        Promise.resolve(arrayPageSource(active.map(encodeDelegation))),
-      render: (grants, nextCursor) => ({ grants, nextCursor }),
-    });
   }
 
   /**

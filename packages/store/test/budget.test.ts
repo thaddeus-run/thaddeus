@@ -501,7 +501,7 @@ describe('ConditionalBudgetStore (THA-116)', () => {
             spend: 1,
             spendUnit: BUDGET_SPEND_UNIT,
             limits: cap,
-            now: now + i,
+            now: now + i * 40_000,
           })
         ).status
       ).toBe('consumed');
@@ -515,9 +515,42 @@ describe('ConditionalBudgetStore (THA-116)', () => {
         spend: 1,
         spendUnit: BUDGET_SPEND_UNIT,
         limits: cap,
-        now: now + 500,
+        now: now + MAX_BUDGET_RECENT_OPS * 40_000,
       })
     ).toMatchObject({ status: 'duplicate' });
+
+    // The widened window reaches behind both the retained window and
+    // the inline log. Refund and retry the oldest operation after reopening.
+    const widened = {
+      delegationKey: 'agent-many',
+      delegationId: 'del-m',
+      operationId: 'm-0',
+      limits: {
+        ...cap,
+        rollingWindowMs: 7_200_000,
+        maxChangesPerHour: MAX_BUDGET_RECENT_OPS + 1,
+      },
+      now: now + MAX_BUDGET_RECENT_OPS * 40_000,
+    };
+    const reopened = new ConditionalBudgetStore(archiveBackend);
+    const retry = {
+      ...widened,
+      changes: 1,
+      spend: 1,
+      spendUnit: BUDGET_SPEND_UNIT,
+    };
+    expect(
+      await reopened.consumeBudget({ ...retry, operationId: 'over' })
+    ).toMatchObject({ status: 'rejected', code: 'rate_window_exceeded' });
+    expect(
+      (await reopened.releaseBudget({ ...widened, consumeSeq: 1 })).status
+    ).toBe('released');
+    expect((await reopened.consumeBudget(retry)).status).toBe('consumed');
+    await archiver.releaseBudget({ ...widened, consumeSeq: 1 });
+    expect((await archiver.consumeBudget(retry)).status).toBe('duplicate');
+    expect(
+      (await archiver.readBudget(widened)).snapshot.used.windowChanges
+    ).toBe(MAX_BUDGET_RECENT_OPS + 1);
 
     // S6 + S10: rewinding a seq=0 legacy seed trips stale_counter; NaN eventsLimit throws.
     const legacyBackend = new FakeConditionalBackend();

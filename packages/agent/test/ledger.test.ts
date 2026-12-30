@@ -193,6 +193,136 @@ describe('DelegationLedger (THA-116)', () => {
     });
   });
 
+  test('THA-116: widening a replacement grant restores earlier usage after restart', async () => {
+    const owner = Identity.create();
+    const agent = Identity.create().did;
+    const backend = new MemoryBackend();
+    const ledger = await DelegationLedger.open(backend);
+    const grant = (rollingWindowMs: number) =>
+      ledger.grant(
+        signDelegation(
+          {
+            agent,
+            paths: ['**'],
+            maxChanges: 10,
+            maxSpend: 10,
+            maxChangesPerHour: 2,
+            rollingWindowMs,
+          },
+          owner
+        )
+      );
+    const ops = [{ author: agent, path: 'a' }];
+    const start = 1_700_000_000_000;
+    expect((await grant(1000)).ok).toBe(true);
+    for (const now of [start, start + 3_601_000]) {
+      expect(
+        (await ledger.consumeForLand({ headId: String(now), ops, now })).allow
+      ).toBe(true);
+    }
+    expect((await grant(7_200_000)).ok).toBe(true);
+    const peer = await DelegationLedger.open(backend);
+    const now = start + 3_602_000;
+    expect((await peer.inspectBudget(agent, { now }))?.used.windowChanges).toBe(
+      2
+    );
+    expect(
+      await peer.consumeForLand({ headId: 'third', ops, now })
+    ).toMatchObject({ allow: false, code: 'rate_window_exceeded' });
+  });
+
+  test('THA-116: a refused batch restores earlier delegates and an exact retry charges once', async () => {
+    const backend = new MemoryBackend();
+    const ledger = await DelegationLedger.open(backend);
+    const owner = Identity.create();
+    const agents = [Identity.create().did, Identity.create().did].sort();
+    const grant = (agent: string, maxSpend: number) =>
+      ledger.grant(
+        signDelegation(
+          {
+            agent,
+            paths: ['**'],
+            maxChanges: 1,
+            maxSpend,
+            maxChangesPerHour: 1,
+          },
+          owner
+        )
+      );
+    await grant(agents[0], 1);
+    await grant(agents[1], 0);
+    const batch = {
+      headId: 'both',
+      ops: agents.map((author) => ({ author, path: 'x' })),
+    };
+    expect(await ledger.consumeForLand(batch)).toMatchObject({
+      allow: false,
+      code: 'spend_budget_exceeded',
+    });
+    const peer = await DelegationLedger.open(backend);
+    expect((await peer.inspectBudget(agents[0]))?.used).toEqual({
+      lifetimeChanges: 0,
+      lifetimeSpend: 0,
+      windowChanges: 0,
+    });
+    await grant(agents[1], 1);
+    expect((await peer.consumeForLand(batch)).allow).toBe(true);
+    expect((await ledger.consumeForLand(batch)).allow).toBe(true);
+    expect((await peer.inspectBudget(agents[0]))?.used.lifetimeChanges).toBe(1);
+  });
+
+  test('THA-116: rollback grants cannot resurrect broader scope or replay a legacy outbox twice', async () => {
+    const backend = new MemoryBackend();
+    const owner = Identity.create();
+    const agent = Identity.create().did;
+    const ledger = await DelegationLedger.open(backend);
+    const grant = (path: string) =>
+      signDelegation(
+        { agent, paths: [path], maxChanges: 5, maxSpend: 5 },
+        owner
+      );
+    await ledger.grant(grant('**'));
+    const meter = { agent, headId: 'legacy', changes: 1 };
+    await ledger.recoverLegacyMeter(meter);
+    const narrowed = grant('src/**');
+    await backend.put(`grant/${agent}`, encodeRecord(narrowed));
+    const peer = await DelegationLedger.open(backend);
+    expect(
+      (
+        await peer.preflightLand({
+          ops: [{ author: agent, path: 'private/x' }],
+        })
+      ).allow
+    ).toBe(false);
+    expect((await peer.grant(narrowed)).ok).toBe(true);
+    await peer.recoverLegacyMeter(meter);
+    expect((await peer.inspectBudget(agent))?.used.lifetimeChanges).toBe(1);
+  });
+
+  test('THA-116: damaged legacy usage blocks authorization but permits emergency revocation', async () => {
+    const backend = new MemoryBackend();
+    const owner = Identity.create();
+    const agent = Identity.create().did;
+    const grant = signDelegation(
+      { agent, paths: ['**'], maxChanges: 2, maxSpend: 2 },
+      owner
+    );
+    await backend.put(`grant/${agent}`, encodeRecord(grant));
+    await backend.put(`meter/${agent}`, new Uint8Array([0]));
+    const ledger = await DelegationLedger.open(backend);
+    expect(await ledger.checkDelegate(agent)).toMatchObject({
+      allow: false,
+      code: 'corrupt_state',
+    });
+    expect((await ledger.revoke(agent, owner.did)).ok).toBe(true);
+    await backend.put(`meter/${agent}`, encodeRecord({ changes: 1, spend: 1 }));
+    const peer = await DelegationLedger.open(backend);
+    expect(await peer.inspectBudget(agent)).toMatchObject({
+      revoked: true,
+      used: { lifetimeChanges: 1, lifetimeSpend: 1 },
+    });
+  });
+
   test('backup and restore preserves durable budget, rolling window, checkpoint, and redacts private paths', async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'thad-budget-backup-'));
     try {

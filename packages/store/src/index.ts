@@ -53,6 +53,8 @@ export type {
   LegacyOperationReceipt,
   ReadBudgetInput,
   RecordBudgetAuditInput,
+  ReleaseBudgetInput,
+  ReleaseBudgetResult,
   RevokeBudgetInput,
   RevokeBudgetResult,
   SeedLegacyBudgetInput,

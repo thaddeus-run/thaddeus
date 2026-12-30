@@ -195,13 +195,14 @@ re-exported by `@thaddeus.run/client`), with `defaultErrorCode(status)`.
 A blocked land is an answer, not an error: `POST /repos/:name/land` returns 200
 with `landed: false`, a human `reason`, and a `code`. The CLI turns it into a
 failure envelope with that code (exit 1), with `reason` and `conflicts` in
-`details`.
+`details`. Delegation refusals also include `details.budgetCode` and
+`details.checkpoint` when the server supplies them.
 
 | Code                | Meaning                                                                                                                              |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `conflict`          | The default conflict policy: two incoming changes touch the same path.                                                               |
 | `vetoed`            | A standing veto from an authorized reviewer covers an incoming operation.                                                            |
-| `delegation_denied` | A delegate's operation is outside its grant's paths, budget or hourly window.                                                        |
+| `delegation_denied` | A delegate's operation is outside its grant's paths, validity period, budget or rolling window.                                      |
 | `policy_denied`     | The repository's land policy (provenance, checks, protected paths, standing queries), a reputation floor, or a custom server policy. |
 | `nothing_to_land`   | Nothing incoming: the heads are already landed, or the source is empty or unknown.                                                   |
 
