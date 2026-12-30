@@ -300,6 +300,46 @@ describe('DelegationLedger (THA-116)', () => {
     ).toMatchObject({ allow: false, code: 'rate_window_exceeded' });
   });
 
+  test('inspection uses the grant that governed a concurrent charge', async () => {
+    const backend = new MemoryBackend();
+    const peer = await DelegationLedger.open(backend);
+    const owner = Identity.create();
+    const agent = Identity.create().did;
+    const grant = (maxSpend: number) =>
+      peer.grant(
+        signDelegation(
+          { agent, paths: ['**'], maxChanges: 10, maxSpend },
+          owner
+        )
+      );
+    expect((await grant(10)).ok).toBe(true);
+    let replaced = false;
+    const reader = await DelegationLedger.open({
+      ...scoped(backend, ''),
+      async get(key) {
+        if (!replaced && key === `revoked/${agent}`) {
+          replaced = true;
+          expect((await grant(1)).ok).toBe(true);
+          expect(
+            (
+              await peer.consumeForLand({
+                headId: 'last',
+                ops: [{ author: agent, path: 'a' }],
+              })
+            ).allow
+          ).toBe(true);
+        }
+        return backend.get(key);
+      },
+    });
+    expect(await reader.inspectBudget(agent)).toMatchObject({
+      limits: { maxSpend: 1 },
+      used: { lifetimeSpend: 1 },
+      remaining: { lifetimeSpend: 0 },
+      eligible: false,
+    });
+  });
+
   test('THA-116: a tighter grant fences a pending charge on a peer', async () => {
     class Racing extends MemoryBackend {
       replace?: () => Promise<void>;

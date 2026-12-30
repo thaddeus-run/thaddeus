@@ -4607,15 +4607,26 @@ export function createServer(config: ServerConfig): Server {
           return json(404, { error: `no repo ${name}` });
         }
         return withRepoRevision(name, async () => {
+          let ledger: DelegationLedger | undefined;
+          try {
+            if (
+              !(await DelegationLedger.usesLegacyMembership(
+                rawMetaBackend(name),
+                agent
+              ))
+            )
+              ledger = await ledgerFor(name);
+          } catch (error) {
+            return ledgerErrorResponse(error);
+          }
           const recalled =
             recallBundle === undefined
               ? undefined
               : await ingestBundle(name, repo, recallBundle, signer, true);
-          let ledger: DelegationLedger;
-          try {
-            ledger = await ledgerFor(name);
-          } catch (error) {
-            return ledgerErrorResponse(error);
+          if (ledger === undefined) {
+            // Commit the legacy tombstone and recalled objects in one batch.
+            await metaBackend(name).put(`revoked/${agent}`, encodeRecord(true));
+            return json(200, { agent, revoked: true, recalled });
           }
           const revoked = await ledger.revoke(agent, signer, {
             now: Date.parse(now()),

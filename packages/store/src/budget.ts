@@ -1050,6 +1050,14 @@ export interface ConditionalBudgetStoreOptions {
  * `putIfAbsent` receipts, sequential event logs, and audit entries.
  */
 export class ConditionalBudgetStore implements DelegationBudgetBackend {
+  /** A basic reader must not treat a migrated delegate as a legacy grant. */
+  static async hasState(
+    backend: Backend,
+    delegationKey: string
+  ): Promise<boolean> {
+    return (await backend.get(stateKey(delegationKey))) !== undefined;
+  }
+
   readonly budgetCoordination: ConditionalWriteDomain;
   readonly #backend: Backend & ConditionalBackend;
   readonly #defaultClockSkewMs: number;

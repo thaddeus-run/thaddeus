@@ -3,6 +3,7 @@ import { Identity, ready } from '@thaddeus.run/identity';
 import { copyBackend, MemoryBackend } from '@thaddeus.run/persist';
 import {
   BackendError,
+  encodeRecord,
   type ExpectedValue,
   MemoryStore,
   type PutIfResult,
@@ -127,6 +128,19 @@ describe('multi-writer enforcement and repo policy', () => {
       grants: [],
       nextCursor: null,
     });
+    const agent = Identity.create();
+    const legacy = signDelegation(
+      { agent: agent.did, paths: ['**'], maxChanges: 3, maxSpend: 3 },
+      owner
+    );
+    await memory.put(`repo/r/grant/${agent.did}`, encodeRecord(legacy));
+    expect(await json(get(srv, '/repos/r/grants'))).toMatchObject({
+      grants: [encodeDelegation(legacy)],
+    });
+    const delegated = await commitLocal(agent, 'delegated');
+    expect(
+      (await post(srv, '/repos/r/push', delegated.bundle, agent)).status
+    ).toBe(503);
     const change = await commitLocal(owner, 'owned');
     expect((await pushAndLand(srv, 'r', change, owner)).landed).toBe(true);
     const peer = createServer({ backend });
@@ -134,11 +148,17 @@ describe('multi-writer enforcement and repo policy', () => {
     expect(
       decodeBundle((await pulled.json()) as Bundle).ops.map((op) => op.id)
     ).toEqual(change.heads);
-    const grant = await grantAgent(peer, 'r', Identity.create(), owner);
+    const grant = await grantAgent(peer, 'r', agent, owner);
     expect(grant.status).toBe(503);
     expect(await grant.json()).toMatchObject({
       code: 'budget_storage_unavailable',
     });
+    expect(
+      (await post(peer, '/repos/r/revoke', { agent: agent.did }, owner)).status
+    ).toBe(200);
+    expect(
+      await json(get(createServer({ backend }), '/repos/r/grants'))
+    ).toMatchObject({ grants: [] });
   });
 
   test('delegate scope, cold-cache revoke race, and post-revoke denial', async () => {

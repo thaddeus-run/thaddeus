@@ -11,6 +11,7 @@ import {
   BudgetStateError,
   type BudgetUsageSummary,
   type ConditionalBackend,
+  ConditionalBudgetStore,
   type ConsumeBudgetInput,
   createBudgetBackend,
   decodeRecord,
@@ -19,6 +20,7 @@ import {
   type DelegationBudgetBackend,
   encodeRecord,
   hasConditionalWrites,
+  hasDelegationBudget,
   type LegacyOperationReceipt,
 } from '@thaddeus.run/store';
 
@@ -165,7 +167,7 @@ function parseLogEntry(
  * recovery from the log, so an unmarked rollback cannot restore broader scope. */
 async function readSelectedGrant(
   backend: Backend,
-  budget: DelegationBudgetBackend,
+  budget: DelegationBudgetBackend | undefined,
   agent: string,
   mode: 'legacy' | 'lookup' | 'list'
 ): Promise<{ grant: Delegation; pendingSeq?: number } | undefined> {
@@ -181,7 +183,10 @@ async function readSelectedGrant(
       return undefined;
     const stored =
       grant === undefined ? undefined : { grant: freezeDelegation(grant) };
-    if (mode === 'legacy' && pending.length === 0) return stored;
+    if ((mode === 'legacy' || budget === undefined) && pending.length === 0)
+      return stored;
+    if (budget === undefined)
+      throw new Error('pending grants require budget authority');
     const { grantSeq, activeDelegationId, revoked } =
       await budget.readBudgetAuthority(agent);
     if (mode === 'list' && revoked) return undefined;
@@ -398,6 +403,21 @@ export class DelegationLedger {
     return ledger;
   }
 
+  /** Pre-upgrade stores use signed grants and terminal revocation markers for
+   * key sharing. Losing a backend capability must never bypass newer authority.
+   */
+  static async usesLegacyMembership(
+    backend: Backend,
+    agent: string
+  ): Promise<boolean> {
+    return (
+      !hasConditionalWrites(backend) &&
+      !hasDelegationBudget(backend) &&
+      (await backend.get(logKey(0))) === undefined &&
+      !(await ConditionalBudgetStore.hasState(backend, agent))
+    );
+  }
+
   /** Resolve one scanned grant at a time without loading the other delegates
    * or replaying the shared log. A listing never writes a pending projection.
    */
@@ -409,7 +429,11 @@ export class DelegationLedger {
     return async (agent) => {
       if ((await backend.get(`revoked/${agent}`)) !== undefined)
         return undefined;
-      budget ??= createBudgetBackend(backend);
+      if (
+        budget === undefined &&
+        !(await DelegationLedger.usesLegacyMembership(backend, agent))
+      )
+        budget = createBudgetBackend(backend);
       return (await readSelectedGrant(backend, budget, agent, 'list'))?.grant;
     };
   }
@@ -1142,6 +1166,15 @@ export class DelegationLedger {
     options?: { readonly now?: number; readonly eventsLimit?: number }
   ): Promise<DelegationBudgetReport | undefined> {
     const now = options?.now ?? this.#now();
+    return this.#inspectBudget(agent, now, options?.eventsLimit, true);
+  }
+
+  async #inspectBudget(
+    agent: string,
+    now: number,
+    eventsLimit: number | undefined,
+    retry: boolean
+  ): Promise<DelegationBudgetReport | undefined> {
     await this.sync();
     const d = await this.#resolveDelegation(agent);
     const hasLegacyRevoked =
@@ -1175,9 +1208,15 @@ export class DelegationLedger {
       limits,
       now,
       maxClockSkewMs: this.#maxClockSkewMs,
-      eventsLimit: options?.eventsLimit,
+      eventsLimit,
     });
     const { snapshot } = report;
+    // A replacement may have activated since the limits were read. Recompute
+    // the whole window once, then refuse to report a moving target.
+    if (id !== null && snapshot.activeDelegationId !== id) {
+      if (retry) return this.#inspectBudget(agent, now, eventsLimit, false);
+      throw new Error('grant changed repeatedly during budget inspection');
+    }
     if (snapshot.revoked) this.#revoked.add(agent);
     return {
       agent,

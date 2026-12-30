@@ -46,6 +46,14 @@ methods. Cross-node accounting requires `conditionalWrites: 'shared'`. Memory
 and file stores coordinate writers only within one process. Other server writes
 still require one server per store.
 
+On a basic backend with neither conditional writes nor native budgets, owners
+can still publish to existing members. The CLI shares keys with recipients of
+verified, unrevoked legacy grants. An owner can revoke a recipient and rotate
+the affected content keys. New grants and delegated writes remain unavailable.
+If the repository already has a delegation log or the delegate has a budget
+record, listing and revocation require access to that authority. A backend
+downgrade cannot silently restore an older grant.
+
 - `budget/v1/<keyHash>/state`: single record updated exclusively with `putIf`.
   Holds `seq`, BLAKE3-chained `checkpointHash`, `highWaterTimeMs`, `revoked`,
   `lifetimeChanges`, `lifetimeSpend`, `windowEntries`, and unarchived
@@ -154,7 +162,9 @@ repository owner or the named delegate (`401` unsigned, `403` other caller,
 report explains `limits`, `expiry`, `used`, `remaining`, `eligible`,
 `rejectionCode`, `rejectionReason`, `lastRejection`, `checkpoint` (`seq`,
 `hash`, `highWaterTimeMs`, `storageVersion`), consumed `events`, and `audit`
-decisions without exposing private content or file paths.
+decisions without exposing private content or file paths. If a grant changes
+between reading its limits and its usage, inspection reads both again once. A
+second mismatch returns HTTP 503.
 
 ## Migration and backup recovery
 
