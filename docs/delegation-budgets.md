@@ -66,9 +66,13 @@ per store.
   commit messages).
 - `delegation/log/<12-digit seq>`: shared sequential log (`putIfAbsent`) for
   grant and revocation visibility across replicas, alongside legacy `grant/` and
-  `revoked/` records for verification and rollback compatibility. If the grant
-  record disagrees with the log after a rollback, the owner must republish the
-  grant before the agent can write.
+  `revoked/` records for verification and rollback compatibility. A grant starts
+  as an intent. The budget record selects its active log sequence. If activation
+  fails, the previous grant remains active. If the server stops after
+  activation, it can finish writing the legacy grant over the exact version the
+  owner replaced. A receipt at `delegation/published/<seq>` prevents replay over
+  later edits, even when the file backend reuses a content version. After a
+  conflicting rollback edit the owner must republish.
 
 ## Land recovery
 
@@ -76,7 +80,9 @@ The final policy gate records a unique attempt in `meta/land-effects/` before
 reserving budget for each author. Direct callers of `consumeForLand` must also
 supply a durable reservation for batches with multiple delegates. Each charge
 reads the clock after the storage reads on every attempt. The server rechecks
-all authors' expiry before publishing the signed head. Reservations count
+all authors' expiry after the journal writes and before sending the signed head.
+An interrupted timed batch in the `funded` phase is refundable. Only
+`publishing` permits recovery to finish a signed head. Reservations count
 against the limits. A refusal cancels the attempt. Each refund appends a
 `release` event tied to the original charge sequence, and restores both lifetime
 and rolling allowance. A retry of the same head has its own attempt ID, so

@@ -272,6 +272,12 @@ export interface RecordBudgetAuditInput {
   readonly entry: Omit<BudgetAuditEntry, 'id'>;
 }
 
+interface BudgetAuthority {
+  readonly activeDelegationId: string | null;
+  readonly grantSeq: number | null;
+  readonly revoked: boolean;
+}
+
 /**
  * Portable, backend-neutral contract for atomic, idempotent delegation budget
  * consumption, terminal revocation, and privacy-preserving audit reads.
@@ -283,9 +289,7 @@ export interface DelegationBudgetBackend {
     delegationId: string,
     grantSeq: number
   ): Promise<BudgetCheckpoint | 'conflict' | 'revoked'>;
-  readBudgetAuthority(
-    delegationKey: string
-  ): Promise<Pick<BudgetSnapshot, 'activeDelegationId' | 'revoked'>>;
+  readBudgetAuthority(delegationKey: string): Promise<BudgetAuthority>;
   consumeBudget(input: ConsumeBudgetInput): Promise<ConsumeBudgetResult>;
   releaseBudget(input: ReleaseBudgetInput): Promise<ReleaseBudgetResult>;
   revokeBudget(input: RevokeBudgetInput): Promise<RevokeBudgetResult>;
@@ -1088,12 +1092,11 @@ export class ConditionalBudgetStore implements DelegationBudgetBackend {
   }
 
   /** Listings only need verified authority. A wider grant may need many log reads for usage. */
-  async readBudgetAuthority(
-    delegationKey: string
-  ): Promise<Pick<BudgetSnapshot, 'activeDelegationId' | 'revoked'>> {
+  async readBudgetAuthority(delegationKey: string): Promise<BudgetAuthority> {
     const { state } = await this.#readState(delegationKey);
     return {
       activeDelegationId: state.activeDelegationId,
+      grantSeq: state.grantSeq,
       revoked: state.revoked,
     };
   }

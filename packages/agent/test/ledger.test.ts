@@ -279,32 +279,102 @@ describe('DelegationLedger (THA-116)', () => {
     ).toMatchObject({ allow: false, code: 'conflict' });
   });
 
+  test.each(['activation', 'projection'])(
+    'THA-116: failed grant %s leaves a usable committed grant',
+    async (stage) => {
+      class Interrupted extends MemoryBackend {
+        fail = false;
+        override async putIf(
+          key: string,
+          bytes: Uint8Array,
+          expected: ExpectedValue
+        ) {
+          if (
+            this.fail &&
+            (stage === 'activation'
+              ? key.endsWith('/state')
+              : key.startsWith('grant/'))
+          ) {
+            this.fail = false;
+            throw new Error('interrupted replacement');
+          }
+          return super.putIf(key, bytes, expected);
+        }
+      }
+      const backend = new Interrupted();
+      const owner = Identity.create();
+      const agent = Identity.create().did;
+      const ledger = await DelegationLedger.open(backend);
+      const grant = (maxSpend: number) =>
+        ledger.grant(
+          signDelegation(
+            {
+              agent,
+              paths: ['src/**'],
+              maxChanges: 5,
+              maxSpend,
+            },
+            owner
+          )
+        );
+      expect((await grant(3)).ok).toBe(true);
+      backend.fail = true;
+      expect(await grant(1)).toMatchObject({
+        ok: false,
+        code: 'storage_unavailable',
+      });
+      const fresh = await DelegationLedger.open(backend);
+      for (const replica of [fresh, ledger]) {
+        expect(await replica.checkDelegate(agent)).toMatchObject({
+          allow: true,
+          delegation: { maxSpend: stage === 'activation' ? 3 : 1 },
+        });
+        expect(
+          (
+            await replica.consumeForLand({
+              headId: 'after',
+              ops: [{ author: agent, path: 'src/a' }],
+            })
+          ).allow
+        ).toBe(true);
+      }
+      expect((await fresh.inspectBudget(agent))?.used.lifetimeSpend).toBe(1);
+    }
+  );
+
   test('THA-116: rollback grants cannot resurrect broader scope or replay a legacy outbox twice', async () => {
-    const backend = new MemoryBackend();
-    const owner = Identity.create();
-    const agent = Identity.create().did;
-    const ledger = await DelegationLedger.open(backend);
-    const grant = (path: string) =>
-      signDelegation(
-        { agent, paths: [path], maxChanges: 5, maxSpend: 5 },
-        owner
-      );
-    await ledger.grant(grant('**'));
-    const meter = { agent, headId: 'legacy', changes: 1 };
-    await ledger.recoverLegacyMeter(meter);
-    const narrowed = grant('src/**');
-    await backend.put(`grant/${agent}`, encodeRecord(narrowed));
-    const peer = await DelegationLedger.open(backend);
-    expect(
-      (
-        await peer.preflightLand({
-          ops: [{ author: agent, path: 'private/x' }],
-        })
-      ).allow
-    ).toBe(false);
-    expect((await peer.grant(narrowed)).ok).toBe(true);
-    await peer.recoverLegacyMeter(meter);
-    expect((await peer.inspectBudget(agent))?.used.lifetimeChanges).toBe(1);
+    const dir = mkdtempSync(join(tmpdir(), 'thad-grant-'));
+    try {
+      const backend = new FileBackend(dir);
+      const owner = Identity.create();
+      const agent = Identity.create().did;
+      const ledger = await DelegationLedger.open(backend);
+      const grant = (path: string) =>
+        signDelegation(
+          { agent, paths: [path], maxChanges: 5, maxSpend: 5 },
+          owner
+        );
+      const narrowed = grant('src/**');
+      await ledger.grant(narrowed);
+      await ledger.grant(grant('**'));
+      const meter = { agent, headId: 'legacy', changes: 1 };
+      await ledger.recoverLegacyMeter(meter);
+      // FileBackend reuses the first grant's content version on rollback.
+      await backend.put(`grant/${agent}`, encodeRecord(narrowed));
+      const peer = await DelegationLedger.open(backend);
+      expect(
+        (
+          await peer.preflightLand({
+            ops: [{ author: agent, path: 'private/x' }],
+          })
+        ).allow
+      ).toBe(false);
+      expect((await peer.grant(narrowed)).ok).toBe(true);
+      await peer.recoverLegacyMeter(meter);
+      expect((await peer.inspectBudget(agent))?.used.lifetimeChanges).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('THA-116: damaged legacy usage blocks authorization but permits emergency revocation', async () => {

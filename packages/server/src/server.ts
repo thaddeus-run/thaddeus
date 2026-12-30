@@ -352,7 +352,12 @@ class LandEffectsError extends Error {
 
 interface LandReservation {
   readonly id: string;
-  readonly phase: 'preparing' | 'publishing' | 'recovering' | 'cancelled';
+  readonly phase:
+    | 'preparing'
+    | 'funded'
+    | 'publishing'
+    | 'recovering'
+    | 'cancelled';
   readonly startedAt: number;
   readonly agents: readonly string[];
   readonly successor: HeadRecord;
@@ -1048,17 +1053,17 @@ export function createServer(config: ServerConfig): Server {
         effects.head
     )
       return 'committed';
-    // Give active requests time to finish. Time alone never releases a charge.
-    if (
+    // The grace period postpones takeover, never visibility of a durable winner.
+    const active =
       failure === undefined &&
-      (phase === 'preparing' || phase === 'publishing') &&
-      Date.parse(now()) - reservation.startedAt < 60_000
-    )
+      Date.parse(now()) - reservation.startedAt < 60_000;
+    if (active && (phase === 'preparing' || phase === 'funded'))
       return 'pending';
     if (phase === 'publishing' || phase === 'recovering') {
       const durable = await HeadStore.load(name, backend);
       const winner = durable.history(effects.view)[successor.version];
-      if (winner?.id === effects.head) return 'committed';
+      if (winner === undefined && active && phase === 'publishing')
+        return 'pending';
       // A timed-out create can still arrive after an empty read. Only a
       // definite no-write failure lets the original publisher cancel here.
       if (
@@ -1070,16 +1075,21 @@ export function createServer(config: ServerConfig): Server {
         // All gates passed before the writer set publishing. Finish that exact
         // signed successor or let the next pass observe a competing winner.
         await durable.advance(successor);
-        // Rehydrate the current request too. A cold open caches this repo
-        // after recovery, and a hot land reads its frontier immediately.
-        await repo.headRecords.import(
-          durable.history(effects.view),
-          successor.owner
-        );
-        repo.log.view(effects.view, successor.heads);
-        return 'committed';
       }
-    } else if (phase !== 'preparing' && phase !== 'cancelled') {
+      // A peer may have committed between opening the repo and reading the
+      // outbox. Refresh from the verified tip, even if it is past this land.
+      const chain = durable.history(effects.view);
+      const tip = chain.at(-1);
+      if (tip !== undefined && tip.version >= successor.version) {
+        await repo.headRecords.import(chain, successor.owner);
+        repo.log.view(effects.view, tip.heads);
+        if (chain[successor.version]?.id === effects.head) return 'committed';
+      }
+    } else if (
+      phase !== 'preparing' &&
+      phase !== 'funded' &&
+      phase !== 'cancelled'
+    ) {
       throw new BudgetStateError(
         'corrupt_state',
         'invalid land reservation phase'
@@ -4179,35 +4189,55 @@ export function createServer(config: ServerConfig): Server {
             }
             return { allow: false, reason: consumed.reason };
           }
-          // A slow reservation for any author may outlive an earlier grant.
-          const publishingAt = Date.parse(now());
-          const expired = consumed.snapshots.find(
-            ({ limits }) =>
-              limits.notAfterMs !== null && publishingAt >= limits.notAfterMs
-          );
-          if (expired !== undefined) {
+          // A timed batch stays refundable until the funded journal write
+          // returns and every grant still permits dispatch. Only publishing
+          // authorizes a peer to complete a possibly in-flight head write.
+          const checkExpiry = () => {
+            const at = Date.parse(now());
+            const expired = consumed.snapshots.find(
+              ({ limits }) =>
+                limits.notAfterMs !== null && at >= limits.notAfterMs
+            );
+            if (expired === undefined) return undefined;
             budgetRefusal = { code: 'expired', checkpoint: expired.checkpoint };
             return {
-              allow: false,
+              allow: false as const,
               reason: `delegation for agent ${expired.delegationKey} expired at ${expired.expiry.notAfter}`,
             };
-          }
-          const published = await writeLandEffects(
-            effectsBackend.putIf(
-              effectsKey,
-              encodeRecord({
-                ...effects,
-                reservation: { ...reservation, phase: 'publishing' },
-              }),
-              { version: held.version }
-            )
+          };
+          const timed = consumed.snapshots.some(
+            ({ limits }) => limits.notAfterMs !== null
           );
-          if (published.status !== 'written') {
-            storageFailure = {
-              code: 'budget_storage_unavailable',
-              reason: 'land reservation was cancelled',
-            };
-            return { allow: false, reason: storageFailure.reason };
+          let version = held.version;
+          const transition = async (phase: LandReservation['phase']) => {
+            const written = await writeLandEffects(
+              effectsBackend.putIf(
+                effectsKey,
+                encodeRecord({
+                  ...effects,
+                  reservation: { ...reservation, phase },
+                }),
+                { version }
+              )
+            );
+            if (written.status !== 'written')
+              throw new LandEffectsError('publication was taken over');
+            version = written.version;
+          };
+          if (timed) {
+            const expired = checkExpiry();
+            if (expired !== undefined) return expired;
+            await transition('funded');
+            const delayed = checkExpiry();
+            if (delayed !== undefined) return delayed;
+          }
+          await transition('publishing');
+          // No head write has been issued by this caller. If the journal
+          // reply was slow, cancel by CAS before returning the refusal.
+          const expired = checkExpiry();
+          if (expired !== undefined) {
+            await transition('cancelled');
+            return expired;
           }
           return { allow: true };
         })

@@ -306,6 +306,14 @@ describe('multi-writer enforcement and repo policy', () => {
   });
 
   test('THA-116: an interrupted head write restores allowance before a different successor', async () => {
+    class CatchingUp extends MemoryBackend {
+      finishHead?: () => Promise<boolean>;
+      override async list(prefix: string) {
+        if (prefix.endsWith('/land-effects/')) await this.finishHead?.();
+        return super.list(prefix);
+      }
+    }
+    const catchingUp = new CatchingUp();
     const beforeHead = new MemoryBackend();
     const beforePublication = new MemoryBackend();
     class Interrupted extends MemoryBackend {
@@ -328,6 +336,8 @@ describe('multi-writer enforcement and repo policy', () => {
         if (this.fail && key.includes('/head/')) {
           this.fail = false;
           await copyBackend(this, beforeHead);
+          await copyBackend(this, catchingUp);
+          catchingUp.finishHead = () => catchingUp.putIfAbsent(key, bytes);
           throw new BackendError('unavailable', 'head write failed');
         }
         return super.putIfAbsent(key, bytes);
@@ -349,8 +359,12 @@ describe('multi-writer enforcement and repo policy', () => {
     for (const [snapshot, version] of [
       [beforePublication, 0],
       [beforeHead, 1],
+      [catchingUp, 1],
     ] as const) {
-      const recovered = createServer({ backend: snapshot, now: () => later });
+      const recovered = createServer({
+        backend: snapshot,
+        now: () => (snapshot === catchingUp ? new Date().toISOString() : later),
+      });
       expect(await json(get(recovered, '/repos/r/views/main'))).toMatchObject({
         head: { version },
       });
@@ -492,12 +506,14 @@ describe('multi-writer enforcement and repo policy', () => {
     }
   });
 
-  test.each(['preflight', 'reservation', 'charged'])(
+  test.each(['preflight', 'reservation', 'charged', 'journal', 'dispatch'])(
     'THA-116: expiry at %s blocks publication',
     async (stage) => {
       let now = Date.parse('2026-12-20T12:00:00Z');
       const clock = () => new Date(now).toISOString();
+      const interrupted = new MemoryBackend();
       class Delayed extends MemoryBackend {
+        journalWrites = 0;
         delay = false;
         reads = 0;
         override async putIf(
@@ -505,7 +521,19 @@ describe('multi-writer enforcement and repo policy', () => {
           bytes: Uint8Array,
           expected: ExpectedValue
         ) {
+          const stalled =
+            this.delay &&
+            key.includes('/land-effects/') &&
+            'version' in expected &&
+            ++this.journalWrites ===
+              (stage === 'journal' ? 1 : stage === 'dispatch' ? 2 : 0);
+          if (stalled) {
+            this.delay = false;
+            now += 1000;
+          }
           const result = await super.putIf(key, bytes, expected);
+          if (stalled && stage === 'journal')
+            await copyBackend(this, interrupted);
           if (this.delay && stage === 'charged' && key.endsWith('/state')) {
             this.delay = false;
             now += 1000;
@@ -561,8 +589,24 @@ describe('multi-writer enforcement and repo policy', () => {
         await json(srv.fetch(signedReq('GET', path, owner, undefined, clock())))
       ).toMatchObject({
         used: { lifetimeSpend: 0 },
-        checkpoint: { seq: stage === 'charged' ? 2 : 0 },
+        checkpoint: {
+          seq: stage === 'preflight' || stage === 'reservation' ? 0 : 2,
+        },
       });
+      if (stage === 'journal') {
+        now += 61_000;
+        const cold = createServer({ backend: interrupted, now: clock });
+        expect(await json(get(cold, '/repos/r/views/main'))).toMatchObject({
+          head: { version: 0 },
+        });
+        expect(
+          await json(
+            cold.fetch(signedReq('GET', path, owner, undefined, clock()))
+          )
+        ).toMatchObject({
+          used: { lifetimeSpend: 0 },
+        });
+      }
     }
   );
 
