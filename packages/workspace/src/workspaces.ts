@@ -144,6 +144,7 @@ import {
   type ExpectSeq,
   type FileContent,
   type FileEntry,
+  type FileRequest,
   type FilesInput,
   type FilesResult,
   type GetInput,
@@ -182,6 +183,7 @@ import {
   parseRepositorySearch,
   parseRevert,
   parseShare,
+  parseSnapshot,
   parseSync,
   parseTransaction,
   parseUpdateBase,
@@ -209,6 +211,8 @@ import {
   type SearchCursor,
   type ShareInput,
   type Snapshot,
+  type SnapshotInput,
+  type SnapshotLookupResult,
   type SyncEntry,
   type SyncInput,
   type SyncResult,
@@ -802,7 +806,14 @@ export class Workspaces {
   readonly #deliveryAncestry = new Map<string, string[]>();
   // One live and one retained fold per cached workspace and cutover.
   readonly #liveFolds = new WeakMap<State, State>();
-  readonly #checkpointFolds = new WeakMap<State, State>();
+  readonly #checkpointFolds = new WeakMap<
+    State,
+    {
+      readonly fold: State;
+      readonly checkpointId: string;
+      readonly baseRevision: string;
+    }
+  >();
   readonly #locks = new Map<string, Promise<void>>();
   readonly #workers: WorkspaceWorkers | undefined;
   readonly #lifecycleLocks: Map<string, Promise<void>>;
@@ -1629,8 +1640,10 @@ export class Workspaces {
     const seq = point?.journal.seq ?? state.seq;
     const end = point === undefined ? state.head : point.journal.entry;
     if (!integer(seq)) invalid();
-    const cache = point === undefined ? this.#liveFolds : this.#checkpointFolds;
-    const cached = cache.get(state);
+    const cachedEntry =
+      point === undefined ? undefined : this.#checkpointFolds.get(state);
+    const cached =
+      point === undefined ? this.#liveFolds.get(state) : cachedEntry?.fold;
     let fold: State;
     if (cached === undefined || cached.seq > seq) {
       fold = newState(meta);
@@ -1671,30 +1684,27 @@ export class Workspaces {
     }
     if (fold.head !== end) invalid();
     if (point !== undefined) {
-      const { head, revision, version, view } = fold.base;
-      const paths = this.#changedPaths(fold);
-      if (
-        head !== point.base.head ||
-        revision !== point.base.revision ||
-        version !== point.base.version ||
-        view !== point.base.view ||
-        paths.length !== point.changes.length ||
-        point.changes.some((change, i) => {
-          const file = fold.overlay.get(change.path);
-          return (
-            paths[i] !== change.path ||
-            file?.base !== change.before ||
-            file.now !== change.after
-          );
-        }) ||
-        revisionId(contentOf(base, point.changes)) !== point.revision
-      )
-        invalid();
-    }
-    if (fold !== cached) {
+      // Skip full-tree revision re-hashing on warm hits when this exact
+      // checkpoint id and base revision were already verified against this fold.
+      const verifiedHit =
+        fold === cached &&
+        cachedEntry !== undefined &&
+        cachedEntry.checkpointId === point.id &&
+        cachedEntry.baseRevision === base.revision &&
+        base.revision === point.base.revision;
+      if (!verifiedHit) {
+        this.#verifyCheckpointState(fold, base, point);
+        fold.retries.clear();
+        this.#checkpointFolds.set(state, {
+          fold,
+          checkpointId: point.id,
+          baseRevision: base.revision,
+        });
+      }
+    } else if (fold !== cached) {
       // Only writers consult the retry index. Keep no per-write history.
       fold.retries.clear();
-      cache.set(state, fold);
+      this.#liveFolds.set(state, fold);
     }
     return { fold, base };
   }
@@ -1952,30 +1962,166 @@ export class Workspaces {
     return { seq, entry, membersVersion, revision };
   }
 
+  // Verify a replayed workspace state against a checkpoint's journal position,
+  // pinned base, complete change list and full-tree revision before reading bytes.
+  #verifyCheckpointState(
+    state: State,
+    base: BaseTree,
+    checkpoint: CheckpointRecord
+  ): void {
+    const paths = this.#changedPaths(state);
+    const { changes } = checkpoint;
+    if (
+      state.seq !== checkpoint.journal.seq ||
+      state.head !== checkpoint.journal.entry ||
+      state.base.view !== checkpoint.base.view ||
+      state.base.version !== checkpoint.base.version ||
+      state.base.head !== checkpoint.base.head ||
+      state.base.revision !== checkpoint.base.revision ||
+      base.revision !== checkpoint.base.revision ||
+      paths.length !== changes.length ||
+      changes.some(({ path, before, after }, i) => {
+        const file = state.overlay.get(path);
+        return (
+          paths[i] !== path ||
+          (base.ids.get(path) ?? null) !== before ||
+          file?.base !== before ||
+          file.now !== after
+        );
+      }) ||
+      revisionId(contentOf(base, changes)) !== checkpoint.revision
+    ) {
+      throw new WorkspaceError(
+        'invalid_record',
+        'the checkpoint revision does not match the journal'
+      );
+    }
+  }
+
   /**
-   * The files of a workspace in path order, a page at a time: the base's
-   * files with the workspace's own changes over them. Paths the caller may
-   * not read are left out. A page looks at no more than PAGE_INSPECT paths,
-   * so it can be short and still name a next page.
+   * Read-only lookup, file reads, listings and literal text search pinned to an
+   * immutable checkpoint. Verifies the checkpoint record, signed base and journal
+   * replay before returning any metadata or file bytes, and rechecks current
+   * access and membership before opening bytes and before returning a page.
    */
-  async files(
+  async snapshot(
     authorization: Authorization,
     id: string,
-    input: FilesInput = {}
-  ): Promise<FilesResult> {
-    const request = parseFiles(input);
+    input: SnapshotInput
+  ): Promise<SnapshotLookupResult | ReadResult | FilesResult | QueryResult> {
+    const request = parseSnapshot(input);
     const at = await this.#enter(authorization, 'read');
+    const { tenant, repo } = at;
+    const policy = this.#authority.policy(tenant).version;
     const state = await this.#open(at, id);
-    await this.#sync(state, true);
-    // The caller's access is settled before the base is loaded, so a key
-    // that cannot reach the workspace costs the service no revision.
-    this.#access(authorization, state);
-    const base = await this.#base(state);
-    const access = this.#access(authorization, state);
-    const snapshot =
-      request.at === undefined
-        ? undefined
-        : this.#snapshot(state, base, authorization, access, request.at);
+    await this.#syncMembers(state);
+    const members = state.membersVersion;
+    const initialAccess = this.#access(authorization, state);
+    if (request.op === 'read') {
+      for (const file of request.files)
+        this.#within(initialAccess, file.path, 'read');
+    }
+    let checkpoint: CheckpointRecord;
+    if (typeof request.checkpoint === 'number') {
+      const record = await this.#readCheckpoint(state.meta, request.checkpoint);
+      if (record === undefined) {
+        throw new WorkspaceError(
+          'unknown_checkpoint',
+          `this workspace has no checkpoint ${request.checkpoint}`
+        );
+      }
+      checkpoint = record;
+    } else {
+      await this.#syncCheckpointsOnly(state);
+      checkpoint = this.#checkpointOf(state, request.checkpoint);
+    }
+    const { fold, base } = await this.#deliveryTree(at, state, checkpoint);
+    if (
+      request.checkpointId !== undefined &&
+      checkpoint.id !== request.checkpointId
+    ) {
+      throw stale();
+    }
+    const confirm = async (): Promise<Access> => {
+      await this.#syncMembers(state);
+      const currentAccess = this.#access(authorization, state);
+      if (request.op === 'read') {
+        for (const file of request.files)
+          this.#within(currentAccess, file.path, 'read');
+      }
+      if (
+        state.membersVersion !== members ||
+        (await this.#served(tenant, repo)) !== at.generation
+      )
+        throw stale();
+      if (
+        (await this.#readCheckpoint(state.meta, checkpoint.seq))?.id !==
+        checkpoint.id
+      ) {
+        throw new WorkspaceError(
+          'invalid_record',
+          'the stored checkpoint changed'
+        );
+      }
+      await this.#authority.recheck(authorization);
+      if (this.#authority.policy(tenant).version !== policy) throw stale();
+      return currentAccess;
+    };
+    const checkedAccess = await confirm();
+    switch (request.op) {
+      case 'lookup':
+        return structuredClone({
+          workspace: id,
+          base: checkpoint.base,
+          at: checkpoint.journal,
+          checkpoint: {
+            seq: checkpoint.seq,
+            id: checkpoint.id,
+            name: checkpoint.name,
+            revision: checkpoint.revision,
+          },
+        });
+      case 'read': {
+        const files = await this.#readFiles(
+          authorization,
+          tenant,
+          repo,
+          fold,
+          base,
+          request.files
+        );
+        await confirm();
+        return { seq: checkpoint.journal.seq, files };
+      }
+      case 'list': {
+        const { entries, next } = this.#listFiles(
+          fold,
+          base,
+          checkedAccess,
+          request
+        );
+        return { seq: checkpoint.journal.seq, entries, next };
+      }
+      case 'grep': {
+        const result = await this.#scan(
+          authorization,
+          base,
+          checkedAccess,
+          request,
+          fold
+        );
+        await confirm();
+        return result;
+      }
+    }
+  }
+
+  #listFiles(
+    state: State,
+    base: BaseTree,
+    access: Access,
+    request: Pick<FilesInput, 'prefix' | 'after' | 'limit'>
+  ): { entries: FileEntry[]; next: PageCursor | null } {
     const limit = request.limit ?? PAGE_ENTRIES;
     const entries: FileEntry[] = [];
     let next: PageCursor | null = null;
@@ -2006,6 +2152,34 @@ export class Workspaces {
       if (walk.next().done !== true) next = end;
       break;
     }
+    return { entries, next };
+  }
+
+  /**
+   * The files of a workspace in path order, a page at a time: the base's
+   * files with the workspace's own changes over them. Paths the caller may
+   * not read are left out. A page looks at no more than PAGE_INSPECT paths,
+   * so it can be short and still name a next page.
+   */
+  async files(
+    authorization: Authorization,
+    id: string,
+    input: FilesInput = {}
+  ): Promise<FilesResult> {
+    const request = parseFiles(input);
+    const at = await this.#enter(authorization, 'read');
+    const state = await this.#open(at, id);
+    await this.#sync(state, true);
+    // The caller's access is settled before the base is loaded, so a key
+    // that cannot reach the workspace costs the service no revision.
+    this.#access(authorization, state);
+    const base = await this.#base(state);
+    const access = this.#access(authorization, state);
+    const snapshot =
+      request.at === undefined
+        ? undefined
+        : this.#snapshot(state, base, authorization, access, request.at);
+    const { entries, next } = this.#listFiles(state, base, access, request);
     if (snapshot === undefined) return { seq: state.seq, entries, next };
     await this.#verifyBoundary(state, authorization, 'resume');
     return { seq: snapshot.seq, at: snapshot, entries, next };
@@ -2079,36 +2253,17 @@ export class Workspaces {
     return { seq: state.seq, base: state.base, changes, hidden, next };
   }
 
-  /**
-   * Reads files of a workspace, each opened through key custody and checked
-   * against its content id. A path the workspace did not change is read from
-   * the base's sealed file. One call answers at most CALL_BYTES: a file is
-   * cut short there, and the files after it come back `deferred`.
-   */
-  async read(
+  async #readFiles(
     authorization: Authorization,
-    id: string,
-    input: ReadInput
-  ): Promise<ReadResult> {
-    const request = parseRead(input);
-    const at = await this.#enter(authorization, 'read');
-    const { tenant, repo } = at;
-    const state = await this.#open(at, id);
-    await this.#sync(state, true);
-    // The caller's access is settled before the base is loaded, so a key
-    // that cannot reach the workspace costs the service no revision.
-    this.#access(authorization, state);
-    const base = await this.#base(state);
-    const access = this.#access(authorization, state);
-    const snapshot =
-      request.at === undefined
-        ? undefined
-        : this.#snapshot(state, base, authorization, access, request.at);
-    for (const file of request.files) this.#within(access, file.path, 'read');
+    tenant: string,
+    repo: string,
+    state: State,
+    base: BaseTree,
+    requests: readonly FileRequest[]
+  ): Promise<FileContent[]> {
     // Every content id is taken here, before the first file is opened, so a
     // write that commits meanwhile cannot make one answer mix two states.
-    const seq = state.seq;
-    const wanted = request.files.map((file) => ({
+    const wanted = requests.map((file) => ({
       ...file,
       contentId: this.#current(state, base, file.path),
     }));
@@ -2160,6 +2315,44 @@ export class Workspaces {
         deferred: false,
       });
     }
+    return files;
+  }
+
+  /**
+   * Reads files of a workspace, each opened through key custody and checked
+   * against its content id. A path the workspace did not change is read from
+   * the base's sealed file. One call answers at most CALL_BYTES: a file is
+   * cut short there, and the files after it come back `deferred`.
+   */
+  async read(
+    authorization: Authorization,
+    id: string,
+    input: ReadInput
+  ): Promise<ReadResult> {
+    const request = parseRead(input);
+    const at = await this.#enter(authorization, 'read');
+    const { tenant, repo } = at;
+    const state = await this.#open(at, id);
+    await this.#sync(state, true);
+    // The caller's access is settled before the base is loaded, so a key
+    // that cannot reach the workspace costs the service no revision.
+    this.#access(authorization, state);
+    const base = await this.#base(state);
+    const access = this.#access(authorization, state);
+    const snapshot =
+      request.at === undefined
+        ? undefined
+        : this.#snapshot(state, base, authorization, access, request.at);
+    for (const file of request.files) this.#within(access, file.path, 'read');
+    const seq = state.seq;
+    const files = await this.#readFiles(
+      authorization,
+      tenant,
+      repo,
+      state,
+      base,
+      request.files
+    );
     if (snapshot === undefined) return { seq, files };
     await this.#verifyBoundary(state, authorization, 'resume');
     if (snapshot.membersVersion !== state.membersVersion) throw stale();
@@ -3011,26 +3204,7 @@ export class Workspaces {
       )
         throw journalChanged('the checkpoint names a different journal entry');
       if (checkpoint !== null) {
-        const { changes } = checkpoint;
-        const pinned = await this.#base(state);
-        const paths = this.#changedPaths(state);
-        if (
-          checkpoint.base.head !== state.base.head ||
-          checkpoint.base.revision !== state.base.revision ||
-          changes.length !== paths.length ||
-          changes.some(
-            ({ path, before, after }, i) =>
-              paths[i] !== path ||
-              (pinned.ids.get(path) ?? null) !== before ||
-              state.overlay.get(path)?.base !== before ||
-              state.overlay.get(path)?.now !== after
-          ) ||
-          revisionId(contentOf(pinned, changes)) !== target.revision
-        )
-          throw new WorkspaceError(
-            'invalid_record',
-            'the checkpoint revision does not match the journal'
-          );
+        this.#verifyCheckpointState(state, await this.#base(state), checkpoint);
       }
       return slot.stopped === null ? slot.model : null;
     };
@@ -6900,22 +7074,24 @@ export class Workspaces {
     return record;
   }
 
+  async #syncCheckpointsOnly(state: State): Promise<void> {
+    for (;;) {
+      const seq = state.checkpoints.length + 1;
+      const record = await this.#readCheckpoint(state.meta, seq);
+      if (record === undefined) return;
+      // Another call in this process may have read it meanwhile.
+      if (state.checkpoints.length === seq - 1) {
+        state.checkpoints.push(record);
+      }
+    }
+  }
+
   // Reads the checkpoint and proposal logs forward from what this process
   // has: one read of each that finds no key when nothing is new. Each
   // record must be the one its place calls for.
   async #syncCheckpoints(state: State): Promise<void> {
     await Promise.all([
-      (async () => {
-        for (;;) {
-          const seq = state.checkpoints.length + 1;
-          const record = await this.#readCheckpoint(state.meta, seq);
-          if (record === undefined) return;
-          // Another call in this process may have read it meanwhile.
-          if (state.checkpoints.length === seq - 1) {
-            state.checkpoints.push(record);
-          }
-        }
-      })(),
+      this.#syncCheckpointsOnly(state),
       (async () => {
         for (;;) {
           const seq = state.proposals.length + 1;

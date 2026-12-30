@@ -8,8 +8,13 @@ the website links to a committed run. The design is in
 The targets these cases map to are in
 [section 5 of the architecture contract](../docs/agent-first-architecture.md#5-performance-targets-versus-measurements).
 
-No run has been recorded yet, so this directory holds no results and this file
-quotes no numbers. A recorded baseline arrives in a separate pull request.
+No run has been recorded yet for the main library/e2e baseline, so
+`baseline.json` is absent. Focused subsystem runs live under
+`bench/results/kvm-epyc-rome-4vcpu/`, including the THA-114 virtual filesystem
+and materialization measurement
+([`tha-114-vfs-2026-12-30-filebackend.json`](results/kvm-epyc-rome-4vcpu/tha-114-vfs-2026-12-30-filebackend.json),
+measured with
+`bench workspaces --vfs --files 1000 --size 4096 --repeats 100 --cold-repeats 5 --workspaces 1,100,1000 --depths 0,10,100,1000 --materialize 100`).
 
 ## What the suites measure
 

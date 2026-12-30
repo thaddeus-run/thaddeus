@@ -56,11 +56,13 @@ import {
   type ListInput,
   type ListResult,
   type MembersResult,
+  type PageCursor,
   type PatchInput,
   type Projection,
   type ProjectionInput,
   PROOF_HEADER,
   type ProposeResult,
+  type QueryCursor,
   type QueryInput,
   type QueryResult,
   type QueueInput,
@@ -73,6 +75,7 @@ import {
   type RevertResult,
   type SessionResult,
   type Snapshot,
+  type SnapshotLookupResult,
   type SyncInput,
   type SyncResult,
   TOKEN_HEADER,
@@ -740,6 +743,100 @@ export class WorkspaceClient {
     input: Omit<CheckpointsInput, 'paths' | 'except'> = {}
   ): Promise<CheckpointsResult> {
     return this.#call('checkpoints', workspace, { ...input }, true);
+  }
+
+  /** Verify and read a named or numbered checkpoint without touching live edits. */
+  snapshot(
+    workspace: string,
+    input: {
+      readonly op: 'lookup';
+      readonly checkpoint: CheckpointRef;
+      readonly checkpointId?: string;
+    }
+  ): Promise<SnapshotLookupResult>;
+  snapshot(
+    workspace: string,
+    input: {
+      readonly op: 'read';
+      readonly checkpoint: CheckpointRef;
+      readonly checkpointId?: string;
+      readonly files: readonly (string | FileRequest)[];
+    },
+    signal?: AbortSignal
+  ): Promise<ReadResult>;
+  snapshot(
+    workspace: string,
+    input: {
+      readonly op: 'list';
+      readonly checkpoint: CheckpointRef;
+      readonly checkpointId?: string;
+      readonly prefix?: string;
+      readonly after?: PageCursor;
+      readonly limit?: number;
+    }
+  ): Promise<FilesResult>;
+  snapshot(
+    workspace: string,
+    input: {
+      readonly op: 'grep';
+      readonly checkpoint: CheckpointRef;
+      readonly checkpointId?: string;
+      readonly text: string;
+      readonly prefix?: string;
+      readonly ignoreCase?: boolean;
+      readonly after?: QueryCursor;
+      readonly limit?: number;
+    }
+  ): Promise<QueryResult>;
+  snapshot(
+    workspace: string,
+    input:
+      | {
+          readonly op: 'lookup';
+          readonly checkpoint: CheckpointRef;
+          readonly checkpointId?: string;
+        }
+      | {
+          readonly op: 'read';
+          readonly checkpoint: CheckpointRef;
+          readonly checkpointId?: string;
+          readonly files: readonly (string | FileRequest)[];
+        }
+      | {
+          readonly op: 'list';
+          readonly checkpoint: CheckpointRef;
+          readonly checkpointId?: string;
+          readonly prefix?: string;
+          readonly after?: PageCursor;
+          readonly limit?: number;
+        }
+      | {
+          readonly op: 'grep';
+          readonly checkpoint: CheckpointRef;
+          readonly checkpointId?: string;
+          readonly text: string;
+          readonly prefix?: string;
+          readonly ignoreCase?: boolean;
+          readonly after?: QueryCursor;
+          readonly limit?: number;
+        },
+    signal?: AbortSignal
+  ): Promise<SnapshotLookupResult | ReadResult | FilesResult | QueryResult> {
+    if (input.op === 'read') {
+      return this.#call(
+        'snapshot',
+        workspace,
+        {
+          ...input,
+          files: input.files.map((f) =>
+            typeof f === 'string' ? { path: f } : f
+          ),
+        },
+        false,
+        { signal }
+      );
+    }
+    return this.#call('snapshot', workspace, { ...input }, true, { signal });
   }
 
   /** Poll a page of proposals and the gates that apply to this caller. */

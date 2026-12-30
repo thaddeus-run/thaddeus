@@ -1,0 +1,609 @@
+{
+  "commit": "f2bc9c9a5b7a417d50c7adc058771929c0f70ea9",
+  "machine": {
+    "id": "kvm-epyc-rome-4vcpu",
+    "description": "Shared, virtualized KVM guest: 4 vCPU AMD EPYC Rome, 7 GB RAM. Client and server share the host.",
+    "cpu": "AMD EPYC-Rome Processor",
+    "vcpus": 4,
+    "memoryBytes": 8122355712,
+    "virtualization": "kvm",
+    "os": "Ubuntu 26.04 LTS (Linux 7.0.0-27-generic x64)",
+    "bun": "1.3.14",
+    "loadAvg1": 1.9,
+    "memAvailableBytes": 2197721088
+  },
+  "runs": [
+    {
+      "mode": "vfs",
+      "files": 1000,
+      "size": 4096,
+      "origin": "FileBackend",
+      "startedAt": "2026-12-30T02:30:34.588Z",
+      "repository": {
+        "records": 4008,
+        "bytes": 6869527
+      },
+      "revisionBytes": 92109,
+      "scaling": {
+        "baseline": {
+          "contentObjects": 1001,
+          "factsObjects": 1001,
+          "workspaceMetadataObjects": 0,
+          "otherObjects": 2006,
+          "totalRecords": 4008,
+          "logicalBytes": 6869527,
+          "allocatedDiskBytes": 54198272,
+          "rssBytes": 206577664,
+          "heapUsedBytes": 74813101
+        },
+        "afterCheckout": [
+          {
+            "workspaces": 1,
+            "storage": {
+              "contentObjects": 1001,
+              "factsObjects": 1001,
+              "workspaceMetadataObjects": 3,
+              "otherObjects": 2006,
+              "totalRecords": 4011,
+              "logicalBytes": 6870310,
+              "allocatedDiskBytes": 54214656,
+              "rssBytes": 206995456,
+              "heapUsedBytes": 67036482
+            },
+            "deltaFromBaseline": {
+              "contentObjects": 0,
+              "factsObjects": 0,
+              "workspaceMetadataObjects": 3,
+              "otherObjects": 0,
+              "totalRecords": 3,
+              "logicalBytes": 783,
+              "allocatedDiskBytes": 16384,
+              "rssBytes": 417792,
+              "heapUsedBytes": -7776619
+            }
+          },
+          {
+            "workspaces": 100,
+            "storage": {
+              "contentObjects": 1001,
+              "factsObjects": 1001,
+              "workspaceMetadataObjects": 300,
+              "otherObjects": 2006,
+              "totalRecords": 4308,
+              "logicalBytes": 6947917,
+              "allocatedDiskBytes": 55836672,
+              "rssBytes": 209723392,
+              "heapUsedBytes": 69910219
+            },
+            "deltaFromBaseline": {
+              "contentObjects": 0,
+              "factsObjects": 0,
+              "workspaceMetadataObjects": 300,
+              "otherObjects": 0,
+              "totalRecords": 300,
+              "logicalBytes": 78390,
+              "allocatedDiskBytes": 1638400,
+              "rssBytes": 3145728,
+              "heapUsedBytes": -4902882
+            }
+          },
+          {
+            "workspaces": 1000,
+            "storage": {
+              "contentObjects": 1001,
+              "factsObjects": 1001,
+              "workspaceMetadataObjects": 3000,
+              "otherObjects": 2006,
+              "totalRecords": 7008,
+              "logicalBytes": 7654417,
+              "allocatedDiskBytes": 70582272,
+              "rssBytes": 218603520,
+              "heapUsedBytes": 74820745
+            },
+            "deltaFromBaseline": {
+              "contentObjects": 0,
+              "factsObjects": 0,
+              "workspaceMetadataObjects": 3000,
+              "otherObjects": 0,
+              "totalRecords": 3000,
+              "logicalBytes": 784890,
+              "allocatedDiskBytes": 16384000,
+              "rssBytes": 12025856,
+              "heapUsedBytes": 7644
+            }
+          }
+        ],
+        "afterDistinctEdit": [
+          {
+            "workspaces": 1,
+            "storage": {
+              "contentObjects": 1002,
+              "factsObjects": 1002,
+              "workspaceMetadataObjects": 3001,
+              "otherObjects": 2006,
+              "totalRecords": 7011,
+              "logicalBytes": 7660985,
+              "allocatedDiskBytes": 70606848,
+              "rssBytes": 218898432,
+              "heapUsedBytes": 73462594
+            },
+            "deltaFromBaseline": {
+              "contentObjects": 1,
+              "factsObjects": 1,
+              "workspaceMetadataObjects": 3001,
+              "otherObjects": 0,
+              "totalRecords": 3003,
+              "logicalBytes": 791458,
+              "allocatedDiskBytes": 16408576,
+              "rssBytes": 12320768,
+              "heapUsedBytes": -1350507
+            },
+            "deltaFromCheckout": {
+              "contentObjects": 1,
+              "factsObjects": 1,
+              "workspaceMetadataObjects": 1,
+              "otherObjects": 0,
+              "totalRecords": 3,
+              "logicalBytes": 6568,
+              "allocatedDiskBytes": 24576,
+              "rssBytes": 294912,
+              "heapUsedBytes": -1358151
+            }
+          },
+          {
+            "workspaces": 100,
+            "storage": {
+              "contentObjects": 1101,
+              "factsObjects": 1101,
+              "workspaceMetadataObjects": 3100,
+              "otherObjects": 2006,
+              "totalRecords": 7308,
+              "logicalBytes": 8311577,
+              "allocatedDiskBytes": 73039872,
+              "rssBytes": 223969280,
+              "heapUsedBytes": 74995390
+            },
+            "deltaFromBaseline": {
+              "contentObjects": 100,
+              "factsObjects": 100,
+              "workspaceMetadataObjects": 3100,
+              "otherObjects": 0,
+              "totalRecords": 3300,
+              "logicalBytes": 1442050,
+              "allocatedDiskBytes": 18841600,
+              "rssBytes": 17391616,
+              "heapUsedBytes": 182289
+            },
+            "deltaFromCheckout": {
+              "contentObjects": 100,
+              "factsObjects": 100,
+              "workspaceMetadataObjects": 100,
+              "otherObjects": 0,
+              "totalRecords": 300,
+              "logicalBytes": 657160,
+              "allocatedDiskBytes": 2457600,
+              "rssBytes": 5365760,
+              "heapUsedBytes": 174645
+            }
+          },
+          {
+            "workspaces": 1000,
+            "storage": {
+              "contentObjects": 2001,
+              "factsObjects": 2001,
+              "workspaceMetadataObjects": 4000,
+              "otherObjects": 2006,
+              "totalRecords": 10008,
+              "logicalBytes": 14229977,
+              "allocatedDiskBytes": 95158272,
+              "rssBytes": 235044864,
+              "heapUsedBytes": 84077056
+            },
+            "deltaFromBaseline": {
+              "contentObjects": 1000,
+              "factsObjects": 1000,
+              "workspaceMetadataObjects": 4000,
+              "otherObjects": 0,
+              "totalRecords": 6000,
+              "logicalBytes": 7360450,
+              "allocatedDiskBytes": 40960000,
+              "rssBytes": 28467200,
+              "heapUsedBytes": 9263955
+            },
+            "deltaFromCheckout": {
+              "contentObjects": 1000,
+              "factsObjects": 1000,
+              "workspaceMetadataObjects": 1000,
+              "otherObjects": 0,
+              "totalRecords": 3000,
+              "logicalBytes": 6575560,
+              "allocatedDiskBytes": 24576000,
+              "rssBytes": 16441344,
+              "heapUsedBytes": 9256311
+            }
+          }
+        ]
+      },
+      "materialization": {
+        "files": 100,
+        "logicalBytes": 409600,
+        "allocatedDiskBytes": 409600
+      },
+      "journalDepths": [
+        {
+          "depth": 0,
+          "calls": 20,
+          "ms": {
+            "p50": 6.717,
+            "p95": 9.602,
+            "max": 10.006,
+            "mean": 7.126
+          },
+          "wire": {
+            "requestBytes": 5643,
+            "responseBytes": 369
+          },
+          "origin": {
+            "gets": 15,
+            "getBytes": 84,
+            "puts": 4,
+            "putBytes": 7051.5,
+            "lists": 0,
+            "nonces": 1
+          }
+        },
+        {
+          "depth": 10,
+          "calls": 20,
+          "ms": {
+            "p50": 8.796,
+            "p95": 10.282,
+            "max": 11.293,
+            "mean": 8.59
+          },
+          "wire": {
+            "requestBytes": 5712,
+            "responseBytes": 372
+          },
+          "origin": {
+            "gets": 26,
+            "getBytes": 8503.5,
+            "puts": 5,
+            "putBytes": 7212.5,
+            "lists": 0,
+            "nonces": 1
+          }
+        },
+        {
+          "depth": 100,
+          "calls": 10,
+          "ms": {
+            "p50": 12.783,
+            "p95": 14.363,
+            "max": 14.936,
+            "mean": 12.557
+          },
+          "wire": {
+            "requestBytes": 5714,
+            "responseBytes": 374
+          },
+          "origin": {
+            "gets": 116,
+            "getBytes": 78622,
+            "puts": 5,
+            "putBytes": 7216,
+            "lists": 0,
+            "nonces": 1
+          }
+        },
+        {
+          "depth": 1000,
+          "calls": 5,
+          "ms": {
+            "p50": 50.787,
+            "p95": 59.525,
+            "max": 59.812,
+            "mean": 53.207
+          },
+          "wire": {
+            "requestBytes": 5717,
+            "responseBytes": 377
+          },
+          "origin": {
+            "gets": 1016,
+            "getBytes": 782526,
+            "puts": 5,
+            "putBytes": 7226,
+            "lists": 0,
+            "nonces": 1
+          }
+        }
+      ],
+      "concurrentTools": {
+        "workers": 4,
+        "filesPerWorker": 10,
+        "ms": 58.891,
+        "isolated": true,
+        "cleanedUp": true
+      },
+      "calls": [
+        {
+          "name": "vfs checkout",
+          "state": "cold",
+          "calls": 5,
+          "ms": {
+            "p50": 150.341,
+            "p95": 182.026,
+            "max": 186.265,
+            "mean": 157.746
+          },
+          "wire": {
+            "requestBytes": 66,
+            "responseBytes": 630
+          },
+          "origin": {
+            "gets": 10,
+            "getBytes": 1825,
+            "puts": 3,
+            "putBytes": 784,
+            "lists": 2,
+            "nonces": 1
+          }
+        },
+        {
+          "name": "vfs read 1 base file",
+          "state": "cold",
+          "calls": 5,
+          "ms": {
+            "p50": 88.819,
+            "p95": 101.644,
+            "max": 104.11,
+            "mean": 91.714
+          },
+          "wire": {
+            "requestBytes": 81,
+            "responseBytes": 6363
+          },
+          "origin": {
+            "gets": 24,
+            "getBytes": 99806,
+            "puts": 1,
+            "putBytes": 473,
+            "lists": 1,
+            "nonces": 2
+          }
+        },
+        {
+          "name": "vfs snapshot read 1 file",
+          "state": "cold",
+          "calls": 5,
+          "ms": {
+            "p50": 181.189,
+            "p95": 196.635,
+            "max": 199.387,
+            "mean": 182.318
+          },
+          "wire": {
+            "requestBytes": 224,
+            "responseBytes": 6202
+          },
+          "origin": {
+            "gets": 51,
+            "getBytes": 132529,
+            "puts": 1,
+            "putBytes": 473,
+            "lists": 2,
+            "nonces": 2
+          }
+        },
+        {
+          "name": "folder materialize 100 files",
+          "state": "cold",
+          "calls": 5,
+          "ms": {
+            "p50": 401.07,
+            "p95": 428.116,
+            "max": 433.989,
+            "mean": 407.08
+          },
+          "wire": {
+            "requestBytes": 4566,
+            "responseBytes": 564688
+          },
+          "origin": {
+            "gets": 352,
+            "getBytes": 700492,
+            "puts": 100,
+            "putBytes": 47300,
+            "lists": 2,
+            "nonces": 4
+          }
+        },
+        {
+          "name": "vfs checkout",
+          "state": "warm",
+          "calls": 100,
+          "ms": {
+            "p50": 4.024,
+            "p95": 6.359,
+            "max": 7.012,
+            "mean": 4.391
+          },
+          "wire": {
+            "requestBytes": 66.9,
+            "responseBytes": 630
+          },
+          "origin": {
+            "gets": 8,
+            "getBytes": 738.9,
+            "puts": 3,
+            "putBytes": 784.9,
+            "lists": 0,
+            "nonces": 1
+          }
+        },
+        {
+          "name": "vfs read 1 base file",
+          "state": "warm",
+          "calls": 100,
+          "ms": {
+            "p50": 7.813,
+            "p95": 10.888,
+            "max": 14.137,
+            "mean": 7.979
+          },
+          "wire": {
+            "requestBytes": 81,
+            "responseBytes": 6301
+          },
+          "origin": {
+            "gets": 19,
+            "getBytes": 5905,
+            "puts": 1,
+            "putBytes": 473,
+            "lists": 0,
+            "nonces": 2
+          }
+        },
+        {
+          "name": "vfs list 100",
+          "state": "warm",
+          "calls": 100,
+          "ms": {
+            "p50": 6.556,
+            "p95": 8.956,
+            "max": 17.808,
+            "mean": 6.931
+          },
+          "wire": {
+            "requestBytes": 51,
+            "responseBytes": 13399
+          },
+          "origin": {
+            "gets": 16,
+            "getBytes": 168,
+            "puts": 0,
+            "putBytes": 0,
+            "lists": 0,
+            "nonces": 2
+          }
+        },
+        {
+          "name": "vfs grep 100 files",
+          "state": "warm",
+          "calls": 20,
+          "ms": {
+            "p50": 98.685,
+            "p95": 116.716,
+            "max": 117.11,
+            "mean": 100.297
+          },
+          "wire": {
+            "requestBytes": 83,
+            "responseBytes": 9100
+          },
+          "origin": {
+            "gets": 316,
+            "getBytes": 573868,
+            "puts": 100,
+            "putBytes": 47300,
+            "lists": 0,
+            "nonces": 2
+          }
+        },
+        {
+          "name": "vfs snapshot read 1 file",
+          "state": "warm",
+          "calls": 100,
+          "ms": {
+            "p50": 7.395,
+            "p95": 12.582,
+            "max": 21.943,
+            "mean": 7.808
+          },
+          "wire": {
+            "requestBytes": 170,
+            "responseBytes": 5671
+          },
+          "origin": {
+            "gets": 26,
+            "getBytes": 10431,
+            "puts": 1,
+            "putBytes": 473,
+            "lists": 0,
+            "nonces": 1
+          }
+        },
+        {
+          "name": "vfs snapshot create",
+          "state": "warm",
+          "calls": 20,
+          "ms": {
+            "p50": 5.691,
+            "p95": 8.983,
+            "max": 9.673,
+            "mean": 6.349
+          },
+          "wire": {
+            "requestBytes": 105,
+            "responseBytes": 617.1
+          },
+          "origin": {
+            "gets": 16,
+            "getBytes": 84,
+            "puts": 1,
+            "putBytes": 817.6,
+            "lists": 0,
+            "nonces": 1
+          }
+        },
+        {
+          "name": "folder materialize 100 setup",
+          "state": "warm",
+          "calls": 20,
+          "ms": {
+            "p50": 172.908,
+            "p95": 190.965,
+            "max": 194.684,
+            "mean": 171.497
+          },
+          "wire": {
+            "requestBytes": 4512,
+            "responseBytes": 564157
+          },
+          "origin": {
+            "gets": 327,
+            "getBytes": 578394,
+            "puts": 100,
+            "putBytes": 47300,
+            "lists": 0,
+            "nonces": 3
+          }
+        },
+        {
+          "name": "folder materialize 100 cleanup",
+          "state": "warm",
+          "calls": 20,
+          "ms": {
+            "p50": 1.083,
+            "p95": 2.345,
+            "max": 3.083,
+            "mean": 1.205
+          },
+          "wire": {
+            "requestBytes": 0,
+            "responseBytes": 0
+          },
+          "origin": {
+            "gets": 0,
+            "getBytes": 0,
+            "puts": 0,
+            "putBytes": 0,
+            "lists": 0,
+            "nonces": 0
+          }
+        }
+      ]
+    }
+  ]
+}

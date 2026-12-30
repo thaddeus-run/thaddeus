@@ -46,7 +46,7 @@ import { percentile } from '../stats';
 // stores through the backend's `consumeNonce`. Those are counted apart, as
 // `nonces`: one a call, and two for a patch, which carries two proofs.
 
-type Origin = Backend & ReplayNonceBackend;
+export type Origin = Backend & ReplayNonceBackend;
 
 export interface WorkspaceMeasureOptions {
   /** How many files the repository holds. */
@@ -106,7 +106,7 @@ export interface WorkspaceMeasureResult {
 }
 
 // Counts every call the service makes on the origin, and the bytes moved.
-class Counted {
+export class Counted {
   gets = 0;
   getBytes = 0;
   puts = 0;
@@ -227,26 +227,42 @@ export function unusableSize(size: number): string | null {
   return null;
 }
 
-const pathOf = (i: number): string =>
+export const pathOf = (i: number): string =>
   `src/d${String(Math.floor(i / 100)).padStart(4, '0')}/f${String(i).padStart(6, '0')}.ts`;
 
-export async function measureWorkspaces(
-  options: WorkspaceMeasureOptions
-): Promise<WorkspaceMeasureResult> {
+export interface SeededWorkspaceService {
+  readonly owner: Identity;
+  readonly counted: Counted;
+  readonly authorityDid: string;
+  readonly repository: { readonly records: number; readonly bytes: number };
+  readonly revisionBytes: number;
+  open(): Promise<{
+    readonly authority: Authority;
+    readonly custody: KeyCustody;
+    readonly migrator: Migrator;
+    readonly workspaces: Workspaces;
+  }>;
+}
+
+/**
+ * Publishes a keyless repository of `files` files of `size` bytes with two
+ * versions and migrates it into a fresh trusted service over `origin`.
+ */
+export async function seedMigratedRepo(options: {
+  readonly files: number;
+  readonly size: number;
+  readonly origin: Origin;
+  readonly originName: string;
+  readonly log: (line: string) => void;
+  readonly scopes?: readonly ('read' | 'edit' | 'execute' | 'integrate')[];
+}): Promise<SeededWorkspaceService> {
   const { log, files, size } = options;
-  const unusable = unusableSize(size);
-  if (unusable !== null) throw new Error(unusable);
   await ready();
-  const startedAt = new Date().toISOString();
   const counted = new Counted(options.origin);
   const encoder = new TextEncoder();
 
-  // A keyless repository with the files, published by its owner.
   log(`workspaces: publishing ${files} files of ${size} bytes`);
   const owner = Identity.create();
-  // The source server's limits and per-owner quotas are lifted: they bound
-  // what one owner publishes in an hour, and this publishes a whole
-  // repository at once.
   const unlimited = Math.floor(Number.MAX_SAFE_INTEGER / 4);
   const keyless = createServer({
     backend: new MemoryBackend(),
@@ -278,10 +294,6 @@ export async function measureWorkspaces(
   await source.push('acme/web', repo, heads, []);
   const landed = await source.land('acme/web', repo, heads, 'main');
   if (!landed.landed) throw new Error('the owner could not land the files');
-  // A second version that changes one file, so the newest version is a
-  // small change, as it is in a repository with history. A head record
-  // names the paths its version changed, and opening a workspace reads the
-  // newest one.
   await source.pull('acme/web', repo, new MemoryBackend(), 'main');
   repo.log.fork('second', 'main');
   await repo.log.write(
@@ -296,9 +308,6 @@ export async function measureWorkspaces(
     throw new Error('the owner could not land the second version');
   }
 
-  // The trusted service over the counted origin. `open` is one service
-  // process: an authority, key custody, a migrator and workspaces, with
-  // nothing cached.
   const serviceKey = Identity.create();
   const rootKey = crypto.getRandomValues(new Uint8Array(32));
   const open = async () => {
@@ -330,7 +339,7 @@ export async function measureWorkspaces(
     `workspaces: migrating into the trusted service on ${options.originName}`
   );
   const first = await open();
-  const all = ['read', 'edit', 'integrate'] as const;
+  const all = options.scopes ?? (['read', 'edit', 'integrate'] as const);
   await first.authority.createTenant('acme', {
     admins: [owner.did],
     members: [
@@ -342,7 +351,7 @@ export async function measureWorkspaces(
     ],
   });
   const authorize = async (
-    scope: (typeof all)[number]
+    scope: 'read' | 'edit' | 'integrate'
   ): Promise<Authorization> => {
     const request = {
       service: first.authority.did,
@@ -380,7 +389,7 @@ export async function measureWorkspaces(
   await first.migrator.verify(read);
   await first.migrator.cutover(integrate, await read1.latest());
 
-  const trusted = await counted.backend.list('trusted/');
+  const trusted = await options.origin.list('trusted/');
   let repositoryBytes = 0;
   let revisionBytes = 0;
   for (const key of trusted) {
@@ -389,6 +398,32 @@ export async function measureWorkspaces(
     if (key.includes('/revision/'))
       revisionBytes = Math.max(revisionBytes, bytes);
   }
+  return {
+    owner,
+    counted,
+    authorityDid: first.authority.did,
+    repository: { records: trusted.length, bytes: repositoryBytes },
+    revisionBytes,
+    open,
+  };
+}
+
+export async function measureWorkspaces(
+  options: WorkspaceMeasureOptions
+): Promise<WorkspaceMeasureResult> {
+  const { log, files, size } = options;
+  const unusable = unusableSize(size);
+  if (unusable !== null) throw new Error(unusable);
+  const startedAt = new Date().toISOString();
+  const encoder = new TextEncoder();
+  const seeded = await seedMigratedRepo({
+    files,
+    size,
+    origin: options.origin,
+    originName: options.originName,
+    log,
+  });
+  const { owner, counted, authorityDid, open } = seeded;
 
   // The workspace API over HTTP on a local port. `current` is the service
   // behind it; a cold measurement swaps in a fresh one.
@@ -434,7 +469,7 @@ export async function measureWorkspaces(
     const session = await openSession({
       url,
       tenant: 'acme',
-      service: first.authority.did,
+      service: authorityDid,
       principal: owner,
       subject: agentKey.did,
       grants: [
@@ -717,8 +752,8 @@ export async function measureWorkspaces(
       size,
       origin: options.originName,
       startedAt,
-      repository: { records: trusted.length, bytes: repositoryBytes },
-      revisionBytes,
+      repository: seeded.repository,
+      revisionBytes: seeded.revisionBytes,
       autosave: {
         localWrites: whole(localWrites / repeats),
         localBytes: whole(localBytes / repeats),

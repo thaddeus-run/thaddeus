@@ -103,6 +103,7 @@ export const CORE_OPS: readonly [
   'suspend',
   'resume',
   'discard',
+  'snapshot',
 ] = [
   ...OPS,
   'update-base',
@@ -115,6 +116,7 @@ export const CORE_OPS: readonly [
   'suspend',
   'resume',
   'discard',
+  'snapshot',
 ];
 export type WorkspaceOp = (typeof CORE_OPS)[number];
 
@@ -145,6 +147,7 @@ export const WORKSPACE_OPS: ReadonlySet<WorkspaceOp> = new Set<WorkspaceOp>([
   'propose',
   'approve',
   'land',
+  'snapshot',
 ]);
 
 /** The calls that store something, which a host at a storage limit refuses. */
@@ -198,6 +201,7 @@ const OP_SCOPE: Readonly<Record<Exclude<WorkspaceOp, 'session'>, Scope>> = {
   propose: 'edit',
   approve: 'review',
   land: 'integrate',
+  snapshot: 'read',
 };
 
 /** The scope the action of `op` carries: what a credential must hold for it. */
@@ -582,6 +586,39 @@ export interface QueuePage {
 
 /** A checkpoint by its name, or by its number in the workspace. */
 export type CheckpointRef = string | number;
+
+/** Read-only operations pinned to one named or numbered checkpoint. */
+export type SnapshotInput = Covered & {
+  readonly checkpoint: CheckpointRef;
+  readonly checkpointId?: string;
+} & (
+    | { readonly op: 'lookup' }
+    | { readonly op: 'read'; readonly files: readonly FileRequest[] }
+    | {
+        readonly op: 'list';
+        readonly prefix?: string;
+        readonly after?: PageCursor;
+        readonly limit?: number;
+      }
+    | {
+        readonly op: 'grep';
+        readonly text: string;
+        readonly prefix?: string;
+        readonly ignoreCase?: boolean;
+        readonly after?: QueryCursor;
+        readonly limit?: number;
+      }
+  );
+
+/** Verified checkpoint metadata returned by a snapshot lookup. */
+export interface SnapshotLookupResult {
+  readonly workspace: string;
+  readonly base: WorkspaceBase;
+  readonly at: JournalPosition;
+  readonly checkpoint: Pick<CheckpointResult, 'id' | 'name' | 'revision'> & {
+    readonly seq: number;
+  };
+}
 
 /** Offers a checkpoint for landing on the view the workspace's base is from. */
 export interface ProposeInput extends Covered {
@@ -1909,6 +1946,75 @@ function checkpointRef(value: unknown): CheckpointRef {
   return label('checkpoint', value);
 }
 
+/** Validates a signed read-only checkpoint snapshot request. */
+export function parseSnapshot(value: unknown): SnapshotInput {
+  const input = object('the request', value);
+  const checkpoint = checkpointRef(input.checkpoint);
+  const id =
+    input.checkpointId === undefined
+      ? undefined
+      : contentId('checkpointId', input.checkpointId);
+  const head = {
+    checkpoint,
+    ...(id === undefined ? {} : { checkpointId: id }),
+  };
+  switch (input.op) {
+    case 'lookup':
+      return { op: 'lookup', ...head, ...covered(input) };
+    case 'read': {
+      if (input.at !== undefined)
+        malformed('a checkpoint snapshot read takes no live at cursor');
+      return {
+        op: 'read',
+        ...head,
+        files: parseRead({ files: input.files }).files,
+      };
+    }
+    case 'list': {
+      if (input.at !== undefined || input.projection !== undefined)
+        malformed(
+          'a checkpoint snapshot listing takes no live at cursor or projection'
+        );
+      const { prefix, after, limit, paths, except, symbols } = parseFiles({
+        prefix: input.prefix,
+        after: input.after,
+        limit: input.limit,
+        paths: input.paths,
+        except: input.except,
+        symbols: input.symbols,
+      });
+      return {
+        op: 'list',
+        ...head,
+        ...(prefix === undefined ? {} : { prefix }),
+        ...(after === undefined ? {} : { after }),
+        ...(limit === undefined ? {} : { limit }),
+        ...(paths === undefined ? {} : { paths }),
+        ...(except === undefined ? {} : { except }),
+        ...(symbols === undefined ? {} : { symbols }),
+      };
+    }
+    case 'grep': {
+      const { text, prefix, ignoreCase, after, limit, paths, except, symbols } =
+        parseQuery(input);
+      return {
+        op: 'grep',
+        ...head,
+        text,
+        ...(prefix === undefined ? {} : { prefix }),
+        ...(ignoreCase === true ? { ignoreCase: true } : {}),
+        ...(after === undefined ? {} : { after }),
+        ...(limit === undefined ? {} : { limit }),
+        ...(paths === undefined ? {} : { paths }),
+        ...(except === undefined ? {} : { except }),
+        ...(symbols === undefined ? {} : { symbols }),
+      };
+    }
+    default:
+      malformed('snapshot op must be lookup, read, list or grep');
+  }
+}
+
 export function parsePropose(value: unknown): ProposeInput {
   const input = object('the request', value);
   return {
@@ -2127,6 +2233,8 @@ export function parseInput(op: WorkspaceOp, value: unknown): unknown {
       return parsePropose(value);
     case 'land':
       return parseLand(value);
+    case 'snapshot':
+      return parseSnapshot(value);
   }
 }
 
@@ -2144,12 +2252,14 @@ export function actionFor(
   digest?: string
 ): Action {
   const given = input as Covered & {
+    op?: string;
     scope?: Scope;
     files?: readonly { path: string }[];
     edits?: readonly { path: string }[];
   };
   const named =
     (op === 'read' && !('at' in given)) ||
+    (op === 'snapshot' && given.op === 'read') ||
     (op === 'patch' && !('observed' in given))
       ? (given.files ?? []).map((f) => f.path)
       : op === 'write'
