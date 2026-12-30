@@ -1,0 +1,1224 @@
+import {
+  type Backend,
+  type BudgetAllowance,
+  type BudgetAuditEntry,
+  type BudgetCheckpoint,
+  type BudgetEvent,
+  type BudgetExpiryInfo,
+  type BudgetLimits,
+  type BudgetRejectionCode,
+  type BudgetSnapshot,
+  BudgetStateError,
+  type BudgetUsageSummary,
+  createBudgetBackend,
+  decodeRecord,
+  DEFAULT_BUDGET_CLOCK_SKEW_MS,
+  DEFAULT_BUDGET_RETRIES,
+  type DelegationBudgetBackend,
+  encodeRecord,
+  hasConditionalWrites,
+  type LegacyOperationReceipt,
+} from '@thaddeus.run/store';
+
+import {
+  DEFAULT_ROLLING_WINDOW_MS,
+  type Delegation,
+  delegationBudgetLimits,
+  delegationId,
+  SPEND_UNIT,
+  type SpendUnit,
+  verifyDelegation,
+} from './delegation';
+import { matchDelegationGlob, SPEND_PER_LAND } from './policy';
+
+const DELEGATION_LOG_PREFIX = 'delegation/log/';
+const APPEND_TRIES = 32;
+
+const ZERO_LIMITS: BudgetLimits = Object.freeze({
+  maxChanges: 0,
+  maxSpend: 0,
+  spendUnit: SPEND_UNIT,
+  maxChangesPerHour: null,
+  rollingWindowMs: DEFAULT_ROLLING_WINDOW_MS,
+  notBeforeMs: null,
+  notAfterMs: null,
+});
+
+type DelegationLogEntry =
+  | {
+      readonly v: 1;
+      readonly seq: number;
+      readonly kind: 'grant';
+      readonly delegation: Delegation;
+      readonly delegationId: string;
+      readonly at: number;
+    }
+  | {
+      readonly v: 1;
+      readonly seq: number;
+      readonly kind: 'revoke';
+      readonly agent: string;
+      readonly by: string;
+      readonly at: number;
+    };
+
+function pad(n: number, width: number): string {
+  return String(n).padStart(width, '0');
+}
+
+function logKey(seq: number): string {
+  return `${DELEGATION_LOG_PREFIX}${pad(seq, 12)}`;
+}
+
+function freezeDelegation(d: Delegation): Delegation {
+  return Object.freeze({
+    ...d,
+    paths: Object.freeze([...d.paths]),
+    sig: d.sig.slice(),
+  });
+}
+
+function parseLogEntry(
+  bytes: Uint8Array,
+  expectedSeq: number
+): DelegationLogEntry | null {
+  let raw: unknown;
+  try {
+    raw = decodeRecord(bytes);
+  } catch {
+    return null;
+  }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw))
+    return null;
+  const e = raw as Record<string, unknown>;
+  if (e.v !== 1 || e.seq !== expectedSeq || typeof e.at !== 'number') {
+    return null;
+  }
+  if (e.kind === 'grant') {
+    const delegation = e.delegation as Delegation | undefined;
+    if (
+      delegation === undefined ||
+      typeof e.delegationId !== 'string' ||
+      !verifyDelegation(delegation) ||
+      delegationId(delegation) !== e.delegationId
+    ) {
+      return null;
+    }
+    return {
+      v: 1,
+      seq: expectedSeq,
+      kind: 'grant',
+      delegation: freezeDelegation(delegation),
+      delegationId: e.delegationId,
+      at: e.at,
+    };
+  }
+  if (
+    e.kind === 'revoke' &&
+    typeof e.agent === 'string' &&
+    e.agent.length > 0 &&
+    typeof e.by === 'string' &&
+    e.by.length > 0
+  ) {
+    return {
+      v: 1,
+      seq: expectedSeq,
+      kind: 'revoke',
+      agent: e.agent,
+      by: e.by,
+      at: e.at,
+    };
+  }
+  return null;
+}
+
+export interface DelegationLedgerOptions {
+  readonly now?: () => number;
+  readonly maxClockSkewMs?: number;
+  readonly maxRetries?: number;
+}
+
+export interface LandOperationRef {
+  readonly id?: string;
+  readonly author: string;
+  readonly path: string;
+}
+
+export type DelegationDenyCode =
+  | BudgetRejectionCode
+  | 'no_delegation'
+  | 'out_of_scope';
+
+export type GrantLedgerResult =
+  | {
+      readonly ok: true;
+      readonly delegation: Delegation;
+      readonly delegationId: string;
+      readonly checkpoint: BudgetCheckpoint;
+    }
+  | {
+      readonly ok: false;
+      readonly code:
+        | 'revoked'
+        | 'conflict'
+        | 'storage_unavailable'
+        | 'corrupt_state'
+        | 'stale_counter';
+      readonly reason: string;
+    };
+
+export type RevokeLedgerResult =
+  | {
+      readonly ok: true;
+      readonly alreadyRevoked: boolean;
+      readonly checkpoint: BudgetCheckpoint;
+    }
+  | {
+      readonly ok: false;
+      readonly code: BudgetRejectionCode;
+      readonly reason: string;
+    };
+
+export type DelegateCheckResult =
+  | {
+      readonly allow: true;
+      readonly delegation: Delegation;
+      readonly delegationId: string;
+      readonly snapshot: BudgetSnapshot;
+    }
+  | {
+      readonly allow: false;
+      readonly code: DelegationDenyCode;
+      readonly reason: string;
+    };
+
+export type LandGateResult =
+  | {
+      readonly allow: true;
+      readonly counts: readonly {
+        readonly agent: string;
+        readonly changes: number;
+      }[];
+    }
+  | {
+      readonly allow: false;
+      readonly code: DelegationDenyCode;
+      readonly reason: string;
+      readonly checkpoint: BudgetCheckpoint | null;
+    };
+
+export type LandConsumeResult =
+  | {
+      readonly allow: true;
+      readonly events: readonly BudgetEvent[];
+      readonly snapshots: readonly BudgetSnapshot[];
+    }
+  | {
+      readonly allow: false;
+      readonly code: DelegationDenyCode;
+      readonly reason: string;
+      readonly checkpoint: BudgetCheckpoint | null;
+    };
+
+/**
+ * Privacy-preserving read/audit view of one delegate's authorization, expiry,
+ * remaining allowance, consumed events, rejection status, and authoritative
+ * checkpoint. Contains no file contents, file paths, or commit messages.
+ */
+export interface DelegationBudgetReport {
+  readonly agent: string;
+  readonly operator: string | null;
+  readonly delegationId: string | null;
+  readonly revoked: boolean;
+  readonly revokedAt: string | null;
+  readonly revokedBy: string | null;
+  readonly limits: {
+    readonly maxChanges: number;
+    readonly maxSpend: number;
+    readonly spendUnit: SpendUnit;
+    readonly maxChangesPerHour: number | null;
+    readonly rollingWindowMs: number;
+    readonly notBefore: string | null;
+    readonly notAfter: string | null;
+  };
+  readonly expiry: BudgetExpiryInfo;
+  readonly used: BudgetUsageSummary;
+  readonly remaining: BudgetAllowance;
+  readonly eligible: boolean;
+  readonly rejectionCode: BudgetRejectionCode | null;
+  readonly rejectionReason: string | null;
+  readonly lastRejection: BudgetAuditEntry | null;
+  readonly checkpoint: BudgetCheckpoint;
+  readonly events: readonly BudgetEvent[];
+  readonly audit: readonly BudgetAuditEntry[];
+}
+
+/**
+ * Durable, multi-node-safe delegation and budget ledger built on the THA-68
+ * sequential log (`putIfAbsent`) and conditional-write (`putIf`) contract.
+ *
+ * Process-local maps only cache grants/log positions to save reads; every
+ * decision reads the delegation log forward and enforces budgets, revocations,
+ * and rolling windows against the authoritative backend state record.
+ */
+export class DelegationLedger {
+  readonly #backend: Backend;
+  readonly #budget: DelegationBudgetBackend;
+  readonly #now: () => number;
+  readonly #maxClockSkewMs: number;
+  readonly #maxRetries: number;
+  readonly #grants: Map<string, Delegation> = new Map();
+  readonly #revoked: Set<string> = new Set();
+  readonly #migrated: Set<string> = new Set();
+  #logQueue: Promise<unknown> = Promise.resolve();
+  #nextLogSeq = 0;
+
+  private constructor(
+    backend: Backend,
+    budget: DelegationBudgetBackend,
+    options: DelegationLedgerOptions
+  ) {
+    this.#backend = backend;
+    this.#budget = budget;
+    this.#now = options.now ?? Date.now;
+    this.#maxClockSkewMs =
+      options.maxClockSkewMs ?? DEFAULT_BUDGET_CLOCK_SKEW_MS;
+    this.#maxRetries = options.maxRetries ?? DEFAULT_BUDGET_RETRIES;
+  }
+
+  /**
+   * Opens a delegation ledger over `backend`, loading legacy `grant/` and
+   * `revoked/` records and syncing the shared `delegation/log/` forward.
+   */
+  static async open(
+    backend: Backend,
+    options: DelegationLedgerOptions = {}
+  ): Promise<DelegationLedger> {
+    const budget = createBudgetBackend(backend, {
+      defaultClockSkewMs: options.maxClockSkewMs,
+      defaultMaxRetries: options.maxRetries,
+    });
+    const ledger = new DelegationLedger(backend, budget, options);
+    await ledger.#initialLoad();
+    return ledger;
+  }
+
+  /** Reads shared delegation log entries written by peer replicas. */
+  sync(): Promise<void> {
+    return this.#withLogLock(() => this.#syncLocked());
+  }
+
+  #withLogLock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.#logQueue.then(fn, fn);
+    this.#logQueue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  async #syncLocked(): Promise<void> {
+    for (;;) {
+      const bytes = await this.#backend.get(logKey(this.#nextLogSeq));
+      if (bytes === undefined) return;
+      const entry = parseLogEntry(bytes, this.#nextLogSeq);
+      if (entry === null) {
+        throw new BudgetStateError(
+          'corrupt_state',
+          `delegation log entry ${this.#nextLogSeq} is corrupt`
+        );
+      }
+      this.#applyLogEntry(entry);
+      this.#nextLogSeq += 1;
+    }
+  }
+
+  /** Registers or replaces a verified delegation, failing closed if revoked. */
+  async grant(
+    delegation: Delegation,
+    options?: { readonly now?: number }
+  ): Promise<GrantLedgerResult> {
+    if (!verifyDelegation(delegation)) {
+      throw new TypeError(
+        `refusing to register an invalid delegation for ${delegation.agent}`
+      );
+    }
+    const now = options?.now ?? this.#now();
+    const frozen = freezeDelegation(delegation);
+    const id = delegationId(frozen);
+    const limits = delegationBudgetLimits(frozen);
+
+    try {
+      await this.sync();
+      await this.#ensureMigrated(frozen.agent);
+      const report = await this.#budget.readBudget({
+        delegationKey: frozen.agent,
+        delegationId: id,
+        limits,
+        now,
+        maxClockSkewMs: this.#maxClockSkewMs,
+        eventsLimit: 0,
+      });
+      if (this.#revoked.has(frozen.agent) || report.snapshot.revoked) {
+        this.#revoked.add(frozen.agent);
+        return {
+          ok: false,
+          code: 'revoked',
+          reason:
+            'agent is revoked; revocation is terminal — grant a fresh identity',
+        };
+      }
+
+      const appended = await this.#appendLog((seq) => ({
+        v: 1,
+        seq,
+        kind: 'grant',
+        delegation: frozen,
+        delegationId: id,
+        at: now,
+      }));
+      if (!appended) {
+        return {
+          ok: false,
+          code: 'conflict',
+          reason: 'delegation log kept moving; retry',
+        };
+      }
+      // If a concurrent revocation landed in the log ahead of our append, stay revoked.
+      if (this.#revoked.has(frozen.agent)) {
+        return {
+          ok: false,
+          code: 'revoked',
+          reason:
+            'agent is revoked; revocation is terminal — grant a fresh identity',
+        };
+      }
+      await this.#writeGrantRecord(frozen);
+      await this.#budget.recordBudgetAudit?.({
+        delegationKey: frozen.agent,
+        entry: {
+          at: now,
+          kind: 'grant',
+          outcome: 'allow',
+          delegationId: id,
+          checkpointSeq: report.snapshot.checkpoint.seq,
+        },
+      });
+      return {
+        ok: true,
+        delegation: frozen,
+        delegationId: id,
+        checkpoint: report.snapshot.checkpoint,
+      };
+    } catch (error) {
+      if (error instanceof BudgetStateError) {
+        return { ok: false, code: error.code, reason: error.message };
+      }
+      return {
+        ok: false,
+        code: 'storage_unavailable',
+        reason: `delegation storage is unavailable for agent ${frozen.agent}`,
+      };
+    }
+  }
+
+  /**
+   * Terminally revokes an agent by atomically updating its budget state record
+   * (`putIf`), appending to the shared delegation log (`putIfAbsent`), and
+   * writing the legacy `revoked/<agent>` tombstone for rollback compatibility.
+   */
+  async revoke(
+    agent: string,
+    by: string,
+    options?: { readonly now?: number }
+  ): Promise<RevokeLedgerResult> {
+    const now = options?.now ?? this.#now();
+    try {
+      await this.sync();
+      await this.#ensureMigrated(agent);
+      const current = this.#grants.get(agent);
+      const limits =
+        current === undefined ? ZERO_LIMITS : delegationBudgetLimits(current);
+      const currentId = current === undefined ? null : delegationId(current);
+      const res = await this.#budget.revokeBudget({
+        delegationKey: agent,
+        delegationId: currentId,
+        actor: by,
+        limits,
+        now,
+        maxRetries: this.#maxRetries,
+      });
+      if (res.status === 'rejected') {
+        return { ok: false, code: res.code, reason: res.reason };
+      }
+      this.#revoked.add(agent);
+      await this.#appendLog((seq) => ({
+        v: 1,
+        seq,
+        kind: 'revoke',
+        agent,
+        by,
+        at: now,
+      }));
+      const tombstone = encodeRecord(true);
+      if (this.#backend.putIfAbsent !== undefined) {
+        await this.#backend.putIfAbsent(`revoked/${agent}`, tombstone);
+      } else {
+        await this.#backend.put(`revoked/${agent}`, tombstone);
+      }
+      return {
+        ok: true,
+        alreadyRevoked: res.status === 'already_revoked',
+        checkpoint: res.snapshot.checkpoint,
+      };
+    } catch (error) {
+      if (error instanceof BudgetStateError) {
+        return { ok: false, code: error.code, reason: error.message };
+      }
+      return {
+        ok: false,
+        code: 'storage_unavailable',
+        reason: `delegation revocation storage is unavailable for agent ${agent}`,
+      };
+    }
+  }
+
+  /** Checks whether `agent` currently holds a live, non-revoked, unexpired grant. */
+  async checkDelegate(
+    agent: string,
+    options?: { readonly now?: number }
+  ): Promise<DelegateCheckResult> {
+    const now = options?.now ?? this.#now();
+    try {
+      await this.sync();
+      const d = await this.#resolveDelegation(agent);
+      if (this.#revoked.has(agent)) {
+        return {
+          allow: false,
+          code: 'revoked',
+          reason: `agent ${agent} is revoked`,
+        };
+      }
+      if (d === undefined) {
+        return {
+          allow: false,
+          code: 'no_delegation',
+          reason: `no delegation for agent ${agent}`,
+        };
+      }
+      await this.#ensureMigrated(agent);
+      const id = delegationId(d);
+      const limits = delegationBudgetLimits(d);
+      const report = await this.#budget.readBudget({
+        delegationKey: agent,
+        delegationId: id,
+        limits,
+        now,
+        maxClockSkewMs: this.#maxClockSkewMs,
+        eventsLimit: 0,
+      });
+      const { snapshot } = report;
+      if (snapshot.revoked) {
+        this.#revoked.add(agent);
+        return {
+          allow: false,
+          code: 'revoked',
+          reason: `agent ${agent} is revoked`,
+        };
+      }
+      if (snapshot.rejectionCode === 'clock_skew') {
+        return {
+          allow: false,
+          code: 'clock_skew',
+          reason:
+            snapshot.rejectionReason ??
+            `server clock regressed past authoritative budget checkpoint for agent ${agent}`,
+        };
+      }
+      if (snapshot.expiry.status === 'not_yet_valid') {
+        return {
+          allow: false,
+          code: 'not_yet_valid',
+          reason: `delegation for agent ${agent} is not valid until ${snapshot.expiry.notBefore}`,
+        };
+      }
+      if (snapshot.expiry.status === 'expired') {
+        return {
+          allow: false,
+          code: 'expired',
+          reason: `delegation for agent ${agent} expired at ${snapshot.expiry.notAfter}`,
+        };
+      }
+      return { allow: true, delegation: d, delegationId: id, snapshot };
+    } catch (error) {
+      if (error instanceof BudgetStateError) {
+        return { allow: false, code: error.code, reason: error.message };
+      }
+      return {
+        allow: false,
+        code: 'storage_unavailable',
+        reason: `delegation storage is unavailable for agent ${agent}`,
+      };
+    }
+  }
+
+  /**
+   * Read-only preflight over all incoming operations before landing: checks
+   * revocation, delegation existence, path scope, validity window, and
+   * projected lifetime/rolling/spend budgets across all contributing agents.
+   */
+  async preflightLand(input: {
+    readonly headId?: string;
+    readonly ops: readonly LandOperationRef[];
+    readonly exempt?: (author: string) => boolean;
+    readonly now?: number;
+  }): Promise<LandGateResult> {
+    const now = input.now ?? this.#now();
+    try {
+      await this.sync();
+      const countByAgent = new Map<string, number>();
+      const delegations = new Map<string, Delegation>();
+      for (const op of input.ops) {
+        const agent = op.author;
+        if (input.exempt?.(agent) === true) continue;
+        if (this.#revoked.has(agent)) {
+          return {
+            allow: false,
+            code: 'revoked',
+            reason: `agent ${agent} is revoked`,
+            checkpoint: null,
+          };
+        }
+        let d = delegations.get(agent);
+        if (d === undefined) {
+          d = await this.#resolveDelegation(agent);
+          if (d === undefined) {
+            return {
+              allow: false,
+              code: 'no_delegation',
+              reason: `no delegation for agent ${agent}`,
+              checkpoint: null,
+            };
+          }
+          delegations.set(agent, d);
+        }
+        if (!d.paths.some((glob) => matchDelegationGlob(glob, op.path))) {
+          return {
+            allow: false,
+            code: 'out_of_scope',
+            reason: `${op.path} is outside ${agent}'s delegated scope`,
+            checkpoint: null,
+          };
+        }
+        countByAgent.set(agent, (countByAgent.get(agent) ?? 0) + 1);
+      }
+
+      const sortedAgents = [...countByAgent.keys()].sort();
+      for (const agent of sortedAgents) {
+        const count = countByAgent.get(agent) ?? 0;
+        const d = delegations.get(agent);
+        if (d === undefined) continue;
+        await this.#ensureMigrated(agent);
+        const limits = delegationBudgetLimits(d);
+        const report = await this.#budget.readBudget({
+          delegationKey: agent,
+          delegationId: delegationId(d),
+          limits,
+          now,
+          maxClockSkewMs: this.#maxClockSkewMs,
+          eventsLimit: 0,
+          operationId: input.headId,
+        });
+        const { snapshot, existingOperation } = report;
+        const rejectPreflight = async (
+          code: BudgetRejectionCode,
+          reason: string
+        ): Promise<LandGateResult> => {
+          await this.#budget.recordBudgetAudit?.({
+            delegationKey: agent,
+            entry: {
+              at: now,
+              kind: 'check',
+              outcome: 'deny',
+              code,
+              reason,
+              ...(input.headId === undefined
+                ? {}
+                : { operationId: input.headId }),
+              delegationId: delegationId(d),
+              changes: count,
+              spend: SPEND_PER_LAND,
+              checkpointSeq: snapshot.checkpoint.seq,
+            },
+          });
+          return {
+            allow: false,
+            code,
+            reason,
+            checkpoint: snapshot.checkpoint,
+          };
+        };
+        if (snapshot.revoked) {
+          this.#revoked.add(agent);
+          return rejectPreflight('revoked', `agent ${agent} is revoked`);
+        }
+        if (snapshot.rejectionCode === 'clock_skew') {
+          return rejectPreflight(
+            'clock_skew',
+            snapshot.rejectionReason ??
+              `server clock regressed past authoritative budget checkpoint for agent ${agent}`
+          );
+        }
+        if (snapshot.expiry.status === 'not_yet_valid') {
+          return rejectPreflight(
+            'not_yet_valid',
+            `delegation for agent ${agent} is not valid until ${snapshot.expiry.notBefore}`
+          );
+        }
+        if (snapshot.expiry.status === 'expired') {
+          return rejectPreflight(
+            'expired',
+            `delegation for agent ${agent} expired at ${snapshot.expiry.notAfter}`
+          );
+        }
+        // When retrying a land whose budget charge already committed under
+        // `headId` before head persistence failed, skip projecting a second
+        // charge while still rejecting mismatched payloads.
+        if (existingOperation != null) {
+          const matches =
+            existingOperation.kind === 'consume' &&
+            (existingOperation.delegationId === null ||
+              existingOperation.delegationId === delegationId(d)) &&
+            existingOperation.changes === count &&
+            existingOperation.spend === SPEND_PER_LAND &&
+            existingOperation.spendUnit === SPEND_UNIT;
+          if (!matches) {
+            return rejectPreflight(
+              'operation_conflict',
+              `operation ${input.headId} was already charged with different budget values`
+            );
+          }
+          continue;
+        }
+        if (snapshot.used.lifetimeChanges + count > limits.maxChanges) {
+          return rejectPreflight(
+            'change_budget_exceeded',
+            `agent ${agent} is over its change budget`
+          );
+        }
+        if (
+          limits.maxChangesPerHour !== null &&
+          snapshot.used.windowChanges + count > limits.maxChangesPerHour
+        ) {
+          return rejectPreflight(
+            'rate_window_exceeded',
+            `agent ${agent} is over its hourly rate window`
+          );
+        }
+        if (snapshot.used.lifetimeSpend + SPEND_PER_LAND > limits.maxSpend) {
+          return rejectPreflight(
+            'spend_budget_exceeded',
+            `agent ${agent} is over its spend budget`
+          );
+        }
+      }
+
+      return {
+        allow: true,
+        counts: sortedAgents.map((agent) => ({
+          agent,
+          changes: countByAgent.get(agent) ?? 0,
+        })),
+      };
+    } catch (error) {
+      if (error instanceof BudgetStateError) {
+        return {
+          allow: false,
+          code: error.code,
+          reason: error.message,
+          checkpoint: null,
+        };
+      }
+      return {
+        allow: false,
+        code: 'storage_unavailable',
+        reason: 'delegation budget storage is unavailable',
+        checkpoint: null,
+      };
+    }
+  }
+
+  /**
+   * Atomically and idempotently consumes budget for every contributing
+   * delegate in a verified land, keyed by `(agent, headId)`. Spend is always
+   * derived from the verified operations (`SPEND_PER_LAND = 1` per delegate
+   * with new ops), never from caller-reported input.
+   */
+  async consumeForLand(input: {
+    readonly headId: string;
+    readonly ops: readonly LandOperationRef[];
+    readonly exempt?: (author: string) => boolean;
+    readonly now?: number;
+  }): Promise<LandConsumeResult> {
+    const now = input.now ?? this.#now();
+    const opsByAgent = new Map<string, LandOperationRef[]>();
+    for (const op of input.ops) {
+      if (input.exempt?.(op.author) === true) continue;
+      const list = opsByAgent.get(op.author) ?? [];
+      list.push(op);
+      opsByAgent.set(op.author, list);
+    }
+    const sortedAgents = [...opsByAgent.keys()].sort();
+    if (sortedAgents.length === 0) {
+      return { allow: true, events: [], snapshots: [] };
+    }
+    try {
+      await this.sync();
+      const delegations = new Map<string, Delegation>();
+      // Re-verify path scope against the freshly synced delegation before any
+      // consumption, closing both direct-caller gaps and peer narrowing races.
+      for (const agent of sortedAgents) {
+        const d = await this.#resolveDelegation(agent);
+        if (d === undefined) {
+          return {
+            allow: false,
+            code: 'no_delegation',
+            reason: `no delegation for agent ${agent}`,
+            checkpoint: null,
+          };
+        }
+        for (const op of opsByAgent.get(agent) ?? []) {
+          if (!d.paths.some((glob) => matchDelegationGlob(glob, op.path))) {
+            return {
+              allow: false,
+              code: 'out_of_scope',
+              reason: `${op.path} is outside ${agent}'s delegated scope`,
+              checkpoint: null,
+            };
+          }
+        }
+        delegations.set(agent, d);
+      }
+      const events: BudgetEvent[] = [];
+      const snapshots: BudgetSnapshot[] = [];
+      for (const agent of sortedAgents) {
+        const changes = opsByAgent.get(agent)?.length ?? 0;
+        const d = delegations.get(agent);
+        if (d === undefined) continue;
+        await this.#ensureMigrated(agent);
+        const res = await this.#budget.consumeBudget({
+          delegationKey: agent,
+          delegationId: delegationId(d),
+          operationId: input.headId,
+          changes,
+          spend: SPEND_PER_LAND,
+          spendUnit: SPEND_UNIT,
+          limits: delegationBudgetLimits(d),
+          now,
+          maxClockSkewMs: this.#maxClockSkewMs,
+          maxRetries: this.#maxRetries,
+        });
+        if (res.status === 'rejected') {
+          if (res.code === 'revoked') this.#revoked.add(agent);
+          return {
+            allow: false,
+            code: res.code,
+            reason: res.reason,
+            checkpoint: res.snapshot?.checkpoint ?? null,
+          };
+        }
+        events.push(res.event);
+        snapshots.push(res.snapshot);
+      }
+      return { allow: true, events, snapshots };
+    } catch (error) {
+      if (error instanceof BudgetStateError) {
+        return {
+          allow: false,
+          code: error.code,
+          reason: error.message,
+          checkpoint: null,
+        };
+      }
+      return {
+        allow: false,
+        code: 'storage_unavailable',
+        reason: 'delegation budget storage is unavailable',
+        checkpoint: null,
+      };
+    }
+  }
+
+  /**
+   * Idempotently applies a legacy recovery meter entry (from pre-THA-116
+   * `meta/land-effects/` outboxes) through the atomic budget contract without
+   * stamping historical totals into the active rolling window. Throws on
+   * storage, conflict, or integrity rejection so callers retain the outbox.
+   */
+  async recoverLegacyMeter(input: {
+    readonly headId: string;
+    readonly agent: string;
+    readonly changes: number;
+    readonly now?: number;
+  }): Promise<void> {
+    const now = input.now ?? this.#now();
+    await this.sync();
+    const d = await this.#resolveDelegation(input.agent);
+    if (d === undefined) return;
+    await this.#ensureMigrated(input.agent);
+    const res = await this.#budget.consumeBudget({
+      delegationKey: input.agent,
+      delegationId: delegationId(d),
+      operationId: input.headId,
+      changes: input.changes,
+      spend: SPEND_PER_LAND,
+      spendUnit: SPEND_UNIT,
+      limits: delegationBudgetLimits(d),
+      now,
+      maxClockSkewMs: this.#maxClockSkewMs,
+      maxRetries: this.#maxRetries,
+      recovery: true,
+    });
+    if (res.status === 'rejected') {
+      throw new Error(
+        `failed to recover legacy land meter (${res.code}): ${res.reason}`
+      );
+    }
+  }
+
+  /** Returns all active (non-revoked) delegations after syncing peer writes. */
+  async activeGrants(): Promise<Delegation[]> {
+    await this.sync();
+    const active: Delegation[] = [];
+    for (const [agent, d] of this.#grants) {
+      if (this.#revoked.has(agent)) continue;
+      if (await this.#isRevokedAfterSync(agent)) continue;
+      active.push(d);
+    }
+    return active.sort((a, b) => a.agent.localeCompare(b.agent));
+  }
+
+  /** Returns true if `agent` is revoked in the log, legacy keys, or budget state. */
+  async isRevoked(agent: string): Promise<boolean> {
+    await this.sync();
+    return this.#isRevokedAfterSync(agent);
+  }
+
+  async #isRevokedAfterSync(agent: string): Promise<boolean> {
+    if (this.#revoked.has(agent)) return true;
+    const legacyRevoked = await this.#backend.get(`revoked/${agent}`);
+    if (legacyRevoked !== undefined) {
+      this.#revoked.add(agent);
+      return true;
+    }
+    const current = this.#grants.get(agent);
+    const limits =
+      current === undefined ? ZERO_LIMITS : delegationBudgetLimits(current);
+    const report = await this.#budget.readBudget({
+      delegationKey: agent,
+      delegationId: current === undefined ? null : delegationId(current),
+      limits,
+      now: this.#now(),
+      maxClockSkewMs: this.#maxClockSkewMs,
+      eventsLimit: 0,
+    });
+    if (report.snapshot.revoked) {
+      this.#revoked.add(agent);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Read/audit view of one delegate's remaining allowance, consumed events,
+   * expiry, rejection reason, and authoritative checkpoint without exposing
+   * private content. Returns `undefined` when the agent has never been granted
+   * or revoked in this scope.
+   */
+  async inspectBudget(
+    agent: string,
+    options?: { readonly now?: number; readonly eventsLimit?: number }
+  ): Promise<DelegationBudgetReport | undefined> {
+    const now = options?.now ?? this.#now();
+    await this.sync();
+    const d = await this.#resolveDelegation(agent);
+    const hasLegacyRevoked =
+      this.#revoked.has(agent) ||
+      (await this.#backend.get(`revoked/${agent}`)) !== undefined;
+    if (hasLegacyRevoked) this.#revoked.add(agent);
+    if (d === undefined && !hasLegacyRevoked) {
+      // Check whether any budget state was written directly for this agent.
+      const probe = await this.#budget.readBudget({
+        delegationKey: agent,
+        delegationId: null,
+        limits: ZERO_LIMITS,
+        now,
+        maxClockSkewMs: this.#maxClockSkewMs,
+        eventsLimit: 0,
+      });
+      if (
+        probe.snapshot.checkpoint.storageVersion === null &&
+        probe.snapshot.checkpoint.seq === 0 &&
+        !probe.snapshot.revoked
+      ) {
+        return undefined;
+      }
+    }
+    await this.#ensureMigrated(agent);
+    const limits = d === undefined ? ZERO_LIMITS : delegationBudgetLimits(d);
+    const id = d === undefined ? null : delegationId(d);
+    const report = await this.#budget.readBudget({
+      delegationKey: agent,
+      delegationId: id,
+      limits,
+      now,
+      maxClockSkewMs: this.#maxClockSkewMs,
+      eventsLimit: options?.eventsLimit,
+    });
+    const { snapshot } = report;
+    if (snapshot.revoked) this.#revoked.add(agent);
+    return {
+      agent,
+      operator: d?.operator ?? null,
+      delegationId: id ?? snapshot.activeDelegationId,
+      revoked: snapshot.revoked,
+      revokedAt:
+        snapshot.revokedAt === null
+          ? null
+          : new Date(snapshot.revokedAt).toISOString(),
+      revokedBy: snapshot.revokedBy,
+      limits: {
+        maxChanges: limits.maxChanges,
+        maxSpend: limits.maxSpend,
+        spendUnit: limits.spendUnit,
+        maxChangesPerHour: limits.maxChangesPerHour,
+        rollingWindowMs: limits.rollingWindowMs,
+        notBefore: snapshot.expiry.notBefore,
+        notAfter: snapshot.expiry.notAfter,
+      },
+      expiry: snapshot.expiry,
+      used: snapshot.used,
+      remaining: snapshot.remaining,
+      eligible: snapshot.eligible,
+      rejectionCode: snapshot.rejectionCode,
+      rejectionReason: snapshot.rejectionReason,
+      lastRejection: report.lastRejection,
+      checkpoint: snapshot.checkpoint,
+      events: report.events,
+      audit: report.audit,
+    };
+  }
+
+  async #initialLoad(): Promise<void> {
+    for (const key of await this.#backend.list('grant/')) {
+      const bytes = await this.#backend.get(key);
+      if (bytes === undefined) continue;
+      try {
+        const d = decodeRecord(bytes) as Delegation;
+        if (verifyDelegation(d)) {
+          this.#grants.set(d.agent, freezeDelegation(d));
+        }
+      } catch {
+        // Ignore corrupt legacy grant records.
+      }
+    }
+    for (const key of await this.#backend.list('revoked/')) {
+      this.#revoked.add(key.slice('revoked/'.length));
+    }
+    await this.sync();
+  }
+
+  async #resolveDelegation(agent: string): Promise<Delegation | undefined> {
+    const cached = this.#grants.get(agent);
+    if (cached !== undefined) return cached;
+    const bytes = await this.#backend.get(`grant/${agent}`);
+    if (bytes === undefined) return undefined;
+    // Sync before caching a fallback grant/ read so an older record cannot
+    // overwrite a narrower delegation applied concurrently from the log.
+    await this.sync();
+    const synced = this.#grants.get(agent);
+    if (synced !== undefined) return synced;
+    try {
+      const d = decodeRecord(bytes) as Delegation;
+      if (d.agent === agent && verifyDelegation(d)) {
+        const frozen = freezeDelegation(d);
+        this.#grants.set(agent, frozen);
+        return frozen;
+      }
+    } catch {
+      // Corrupt grant record confers no authority.
+    }
+    return undefined;
+  }
+
+  #applyLogEntry(entry: DelegationLogEntry): void {
+    if (entry.kind === 'grant') {
+      this.#grants.set(entry.delegation.agent, entry.delegation);
+    } else {
+      this.#revoked.add(entry.agent);
+    }
+  }
+
+  #appendLog(build: (seq: number) => DelegationLogEntry): Promise<boolean> {
+    return this.#withLogLock(async () => {
+      await this.#syncLocked();
+      for (let tries = 0; tries < APPEND_TRIES; tries++) {
+        const seq = this.#nextLogSeq;
+        const entry = build(seq);
+        const bytes = encodeRecord(entry);
+        const key = logKey(seq);
+        let won = false;
+        if (this.#backend.putIfAbsent !== undefined) {
+          won = await this.#backend.putIfAbsent(key, bytes);
+        } else if (hasConditionalWrites(this.#backend)) {
+          const res = await this.#backend.putIf(key, bytes, { absent: true });
+          won = res.status === 'written';
+        } else {
+          await this.#backend.put(key, bytes);
+          won = true;
+        }
+        if (won) {
+          this.#applyLogEntry(entry);
+          this.#nextLogSeq = seq + 1;
+          return true;
+        }
+        const existingBytes = await this.#backend.get(key);
+        if (existingBytes === undefined) continue;
+        const parsed = parseLogEntry(existingBytes, seq);
+        if (parsed === null) {
+          throw new BudgetStateError(
+            'corrupt_state',
+            `delegation log entry ${seq} is corrupt`
+          );
+        }
+        this.#applyLogEntry(parsed);
+        this.#nextLogSeq = seq + 1;
+      }
+      return false;
+    });
+  }
+
+  async #writeGrantRecord(delegation: Delegation): Promise<void> {
+    const key = `grant/${delegation.agent}`;
+    if (!hasConditionalWrites(this.#backend)) {
+      await this.#backend.put(key, encodeRecord(delegation));
+      return;
+    }
+    for (let i = 0; i < this.#maxRetries; i++) {
+      // Always publish the latest delegation in log order so a slower replica
+      // never overwrites a newer grant with an older one.
+      await this.sync();
+      const latest = this.#grants.get(delegation.agent) ?? delegation;
+      const existing = await this.#backend.getVersioned(key);
+      const res = await this.#backend.putIf(
+        key,
+        encodeRecord(latest),
+        existing === undefined
+          ? { absent: true }
+          : { version: existing.version }
+      );
+      if (res.status === 'written') return;
+    }
+    throw new Error(
+      `grant record for ${delegation.agent} kept contending during publish`
+    );
+  }
+
+  /**
+   * Migrates pre-THA-116 `meter/<agent>`, `meter-land/<head>/<agent>`, and
+   * `revoked/<agent>` records once into `budget/v1/` via conditional create.
+   * Untimestamped historical totals become lifetime totals only (never stamped
+   * into the active rolling window).
+   */
+  async #ensureMigrated(agent: string): Promise<void> {
+    if (this.#migrated.has(agent)) return;
+    let lifetimeChanges = 0;
+    let lifetimeSpend = 0;
+    let hasLegacy = false;
+    const legacyOps: LegacyOperationReceipt[] = [];
+
+    const meterBytes = await this.#backend.get(`meter/${agent}`);
+    if (meterBytes !== undefined) {
+      try {
+        const m = decodeRecord(meterBytes) as {
+          changes?: unknown;
+          spend?: unknown;
+        };
+        if (
+          typeof m.changes === 'number' &&
+          Number.isSafeInteger(m.changes) &&
+          m.changes >= 0 &&
+          typeof m.spend === 'number' &&
+          Number.isFinite(m.spend) &&
+          m.spend >= 0
+        ) {
+          lifetimeChanges += m.changes;
+          lifetimeSpend += m.spend;
+          hasLegacy = true;
+        }
+      } catch {
+        // Ignore unreadable legacy meter.
+      }
+    }
+
+    const encodedAgent = encodeURIComponent(agent);
+    for (const key of await this.#backend.list('meter-land/')) {
+      if (!key.endsWith(`/${encodedAgent}`)) continue;
+      const bytes = await this.#backend.get(key);
+      if (bytes === undefined) continue;
+      try {
+        const m = decodeRecord(bytes) as {
+          head?: unknown;
+          agent?: unknown;
+          changes?: unknown;
+          spend?: unknown;
+        };
+        if (
+          m.agent === agent &&
+          typeof m.head === 'string' &&
+          m.head.length > 0 &&
+          typeof m.changes === 'number' &&
+          Number.isSafeInteger(m.changes) &&
+          m.changes >= 0 &&
+          typeof m.spend === 'number' &&
+          Number.isFinite(m.spend) &&
+          m.spend >= 0
+        ) {
+          lifetimeChanges += m.changes;
+          lifetimeSpend += m.spend;
+          hasLegacy = true;
+          legacyOps.push({
+            operationId: m.head,
+            delegationId: null,
+            changes: m.changes,
+            spend: m.spend,
+            at: 0,
+          });
+        }
+      } catch {
+        // Ignore unreadable legacy delta.
+      }
+    }
+
+    const legacyRevoked =
+      this.#revoked.has(agent) ||
+      (await this.#backend.get(`revoked/${agent}`)) !== undefined;
+    if (legacyRevoked) {
+      this.#revoked.add(agent);
+      hasLegacy = true;
+    }
+
+    if (hasLegacy) {
+      const current = this.#grants.get(agent);
+      await this.#budget.seedLegacyBudget({
+        delegationKey: agent,
+        delegationId: current === undefined ? null : delegationId(current),
+        lifetimeChanges,
+        lifetimeSpend,
+        revoked: legacyRevoked,
+        operations: legacyOps,
+      });
+    }
+    this.#migrated.add(agent);
+  }
+}

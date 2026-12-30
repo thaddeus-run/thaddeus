@@ -1,4 +1,11 @@
-import { signDelegation } from '@thaddeus.run/agent';
+import {
+  DEFAULT_ROLLING_WINDOW_MS,
+  MAX_ROLLING_WINDOW_MS,
+  MIN_ROLLING_WINDOW_MS,
+  parseUtcTimestamp,
+  signDelegation,
+  SPEND_UNIT,
+} from '@thaddeus.run/agent';
 import {
   type AttestationSummary,
   Client,
@@ -3833,13 +3840,16 @@ async function dispatch(
             'max-changes': { type: 'string' },
             'max-spend': { type: 'string' },
             'max-changes-per-hour': { type: 'string' },
+            'not-before': { type: 'string' },
+            'not-after': { type: 'string' },
+            'rolling-window-ms': { type: 'string' },
           },
           allowPositionals: true,
         });
         const did = positionals[0];
         if (did === undefined) {
           throw usageError(
-            'usage: thaddeus grant <did> [--paths a,b] [--max-changes N] [--max-spend N] [--max-changes-per-hour N]'
+            'usage: thaddeus grant <did> [--paths a,b] [--max-changes N] [--max-spend N] [--max-changes-per-hour N] [--not-before ISO] [--not-after ISO] [--rolling-window-ms MS]'
           );
         }
         const root = requireRoot(env.cwd);
@@ -3876,8 +3886,8 @@ async function dispatch(
         ) {
           throw usageError(`invalid --max-spend: ${rawMaxSpend}`);
         }
-        // P9 rate window: absent = no hourly cap (null); 0 is legal (zero
-        // changes per hour).
+        // Rolling rate window: absent = no rate cap (null); 0 is legal (zero
+        // changes per window).
         const rawRate = values['max-changes-per-hour'];
         const maxChangesPerHour =
           rawRate !== undefined ? Number(rawRate) : null;
@@ -3888,6 +3898,57 @@ async function dispatch(
         ) {
           throw usageError(`invalid --max-changes-per-hour: ${rawRate}`);
         }
+        const rawNotBefore = values['not-before'];
+        let notBefore: string | null = null;
+        let notBeforeMs: number | null = null;
+        if (rawNotBefore !== undefined) {
+          try {
+            notBeforeMs = parseUtcTimestamp(rawNotBefore, '--not-before');
+            notBefore = rawNotBefore;
+          } catch (error) {
+            throw usageError(
+              error instanceof Error
+                ? error.message
+                : `invalid --not-before: ${rawNotBefore}`
+            );
+          }
+        }
+        const rawNotAfter = values['not-after'];
+        let notAfter: string | null = null;
+        let notAfterMs: number | null = null;
+        if (rawNotAfter !== undefined) {
+          try {
+            notAfterMs = parseUtcTimestamp(rawNotAfter, '--not-after');
+            notAfter = rawNotAfter;
+          } catch (error) {
+            throw usageError(
+              error instanceof Error
+                ? error.message
+                : `invalid --not-after: ${rawNotAfter}`
+            );
+          }
+        }
+        if (
+          notBeforeMs !== null &&
+          notAfterMs !== null &&
+          notBeforeMs >= notAfterMs
+        ) {
+          throw usageError('--not-before must be strictly before --not-after');
+        }
+        const rawWindowMs = values['rolling-window-ms'];
+        const rollingWindowMs =
+          rawWindowMs !== undefined ? Number(rawWindowMs) : null;
+        if (
+          rawWindowMs?.trim() === '' ||
+          (rollingWindowMs !== null &&
+            (!Number.isSafeInteger(rollingWindowMs) ||
+              rollingWindowMs < MIN_ROLLING_WINDOW_MS ||
+              rollingWindowMs > MAX_ROLLING_WINDOW_MS))
+        ) {
+          throw usageError(
+            `invalid --rolling-window-ms: ${rawWindowMs} (expected ${MIN_ROLLING_WINDOW_MS}..${MAX_ROLLING_WINDOW_MS})`
+          );
+        }
         const delegation = signDelegation(
           {
             agent: did,
@@ -3895,21 +3956,25 @@ async function dispatch(
             maxChanges,
             maxSpend,
             maxChangesPerHour,
+            not_before: notBefore,
+            not_after: notAfter,
+            rollingWindowMs,
+            spendUnit: SPEND_UNIT,
           },
           identity
         );
         const client = new Client(cfg.server, identity, env.fetchImpl);
         const g = await client.grant(cfg.repo, delegation);
-        // client.grant()'s response type mirrors the server's POST /grants ack,
-        // which predates P9 and doesn't echo maxChangesPerHour — so read the cap
-        // from the delegation we just signed (the same value the server received)
-        // rather than from `g`.
+        const windowSummary =
+          notBefore !== null || notAfter !== null
+            ? `, valid ${notBefore ?? '..'}..${notAfter ?? '..'}`
+            : '';
         out(
           `granted ${g.agent} → ${g.paths.join(', ')} (max ${g.maxChanges} changes${
             delegation.maxChangesPerHour == null
               ? ''
               : `, ${delegation.maxChangesPerHour}/h`
-          }, land limit ${g.maxSpend})`
+          }, land limit ${g.maxSpend}${windowSummary})`
         );
         // A delegation conveys WRITE authority only. To actually collaborate the
         // delegate also needs the decryption capability, so re-wrap every object
@@ -3932,7 +3997,13 @@ async function dispatch(
             paths: [...g.paths],
             maxChanges: g.maxChanges,
             maxSpend: g.maxSpend,
+            spendUnit: g.spendUnit ?? SPEND_UNIT,
             maxChangesPerHour: delegation.maxChangesPerHour ?? null,
+            not_before: delegation.not_before ?? null,
+            not_after: delegation.not_after ?? null,
+            rollingWindowMs:
+              delegation.rollingWindowMs ?? DEFAULT_ROLLING_WINDOW_MS,
+            delegationId: g.delegationId ?? null,
             shared,
           });
           return 0;
@@ -4023,6 +4094,45 @@ async function dispatch(
         const cfg = loadConfig(root);
         const identity = loadIdentity(env.home);
         const client = new Client(cfg.server, identity, env.fetchImpl);
+        const did = rest[0];
+        if (did !== undefined) {
+          const report = await client.grantBudget(cfg.repo, did);
+          if (json) {
+            emit(report);
+            return 0;
+          }
+          const stateLabel = report.eligible
+            ? 'eligible'
+            : `blocked (${report.rejectionCode}: ${report.rejectionReason})`;
+          out(`${report.agent}: ${stateLabel}`);
+          out(
+            `  expiry: ${report.expiry.status} (${report.expiry.notBefore ?? 'unbounded'} .. ${report.expiry.notAfter ?? 'unbounded'})`
+          );
+          out(
+            `  changes: ${report.used.lifetimeChanges}/${report.limits.maxChanges} (${report.remaining.lifetimeChanges} remaining)`
+          );
+          out(
+            `  spend: ${report.used.lifetimeSpend}/${report.limits.maxSpend} ${report.limits.spendUnit} (${report.remaining.lifetimeSpend} remaining)`
+          );
+          if (report.limits.maxChangesPerHour !== null) {
+            out(
+              `  rolling window (${report.limits.rollingWindowMs}ms): ${report.used.windowChanges}/${report.limits.maxChangesPerHour} (${report.remaining.windowChanges} remaining)`
+            );
+          }
+          out(
+            `  checkpoint: seq ${report.checkpoint.seq} (${report.checkpoint.hash.slice(0, 12)})`
+          );
+          const consumedEvents = report.events.filter(
+            (e) => e.kind === 'consume'
+          ).length;
+          out(`  events: ${report.events.length} (${consumedEvents} consumed)`);
+          if (report.lastRejection !== null) {
+            out(
+              `  last rejection: ${report.lastRejection.code ?? 'denied'} (${report.lastRejection.reason ?? 'rejected'})`
+            );
+          }
+          return 0;
+        }
         const grants = await client.listGrants(cfg.repo);
         if (json) {
           emit(
@@ -4031,7 +4141,11 @@ async function dispatch(
               paths: [...g.paths],
               maxChanges: g.maxChanges,
               maxSpend: g.maxSpend,
+              spendUnit: g.spendUnit ?? SPEND_UNIT,
               maxChangesPerHour: g.maxChangesPerHour ?? null,
+              not_before: g.not_before ?? null,
+              not_after: g.not_after ?? null,
+              rollingWindowMs: g.rollingWindowMs ?? DEFAULT_ROLLING_WINDOW_MS,
             }))
           );
           return 0;
@@ -4041,10 +4155,14 @@ async function dispatch(
           return 0;
         }
         for (const g of grants) {
+          const valid =
+            g.not_before != null || g.not_after != null
+              ? `, valid ${g.not_before ?? '..'}..${g.not_after ?? '..'}`
+              : '';
           out(
             `${g.agent} → ${g.paths.join(', ')} (max ${g.maxChanges} changes${
               g.maxChangesPerHour == null ? '' : `, ${g.maxChangesPerHour}/h`
-            }, land limit ${g.maxSpend})`
+            }, land limit ${g.maxSpend}${valid})`
           );
         }
         return 0;

@@ -7,7 +7,9 @@ import { beforeAll, describe, expect, test } from 'bun:test';
 import {
   type Delegation,
   type DelegationFields,
+  delegationId,
   signDelegation,
+  SPEND_UNIT,
   verifyDelegation,
 } from '../src/delegation';
 import { delegationPolicy } from '../src/policy';
@@ -122,6 +124,63 @@ describe('Delegation', () => {
     expect(verifyDelegation(zero)).toBe(true);
     const { maxChangesPerHour: _dropped, ...rest } = zero;
     expect(verifyDelegation({ ...rest, maxChangesPerHour: null })).toBe(false);
+  });
+
+  test('v2 delegations bind not_before, not_after, spendUnit, rollingWindowMs, and reject ambiguous dates', () => {
+    const [op, ag] = [id(), id()];
+    const v2 = grant(op, ag, {
+      not_before: '2026-12-01T00:00:00.000Z',
+      not_after: '2027-01-01T00:00:00.000Z',
+      spendUnit: SPEND_UNIT,
+      rollingWindowMs: 600_000,
+    });
+    expect(verifyDelegation(v2)).toBe(true);
+    expect(delegationId(v2)).toMatch(/^[0-9a-f]{64}$/);
+    expect(delegationId(v2)).toBe(delegationId({ ...v2 }));
+
+    const tamperFailures: string[] = [];
+    for (const [label, patch] of [
+      ['not_before', { not_before: '2026-11-01T00:00:00.000Z' }],
+      ['not_after', { not_after: '2028-01-01T00:00:00.000Z' }],
+      [
+        'strip-v2-to-v1',
+        {
+          not_before: null,
+          not_after: null,
+          spendUnit: null,
+          rollingWindowMs: null,
+        },
+      ],
+      ['rollingWindowMs', { rollingWindowMs: 120_000 }],
+      ['spendUnit', { spendUnit: null }],
+    ] as const) {
+      if (verifyDelegation({ ...v2, ...patch })) tamperFailures.push(label);
+    }
+    expect(tamperFailures).toEqual([]);
+
+    const badFailures: string[] = [];
+    for (const [label, bad] of [
+      ['offset-tz', { not_before: '2026-12-01T00:00:00+02:00' }],
+      ['date-only', { not_after: '2027-01-01' }],
+      ['bad-calendar', { not_before: '2026-02-30T00:00:00Z' }],
+      [
+        'inverted-window',
+        {
+          not_before: '2027-01-01T00:00:00Z',
+          not_after: '2027-01-01T00:00:00Z',
+        },
+      ],
+      ['bad-window-ms', { rollingWindowMs: 500 }],
+      ['bad-spend-unit', { spendUnit: 'usd' as unknown as typeof SPEND_UNIT }],
+    ] as const) {
+      try {
+        grant(op, ag, bad);
+        badFailures.push(label);
+      } catch {
+        // expected
+      }
+    }
+    expect(badFailures).toEqual([]);
   });
 });
 
@@ -261,5 +320,25 @@ describe('delegationPolicy', () => {
 
     reg.record(uncapped.did, 50);
     expect((await land(policy, uncapped, 'src/a.rs')).allow).toBe(true);
+  });
+
+  test('delegationPolicy enforces not_before and not_after boundaries', async () => {
+    const [op, ag] = [id(), id()];
+    let t = Date.parse('2026-12-01T00:00:00.000Z');
+    const reg = new AgentRegistry(() => t);
+    reg.register(
+      grant(op, ag, {
+        not_before: '2026-12-01T00:00:00.000Z',
+        not_after: '2026-12-01T01:00:00.000Z',
+      })
+    );
+    const policy = delegationPolicy(reg);
+
+    t -= 1;
+    expect((await land(policy, ag, 'src/a.rs')).allow).toBe(false);
+    t += 1;
+    expect((await land(policy, ag, 'src/a.rs')).allow).toBe(true);
+    t = Date.parse('2026-12-01T01:00:00.000Z');
+    expect((await land(policy, ag, 'src/a.rs')).allow).toBe(false);
   });
 });

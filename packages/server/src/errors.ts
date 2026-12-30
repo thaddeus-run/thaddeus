@@ -89,6 +89,13 @@ export const SERVER_ERROR_CODES: Readonly<Record<string, readonly number[]>> = {
   stale: [409],
   bootstrap_required: [428],
   revoked: [403, 409],
+  not_yet_valid: [403],
+  expired: [403],
+  unverified_spend: [400],
+  budget_storage_unavailable: [503],
+  clock_skew: [503],
+  stale_counter: [503],
+  corrupt_state: [503],
   unknown_heads: [400],
   // Signed head records: the log's head verification codes. A record the
   // server cannot decode or that fails a snapshot check answers 400; a chain

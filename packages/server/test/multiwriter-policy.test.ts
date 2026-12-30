@@ -1,8 +1,15 @@
+import { signDelegation, SPEND_UNIT } from '@thaddeus.run/agent';
 import { Identity, ready } from '@thaddeus.run/identity';
 import { MemoryBackend } from '@thaddeus.run/persist';
-import { scoped } from '@thaddeus.run/store';
+import {
+  BackendError,
+  type ExpectedValue,
+  type PutIfResult,
+  scoped,
+} from '@thaddeus.run/store';
 import { beforeAll, describe, expect, test } from 'bun:test';
 
+import { encodeDelegation } from '../src/dto';
 import type { RepoPolicyRecord } from '../src/index';
 import { normalizeRepoPolicy } from '../src/repo-policy';
 import { createServer, type Server } from '../src/server';
@@ -18,6 +25,7 @@ import {
   landBody,
   post,
   push,
+  signedReq,
 } from './helpers';
 
 beforeAll(ready);
@@ -31,13 +39,36 @@ class FailFirstLandWrite extends MemoryBackend {
   #failed = false;
   failure: 'meter-write' | 'meter-reply' | 'head-reply' = 'meter-write';
   override async putIfAbsent(key: string, bytes: Uint8Array): Promise<boolean> {
-    const target = this.failure === 'head-reply' ? '/head/' : '/meter-land/';
-    if (!this.#failed && key.includes(target)) {
+    if (
+      this.failure === 'head-reply' &&
+      !this.#failed &&
+      key.includes('/head/')
+    ) {
       this.#failed = true;
-      if (this.failure !== 'meter-write') await super.putIfAbsent(key, bytes);
+      await super.putIfAbsent(key, bytes);
       throw new Error(`injected ${this.failure} failure`);
     }
     return super.putIfAbsent(key, bytes);
+  }
+  override async putIf(
+    key: string,
+    bytes: Uint8Array,
+    expected: ExpectedValue
+  ): Promise<PutIfResult> {
+    if (
+      this.failure !== 'head-reply' &&
+      !this.#failed &&
+      key.includes('/budget/v1/') &&
+      key.endsWith('/state')
+    ) {
+      this.#failed = true;
+      if (this.failure === 'meter-write') {
+        throw new BackendError('unavailable', 'injected meter-write failure');
+      }
+      await super.putIf(key, bytes, expected);
+      throw new Error('injected meter-reply failure');
+    }
+    return super.putIf(key, bytes, expected);
   }
 }
 
@@ -139,7 +170,9 @@ describe('multi-writer enforcement and repo policy', () => {
   });
 
   test('durable maxChanges budget survives restart and recovers failed meter-delta writes', async () => {
-    for (const backend of [new MemoryBackend(), new FailFirstLandWrite()]) {
+    const lostReply = new FailFirstLandWrite();
+    lostReply.failure = 'meter-reply';
+    for (const backend of [new MemoryBackend(), lostReply]) {
       const owner = Identity.create();
       const agent = Identity.create();
       const srv = createServer({ backend });
@@ -190,14 +223,26 @@ describe('multi-writer enforcement and repo policy', () => {
         return heads;
       };
       const batch = [...(await upload('a')), ...(await upload('b'))];
-      const submit = (heads: string[]) => json(land(srv, 'r', heads, owner));
+      const submit = (heads: string[]) => land(srv, 'r', heads, owner);
       if (failure === 'head-reply') {
         await expectRejects(submit(batch));
+      } else if (failure === 'meter-write') {
+        // Storage unavailable fails closed with 503; retry succeeds cleanly.
+        const failed = await submit(batch);
+        expect(failed.status).toBe(503);
+        expect((await failed.json()) as Record<string, unknown>).toMatchObject({
+          code: 'budget_storage_unavailable',
+        });
+        expect(await json(submit(batch))).toMatchObject({ landed: true });
       } else {
-        expect(await submit(batch)).toMatchObject({ landed: true });
+        expect(await json(submit(batch))).toMatchObject({ landed: true });
       }
-      expect(await submit(batch)).toMatchObject({ code: 'nothing_to_land' });
-      expect(await submit(await upload('c'))).toMatchObject({ landed: true });
+      expect(await json(submit(batch))).toMatchObject({
+        code: 'nothing_to_land',
+      });
+      expect(await json(submit(await upload('c')))).toMatchObject({
+        landed: true,
+      });
       const last = await upload('d');
       for (const server of [srv, createServer({ backend })]) {
         expect(await json(land(server, 'r', last, owner))).toMatchObject({
@@ -209,48 +254,278 @@ describe('multi-writer enforcement and repo policy', () => {
     }
   });
 
-  test('restart replays durable meter without stamping the current hour (P9)', async () => {
+  test('THA-116: rolling hourly rate window survives restart and reopens after one hour', async () => {
     const owner = Identity.create();
     const agent = Identity.create();
     const backend = new MemoryBackend();
-    const srv = createServer({ backend });
-    await createRepo(srv, 'r', owner);
-    await grantAgent(srv, 'r', agent, owner, { maxChangesPerHour: 1 });
+    let nowMs = Date.parse('2026-12-20T12:00:00.000Z');
+    const clock = () => new Date(nowMs).toISOString();
+    const srv = createServer({ backend, now: clock });
+    await createRepo(srv, 'r', owner, clock());
+    await grantAgent(srv, 'r', agent, owner, {
+      maxChangesPerHour: 1,
+      now: clock(),
+    });
 
+    const first = await commitLocal(agent, 'a.txt');
     expect(
-      (
-        await pushAndLand(
+      (await post(srv, '/repos/r/push', first.bundle, agent, clock())).status
+    ).toBe(200);
+    expect(
+      await json(
+        post(
           srv,
-          'r',
-          await commitLocal(agent, 'a.txt'),
-          agent,
-          owner
+          '/repos/r/land',
+          await landBody(srv.fetch, 'r', first.heads, owner),
+          owner,
+          clock()
         )
-      ).landed
-    ).toBe(true);
+      )
+    ).toMatchObject({ landed: true });
 
-    const srv2 = createServer({ backend });
+    // Fresh server after restart still enforces the active rolling window.
+    const srv2 = createServer({ backend, now: clock });
+    const second = await commitLocal(agent, 'b.txt');
     expect(
-      (
-        await pushAndLand(
+      (await post(srv2, '/repos/r/push', second.bundle, agent, clock())).status
+    ).toBe(200);
+    expect(
+      await json(
+        post(
           srv2,
-          'r',
-          await commitLocal(agent, 'b.txt'),
-          agent,
-          owner
+          '/repos/r/land',
+          await landBody(srv2.fetch, 'r', second.heads, owner),
+          owner,
+          clock()
         )
-      ).landed
-    ).toBe(true);
+      )
+    ).toMatchObject({
+      landed: false,
+      code: 'delegation_denied',
+      budgetCode: 'rate_window_exceeded',
+    });
 
-    const third = await pushAndLand(
-      srv2,
-      'r',
-      await commitLocal(agent, 'c.txt'),
-      agent,
+    // Advancing past one hour reopens the rolling window cleanly.
+    nowMs += 3_600_000;
+    expect(
+      await json(
+        post(
+          srv2,
+          '/repos/r/land',
+          await landBody(srv2.fetch, 'r', second.heads, owner),
+          owner,
+          clock()
+        )
+      )
+    ).toMatchObject({ landed: true });
+  });
+
+  test('THA-116: unverified spend rejected, expiry/revocation enforced across replicas, audit API redacts private content, and outage fails closed', async () => {
+    class OutageBackend extends MemoryBackend {
+      offline = false;
+      override async getVersioned(key: string) {
+        if (this.offline && key.includes('/budget/v1/')) {
+          throw new BackendError('unavailable', 'backend partitioned');
+        }
+        return super.getVersioned(key);
+      }
+    }
+    const owner = Identity.create();
+    const agent = Identity.create();
+    const stranger = Identity.create();
+    const backend = new OutageBackend();
+    let nowMs = Date.parse('2026-12-20T10:00:00.000Z');
+    const clock = () => new Date(nowMs).toISOString();
+    const srvA = createServer({ backend, now: clock });
+    const srvB = createServer({ backend, now: clock });
+    await createRepo(srvA, 'r', owner, clock());
+
+    const delegation = signDelegation(
+      {
+        agent: agent.did,
+        paths: ['private-dir/**'],
+        maxChanges: 3,
+        maxSpend: 2,
+        maxChangesPerHour: 2,
+        not_before: '2026-12-20T10:05:00.000Z',
+        not_after: '2026-12-20T11:00:00.000Z',
+        spendUnit: SPEND_UNIT,
+      },
       owner
     );
-    expect(third.landed).toBe(false);
-    expect(third.reason?.toLowerCase()).toContain('hourly rate window');
+    expect(
+      (
+        await post(
+          srvA,
+          '/repos/r/grants',
+          { delegation: encodeDelegation(delegation) },
+          owner,
+          clock()
+        )
+      ).status
+    ).toBe(200);
+
+    // Before not_before: peer replica rejects push with 403 not_yet_valid.
+    const secretChange = await commitLocal(agent, 'private-dir/secret.env', {
+      content: 'TOP_SECRET_PAYLOAD',
+    });
+    const earlyPush = await post(
+      srvB,
+      '/repos/r/push',
+      secretChange.bundle,
+      agent,
+      clock()
+    );
+    expect(earlyPush.status).toBe(403);
+    expect(await earlyPush.json()).toMatchObject({ code: 'not_yet_valid' });
+
+    // Enter validity window.
+    nowMs = Date.parse('2026-12-20T10:05:00.000Z');
+    expect(
+      (await post(srvA, '/repos/r/push', secretChange.bundle, agent, clock()))
+        .status
+    ).toBe(200);
+
+    // Server refuses client-reported spend/cost/meter without verifiable evidence.
+    for (const field of ['spend', 'cost', 'meter'] as const) {
+      const badBody = await landBody(
+        srvA.fetch,
+        'r',
+        secretChange.heads,
+        owner,
+        'main',
+        { [field]: 0 }
+      );
+      const badRes = await post(srvA, '/repos/r/land', badBody, owner, clock());
+      expect(badRes.status).toBe(400);
+      expect(await badRes.json()).toMatchObject({ code: 'unverified_spend' });
+    }
+
+    // Legitimate land consumes atomically; budget audit API enforces auth & privacy.
+    expect(
+      await json(
+        post(
+          srvA,
+          '/repos/r/land',
+          await landBody(srvA.fetch, 'r', secretChange.heads, owner),
+          owner,
+          clock()
+        )
+      )
+    ).toMatchObject({ landed: true });
+
+    const budgetPath = `/repos/r/grants/${encodeURIComponent(agent.did)}/budget`;
+    expect((await get(srvB, budgetPath)).status).toBe(401);
+    expect(
+      (
+        await srvB.fetch(
+          signedReq('GET', budgetPath, stranger, undefined, clock())
+        )
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await srvB.fetch(
+          signedReq(
+            'GET',
+            `/repos/r/grants/${encodeURIComponent(stranger.did)}/budget`,
+            owner,
+            undefined,
+            clock()
+          )
+        )
+      ).status
+    ).toBe(404);
+
+    // Both owner and delegate can inspect authoritative budget on peer replica.
+    for (const viewer of [owner, agent]) {
+      const res = await srvB.fetch(
+        signedReq('GET', budgetPath, viewer, undefined, clock())
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(body).toMatchObject({
+        repo: 'r',
+        agent: agent.did,
+        eligible: true,
+        used: { lifetimeChanges: 1, lifetimeSpend: 1, windowChanges: 1 },
+        remaining: { lifetimeChanges: 2, lifetimeSpend: 1, windowChanges: 1 },
+        expiry: { status: 'active', notAfter: '2026-12-20T11:00:00.000Z' },
+      });
+      expect((body.checkpoint as { seq: number }).seq).toBe(1);
+      expect((body.events as unknown[]).length).toBe(1);
+      const text = JSON.stringify(body);
+      expect(text).not.toContain('TOP_SECRET_PAYLOAD');
+      expect(text).not.toContain('secret.env');
+      expect(text).not.toContain('private-dir');
+    }
+
+    // Backend partition fails closed with 503 on push and budget read.
+    backend.offline = true;
+    const offlinePush = await post(
+      srvB,
+      '/repos/r/push',
+      (await commitLocal(agent, 'private-dir/p.txt')).bundle,
+      agent,
+      clock()
+    );
+    expect(offlinePush.status).toBe(503);
+    expect(await offlinePush.json()).toMatchObject({
+      code: 'budget_storage_unavailable',
+    });
+    expect(
+      (
+        await srvB.fetch(
+          signedReq('GET', budgetPath, owner, undefined, clock())
+        )
+      ).status
+    ).toBe(503);
+    backend.offline = false;
+
+    // Past not_after: push fails 403 expired; audit explains expiry.
+    nowMs = Date.parse('2026-12-20T11:00:00.000Z');
+    const expPush = await post(
+      srvB,
+      '/repos/r/push',
+      (await commitLocal(agent, 'private-dir/late.txt')).bundle,
+      agent,
+      clock()
+    );
+    expect(expPush.status).toBe(403);
+    expect(await expPush.json()).toMatchObject({ code: 'expired' });
+    const expReport = (await (
+      await srvB.fetch(signedReq('GET', budgetPath, owner, undefined, clock()))
+    ).json()) as Record<string, unknown>;
+    expect(expReport).toMatchObject({
+      eligible: false,
+      rejectionCode: 'expired',
+      expiry: { status: 'expired', expiresInMs: 0 },
+    });
+
+    // Revocation on srvA immediately propagates to srvB.
+    expect(
+      (
+        await post(
+          srvA,
+          '/repos/r/revoke',
+          { agent: agent.did },
+          owner,
+          clock()
+        )
+      ).status
+    ).toBe(200);
+    const grantsOnB = (await (await get(srvB, '/repos/r/grants')).json()) as {
+      grants: unknown[];
+    };
+    expect(grantsOnB.grants).toHaveLength(0);
+    const revReport = (await (
+      await srvB.fetch(signedReq('GET', budgetPath, owner, undefined, clock()))
+    ).json()) as Record<string, unknown>;
+    expect(revReport).toMatchObject({
+      revoked: true,
+      eligible: false,
+      rejectionCode: 'revoked',
+    });
   });
 
   test('policy CRUD, durability, validation, release normalization, and corrupt fail-closed', async () => {

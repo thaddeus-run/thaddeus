@@ -1,4 +1,9 @@
-import { type Delegation, verifyDelegation } from '@thaddeus.run/agent';
+import {
+  type Delegation,
+  type DelegationBudgetReport,
+  type SpendUnit,
+  verifyDelegation,
+} from '@thaddeus.run/agent';
 import { type SymbolOp, SymbolOpLog } from '@thaddeus.run/graph';
 import { type Identity, PublicIdentity } from '@thaddeus.run/identity';
 import {
@@ -61,6 +66,7 @@ import {
 } from '@thaddeus.run/server/protocol';
 import {
   type Backend,
+  type BudgetCheckpoint,
   type Capability,
   type EncryptedObject,
   type Ref,
@@ -143,6 +149,8 @@ export interface LandOutcome {
   // delegation_denied, policy_denied or nothing_to_land. A server older than
   // these codes sends none.
   code?: string;
+  budgetCode?: string;
+  checkpoint?: BudgetCheckpoint;
   attestations?: AttestationSummary;
 }
 
@@ -170,6 +178,23 @@ export interface ViewsPage {
 export interface ReleasesPage {
   readonly releases: readonly Release[];
   readonly nextCursor: string | null;
+}
+
+export interface RepoDelegationBudget extends DelegationBudgetReport {
+  readonly repo: string;
+}
+
+export interface GrantOutcome {
+  readonly agent: string;
+  readonly paths: string[];
+  readonly maxChanges: number;
+  readonly maxSpend: number;
+  readonly spendUnit?: SpendUnit;
+  readonly maxChangesPerHour?: number | null;
+  readonly not_before?: string | null;
+  readonly not_after?: string | null;
+  readonly rollingWindowMs?: number;
+  readonly delegationId?: string;
 }
 
 export interface GrantsPage {
@@ -1527,6 +1552,12 @@ export class Client {
         conflicts: body.conflicts,
         ...(body.reason === undefined ? {} : { reason: body.reason }),
         ...(body.code === undefined ? {} : { code: body.code }),
+        ...(body.budgetCode === undefined
+          ? {}
+          : { budgetCode: body.budgetCode }),
+        ...(body.checkpoint === undefined
+          ? {}
+          : { checkpoint: body.checkpoint }),
       };
     }
     if (body.head === undefined) {
@@ -1710,15 +1741,7 @@ export class Client {
   }
 
   // Owner: register an owner-signed delegation granting `delegation.agent` push.
-  async grant(
-    name: string,
-    delegation: Delegation
-  ): Promise<{
-    agent: string;
-    paths: string[];
-    maxChanges: number;
-    maxSpend: number;
-  }> {
+  async grant(name: string, delegation: Delegation): Promise<GrantOutcome> {
     const res = await this.#signed(
       'POST',
       `/repos/${encodeURIComponent(name)}/grants`,
@@ -1726,12 +1749,26 @@ export class Client {
         delegation: encodeDelegation(delegation),
       }
     );
-    return (await this.#ok(res)) as {
-      agent: string;
-      paths: string[];
-      maxChanges: number;
-      maxSpend: number;
-    };
+    return (await this.#ok(res)) as GrantOutcome;
+  }
+
+  /**
+   * Inspects one delegate's durable budget, expiry, remaining allowance,
+   * consumed events, rejection reason, and authoritative checkpoint. Requires
+   * signing as either the repository owner or the delegate itself.
+   */
+  async grantBudget(
+    name: string,
+    agent: string,
+    options: { readonly eventsLimit?: number } = {}
+  ): Promise<RepoDelegationBudget> {
+    const path = `/repos/${encodeURIComponent(name)}/grants/${encodeURIComponent(agent)}/budget`;
+    const query =
+      options.eventsLimit === undefined
+        ? ''
+        : `?eventsLimit=${encodeURIComponent(String(options.eventsLimit))}`;
+    const res = await this.#signedGet(path, query);
+    return (await this.#ok(res)) as RepoDelegationBudget;
   }
 
   // Owner: revoke a delegate (terminal).
@@ -1940,6 +1977,29 @@ export class Client {
       throw new ClientError('bad_cursor', 'malformed pagination cursor');
     }
     return value;
+  }
+
+  // Signed GET with empty body (query string is excluded from signed pathname,
+  // matching server verifyRequest).
+  async #signedGet(path: string, query = ''): Promise<Response> {
+    const h = signRequest(
+      'GET',
+      path,
+      new Uint8Array(0),
+      this.#identity,
+      new Date().toISOString()
+    );
+    return this.#fetch(
+      new Request(`${this.#server}${path}${query}`, {
+        method: 'GET',
+        headers: {
+          'x-thaddeus-did': h.did,
+          'x-thaddeus-timestamp': h.timestamp,
+          'x-thaddeus-nonce': h.nonce,
+          'x-thaddeus-signature': h.signature,
+        },
+      })
+    );
   }
 
   // POST a JSON body with the signed-request envelope.
