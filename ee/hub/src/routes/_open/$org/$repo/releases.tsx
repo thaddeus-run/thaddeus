@@ -499,8 +499,12 @@ function TagList({ first }: { first: Extract<Releases, { kind: 'list' }> }) {
   const [loading, setLoading] = useState(false);
   if (more === 'failed') return <LoadFailure />;
   const page = more ?? first;
-  if (page.tags.length === 0)
+  if (page.tags.length === 0) {
+    if (page.sourceFailed) {
+      return more !== undefined ? <LoadFailure /> : null;
+    }
     return <p className={SECTION}>No releases yet.</p>;
+  }
 
   async function load(cursor: string) {
     setLoading(true);
@@ -516,7 +520,17 @@ function TagList({ first }: { first: Extract<Releases, { kind: 'list' }> }) {
           ],
         });
       } else {
-        setMore('failed');
+        const serviceTags = page.tags.filter((t) => t.origin === 'service');
+        if (serviceTags.length > 0) {
+          setMore({
+            ...page,
+            tags: serviceTags,
+            next: null,
+            sourceFailed: true,
+          });
+        } else {
+          setMore('failed');
+        }
       }
     } catch {
       setMore('failed');
@@ -528,6 +542,7 @@ function TagList({ first }: { first: Extract<Releases, { kind: 'list' }> }) {
   const next = page.next;
   return (
     <>
+      {more !== undefined && more.sourceFailed && <LoadFailure />}
       <ul className="panel divide-rule divide-y">
         {page.tags.map((entry) => (
           <li
@@ -781,23 +796,28 @@ function ServiceReleaseMeta({
         </dd>
         <dt className="text-muted">Revision</dt>
         <dd className="font-mono wrap-anywhere">
-          {release.revision}{' '}
-          <Link
-            className="lnk font-sans"
-            to="/$org/$repo/tree/$"
-            params={{ ...params, _splat: '' }}
-            search={{ at: release.version }}
-          >
-            Files
-          </Link>{' '}
-          ·{' '}
-          <Link
-            className="lnk font-sans"
-            to="/$org/$repo/why/$version"
-            params={{ ...params, version: String(release.version) }}
-          >
-            Why
-          </Link>
+          {release.revision}
+          {release.view === 'main' && (
+            <>
+              {' '}
+              <Link
+                className="lnk font-sans"
+                to="/$org/$repo/tree/$"
+                params={{ ...params, _splat: '' }}
+                search={{ at: release.version }}
+              >
+                Files
+              </Link>{' '}
+              ·{' '}
+              <Link
+                className="lnk font-sans"
+                to="/$org/$repo/why/$version"
+                params={{ ...params, version: String(release.version) }}
+              >
+                Why
+              </Link>
+            </>
+          )}
         </dd>
         <dt className="text-muted">Head</dt>
         <dd className="font-mono wrap-anywhere">{release.head}</dd>

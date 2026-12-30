@@ -1,4 +1,8 @@
-import type { EvidenceRecord, PrincipalKind } from '@thaddeus.run/authority';
+import type {
+  EvidenceRecord,
+  Grant,
+  PrincipalKind,
+} from '@thaddeus.run/authority';
 import { ready } from '@thaddeus.run/identity';
 import {
   decodeHeadRecord,
@@ -363,6 +367,56 @@ async function checkSource(
     throw new Error('Source history changed');
 }
 
+const SERVICE_CURSOR_PREFIX = 'svc:';
+// oxlint-disable-next-line no-control-regex
+const CURSOR_CONTROL = /[\u0000-\u001f\u007f]/;
+
+function encodeServiceCursor(tag: string): string {
+  return `${SERVICE_CURSOR_PREFIX}${Buffer.from(tag, 'utf8').toString('base64url')}`;
+}
+
+function decodeServiceCursor(value: string): string | null {
+  if (!value.startsWith(SERVICE_CURSOR_PREFIX)) return null;
+  const encoded = value.slice(SERVICE_CURSOR_PREFIX.length);
+  if (encoded === '' || !/^[A-Za-z0-9_-]+$/.test(encoded)) return null;
+  try {
+    const bytes = Buffer.from(encoded, 'base64url');
+    if (bytes.toString('base64url') !== encoded) return null;
+    const tag = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    if (
+      tag.length === 0 ||
+      tag.length > 256 ||
+      tag.trim() !== tag ||
+      tag === '.' ||
+      tag === '..' ||
+      CURSOR_CONTROL.test(tag)
+    ) {
+      return null;
+    }
+    return tag;
+  } catch {
+    return null;
+  }
+}
+
+async function filterSourceCollisions(
+  open: OpenRepo,
+  tenant: ReturnType<typeof tenantOf>,
+  tags: readonly SourceTag[]
+): Promise<SourceTag[]> {
+  if (tags.length === 0) return [];
+  const existing = new Set(
+    tenantValue(
+      open,
+      await tenant.existingReleaseTags(
+        await open.sign(open.paths, open.except),
+        tags.map((t) => t.tag)
+      )
+    )
+  );
+  return tags.filter((t) => !existing.has(t.tag));
+}
+
 function cursor(value: unknown): string {
   if (typeof value !== 'string' || !/^[\w-]{43}$/.test(value))
     throw new Error('Invalid source cursor');
@@ -492,6 +546,19 @@ async function listSourceTags(
   return { tags: [...tags.values()], next };
 }
 
+function canIntegrateWholeRepo(
+  grants: readonly Grant[],
+  repo: string
+): boolean {
+  const mine = grants.filter(
+    (g) => g.repo === repo && g.scopes.includes('integrate')
+  );
+  return (
+    mine.some((g) => g.symbols === undefined && g.paths.includes('**')) &&
+    mine.every((g) => (g.except?.length ?? 0) === 0)
+  );
+}
+
 // Only a signed-in member with whole-repository integrate access sees the
 // release candidate. Always sign with the member's own web key, never the
 // public reader, even on a public repository.
@@ -505,12 +572,7 @@ async function loadReleaseCandidate(
   if (
     mine === null ||
     mine.id !== open.orgId ||
-    !mine.grants.some(
-      (g) =>
-        g.repo === open.repo &&
-        g.scopes.includes('integrate') &&
-        g.symbols === undefined
-    )
+    !canIntegrateWholeRepo(mine.grants, open.repo)
   ) {
     return null;
   }
@@ -622,11 +684,55 @@ export async function loadReleases(
   }
 
   if (after !== undefined) {
+    if (after.startsWith(SERVICE_CURSOR_PREFIX)) {
+      const afterTag = decodeServiceCursor(after);
+      if (afterTag === null) return { kind: 'failed' };
+      const stored = tenantValue(
+        open,
+        await tenant.listReleases(
+          await open.sign(open.paths, open.except),
+          afterTag
+        )
+      );
+      const serviceTags: Tag[] = stored.releases.map(serviceSummary);
+      if (stored.next !== null) {
+        return {
+          kind: 'list',
+          tags: serviceTags,
+          next: encodeServiceCursor(stored.next),
+          sourceFailed: false,
+          candidate: null,
+        };
+      }
+      const fromSource = await readSourcePage(open);
+      if (fromSource.kind === 'list') {
+        const sourceTags = await filterSourceCollisions(
+          open,
+          tenant,
+          fromSource.tags
+        );
+        return {
+          kind: 'list',
+          tags: [...serviceTags, ...sourceTags],
+          next: fromSource.next,
+          sourceFailed: false,
+          candidate: null,
+        };
+      }
+      return {
+        kind: 'list',
+        tags: serviceTags,
+        next: null,
+        sourceFailed: fromSource.kind === 'failed',
+        candidate: null,
+      };
+    }
     const page = await readSourcePage(open, undefined, after);
     if (page.kind !== 'list') return { kind: 'failed' };
+    const tags = await filterSourceCollisions(open, tenant, page.tags);
     return {
       kind: 'list',
-      tags: page.tags,
+      tags,
       next: page.next,
       sourceFailed: false,
       candidate: null,
@@ -637,9 +743,18 @@ export async function loadReleases(
     open,
     await tenant.listReleases(await open.sign(open.paths, open.except))
   );
-  const serviceTags: Tag[] = stored.map(serviceSummary);
-  const seen = new Set(serviceTags.map((t) => t.tag));
+  const serviceTags: Tag[] = stored.releases.map(serviceSummary);
   const candidate = await loadReleaseCandidate(viewer, handle, open);
+  if (stored.next !== null) {
+    return {
+      kind: 'list',
+      tags: serviceTags,
+      next: encodeServiceCursor(stored.next),
+      sourceFailed: false,
+      candidate,
+    };
+  }
+  const seen = new Set(serviceTags.map((t) => t.tag));
   const fromSource = await readSourcePage(open);
 
   if (fromSource.kind === 'list') {
@@ -678,16 +793,6 @@ export async function createReleaseFromWeb(
   if (!REPO.test(repo)) throw notFound();
   const mine = await membershipOrMoved(handle, viewer.user.id);
   if (mine === null) throw notFound();
-  const [row] = await db()
-    .select({
-      cutoverAt: repositories.cutoverAt,
-      withdrawnAt: repositories.withdrawnAt,
-    })
-    .from(repositories)
-    .where(and(eq(repositories.orgId, mine.id), eq(repositories.name, repo)));
-  if (row === undefined || row.cutoverAt === null || row.withdrawnAt !== null) {
-    throw notFound();
-  }
   const limits = await charge({
     orgId: mine.id,
     who: 'member',
@@ -695,6 +800,21 @@ export async function createReleaseFromWeb(
     group: 'manage',
     limited: true,
   });
+  const [row] = await db()
+    .select({
+      cutoverAt: repositories.cutoverAt,
+      withdrawnAt: repositories.withdrawnAt,
+    })
+    .from(repositories)
+    .where(and(eq(repositories.orgId, mine.id), eq(repositories.name, repo)));
+  if (
+    row === undefined ||
+    row.cutoverAt === null ||
+    row.withdrawnAt !== null ||
+    !canIntegrateWholeRepo(mine.grants, repo)
+  ) {
+    throw notFound();
+  }
   const storage = (limits ?? (await orgLimits(mine.id))).storage;
   const raw = await jsonBody<Record<string, unknown>>(request);
   let input: CreateReleaseInput;

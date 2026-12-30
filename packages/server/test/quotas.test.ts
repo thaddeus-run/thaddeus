@@ -175,18 +175,20 @@ describe('server quotas', () => {
 
     const a = await makeObject(owner, 'a');
     const c = await makeObject(owner, 'c');
-    const race = await Promise.all([
+    const [first, second] = await Promise.all([
       push(srv, owner, 'two', a.bundle, time),
       push(srv, owner, 'two', c.bundle, time),
     ]);
+    const race = [first, second];
     expect(race.map((r) => r.status).sort()).toEqual([200, 429]);
     expect(await race.find((r) => r.status === 429)!.json()).toMatchObject({
       code: 'object_creation_rate_limited',
     });
+    const retry = first.status === 429 ? a.bundle : c.bundle;
     srv = createServer(cfg);
-    expect((await push(srv, owner, 'two', c.bundle, time)).status).toBe(429);
+    expect((await push(srv, owner, 'two', retry, time)).status).toBe(429);
     time += 1_500;
-    expect((await push(srv, owner, 'two', c.bundle, time)).status).toBe(200);
+    expect((await push(srv, owner, 'two', retry, time)).status).toBe(200);
   });
 
   test('object count/bytes aggregate across repos, inclusive byte cap, free duplicates, and delegate bills owner', async () => {

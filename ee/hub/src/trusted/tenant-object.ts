@@ -86,13 +86,14 @@ import {
 import { rootKey, serviceSigner } from './keys';
 import {
   createServiceRelease,
+  existingServiceReleaseTags,
   getServiceRelease,
   inspectReleaseCandidate,
   listServiceReleases,
   type ReleaseCandidate,
   type ServiceReleaseRecord,
   type StoredReleaseDetail,
-  type StoredReleaseSummary,
+  type StoredReleasePage,
 } from './releases';
 import { type Decision, type ReviewPage, reviewPage } from './review';
 import { collectRunOutput, type OutputRequest, runOutput } from './run-output';
@@ -821,10 +822,27 @@ export class TenantObject extends DurableObject<HubEnv> {
     });
   }
 
-  /** Service-authorized releases stored for a repository, verified on read. */
-  async listReleases(signed: Signed): Promise<Outcome<StoredReleaseSummary[]>> {
+  /** Bounded page of service-authorized releases, verified on read. */
+  async listReleases(
+    signed: Signed,
+    after?: string
+  ): Promise<Outcome<StoredReleasePage>> {
     return this.#read(signed, (_, auth) =>
-      listServiceReleases(this.#svc(), auth)
+      listServiceReleases(
+        this.#svc(),
+        auth,
+        after === undefined ? undefined : { after }
+      )
+    );
+  }
+
+  /** Service release tags present among `tags`, for source pagination precedence. */
+  async existingReleaseTags(
+    signed: Signed,
+    tags: readonly string[]
+  ): Promise<Outcome<string[]>> {
+    return this.#read(signed, (_, auth) =>
+      existingServiceReleaseTags(this.#svc(), auth, tags)
     );
   }
 

@@ -2070,7 +2070,8 @@ describe('remote workspaces through signed hub routes', () => {
       targetTenant: string,
       token: string,
       signer: Identity,
-      body: unknown
+      body: unknown,
+      options?: { readonly keepalive?: boolean }
     ) => {
       const path = `/api/trusted/${targetOrg}/app/releases`;
       const bytes = encodeRecord(body);
@@ -2084,6 +2085,9 @@ describe('remote workspaces through signed hub routes', () => {
       const proof = proveAction(signer, token, action);
       const res = await fetch(`${dev.base}${path}`, {
         method: 'POST',
+        ...(options?.keepalive === undefined
+          ? {}
+          : { keepalive: options.keepalive }),
         headers: {
           'content-type': 'application/json',
           'x-thaddeus-token': token,
@@ -2181,8 +2185,11 @@ describe('remote workspaces through signed hub routes', () => {
         attempt: 'rel-attempt-1',
       };
 
-      // Denied requests: read-only member, narrow grant, outsider (second tenant), cross-origin.
+      // Denied requests: read-only member (including malformed probe), narrow grant, outsider (second tenant), cross-origin.
       expect((await dave.json(`/api/releases/${org}/app`, req1)).status).toBe(
+        404
+      );
+      expect((await dave.json(`/api/releases/${org}/app`, {})).status).toBe(
         404
       );
       expect(
@@ -2334,7 +2341,8 @@ describe('remote workspaces through signed hub routes', () => {
           notes: content.notes,
           attempt: 'rel-bad-claim',
           actorClaims: [badClaim],
-        }
+        },
+        { keepalive: false }
       );
       expect([badClaimRes.status, badClaimRes.body.error]).toEqual([
         400,

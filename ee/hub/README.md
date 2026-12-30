@@ -143,13 +143,13 @@ key custody. Callers that hold an Ed25519 key can attach optional `actorClaims`
 over the canonical release content; ThadHub verifies every claim before storing
 the release and lists only verified claims under **Signed by**.
 
-Every creation request carries an `attempt` id scoped to the principal.
-Repeating the same attempt returns the original release (`200`) without creating
-a duplicate, even if the head, policy or storage usage has moved since. Reusing
-an attempt with different inputs returns `409 attempt_reused`, an existing tag
-returns `409 exists`, and a moved head or policy returns `409 stale_head` or
-`409 stale_result`. Damaged service records stay visible as `[unverified]` with
-their payload hidden.
+Every creation request carries an `attempt` id scoped to the principal within a
+tenant and repository. Repeating the same attempt returns the original release
+(`200`) without creating a duplicate, even if the head, policy or storage usage
+has moved since. Reusing an attempt with different inputs returns
+`409 attempt_reused`, an existing tag returns `409 exists`, and a moved head or
+policy returns `409 stale_head` or `409 stale_result`. Damaged service records
+stay visible as `[unverified]` with their payload hidden.
 
 ### Live source releases
 

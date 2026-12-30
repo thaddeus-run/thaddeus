@@ -497,7 +497,35 @@ describe('landing policy and evidence', () => {
       true
     );
     const bobReview = await l.authorize(l.bob, 'review');
-    await revoke(l.w, TENANT, l.admin, { did: l.bob.did });
+    let revokeSettled = false;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const held = l.w.authority.whileAuthorized(bobReview, 'main', async () => {
+      entered.resolve();
+      await release.promise;
+      expect(revokeSettled).toBe(false);
+      return 'committed';
+    });
+    await entered.promise;
+    const revoking = revoke(l.w, TENANT, l.admin, { did: l.bob.did }).then(
+      () => {
+        revokeSettled = true;
+      }
+    );
+    await Promise.resolve();
+    expect(revokeSettled).toBe(false);
+    release.resolve();
+    expect(await held).toBe('committed');
+    await revoking;
+    let ranAfterRevoke = false;
+    await refused(
+      l.w.authority.whileAuthorized(bobReview, 'main', () => {
+        ranAfterRevoke = true;
+        return Promise.resolve();
+      }),
+      'revoked'
+    );
+    expect(ranAfterRevoke).toBe(false);
     await refused(l.w.authority.approve(bobReview, c), 'revoked');
     expect(await l.w.authority.evidenceActive(bobRec as EvidenceRecord)).toBe(
       false

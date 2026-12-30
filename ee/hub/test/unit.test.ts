@@ -4,6 +4,7 @@ import {
   type Grant,
   proveAction,
   proveIssue,
+  proveRevoke,
 } from '@thaddeus.run/authority';
 import {
   decodeDidKey,
@@ -47,7 +48,10 @@ import {
 } from '../src/trusted/kms';
 import {
   createServiceRelease,
+  existingServiceReleaseTags,
+  listServiceReleases,
   parseCreateRelease,
+  type ReleaseService,
   signReleaseActorClaim,
   verifyReleaseActorClaim,
   verifyServiceRelease,
@@ -1065,6 +1069,7 @@ describe('service release records', () => {
       { ...base, tag: '..' },
       { ...base, tag: ' v1 ' },
       { ...base, tag: 'v1\n2' },
+      { ...base, tag: '\ud800' },
       { ...base, head: 'short' },
       { ...base, policyVersion: -1 },
       { ...base, attempt: '' },
@@ -1248,6 +1253,269 @@ describe('service release records', () => {
     expect((rejected as PromiseRejectedResult).reason).toMatchObject({
       code: 'attempt_reused',
     });
+  });
+
+  test('listServiceReleases returns compact paginated summaries, guards competing attempt recovery, and serializes commits with revocation', async () => {
+    await ready();
+    const service = Identity.create();
+    const alice = Identity.create();
+    const bob = Identity.create();
+    const backend = new MemoryBackend();
+    const authority = await Authority.open({ backend, signer: service });
+    const grants = [
+      {
+        repo: 'app',
+        scopes: ['read', 'execute', 'integrate'] as const,
+        paths: ['**'],
+      },
+    ];
+    await authority.createTenant('acme', {
+      admins: [alice.did],
+      members: [
+        { subject: alice.did, kind: 'human', grants: [...grants] },
+        { subject: bob.did, kind: 'human', grants: [...grants] },
+      ],
+    });
+    const issueFor = async (who: Identity) => {
+      const req = {
+        service: service.did,
+        tenant: 'acme',
+        principal: who.did,
+        subject: who.did,
+        kind: 'human' as const,
+        grants: [...grants],
+      };
+      return (await authority.issue(req, proveIssue(who, req))).token;
+    };
+    const [aliceToken, bobToken] = await Promise.all([
+      issueFor(alice),
+      issueFor(bob),
+    ]);
+    const authOf = (
+      who: Identity,
+      token: string,
+      scope: 'read' | 'execute' | 'integrate'
+    ) => {
+      const action = { scope, tenant: 'acme', repo: 'app', paths: ['**'] };
+      return authority.authorize(
+        token,
+        action,
+        proveAction(who, token, action)
+      );
+    };
+    const head0 = await authority.advance(
+      await authOf(alice, aliceToken, 'integrate'),
+      {
+        view: 'main',
+        expectedVersion: null,
+        revision: 'rev-0',
+        changedPaths: ['a.ts'],
+      }
+    );
+    const check = await authority.recordCheck(
+      await authOf(alice, aliceToken, 'execute'),
+      { view: 'main', base: head0.id, revision: 'rev-1', paths: ['a.ts'] },
+      { name: 'test', outcome: 'pass' }
+    );
+    const head1 = await authority.land(
+      await authOf(alice, aliceToken, 'integrate'),
+      {
+        view: 'main',
+        attempt: 'land-1',
+        base: head0.id,
+        revision: 'rev-1',
+        changedPaths: ['a.ts'],
+        evidence: [check.id],
+      }
+    );
+    const migrator = {
+      served: () => Promise.resolve(1),
+      whileServed: <T>(
+        _t: string,
+        _r: string,
+        _seq: number,
+        work: () => Promise<T>
+      ) => work(),
+    } as never;
+    const baseSvc = {
+      authority,
+      backend,
+      migrator,
+      signer: service,
+      now: () => 1_700_000_000_000,
+    };
+    const artifact = {
+      name: 'app.tar.gz',
+      uri: 'https://downloads.example/app.tar.gz',
+      sha256: 'a'.repeat(64),
+      size: 64,
+      mediaType: 'application/gzip',
+    };
+    for (const [i, tag] of (['v001', 'v002', 'v003'] as const).entries()) {
+      await createServiceRelease(
+        { ...baseSvc, now: () => 1_700_000_000_000 + i },
+        await authOf(alice, aliceToken, 'integrate'),
+        {
+          tag,
+          head: head1.id,
+          revision: head1.revision,
+          policyVersion: 0,
+          notes: 'N'.repeat(5000),
+          artifacts: [artifact],
+          attempt: `att-${tag}`,
+        }
+      );
+    }
+
+    // Compact summary pagination returns every tag without payload fields.
+    const readAuth = await authOf(alice, aliceToken, 'read');
+    const page1 = await listServiceReleases(baseSvc, readAuth, { limit: 2 });
+    expect(page1.releases.map((r) => r.tag)).toEqual(['v002', 'v001']);
+    expect(page1.next).toBe('v002');
+    const first = page1.releases[0];
+    expect(first?.state).toBe('verified');
+    if (first?.state === 'verified') {
+      expect(Object.keys(first.release).sort()).toEqual([
+        'at',
+        'id',
+        'service',
+        'version',
+        'view',
+      ]);
+    }
+    const page2 = await listServiceReleases(baseSvc, readAuth, {
+      after: page1.next ?? undefined,
+      limit: 2,
+    });
+    expect(page2.releases.map((r) => r.tag)).toEqual(['v003']);
+    expect(page2.next).toBeNull();
+    expect(
+      await existingServiceReleaseTags(baseSvc, readAuth, ['v001', 'v999'])
+    ).toEqual(['v001']);
+
+    const wrapPutIf = (
+      putIf: MemoryBackend['putIf']
+    ): ReleaseService['backend'] => ({
+      get: (key) => backend.get(key),
+      put: (key, bytes) => backend.put(key, bytes),
+      delete: (key) => backend.delete(key),
+      list: (prefix) => backend.list(prefix),
+      openScan: (prefix) => backend.openScan(prefix),
+      getVersioned: (key) => backend.getVersioned(key),
+      putIf,
+      conditionalWrites: backend.conditionalWrites,
+    });
+
+    // Competing tag recovery: A reserves attempt, tag write fails, B creates
+    // the tag, A retries -> must fail with `exists`, never return B's release.
+    let failTagOnce = true;
+    const flakyBackend = wrapPutIf(async (key, bytes, cond) => {
+      if (failTagOnce && key.endsWith('/release/tag/v-comp')) {
+        failTagOnce = false;
+        throw new Error('injected tag write failure');
+      }
+      return backend.putIf(key, bytes, cond);
+    });
+    const rejectedCode = async (work: Promise<unknown>): Promise<unknown> => {
+      try {
+        await work;
+        return 'ok';
+      } catch (error) {
+        return (error as { code?: string }).code ?? String(error);
+      }
+    };
+    const reqA = {
+      tag: 'v-comp',
+      head: head1.id,
+      revision: head1.revision,
+      policyVersion: 0,
+      notes: 'Alice notes',
+      artifacts: [],
+      attempt: 'att-comp-a',
+    };
+    expect(
+      await failure(
+        createServiceRelease(
+          { ...baseSvc, backend: flakyBackend },
+          await authOf(alice, aliceToken, 'integrate'),
+          reqA
+        )
+      )
+    ).toBe('injected tag write failure');
+    await createServiceRelease(
+      baseSvc,
+      await authOf(bob, bobToken, 'integrate'),
+      { ...reqA, notes: 'Bob notes', attempt: 'att-comp-b' }
+    );
+    expect(
+      await rejectedCode(
+        createServiceRelease(
+          baseSvc,
+          await authOf(alice, aliceToken, 'integrate'),
+          reqA
+        )
+      )
+    ).toBe('exists');
+
+    // Revocation coordinates with in-flight commits via authority.whileAuthorized.
+    const entered = Promise.withResolvers<void>();
+    const releaseWrite = Promise.withResolvers<void>();
+    let revokeSettled = false;
+    const pausedBackend = wrapPutIf(async (key, bytes, cond) => {
+      if (key.endsWith('/release/tag/v-rev-inflight')) {
+        entered.resolve();
+        await releaseWrite.promise;
+      }
+      return backend.putIf(key, bytes, cond);
+    });
+    const bobAuth1 = await authOf(bob, bobToken, 'integrate');
+    const bobAuth2 = await authOf(bob, bobToken, 'integrate');
+    const inflight = createServiceRelease(
+      { ...baseSvc, backend: pausedBackend },
+      bobAuth1,
+      {
+        tag: 'v-rev-inflight',
+        head: head1.id,
+        revision: head1.revision,
+        policyVersion: 0,
+        notes: null,
+        artifacts: [],
+        attempt: 'att-rev-1',
+      }
+    );
+    await entered.promise;
+    const revokeReq = {
+      tenant: 'acme',
+      service: service.did,
+      actor: alice.did,
+      target: { did: bob.did },
+    };
+    const revoking = authority
+      .revoke(revokeReq, proveRevoke(alice, revokeReq))
+      .then(() => {
+        revokeSettled = true;
+      });
+    await Promise.resolve();
+    expect(revokeSettled).toBe(false);
+    releaseWrite.resolve();
+    expect((await inflight).created).toBe(true);
+    await revoking;
+    expect(
+      await rejectedCode(
+        createServiceRelease(baseSvc, bobAuth2, {
+          tag: 'v-rev-after',
+          head: head1.id,
+          revision: head1.revision,
+          policyVersion: 0,
+          notes: null,
+          artifacts: [],
+          attempt: 'att-rev-2',
+        })
+      )
+    ).toBe('revoked');
+    expect(
+      await existingServiceReleaseTags(baseSvc, readAuth, ['v-rev-after'])
+    ).toEqual([]);
   });
 });
 

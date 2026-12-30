@@ -102,13 +102,26 @@ export interface ReleaseCandidate {
   readonly reason: string | null;
 }
 
+export interface ServiceReleaseSummary {
+  readonly id: string;
+  readonly service: string;
+  readonly at: number;
+  readonly view: string;
+  readonly version: number;
+}
+
 export type StoredReleaseSummary =
   | {
       readonly tag: string;
       readonly state: 'verified';
-      readonly release: ServiceReleaseRecord;
+      readonly release: ServiceReleaseSummary;
     }
   | { readonly tag: string; readonly state: 'unverified' };
+
+export interface StoredReleasePage {
+  readonly releases: StoredReleaseSummary[];
+  readonly next: string | null;
+}
 
 export type StoredReleaseDetail =
   | {
@@ -146,6 +159,7 @@ const MAX_NOTES = 65_536;
 const MAX_ARTIFACTS = 64;
 const MAX_ACTOR_CLAIMS = 16;
 const MAX_LIST_TAGS = 500;
+const MAX_EXISTENCE_CHECK = 64;
 const HEX64 = /^[0-9a-f]{64}$/;
 // oxlint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u001f\u007f]/;
@@ -196,12 +210,20 @@ function validName(value: unknown, max = 256): value is string {
 }
 
 function validTag(value: unknown): value is string {
-  return (
-    validName(value) &&
-    value.trim() === value &&
-    value !== '.' &&
-    value !== '..'
-  );
+  if (
+    !validName(value) ||
+    value.trim() !== value ||
+    value === '.' ||
+    value === '..'
+  ) {
+    return false;
+  }
+  try {
+    encodeURIComponent(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function parseArtifact(value: unknown): ReleaseArtifact {
@@ -959,27 +981,40 @@ export async function inspectReleaseCandidate(
 }
 
 /**
- * Lists every service-authorized release stored for `repo`, verifying each
- * record's signature and actor claims. Damaged records stay visible as
- * `unverified` with their payload withheld.
+ * Lists a bounded page of service-authorized releases stored for `repo`,
+ * verifying each record's signature and actor claims and returning compact
+ * list metadata (omitting notes, manifest, evidence, and signatures). Damaged
+ * records stay visible as `unverified`. Pass `next` as `after` to continue.
  */
 export async function listServiceReleases(
   service: Pick<ReleaseService, 'authority' | 'backend' | 'migrator'>,
-  auth: Authorization
-): Promise<StoredReleaseSummary[]> {
+  auth: Authorization,
+  options?: { readonly after?: string; readonly limit?: number }
+): Promise<StoredReleasePage> {
   if (auth.scope !== 'read' || !auth.whole) {
     throw new AuthorityError(
       'scope_denied',
       'Releases require full read access'
     );
   }
+  const after = options?.after;
+  if (after !== undefined && !validTag(after)) {
+    throw new TrustedError('malformed', 'after cursor is invalid');
+  }
+  const limit = options?.limit ?? MAX_LIST_TAGS;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIST_TAGS) {
+    throw new TrustedError(
+      'malformed',
+      `limit must be an integer between 1 and ${MAX_LIST_TAGS}`
+    );
+  }
   const { tenant, repo } = auth;
   await requireServed(service.migrator, tenant, repo);
   const prefix = tagPrefix(tenant, repo);
-  const keys = (await service.backend.list(prefix)).slice(0, MAX_LIST_TAGS);
-  const verified: Extract<StoredReleaseSummary, { state: 'verified' }>[] = [];
-  const damaged: Extract<StoredReleaseSummary, { state: 'unverified' }>[] = [];
-  for (const key of keys) {
+  const afterKey = after === undefined ? null : tagKey(tenant, repo, after);
+  const allEntries: { readonly key: string; readonly tag: string }[] = [];
+  for (const key of await service.backend.list(prefix)) {
+    if (!key.startsWith(prefix)) continue;
     const encoded = key.slice(prefix.length);
     let tag: string;
     try {
@@ -988,6 +1023,15 @@ export async function listServiceReleases(
       continue;
     }
     if (!validTag(tag) || encodeURIComponent(tag) !== encoded) continue;
+    if (afterKey !== null && byCodeUnit(key, afterKey) <= 0) continue;
+    allEntries.push({ key, tag });
+  }
+  allEntries.sort((a, b) => byCodeUnit(a.key, b.key));
+  const page = allEntries.slice(0, limit);
+  const next = allEntries.length > limit ? (page.at(-1)?.tag ?? null) : null;
+  const verified: Extract<StoredReleaseSummary, { state: 'verified' }>[] = [];
+  const damaged: Extract<StoredReleaseSummary, { state: 'unverified' }>[] = [];
+  for (const { key, tag } of page) {
     const bytes = await service.backend.get(key);
     if (bytes === undefined) continue;
     let decoded: unknown;
@@ -1004,7 +1048,17 @@ export async function listServiceReleases(
         tag,
       })
     ) {
-      verified.push({ tag, state: 'verified', release: decoded });
+      verified.push({
+        tag,
+        state: 'verified',
+        release: {
+          id: decoded.id,
+          service: decoded.service,
+          at: decoded.at,
+          view: decoded.view,
+          version: decoded.version,
+        },
+      });
     } else {
       damaged.push({ tag, state: 'unverified' });
     }
@@ -1015,7 +1069,41 @@ export async function listServiceReleases(
       : byCodeUnit(a.tag, b.tag)
   );
   damaged.sort((a, b) => byCodeUnit(a.tag, b.tag));
-  return [...verified, ...damaged];
+  return { releases: [...verified, ...damaged], next };
+}
+
+/**
+ * Returns the subset of `tags` present in the tenant's service release store
+ * (verified or unverified) so source continuation pages apply the same
+ * service-tag precedence as the initial list and detail lookup.
+ */
+export async function existingServiceReleaseTags(
+  service: Pick<ReleaseService, 'backend' | 'migrator'>,
+  auth: Authorization,
+  tags: readonly string[]
+): Promise<string[]> {
+  if (auth.scope !== 'read' || !auth.whole) {
+    throw new AuthorityError(
+      'scope_denied',
+      'Releases require full read access'
+    );
+  }
+  if (!Array.isArray(tags) || tags.length > MAX_EXISTENCE_CHECK) {
+    throw new TrustedError(
+      'malformed',
+      `tags must be an array of at most ${MAX_EXISTENCE_CHECK} entries`
+    );
+  }
+  const { tenant, repo } = auth;
+  await requireServed(service.migrator, tenant, repo);
+  const present: string[] = [];
+  for (const tag of new Set(tags)) {
+    if (!validTag(tag)) continue;
+    if ((await service.backend.get(tagKey(tenant, repo, tag))) !== undefined) {
+      present.push(tag);
+    }
+  }
+  return present;
 }
 
 /**
@@ -1073,9 +1161,10 @@ export async function getServiceRelease(
 
 /**
  * Creates a policy-authorized, service-signed release bound to an exact tested
- * revision and applicable policy. Enforces idempotency per `(principal, attempt)`
- * so retries return the original release without creating duplicates and reused
- * attempts with altered inputs fail with `attempt_reused`.
+ * revision and applicable policy. Enforces idempotency per
+ * `(tenant, repo, principal, attempt)` so retries return the original release
+ * without creating duplicates and reused attempts with altered inputs fail with
+ * `attempt_reused`.
  */
 export async function createServiceRelease(
   service: ReleaseService,
@@ -1137,6 +1226,15 @@ export async function createServiceRelease(
       throw new TrustedError(
         'invalid_record',
         'Stored release record is invalid'
+      );
+    }
+    if (
+      stored.attempt !== input.attempt ||
+      stored.requestedBy.principal !== auth.principal
+    ) {
+      throw new TrustedError(
+        'exists',
+        `release tag ${prior.tag} already exists`
       );
     }
     return { release: stored, created: false };
@@ -1303,13 +1401,13 @@ export async function createServiceRelease(
   if (served === null) {
     throw new TrustedError('wrong_state', 'Repository is not served');
   }
-  const committed = await whileServedBy(migrator)(
-    tenant,
-    repo,
-    served,
-    async () => {
-      // Re-verify gates after signing so a policy change, landing, revocation,
-      // or veto arriving while signing waited cannot be bypassed.
+  const committed = await whileServedBy(migrator)(tenant, repo, served, () =>
+    authority.whileAuthorized(auth, input.view, async () => {
+      const prior = await readPriorAttempt();
+      if (prior !== null) return prior;
+      // Re-verify gates under the authority's shared tenant lock and view
+      // mutex so a revocation, policy change, landing, or veto cannot
+      // interleave between validation and the tag write.
       const rechecked = await validateGates();
       if (
         rechecked.head.id !== record.head ||
@@ -1352,7 +1450,7 @@ export async function createServiceRelease(
         );
       }
       return { release: record, created: true };
-    }
+    })
   );
   if (committed === null) {
     throw new TrustedError('wrong_state', 'Repository is not served');
