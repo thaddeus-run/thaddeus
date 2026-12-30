@@ -65,6 +65,10 @@ on:
         type: boolean
         default: false
 
+env:
+  MOON_PLUGINS_USE_URL_DIST: 'true'
+  PROTO_PLUGINS_USE_URL_DIST: 'true'
+
 # GitHub keeps one running and one pending run per group, so the groups are as
 # narrow as each case allows. A running publish is never cancelled.
 #   1. Nightly dry run: release-nightly-dry-<branch>, so a branch build never

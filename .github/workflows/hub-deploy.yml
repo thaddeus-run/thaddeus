@@ -25,6 +25,10 @@ on:
       - '.github/workflows/hub-deploy.yml'
   workflow_dispatch:
 
+env:
+  MOON_PLUGINS_USE_URL_DIST: 'true'
+  PROTO_PLUGINS_USE_URL_DIST: 'true'
+
 # One deploy at a time, and a running deploy is never cancelled halfway.
 concurrency:
   group: hub-deploy
