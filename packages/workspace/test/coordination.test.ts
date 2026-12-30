@@ -11,6 +11,7 @@ import {
   entryId,
   type JournalEntry,
   journalKey,
+  WorkspaceClient,
   workspacePrefix,
 } from '../src';
 import {
@@ -67,6 +68,173 @@ const thrown = (run: Promise<unknown>): Promise<Error> =>
   );
 
 describe('multi-process coordination over a shared backend', () => {
+  test('THA-83: a peer can revoke access or move the journal during a call', async () => {
+    const {
+      services: [peer],
+      alice,
+      backend,
+    } = await fleet(1);
+    let interrupt: (() => Promise<void>) | undefined;
+    let onRetry: (() => Promise<void>) | undefined;
+    const writer = await peer.reopen(
+      interceptBackend(backend, {
+        async get(key, next) {
+          if (onRetry !== undefined && key.includes('/journal/')) {
+            const close = onRetry;
+            onRetry = undefined;
+            await close();
+          }
+          return next();
+        },
+        async putIfAbsent(key, _, next) {
+          if (
+            interrupt !== undefined &&
+            (key.startsWith('authority/publication/') ||
+              /\/(journal|checkpoint)\//.test(key))
+          ) {
+            const race = interrupt;
+            interrupt = undefined;
+            await race();
+          }
+          return next();
+        },
+      })
+    );
+    const { workspaces } = writer;
+    const owner = await holder(writer, alice);
+    const edit = await owner.can('edit');
+    const { id } = await workspaces.create(edit, { retry: 'open' });
+    const save = { retry: 'draft', edits: [put('draft', 'first')] };
+    const close = (actor: Holder) => async () => {
+      await closeSession({
+        tenant: 'acme',
+        service: peer.identity.did,
+        url: 'http://service.test/acme',
+        fetch: createWorkspaceHandler(peer),
+        actor: alice,
+        target: { credential: actor.token },
+      });
+    };
+    interrupt = close(owner);
+    await refused(workspaces.write(edit, id, save), 'revoked');
+    const fresh = await holder(writer, alice);
+    const next = await fresh.can('edit');
+    expect(await workspaces.write(next, id, save)).toMatchObject({
+      seq: 1,
+      retried: false,
+    });
+    interrupt = close(fresh);
+    await refused(
+      workspaces.checkpoint(next, id, { name: 'one', retry: 'one' }),
+      'revoked'
+    );
+    const direct = await holder(writer, alice);
+    const editAgain = await direct.can('edit');
+    onRetry = close(direct);
+    await refused(workspaces.write(editAgain, id, save), 'revoked');
+    const retry = await holder(writer, alice);
+    const client = new WorkspaceClient({
+      url: 'http://service.test/acme',
+      tenant: 'acme',
+      repo: 'web',
+      key: alice,
+      token: retry.token,
+      fetch: createWorkspaceHandler(writer),
+    });
+    expect(
+      (await client.write(id, save.edits, { retry: save.retry })).retried
+    ).toBe(true);
+    onRetry = close(retry);
+    await refused(
+      client.write(id, [put('draft', 'other', null)], { retry: 'stale' }),
+      'revoked'
+    );
+    const reader = await holder(writer, alice);
+    const readClient = new WorkspaceClient({
+      url: 'http://127.0.0.1/acme',
+      tenant: 'acme',
+      repo: 'web',
+      key: alice,
+      token: reader.token,
+      fetch: createWorkspaceHandler(writer),
+    });
+    onRetry = close(reader);
+    await refused(
+      readClient.deliver({
+        service: writer.identity.did,
+        at: ['workspace', id, 0, null, 0],
+        paths: ['draft'],
+      }),
+      'revoked'
+    );
+    expect(onRetry).toBeUndefined();
+    const querier = await holder(writer, alice);
+    const queryClient = new WorkspaceClient({
+      url: 'http://127.0.0.1/acme',
+      tenant: 'acme',
+      repo: 'web',
+      key: alice,
+      token: querier.token,
+      fetch: createWorkspaceHandler(writer),
+    });
+    onRetry = close(querier);
+    await refused(
+      queryClient.indexed(
+        id,
+        { kind: 'history', path: 'draft' },
+        { version: '0'.repeat(64) }
+      ),
+      'revoked'
+    );
+    expect(onRetry).toBeUndefined();
+    const other = await holder(peer, alice);
+    const checkpoint = await holder(writer, alice);
+    interrupt = async () => {
+      await peer.workspaces.write(await other.can('edit'), id, {
+        retry: 'next',
+        edits: [put('draft', 'second')],
+      });
+    };
+    await refused(
+      workspaces.checkpoint(await checkpoint.can('edit'), id, {
+        name: 'tip',
+        retry: 'tip',
+        expect: { seq: 1 },
+      }),
+      'stale_write'
+    );
+    const cold = await peer.reopen();
+    const read = await (await holder(cold, alice)).can('read');
+    expect((await cold.workspaces.checkpoints(read, id)).checkpoints).toEqual(
+      []
+    );
+    const updater = await holder(writer, alice);
+    const updateEdit = await updater.can('edit');
+    const baseRetry = { expect: { seq: 2 }, retry: 'base-retry' };
+    expect(
+      await workspaces.updateBase(updateEdit, id, baseRetry)
+    ).toMatchObject({ state: 'current', retried: false });
+    onRetry = close(updater);
+    await refused(workspaces.updateBase(updateEdit, id, baseRetry), 'revoked');
+    expect(onRetry).toBeUndefined();
+    const sharer = await holder(writer, alice);
+    const peerSharer = await holder(peer, alice);
+    interrupt = async () => {
+      await peer.workspaces.share(await peerSharer.can('edit'), id, {
+        expectedVersion: 0,
+        members: [],
+      });
+      await close(sharer)();
+    };
+    await refused(
+      workspaces.share(await sharer.can('edit'), id, {
+        expectedVersion: 0,
+        members: [],
+      }),
+      'revoked'
+    );
+  });
+
   test('THA-85: cached and restarted services refuse a gap before a later write', async () => {
     const {
       services: [reader, writer, appender],
@@ -520,7 +688,7 @@ describe('multi-process coordination over a shared backend', () => {
 });
 
 describe('commit-point faults, index repair and race recovery', () => {
-  test('journal fault after create commits and retries idempotently; fault before leaves workspace unchanged', async () => {
+  test('a fault before publication leaves the workspace unchanged and a committed save recovers once', async () => {
     let fault: { match: RegExp; after: boolean } | null = null;
     const backend = interceptBackend(new MemoryBackend(), {
       putIfAbsent: async (key, _val, next) => {
@@ -546,7 +714,7 @@ describe('commit-point faults, index repair and race recovery', () => {
         { kind: 'delete' as const, path: 'src/util.rs' },
       ],
     };
-    fault = { match: /\/journal\//, after: false };
+    fault = { match: /^authority\/publication\//, after: false };
     expect(
       (await thrown(s.workspaces.write(await a.can('edit'), ws.id, preFail)))
         .message
@@ -582,7 +750,24 @@ describe('commit-point faults, index repair and race recovery', () => {
       seq: 2,
       retried: true,
     });
-    expect(await journalOf(s, ws.id)).toHaveLength(2);
+    const interrupted = {
+      retry: 'interrupted',
+      edits: [put('c.txt', 'recovered')],
+    };
+    fault = { match: /\/journal\//, after: false };
+    expect(
+      (
+        await thrown(
+          s.workspaces.write(await a.can('edit'), ws.id, interrupted)
+        )
+      ).message
+    ).toBe('storage dropped');
+    const cold = await s.reopen();
+    const edit = await (await holder(cold, alice)).can('edit');
+    expect(await cold.workspaces.write(edit, ws.id, interrupted)).toMatchObject(
+      { seq: 3, retried: true }
+    );
+    expect(await journalOf(s, ws.id)).toHaveLength(3);
   });
 
   test('partial create/share index writes repair on retry and late deletes do not hide re-added members', async () => {
@@ -737,7 +922,7 @@ describe('commit-point faults, index repair and race recovery', () => {
     let wsId = '';
     const backend = interceptBackend(inner, {
       putIfAbsent: async (key, _val, next) => {
-        if (!losing || !key.includes('/journal/')) return next();
+        if (!losing || !key.startsWith('authority/publication/')) return next();
         lost += 1;
         await other.workspaces.write(await otherEdit(), wsId, {
           retry: `other-${lost}`,

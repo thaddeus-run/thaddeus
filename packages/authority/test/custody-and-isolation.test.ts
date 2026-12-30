@@ -295,6 +295,7 @@ describe('key custody', () => {
       bytes('secret')
     );
     const read2 = await s2.as('read');
+    const peer = await s2.w.reopen();
     const put2 = b2.put.bind(b2);
     let revoking = false;
     b2.put = async (key, value) => {
@@ -313,7 +314,7 @@ describe('key custody', () => {
           actor: s2.admin.did,
           target: { did: s2.agent.did },
         };
-        await s2.w.authority.revoke(
+        await peer.authority.revoke(
           req,
           proveRevoke(s2.admin, req, { now: s2.w.clock.now() })
         );

@@ -92,6 +92,10 @@ export interface WorkspaceService {
   ) => void | Promise<void>;
 }
 
+// A proof with no digest is bound to no request (see WorkspaceCall).
+const bound = (digest: unknown): digest is string =>
+  typeof digest === 'string' && digest.length > 0;
+
 /**
  * Runs one workspace call: checks its input, works out the action the caller
  * must have signed, authorizes the credential and proof for exactly that
@@ -107,7 +111,7 @@ export async function callWorkspace(
   service: WorkspaceService,
   call: WorkspaceCall
 ): Promise<unknown> {
-  const { authority, workspaces } = service;
+  const { authority } = service;
   const { op } = call;
   if (!(CORE_OPS as readonly string[]).includes(op)) {
     throw new WorkspaceError('malformed', 'no such workspace call');
@@ -122,23 +126,37 @@ export async function callWorkspace(
         : `${op} names no workspace`
     );
   }
-  // A proof with no digest is bound to no request (see WorkspaceCall).
-  const bound = (digest: unknown): digest is string =>
-    typeof digest === 'string' && digest.length > 0;
   if (!bound(call.digest) || (op === 'patch' && !bound(call.readDigest))) {
     throw new WorkspaceError(
       'malformed',
       'a workspace call carries the digest that binds its proof to the request'
     );
   }
-  const id = call.workspace ?? '';
   const target = { tenant: call.tenant, repo: call.repo };
   const authorization = await authority.authorize(
     call.token,
     actionFor(op, target, input, call.digest),
     call.proof
   );
-  const { storing } = service;
+  try {
+    return await dispatch(service, call, input, authorization);
+  } finally {
+    // Both cached replies and errors such as stale_write carry workspace
+    // data. Check after the last asynchronous step before releasing either.
+    await authority.recheck(authorization);
+  }
+}
+
+async function dispatch(
+  service: WorkspaceService,
+  call: WorkspaceCall,
+  input: unknown,
+  authorization: Authorization
+): Promise<unknown> {
+  const { authority, workspaces, storing } = service;
+  const { op } = call;
+  const id = call.workspace ?? '';
+  const target = { tenant: call.tenant, repo: call.repo };
   const options: StoringOptions =
     storing === undefined || !STORING_OPS.has(op)
       ? {}

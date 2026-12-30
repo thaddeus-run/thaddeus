@@ -50,8 +50,10 @@ and [ADR 0006](adr/0006-the-service-records-actors-may-sign.md) hold the
 details. Since [THA-68](https://linear.app/thaddeus-run/issue/THA-68) a
 revocation one authority process acknowledges refuses the credential in every
 other process over the same backend from its next call.
-[THA-83](https://linear.app/thaddeus-run/issue/THA-83) owns the rest: sessions,
-workers and subscriptions.
+[THA-83](https://linear.app/thaddeus-run/issue/THA-83) orders workspace saves,
+landings, ticket redemption and worker secret permissions with revocations. The
+[workspace contract](../packages/workspace/README.md#revocation-during-a-request)
+covers in-flight calls, cached replies and subscriptions.
 
 ThadHub (`ee/hub`) runs that authority in one Durable Object per organization.
 The people who operate ThadHub can read every repository in it and remain

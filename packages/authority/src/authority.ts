@@ -155,6 +155,7 @@ export type AuditEvent =
   | 'plaintext.write'
   | 'ticket.queue'
   | 'ticket.redeem'
+  | 'worker.secret'
   | 'history.advance'
   | 'history.land'
   | 'evidence.record'
@@ -619,6 +620,20 @@ function storedPolicy(policy: TenantPolicy, auditId: string): StoredPolicy {
   };
 }
 
+// Recovery can finish only immutable workspace records. Never accept a
+// caller-selected storage key outside the tenant's repository.
+function workspaceRecord(tenant: string, key: string, repo?: string): boolean {
+  const match =
+    /^trusted\/([^/]+)\/([0-9a-f]{64})\/(?:workspace\/[0-9a-f]{32}\/(?:meta|(?:journal|members|checkpoint|proposal)\/\d{12})|bisect\/[0-9a-f]{64})$/.exec(
+      key
+    );
+  return (
+    match !== null &&
+    match[1] === tenant &&
+    (repo === undefined || match[2] === digest('thaddeus.migrate.name', repo))
+  );
+}
+
 // Backend layout. Tenants are slugs; repositories, views and DIDs are hashed
 // so any name fits in a key.
 const POLICY_PREFIX = 'authority/policy/';
@@ -917,9 +932,9 @@ export class Authority {
 
   /**
    * Reads what other processes wrote for a tenant since this authority last
-   * looked: newer policy versions and revocations. Every decision that must
-   * hold across processes calls it first. When nothing changed it costs two
-   * reads that find no key, run at the same time.
+   * looked: newer policy versions and revocations. Finish any interrupted
+   * publication before reading the logs, including a revoke whose writer
+   * stopped after winning its slot.
    *
    * Concurrent callers share a read, but only one that started after they
    * called, so none of them accepts an answer older than its own call.
@@ -961,6 +976,7 @@ export class Authority {
   }
 
   async #readTenant(tenant: string): Promise<void> {
+    await this.#nextPublication(tenant);
     await Promise.all([
       this.#readPolicies(tenant),
       this.#readRevocations(tenant),
@@ -1114,6 +1130,43 @@ export class Authority {
     const internals = internalsOf(authorization);
     await this.#syncTenant(internals.claims.tenant);
     this.check(authorization);
+  }
+
+  /**
+   * The workspace service supplies its immutable record and the checks
+   * that depend on workspace state. Repeat them after every lost slot so
+   * a change in membership or authority cannot pass a stale decision.
+   * A false confirmation sends the caller back to rebuild the record.
+   */
+  async publishWorkspace(
+    edit: Authorization,
+    {
+      backend,
+      key,
+      value,
+      confirm,
+    }: {
+      readonly backend: Backend;
+      readonly key: string;
+      readonly value: unknown;
+      readonly confirm: () => Promise<boolean>;
+    }
+  ): Promise<boolean> {
+    const { claims, action, authority } = internalsOf(edit);
+    if (
+      authority !== this ||
+      backend !== this.#backend ||
+      action.scope !== 'edit' ||
+      !workspaceRecord(claims.tenant, key, action.repo)
+    )
+      throw new AuthorityError('scope_denied', 'invalid workspace publication');
+    const result = await this.#publish(claims.tenant, key, value, async () => {
+      await this.recheck(edit);
+      if (!(await confirm())) return true;
+      this.check(edit);
+      return false;
+    });
+    return result === true;
   }
 
   /**
@@ -1796,6 +1849,7 @@ export class Authority {
       ...restrictions(action),
       detail: `ticket ${id}`,
     });
+    await this.recheck(authorization);
     return ticket;
   }
 
@@ -1817,7 +1871,7 @@ export class Authority {
       ...(claims.except === undefined ? {} : { except: claims.except }),
       ...(claims.symbols === undefined ? {} : { symbols: claims.symbols }),
     });
-    return this.#shared(credential.tenant, null, () =>
+    const redeemed = await this.#shared(credential.tenant, null, () =>
       this.#audited(
         {
           tenant: credential.tenant,
@@ -1830,12 +1884,17 @@ export class Authority {
         },
         async () => {
           await this.#syncTenant(credential.tenant);
-          const policyVersion = this.#validate(credential, action);
-          const fresh = await this.#create(
+          let policyVersion = this.#validate(credential, action);
+          const fresh = await this.#publish(
+            credential.tenant,
             `authority/ticket/${credential.tenant}/${claims.id}`,
-            { tenant: credential.tenant, ticket: claims.id, at: this.#now() }
+            { tenant: credential.tenant, ticket: claims.id, at: this.#now() },
+            async () => {
+              await this.#syncTenant(credential.tenant);
+              policyVersion = this.#validate(credential, action);
+            }
           );
-          if (!fresh) {
+          if (fresh !== true) {
             throw new AuthorityError(
               'ticket_used',
               `ticket ${claims.id} was already redeemed`
@@ -1858,6 +1917,99 @@ export class Authority {
         () => `ticket ${claims.id}`
       )
     );
+    await this.recheck(redeemed);
+    return redeemed;
+  }
+
+  /**
+   * Release one host-selected execution input to an isolated worker. The
+   * host binds the input and destination to this job and starts the handoff
+   * in deliver, with no deferred lookup. Neither ticket nor audit holds bytes.
+   */
+  async deliverSecret(
+    job: Authorization,
+    worker: Authorization,
+    {
+      path,
+      load,
+      deliver,
+    }: {
+      readonly path: string;
+      readonly load: () => Promise<Uint8Array>;
+      readonly deliver: (secret: Uint8Array) => void | Promise<void>;
+    }
+  ): Promise<void> {
+    const { claims, action, authority } = internalsOf(job);
+    const recipient = internalsOf(worker);
+    if (authority !== this || recipient.authority !== this) {
+      throw new AuthorityError(
+        'bad_credential',
+        'the authorization came from another authority'
+      );
+    }
+    const { tenant, repo } = action;
+    assertPath(path);
+    if (
+      job.ticket === null ||
+      recipient.claims.kind !== 'worker' ||
+      worker.tenant !== tenant ||
+      worker.repo !== repo ||
+      ![action, recipient.action].every(
+        (a) =>
+          a.scope === 'execute' &&
+          a.symbols === undefined &&
+          reaches(a.paths, a.except ?? [], path)
+      )
+    )
+      throw new AuthorityError(
+        'scope_denied',
+        'the job and worker must both cover this execution path'
+      );
+
+    const check = async () => {
+      await this.#syncTenant(tenant);
+      this.check(job);
+      this.check(worker);
+    };
+    const audit: AuditBase = {
+      tenant,
+      repo,
+      event: 'worker.secret',
+      ...this.#who(claims),
+      scope: 'execute',
+      paths: [path],
+      detail: `ticket ${job.ticket}, worker credential ${worker.credential}`,
+    };
+    // Keep host callbacks outside the audit wrapper. Their errors can
+    // contain input bytes or other details that must not enter the log.
+    await this.#audited(audit, check, undefined, undefined, 'deny-only');
+    const secret = await load();
+    await this.#audited(
+      audit,
+      async () => {
+        // Order permission to hand off with revocations. Recovery can finish
+        // the audit but cannot replay delivery. Recheck after the audit I/O.
+        const at = this.#now();
+        const id = this.#auditId(at);
+        if (
+          (await this.#publish(
+            tenant,
+            `authority/audit/${tenant}/${id}`,
+            { ...audit, at, id, outcome: 'allow' },
+            check
+          )) !== true
+        )
+          throw new AuthorityError(
+            'conflict',
+            'secret handoff was not authorized'
+          );
+        await check();
+      },
+      undefined,
+      undefined,
+      'deny-only'
+    );
+    await deliver(secret);
   }
 
   /**
@@ -2116,7 +2268,9 @@ export class Authority {
     authorization: Authorization,
     input: LandInput,
     workspace?: Backend,
-    context?: ReviewContext
+    context?: ReviewContext & {
+      readonly confirmMembership?: () => Promise<void>;
+    }
   ): Promise<ServiceHeadRecordV2> {
     const { claims, action } = internalsOf(authorization);
     if (
@@ -2241,6 +2395,7 @@ export class Authority {
               );
             }
             if (landed !== null) {
+              await this.recheck(authorization);
               return { record: retried(landed, request), gates };
             }
             if ((tip?.id ?? null) !== base) {
@@ -2330,6 +2485,9 @@ export class Authority {
                 if (await this.#gatesMoved(tenant, repo, view, gates, round))
                   return true;
                 await this.#assertCurrentChecks(records, attempt);
+                if (workspace === this.#backend)
+                  await context?.confirmMembership?.();
+                this.check(authorization);
                 return false;
               }
             );
@@ -2346,6 +2504,7 @@ export class Authority {
                 claims.principal
               );
               if (landed !== null) {
+                await this.recheck(authorization);
                 return { record: retried(landed, request), gates };
               }
               throw new AuthorityError(
@@ -2573,7 +2732,10 @@ export class Authority {
       return prior;
     };
     const prior = await receipt();
-    if (prior !== undefined) return prior;
+    if (prior !== undefined) {
+      await this.recheck(authorization);
+      return prior;
+    }
     if (run > 1 && (await this.#read<string>(prefix + (run - 1))) === undefined)
       throw new AuthorityError(
         'stale_result',
@@ -2603,6 +2765,7 @@ export class Authority {
     const winner = await receipt();
     if (winner === undefined)
       throw new AuthorityError('invalid_claim', 'missing check receipt');
+    await this.recheck(authorization);
     return winner;
   }
 
@@ -2725,8 +2888,15 @@ export class Authority {
         });
         // The key is the hash of the content, so a record already there is
         // this same record.
-        await this.recheck(authorization);
-        await this.#create(evidenceKey(tenant, record.id), record);
+        if (
+          (await this.#publish(
+            tenant,
+            evidenceKey(tenant, record.id),
+            record,
+            () => this.recheck(authorization)
+          )) !== true
+        )
+          await this.recheck(authorization);
         return record;
       },
       (record) =>
@@ -3537,6 +3707,7 @@ export class Authority {
   /** Every audit record for a tenant, oldest first. */
   async audit(tenant: string): Promise<AuditRecord[]> {
     assertTenant(tenant);
+    await this.#nextPublication(tenant);
     const keys = [
       ...(await this.#backend.list(`authority/audit/${tenant}/`)),
     ].sort(byCodeUnit);
@@ -3643,9 +3814,19 @@ export class Authority {
     if (entry !== null) {
       const [root, kind, owner] = entry.key.split('/');
       if (
-        root !== 'authority' ||
-        owner !== tenant ||
-        !['head', 'policy', 'vetolog', 'revocation', 'check'].includes(kind)
+        !workspaceRecord(tenant, entry.key) &&
+        (root !== 'authority' ||
+          owner !== tenant ||
+          ![
+            'head',
+            'policy',
+            'vetolog',
+            'revocation',
+            'check',
+            'ticket',
+            'audit',
+            'evidence',
+          ].includes(kind))
       ) {
         throw new AuthorityError(
           'invalid_claim',

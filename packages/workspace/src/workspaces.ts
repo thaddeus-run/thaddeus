@@ -903,6 +903,8 @@ export class Workspaces {
         'compaction needs a served repository'
       );
     const report = await this.#hold(tenant, repo, generation, async () => {
+      // Recover a committed save before collecting its staged content.
+      await this.#authority.refresh(tenant);
       const trace = new Retention(this.#backend, policy);
       await trace.scan(this.#authority.did);
       const analyzer =
@@ -1082,7 +1084,7 @@ export class Workspaces {
     // from a retry, finds the first one's record and answers with it.
     const created =
       existing === undefined &&
-      (await this.#create(metaKey(tenant, repo, id), fresh));
+      (await this.#publish(authorization, metaKey(tenant, repo, id), fresh));
     const meta = created
       ? fresh
       : (existing ??
@@ -1117,7 +1119,10 @@ export class Workspaces {
     const state = await this.#open(at, id);
     // A workspace this call created has no journal and no members to read.
     if (created) state.folded = true;
-    else await this.#sync(state, true);
+    else {
+      await this.#sync(state, true);
+      await this.#authority.recheck(authorization);
+    }
     return this.#status(state, this.#access(authorization, state));
   }
 
@@ -1247,7 +1252,7 @@ export class Workspaces {
               'only the workspace owner may suspend, resume or discard it'
             );
           await this.#acknowledged(state, request.expect, 'stale_write');
-          const { seq, head: previous, lifecycle } = state;
+          const { seq, head: previous, lifecycle, membersVersion } = state;
           // An editor can save before the resume reply arrives. File access
           // can replay that reply, but a worker must still start at the tip.
           if (
@@ -1321,7 +1326,17 @@ export class Workspaces {
               at: this.#now(),
             };
             entry = entryId(body);
-            if (!(await this.#append(state, { ...body, id: entry }))) continue;
+            if (
+              !(await this.#append(
+                state,
+                { ...body, id: entry },
+                edit,
+                membersVersion,
+                read,
+                execute
+              ))
+            )
+              continue;
           }
           if (entry === null) throw stale();
           const result = { ...next, seq: retry ? seq : seq + 1, entry };
@@ -1359,11 +1374,19 @@ export class Workspaces {
                 expiresAt: execute.expiresAt,
               },
               async (worker) => {
-                for (const [path, contentId] of files)
-                  await worker.write(
+                for (const [path, contentId] of files) {
+                  const bytes = await this.#openFile(
+                    read,
+                    tenant,
+                    repo,
                     path,
-                    await this.#openFile(read, tenant, repo, path, contentId)
+                    contentId
                   );
+                  // The worker may have waited for allocation or file I/O.
+                  await this.#authority.recheck(execute);
+                  this.#authority.check(read);
+                  await worker.write(path, bytes);
+                }
                 await check();
                 await worker.start(
                   structuredClone(next.checkpoint.environment)
@@ -2582,7 +2605,8 @@ export class Workspaces {
         }
         return after;
       },
-      options.storing
+      options.storing,
+      read
     );
   }
 
@@ -3589,7 +3613,7 @@ export class Workspaces {
       authorization,
       at,
       id,
-      'patch',
+      'transaction',
       retry,
       undefined,
       undefined,
@@ -4468,6 +4492,7 @@ export class Workspaces {
           // a newer change read meanwhile is not its answer.
           const matched = this.#membership(state);
           await index();
+          await this.#authority.recheck(authorization);
           return matched;
         }
         throw new WorkspaceError(
@@ -4486,17 +4511,21 @@ export class Workspaces {
         changedBy: actorOf(authorization),
         at: this.#now(),
       };
-      const won = await this.#create(
+      const won = await this.#publish(
+        authorization,
         membersKey(tenant, repo, id, record.version),
         record
       );
       await this.#sync(state, false);
-      if (!won && !same()) {
-        throw new WorkspaceError(
-          'stale_members',
-          `the membership is at version ${state.membersVersion}, not ${request.expectedVersion}`,
-          { version: state.membersVersion }
-        );
+      if (!won) {
+        await this.#authority.recheck(authorization);
+        if (!same()) {
+          throw new WorkspaceError(
+            'stale_members',
+            `the membership is at version ${state.membersVersion}, not ${request.expectedVersion}`,
+            { version: state.membersVersion }
+          );
+        }
       }
       const answer = this.#membership(state);
       // A listing checks each entry against the membership, so the entry of
@@ -4528,6 +4557,7 @@ export class Workspaces {
             )
         );
       }
+      if (!won) await this.#authority.recheck(authorization);
       return answer;
     });
   }
@@ -4609,6 +4639,7 @@ export class Workspaces {
   ): Promise<BisectResult> {
     const { run, from = 0, snapshot, trial } = parseBisect(input);
     const { at, state } = await this.#historyWorkspace(edit, read, id);
+    const members = state.membersVersion;
     await this.#syncCheckpoints(state);
     const checkpoints = state.checkpoints.slice();
     const heads = await this.#historyHeads(state, from);
@@ -4651,8 +4682,8 @@ export class Workspaces {
           encodeRecord(observation),
           this.#backend
         );
-        await this.#authority.recheck(read);
-        if (await this.#create(key, value)) return { ...p, trial: observation };
+        if (await this.#publish(edit, key, value, { state, members }, read))
+          return { ...p, trial: observation };
         sealed = await this.#read<SealedContent>(key);
         if (sealed === undefined)
           throw new WorkspaceError('invalid_record', 'missing trial');
@@ -4998,6 +5029,7 @@ export class Workspaces {
             'not_owner',
             'only the workspace owner can signal a safe boundary'
           );
+        const members = state.membersVersion;
         if (!authorization.whole)
           throw new WorkspaceError(
             'scope_denied',
@@ -5018,6 +5050,12 @@ export class Workspaces {
               'retry_reused',
               'this retry id already committed another request'
             );
+          await this.#authority.recheck(authorization);
+          if (
+            read !== undefined &&
+            (entry.integration !== undefined || request !== undefined)
+          )
+            this.#authority.check(read);
           return {
             ...entry.baseUpdate,
             seq: earlier,
@@ -5090,12 +5128,8 @@ export class Workspaces {
             seal
           );
         }
-        await this.#verifyBoundary(
-          state,
-          authorization,
-          'append',
-          compare || request !== undefined ? read : undefined
-        );
+        const reader = compare || request !== undefined ? read : undefined;
+        await this.#verifyBoundary(state, authorization, 'append', reader);
         if (state.seq !== expect.seq) continue;
         const paused = integration?.files.some((f) => f.result === null);
         const baseUpdate: BaseUpdate = {
@@ -5133,7 +5167,7 @@ export class Workspaces {
           at: this.#now(),
         };
         const entry = { ...body, id: entryId(body) };
-        if (await this.#append(state, entry))
+        if (await this.#append(state, entry, authorization, members, reader))
           return {
             ...baseUpdate,
             seq: entry.seq,
@@ -5186,6 +5220,7 @@ export class Workspaces {
         // After discard only an existing retry can read this history. A
         // fresh request must not be able to probe the retired journal.
         this.#access(authorization, state);
+        const members = state.membersVersion;
         const count = state.checkpoints.length;
         const earlier = state.checkpoints.find(
           (c) =>
@@ -5205,6 +5240,8 @@ export class Workspaces {
             );
           }
           await this.#checkJournal(authorization, state, earlier);
+          await this.#confirmMembership(state, members);
+          await this.#authority.recheck(authorization);
           return this.#checkpointResult(state, earlier, access, true);
         }
         const base = await this.#base(state);
@@ -5216,6 +5253,7 @@ export class Workspaces {
         )
           continue;
         const access = this.#access(authorization, state);
+        const currentMembers = state.membersVersion;
         const taken = state.checkpoints.find((c) => c.name === request.name);
         if (taken !== undefined) {
           throw new WorkspaceError(
@@ -5270,13 +5308,14 @@ export class Workspaces {
         if (state.seq !== record.journal.seq) continue;
         this.#refuseDamaged(tenant, repo, id);
         if (
-          !(await this.#create(
+          !(await this.#publish(
+            authorization,
             checkpointKey(tenant, repo, id, record.seq),
-            record
+            record,
+            { state, members: currentMembers, journal: record.journal.seq }
           ))
         ) {
-          // Another process created that checkpoint first: read it and
-          // decide again.
+          // A peer advanced the journal or created a checkpoint first.
           continue;
         }
         if (state.checkpoints.length === record.seq - 1) {
@@ -5440,6 +5479,8 @@ export class Workspaces {
             const landed = await this.#landedAs(tenant, repo, proposed);
             if (landed === null) throw staleBase(checkpoint, head);
           }
+          await this.#confirmMembership(state, members);
+          await this.#authority.recheck(authorization);
           return {
             checkpoint: this.#checkpointInfo(state, checkpoint),
             proposal: proposalInfo(proposed),
@@ -5486,15 +5527,16 @@ export class Workspaces {
           at: this.#now(),
           id: proposalId(candidate),
         };
-        // A revocation can finish on another worker while we read the head.
-        await Promise.all([
-          this.#confirmMembership(state, members),
-          this.#authority.recheck(authorization),
-        ]);
         if (
-          !(await this.#create(
+          !(await this.#publish(
+            authorization,
             proposalKey(tenant, repo, id, record.seq),
-            record
+            record,
+            { state, members },
+            assessment === undefined ||
+              assessment.classification === 'unavailable'
+              ? undefined
+              : read
           ))
         ) {
           continue;
@@ -6343,10 +6385,14 @@ export class Workspaces {
       const landed = await this.#landedAs(tenant, repo, proposal);
       if (landed === null) throw staleBase(checkpoint, head);
       if (landed.requestedBy.principal === authorization.principal) {
-        return answer(
+        const result = answer(
           await this.#authority.land(authorization, landing, this.#backend)
         );
+        await this.#confirmMembership(state, members);
+        return result;
       }
+      await this.#confirmMembership(state, members);
+      await this.#authority.recheck(authorization);
       return answer(landed);
     }
     // A path the credential cannot integrate is refused here, before the
@@ -6403,12 +6449,10 @@ export class Workspaces {
           reviewPrefix(authorization, proposal) + 'attempt',
           this.#now()
         );
-        return this.#authority.land(
-          authorization,
-          landing,
-          this.#backend,
-          proposal
-        );
+        return this.#authority.land(authorization, landing, this.#backend, {
+          ...proposal,
+          confirmMembership: () => this.#confirmMembership(state, members),
+        });
       });
       if (landed === null) {
         throw new WorkspaceError(
@@ -6432,7 +6476,11 @@ export class Workspaces {
       // Another landing won the version. It may be this proposal's, sent by
       // another key whose answer was lost.
       const landed = await this.#landedAs(tenant, repo, proposal);
-      if (landed !== null) return answer(landed);
+      if (landed !== null) {
+        await this.#confirmMembership(state, members);
+        await this.#authority.recheck(authorization);
+        return answer(landed);
+      }
       throw staleBase(
         checkpoint,
         await this.#viewHead(tenant, repo, proposal.view)
@@ -6449,7 +6497,7 @@ export class Workspaces {
     authorization: Authorization,
     at: Served,
     id: string,
-    kind: 'write' | 'patch',
+    kind: 'write' | 'patch' | 'transaction',
     retry: JournalEntry['retry'],
     batch: BatchSequence | undefined,
     expected: ExpectSeq | undefined,
@@ -6483,22 +6531,27 @@ export class Workspaces {
         const base = await this.#base(state);
         if (base.revision !== state.base.revision) continue;
         const access = this.#access(authorization, state);
+        const members = state.membersVersion;
         for (const { path } of expects) this.#within(access, path, 'edit');
         const earlier = state.retries.get(
           writerKey(authorization.subject, retry.id)
         );
         if (earlier !== undefined) {
-          return this.#retried(
+          const receipt = await this.#retried(
             tenant,
             repo,
             state,
             earlier,
             retry,
             expects.map((e) => e.path),
-            reader !== undefined && reverts === undefined
+            reader !== undefined && kind === 'transaction'
               ? { edit: authorization, read: reader }
               : undefined
           );
+          await this.#confirmMembership(state, members);
+          await this.#authority.recheck(authorization);
+          if (reader !== undefined) this.#authority.check(reader);
+          return receipt;
         }
         // A batch out of order, or a write that is stale, is told so before
         // the host is asked about storage: the caller can act on what the
@@ -6507,7 +6560,6 @@ export class Workspaces {
         requireActive(state);
         this.#inOrder(state, authorization.subject, batch);
         this.#fresh(state, base, expected?.seq, expects);
-        const members = state.membersVersion;
         if (!checked) {
           // No entry carries this retry id, so the request stores something
           // new, and the host's check comes before it does. The check
@@ -6582,7 +6634,7 @@ export class Workspaces {
           workspace: id,
           seq: state.seq + 1,
           previous: state.head,
-          kind,
+          kind: kind === 'transaction' ? 'patch' : kind,
           ...(plan !== null ? { transaction: plan.transaction } : {}),
           ...(reverts === undefined ? {} : { reverts }),
           changes,
@@ -6593,7 +6645,8 @@ export class Workspaces {
           ...(batch === undefined ? {} : { batch }),
         };
         const entry: JournalEntry = { ...body, id: entryId(body) };
-        if (!(await this.#append(state, entry))) continue;
+        if (!(await this.#append(state, entry, authorization, members, reader)))
+          continue;
         return {
           seq: entry.seq,
           entry: entry.id,
@@ -6621,12 +6674,61 @@ export class Workspaces {
     });
   }
 
+  // The tenant publication slot orders this write with revokes and share
+  // changes. All proofs on a call use the same tenant, so the edit's fresh
+  // policy and revocation read covers the additional scopes too.
+  #publish(
+    edit: Authorization,
+    key: string,
+    value: unknown,
+    guard?: { state: State; members: number; journal?: number },
+    read?: Authorization,
+    execute?: Authorization
+  ): Promise<boolean> {
+    return this.#authority.publishWorkspace(edit, {
+      backend: this.#backend,
+      key,
+      value,
+      confirm: async () => {
+        if (guard !== undefined) {
+          const { state, members, journal } = guard;
+          // A checkpoint has a different key from a save. If a save won
+          // the slot, rebuild against its position and check expect again.
+          if (journal !== undefined) {
+            await this.#syncJournal(state, journal + 1);
+            if (state.seq !== journal) return false;
+          }
+          await this.#confirmMembership(state, members);
+        }
+        if (read !== undefined) this.#authority.check(read);
+        if (execute !== undefined) this.#authority.check(execute);
+        return true;
+      },
+    });
+  }
+
   // Writes and base updates compete for the same journal position. A read
   // may already have applied the winning entry while the create returned.
-  async #append(state: State, entry: JournalEntry): Promise<boolean> {
+  async #append(
+    state: State,
+    entry: JournalEntry,
+    edit: Authorization,
+    members: number,
+    read?: Authorization,
+    execute?: Authorization
+  ): Promise<boolean> {
     const { tenant, repo, id } = state.meta;
     this.#refuseDamaged(tenant, repo, id);
-    if (!(await this.#create(journalKey(tenant, repo, id, entry.seq), entry)))
+    if (
+      !(await this.#publish(
+        edit,
+        journalKey(tenant, repo, id, entry.seq),
+        entry,
+        { state, members },
+        read,
+        execute
+      ))
+    )
       return false;
     if (state.seq === entry.seq - 1) this.#apply(state, entry);
     return true;

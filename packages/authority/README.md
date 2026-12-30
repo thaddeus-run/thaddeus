@@ -278,6 +278,41 @@ automation restrictions and vetoes always apply.
 Upgrade every authority process before enabling this rule. Older versions cannot
 use member grants under a policy that requires semantic review.
 
+## What revocation stops
+
+A human session, a delegated agent token and a worker credential each have their
+own ID. Revoke a single token to close just that session. Revoke a DID to close
+all credentials issued so far **to or through** that key in the tenant,
+including the agent sessions its holder issued. A new session requires a new
+signed request under current policy. Remove the member from policy to stop it
+issuing more. A new token never revives an old one.
+
+A queued ticket keeps the original credential and scope. Redeem it once, at
+dispatch. A revocation that wins before redemption stops the job. Redemption
+does not extend the credential's life. Check it again for each later action,
+including work that resumes after a delay. A failed or interrupted redemption
+may have spent the ticket. A restart cannot spend it again.
+
+For a secret, the host selects an execution input and isolated destination under
+its own job policy. Pass the redeemed execution authorization and the receiving
+worker's execution authorization to `deliverSecret`. Both must cover the job
+path in the same repository and tenant.
+
+```ts
+await authority.deliverSecret(job, worker, {
+  path: executionPath,
+  load: () => vault.load(inputId),
+  deliver: (bytes) => isolatedWorker.sendInput(bytes),
+});
+```
+
+The service checks both before lookup, orders the permission to release with
+revocations, and checks again after writing the audit. The audit records
+permission and the two credential IDs. It contains no input bytes and cannot
+replay the handoff. Begin delivery directly in the callback. A host that queues
+another step must check again there. The host owns process termination.
+Revocation cannot erase secrets or plaintext a worker or client already has.
+
 ## Concurrent policy changes
 
 Several service processes may open authorities over one backend whose
@@ -291,12 +326,13 @@ where another process's change must count. Pass `attempt` to `veto` to make a
 retry safe, and `clockSkewMs` to `Authority.open` when the processes' clocks may
 differ by more than a second.
 
-The service orders head writes, policy changes, revocations and vetoes with
-atomic creates in one sequence per tenant. A landing checks the gates after it
-finds the next empty slot. If another writer takes that slot, the landing checks
-again. A competing writer or a restart can finish a winning write before the
-next one starts. Each completed write leaves a small marker. Run the same
-authority version on all writers to a store.
+The service orders head writes, workspace changes, evidence, ticket redemption,
+secret permissions, policy changes, revocations and vetoes with atomic creates
+in one sequence per tenant. A writer checks access after finding an empty slot.
+If another writer takes the slot, it checks again. The winning create commits
+the decision. Another process or a restart can finish the copy to the record's
+normal key. Each completed write leaves a small marker. Upgrade all writers
+together. Older workspace writers do not participate in this order.
 
 ## Verify a portable checkpoint check
 

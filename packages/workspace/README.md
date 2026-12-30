@@ -7,12 +7,12 @@ never holds a checkout.
 A workspace points at an immutable base revision and stores only the paths it
 changed. Everything else is read from the base's own sealed files, which every
 workspace on that base shares. Opening a workspace reads one head record and
-writes three small records, whatever the repository holds.
+writes metadata and two index entries, whatever the repository holds.
 
-- `Workspaces` is the service. Each change is a transaction that commits as one
-  journal entry, created with an atomic create, and is acknowledged once that
-  entry exists. An edit can name the content it expects a path to hold and is
-  refused as `stale_write` when the workspace holds something else.
+- `Workspaces` is the service. Each edit commits as one journal entry in the
+  tenant's publication sequence. The service acknowledges it once the entry is
+  visible in the journal. An edit can name the content it expects a path to hold
+  and is refused as `stale_write` when the workspace holds something else.
 - `createWorkspaceHandler` serves the calls over HTTP as a `fetch` handler.
   `callWorkspace` is the same dispatch without HTTP, for a host with its own
   transport.
@@ -114,6 +114,30 @@ says where in a file the page stopped, and a cursor passed back without it skips
 the rest of that file. A page can be empty and still name a next one. After a
 base advance, position cursors also carry the base version. An old position
 returns `stale_result`. Restart the listing from the first page.
+
+## Revocation during a request
+
+A save, checkpoint or landing competes with revocation for the same durable
+slot. If revocation wins, the revoked caller cannot commit. Sealed files staged
+before the decision do not change the workspace. If the change wins, it stays
+committed even if a revocation stops the reply. A service can finish an
+interrupted journal copy after restart. With fresh authority, send the same
+request and retry ID to learn the outcome.
+
+The service checks access on each request, including every page, subscription
+poll and delivery made entirely from cache hits. `callWorkspace` checks the
+credential again before returning a result, including a retry receipt or
+conflict details. Key custody refreshes authority after the plaintext audit.
+HTTP replies are `private, no-store`. A response that passed its final check can
+arrive after revocation. Downloaded files and client caches can still contain
+plaintext.
+
+See [what revocation stops](../authority/README.md#what-revocation-stops) for
+worker inputs and the difference between closing a session and revoking a DID.
+During migration the legacy repository keeps its own grants. Run
+`thaddeus revoke <did>` there to end a grant and rotate readable objects. Check
+the skipped and rejected counts. Rotation cannot erase earlier copies, and
+neither service revokes access in the other.
 
 ## Version checks and sharing
 
