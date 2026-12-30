@@ -12,6 +12,7 @@ import {
   contentKey,
   EVIDENCE_PART_BYTES,
   EVIDENCE_PART_RECORDS,
+  factsKey,
   MISSING_LIMIT,
   type StoredContent,
 } from '@thaddeus.run/migrate';
@@ -2107,6 +2108,23 @@ describe('remote workspaces through signed hub routes', () => {
     expect((await run()).kind).toBe('failed');
     expect((await run()).kind).toBe('passed');
     expect((await claimCI(worker)).kind).toBe('idle');
+
+    // Older migrations can lack size records. Refuse before opening the blob.
+    const next = await propose('later', 'next');
+    await client.land(next.workspace, next.seq);
+    const file = { path: 'value', contentId: cid('ok') };
+    await probeIn(dev, ciTenant, {
+      op: 'delete',
+      key: factsKey(ciTenant, repo, file),
+    });
+    await probeIn(dev, ciTenant, { op: 'watchReads' });
+    expect(await claimCI(worker)).toMatchObject({
+      kind: 'escalated',
+      reason: 'inputs_unavailable',
+    });
+    expect(await probeIn(dev, ciTenant, { op: 'reads' })).not.toContain(
+      contentKey(ciTenant, repo, file)
+    );
   });
 
   test('THA-142: the check bound covers every workspace and survives tenant eviction', async () => {

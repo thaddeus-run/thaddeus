@@ -35,6 +35,7 @@ import {
 } from '../../runner/ci-policy';
 import {
   checkpoint,
+  ciFile,
   hash,
   invalidRecord,
   repair,
@@ -223,7 +224,7 @@ async function inputs(
     const contentId = tree.get(path);
     if (contentId === undefined)
       throw new WorkspaceError('not_found', 'Missing CI input');
-    add(path, await s.migrator.readContent(read, { path, contentId }));
+    add(path, await ciFile(s, read, { path, contentId }, CALL_BYTES - size));
   }
   return files;
 }

@@ -5,6 +5,7 @@ import {
   reaches,
   type ServiceHeadRecord,
 } from '@thaddeus.run/authority';
+import type { FileRef } from '@thaddeus.run/migrate';
 import {
   address,
   type Backend,
@@ -53,6 +54,22 @@ export interface Undo {
   revert: number;
 }
 
+// A migrated file can exceed the runner's entire input budget. Refuse
+// unknown sizes too, so checking the limit never opens an unbounded blob.
+export async function ciFile(
+  s: CIService,
+  read: Authorization,
+  file: FileRef,
+  remaining: number
+) {
+  const [facts] = await s.migrator.contentFacts(read, [file]);
+  if (facts === null || facts.size < 0 || facts.size > remaining)
+    throw new WorkspaceError('too_large', 'CI input cannot fit within 8 MiB');
+  const bytes = await s.migrator.readContent(read, file);
+  if (bytes.length !== facts.size) throw invalidRecord();
+  return bytes;
+}
+
 // For a second regression in the same interval, remove an already reverted
 // change from historical probes. The resulting private checkpoint has its own
 // revision and can never supply release evidence for the original head.
@@ -67,13 +84,13 @@ async function inverse(s: CIService, a: Access, view: string, version: number) {
       if (!after) throw invalidRecord();
       edits.push({ kind: 'delete', path, expect: after });
     } else {
-      const bytes = await s.migrator.readContent(a.read, {
-        path,
-        contentId: before,
-      });
+      const bytes = await ciFile(
+        s,
+        a.read,
+        { path, contentId: before },
+        CALL_BYTES - size
+      );
       size += bytes.length;
-      if (size > CALL_BYTES)
-        throw new WorkspaceError('too_large', 'Inverse exceeds 8 MiB');
       edits.push({ kind: 'write', path, bytes, expect: after });
     }
   }
@@ -221,15 +238,13 @@ export async function repair(
       ['vetoed', 'requirements_unmet', 'scope_denied'].includes(error.code)
     )
       return escalate('review_required');
+    if (error instanceof WorkspaceError && error.code === 'too_large')
+      return escalate('inputs_unavailable');
     if (
       error instanceof WorkspaceError &&
-      [
-        'stale_write',
-        'stale_base',
-        'conflict',
-        'too_large',
-        'stale_precondition',
-      ].includes(error.code)
+      ['stale_write', 'stale_base', 'conflict', 'stale_precondition'].includes(
+        error.code
+      )
     )
       return escalate('conflict');
     throw error;
