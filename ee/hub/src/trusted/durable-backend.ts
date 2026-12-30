@@ -12,9 +12,15 @@ import {
   type VersionedValue,
 } from '@thaddeus.run/store';
 
+import type { SealedObjectCache } from './sealed-cache';
+
 // Values up to this size live in the object's SQLite row. Larger ones, which
 // are sealed file contents, go to R2 so they never fill the object's storage.
 export const INLINE_LIMIT = 32 * 1024;
+
+// A row still points at missing data after retries. A failed R2 request
+// instead propagates its transport error so callers can retry later.
+export class MissingObjectError extends Error {}
 
 interface Row extends Record<string, SqlStorageValue> {
   v: ArrayBuffer | null;
@@ -119,6 +125,8 @@ export class DurableBackend
   // Test hook: while true, putIf fails after its upload to R2 and before its
   // row changes, as a crash between the two would (see testBreakWrites).
   #brokenWrites = false;
+  // Optional sealed-object cache for immutable R2 records behind authorization.
+  #sealedCache: SealedObjectCache | undefined;
 
   constructor(storage: DurableObjectStorage, bucket: R2Bucket, tenant: string) {
     this.#storage = storage;
@@ -309,7 +317,9 @@ export class DurableBackend
         return { bytes, version: row.version };
       }
     }
-    throw new Error(`the stored object for ${key} keeps disappearing`);
+    throw new MissingObjectError(
+      `the stored object for ${key} keeps disappearing`
+    );
   }
 
   /**
@@ -342,6 +352,11 @@ export class DurableBackend
     });
   }
 
+  /** Attaches the tenant's sealed-object cache for immutable R2 reads. */
+  setSealedCache(cache: SealedObjectCache): void {
+    this.#sealedCache = cache;
+  }
+
   async get(key: string): Promise<Uint8Array | undefined> {
     this.#reads?.push(key);
     // A put can replace a large value and delete its R2 object between this
@@ -352,10 +367,22 @@ export class DurableBackend
       if (row.r2 === null) {
         return row.v === null ? new Uint8Array() : new Uint8Array(row.v);
       }
-      const object = await this.#bucket.get(row.r2);
-      if (object !== null) return new Uint8Array(await object.arrayBuffer());
+      const r2 = row.r2;
+      const loadOrigin = async (): Promise<Uint8Array | null> => {
+        const object = await this.#bucket.get(r2);
+        return object === null
+          ? null
+          : new Uint8Array(await object.arrayBuffer());
+      };
+      const bytes =
+        this.#sealedCache === undefined
+          ? await loadOrigin()
+          : await this.#sealedCache.read(key, r2, loadOrigin);
+      if (bytes !== null) return bytes;
     }
-    throw new Error(`the stored object for ${key} keeps disappearing`);
+    throw new MissingObjectError(
+      `the stored object for ${key} keeps disappearing`
+    );
   }
 
   /** Test hook: starts noting the key of every `get`. */

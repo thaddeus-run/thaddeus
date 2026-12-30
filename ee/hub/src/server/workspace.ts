@@ -9,6 +9,7 @@ import {
   BODY_LIMIT,
   decodeBody,
   decodeProof,
+  isFault,
   OPS,
   parseInput,
   statusOf,
@@ -108,15 +109,43 @@ function refuse(
 }
 
 // The tenant object's answer as a response: a store record, or a refusal. A
-// request refused for its credential or proof is charged to nobody.
-function answer(outcome: Outcome<Uint8Array>, org: Org): Response {
+// request refused for its credential or proof is charged to nobody. For a
+// `delivery-v1` projection, storage errors are sanitized so hidden revision
+// hashes or paths cannot leak to a path-limited reader.
+function answer(
+  outcome: Outcome<Uint8Array>,
+  org: Org,
+  projection = false
+): Response {
   if (!outcome.ok) {
     if (UNAUTHENTICATED.has(outcome.code)) unauthenticated();
+    if (projection) {
+      const code = isFault(outcome.code) ? 'invalid_record' : outcome.code;
+      return new Response(
+        JSON.stringify({ error: code, message: code.replaceAll('_', ' ') }),
+        {
+          status: statusFor(code),
+          headers: {
+            'content-type': 'application/json',
+            'cache-control': 'private, no-store',
+            'cdn-cache-control': 'no-store',
+          },
+        }
+      );
+    }
     return refuse(org, outcome.code, outcome.message, outcome.details);
   }
   return new Response(new Uint8Array(outcome.value), {
     status: 200,
-    headers: { 'content-type': 'application/json' },
+    headers: {
+      'content-type': 'application/json',
+      ...(projection
+        ? {
+            'cache-control': 'private, no-store',
+            'cdn-cache-control': 'no-store',
+          }
+        : {}),
+    },
   });
 }
 
@@ -205,11 +234,17 @@ export async function workspaceCall(
         };
       }
       const input = parseInput(route.op, decodeBody(body));
+      const projection =
+        route.op === 'files' &&
+        typeof input === 'object' &&
+        input !== null &&
+        'projection' in input;
       return {
         body,
         token,
         proof,
         digest,
+        projection,
         // The read proof is bound to an empty body since the body holds it.
         readDigest:
           route.op === 'patch' || route.op === 'propose'
@@ -278,7 +313,7 @@ export async function workspaceCall(
     unauthenticated();
     throw error;
   }
-  return answer(outcome, org);
+  return answer(outcome, org, prepared.projection === true);
 }
 
 /**

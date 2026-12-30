@@ -369,7 +369,26 @@ where the hub serves it.
 | `POST /api/trusted/:org/revoke`                       | Ends one                                          |
 | `POST /api/trusted/:org/:repo/workspaces/<call>`      | `session`, `create` or `list`                     |
 | `POST /api/trusted/:org/:repo/workspaces/<id>/<call>` | A call on one workspace                           |
+| `POST /api/trusted/:org/:repo/delivery/authorize`     | Issues a short-lived scoped delivery credential   |
+| `POST /api/delivery/:org/:repo/authorize`             | Same, from a signed-in browser session            |
+| `POST /api/trusted/delivery/v1/manifest`              | Signed delivery manifest over authorized paths    |
+| `POST /api/trusted/delivery/v1/objects`               | Bounded object slices under audited key custody   |
 | `GET /api/workspaces/:org/:repo`                      | Every workspace of the repository, for its admins |
+
+Delivery authorization grants read access to one repository and a set of path
+patterns for up to five minutes. A machine sends a signed `IssueRequest` with
+`ttlMs`. A signed-in member sends the holder's public `subject` DID, `paths`,
+and optionally `except` and `ttlMs`. The hub signs with the member's web key.
+Either request can name a `workspace` to check the holder's share before
+issuance. The credential covers repository paths. Each workspace read also
+requires current membership.
+
+The holder signs each manifest and object request with a fresh proof. The hub
+marks HTTP responses `private, no-store`. Only authorized delivery reads use the
+internal cache. It encrypts the complete R2 file record, including its path and
+content ID, under a separate tenant key wrapped by the root key provider. Cache
+errors fall back to R2. Key custody still checks access and audits each file it
+opens.
 
 A member's linked machine opens a session for an agent key it runs, cut from the
 member's own grants on the repository. The agent then signs every request with

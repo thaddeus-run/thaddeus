@@ -550,6 +550,13 @@ describe('THA-91 trusted-host boundary', () => {
           status: 401,
         },
       ],
+      'delivery/$org/$repo/authorize.ts': [
+        {
+          method: 'POST',
+          path: () => `/api/delivery/${acme}/web/authorize`,
+          status: 401,
+        },
+      ],
       'health.ts': [{ method: 'GET', path: () => '/api/health', status: 200 }],
       'hub/link/approve.ts': [
         { method: 'POST', path: () => '/api/hub/link/approve', status: 401 },
@@ -632,6 +639,13 @@ describe('THA-91 trusted-host boundary', () => {
       'tree/$org/$repo.ts': [
         { method: 'GET', path: () => `/api/tree/${acme}/web`, status: 401 },
       ],
+      'trusted/$org/$repo/delivery/authorize.ts': [
+        {
+          method: 'POST',
+          path: () => `/api/trusted/${acme}/web/delivery/authorize`,
+          status: 400,
+        },
+      ],
       'trusted/$org/$repo/migrate/$step.ts': [
         ...Object.keys(STEPS.live).map((step) => ({
           method: 'POST',
@@ -690,6 +704,20 @@ describe('THA-91 trusted-host boundary', () => {
           method: 'POST',
           path: () => `/api/trusted/${acme}/usage-check`,
           status: 400,
+        },
+      ],
+      'trusted/delivery/$version/manifest.ts': [
+        {
+          method: 'POST',
+          path: () => '/api/trusted/delivery/v1/manifest',
+          status: 401,
+        },
+      ],
+      'trusted/delivery/$version/objects.ts': [
+        {
+          method: 'POST',
+          path: () => '/api/trusted/delivery/v1/objects',
+          status: 401,
         },
       ],
       'versions/$org/$repo.ts': [
@@ -1286,6 +1314,15 @@ describe('THA-91 trusted-host boundary', () => {
       403,
       'private, no-store',
     ]);
+    const deliveryUnauth = await fetch(
+      `${dev.base}/api/trusted/delivery/v1/manifest`,
+      { method: 'POST' }
+    );
+    expect([
+      deliveryUnauth.status,
+      deliveryUnauth.headers.get('cache-control'),
+      deliveryUnauth.headers.get('cdn-cache-control'),
+    ]).toEqual([401, 'private, no-store', 'no-store']);
 
     const objects = await probe<
       {

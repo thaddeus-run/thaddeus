@@ -3,12 +3,14 @@ import {
   Authority,
   AuthorityError,
   type Authorization,
+  effectiveMembers,
   type Issued,
   type IssueRequest,
   KeyCustody,
   type PolicyBody,
   type PolicyChange,
   type Proof,
+  PROOF_SKEW_MS,
   type RevokeRequest,
   type Scope,
   type TenantPolicy,
@@ -52,11 +54,16 @@ import {
   decodeBody,
   isFault,
   type ListResult,
+  membersKey,
+  type MembersRecord,
+  metaKey,
   type RepositorySearch,
   type RepositorySearchPage,
   servedBy,
   whileServedBy,
+  WORKSPACE_ID,
   WorkspaceError,
+  type WorkspaceMeta,
   type WorkspaceOp,
   type WorkspaceOverview,
   Workspaces,
@@ -70,6 +77,7 @@ import { MAILBOX } from '../server/email';
 import { AgentSessions } from './agents';
 import { type CheckRequest, runCheck } from './check';
 import {
+  type DeliveryRpcRequest,
   type Outcome,
   PUT_LIMIT,
   type Signed,
@@ -78,8 +86,17 @@ import {
   type WorkspaceRequest,
 } from './client';
 import {
+  assertWorkspaceMemberCovers,
+  coversDeliveryPaths,
+  DELIVERY_RESPONSE_LIMIT,
+  type DeliveryAuthorization,
+  validateDeliveryIssueRequest,
+  verifyIssueProofSignature,
+} from './delivery';
+import {
   type BucketCheck,
   DurableBackend,
+  MissingObjectError,
   type RowsCheck,
   type StorageUsage,
 } from './durable-backend';
@@ -97,6 +114,12 @@ import {
 } from './releases';
 import { type Decision, type ReviewPage, reviewPage } from './review';
 import { collectRunOutput, type OutputRequest, runOutput } from './run-output';
+import {
+  type CacheFaultMode,
+  openCacheKey,
+  type SealedCacheStats,
+  SealedObjectCache,
+} from './sealed-cache';
 import { SEED_SIDE_LINES, seededSides, seedFiles } from './seeded';
 import {
   dateOf,
@@ -136,6 +159,7 @@ export interface BackendProbe {
     | 'consumeNonce'
     | 'racePutIfAbsent'
     | 'inspect'
+    | 'dropObject'
     | 'find'
     | 'objects'
     | 'watchReads'
@@ -184,6 +208,7 @@ interface Service {
   readonly authority: Authority;
   readonly custody: KeyCustody;
   readonly migrator: Migrator;
+  readonly sealedCache: SealedObjectCache;
   readonly workspaces: Workspaces;
   readonly published: Workspaces;
 }
@@ -282,10 +307,17 @@ export class TenantObject extends DurableObject<HubEnv> {
         signer: await serviceSigner(env),
         now: () => Date.now() + this.#clockOffset,
       });
+      const root = rootKey(env);
+      const sealedCache = new SealedObjectCache({
+        openKey: () => openCacheKey(ctx.storage, root, authority.did, name),
+        serviceDid: authority.did,
+        tenant: name,
+      });
+      backend.setSealedCache(sealedCache);
       const custody = new KeyCustody({
         authority,
         backend,
-        root: rootKey(env),
+        root,
       });
       // Seeding patches (Migrator.seedPatches) only where the hub serves
       // its test hooks.
@@ -321,6 +353,7 @@ export class TenantObject extends DurableObject<HubEnv> {
         authority,
         custody,
         migrator,
+        sealedCache,
         workspaces,
         published,
       };
@@ -1172,6 +1205,193 @@ export class TenantObject extends DurableObject<HubEnv> {
   }
 
   /**
+   * Authorizes and serves one `/delivery/v1/(manifest|objects)` call inside
+   * this tenant object. Storage keys remain inside `KeyCustody`, every path is
+   * authorized and rechecked against current policy and revocations, and a
+   * corrupt sealed-cache hit is evicted and recovered once from origin.
+   */
+  async delivery(request: DeliveryRpcRequest): Promise<Outcome<Uint8Array>> {
+    this.#maybeFail('delivery');
+    return this.#run(async () => {
+      const { authority, workspaces, sealedCache, migrator } = this.#svc();
+      const { token, proof, digest, input } = request;
+      this.#mine(input.tenant);
+      const read = await authority.authorize(
+        token,
+        {
+          scope: 'read',
+          tenant: this.#tenant,
+          repo: input.repo,
+          paths: input.paths,
+          digest,
+        },
+        proof
+      );
+      const generation = await migrator.served(this.#tenant, input.repo);
+      if (generation === null)
+        throw new TrustedError('wrong_state', 'repository is not served');
+      const bytes = await sealedCache
+        .runScope(generation, () =>
+          workspaces.delivery(
+            read,
+            input.at,
+            proof.nonce,
+            'want' in input ? input : undefined
+          )
+        )
+        .catch((error: unknown) => {
+          if (error instanceof MissingObjectError) {
+            throw new WorkspaceError(
+              'invalid_record',
+              'referenced object is missing'
+            );
+          }
+          throw error;
+        });
+      if (bytes.byteLength > DELIVERY_RESPONSE_LIMIT) {
+        throw new WorkspaceError(
+          'too_large',
+          'delivery response exceeds limit'
+        );
+      }
+      return bytes;
+    });
+  }
+
+  /**
+   * Issues a short-lived, read-only, repository- and path-scoped delivery
+   * credential after validating the signed issue request, principal membership,
+   * repository cutover state and optional workspace access.
+   */
+  async authorizeDelivery(
+    repo: string,
+    request: IssueRequest,
+    proof: Proof,
+    workspace?: string
+  ): Promise<Outcome<DeliveryAuthorization>> {
+    this.#maybeFail('authorizeDelivery');
+    return this.#run(async () => {
+      const { authority, agents, backend, migrator } = this.#svc();
+      this.#mine(request.tenant);
+      const { paths, except } = validateDeliveryIssueRequest(request, {
+        service: authority.did,
+        tenant: this.#tenant,
+        repo,
+      });
+      const now = Date.now() + this.#clockOffset;
+      verifyIssueProofSignature(request, proof);
+      if (Math.abs(now - proof.timestamp) > PROOF_SKEW_MS) {
+        throw new AuthorityError(
+          'stale_proof',
+          'the proof is too old or from the future'
+        );
+      }
+      await authority.refresh(this.#tenant);
+      const policy = authority.policy(this.#tenant);
+      const principalMember = effectiveMembers(policy).find(
+        (m) => m.subject === request.principal
+      );
+      if (principalMember === undefined) {
+        throw new AuthorityError(
+          'not_a_member',
+          'principal is not a tenant member'
+        );
+      }
+      // Check the whole request before revealing workspace membership.
+      // Authority.issue checks again against current policy at issuance.
+      const reads = principalMember.grants.filter(
+        (g) => g.repo === repo && g.scopes.includes('read')
+      );
+      if (
+        !coversDeliveryPaths(
+          reads.flatMap((g) => (g.symbols === undefined ? g.paths : [])),
+          reads.flatMap((g) => g.except ?? []),
+          paths,
+          except
+        )
+      ) {
+        throw new AuthorityError(
+          'policy_denied',
+          'principal cannot read the requested paths'
+        );
+      }
+      const generation = await migrator.served(this.#tenant, repo);
+      if (generation === null) {
+        throw new TrustedError('wrong_state', 'repository is not served');
+      }
+      if (workspace !== undefined) {
+        if (!WORKSPACE_ID.test(workspace)) {
+          throw new WorkspaceError('malformed', 'invalid workspace id');
+        }
+        const metaBytes = await backend.get(
+          metaKey(this.#tenant, repo, workspace)
+        );
+        if (metaBytes === undefined) {
+          throw new WorkspaceError('not_found', 'not found');
+        }
+        const meta = decodeRecord(metaBytes) as WorkspaceMeta;
+        if (
+          meta.tenant !== this.#tenant ||
+          meta.repo !== repo ||
+          meta.id !== workspace ||
+          meta.generation !== generation
+        ) {
+          throw new WorkspaceError('not_found', 'not found');
+        }
+        if (meta.owner.subject !== request.subject) {
+          let members: MembersRecord['members'] = [];
+          for (let version = 1; ; version++) {
+            const membersBytes = await backend.get(
+              membersKey(this.#tenant, repo, workspace, version)
+            );
+            if (membersBytes === undefined) break;
+            const record = decodeRecord(membersBytes) as MembersRecord;
+            if (
+              record.v !== 1 ||
+              record.workspace !== workspace ||
+              record.version !== version
+            ) {
+              throw new WorkspaceError(
+                'invalid_record',
+                'workspace membership record mismatch'
+              );
+            }
+            members = record.members;
+          }
+          const member = members.find((m) => m.did === request.subject);
+          if (member === undefined) {
+            throw new WorkspaceError('not_found', 'not found');
+          }
+          assertWorkspaceMemberCovers(member, paths, except);
+        }
+      }
+      const issued = await authority.issue(request, proof);
+      if (issued.claims.kind !== 'human') agents.issued(issued.claims);
+      const [grant] = issued.claims.grants;
+      return {
+        token: issued.token,
+        expiresAt: issued.claims.expiresAt,
+        service: authority.did,
+        tenant: this.#tenant,
+        repo,
+        paths: grant.paths,
+        except: grant.except ?? [],
+      };
+    });
+  }
+
+  /** Test hook: inspect or inject faults in the sealed-object delivery cache. */
+  testDeliveryCache(mode: CacheFaultMode): Promise<SealedCacheStats> {
+    if (this.env.HUB_TEST_HOOKS !== '1') {
+      throw new AuthorityError(
+        'scope_denied',
+        'delivery cache control is a test hook, and this stage serves none'
+      );
+    }
+    return Promise.resolve(this.#svc().sealedCache.testControl(mode));
+  }
+
+  /**
    * Every workspace of one repository with where it stands, a page at a
    * time, under a read authorization. The Worker has already decided the
    * viewer may see them all: it asks only for an organization's admins.
@@ -1703,6 +1923,15 @@ export class TenantObject extends DurableObject<HubEnv> {
       case 'consumeNonce':
         if (probe.nonce === undefined) throw new Error('nonce missing');
         return b.consumeNonce(probe.nonce);
+      // Simulate a missing R2 object while retaining its SQLite reference.
+      case 'dropObject': {
+        const { r2 } = this.ctx.storage.sql
+          .exec<{ r2: string | null }>('SELECT r2 FROM kv WHERE k = ?', key)
+          .one();
+        if (r2 === null) throw new Error('expected an R2-backed record');
+        await this.env.CONTENT.delete(r2);
+        return null;
+      }
       case 'inspect': {
         const row = this.ctx.storage.sql
           .exec<{ r2: string | null }>('SELECT r2 FROM kv WHERE k = ?', key)
