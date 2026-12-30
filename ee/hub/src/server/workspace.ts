@@ -23,6 +23,7 @@ import {
 } from '@thaddeus.run/workspace';
 
 import { parseCheck } from '../trusted/check';
+import { parseCI } from '../trusted/ci';
 import {
   type Outcome,
   type Signed,
@@ -197,9 +198,11 @@ export async function workspaceCall(
       ? /^([a-f0-9]{32})\/check$/.exec(splat)?.[1]
       : undefined;
   const route =
-    check === undefined
-      ? routeOf(splat)
-      : { op: 'check' as const, workspace: check };
+    splat === 'ci' && hubEnv().HUB_POST_LAND
+      ? { op: 'ci' as const }
+      : check === undefined
+        ? routeOf(splat)
+        : { op: 'check' as const, workspace: check };
   if (!REPO.test(repo) || route === null) throw notFound();
   const url = new URL(request.url);
   const path = url.pathname + url.search;
@@ -209,15 +212,21 @@ export async function workspaceCall(
   const prepared = await orNone(orgId, 'machine', async () => {
     const body = await boundedBody(
       request,
-      route.op === 'check' ? 65536 : BODY_LIMIT
+      route.op === 'check' || route.op === 'ci' ? 65536 : BODY_LIMIT
     );
     const { token, proof } = signedHeaders(request);
     try {
       const digest = await requestDigest(request.method, path, body);
-      if (route.op === 'check') {
-        const check = parseCheck(decodeBody(body));
+      if (route.op === 'check' || route.op === 'ci') {
         return {
-          check,
+          ...(route.op === 'ci'
+            ? {
+                ci: parseCI(decodeBody(body)),
+                integrate: decodeProof(
+                  request.headers.get('x-thaddeus-integrate-proof') ?? ''
+                ),
+              }
+            : { check: parseCheck(decodeBody(body)) }),
           read: decodeProof(request.headers.get('x-thaddeus-read-proof') ?? ''),
           edit: decodeProof(request.headers.get('x-thaddeus-edit-proof') ?? ''),
           signed: {
@@ -271,15 +280,29 @@ export async function workspaceCall(
     limited: payer.who !== 'none',
   });
   const stores =
-    route.op === 'check'
-      ? prepared.check?.action !== 'status' &&
-        prepared.check?.action !== 'cancel'
-      : STORING_OPS.has(route.op);
+    route.op === 'ci'
+      ? true
+      : route.op === 'check'
+        ? 'check' in prepared &&
+          prepared.check?.action !== 'status' &&
+          prepared.check?.action !== 'cancel'
+        : STORING_OPS.has(route.op);
   const storage = stores ? (limits ?? (await orgLimits(orgId))).storage : null;
   let outcome: Outcome<Uint8Array>;
   try {
     const tenant = tenantOf(hubEnv(), orgId);
-    if (prepared.check !== undefined && route.op === 'check') {
+    if ('ci' in prepared && route.op === 'ci') {
+      outcome = await tenant.postLand(
+        prepared.signed,
+        prepared.ci,
+        {
+          read: prepared.read,
+          edit: prepared.edit,
+          integrate: prepared.integrate,
+        },
+        storage
+      );
+    } else if ('check' in prepared && route.op === 'check') {
       outcome = await tenant.workspaceCheck(
         prepared.signed,
         route.workspace,
@@ -288,7 +311,11 @@ export async function workspaceCall(
         prepared.edit,
         storage
       );
-    } else if (prepared.body !== undefined && route.op !== 'check') {
+    } else if (
+      prepared.body !== undefined &&
+      route.op !== 'check' &&
+      route.op !== 'ci'
+    ) {
       outcome = await tenant.workspace(
         {
           op: route.op,

@@ -12,6 +12,7 @@ import {
   contentKey,
   EVIDENCE_PART_BYTES,
   EVIDENCE_PART_RECORDS,
+  factsKey,
   MISSING_LIMIT,
   type StoredContent,
 } from '@thaddeus.run/migrate';
@@ -54,6 +55,7 @@ import {
 } from '../../../packages/migrate/test/helpers';
 import { checkpointCheck } from '../runner/check';
 import { serveChecks } from '../runner/dev';
+import { claimCI, executeCI } from '../runner/post-land';
 import { TENANT_ID } from '../src/server/orgs';
 import type { WorkspaceRow } from '../src/server/workspace';
 import {
@@ -66,6 +68,7 @@ import { type Dev, randomHex, startDev } from './support/dev';
 import {
   createOrg,
   linkKeyByHook,
+  nextTenantId,
   seedOrg,
   setMember,
   tenantIdOf,
@@ -126,6 +129,8 @@ let durableDelivery:
     }
   | undefined;
 
+const ciTenant = 'org-' + randomHex(18);
+let ciKey: Identity;
 const ROOT_KEY = randomHex(32);
 const org = `acme-${randomHex(6)}`;
 let orgId = '';
@@ -180,10 +185,14 @@ async function wsRefusal(work: Promise<unknown>): Promise<WorkspaceRefusal> {
 }
 
 // Change only the test tenant's clock and always restore it for later calls.
-async function withTenantClock(offset: number, run: () => Promise<void>) {
+async function withTenantClock(
+  offset: number,
+  run: () => Promise<void>,
+  tenant = orgId
+) {
   const setOffset = async (ms: number) => {
     const res = await fetch(
-      `${dev.base}/__test/tenant/${orgId}/clock?ms=${ms}`,
+      `${dev.base}/__test/tenant/${tenant}/clock?ms=${ms}`,
       {
         method: 'POST',
       }
@@ -277,10 +286,42 @@ async function agent(
 
 beforeAll(async () => {
   await ready();
+  ciKey = Identity.create();
+  aliceKey = Identity.create();
   runner = await serveChecks(0, checkKey);
   dev = await startDev({
     env: {
       HUB_ROOT_KEY: ROOT_KEY,
+      HUB_POST_LAND: JSON.stringify([
+        {
+          tenant: ciTenant,
+          concurrency: 1,
+          revertsPerHour: 1,
+          repositories: [
+            {
+              repo: 'web',
+              view: 'main',
+              worker: ciKey.did,
+              reviewer: aliceKey.did,
+              beforeLand: ['secure/**'],
+              autoRevert: true,
+              leaseMs: 30000,
+              bisectSteps: 8,
+              checks: [
+                {
+                  name: 'value',
+                  args: [
+                    '-e',
+                    "if(await Bun.file('value').text()!=='ok') process.exit(1)",
+                  ],
+                  files: ['value'],
+                  query: 'paths',
+                },
+              ],
+            },
+          ],
+        },
+      ]),
       HUB_CHECK_PORT: runner.url.port,
       HUB_CHECK_KEY: checkKey,
     },
@@ -288,7 +329,6 @@ beforeAll(async () => {
   alice = await signInByMagicLink(dev.base, 'alice@hub.test');
   bob = await signInByMagicLink(dev.base, 'bob@hub.test');
   aliceWeb = await webDid(dev, await userIdOf(dev, 'alice@hub.test'));
-  aliceKey = Identity.create();
   bobKey = Identity.create();
   await linkKeyByHook(dev, 'alice@hub.test', aliceKey.did);
   await linkKeyByHook(dev, 'bob@hub.test', bobKey.did);
@@ -1937,6 +1977,154 @@ describe('remote workspaces through signed hub routes', () => {
       exitCode: 1,
       evidence: { attempt: 2 },
     });
+  });
+
+  test('THA-168: a protected checkpoint needs preflight, and only the passing landed head releases after recovery', async () => {
+    if (
+      process.platform !== 'linux' ||
+      process.arch !== 'x64' ||
+      process.getuid?.() === 0
+    )
+      return;
+    const handle = 'ci-' + randomHex(4);
+    await nextTenantId(dev, ciTenant);
+    expect((await createOrg(alice, handle)).status).toBe(201);
+    const repo = 'web';
+    const { service } = await migrateRepo(dev, aliceKey, handle, repo, [
+      { value: 'ok', private: 'excluded' },
+    ]);
+    const target = {
+      url: dev.base + '/api/trusted/' + handle,
+      tenant: ciTenant,
+      repo,
+      service,
+    };
+    const grants = [
+      { repo, scopes: ['read', 'edit', 'execute', 'integrate'], paths: ['**'] },
+    ] as const;
+    const session = async (key: Identity) => ({
+      ...target,
+      key,
+      ...(await openSession({
+        ...target,
+        principal: aliceKey,
+        subject: key.did,
+        grants,
+      })),
+    });
+    let worker = { ...(await session(ciKey)), check: 'value' };
+    const writer = await session(Identity.create());
+    const client = new WorkspaceClient(writer);
+    expect((await wsRefusal(claimCI({ ...writer, check: 'value' }))).code).toBe(
+      'not_found'
+    );
+    const propose = async (path: string, text: string) => {
+      const { id } = await client.create();
+      await client.write(id, [{ kind: 'write', path, bytes: enc(text) }]);
+      const cp = await client.checkpoint(id, 'ready');
+      await client.propose(id, cp.seq);
+      return { workspace: id, seq: cp.seq };
+    };
+    const run = async (agent: Parameters<typeof claimCI>[0] = worker) => {
+      const job = await claimCI(agent);
+      if (job.kind !== 'run') throw new Error(JSON.stringify(job));
+      expect(job.files.map((f) => f.path)).toEqual(['ci-input.json', 'value']);
+      return executeCI(agent, job);
+    };
+    const preflight = await propose('secure/config', 'checked');
+    expect(
+      (await wsRefusal(client.land(preflight.workspace, 'ready'))).code
+    ).toBe('requirements_unmet');
+    await client.share(
+      preflight.workspace,
+      [{ did: ciKey.did, paths: ['**'], scopes: ['read'] }],
+      0
+    );
+    await withTenantClock(
+      750,
+      async () => {
+        expect((await run({ ...worker, preflight })).kind).toBe('passed');
+      },
+      ciTenant
+    );
+    const good = await client.land(preflight.workspace, preflight.seq);
+    const release = async () =>
+      alice.json('/api/releases/' + handle + '/web', {
+        ...good,
+        tag: 'v1',
+        policyVersion: value(
+          await call<Outcome<TenantPolicy>>(dev, ciTenant, 'policy')
+        ).version,
+        attempt: 'release',
+      });
+    expect((await release()).status).toBe(403);
+    const pending = await claimCI(worker);
+    if (pending.kind !== 'run') throw new Error('Expected a batch');
+    expect(pending.target.revision).toBe(good.revision);
+    expect(JSON.parse(dec(pending.files[0].bytes))).toEqual(['secure/config']);
+    await evict(dev, ciTenant);
+    expect((await claimCI(worker)).kind).toBe('busy');
+    expect((await executeCI(worker, pending)).kind).toBe('passed');
+    expect((await release()).status).toBe(201);
+    const broken = await propose('value', 'broken');
+    const bad = await client.land(broken.workspace, broken.seq);
+    const later = await propose('later', 'preserved');
+    await client.land(later.workspace, later.seq);
+    expect((await run()).kind).toBe('retry');
+    expect((await run()).kind).toBe('failed');
+    await evict(dev, ciTenant);
+    expect((await run()).kind).toBe('retry');
+    expect((await run()).kind).toBe('failed');
+    expect(await claimCI(worker)).toMatchObject({
+      kind: 'reverted',
+      version: bad.version,
+      revert: bad.version + 2,
+    });
+    const { id } = await client.create();
+    expect(dec((await client.readFile(id, 'value'))?.bytes)).toBe('ok');
+    expect(dec((await client.readFile(id, 'later'))?.bytes)).toBe('preserved');
+    expect((await run()).kind).toBe('passed');
+    await closeSession({
+      ...target,
+      actor: ciKey,
+      target: { credential: worker.token },
+    });
+    worker = { ...(await session(ciKey)), check: 'value' };
+    const renewal = await claimCI(worker);
+    if (renewal.kind !== 'run') throw new Error('Expected evidence renewal');
+    expect(JSON.parse(dec(renewal.files[0].bytes))).toEqual(['later']);
+    await withTenantClock(
+      -750,
+      async () => {
+        expect((await executeCI(worker, renewal)).kind).toBe('passed');
+      },
+      ciTenant
+    );
+    const regression = await propose('value', 'again');
+    await client.land(regression.workspace, regression.seq);
+    expect((await run()).kind).toBe('retry');
+    const fix = await propose('value', 'ok');
+    await client.land(fix.workspace, fix.seq);
+    expect((await run()).kind).toBe('failed');
+    expect((await run()).kind).toBe('passed');
+    expect((await claimCI(worker)).kind).toBe('idle');
+
+    // Older migrations can lack size records. Refuse before opening the blob.
+    const next = await propose('later', 'next');
+    await client.land(next.workspace, next.seq);
+    const file = { path: 'value', contentId: cid('ok') };
+    await probeIn(dev, ciTenant, {
+      op: 'delete',
+      key: factsKey(ciTenant, repo, file),
+    });
+    await probeIn(dev, ciTenant, { op: 'watchReads' });
+    expect(await claimCI(worker)).toMatchObject({
+      kind: 'escalated',
+      reason: 'inputs_unavailable',
+    });
+    expect(await probeIn(dev, ciTenant, { op: 'reads' })).not.toContain(
+      contentKey(ciTenant, repo, file)
+    );
   });
 
   test('THA-142: the check bound covers every workspace and survives tenant eviction', async () => {

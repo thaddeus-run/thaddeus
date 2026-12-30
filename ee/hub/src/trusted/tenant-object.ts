@@ -71,11 +71,13 @@ import {
 import { DurableObject } from 'cloudflare:workers';
 
 import { cancelForKey } from '../../runner/admission';
+import type { OrgCI } from '../../runner/ci-policy';
 import type { HubEnv } from '../env';
 import { formatBytes } from '../lib/bytes';
 import { MAILBOX } from '../server/email';
 import { AgentSessions } from './agents';
 import { type CheckRequest, runCheck } from './check';
+import { beforeLand, type CIRequest, ciStep } from './ci';
 import {
   type DeliveryRpcRequest,
   type Outcome,
@@ -203,6 +205,8 @@ export interface CheckSlice {
 }
 
 interface Service {
+  readonly now: () => number;
+  readonly ci?: OrgCI;
   readonly agents: AgentSessions;
   readonly backend: DurableBackend;
   readonly authority: Authority;
@@ -282,6 +286,7 @@ export class TenantObject extends DurableObject<HubEnv> {
   readonly #saveEvents = new EventTarget();
   // Added to the clock by the /__test/ clock hook. Always 0 otherwise.
   #clockOffset = 0;
+  #ciTail = Promise.resolve();
   // A method the /__test/ fail hook makes throw once, to test recovery,
   // after letting `after` calls of it through.
   #failNext: { method: string; after: number } | undefined;
@@ -348,6 +353,10 @@ export class TenantObject extends DurableObject<HubEnv> {
       });
       const workspaces = __HUB_LOCAL__ ? published : new Workspaces(options);
       this.#service = {
+        now: options.now,
+        ci: (JSON.parse(env.HUB_POST_LAND ?? '[]') as OrgCI[]).find(
+          (o) => o.tenant === name
+        ),
         agents: new AgentSessions(ctx.storage.sql),
         backend,
         authority,
@@ -919,8 +928,9 @@ export class TenantObject extends DurableObject<HubEnv> {
           authority: svc.authority,
           backend: svc.backend,
           migrator: svc.migrator,
+          ci: svc.ci,
           signer: await serviceSigner(this.env),
-          now: () => Date.now() + this.#clockOffset,
+          now: svc.now,
         },
         auth,
         input,
@@ -1165,8 +1175,19 @@ export class TenantObject extends DurableObject<HubEnv> {
           authority,
           workspaces: op === 'propose' ? published : workspaces,
           now: () => Date.now() + this.#clockOffset,
-          storing: async () => {
+          storing: async (_, auth) => {
             if (storageLimit !== null) await this.#gate(storageLimit);
+            if (
+              op === 'land' &&
+              route.workspace !== undefined &&
+              this.#svc().ci !== undefined
+            )
+              await beforeLand(
+                this.#svc(),
+                auth,
+                route.workspace,
+                decodeBody(body)
+              );
             if (op === 'write' || op === 'patch') {
               this.#saving.add(request);
               this.#saveEvents.dispatchEvent(
@@ -1480,6 +1501,43 @@ export class TenantObject extends DurableObject<HubEnv> {
         expected: { base, policyVersion: decision.policyVersion },
       });
       return { id };
+    });
+  }
+
+  async postLand(
+    signed: Signed,
+    request: CIRequest,
+    proofs: { read: Proof; edit: Proof; integrate: Proof },
+    storageLimit: number | null
+  ): Promise<Outcome<Uint8Array>> {
+    return this.#run(async () => {
+      const authorize = (scope: keyof typeof proofs) =>
+        this.#authorize({
+          ...signed,
+          action: { ...signed.action, scope },
+          proof: proofs[scope],
+        });
+      const execute = await this.#authorize(signed);
+      if (execute.scope !== 'execute' || !execute.whole)
+        throw new WorkspaceError('scope_denied', 'CI needs full access');
+      const access = {
+        execute,
+        read: await authorize('read'),
+        edit: await authorize('edit'),
+        integrate: await authorize('integrate'),
+        proof: proofs.read,
+      };
+      const next = this.#ciTail.then(async () => {
+        if (storageLimit !== null) await this.#gate(storageLimit);
+        return new Uint8Array(
+          encodeRecord(await ciStep(this.#svc(), access, request))
+        );
+      });
+      this.#ciTail = next.then(
+        () => {},
+        () => {}
+      );
+      return next;
     });
   }
 

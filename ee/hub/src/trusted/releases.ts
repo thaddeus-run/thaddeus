@@ -22,6 +22,8 @@ import {
 } from '@thaddeus.run/store';
 import { whileServedBy } from '@thaddeus.run/workspace';
 
+import { MAX_CI_CHECKS } from '../../runner/ci-policy';
+import { type CIService, releaseChecks } from './ci';
 import { TrustedError } from './client';
 
 export interface ReleaseArtifact {
@@ -132,7 +134,7 @@ export type StoredReleaseDetail =
     }
   | { readonly tag: string; readonly state: 'unverified' };
 
-export interface ReleaseService {
+export interface ReleaseService extends Pick<CIService, 'ci'> {
   readonly authority: Authority;
   readonly backend: Backend & ConditionalBackend;
   readonly migrator: Migrator;
@@ -156,6 +158,9 @@ const REQUEST_DOMAIN = 'thaddeus.hub.release.request.v1\0';
 
 const SERVICE_SIGN_MAX = 4096;
 const MAX_NOTES = 65_536;
+// Clients can echo the full preview. Only verified post-land receipts
+// get the extra slots when evaluating the candidate.
+const MAX_RELEASE_EVIDENCE = MAX_EVIDENCE + MAX_CI_CHECKS;
 const MAX_ARTIFACTS = 64;
 const MAX_ACTOR_CLAIMS = 16;
 const MAX_LIST_TAGS = 500;
@@ -366,10 +371,10 @@ export function parseCreateRelease(value: unknown): CreateReleaseInput {
   }
   let parsedEvidence: string[] | undefined;
   if (evidence !== undefined) {
-    if (!Array.isArray(evidence) || evidence.length > MAX_EVIDENCE) {
+    if (!Array.isArray(evidence) || evidence.length > MAX_RELEASE_EVIDENCE) {
       throw new TrustedError(
         'malformed',
-        `evidence must be an array of at most ${MAX_EVIDENCE} ids`
+        `evidence must be an array of at most ${MAX_RELEASE_EVIDENCE} ids`
       );
     }
     for (const id of evidence) {
@@ -550,7 +555,7 @@ export function verifyServiceRelease(
       !Number.isSafeInteger(record.policyVersion) ||
       record.policyVersion < 0 ||
       !Array.isArray(record.evidence) ||
-      record.evidence.length > MAX_EVIDENCE ||
+      record.evidence.length > MAX_RELEASE_EVIDENCE ||
       record.evidence.some((id) => typeof id !== 'string' || !HEX64.test(id)) ||
       (record.notes !== null &&
         (typeof record.notes !== 'string' ||
@@ -744,7 +749,7 @@ interface VerifiedTarget {
 // Checks every evidence record bound to `head` against the active policy,
 // standing vetoes, and revocation state. Used on both creation and preview.
 async function evaluateTarget(
-  authority: Authority,
+  service: Pick<ReleaseService, 'authority' | 'backend' | 'ci' | 'now'>,
   tenant: string,
   repo: string,
   view: string,
@@ -755,22 +760,25 @@ async function evaluateTarget(
   readonly candidate: ReleaseCandidate;
   readonly records: readonly EvidenceRecord[];
 }> {
+  const { authority } = service;
+  const post = await releaseChecks(service, head);
   const policy = authority.policy(tenant);
   const vetoes = await authority.vetoes(tenant, repo, view);
   const vetoed = vetoes.some((v) => v.status === 'standing');
   const rule = landingRule(policy, repo, view);
-  const requiredChecks = rule?.checks ?? [];
+  const requiredChecks = [...(rule?.checks ?? []), ...post.map((c) => c.name)];
   const requiredApprovals = rule?.approvals ?? 0;
 
   const headEvidence = head.v === 2 ? head.evidence : [];
   const headEvidenceSet = new Set(headEvidence);
-  const cited = [...new Set([...headEvidence, ...(extraEvidence ?? [])])].sort(
-    byCodeUnit
-  );
-  if (cited.length > MAX_EVIDENCE) {
+  const postIds = post.flatMap((c) => (c.id ? [c.id] : []));
+  const cited = [
+    ...new Set([...headEvidence, ...postIds, ...(extraEvidence ?? [])]),
+  ].sort(byCodeUnit);
+  if (cited.length > MAX_EVIDENCE + postIds.length) {
     throw new AuthorityError(
       'malformed',
-      `evidence must list at most ${MAX_EVIDENCE} ids`
+      `evidence must list at most ${MAX_EVIDENCE} ids besides required post-land checks`
     );
   }
 
@@ -847,7 +855,12 @@ async function evaluateTarget(
     ]),
   ].sort(byCodeUnit);
   const checks = checkNames.map((name) => {
-    const match = records.find((r) => r.check?.name === name);
+    const expected = post.find((c) => c.name === name);
+    const match = records.find(
+      (r) =>
+        r.check?.name === name &&
+        (expected === undefined || expected.id === r.id)
+    );
     return {
       name,
       outcome: match?.check?.outcome ?? ('missing' as const),
@@ -855,9 +868,11 @@ async function evaluateTarget(
     };
   });
 
-  const missingCheck = requiredChecks.find(
-    (name) => !passingChecks.some((r) => r.check?.name === name)
-  );
+  const missingCheck =
+    post.find((c) => !c.id)?.name ??
+    requiredChecks.find(
+      (name) => !passingChecks.some((r) => r.check?.name === name)
+    );
   const needsSemanticReviewer =
     rule?.semanticReview !== undefined &&
     head.v === 1 &&
@@ -950,7 +965,10 @@ async function evaluateTarget(
  * whether verified test evidence satisfies the policy.
  */
 export async function inspectReleaseCandidate(
-  service: Pick<ReleaseService, 'authority' | 'migrator'>,
+  service: Pick<
+    ReleaseService,
+    'authority' | 'migrator' | 'backend' | 'ci' | 'now'
+  >,
   auth: Authorization,
   view: string
 ): Promise<ReleaseCandidate | null> {
@@ -969,7 +987,7 @@ export async function inspectReleaseCandidate(
   const head = await service.authority.head(tenant, repo, view);
   if (head === null || head.version === 0) return null;
   const { candidate } = await evaluateTarget(
-    service.authority,
+    service,
     tenant,
     repo,
     view,
@@ -1323,7 +1341,7 @@ export async function createServiceRelease(
       );
     }
     const { records, candidate } = await evaluateTarget(
-      authority,
+      service,
       tenant,
       repo,
       input.view,
