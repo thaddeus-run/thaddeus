@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# Points npm `latest` for both launchers (npm/thaddeus, npm/lazythad) at a
+# Points npm `latest` for the CLI launcher (npm/thaddeus) at a
 # release version. release.yml's npm-latest and npm-promote jobs call it, each
 # holding the npm-latest concurrency group, so `latest` is read fresh here and
 # no other run moves it in between.
 #
 #   forward  The release path. Moves `latest` only up: a newer or equal
 #            `latest` is left alone and logged.
-#   promote  An explicit request. Checks that both launchers have the version
-#            before moving either, then moves `latest` even backwards, and
-#            logs when it does.
+#   promote  Check the version exists on npm, then move `latest` even
+#            backwards, logging when it does.
 #
 # --dry-run checks and logs what would move, and moves nothing. A nightly
 # version is always refused: nightlies never touch `latest`.
@@ -16,7 +15,7 @@
 # Run it from the repository root with the pinned npm (>= 11.21.0, which can
 # move dist-tags over OIDC) on PATH and `id-token: write`. Versions are ordered
 # by the semver package bundled in npm, because these jobs have no bun.
-# Moving a dist-tag also needs "Allow npm dist-tag" in each package's trusted
+# Moving a dist-tag also needs "Allow npm dist-tag" in the CLI package's trusted
 # publisher settings on npmjs.com.
 #
 # Usage: .github/scripts/npm-latest.sh forward|promote <version> [--dry-run]
@@ -50,10 +49,7 @@ case "$version" in
     ;;
 esac
 
-names=()
-for pkg in thaddeus lazythad; do
-  names+=("$(node -p "require('./npm/$pkg/package.json').name")")
-done
+name="$(node -p "require('./npm/thaddeus/package.json').name")"
 
 semver="$(npm root -g)/npm/node_modules/semver"
 # Prints 1, 0 or -1 as $1 sorts after, with or before $2.
@@ -62,58 +58,46 @@ order() {
     "$semver" "$1" "$2"
 }
 
-# A promote never leaves the launchers on different releases.
 if [ "$mode" = promote ]; then
-  for name in "${names[@]}"; do
-    published=$(npm view "$name@$version" version 2>/dev/null) || published=""
-    if [ "$published" != "$version" ]; then
-      echo "refusing to promote $version: $name@$version is not on npm" >&2
-      exit 1
-    fi
-  done
+  published=$(npm view "$name@$version" version 2>/dev/null) || published=""
+  if [ "$published" != "$version" ]; then
+    echo "refusing to promote $version: $name@$version is not on npm" >&2
+    exit 1
+  fi
 fi
 
-failed=false
-for name in "${names[@]}"; do
-  current="$(npm view "$name" dist-tags.latest)"
-  cmp=1
-  if [ -n "$current" ]; then cmp=$(order "$version" "$current"); fi
-  if [ "$cmp" -eq 0 ]; then
-    echo "$name: latest is already $version"
-    continue
+current="$(npm view "$name" dist-tags.latest)"
+cmp=1
+if [ -n "$current" ]; then cmp=$(order "$version" "$current"); fi
+if [ "$cmp" -eq 0 ]; then
+  echo "$name: latest is already $version"
+  exit 0
+fi
+direction=""
+if [ "$cmp" -lt 0 ]; then
+  if [ "$mode" = forward ]; then
+    echo "$name: latest is $current, newer than $version; leaving it"
+    exit 0
   fi
-  direction=""
-  if [ "$cmp" -lt 0 ]; then
-    if [ "$mode" = forward ]; then
-      echo "$name: latest is $current, newer than $version; leaving it"
-      continue
-    fi
-    direction=" backwards"
-  fi
-  if [ "$dry_run" = true ]; then
-    echo "$name: dry run; would move latest$direction from ${current:-nothing} to $version"
-    continue
-  fi
-  if [ -n "$direction" ]; then
-    echo "$name: moving latest backwards from $current to $version, as requested"
-  fi
-  # Retried for the same flaky OIDC token exchange as npm publish.
-  moved=false
-  for attempt in 1 2 3; do
-    if npm dist-tag add "$name@$version" latest; then
-      moved=true
-      break
-    fi
-    if [ "$attempt" -lt 3 ]; then
-      echo "dist-tag attempt $attempt for $name failed; retrying in 15s" >&2
-      sleep 15
-    fi
-  done
-  if [ "$moved" = true ]; then
+  direction=" backwards"
+fi
+if [ "$dry_run" = true ]; then
+  echo "$name: dry run; would move latest$direction from ${current:-nothing} to $version"
+  exit 0
+fi
+if [ -n "$direction" ]; then
+  echo "$name: moving latest backwards from $current to $version, as requested"
+fi
+# Retried for the same flaky OIDC token exchange as npm publish.
+for attempt in 1 2 3; do
+  if npm dist-tag add "$name@$version" latest; then
     echo "$name: latest moved from ${current:-nothing} to $version"
-  else
-    echo "npm refused to move latest; enable \"Allow npm dist-tag\" in the trusted publisher settings of $name on npmjs.com, then $next_step" >&2
-    failed=true
+    exit 0
+  fi
+  if [ "$attempt" -lt 3 ]; then
+    echo "dist-tag attempt $attempt for $name failed; retrying in 15s" >&2
+    sleep 15
   fi
 done
-[ "$failed" = false ]
+echo "npm refused to move latest; enable \"Allow npm dist-tag\" in the trusted publisher settings of $name on npmjs.com, then $next_step" >&2
+exit 1

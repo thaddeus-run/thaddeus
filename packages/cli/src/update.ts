@@ -182,11 +182,8 @@ export interface UpdateOptions {
   check: boolean;
 }
 
-// Bring this binary to the newest build on `channel`, along with a lazythad
-// installed beside it. Any version other than the installed one is installed,
-// even an older one, so switching from nightly back to release takes effect.
-// Every binary is downloaded and checked against SHA256SUMS before any file is
-// replaced. Returns the process exit code.
+// Install the newest CLI on the selected channel, even when switching from
+// nightly to an older release. Verify the download before replacing any copy.
 export async function runUpdate(
   deps: UpdateDeps,
   opts: UpdateOptions
@@ -194,14 +191,13 @@ export async function runUpdate(
   const { out } = deps;
   const current = `v${deps.version}`;
   const tag = await latestTag(deps, opts.channel);
-  const warnings: string[] = [];
   const report = (action: UpdateResult['action']): number => {
     deps.onResult?.({
       channel: opts.channel,
       installed: current,
       newest: tag,
       action,
-      warnings,
+      warnings: [],
     });
     return 0;
   };
@@ -219,7 +215,7 @@ export async function runUpdate(
   const kind = installKind(execPath);
   if (kind === 'npm') {
     const distTag = opts.channel === 'nightly' ? 'nightly' : 'latest';
-    const command = `npm install -g @thaddeus.run/cli@${distTag} @thaddeus.run/lazythad@${distTag}`;
+    const command = `npm install -g @thaddeus.run/cli@${distTag}`;
     throw new CliError(
       'not_updatable',
       ['this thaddeus was installed with npm; update it with:', `  ${command}`],
@@ -257,37 +253,20 @@ export async function runUpdate(
         .map((p) => realpathSync(p))
     ),
   ];
-  const lazythad = join(dir, `lazythad${target.ext}`);
-  const tools = [
-    { tool: 'thaddeus', dests: cliPaths },
-    ...(existsSync(lazythad) ? [{ tool: 'lazythad', dests: [lazythad] }] : []),
-  ];
-
-  const verified: { dests: string[]; bytes: Uint8Array }[] = [];
-  for (const { tool, dests } of tools) {
-    const asset = `${tool}-${target.suffix}${target.ext}`;
-    const res = await get(deps, `${base}/${asset}`);
-    if (res === null) {
-      if (tool === 'thaddeus') throw new Error(`${tag} has no ${asset}`);
-      warnings.push(`${tag} has no ${asset}; lazythad was left as it is`);
-      out(`${tag} has no ${asset}; lazythad was left as it is`);
-      continue;
-    }
-    const bytes = new Uint8Array(await res.arrayBuffer());
-    const expected = expectedHash(sums, asset);
-    if (expected === null)
-      throw new Error(`no checksum for ${asset} in SHA256SUMS`);
-    const actual = createHash('sha256').update(bytes).digest('hex');
-    if (actual !== expected) {
-      throw new Error(
-        `checksum mismatch for ${asset} (expected ${expected}, got ${actual}); nothing was replaced`
-      );
-    }
-    verified.push({ dests, bytes });
+  const asset = `thaddeus-${target.suffix}${target.ext}`;
+  const res = await get(deps, `${base}/${asset}`);
+  if (res === null) throw new Error(`${tag} has no ${asset}`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  const expected = expectedHash(sums, asset);
+  if (expected === null)
+    throw new Error(`no checksum for ${asset} in SHA256SUMS`);
+  const actual = createHash('sha256').update(bytes).digest('hex');
+  if (actual !== expected) {
+    throw new Error(
+      `checksum mismatch for ${asset} (expected ${expected}, got ${actual}); nothing was replaced`
+    );
   }
-  for (const { dests, bytes } of verified) {
-    for (const dest of dests) replaceFile(dest, bytes, target.ext === '.exe');
-  }
+  for (const dest of cliPaths) replaceFile(dest, bytes, target.ext === '.exe');
   out(`updated ${current} → ${tag}`);
   return report('updated');
 }

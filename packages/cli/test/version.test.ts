@@ -42,10 +42,7 @@ test('rejects version drift across all tracked release files without caching a p
   for (const path of [
     'packages/store/package.json',
     'npm/thaddeus/package.json',
-    'npm/lazythad/package.json',
     'bun.lock',
-    'lazythad/Cargo.toml',
-    'lazythad/Cargo.lock',
     'README',
   ]) {
     const root = fixture();
@@ -60,23 +57,15 @@ test('rejects version drift across all tracked release files without caching a p
   }
 });
 
-test('rejects missing lock entries, ambiguous Cargo.lock records, and absent or malformed files', () => {
+test('rejects missing lock entries and absent or malformed files', () => {
   const missingLock = fixture();
   writeFileSync(join(missingLock, 'bun.lock'), '{"workspaces":{}}');
   expect(() => checkReleaseVersions(missingLock)).toThrow('bun.lock');
 
-  const dupRust = fixture();
-  const lock = join(dupRust, 'lazythad/Cargo.lock');
-  writeFileSync(lock, readFileSync(lock, 'utf8').repeat(2));
-  expect(() => checkReleaseVersions(dupRust)).toThrow(
-    'expected one local lazythad'
-  );
-
   for (const path of [
     'packages/store/package.json',
-    'npm/lazythad/package.json',
+    'npm/thaddeus/package.json',
     'bun.lock',
-    'lazythad/Cargo.toml',
   ]) {
     const root = fixture();
     writeFileSync(join(root, path), 'malformed');

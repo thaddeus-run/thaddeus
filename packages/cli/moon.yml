@@ -16,8 +16,6 @@ tasks:
       - '/packages/*/package.json'
       - '/npm/*/package.json'
       - '/bun.lock'
-      - '/lazythad/Cargo.toml'
-      - '/lazythad/Cargo.lock'
       - '/README'
       # The byte-identical playbook test reads this file.
       - '/.github/triage/PLAYBOOK.md'

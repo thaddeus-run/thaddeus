@@ -8,8 +8,7 @@ P8 exposes the live-subscription substrate that already exists in
 `@thaddeus.run/watch`. `SemanticWatcher` can diff two decryptable semantic-graph
 snapshots and emit `defined`, `removed`, `renamed`, `moved`, and
 `references-changed` events, but today callers must assemble and poll the graph
-themselves. The CLI has no long-running watch command, and lazythad refreshes
-only when the user presses `r`.
+themselves. The CLI has no long-running watch command.
 
 P1's atomic `/pull` route is now the polling primitive. The server remains an
 untrusted ciphertext mirror and cannot derive semantic events because it does
@@ -23,8 +22,7 @@ client.
 - Preserve stable symbol identity across signed remote renames.
 - Support human-readable output and newline-delimited JSON for automation.
 - Allow optional filtering by stable symbol and event kind.
-- Make lazythad update automatically without blocking keyboard input.
-- Keep both surfaces responsive through transient network failures.
+- Keep the CLI responsive through transient network failures.
 
 ## Non-goals
 
@@ -133,25 +131,6 @@ wiring.
 The CLI package adds `@thaddeus.run/watch` as a workspace dependency and reuses
 its existing graph, client, platform, and persistence dependencies.
 
-### Lazythad live updates
-
-Lazythad continues to read public mirror metadata; it does not attempt to derive
-semantic events without keys. A background refresh worker periodically fetches
-the repo list and the selected repo's pull/releases. The terminal thread only
-schedules work and applies completed messages, so a slow remote never blocks
-keyboard handling or drawing.
-
-Only one refresh may be in flight. Each result carries the selected repo and
-view it was requested for; stale results are discarded if the selection changed
-while the request was running. Applying a fresh result preserves selection by
-repo name, op id, and release id where those records still exist, otherwise it
-clamps to the nearest valid row. Automatic refresh does not dismiss an open
-query or reputation overlay.
-
-The last good data stays visible when a refresh fails. The status line reports
-the error and the next interval retries. Manual `r` remains available and asks
-the same worker for an immediate refresh.
-
 ## Error and concurrency behavior
 
 - The watch polling loop is sequential; an interval cannot overlap a prior pull
@@ -163,7 +142,6 @@ the same worker for an immediate refresh.
 - A partially ingested local mirror after an ingestion error is harmless: the
   private view is not repointed, and retrying the same bundle completes it.
 - JSONL stdout remains machine-readable; diagnostics use stderr.
-- TUI refresh messages are non-blocking, single-flight, and selection-scoped.
 
 ## Testing
 
@@ -183,18 +161,10 @@ the same worker for an immediate refresh.
   remote signed rename, asserting one stable-id `renamed` event rather than
   `removed` plus `defined`.
 
-### Rust
-
-- Test scheduling and applying background refresh messages without blocking.
-- Test that stale results are discarded.
-- Test repo/op/release selection preservation and fallback when selected items
-  disappear.
-- Test that refresh errors retain the last good data and remain retryable.
-
 ### Repository verification
 
-Run the focused watch, CLI, client/server integration, and lazythad tests and
-typechecks, followed by the repository baseline:
+Run the focused watch, CLI, and client/server integration tests and typechecks,
+followed by the repository baseline:
 
 ```bash
 moon run root:format root:lint
@@ -202,7 +172,6 @@ moon run root:format root:lint
 
 ## Documentation and roadmap
 
-Update CLI help/README, the watch package README, lazythad help/README,
-getting-started/deployment documentation where relevant, the changelog, and the
-post-P3 roadmap. Mark P8 shipped only after the focused and baseline
-verification commands pass.
+Update CLI help/README, the watch package README, getting-started/deployment
+documentation where relevant, the changelog, and the post-P3 roadmap. Mark P8
+shipped only after the focused and baseline verification commands pass.

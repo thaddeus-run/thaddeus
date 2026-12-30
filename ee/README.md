@@ -22,9 +22,9 @@ runners, edge delivery, the status page if we ever write one, and deployment
 configuration for `*.thaddeus.run` services.
 
 Anything a self-hoster needs to run Thaddeus does not belong here. The server,
-the CLI, every `@thaddeus.run/*` package, `lazythad`, the docs and the landing
-page stay outside `ee/` under Apache-2.0. When in doubt, ask: would someone
-running their own Thaddeus server need this? If yes, it is not `ee/`.
+the CLI, every `@thaddeus.run/*` package, the docs and the landing page stay
+outside `ee/` under Apache-2.0. When in doubt, ask: would someone running their
+own Thaddeus server need this? If yes, it is not `ee/`.
 
 ## Projects
 

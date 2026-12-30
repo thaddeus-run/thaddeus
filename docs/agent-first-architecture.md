@@ -437,7 +437,7 @@ queue identifier yet.
 | Phase     | Scope                                                                                                                                            | Status on 2026-09-11                             | Milestone and issues                                                                                  |
 | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------ | ----------------------------------------------------------------------------------------------------- |
 | P4 to P10 | Policy, releases, query surface, timed reveal, watch, agent budgets and rate windows, rotate-and-recall, portable reputation with `--trust-host` | Shipped through v0.1.9-alpha                     | None                                                                                                  |
-| P11       | Hardening and proof: benchmarks, outside-reviewer veto, lazythad write actions                                                                   | In progress. #72 and #73 verified                | [P11](https://github.com/thaddeus-run/thaddeus/milestone/1). Open: #58, #59, #60, #74                 |
+| P11       | Hardening and proof: benchmarks, outside-reviewer veto                                                                                           | In progress. #72 and #73 verified                | [P11](https://github.com/thaddeus-run/thaddeus/milestone/1). Open: #58, #59, #74                      |
 | P12       | Single-node security hardening                                                                                                                   | In progress. #61, #62, #75, #76 and #79 verified | [P12](https://github.com/thaddeus-run/thaddeus/milestone/2). Open: #77, #78. #63 needs reconciliation |
 | P13       | Product and collaboration UX                                                                                                                     | Queued                                           | [P13](https://github.com/thaddeus-run/thaddeus/milestone/3). #64 to #67, #80, #82                     |
 | P14       | Backend implementation behind flags: CAS, S3 and SQLite, conformance, migration                                                                  | Queued                                           | [P14](https://github.com/thaddeus-run/thaddeus/milestone/4). #68 to #71                               |
@@ -451,7 +451,6 @@ Remaining work:
 - The outside-reviewer veto and its allowlist, #59 and #77.
 - Reproducible benchmarks and a FileBackend baseline, #58.
 - Op-log and graph algorithm fixes and their measurements, #74.
-- Signed land and veto actions in lazythad, #60.
 
 The cross-client head-transparency log stays separate in #110. P11 is not
 complete.

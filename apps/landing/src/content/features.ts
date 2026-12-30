@@ -47,11 +47,6 @@ export const features: readonly Feature[] = [
     status: 'shipped',
   },
   {
-    name: 'lazythad',
-    description: 'A terminal UI for the whole flow, written in Rust.',
-    status: 'shipped',
-  },
-  {
     name: 'Hosted remote workspaces',
     description: 'External agents connect to workspaces Thaddeus hosts.',
     status: 'planned',

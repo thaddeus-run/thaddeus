@@ -220,11 +220,11 @@ thaddeus hub agent --renew <file> [--ttl 15m] [--json]
 
   update: `thaddeus update [--channel release|nightly] [--check] [--json]
 
-  Replace this thaddeus binary, and a lazythad beside it, with the newest build
-  on your update channel. release is the newest tagged release; nightly is the
-  newest build of main. --channel switches channel and remembers it; with no
-  saved channel, a binary stays on the channel it was built from. Switching
-  from a nightly to release installs the release even though it is older.
+  Replace this thaddeus binary with the newest build on your update channel.
+  release is the newest tagged release. nightly is the newest build of main.
+  --channel saves your choice. By default, the binary stays on the channel
+  it was built from. Switching from nightly to release installs the release
+  even if it is older.
   --check prints the installed and newest versions without installing. Every
   download is checked against the release's SHA256SUMS before anything is
   replaced. An npm install prints the npm command to run instead.`,

@@ -10,13 +10,8 @@ export function releaseFixture(parent: string): string {
     'packages/cli/package.json': '{"version":"1.2.3-alpha","private":true}',
     'packages/store/package.json': '{"version":"1.2.3-alpha"}',
     'npm/thaddeus/package.json': '{"version":"1.2.3-alpha"}',
-    'npm/lazythad/package.json': '{"version":"1.2.3-alpha"}',
     'bun.lock':
       '{"workspaces":{"packages/cli":{"version":"1.2.3-alpha"},"packages/store":{"version":"1.2.3-alpha"},},}',
-    'lazythad/Cargo.toml':
-      '[package]\nname = "lazythad"\nversion = "1.2.3-alpha"\n',
-    'lazythad/Cargo.lock':
-      '[[package]]\nname = "lazythad"\nversion = "1.2.3-alpha"\n',
     README: 'STATUS: PRE-ALPHA (v1.2.3-alpha)\n',
     'examples/demo/package.json': '{"version":"0.0.0"}',
     'apps/docs/package.json': '{"version":"0.0.0"}',

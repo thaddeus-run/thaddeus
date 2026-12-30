@@ -68,9 +68,7 @@ function updateHarness(releases: FakeRelease[]) {
   mkdirSync(home);
   mkdirSync(bin, { recursive: true });
   const cli = join(bin, `thaddeus${ext}`);
-  const tui = join(bin, `lazythad${ext}`);
   writeFileSync(cli, 'old cli');
-  writeFileSync(tui, 'old tui');
   if (ext === '') symlinkSync(`thaddeus${ext}`, join(bin, 'thad'));
   const out: string[] = [];
   const requested: string[] = [];
@@ -104,7 +102,6 @@ function updateHarness(releases: FakeRelease[]) {
     home,
     bin,
     cli,
-    tui,
     out,
     requested,
     env: {
@@ -209,18 +206,8 @@ describe('nightly versioning and setReleaseVersion', () => {
     expect(cli.stdout.toString()).toBe(`${NIGHTLY}\n`);
 
     const root = releaseFixture(tmp);
-    const lock = (local: string) =>
-      [
-        '[[package]]\nname = "anyhow"\nversion = "1.2.3-alpha"\nsource = "registry+https://x"',
-        `[[package]]\nname = "lazythad"\nversion = "${local}"`,
-        '[[package]]\nname = "lazythad"\nversion = "1.2.3-alpha"\nsource = "registry+https://x"\n',
-      ].join('\n\n');
-    writeFileSync(join(root, 'lazythad/Cargo.lock'), lock('1.2.3-alpha'));
     await setReleaseVersion(root, NIGHTLY);
     expect(checkReleaseVersions(root, `v${NIGHTLY}`)).toBe(NIGHTLY);
-    expect(readFileSync(join(root, 'lazythad/Cargo.lock'), 'utf8')).toBe(
-      lock(NIGHTLY)
-    );
     expect(readFileSync(join(root, 'apps/docs/package.json'), 'utf8')).toBe(
       '{"version":"0.0.0"}'
     );
@@ -243,13 +230,11 @@ describe('nightly versioning and setReleaseVersion', () => {
 describe('thaddeus update and atomic replacement', () => {
   const NEXT_RELEASE = makeRelease('v9.0.0-alpha', {
     [`thaddeus-${suffix}${ext}`]: 'release cli',
-    [`lazythad-${suffix}${ext}`]: 'release tui',
   });
   const NEXT_NIGHTLY = makeRelease(
     'v9.0.1-nightly.20261018.7',
     {
       [`thaddeus-${suffix}${ext}`]: 'nightly cli',
-      [`lazythad-${suffix}${ext}`]: 'nightly tui',
     },
     true
   );
@@ -262,7 +247,6 @@ describe('thaddeus update and atomic replacement', () => {
     expect(readFileSync(h.cli, 'utf8')).toBe('old cli');
     expect(await run(['update', '--channel', 'release'], h.env)).toBe(0);
     expect(readFileSync(h.cli, 'utf8')).toBe('release cli');
-    expect(readFileSync(h.tui, 'utf8')).toBe('release tui');
     if (ext === '') {
       expect(readFileSync(join(h.bin, 'thad'), 'utf8')).toBe('release cli');
     }
@@ -288,14 +272,12 @@ describe('thaddeus update and atomic replacement', () => {
 
     const bad = makeRelease('v9.0.0-alpha', {
       [`thaddeus-${suffix}${ext}`]: 'release cli',
-      [`lazythad-${suffix}${ext}`]: 'release tui',
     });
-    bad.assets[`lazythad-${suffix}${ext}`] = 'tampered';
+    bad.assets[`thaddeus-${suffix}${ext}`] = 'tampered';
     const b = updateHarness([bad]);
     expect(await run(['update', '--channel', 'release'], b.env)).toBe(1);
     expect(b.out.at(-1)).toContain('checksum mismatch');
     expect(readFileSync(b.cli, 'utf8')).toBe('old cli');
-    expect(readFileSync(b.tui, 'utf8')).toBe('old tui');
   });
 
   test('detects npm/source installs, rejects bad channel, and rolls back replaceFile failures', async () => {
@@ -321,9 +303,7 @@ describe('thaddeus update and atomic replacement', () => {
         execPath: npmCli,
       })
     ).toBe(1);
-    expect(h.out).toContain(
-      '  npm install -g @thaddeus.run/cli@nightly @thaddeus.run/lazythad@nightly'
-    );
+    expect(h.out).toContain('  npm install -g @thaddeus.run/cli@nightly');
 
     const d1 = mkdtempSync(join(tmp, 'rep-posix-'));
     const blocked = join(d1, 'thaddeus');
@@ -377,7 +357,11 @@ describe('install.sh and docker-entrypoint.sh', () => {
 
     const def = runInstallSh('inst-def', RELEASES, {});
     expect(def.exitCode).toBe(0);
-    expect(def.urls).toContain(`${DL}/v0.1.10-alpha/thaddeus-linux-x64`);
+    expect(def.urls).toEqual([
+      'https://api.github.com/repos/thaddeus-run/thaddeus/releases/latest',
+      `${DL}/v0.1.10-alpha/SHA256SUMS`,
+      `${DL}/v0.1.10-alpha/thaddeus-linux-x64`,
+    ]);
 
     const nightly = runInstallSh('inst-nightly', RELEASES, {
       THADDEUS_CHANNEL: 'nightly',

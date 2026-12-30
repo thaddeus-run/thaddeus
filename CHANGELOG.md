@@ -5,6 +5,11 @@ All notable changes to Thaddeus. Format follows
 
 ## [Unreleased]
 
+### Removed
+
+- The `lazythad` TUI is retired. Releases and nightlies will no longer include
+  it.
+
 ## [0.1.15-alpha] - 2026-12-26
 
 ### Added

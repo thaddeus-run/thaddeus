@@ -260,20 +260,17 @@ moon exec :typecheck --affected
 plus the focused tests for whatever you changed (`moonx <project>:test`). CI
 runs more than your change touches: it typechecks and tests every project (only
 `landing:typecheck` is excluded, with the reason in `.github/workflows/ci.yml`),
-checks formatting and lint, verifies the release versions, runs the executable
-demo and tests the `lazythad` Rust crate. A green local baseline usually means a
-green PR, but a change can still break another project's tests. Watch the
-`CI passed` check on your PR. It is the check to watch, and the one a branch
-ruleset should require. It turns green only when both the `check` and `lazythad`
-jobs pass.
+checks formatting and lint, verifies the release versions, and runs the
+executable demo. Watch the `CI passed` check on your PR. It turns green only
+when `check` and all six `hub` shards pass.
 
 ### Release versions
 
 Each product release uses one version across every `packages/*/package.json`,
-both binary launchers under `npm/`, and `lazythad/Cargo.toml`. Matching entries
-in `bun.lock` and the local `lazythad` entry in `lazythad/Cargo.lock` must
-agree. Keep the active `README` status current. Examples and applications at
-`0.0.0` and historical changelog or plan entries retain their own versions.
+the CLI launcher in `npm/thaddeus/package.json`, and the matching workspace
+entries in `bun.lock`. Keep the active `README` status current. Examples and
+applications at `0.0.0` and historical changelog or plan entries retain their
+own versions.
 
 ```bash
 moon run root:version-check root:version-test
@@ -282,9 +279,9 @@ THADDEUS_RELEASE_TAG=v0.1.10-alpha moon run root:version-check
 
 The checker reads the expected version from `packages/cli/package.json`. Release
 preflight checks the selected tag against that version, then all jobs build and
-publish from the same verified commit. Downloaded CLI and TUI binaries must
-report that exact version before publication. Launcher versions are checked, not
-rewritten by the publication job. A version bump remains a separate change.
+publish from the same verified commit. Every downloaded CLI binary must report
+that exact version before publication. The publication job checks the launcher
+version without rewriting it. A version bump remains a separate change.
 
 Nightlies are the one exception. Each nightly job runs
 `bun packages/cli/scripts/set-release-version.ts <version>` on its own checkout
@@ -298,12 +295,11 @@ page opens with that section; move the `[Unreleased]` entries under a dated
 heading in the version-bump PR. The workflow then builds and checks the
 binaries, publishes the GitHub release (the changelog section, the install
 commands, and GitHub's generated pull-request list grouped by
-`.github/release.yml`) and the npm launchers, and deploys the hosted server (see
+`.github/release.yml`) and the npm launcher, and deploys the hosted server (see
 [docs/deploy.md](docs/deploy.md#how-ams1-deploys)). An alpha release publishes
-`@thaddeus.run/cli` and `@thaddeus.run/lazythad` under the `alpha` dist-tag and
-also moves npm `latest` up to the new version, so a bare
-`npm i -g @thaddeus.run/cli` installs it. The workflow never moves `latest`
-backwards, and nightlies never touch it.
+`@thaddeus.run/cli` under the `alpha` dist-tag and also moves npm `latest` up to
+the new version, so a bare `npm i -g @thaddeus.run/cli` installs it. The
+workflow never moves `latest` backwards, and nightlies never touch it.
 
 To point `latest` at an existing release, for example to roll it back, run the
 promote dispatch. It rebuilds nothing and may move `latest` backwards:
@@ -314,9 +310,9 @@ gh workflow run release.yml -f channel=promote -f tag=v0.1.10-alpha
 
 npm moves a dist-tag over trusted publishing only if the package allows it. A
 package owner must enable "Allow npm dist-tag" once in the trusted publisher
-settings of each package on npmjs.com. Until then the release run publishes and
-then fails with a message that says so. Enable the setting, then run the promote
-dispatch for that tag.
+settings of `@thaddeus.run/cli` on npmjs.com. Until then the release run
+publishes and then fails with a message that says so. Enable the setting, then
+run the promote dispatch for that tag.
 
 ### Repo conventions
 
