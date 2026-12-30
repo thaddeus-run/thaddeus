@@ -122,6 +122,11 @@ describe('multi-writer enforcement and repo policy', () => {
     const srv = createServer({ backend });
     const owner = Identity.create();
     await createRepo(srv, 'r', owner);
+    // CLI push first lists members to wrap the content keys.
+    expect(await json(get(srv, '/repos/r/grants'))).toMatchObject({
+      grants: [],
+      nextCursor: null,
+    });
     const change = await commitLocal(owner, 'owned');
     expect((await pushAndLand(srv, 'r', change, owner)).landed).toBe(true);
     const peer = createServer({ backend });

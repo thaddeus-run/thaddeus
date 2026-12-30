@@ -38,6 +38,7 @@ describe('DelegationLedger (THA-116)', () => {
       await DelegationLedger.open(native).catch((error: unknown) => error)
     ).toBeInstanceOf(TypeError);
 
+    const readOnly = scoped(native, 'r/');
     const adapter = Object.assign(native, {
       conditionalWrites: memory.conditionalWrites,
       getVersioned: memory.getVersioned.bind(memory),
@@ -56,8 +57,35 @@ describe('DelegationLedger (THA-116)', () => {
     );
     expect((await ledger.grant(grant)).ok).toBe(true);
     expect(
-      await DelegationLedger.activeGrantReader(backend)(grant.agent)
+      await DelegationLedger.activeGrantReader(readOnly)(grant.agent)
     ).toEqual(grant);
+  });
+
+  test('a grant page keeps a member replaced between projection and authority reads', async () => {
+    const backend = new MemoryBackend();
+    const owner = Identity.create();
+    const agent = Identity.create().did;
+    const grant = (maxSpend: number) =>
+      signDelegation({ agent, paths: ['**'], maxChanges: 5, maxSpend }, owner);
+    const writer = await DelegationLedger.open(backend);
+    const first = grant(3);
+    const replacement = grant(1);
+    await writer.grant(first);
+    let replaced = false;
+    const read = DelegationLedger.activeGrantReader({
+      ...scoped(backend, ''),
+      async get(key) {
+        const bytes = await backend.get(key);
+        if (!replaced && key === `grant/${agent}`) {
+          replaced = true;
+          expect((await writer.grant(replacement)).ok).toBe(true);
+        }
+        return bytes;
+      },
+    });
+    expect(await read(agent)).toEqual(replacement);
+    await backend.put(`grant/${agent}`, encodeRecord(first));
+    expect(await read(agent)).toBeUndefined();
   });
 
   test('coordinates grants, budgets, and revocations across replicas without overspend', async () => {

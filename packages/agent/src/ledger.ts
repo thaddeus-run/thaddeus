@@ -161,6 +161,59 @@ function parseLogEntry(
   return null;
 }
 
+/** Match one projection to the activated grant. Only a pending marker permits
+ * recovery from the log, so an unmarked rollback cannot restore broader scope. */
+async function readSelectedGrant(
+  backend: Backend,
+  budget: DelegationBudgetBackend,
+  agent: string,
+  mode: 'legacy' | 'lookup' | 'list'
+): Promise<{ grant: Delegation; pendingSeq?: number } | undefined> {
+  let mismatchedSeq: number | null | undefined;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { grant, pending } = grantProjection(
+      await backend.get(`grant/${agent}`)
+    );
+    if (
+      grant !== undefined &&
+      (grant.agent !== agent || !verifyDelegation(grant))
+    )
+      return undefined;
+    const stored =
+      grant === undefined ? undefined : { grant: freezeDelegation(grant) };
+    if (mode === 'legacy' && pending.length === 0) return stored;
+    const { grantSeq, activeDelegationId, revoked } =
+      await budget.readBudgetAuthority(agent);
+    if (mode === 'list' && revoked) return undefined;
+    if (grantSeq !== null && pending.includes(grantSeq)) {
+      const logged = await backend.get(logKey(grantSeq));
+      const entry =
+        logged === undefined ? null : parseLogEntry(logged, grantSeq);
+      if (
+        entry?.kind !== 'grant' ||
+        entry.delegation.agent !== agent ||
+        entry.delegationId !== activeDelegationId
+      )
+        throw new BudgetStateError(
+          'corrupt_state',
+          'active delegation log entry is invalid'
+        );
+      return { grant: entry.delegation, pendingSeq: grantSeq };
+    }
+    if (
+      activeDelegationId === null ||
+      (grant !== undefined && delegationId(grant) === activeDelegationId)
+    )
+      return stored;
+
+    // A replacement may have activated between the two reads. Retry once
+    // and fail a moving page instead of silently omitting a recipient.
+    if (mismatchedSeq === grantSeq) return undefined;
+    mismatchedSeq = grantSeq;
+  }
+  throw new Error('grant changed repeatedly while reading its projection');
+}
+
 export interface DelegationLedgerOptions {
   readonly now?: () => number;
   readonly maxClockSkewMs?: number;
@@ -351,15 +404,13 @@ export class DelegationLedger {
   static activeGrantReader(
     backend: Backend
   ): (agent: string) => Promise<Delegation | undefined> {
-    const reader = new DelegationLedger(
-      backend,
-      createBudgetBackend(backend),
-      {}
-    );
+    // Owner-only pushes list members too. An empty scan needs no budget store.
+    let budget: DelegationBudgetBackend | undefined;
     return async (agent) => {
       if ((await backend.get(`revoked/${agent}`)) !== undefined)
         return undefined;
-      return reader.#resolveDelegation(agent, 'list');
+      budget ??= createBudgetBackend(backend);
+      return (await readSelectedGrant(backend, budget, agent, 'list'))?.grant;
     };
   }
 
@@ -1173,48 +1224,21 @@ export class DelegationLedger {
     await this.sync();
   }
 
-  // The active budget sequence, not the last attempted replacement, selects
-  // the grant. An unmarked legacy edit must never be overwritten by replay.
-  async #resolveDelegation(
-    agent: string,
-    mode: 'lookup' | 'list' = 'lookup'
-  ): Promise<Delegation | undefined> {
-    const bytes = await this.#backend.get(`grant/${agent}`);
-    const { grant, pending } = grantProjection(bytes);
-    if (
-      grant !== undefined &&
-      (grant.agent !== agent || !verifyDelegation(grant))
-    )
-      return undefined;
-    const stored = grant === undefined ? undefined : freezeDelegation(grant);
-    if (mode === 'lookup' && pending.length === 0 && !this.#grants.has(agent))
-      return stored;
-    const { grantSeq, activeDelegationId, revoked } =
-      await this.#budget.readBudgetAuthority(agent);
-    if (mode === 'list' && revoked) return undefined;
-    if (grantSeq === null || !pending.includes(grantSeq)) {
-      if (
-        stored === undefined ||
-        (activeDelegationId !== null &&
-          activeDelegationId !== delegationId(stored))
-      )
-        return undefined;
-      return stored;
-    }
-    const logged = await this.#backend.get(logKey(grantSeq));
-    const entry = logged === undefined ? null : parseLogEntry(logged, grantSeq);
-    if (
-      entry?.kind !== 'grant' ||
-      entry.delegation.agent !== agent ||
-      entry.delegationId !== activeDelegationId
-    )
-      throw new BudgetStateError(
-        'corrupt_state',
-        'active delegation log entry is invalid'
+  /** Only a writable ledger repairs interrupted projections. */
+  async #resolveDelegation(agent: string): Promise<Delegation | undefined> {
+    const selected = await readSelectedGrant(
+      this.#backend,
+      this.#budget,
+      agent,
+      this.#grants.has(agent) ? 'lookup' : 'legacy'
+    );
+    if (selected?.pendingSeq !== undefined)
+      await this.#writeGrantRecord(
+        selected.grant,
+        selected.pendingSeq,
+        'publish'
       );
-    if (mode === 'lookup')
-      await this.#writeGrantRecord(entry.delegation, grantSeq, 'publish');
-    return entry.delegation;
+    return selected?.grant;
   }
 
   #applyLogEntry(entry: DelegationLogEntry): void {

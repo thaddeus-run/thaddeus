@@ -8,7 +8,7 @@ import {
   signClaim,
   signContribution,
 } from '@thaddeus.run/reputation';
-import { encodeRecord } from '@thaddeus.run/store';
+import { encodeRecord, type ExpectedValue } from '@thaddeus.run/store';
 import { beforeAll, describe, expect, test } from 'bun:test';
 
 import { AttestationRateLimiter } from '../src/attestation-rate';
@@ -245,9 +245,27 @@ describe('attestation rate limiter, security, and portable reputation', () => {
   test('binds repo/kind/ref/subject/sig, deduplicates claims, and shares rate limit across merge and release', async () => {
     const owner = Identity.create();
     const author = Identity.create();
+    const tick = Date.now();
+    class LostReply extends MemoryBackend {
+      loseReply = true;
+      override async putIf(
+        key: string,
+        bytes: Uint8Array,
+        expected: ExpectedValue
+      ) {
+        const result = await super.putIf(key, bytes, expected);
+        if (this.loseReply && key.includes('/land-effects/')) {
+          this.loseReply = false;
+          throw new Error('lost journal reply');
+        }
+        return result;
+      }
+    }
+    const backend = new LostReply();
     let interrupted = true;
     const srv = createServer({
-      backend: new MemoryBackend(),
+      backend,
+      now: () => new Date(tick).toISOString(),
       host: Identity.create(),
       attestationRateLimit: 1,
       policy: () => {
@@ -308,6 +326,7 @@ describe('attestation rate limiter, security, and portable reputation', () => {
       land(srv, 'delegated', [second.id], owner, { contrib });
     expect((await expectRejects(submit())).message).toBe('policy unavailable');
     interrupted = false;
+    expect((await submit()).status).toBe(503);
     const landRes = await submit();
     expect(await landRes.json()).toMatchObject({
       landed: true,
@@ -323,6 +342,13 @@ describe('attestation rate limiter, security, and portable reputation', () => {
       ).json()
     ).toMatchObject({ attested: 1, counted: 1 });
 
+    // Recover past the grace period. A cancelled attempt must not release
+    // the successful same-tick retry's slot before the next release request.
+    const cold = createServer({
+      backend,
+      now: () => new Date(tick + 61_000).toISOString(),
+    });
+    expect((await get(cold, '/repos/delegated/views/main')).status).toBe(200);
     expect(
       (
         await post(

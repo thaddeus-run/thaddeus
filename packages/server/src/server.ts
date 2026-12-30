@@ -943,7 +943,8 @@ export function createServer(config: ServerConfig): Server {
   // failure trips a request-local circuit so one batch cannot hammer KMS.
   async function prepareAttestations(
     claims: readonly ContributionClaim[],
-    summary: AttestationSummary
+    summary: AttestationSummary,
+    landAttempt?: string
   ): Promise<PreparedAttestations> {
     const contributions: Contribution[] = [];
     const reservations: string[] = [];
@@ -961,11 +962,14 @@ export function createServer(config: ServerConfig): Server {
         });
         continue;
       }
+      // A late journal write or a repeated recovery must never release the
+      // rate slot of another land attempt for the same claim and clock tick.
       const event = JSON.stringify([
         claim.subject,
         claim.repo,
         claim.kind,
         claim.ref,
+        ...(landAttempt === undefined ? [] : [landAttempt]),
       ]);
       let reservation: Awaited<ReturnType<AttestationRateLimiter['reserve']>>;
       try {
@@ -1119,7 +1123,11 @@ export function createServer(config: ServerConfig): Server {
   async function recoverLandEffects(
     name: string,
     heads: HeadStore,
-    failed?: { key: string; outcome: 'unwritten' | 'unknown' }
+    failed?: {
+      key: string;
+      outcome: 'unwritten' | 'unknown';
+      unconfirmedReservations?: readonly string[];
+    }
   ): Promise<void> {
     const backend = rawMetaBackend(name);
     const keys =
@@ -1134,7 +1142,11 @@ export function createServer(config: ServerConfig): Server {
       const bytes = hasConditionalWrites(backend)
         ? current?.bytes
         : await backend.get(key);
-      if (bytes === undefined) continue;
+      if (bytes === undefined) {
+        if (failed?.unconfirmedReservations !== undefined)
+          await releaseAttestationReservations(failed.unconfirmedReservations);
+        continue;
+      }
       const effects = decodeRecord(bytes) as LandEffects;
       if (
         effects === null ||
@@ -4192,9 +4204,9 @@ export function createServer(config: ServerConfig): Server {
           )
         );
       }
-      // Before the journal exists the caller owns the attestation reservations.
-      // Once written, only recovery can tell whether they should be released.
-      let journaled = false;
+      // A lost creation reply may still leave a durable journal. Recover that
+      // attempt by key, even if the caller never received its version.
+      let journal: 'none' | 'creating' | 'written' = 'none';
       // Final atomic budget consumption gate: runs only after every read-only
       // policy, scope, veto and reputation gate allowed, linearizing via `putIf`
       // keyed by `(agent, decoded.id)` before the signed head advances.
@@ -4205,6 +4217,7 @@ export function createServer(config: ServerConfig): Server {
             throw new LandEffectsError(
               'land reservations require conditional writes'
             );
+          journal = 'creating';
           const held = await writeLandEffects(
             effectsBackend.putIf(effectsKey, encodeRecord(effects), {
               absent: true,
@@ -4212,7 +4225,7 @@ export function createServer(config: ServerConfig): Server {
           );
           if (held.status !== 'written')
             throw new LandEffectsError('land reservation conflict');
-          journaled = true;
+          journal = 'written';
           const consumed = await ledger.consumeForLand({
             headId: decoded.id,
             ops: p.incomingOps,
@@ -4300,6 +4313,7 @@ export function createServer(config: ServerConfig): Server {
       );
       // Prepare secondary effects before committing authority, then durably
       // stage them. Recovery applies only outboxes whose head actually landed.
+      const attemptId = agents.length === 0 ? undefined : crypto.randomUUID();
       const attestationSummary = emptyAttestationSummary(receivedClaims);
       let prepared: PreparedAttestations = {
         contributions: [],
@@ -4340,14 +4354,15 @@ export function createServer(config: ServerConfig): Server {
           [...eligible.entries()]
             .sort(([left], [right]) => left.localeCompare(right))
             .map(([, claim]) => claim),
-          attestationSummary
+          attestationSummary,
+          attemptId
         );
       }
       const reservation: LandReservation | undefined =
-        agents.length === 0
+        attemptId === undefined
           ? undefined
           : {
-              id: crypto.randomUUID(),
+              id: attemptId,
               phase: 'preparing',
               slotVersion: headSlot?.version ?? null,
               deadlineMs: null,
@@ -4366,17 +4381,19 @@ export function createServer(config: ServerConfig): Server {
       };
       const effectsKey = `meta/land-effects/${decoded.id}${reservation === undefined ? '' : '-' + reservation.id}`;
       const settleFailure = (outcome: 'unwritten' | 'unknown') =>
-        journaled
+        journal !== 'none'
           ? recoverLandEffects(name, repo.headRecords, {
               key: effectsKey,
               outcome,
+              unconfirmedReservations:
+                journal === 'creating' ? prepared.reservations : undefined,
             })
           : releaseAttestationReservations(prepared.reservations);
       return withRepoRevision(name, async () => {
         try {
           if (reservation === undefined) {
             await effectsBackend.put(effectsKey, encodeRecord(effects));
-            journaled = true;
+            journal = 'written';
           }
         } catch (error) {
           await releaseAttestationReservations(prepared.reservations);
