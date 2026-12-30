@@ -68,8 +68,8 @@ export function About(): ReactNode {
         <div>
           <Tagline />
           <p className="mt-4">
-            Open source under Apache-2.0, written in TypeScript and Rust, and
-            pre-alpha. Interfaces still move.
+            Open source under Apache-2.0, written in TypeScript, and pre-alpha.
+            Interfaces still move.
           </p>
         </div>
         <p>

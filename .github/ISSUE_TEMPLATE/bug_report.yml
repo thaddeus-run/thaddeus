@@ -35,7 +35,6 @@ body:
         - CLI (`thaddeus` / `thad`)
         - Self-hosted server (`thaddeus serve`)
         - Hosted server (`ams1.thaddeus.run`)
-        - lazythad TUI
         - Client or SDK packages
         - Install, release or npm
         - Docs

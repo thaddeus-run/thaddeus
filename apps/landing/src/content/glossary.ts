@@ -88,9 +88,4 @@ export const glossary: readonly GlossaryEntry[] = [
     definition:
       'The short alias for the thaddeus command. Eight letters, many times a day, was too many.',
   },
-  {
-    term: 'lazythad',
-    definition:
-      'A terminal UI for all of the above, in Rust, named after lazygit. It holds no keys, so it browses the ciphertext mirror like everyone else.',
-  },
 ];

@@ -182,11 +182,11 @@ version as `x-thaddeus-version`, and `GET /version` returns
 `{ version, protocol }`. A request whose header is present but not exactly the
 server's protocol is refused with 426 before authentication, body reads, or
 quotas, and the client turns that into a message naming which side to update.
-Requests with no header, such as pre-protocol clients and `lazythad`, are still
-served. Raise `PROTOCOL_VERSION` in the same change whenever request signing,
-routes, or DTOs change in a way that breaks an older client or an older server,
-and add a **Breaking:** note to the CHANGELOG. Additive changes that older peers
-ignore do not need a bump.
+The server still accepts requests without a protocol header from older clients.
+Raise `PROTOCOL_VERSION` in the same change whenever request signing, routes, or
+DTOs change in a way that breaks an older client or an older server, and add a
+**Breaking:** note to the CHANGELOG. Additive changes that older peers ignore do
+not need a bump.
 
 ## Client & CLI (infrastructure, not a pillar)
 

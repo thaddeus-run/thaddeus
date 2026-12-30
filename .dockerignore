@@ -4,7 +4,6 @@
 **/.next
 **/.output
 **/.vinxi
-lazythad/target
 packages/cli/release
 release
 .moon/cache

@@ -7,12 +7,10 @@ name: Release
 # picks one with the channel input.
 #
 # release: a pushed v* tag, or a dispatch with the tag input. Cross-build the
-# CLI (bun --compile, every OS/arch from one runner) and the TUI (cargo, one
-# native runner per target), publish a GitHub Release with the binaries +
-# checksums, then publish the npm launchers over OIDC trusted publishing to the
-# version's dist-tag (alpha for 0.1.11-alpha) and move npm `latest` up to that
-# version. The release path never moves `latest` down; only promote does, on
-# purpose.
+# CLI for every OS and architecture on one runner with bun --compile. Publish
+# the binaries and checksums to GitHub Releases and the CLI launcher to npm
+# over OIDC. Use the version's dist-tag (alpha for 0.1.11-alpha) and move npm
+# `latest` up to that version. Only promote can move `latest` backwards.
 #
 # Deploy rule: only a tag push deploys ams1 (Fly app `thaddeus`), after its
 # GitHub release. FLY_API_TOKEN lives in the `production` environment, which
@@ -26,14 +24,14 @@ name: Release
 # tag contains -nightly., build main as <next patch>-nightly.<UTC date>.<run>.
 # set-release-version.ts rewrites the shared version in each job's checkout, so
 # the same version checks hold. A nightly is a GitHub prerelease that never
-# becomes "latest", and its npm launchers go to the `nightly` dist-tag; it never
+# becomes "latest", and its npm launcher goes to the `nightly` dist-tag; it never
 # touches npm `latest`. A dispatched nightly skips the new-commits check and
 # must run on main unless dry_run is set. "Re-run all jobs" and "Re-run failed
 # jobs" both resume the same nightly: its tag and version stay, and the release
 # and npm jobs finish what is missing.
 #
 # promote: a dispatch with the tag input (e.g. v0.1.10-alpha) points npm
-# `latest` for both launchers at that existing release without building
+# `latest` for the CLI launcher at that existing release without building
 # anything, and may move `latest` backwards. Only the npm-promote job runs.
 #
 # dry_run builds and verifies, then skips the GitHub release, npm and the
@@ -422,150 +420,38 @@ jobs:
           name: cli-binaries
           path: dist-bins/*
 
-  tui:
-    name: Build TUI (${{ matrix.name }})
-    needs: [preflight]
-    if: needs.preflight.outputs.skip != 'true'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # Native builds only (ring/TLS cross-compilation is a known pain); the
-        # CLI already covers linux-arm64. Adding a lazythad-linux-arm64 build is a
-        # follow-up.
-        include:
-          - {
-              os: blacksmith-4vcpu-ubuntu-2404,
-              target: x86_64-unknown-linux-gnu,
-              name: linux-x64,
-            }
-          # Both macOS slices build on the arm64 runner — macOS cross-compiles
-          # x86_64-apple-darwin natively, so we avoid the scarce Intel runners
-          # (which can queue for tens of minutes and stall the release).
-          # GitHub retired macos-14 on 2026-11-02 (actions/runner-images#15226).
-          - { os: macos-15, target: aarch64-apple-darwin, name: darwin-arm64 }
-          - { os: macos-15, target: x86_64-apple-darwin, name: darwin-x64 }
-          - {
-              os: blacksmith-4vcpu-windows-2025,
-              target: x86_64-pc-windows-msvc,
-              name: windows-x64,
-            }
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          ref: ${{ needs.preflight.outputs.sha }}
-      # lazythad's --version comes from Cargo.toml, and --locked needs
-      # Cargo.lock to match it, so a nightly rewrites both with the same script
-      # as the CLI job. Only proto and its pinned bun are installed; Rust comes
-      # from the step below as for any release.
-      - name: Install proto
-        if: needs.preflight.outputs.channel == 'nightly'
-        uses: moonrepo/setup-toolchain@261c62cb5b0f580c7be7c8cd0f023a2e96756095 # v0
-        with:
-          cache: false
-      - name: Apply the nightly version
-        if: needs.preflight.outputs.channel == 'nightly'
-        env:
-          VERSION: ${{ needs.preflight.outputs.version }}
-        shell: bash
-        run: |
-          proto install bun
-          bun packages/cli/scripts/set-release-version.ts "$VERSION"
-      - name: Install Rust 1.95.0
-        uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88 # master
-        with:
-          toolchain: '1.95.0'
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
-        with:
-          workspaces: lazythad
-      - name: Build
-        shell: bash
-        run:
-          cargo build --release --locked --manifest-path lazythad/Cargo.toml
-          --target ${{ matrix.target }}
-      - name: Stage the binary
-        shell: bash
-        run: |
-          mkdir -p dist-bins
-          ext=""; case "${{ matrix.name }}" in *windows*) ext=".exe";; esac
-          cp "lazythad/target/${{ matrix.target }}/release/lazythad$ext" "dist-bins/lazythad-${{ matrix.name }}$ext"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: tui-${{ matrix.name }}
-          path: dist-bins/*
-
   verify-artifacts:
     name: Verify binary versions (${{ matrix.os }})
-    needs: [preflight, cli, tui]
+    needs: [preflight, cli]
     if: needs.preflight.outputs.skip != 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {
-              os: blacksmith-2vcpu-ubuntu-2404,
-              cli: thaddeus-linux-x64,
-              tui: lazythad-linux-x64,
-              tuiArtifact: tui-linux-x64,
-            }
-          - {
-              os: blacksmith-2vcpu-ubuntu-2404-arm,
-              cli: thaddeus-linux-arm64,
-              tui: '',
-              tuiArtifact: '',
-            }
-          - {
-              os: macos-15,
-              cli: thaddeus-darwin-arm64,
-              tui: lazythad-darwin-arm64,
-              tuiArtifact: tui-darwin-arm64,
-            }
-          # Run the x64 binaries on a native Intel Mac.
-          - {
-              os: macos-15-intel,
-              cli: thaddeus-darwin-x64,
-              tui: lazythad-darwin-x64,
-              tuiArtifact: tui-darwin-x64,
-            }
-          - {
-              os: blacksmith-2vcpu-windows-2025,
-              cli: thaddeus-windows-x64.exe,
-              tui: lazythad-windows-x64.exe,
-              tuiArtifact: tui-windows-x64,
-            }
+          - { os: blacksmith-2vcpu-ubuntu-2404, cli: thaddeus-linux-x64 }
+          - { os: blacksmith-2vcpu-ubuntu-2404-arm, cli: thaddeus-linux-arm64 }
+          - { os: macos-15, cli: thaddeus-darwin-arm64 }
+          - { os: macos-15-intel, cli: thaddeus-darwin-x64 }
+          - { os: blacksmith-2vcpu-windows-2025, cli: thaddeus-windows-x64.exe }
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: cli-binaries
           path: artifacts/cli
-      - uses: actions/download-artifact@v4
-        if: matrix.tuiArtifact != ''
-        with:
-          name: ${{ matrix.tuiArtifact }}
-          path: artifacts/tui
-      - name: Run the downloaded binaries
+      - name: Run the downloaded CLI
         env:
           EXPECTED_VERSION: ${{ needs.preflight.outputs.version }}
-          CLI_BINARY: ${{ matrix.cli }}
-          TUI_BINARY: ${{ matrix.tui }}
+          CLI_BINARY: artifacts/cli/${{ matrix.cli }}
         shell: bash
         run: |
           set -euo pipefail
-          check_binary() {
-            local binary_path="$1"
-            if [ "$RUNNER_OS" != "Windows" ]; then chmod +x "$binary_path"; fi
-            local actual_version
-            actual_version=$("$binary_path" --version)
-            if [ "$actual_version" != "$EXPECTED_VERSION" ]; then
-              echo "$binary_path reports $actual_version; expected $EXPECTED_VERSION" >&2
-              return 1
-            fi
-          }
-          check_binary "artifacts/cli/$CLI_BINARY"
-          if [ -n "$TUI_BINARY" ]; then check_binary "artifacts/tui/$TUI_BINARY"; fi
+          if [ "$RUNNER_OS" != "Windows" ]; then chmod +x "$CLI_BINARY"; fi
+          actual_version=$("$CLI_BINARY" --version)
+          if [ "$actual_version" != "$EXPECTED_VERSION" ]; then
+            echo "$CLI_BINARY reports $actual_version; expected $EXPECTED_VERSION" >&2
+            exit 1
+          fi
 
   release:
     name: Publish GitHub Release
@@ -579,11 +465,10 @@ jobs:
           ref: ${{ needs.preflight.outputs.sha }}
       - uses: actions/download-artifact@v4
         with:
-          path: artifacts
-      - name: Collect binaries and checksums
+          name: cli-binaries
+          path: release
+      - name: Generate checksums
         run: |
-          mkdir -p release
-          find artifacts -type f -exec cp {} release/ \;
           ( cd release && sha256sum * > SHA256SUMS )
           ls -la release
       - name: Create or update the release
@@ -597,16 +482,26 @@ jobs:
           RELEASE_FLAGS: ${{ needs.preflight.outputs.release_flags }}
           NPM_TAG: ${{ needs.preflight.outputs.npm_tag }}
         run: |
-          NOTES="Prebuilt \`thaddeus\` (CLI) and \`lazythad\` (TUI) binaries.
+          NOTES="Prebuilt \`thaddeus\` CLI binaries.
 
-          Install both with PATH set up:
+          Install the CLI and add it to your PATH:
           \`\`\`sh
           curl -fsSL https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/install.sh | sh
           \`\`\`
-          Or via npm: \`npm i -g @thaddeus.run/cli@${NPM_TAG} @thaddeus.run/lazythad@${NPM_TAG}\`.
+          Or via npm: \`npm i -g @thaddeus.run/cli@${NPM_TAG}\`.
 
           Point it at a server with \`thaddeus use\`: \`--hosted\` for the official https://ams1.thaddeus.run, or \`thaddeus use <your-server>\` for your own. See CHANGELOG.md for changes."
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if has_sums=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq 'any(.assets[]; .name == "SHA256SUMS")'); then
+            # Older launchers still need the checksums for binaries we no longer build.
+            if [ "$has_sums" = true ]; then
+              gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+                --pattern SHA256SUMS --output "$RUNNER_TEMP/previous-sums"
+              awk '
+                NR == FNR { built[$2] = 1; next }
+                !($2 in built) { print "refusing to drop checksum for " $2; exit 1 }
+              ' release/SHA256SUMS "$RUNNER_TEMP/previous-sums" >&2
+            fi
             gh release upload "$TAG" release/* --repo "$GITHUB_REPOSITORY" --clobber
           elif [ "$CHANNEL" = nightly ]; then
             short_sha="${SHA:0:7}"
@@ -652,7 +547,7 @@ jobs:
           fi
 
   npm:
-    name: Publish npm launchers
+    name: Publish npm launcher
     needs: [preflight, release]
     if: needs.preflight.outputs.publish == 'true'
     # npm trusted publishing and provenance need a GitHub-hosted runner.
@@ -661,7 +556,7 @@ jobs:
       contents: read
       # OIDC identity for npm Trusted Publishing — no NPM_TOKEN secret needed;
       # npm authenticates via this token and emits a provenance attestation.
-      # Requires each package to have a Trusted Publisher configured on
+      # Requires the CLI package to have a Trusted Publisher configured on
       # npmjs.com pointing at this repo + workflow (release.yml).
       id-token: write
     steps:
@@ -669,7 +564,7 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ needs.preflight.outputs.sha }}
-      # The launchers must carry the nightly version they download. proto
+      # The launcher must carry the nightly version it downloads. proto
       # (without a cache, so no proto-managed node or npm lands on PATH) only
       # supplies bun here, before setup-node.
       - name: Install proto
@@ -707,7 +602,8 @@ jobs:
             || { echo "npm install is missing provenance support (sigstore)"; exit 1; }
           node -e "require(process.argv[1])" "$(npm root -g)/npm/node_modules/semver" \
             || { echo "npm install is missing its semver module"; exit 1; }
-      - name: Publish thaddeus + lazythad launchers
+      - name: Publish the CLI launcher
+        working-directory: npm/thaddeus
         env:
           EXPECTED_VERSION: ${{ needs.preflight.outputs.version }}
           # Derived from the version in preflight (alpha, nightly, latest, …)
@@ -716,38 +612,30 @@ jobs:
         run: |
           set -euo pipefail
           version="$EXPECTED_VERSION"
-          # Idempotent per package: a re-run after a partial failure must skip
-          # what already published (npm forbids publishing over a version), and
-          # the OIDC identity-token exchange is occasionally flaky on the 2nd
-          # publish in a job (IDENTITY_TOKEN_READ_ERROR) — so retry each one.
-          for pkg in thaddeus lazythad; do
-            (
-              cd "npm/$pkg"
-              name="$(node -p "require('./package.json').name")"
-              actual_version=$(node -p "require('./package.json').version")
-              if [ "$actual_version" != "$version" ]; then
-                echo "launcher version $actual_version differs from $version" >&2
-                exit 1
-              fi
-              if npm view "$name@$version" version >/dev/null 2>&1; then
-                echo "$name@$version already on the registry — skipping"
-                exit 0
-              fi
-              for attempt in 1 2 3; do
-                if npm publish --provenance --access public --tag "$NPM_TAG"; then
-                  exit 0
-                fi
-                if [ "$attempt" -lt 3 ]; then
-                  echo "publish attempt $attempt for $name failed; retrying in 15s" >&2
-                  sleep 15
-                fi
-              done
-              echo "giving up on $name after 3 attempts" >&2
-              exit 1
-            )
+          # Skip an already published version on re-runs and retry transient OIDC failures.
+          name="$(node -p "require('./package.json').name")"
+          actual_version=$(node -p "require('./package.json').version")
+          if [ "$actual_version" != "$version" ]; then
+            echo "launcher version $actual_version differs from $version" >&2
+            exit 1
+          fi
+          if npm view "$name@$version" version >/dev/null 2>&1; then
+            echo "$name@$version already on the registry — skipping"
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            if npm publish --provenance --access public --tag "$NPM_TAG"; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "publish attempt $attempt for $name failed; retrying in 15s" >&2
+              sleep 15
+            fi
           done
+          echo "giving up on $name after 3 attempts" >&2
+          exit 1
 
-  # Moves npm `latest` up to a release once both launchers are published, in
+  # Moves npm `latest` up to a release once the CLI launcher is published, in
   # a job of its own so the publish is never queued behind it or cancelled.
   # It shares the npm-latest group with npm-promote, so two release runs, or
   # a release and a promote, never read `latest` at the same time and then
@@ -852,7 +740,7 @@ jobs:
             *) refuse "unexpected GitHub release state: $state" ;;
           esac
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
-      # This workflow's commit, for the script and the launcher names.
+      # This workflow's commit, for the script and the launcher name.
       - uses: actions/checkout@v4
         with:
           persist-credentials: false

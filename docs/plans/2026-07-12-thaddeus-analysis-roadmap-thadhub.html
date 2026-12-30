@@ -271,8 +271,8 @@
         </h1>
         <p class="meta">
           <strong>Date:</strong> 2026-07-12 · <strong>Subject:</strong> the
-          Thaddeus source-control substrate (18 TS packages +
-          <code>lazythad</code> Rust TUI), live at <code>thaddeus.fly.dev</code>
+          Thaddeus source-control substrate (18 TS packages), live at
+          <code>thaddeus.fly.dev</code>
         </p>
         <p class="meta">
           <strong>Method:</strong> five independent expert subagents each
@@ -451,9 +451,9 @@
           <td>Rewrite in Rust or Go?</td>
           <td><span class="tag t-ok">Not yet — nothing</span></td>
           <td>
-            CLI is already ~47&nbsp;ms warm; crypto isn't the profile top; keep
-            <code>lazythad</code> in Rust. Fix algorithms + the CAS contract in
-            TS first. Concrete rewrite triggers in <a href="#code">§4</a>.
+            CLI is already ~47&nbsp;ms warm; crypto isn't the profile top. Fix
+            algorithms + the CAS contract in TS first. Concrete rewrite triggers
+            in <a href="#code">§4</a>.
           </td>
         </tr>
         <tr>
@@ -913,10 +913,10 @@
           <td><span class="pill">DO (defer short-term)</span> #65</td>
         </tr>
         <tr>
-          <td>8–13</td>
+          <td>8–12</td>
           <td>
-            Benchmarks, reveal CLI, review queue, TUI writes, multi-remote,
-            subscriptions depth
+            Benchmarks, reveal CLI, review queue, multi-remote, subscriptions
+            depth
           </td>
           <td><span class="pill">DEFER until a team is on it</span></td>
         </tr>
@@ -1068,10 +1068,7 @@ putIfMatch(key, bytes, expectedVersion): boolean  // compare-and-swap</code></pr
         re-extraction are seconds-to-minutes and are
         <em>pure TS algorithm bugs</em>; and the multi-node problem is a
         <em>coordination</em> problem (CAS + externalized state) that Go's
-        goroutines do not solve. <code>lazythad</code> in Rust is the right call
-        and good code (1,320 LOC, 7 <code>unwrap</code>s, tolerant wire
-        decoding, clean split) — a TUI over an HTTP boundary is the ideal Rust
-        target; keep it.
+        goroutines do not solve.
       </p>
       <table>
         <tr>
@@ -1470,12 +1467,6 @@ putIfMatch(key, bytes, expectedVersion): boolean  // compare-and-swap</code></pr
             so the baseline reflects fixed algorithms, not accidental blowup.
             FileBackend sharding shipped with #76; the algorithm and benchmark
             exit criteria remain open.</span
-          >
-        </li>
-        <li>
-          <input type="checkbox" disabled /><span
-            ><strong>#60 — lazythad signed write actions</strong> (land + veto,
-            keys local, replay-nonce tests).</span
           >
         </li>
       </ul>

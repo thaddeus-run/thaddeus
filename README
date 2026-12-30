@@ -1,5 +1,5 @@
 THADDEUS █
-OPEN SOURCE [TYPESCRIPT · RUST]
+OPEN SOURCE [TYPESCRIPT]
 
 ~~~
 
@@ -17,7 +17,7 @@ standing human veto instead of a person reading a diff.
 ~~~
 
 INSTALL: curl -fsSL https://raw.githubusercontent.com/thaddeus-run/thaddeus/main/install.sh | sh
-  (or: npm i -g @thaddeus.run/cli@alpha @thaddeus.run/lazythad@alpha)
+  (or: npm i -g @thaddeus.run/cli@alpha)
 
 AGENT SKILL: bunx skills add thaddeus-run/thaddeus --skill thaddeus
   Teaches Claude Code, Codex and other coding agents the CLI and ThadHub.
@@ -48,7 +48,6 @@ DEMO: make demo
 
 TOOLS:
  - thaddeus / thad  — the CLI (a git-like client + `serve`), compiled binary
- - lazythad         — a lazygit-style terminal UI (Rust · ratatui)
 
 SUBSTRATE (@thaddeus.run/*):
  - identity store log provenance fs platform reputation agent graph review

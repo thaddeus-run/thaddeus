@@ -20,10 +20,10 @@ refusals.
 
 ## 1. Install the CLI
 
-The CLI ships as a self-contained binary (`thaddeus`, aliased `thad`) — no
-runtime dependency. The TUI (`lazythad`) ships the same way.
+The CLI ships as a self-contained binary named `thaddeus`, with the alias
+`thad`.
 
-**Install script** (recommended — installs both and sets up your `PATH`):
+**Install script** (recommended). It also sets up your `PATH`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/thaddeus-run/thaddeus/main/install.sh | sh
@@ -33,7 +33,7 @@ curl -fsSL https://raw.githubusercontent.com/thaddeus-run/thaddeus/main/install.
 
 ```sh
 # pre-alpha publishes to the `alpha` channel, so pin @alpha:
-npm i -g @thaddeus.run/cli@alpha @thaddeus.run/lazythad@alpha
+npm i -g @thaddeus.run/cli@alpha
 ```
 
 **Manual:** download the binary for your platform from the
@@ -48,7 +48,7 @@ breakage. Install the newest one with either:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/thaddeus-run/thaddeus/main/install.sh | THADDEUS_CHANNEL=nightly sh
-npm i -g @thaddeus.run/cli@nightly @thaddeus.run/lazythad@nightly
+npm i -g @thaddeus.run/cli@nightly
 ```
 
 A nightly talks to the same servers as an alpha build, including the official
@@ -197,8 +197,8 @@ thaddeus query references refreshToken
 ```
 
 `thaddeus why <op>` remains a compatibility alias. Every query also has `--json`
-for scripting or a TUI. Queries use the current committed branch and are
-local/read-only: they do not pull, commit, or include dirty disk edits.
+for scripting. Queries use the current committed branch and are local/read-only:
+they do not pull, commit, or include dirty disk edits.
 
 `log --path` matches one literal path from the repository root, including
 deletions. Use forward slashes. Empty, `.` and `..` segments cause exit 2. If
@@ -375,25 +375,6 @@ blocked land leaves your branch untouched.
   already visible on the ciphertext mirror. Because the public identity is
   well-known, scheduling opts into trusting that host not to unwrap or publish
   the capability early; this membrane is store-honest, not trustless.
-
-## 9. Browse it in a TUI
-
-[`lazythad`](../lazythad/README.md) is a lazygit-style terminal UI over a
-server's public mirror (repos, the op log, the why, vetoes, reputation):
-
-```sh
-cargo build --release --manifest-path lazythad/Cargo.toml
-./lazythad/target/release/lazythad http://localhost:4000
-```
-
-Launch lazythad from inside the matching working copy and press `/` for the same
-`why`, time, author, caller, and reference queries in a navigable TUI view.
-Remote metadata refreshes every two seconds in a single-flight background
-worker, preserving the current selection and last-known-good data without
-blocking the terminal loop. Refresh errors stay visible and retry on the next
-interval. In log and release views, `r` requests an immediate refresh; in a
-query view it reruns the active expression. With a reputation overlay open, `r`
-only dismisses that modal overlay.
 
 ## Where to go next
 

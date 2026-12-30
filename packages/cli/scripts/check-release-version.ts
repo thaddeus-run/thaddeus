@@ -7,13 +7,6 @@ interface Manifest {
 interface BunLock {
   workspaces?: Record<string, Manifest>;
 }
-interface CargoManifest {
-  package?: Manifest;
-}
-interface CargoLock {
-  package?: { name?: string; version?: unknown; source?: string }[];
-}
-
 /**
  * One place that carries the shared release version. `kind` says how to read
  * and rewrite it, `path` is relative to the repository root.
@@ -25,8 +18,6 @@ export type ReleaseVersionSite =
       readonly path: 'bun.lock';
       readonly workspace: string;
     }
-  | { readonly kind: 'cargo-toml'; readonly path: 'lazythad/Cargo.toml' }
-  | { readonly kind: 'cargo-lock'; readonly path: 'lazythad/Cargo.lock' }
   | { readonly kind: 'readme'; readonly path: 'README' };
 
 /** The active README status line; group 1 is the version. */
@@ -46,9 +37,6 @@ export function releaseVersionSites(root: string): ReleaseVersionSite[] {
       { kind: 'bun-lock', path: 'bun.lock', workspace: dir },
     ]),
     { kind: 'manifest', path: 'npm/thaddeus/package.json' },
-    { kind: 'manifest', path: 'npm/lazythad/package.json' },
-    { kind: 'cargo-toml', path: 'lazythad/Cargo.toml' },
-    { kind: 'cargo-lock', path: 'lazythad/Cargo.lock' },
     { kind: 'readme', path: 'README' },
   ];
 }
@@ -102,28 +90,6 @@ export function checkReleaseVersions(
             ?.workspaces?.[site.workspace]?.version
         );
         break;
-      case 'cargo-toml':
-        compare(
-          `${site.path} package.version`,
-          read<CargoManifest>(site.path, Bun.TOML.parse)?.package?.version
-        );
-        break;
-      case 'cargo-lock': {
-        const lock = read<CargoLock>(site.path, Bun.TOML.parse);
-        const local = Array.isArray(lock?.package)
-          ? lock.package.filter(
-              (entry) => entry.name === 'lazythad' && entry.source === undefined
-            )
-          : [];
-        if (local.length !== 1) {
-          errors.push(
-            `${site.path}: expected one local lazythad, got ${local.length}`
-          );
-        } else {
-          compare(`${site.path} local lazythad`, local[0]?.version);
-        }
-        break;
-      }
       case 'readme':
         compare(
           'README active STATUS',

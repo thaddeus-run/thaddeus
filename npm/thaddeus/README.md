@@ -25,7 +25,7 @@ launcher.
 
 Prefer a single command?
 `curl -fsSL https://raw.githubusercontent.com/thaddeus-run/thaddeus/main/install.sh | sh`
-installs both `thaddeus` and `lazythad` and sets up your `PATH`.
+installs `thaddeus` and sets up your `PATH`.
 
 See the
 [getting-started guide](https://github.com/thaddeus-run/thaddeus/blob/main/docs/getting-started.md).

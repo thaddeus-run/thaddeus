@@ -1,6 +1,5 @@
 #!/bin/sh
-# Thaddeus installer — downloads the `thaddeus` CLI and `lazythad` TUI binaries
-# and puts them on your PATH.
+# Download the Thaddeus CLI and add it to your PATH.
 #
 #   curl -fsSL https://raw.githubusercontent.com/thaddeus-run/thaddeus/main/install.sh | sh
 #
@@ -8,7 +7,7 @@
 #   THADDEUS_VERSION   release tag to install (default: latest)
 #   THADDEUS_CHANNEL   `nightly` installs the newest nightly build of main
 #                      instead (THADDEUS_VERSION still wins)
-#   THADDEUS_INSTALL   install prefix (default: ~/.thaddeus; binaries go in bin/)
+#   THADDEUS_INSTALL   install prefix (default: ~/.thaddeus; the CLI goes in bin/)
 set -eu
 
 REPO="thaddeus-run/thaddeus"
@@ -21,8 +20,7 @@ err() {
   exit 1
 }
 
-# A missing curl AND wget is fatal; otherwise `dl <url> <dest>` fetches quietly
-# and returns non-zero on any HTTP error (so a 404 is a soft miss for callers).
+# Download the asset with curl or wget. HTTP errors return a non-zero status.
 dl() {
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL "$1" -o "$2"
@@ -87,7 +85,7 @@ elif [ -z "$version" ]; then
   [ -n "$version" ] || err "could not determine the latest release"
 fi
 base="https://github.com/$REPO/releases/download/$version"
-# The release's checksum manifest — each binary is verified against it below.
+# Check the CLI against the release checksum manifest when available.
 sums=$(fetch "$base/SHA256SUMS" 2>/dev/null || printf '')
 
 mkdir -p "$BIN_DIR"
@@ -97,47 +95,38 @@ if [ -d "$alias_path" ] && [ ! -L "$alias_path" ]; then
 fi
 printf 'Installing Thaddeus %s (%s-%s) → %s\n' "$version" "$os" "$arch" "$BIN_DIR"
 
-# --- download each tool (a binary not built for this platform is a soft skip) ---
-installed=""
-for tool in thaddeus lazythad; do
-  asset="$tool-$os-$arch$ext"
-  dest="$BIN_DIR/$tool$ext"
-  info "↓ $asset"
-  if dl "$base/$asset" "$dest.tmp" 2>/dev/null; then
-    # Verify against SHA256SUMS when the manifest lists this asset — a tampered
-    # asset or compromised CDN edge is then rejected rather than installed.
-    expected=$(printf '%s\n' "$sums" |
-      awk -v a="$asset" '($2 == a) || ($2 == "*" a) { print $1 }' | head -1)
-    if [ -n "$expected" ]; then
-      actual=$(sha256_of "$dest.tmp")
-      if [ -z "$actual" ]; then
-        rm -f "$dest.tmp"
-        err "need sha256sum or shasum to verify $asset"
-      elif [ "$actual" != "$expected" ]; then
-        rm -f "$dest.tmp"
-        err "checksum mismatch for $asset (expected $expected, got $actual)"
-      fi
-    fi
-    chmod +x "$dest.tmp"
-    mv "$dest.tmp" "$dest"
-    installed="$installed $tool"
-  else
+asset="thaddeus-$os-$arch$ext"
+dest="$BIN_DIR/thaddeus$ext"
+info "↓ $asset"
+if ! dl "$base/$asset" "$dest.tmp"; then
+  rm -f "$dest.tmp"
+  err "could not download $asset for $version"
+fi
+# Verify against SHA256SUMS when the manifest lists this asset — a tampered
+# asset or compromised CDN edge is then rejected rather than installed.
+expected=$(printf '%s\n' "$sums" |
+  awk -v a="$asset" '($2 == a) || ($2 == "*" a) { print $1 }' | head -1)
+if [ -n "$expected" ]; then
+  actual=$(sha256_of "$dest.tmp")
+  if [ -z "$actual" ]; then
     rm -f "$dest.tmp"
-    info "  (no $tool binary for $os-$arch in $version — skipped)"
+    err "need sha256sum or shasum to verify $asset"
+  elif [ "$actual" != "$expected" ]; then
+    rm -f "$dest.tmp"
+    err "checksum mismatch for $asset (expected $expected, got $actual)"
   fi
-done
-[ -n "$installed" ] || err "nothing was installed for $os-$arch"
+fi
+chmod +x "$dest.tmp"
+mv "$dest.tmp" "$dest"
 
 # The CLI's documented short name points at the same installed binary. Use a
 # relative symlink on Unix so moving the install prefix keeps it valid; copy on
 # Windows shells where creating symlinks commonly requires extra privileges.
-if [ -x "$BIN_DIR/thaddeus$ext" ]; then
-  rm -f "$alias_path"
-  if [ "$os" = windows ]; then
-    cp "$BIN_DIR/thaddeus$ext" "$alias_path"
-  else
-    ln -s "thaddeus$ext" "$alias_path"
-  fi
+rm -f "$alias_path"
+if [ "$os" = windows ]; then
+  cp "$dest" "$alias_path"
+else
+  ln -s "thaddeus$ext" "$alias_path"
 fi
 
 # --- ensure BIN_DIR is on PATH ---
@@ -163,4 +152,4 @@ case ":${PATH:-}:" in
     ;;
 esac
 
-printf 'Done —%s installed. Try:  thaddeus --version\n' "$installed"
+printf 'Installed thaddeus. Try:  thaddeus --version\n'

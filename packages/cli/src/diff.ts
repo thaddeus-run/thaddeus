@@ -1,6 +1,6 @@
 // A minimal, dependency-free line diff for the `thaddeus diff` command. This is
 // deliberately small — an LCS over lines, emitted as tagged lines — not a full
-// unified diff with @@ hunk headers. It is enough to show a human (or a TUI)
+// unified diff with @@ hunk headers. It is enough to show a human
 // what changed in a text file between two snapshots.
 
 // One diff line: context (' '), removed ('-'), or added ('+').
